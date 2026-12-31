@@ -1,0 +1,858 @@
+namespace yuki_server
+
+priv const MEM_SERVE_MAX_LINE_BYTES: u64 = 4_194_304
+priv const MEM_SERVE_DEFAULT_BUSY_MS: i32 = 5000
+
+priv struct MemServeConfig {
+    host_db_path: str
+    memory_db_path: str
+    busy_timeout_ms: i32
+}
+
+priv struct MemServeDispatchOutcome {
+    reply_json: str
+    should_shutdown: bool
+}
+
+priv fn mem_serve_write_line(line: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn mem_serve_ok_json(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+priv fn mem_serve_err_json(id_raw: str, code: i64, message: str) -> str {
+    let msg_json = std.json.encode<str>(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg_json}}"
+}
+
+priv fn mem_serve_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mem_serve_opt_nonempty_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match mem_serve_opt_str(c, key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn mem_serve_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        c.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mem_serve_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        c.opt_u64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mem_serve_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        c.opt_i64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mem_serve_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mem_serve_parse_str_array(arr_cur: std.json.Cursor) -> Vec<str> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected string array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of strings" }
+    }
+    let out: Vec<str> = Vec.new()
+    let arr = arr_cur
+    loop {
+        let next = try {
+            arr.next_elem()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "malformed string array: ${err.format()}" },
+        }
+        let .Some(item) = next else { break }
+        let s = try {
+            item.as_str()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "array element must be a string: ${err.format()}" },
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn mem_serve_extract_id_raw(doc: std.json.Cursor) -> str {
+    let .Some(id_cur) = mem_serve_opt_field(doc, "id") else { return "null" }
+    let kind = try {
+        id_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return "null",
+    }
+    match kind {
+        .Str => match try id_cur.as_str() {
+            .Ok(s) => std.json.encode<str>(s),
+            .Err(_) => "null",
+        },
+        .Number => match try id_cur.as_i64() {
+            .Ok(n) => "$n",
+            .Err(_) => match try id_cur.as_u64() {
+                .Ok(u) => "$u",
+                .Err(_) => "null",
+            },
+        },
+        _ => "null",
+    }
+}
+
+priv fn mem_serve_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn mem_serve_encode_precheck_result(r: MemPrecheckResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"clues\":[")
+    for i in 0..r.clues.len() {
+        let c = r.clues[i]
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"eventId\":${c.event_id},\"sessionId\":")
+        out.push_str(std.json.encode<str>(c.session_id))
+        out.push_str(",\"scope\":")
+        out.push_str(std.json.encode<str>(c.scope))
+        out.push_str(",\"seq\":${c.seq},\"ts\":${c.ts},\"snippet\":")
+        out.push_str(std.json.encode<str>(c.snippet))
+        out.push_str(",\"originalLen\":${c.original_len},\"truncated\":")
+        out.push_str(if c.truncated { "true" } else { "false" })
+        out.push_str(",\"score\":${c.score},\"focus\":")
+        match c.focus {
+            .Some(f) => out.push_str(std.json.encode<str>(f)),
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"text\":")
+    out.push_str(std.json.encode<str>(r.text))
+    out.push_str(",\"estimatedTokens\":${r.estimated_tokens},\"recallCueDetected\":")
+    out.push_str(if r.recall_cue_detected { "true" } else { "false" })
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn mem_serve_read(
+    host_db: SqliteDb,
+    mem_db: SqliteDb,
+    method: str,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let leader_id: Option<str> = match params_opt {
+        .Some(p) => mem_serve_opt_nonempty_str(p, "globalLeaderConvId"),
+        .None => .None,
+    }
+    // Archive and Leader changes need not append an event. Never read a stale
+    // visibility snapshot if the Host refresh failed.
+    let r = mem_sync_from_host(host_db, mem_db, leader_id)?
+    if method == "precheck" { return mem_serve_handle_precheck(mem_db, params_opt)? }
+    if method == "promptNote" { return mem_serve_handle_prompt_note(mem_db, params_opt)? }
+    if method == "readEventText" { return mem_serve_handle_read_event_text(mem_db, params_opt)? }
+    let repair_str = if r.repair_pending { "true" } else { "false" }
+    "{\"syncedEvents\":${r.synced_events},\"skippedDuplicates\":${r.skipped_duplicates},\"touchedSessions\":${r.touched_sessions},\"cursorRowid\":${r.cursor_rowid},\"repairPending\":$repair_str}"
+}
+
+priv fn mem_serve_handle_precheck(
+    mem_db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(p) = params_opt else {
+        fail ServerError.InvalidArg { detail: "precheck requires params object" }
+    }
+    let .Some(scopes_cur) = mem_serve_opt_field(p, "scopes") else {
+        fail ServerError.InvalidArg { detail: "precheck requires scopes array" }
+    }
+    let scopes = mem_serve_parse_str_array(scopes_cur)?
+    let .Some(query) = mem_serve_opt_str(p, "query") else {
+        fail ServerError.InvalidArg { detail: "precheck requires query string" }
+    }
+    let current_session_id = mem_serve_opt_nonempty_str(p, "currentSessionId")
+    let exclude_source_id = mem_serve_opt_nonempty_str(p, "excludeSourceId")
+    let exclude_recent = match mem_serve_opt_u64(p, "excludeRecent") {
+        .Some(v) => v.to_u32(),
+        .None => MEM_DEFAULT_EXCLUDE_RECENT,
+    }
+    let max_clues = match mem_serve_opt_u64(p, "maxClues") {
+        .Some(v) => v.to_u32(),
+        .None => MEM_DEFAULT_MAX_CLUES,
+    }
+    let max_tokens = match mem_serve_opt_u64(p, "maxTokens") {
+        .Some(v) => v.to_u32(),
+        .None => MEM_DEFAULT_MAX_TOKENS,
+    }
+    let result = mem_precheck(
+        mem_db,
+        MemPrecheckOptions {
+            authorized_scopes: move scopes,
+            query,
+            current_session_id,
+            exclude_source_id,
+            exclude_recent,
+            max_clues,
+            max_tokens,
+        },
+    )?
+    mem_serve_encode_precheck_result(result)
+}
+
+priv fn mem_serve_handle_prompt_note(
+    mem_db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(p) = params_opt else {
+        fail ServerError.InvalidArg { detail: "promptNote requires params object" }
+    }
+    let .Some(scopes_cur) = mem_serve_opt_field(p, "scopes") else {
+        fail ServerError.InvalidArg { detail: "promptNote requires scopes array" }
+    }
+    let scopes = mem_serve_parse_str_array(scopes_cur)?
+    let exclude_session_id = mem_serve_opt_nonempty_str(p, "excludeSessionId")
+    let include_directory = match mem_serve_opt_bool(p, "includeDirectory") {
+        .Some(v) => v,
+        .None => true,
+    }
+    let max_chars = match mem_serve_opt_u64(p, "maxChars") {
+        .Some(v) => if v == 0 { MEM_DEFAULT_PROMPT_MAX_CHARS } else { v },
+        .None => MEM_DEFAULT_PROMPT_MAX_CHARS,
+    }
+    let precheck_query = mem_serve_opt_nonempty_str(p, "precheckQuery")
+    let precheck_cur_sid = mem_serve_opt_nonempty_str(p, "precheckCurrentSessionId")
+    let precheck_excl_src = mem_serve_opt_nonempty_str(p, "precheckExcludeSourceId")
+    let precheck_excl_recent_opt = mem_serve_opt_u64(p, "precheckExcludeRecent")
+    let precheck_max_clues = match mem_serve_opt_u64(p, "precheckMaxClues") {
+        .Some(v) => v.to_u32(),
+        .None => MEM_DEFAULT_MAX_CLUES,
+    }
+    let precheck_max_tokens = match mem_serve_opt_u64(p, "precheckMaxTokens") {
+        .Some(v) => v.to_u32(),
+        .None => MEM_DEFAULT_MAX_TOKENS,
+    }
+
+    let custom_precheck = precheck_cur_sid.is_some()
+        || precheck_excl_src.is_some()
+        || precheck_excl_recent_opt.is_some()
+
+    let text = if include_directory && !custom_precheck {
+        mem_format_prompt_note(
+            mem_db,
+            MemPromptNoteOptions {
+                authorized_scopes: move scopes,
+                exclude_session_id,
+                max_chars,
+                precheck_query,
+                precheck_max_clues,
+                precheck_max_tokens,
+            },
+        )?
+    } else {
+        let dir_text = if include_directory {
+            mem_format_prompt_note(
+                mem_db,
+                MemPromptNoteOptions {
+                    authorized_scopes: scopes.clone(),
+                    exclude_session_id: exclude_session_id.clone(),
+                    max_chars,
+                    precheck_query: .None,
+                    precheck_max_clues,
+                    precheck_max_tokens,
+                },
+            )?
+        } else {
+            ""
+        }
+        let pre_text = match precheck_query {
+            .Some(q) => {
+                let effective_sid: Option<str> = match precheck_cur_sid {
+                    .Some(s) => .Some(s),
+                    .None => exclude_session_id,
+                }
+                let effective_recent = match precheck_excl_recent_opt {
+                    .Some(v) => v.to_u32(),
+                    .None => MEM_DEFAULT_EXCLUDE_RECENT,
+                }
+                mem_precheck(
+                    mem_db,
+                    MemPrecheckOptions {
+                        authorized_scopes: move scopes,
+                        query: q,
+                        current_session_id: effective_sid,
+                        exclude_source_id: precheck_excl_src,
+                        exclude_recent: effective_recent,
+                        max_clues: precheck_max_clues,
+                        max_tokens: precheck_max_tokens,
+                    },
+                )?.text
+            },
+            .None => "",
+        }
+        if pre_text.is_empty() {
+            dir_text
+        } else if dir_text.is_empty() {
+            pre_text
+        } else {
+            "$dir_text\n$pre_text"
+        }
+    }
+    "{\"text\":${std.json.encode<str>(text)}}"
+}
+
+priv fn mem_serve_handle_set_hot_cache(
+    mem_db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let .Some(p) = params_opt else {
+        fail ServerError.InvalidArg { detail: "setHotCache requires params object" }
+    }
+    let .Some(scope) = mem_serve_opt_nonempty_str(p, "scope") else {
+        fail ServerError.InvalidArg { detail: "setHotCache requires non-empty scope" }
+    }
+    let .Some(id) = mem_serve_opt_nonempty_str(p, "id") else {
+        fail ServerError.InvalidArg { detail: "setHotCache requires non-empty id" }
+    }
+    let .Some(key) = mem_serve_opt_nonempty_str(p, "key") else {
+        fail ServerError.InvalidArg { detail: "setHotCache requires non-empty key" }
+    }
+    let .Some(value) = mem_serve_opt_str(p, "value") else {
+        fail ServerError.InvalidArg { detail: "setHotCache requires value string" }
+    }
+    let source_event_ids = match mem_serve_opt_nonempty_str(p, "sourceEventIds") {
+        .Some(s) => s,
+        .None => "[]",
+    }
+    let now_ms = match mem_serve_opt_i64(p, "nowMs") {
+        .Some(v) => if v > 0 { v } else { mem_serve_now_ms() },
+        .None => mem_serve_now_ms(),
+    }
+
+    mem_set_hot_cache(
+        mem_db,
+        MemHotCacheInput {
+            scope: scope.clone(),
+            id: id.clone(),
+            key: key.clone(),
+            value,
+            source_event_ids: source_event_ids.clone(),
+            now_ms,
+        },
+    )?
+
+    let stored_value = {
+        let stmt = mem_db.prepare("SELECT value FROM memory_hot_cache WHERE id = ?1;")?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, id)?
+        match stmt.step()? {
+            .Row => stmt.column_text(0)?,
+            .Done => fail ServerError.Assertion { detail: "hot cache row missing after insert: $id" },
+        }
+    }
+
+    "{\"id\":${std.json.encode<str>(id)},\"scope\":${std.json.encode<str>(scope)},\"key\":${std.json.encode<str>(key)},\"value\":${std.json.encode<str>(stored_value)},\"sourceEventIds\":${std.json.encode<str>(source_event_ids)},\"status\":\"active\",\"updatedAt\":$now_ms}"
+}
+
+priv fn mem_serve_handle_read_event_text(
+    mem_db: SqliteDb,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(p) = params_opt else {
+        fail ServerError.InvalidArg { detail: "readEventText requires params object" }
+    }
+    let .Some(scopes_cur) = mem_serve_opt_field(p, "scopes") else {
+        fail ServerError.InvalidArg { detail: "readEventText requires scopes array" }
+    }
+    let scopes = mem_serve_parse_str_array(scopes_cur)?
+    let .Some(event_id) = mem_serve_opt_i64(p, "eventId") else {
+        fail ServerError.InvalidArg { detail: "readEventText requires integer eventId" }
+    }
+    let text_opt = mem_read_event_text(mem_db, scopes.slice(0, scopes.len()), event_id)?
+    match text_opt {
+        .Some(txt) => "{\"text\":${std.json.encode<str>(txt)}}",
+        .None => "{\"text\":null}",
+    }
+}
+
+priv fn mem_serve_handle_status(
+    host_db: SqliteDb,
+    mem_db: SqliteDb,
+    host_db_path: str,
+    memory_db_path: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let host_read_only = host_db.query_i64("PRAGMA query_only;")? == 1
+    let cur = mem_read_cursor(mem_db, "session_entry")?
+    let sessions = mem_db.query_i64("SELECT COUNT(*) FROM memory_sessions;")?
+    let visible_sessions = mem_db.query_i64(
+        "SELECT COUNT(*) FROM memory_sessions WHERE archived = 0 AND deleted = 0;",
+    )?
+    let events = mem_db.query_i64("SELECT COUNT(*) FROM memory_events;")?
+    let fts_u61 = mem_db.query_i64("SELECT COUNT(*) FROM memory_events_fts_u61;")?
+    let fts_tri = mem_db.query_i64("SELECT COUNT(*) FROM memory_events_fts_tri;")?
+    let session_index = mem_db.query_i64("SELECT COUNT(*) FROM memory_session_index;")?
+    let hot_cache_active = mem_db.query_i64(
+        "SELECT COUNT(*) FROM memory_hot_cache WHERE status = 'active';",
+    )?
+    let ro_str = if host_read_only { "true" } else { "false" }
+    "{\"ok\":true,\"serverVersion\":${std.json.encode<str>(SERVER_VERSION)},\"hostDbPath\":${std.json.encode<str>(host_db_path)},\"memoryDbPath\":${std.json.encode<str>(memory_db_path)},\"hostReadOnly\":$ro_str,\"cursor\":{\"lastRowid\":${cur.last_rowid},\"lastToken\":${std.json.encode<str>(cur.last_token)},\"repairThrough\":${cur.repair_through},\"repairNext\":${cur.repair_next}},\"counts\":{\"sessions\":$sessions,\"visibleSessions\":$visible_sessions,\"events\":$events,\"ftsU61\":$fts_u61,\"ftsTri\":$fts_tri,\"sessionIndex\":$session_index,\"hotCacheActive\":$hot_cache_active}}"
+}
+
+priv fn mem_serve_dispatch_line(
+    host_db: SqliteDb,
+    mem_db: SqliteDb,
+    host_db_path: str,
+    memory_db_path: str,
+    line: str,
+) -> MemServeDispatchOutcome needs { SqliteFfi, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = match try cur.next_doc() {
+        .Ok(d) => d,
+        .Err(err) => {
+            return MemServeDispatchOutcome {
+                reply_json: mem_serve_err_json("null", -32700, "invalid JSON: ${err.format()}"),
+                should_shutdown: false,
+            }
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        return MemServeDispatchOutcome {
+            reply_json: mem_serve_err_json("null", -32700, "empty JSON document"),
+            should_shutdown: false,
+        }
+    }
+    let id_raw = mem_serve_extract_id_raw(doc)
+    let .Some(method) = mem_serve_opt_nonempty_str(doc, "method") else {
+        return MemServeDispatchOutcome {
+            reply_json: mem_serve_err_json(id_raw, -32600, "missing method"),
+            should_shutdown: false,
+        }
+    }
+    let params_opt = mem_serve_opt_field(doc, "params")
+
+    if method == "shutdown" {
+        return MemServeDispatchOutcome {
+            reply_json: mem_serve_ok_json(id_raw, "{\"ok\":true}"),
+            should_shutdown: true,
+        }
+    }
+
+    let result = if method == "sync" || method == "precheck" || method == "promptNote" || method == "readEventText" {
+        try mem_serve_read(host_db, mem_db, method, params_opt)
+    } else if method == "setHotCache" {
+        try mem_serve_handle_set_hot_cache(mem_db, params_opt)
+    } else if method == "status" {
+        try mem_serve_handle_status(host_db, mem_db, host_db_path, memory_db_path)
+    } else {
+        return MemServeDispatchOutcome {
+            reply_json: mem_serve_err_json(id_raw, -32601, "unknown method '$method'"),
+            should_shutdown: false,
+        }
+    }
+
+    match result {
+        .Ok(result_json) => MemServeDispatchOutcome {
+            reply_json: mem_serve_ok_json(id_raw, result_json),
+            should_shutdown: false,
+        },
+        .Err(err) => {
+            let code: i64 = match err {
+                ServerError.InvalidArg { .. } => -32602,
+                _ => -32000,
+            }
+            MemServeDispatchOutcome {
+                reply_json: mem_serve_err_json(id_raw, code, err.format()),
+                should_shutdown: false,
+            }
+        },
+    }
+}
+
+priv fn mem_serve_parse_i32_pos(s: str) -> Option<i32> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_i64()
+        if acc > 600_000 {
+            return .None
+        }
+    }
+    if acc <= 0 { .None } else { .Some(acc.to_i32()) }
+}
+
+priv fn mem_serve_parse_args(args: Vec<str>) -> MemServeConfig fails { ServerError } {
+    let host_db_path = ""
+    let memory_db_path = ""
+    let busy_timeout_ms = MEM_SERVE_DEFAULT_BUSY_MS
+    let idx: u64 = 1
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--host-db" {
+            if idx + 1 >= args.len() {
+                fail ServerError.InvalidArg { detail: "--host-db requires a path" }
+            }
+            host_db_path = args[idx + 1].clone()
+            idx += 2
+        } else if a == "--memory-db" {
+            if idx + 1 >= args.len() {
+                fail ServerError.InvalidArg { detail: "--memory-db requires a path" }
+            }
+            memory_db_path = args[idx + 1].clone()
+            idx += 2
+        } else if a == "--busy-timeout-ms" {
+            if idx + 1 >= args.len() {
+                fail ServerError.InvalidArg { detail: "--busy-timeout-ms requires milliseconds" }
+            }
+            let .Some(ms) = mem_serve_parse_i32_pos(args[idx + 1]) else {
+                fail ServerError.InvalidArg { detail: "invalid --busy-timeout-ms '${args[idx + 1]}'" }
+            }
+            busy_timeout_ms = ms
+            idx += 2
+        } else {
+            fail ServerError.InvalidArg { detail: "unexpected argument '$a' for memory-serve" }
+        }
+    }
+    if host_db_path.is_empty() {
+        fail ServerError.InvalidArg { detail: "memory-serve requires --host-db <path>" }
+    }
+    if memory_db_path.is_empty() {
+        fail ServerError.InvalidArg { detail: "memory-serve requires --memory-db <path>" }
+    }
+    MemServeConfig { host_db_path, memory_db_path, busy_timeout_ms }
+}
+
+priv struct MemServeDrainResult {
+    replies: Vec<str>
+    should_shutdown: bool
+    discard_until_newline: bool
+}
+
+priv fn mem_serve_drain_buffer(
+    host_db: SqliteDb,
+    mem_db: SqliteDb,
+    host_db_path: str,
+    memory_db_path: str,
+    mut stdin_buf: std.bytes.Bytes,
+    discard_in: bool,
+) -> MemServeDrainResult needs { SqliteFfi, std.sys.Clock } {
+    let replies: Vec<str> = Vec.new()
+    let discard_until_newline = discard_in
+    let should_shutdown = false
+
+    loop {
+        if discard_until_newline {
+            let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+            if nl == stdin_buf.len() {
+                stdin_buf.clear()
+                break
+            }
+            stdin_buf.consume(nl + 1)
+            discard_until_newline = false
+            continue
+        }
+
+        let dec = try {
+            decode_line_frame(stdin_buf, MEM_SERVE_MAX_LINE_BYTES)?
+        } catch {
+            err => {
+                replies.push(mem_serve_err_json("null", -32700, err.format()))
+                let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+                if nl < stdin_buf.len() {
+                    stdin_buf.consume(nl + 1)
+                    continue
+                }
+                stdin_buf.clear()
+                discard_until_newline = true
+                break
+            },
+        }
+        let .Ready { line, consumed } = dec else { break }
+        stdin_buf.consume(consumed)
+        if line.trim().is_empty() {
+            continue
+        }
+        let outcome = mem_serve_dispatch_line(
+            host_db,
+            mem_db,
+            host_db_path,
+            memory_db_path,
+            line,
+        )
+        replies.push(outcome.reply_json)
+        if outcome.should_shutdown {
+            should_shutdown = true
+            break
+        }
+    }
+
+    MemServeDrainResult {
+        replies: move replies,
+        should_shutdown,
+        discard_until_newline,
+    }
+}
+
+priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
+    SqliteFfi,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { ServerError } {
+    let host = try {
+        std.sys.Fs.stat(cfg.host_db_path)?
+    } catch {
+        err => fail io_err("memory-serve.stat_host_db", err),
+    }
+    // A second SQLite handle could otherwise write through an alias of the read-only Host.
+    match try std.sys.Fs.stat(cfg.memory_db_path) {
+        .Ok(mem) => {
+            if host.dev == mem.dev && host.inode == mem.inode {
+                fail ServerError.InvalidArg { detail: "Host and memory databases must be separate files" }
+            }
+        },
+        .Err(err) => {
+            if !(err.kind is .NotFound) { fail io_err("memory-serve.stat_memory_db", err) }
+        },
+    }
+
+    let host_db = SqliteDb.open_readonly(cfg.host_db_path, cfg.busy_timeout_ms)?
+    defer host_db.close_quiet()
+    if host_db.query_i64("PRAGMA query_only;")? != 1 {
+        fail ServerError.Assertion { detail: "failed to enable PRAGMA query_only on host_db" }
+    }
+
+    let mem_db = SqliteDb.open(cfg.memory_db_path, cfg.busy_timeout_ms)?
+    defer mem_db.close_quiet()
+    mem_init_schema(mem_db)?
+
+    let stdin_buf = std.bytes.Bytes.with_capacity(4096)
+    let shutdown_requested = false
+    let discard_until_newline = false
+    while !shutdown_requested {
+        let drained = mem_serve_drain_buffer(
+            host_db,
+            mem_db,
+            cfg.host_db_path,
+            cfg.memory_db_path,
+            mut stdin_buf,
+            discard_until_newline,
+        )
+        discard_until_newline = drained.discard_until_newline
+        for i in 0..drained.replies.len() {
+            mem_serve_write_line(drained.replies[i])
+        }
+        if drained.should_shutdown {
+            shutdown_requested = true
+            break
+        }
+        let got = try {
+            std.sys.Stdio.read_in(mut stdin_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0 {
+            break
+        }
+    }
+}
+
+/// Persistent NDJSON JSON-RPC 2.0 stdio service entrypoint (`yuki-server memory-serve`).
+/// Opens `--host-db` strictly read-only (`PRAGMA query_only = ON`) and owns `--memory-db`
+/// exclusively, exposing `sync`, `precheck`, `promptNote`, `setHotCache`, `readEventText`,
+/// `status`, and `shutdown`.
+pub fn mem_serve_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let cfg = match try mem_serve_parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("yuki-server memory-serve: ${err.format()}")
+            return 2
+        },
+    }
+    try {
+        mem_serve_run_loop(cfg)?
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server memory-serve: ${err.format()}")
+            1
+        },
+    }
+}
+
+test "memory-serve RPC dispatches status, sync, precheck, promptNote, setHotCache, readEventText, and shutdown" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-srv")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "memory.sqlite")
+
+        let hw = SqliteDb.open(host_path, 5000)?
+        defer hw.close_quiet()
+        hw.exec(
+            "CREATE TABLE project (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT, archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER);
+             CREATE TABLE task (id TEXT PRIMARY KEY, archived_at INTEGER);
+             CREATE TABLE conversation (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, scope TEXT, task_id TEXT, swarm_id TEXT, workspace_task_id TEXT, main INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE session (id TEXT PRIMARY KEY, conversation_id TEXT, purpose TEXT NOT NULL, remote_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE session_entry (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, seq));
+             INSERT INTO project (id, kind, name) VALUES ('p1', 'project', 'Alpha');
+             INSERT INTO conversation (id, project_id, scope, name, created_at, updated_at) VALUES ('c1', 'p1', 'project', 'Alpha Chat', 1700000000000, 1700000000000);
+             INSERT INTO session (id, conversation_id, purpose, remote_seq, created_at, updated_at) VALUES ('s1', 'c1', 'chat', 42, 1700000000000, 1700000000000);
+             INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES ('s1', 1, 'e1', '{\"role\":\"user\",\"text\":\"QuantumShard_Serve1 password=topsecret_val\"}', 1700000010000);",
+        )?
+
+        let hr = SqliteDb.open_readonly(host_path, 5000)?
+        defer hr.close_quiet()
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        mem_init_schema(mem)?
+
+        let st0 = mem_serve_dispatch_line(hr, mem, host_path, mem_path, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"params\":{}}")
+        assert !st0.should_shutdown
+        assert st0.reply_json.contains("\"hostReadOnly\":true")
+        assert st0.reply_json.contains("\"events\":0")
+
+        let sy = mem_serve_dispatch_line(hr, mem, host_path, mem_path, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"sync\",\"params\":{}}")
+        assert !sy.should_shutdown
+        assert sy.reply_json.contains("\"syncedEvents\":1")
+
+        let pc = mem_serve_dispatch_line(
+            hr, mem, host_path, mem_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"precheck\",\"params\":{\"scopes\":[\"project:p1\"],\"query\":\"QuantumShard_Serve1\"}}",
+        )
+        assert pc.reply_json.contains("QuantumShard_Serve1")
+        assert !pc.reply_json.contains("topsecret_val")
+        assert pc.reply_json.contains("[REDACTED]")
+
+        let hc = mem_serve_dispatch_line(
+            hr, mem, host_path, mem_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"setHotCache\",\"params\":{\"scope\":\"project:p1\",\"id\":\"hc1\",\"key\":\"db_url\",\"value\":\"postgres://u:supersecret@db/app\",\"nowMs\":1700000020000}}",
+        )
+        assert !hc.reply_json.contains("supersecret")
+        assert hc.reply_json.contains("[REDACTED]")
+
+        let pn = mem_serve_dispatch_line(
+            hr, mem, host_path, mem_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"promptNote\",\"params\":{\"scopes\":[\"project:p1\"],\"precheckQuery\":\"QuantumShard_Serve1\"}}",
+        )
+        assert pn.reply_json.contains("L0 Hot cache:")
+        assert pn.reply_json.contains("QuantumShard_Serve1")
+        assert !pn.reply_json.contains("supersecret")
+
+        let rt = mem_serve_dispatch_line(
+            hr, mem, host_path, mem_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"readEventText\",\"params\":{\"scopes\":[\"project:p1\"],\"eventId\":1}}",
+        )
+        assert rt.reply_json.contains("QuantumShard_Serve1")
+        assert !rt.reply_json.contains("topsecret_val")
+
+        let rt_deny = mem_serve_dispatch_line(
+            hr, mem, host_path, mem_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"readEventText\",\"params\":{\"scopes\":[\"project:other\"],\"eventId\":1}}",
+        )
+        assert rt_deny.reply_json.contains("\"text\":null")
+
+        let unk = mem_serve_dispatch_line(hr, mem, host_path, mem_path, "{\"jsonrpc\":\"2.0\",\"id\":\"bad\",\"method\":\"nope\"}")
+        assert unk.reply_json.contains("-32601")
+
+        let sd = mem_serve_dispatch_line(hr, mem, host_path, mem_path, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\"}")
+        assert sd.should_shutdown
+        assert sd.reply_json.contains("\"ok\":true")
+
+        assert hr.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")? == 42
+    }
+}
+
+test "memory-serve line resync preserves pipelined requests after invalid UTF-8 and suppresses duplicate errors on chunked oversized lines" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ym-resync")?
+        defer tmp.close_quiet()
+        let host_path = std.path.join(tmp.path(), "host.sqlite")
+        let mem_path = std.path.join(tmp.path(), "memory.sqlite")
+
+        {
+            let hw = SqliteDb.open(host_path, 5000)?
+            defer hw.close_quiet()
+            hw.exec("PRAGMA journal_mode = DELETE; CREATE TABLE project (id TEXT PRIMARY KEY);")?
+        }
+        let hr = SqliteDb.open_readonly(host_path, 5000)?
+        defer hr.close_quiet()
+        assert hr.query_text("PRAGMA journal_mode;")? == "delete"
+        let mem = SqliteDb.open(mem_path, 5000)?
+        defer mem.close_quiet()
+        mem_init_schema(mem)?
+
+        // Case 1: invalid UTF-8 line pipelined with valid status + shutdown in one buffer.
+        let buf1 = std.bytes.Bytes.new()
+        buf1.push_byte(0xFF)
+        buf1.push_byte(0xFE)
+        buf1.push_byte('\n')
+        buf1.push_str("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"status\",\"params\":{}}\n")
+        buf1.push_str("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"shutdown\"}\n")
+
+        let d1 = mem_serve_drain_buffer(hr, mem, host_path, mem_path, mut buf1, false)
+        assert d1.replies.len() == 3
+        assert d1.replies[0].contains("-32700")
+        assert d1.replies[1].contains("\"id\":21") && d1.replies[1].contains("\"hostReadOnly\":true")
+        assert d1.replies[2].contains("\"id\":22") && d1.should_shutdown
+        assert !d1.discard_until_newline
+
+        // Case 2: chunked oversized unterminated line emits exactly ONE -32700 and discards tail until '\n'.
+        let buf2 = std.bytes.Bytes.with_capacity(MEM_SERVE_MAX_LINE_BYTES + 128)
+        for _ in 0..(MEM_SERVE_MAX_LINE_BYTES + 64) {
+            buf2.push_byte('a')
+        }
+        let d2a = mem_serve_drain_buffer(hr, mem, host_path, mem_path, mut buf2, false)
+        assert d2a.replies.len() == 1
+        assert d2a.replies[0].contains("-32700")
+        assert d2a.discard_until_newline
+        assert !d2a.should_shutdown
+
+        // Second chunk finishes the oversized line with '\n' and immediately pipelines a valid status request.
+        buf2.push_str("remaining_oversized_tail\n{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"status\",\"params\":{}}\n")
+        let d2b = mem_serve_drain_buffer(hr, mem, host_path, mem_path, mut buf2, d2a.discard_until_newline)
+        assert d2b.replies.len() == 1
+        assert d2b.replies[0].contains("\"id\":31") && d2b.replies[0].contains("\"hostReadOnly\":true")
+        assert !d2b.discard_until_newline
+    }
+}

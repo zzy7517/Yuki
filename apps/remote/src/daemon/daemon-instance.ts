@@ -216,7 +216,7 @@ export async function listen(
   instance: DaemonInstance,
   server: Server,
 ): Promise<void> {
-  const { at, pidText, isNamedPipe, log, startedAt } = instance;
+  const { at, pidText, isNamedPipe, writeLog, startedAt } = instance;
   // The pid file before the socket can be connected to: a relay reads it once, as it connects,
   // and ends when the process it names is gone; one a dead daemon left names that daemon still.
   await writeFile(at.pidFile, pidText, { mode: 0o600 });
@@ -224,6 +224,10 @@ export async function listen(
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(at.socket, () => {
+        // No other daemon can still own these journals. Run inside the listen callback
+        // before resolving so accepted connections and startup waiters never observe
+        // stale journals left behind by a previous daemon.
+        sweepJournals(at.journal);
         resolve();
       });
     });
@@ -235,13 +239,11 @@ export async function listen(
     }
     throw error;
   }
-  // No other daemon can still own these journals. This runs before an accepted
-  // connection can create the first journal of our generation.
-  sweepJournals(at.journal);
   if (!isNamedPipe) {
     await chmod(at.socket, 0o600).catch(() => {});
   }
-  log("daemon", "listening", {
+  await writeLog("daemon", "listening", {
+    pid: process.pid,
     socket: at.socket,
     pidFile: at.pidFile,
     startupMs: Date.now() - startedAt,

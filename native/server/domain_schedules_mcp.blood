@@ -1,0 +1,1474 @@
+namespace yuki_server
+
+// ============================================================================
+// M-076 Schedule MCP Tools, ScheduleAccess & Agent Policy (`domain_schedules_mcp.blood`)
+// ============================================================================
+//
+// Ports `apps/host/src/schedules/{tools,agent-access,agent-policy}.ts`:
+//   - `list_schedules` & `manage_schedule` registered on `HostMcpServer` (`HostMcpRole.Yuki`)
+//   - `ScheduleAccess`: project-chat / global-leader scope isolation, active code project
+//     & directory resolution (incl. git-mode `project_repo_checkout`), regular agent resolution
+//   - `dsched_check_agent_policy`: transactional 5m min cadence, 50 non-completed /
+//     30 active / 10 per-project caps, duplicate check, and agent creator provenance (PM 044)
+
+pub const DSCHED_AGENT_MIN_INTERVAL_MINUTES: i64 = 5
+pub const DSCHED_AGENT_MAX_NAME_CHARS: u64 = 120
+pub const DSCHED_AGENT_MAX_PROMPT_CHARS: u64 = 32_768
+pub const DSCHED_AGENT_MAX_RUNS_CAP: i64 = 10_000
+pub const DSCHED_AGENT_MAX_NON_COMPLETED_TOTAL: i64 = 50
+pub const DSCHED_AGENT_MAX_ACTIVE_TOTAL: i64 = 30
+pub const DSCHED_AGENT_MAX_ACTIVE_PER_PROJECT: i64 = 10
+
+pub const DSCHED_MCP_TOOLS_INSTRUCTIONS: str =
+    "Recurring automations (`list_schedules`, `manage_schedule`): run a self-contained prompt in an isolated headless session on a 5-field Cron cadence (local or SSH) and deliver results to the user's Inbox. Only create, update, pause, resume, or delete schedules when asked; minimum cadence is 5 minutes. Always report the name, id, project, cron, timezone, and next run time."
+
+/// Configurable agent guardrail caps (defaults: 5m, 10/project, 30 active, 50 non-completed).
+@derive(Copy)
+pub struct DschedPolicyLimits {
+    pub min_interval_minutes: i64
+    pub max_active_per_project: i64
+    pub max_active_total: i64
+    pub max_non_completed_total: i64
+}
+
+pub fn DschedPolicyLimits.defaults() -> DschedPolicyLimits {
+    DschedPolicyLimits {
+        min_interval_minutes: DSCHED_AGENT_MIN_INTERVAL_MINUTES,
+        max_active_per_project: DSCHED_AGENT_MAX_ACTIVE_PER_PROJECT,
+        max_active_total: DSCHED_AGENT_MAX_ACTIVE_TOTAL,
+        max_non_completed_total: DSCHED_AGENT_MAX_NON_COMPLETED_TOTAL,
+    }
+}
+
+/// Agent schedule policy passed into transactional create/update/resume paths (PM 044).
+@derive(Copy)
+pub struct DschedAgentPolicy {
+    pub limits: DschedPolicyLimits
+    pub allow_duplicate: bool
+}
+
+priv struct DschedPolicyCandidate {
+    status: str
+    project_id: str
+    directory_id: str
+    name: str
+    prompt: str
+    cron: str
+}
+
+/// Session identity & scope context for executing schedule MCP tools.
+pub struct DschedMcpContext {
+    pub agent_id: str
+    pub conversation_id: Option<str>
+    pub bound_project_id: Option<str>
+    pub is_general_chat: bool
+    pub led_project_ids: Option<Vec<str>>
+    pub limits: Option<DschedPolicyLimits>
+}
+
+priv struct DschedAccessScope {
+    bound_project_id: Option<str>
+    bound_project_name: str
+    led_project_ids: Option<Vec<str>>
+}
+
+// ============================================================================
+// Agent Schedule Policy (`apps/host/src/schedules/agent-policy.ts`)
+// ============================================================================
+
+priv fn dsched_normalize_cron_ws(raw: str) -> str {
+    let tokens = sched_split_ws(raw)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..tokens.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(tokens[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Enforces agent schedule guardrails inside the active SQLite write transaction (PM 044):
+/// - Minimum cadence (`>= 5m` by default via `sched_min_interval_minutes`)
+/// - Host non-completed cap (`50`), host active cap (`30`), per-project active cap (`10`)
+/// - Duplicate detection on `(projectId, directoryId, normalizedCron)` + (`name` CI or `prompt`)
+/// Returns `.Some(error_message)` on violation, `.None` when allowed.
+priv fn dsched_check_agent_policy(
+    db: SqliteDb,
+    policy: DschedAgentPolicy,
+    cand: DschedPolicyCandidate,
+    previous: Option<DschedRecord>,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let prev_status = match previous { .Some(p) => p.status.clone(), .None => "" }
+    let prev_cron = match previous { .Some(p) => p.cron.clone(), .None => "" }
+    let prev_pid = match previous { .Some(p) => p.project_id.clone(), .None => "" }
+    let prev_id = match previous { .Some(p) => p.id.clone(), .None => "" }
+
+    let newly_active = cand.status == "active" && prev_status != "active"
+    let moved_active = cand.status == "active" && prev_status == "active" && cand.project_id != prev_pid
+    let min_interval = if policy.limits.min_interval_minutes > 0 {
+        policy.limits.min_interval_minutes
+    } else {
+        DSCHED_AGENT_MIN_INTERVAL_MINUTES
+    }
+
+    if previous.is_none() || prev_cron != cand.cron || newly_active {
+        let parsed = match try sched_parse_cron(cand.cron) {
+            .Ok(c) => c,
+            .Err(err) => return .Some(err.format()),
+        }
+        let gap_opt = sched_min_interval_minutes(parsed)
+        let .Some(gap) = gap_opt else {
+            return .Some("Cron '${cand.cron}' never matches any date")
+        }
+        if gap < min_interval {
+            return .Some("Cron '${cand.cron}' fires every $gap min, below the $min_interval-minute minimum for agent-managed schedules.")
+        }
+    }
+
+    if previous.is_some() && !newly_active && !moved_active {
+        return .None
+    }
+
+    let max_total = if policy.limits.max_non_completed_total > 0 { policy.limits.max_non_completed_total } else { DSCHED_AGENT_MAX_NON_COMPLETED_TOTAL }
+    let max_active = if policy.limits.max_active_total > 0 { policy.limits.max_active_total } else { DSCHED_AGENT_MAX_ACTIVE_TOTAL }
+    let max_project = if policy.limits.max_active_per_project > 0 { policy.limits.max_active_per_project } else { DSCHED_AGENT_MAX_ACTIVE_PER_PROJECT }
+
+    // Query all other non-completed schedules on non-deleted projects inside the same transaction.
+    let stmt = db.prepare(
+        "SELECT s.id, s.project_id, s.directory_id, s.name, s.prompt, s.cron, s.status
+         FROM schedule s
+         LEFT JOIN project p ON p.id = s.project_id
+         WHERE s.status != 'completed' AND p.deleted_at IS NULL AND s.id != ?1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, prev_id)?
+    let total_others: i64 = 0
+    let total_active: i64 = 0
+    let proj_active: i64 = 0
+    let dup_hit: Option<(str, str)> = .None
+    let norm_cand_cron = dsched_normalize_cron_ws(cand.cron)
+    let cand_name_low = host_ascii_lower(cand.name.trim())
+    let cand_prompt_trim = cand.prompt.trim()
+    while stmt.step()? is .Row {
+        let oid = stmt.column_text(0)?
+        let opid = stmt.column_text(1)?
+        let odid = stmt.column_text(2)?
+        let oname = stmt.column_text(3)?
+        let oprompt = stmt.column_text(4)?
+        let ocron = stmt.column_text(5)?
+        let ostatus = stmt.column_text(6)?
+        total_others += 1
+        if ostatus == "active" {
+            total_active += 1
+            if opid == cand.project_id {
+                proj_active += 1
+            }
+        }
+        if previous.is_none() && !policy.allow_duplicate && dup_hit.is_none() {
+            if opid == cand.project_id && odid == cand.directory_id && dsched_normalize_cron_ws(ocron) == norm_cand_cron {
+                let same_name = host_ascii_lower(oname.trim()) == cand_name_low
+                let same_prompt = oprompt.trim() == cand_prompt_trim
+                if same_name || same_prompt {
+                    dup_hit = .Some((oid, oname))
+                }
+            }
+        }
+    }
+
+    if (previous.is_none() || prev_status == "completed") && total_others >= max_total {
+        return .Some("Schedule limit reached: max $max_total non-completed schedules on host.")
+    }
+    if newly_active || moved_active {
+        if total_active >= max_active {
+            return .Some("Active schedule limit reached: max $max_active active on host.")
+        }
+        if proj_active >= max_project {
+            let pname = host_sql_query_opt_text_1(db, "SELECT name FROM project WHERE id = ?1 LIMIT 1;", cand.project_id)? ?? cand.project_id.clone()
+            return .Some("Active schedule limit reached for \"$pname\" (max $max_project).")
+        }
+    }
+    if dup_hit is .Some((did, dname)) {
+        let label = if dname.trim().is_empty() { did.clone() } else { dname }
+        return .Some("A non-completed schedule already exists: \"$label\" (id: $did). Use action \"update\" or allow_duplicate: true.")
+    }
+    .None
+}
+
+// ============================================================================
+// ScheduleAccess (`apps/host/src/schedules/agent-access.ts`)
+// ============================================================================
+
+priv struct DschedProjectRow {
+    id: str
+    name: str
+    kind: str
+    archived: bool
+}
+
+priv fn dsched_mcp_get_project(db: SqliteDb, project_id: str) -> Option<DschedProjectRow> needs { SqliteFfi } {
+    let res: Result<Option<DschedProjectRow>, ServerError> = try {
+        let s = db.prepare("SELECT id, name, kind, archived FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        match s.step()? {
+            .Row => .Some(DschedProjectRow {
+                id: s.column_text(0)?,
+                name: s.column_text(1)?,
+                kind: s.column_text(2)?,
+                archived: s.column_i64(3) != 0,
+            }),
+            .Done => .None,
+        }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dsched_mcp_get_scope(db: SqliteDb, ctx: DschedMcpContext) -> Result<DschedAccessScope, str> needs { SqliteFfi } {
+    let led_clone: Option<Vec<str>> = match ctx.led_project_ids {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    if !ctx.is_general_chat {
+        let .Some(bpid) = ctx.bound_project_id else {
+            return .Err("this chat is not bound to an active code project; pass a project from list_projects")
+        }
+        let .Some(proj) = dsched_mcp_get_project(db, bpid) else {
+            return .Err("this chat is not bound to an active code project; pass a project from list_projects")
+        }
+        if proj.kind == "agent_home" {
+            return .Err("this chat is not bound to an active code project; pass a project from list_projects")
+        }
+        if proj.archived {
+            return .Err("project \"${proj.name}\" is archived")
+        }
+        return .Ok(DschedAccessScope {
+            bound_project_id: .Some(proj.id),
+            bound_project_name: proj.name,
+            led_project_ids: led_clone,
+        })
+    }
+    .Ok(DschedAccessScope {
+        bound_project_id: .None,
+        bound_project_name: "",
+        led_project_ids: led_clone,
+    })
+}
+
+priv fn dsched_mcp_in_scope(db: SqliteDb, rec: DschedRecord, scope: DschedAccessScope) -> bool needs { SqliteFfi } {
+    let .Some(p) = dsched_mcp_get_project(db, rec.project_id) else { return false }
+    if p.kind == "agent_home" || p.archived { return false }
+    if scope.bound_project_id is .Some(bpid) {
+        return rec.project_id == bpid
+    }
+    if scope.led_project_ids is .Some(led) {
+        return host_vec_contains_str(led, rec.project_id)
+    }
+    true
+}
+
+priv fn dsched_mcp_require_schedule(
+    db: SqliteDb,
+    ctx: DschedMcpContext,
+    raw_id: str,
+) -> Result<DschedRecord, str> needs { SqliteFfi } {
+    let scope = dsched_mcp_get_scope(db, ctx)?
+    let trimmed = raw_id.trim()
+    if trimmed.is_empty() { return .Err("id is required") }
+    let rec_opt = match try dsched_get_visible(db, trimmed) { .Ok(v) => v, .Err(e) => return .Err(e.format()) }
+    let .Some(rec) = rec_opt else { return .Err("Schedule '$trimmed' not found") }
+    let .Some(p) = dsched_mcp_get_project(db, rec.project_id) else {
+        return .Err("Schedule '$trimmed' not found")
+    }
+    if p.kind == "agent_home" { return .Err("Schedule '$trimmed' not found") }
+    if p.archived { return .Err("Project \"${p.name}\" is archived") }
+    if scope.bound_project_id is .Some(bpid) && rec.project_id != bpid {
+        return .Err("In this project chat you can only manage schedules for \"${scope.bound_project_name}\", not \"${p.name}\".")
+    }
+    if scope.led_project_ids is .Some(led) && !host_vec_contains_str(led, rec.project_id) {
+        return .Err("Outside the active code projects you manage in this turn")
+    }
+    .Ok(rec)
+}
+
+priv fn dsched_mcp_resolve_project(
+    db: SqliteDb,
+    asked: Option<str>,
+    scope: DschedAccessScope,
+) -> Result<DschedProjectRow, str> needs { SqliteFfi } {
+    let wanted = match asked { .Some(s) => s.trim(), .None => "" }
+    if wanted.is_empty() {
+        if scope.bound_project_id is .Some(bpid) {
+            if dsched_mcp_get_project(db, bpid) is .Some(p) { return .Ok(p) }
+        }
+        return .Err("this chat is not bound to a project; call list_projects and pass `project`.")
+    }
+    // Lookup by exact ID first, then case-insensitive name across active code projects.
+    let found: Option<DschedProjectRow> = match dsched_mcp_get_project(db, wanted) {
+        .Some(p) if p.kind != "agent_home" && !p.archived => .Some(p),
+        _ => .None,
+    }
+    if found.is_none() {
+        let lower = host_ascii_lower(wanted)
+        let matches: Vec<DschedProjectRow> = []
+        let qres: Result<(), ServerError> = try {
+            let s = db.prepare(
+                "SELECT id, name, kind, archived FROM project WHERE deleted_at IS NULL AND archived = 0 AND kind != 'agent_home';",
+            )?
+            defer s.finalize_quiet()
+            while s.step()? is .Row {
+                let row = DschedProjectRow {
+                    id: s.column_text(0)?,
+                    name: s.column_text(1)?,
+                    kind: s.column_text(2)?,
+                    archived: s.column_i64(3) != 0,
+                }
+                if host_ascii_lower(row.name) == lower { matches.push(row) }
+            }
+        }
+        if qres is .Err(e) { return .Err(e.format()) }
+        if matches.len() > 1u64 {
+            return .Err("Project \"$wanted\" is ambiguous; pass its id.")
+        }
+        if matches.len() == 1u64 {
+            found = .Some(matches[0].clone())
+        }
+    }
+    let .Some(resolved) = found else {
+        return .Err("No active code project matches \"$wanted\"; call list_projects.")
+    }
+    if scope.bound_project_id is .Some(bpid) && resolved.id != bpid {
+        return .Err("In this project chat you can only manage schedules for \"${scope.bound_project_name}\", not \"${resolved.name}\".")
+    }
+    if scope.led_project_ids is .Some(led) && !host_vec_contains_str(led, resolved.id) {
+        return .Err("Outside the active code projects you manage in this turn")
+    }
+    .Ok(resolved)
+}
+
+priv fn dsched_mcp_resolve_directory(
+    db: SqliteDb,
+    proj: DschedProjectRow,
+    asked: Option<str>,
+) -> Result<(str, str, str), str> needs { SqliteFfi } {
+    let dirs: Vec<(str, str, str)> = []
+    let qres: Result<(), ServerError> = try {
+        let s1 = db.prepare(
+            "SELECT d.id, d.machine_id, d.path FROM project_directory pd
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE pd.project_id = ?1 ORDER BY pd.position ASC, d.created_at ASC;",
+        )?
+        defer s1.finalize_quiet()
+        s1.bind_text(1, proj.id)?
+        while s1.step()? is .Row {
+            dirs.push((s1.column_text(0)?, s1.column_text(1)?, s1.column_text(2)?))
+        }
+        let s2 = db.prepare(
+            "SELECT d.id, d.machine_id, d.path FROM project_repo pr
+             JOIN project_repo_checkout pc ON pc.repo_id = pr.id
+             JOIN directory d ON d.id = pc.directory_id
+             WHERE pr.project_id = ?1 ORDER BY pr.position ASC, pc.created_at ASC;",
+        )?
+        defer s2.finalize_quiet()
+        s2.bind_text(1, proj.id)?
+        while s2.step()? is .Row {
+            let did = s2.column_text(0)?
+            let seen = for i in 0..dirs.len() {
+                let (eid, _, _) = dirs[i]
+                if eid == did { break true }
+            } else { false }
+            if !seen {
+                dirs.push((did, s2.column_text(1)?, s2.column_text(2)?))
+            }
+        }
+    }
+    if qres is .Err(e) { return .Err(e.format()) }
+    if dirs.is_empty() {
+        return .Err("Project \"${proj.name}\" has no bound working directory")
+    }
+    let wanted = match asked { .Some(s) => s.trim(), .None => "" }
+    if !wanted.is_empty() {
+        for i in 0..dirs.len() {
+            let (did, mid, path) = dirs[i]
+            if did == wanted || path == wanted {
+                return .Ok((did.clone(), mid.clone(), path.clone()))
+            }
+        }
+        return .Err("Directory \"$wanted\" not in \"${proj.name}\".")
+    }
+    let (did0, mid0, path0) = dirs[0]
+    .Ok((did0.clone(), mid0.clone(), path0.clone()))
+}
+
+priv fn dsched_mcp_resolve_agent(
+    db: SqliteDb,
+    asked: str,
+    target_machine_id: str,
+) -> Result<str, str> needs { SqliteFfi } {
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(e) => return .Err(e.format()),
+    }
+    let wanted = asked.trim()
+    let lower = host_ascii_lower(wanted)
+    let exact: Option<(str, str, str)> = .None
+    let name_hits: Vec<(str, str, str)> = []
+    let qres: Result<(), ServerError> = try {
+        let s = db.prepare(
+            "SELECT id, name, machine_id FROM agent WHERE deleted_at IS NULL AND system_role IS NULL;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let aid = s.column_text(0)?
+            let aname = s.column_text(1)?
+            let amid = s.column_text_opt(2)? ?? primary_id.clone()
+            if aid == wanted {
+                exact = .Some((aid, aname, amid))
+                break
+            }
+            if host_ascii_lower(aname) == lower {
+                name_hits.push((aid, aname, amid))
+            }
+        }
+    }
+    if qres is .Err(e) { return .Err(e.format()) }
+    let chosen: (str, str, str) = match exact {
+        .Some(v) => v,
+        .None => {
+            if name_hits.len() > 1u64 {
+                return .Err("Agent \"$wanted\" is ambiguous; pass its id.")
+            }
+            if name_hits.is_empty() {
+                return .Err("No regular agent matches \"$wanted\"; call list_agents.")
+            }
+            name_hits[0].clone()
+        },
+    }
+    let (aid, aname, amid) = chosen
+    if !sched_same_machine(amid, target_machine_id, primary_id) {
+        return .Err("Agent \"$aname\" runs on machine '$amid', not '$target_machine_id'.")
+    }
+    .Ok(aid)
+}
+
+// ============================================================================
+// Formatting Helpers for `list_schedules` / `manage_schedule`
+// ============================================================================
+
+priv fn dsched_mcp_machine_name(db: SqliteDb, machine_id: str) -> str needs { SqliteFfi } {
+    if (try host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE id = ?1 LIMIT 1;", machine_id)) is .Ok(.Some(n)) && !n.trim().is_empty() {
+        return n.trim()
+    }
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(v) => v, .Err(_) => "primary" }
+    if sched_is_primary_machine(machine_id, primary_id) {
+        if (try host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE kind = ?1 LIMIT 1;", "primary")) is .Ok(.Some(n)) && !n.trim().is_empty() {
+            return n.trim()
+        }
+    }
+    machine_id.clone()
+}
+
+priv fn dsched_mcp_project_name(db: SqliteDb, project_id: str) -> str needs { SqliteFfi } {
+    match try host_sql_query_opt_text_1(db, "SELECT name FROM project WHERE id = ?1 LIMIT 1;", project_id) {
+        .Ok(.Some(n)) if !n.trim().is_empty() => n.trim(),
+        _ => project_id.clone(),
+    }
+}
+
+priv fn dsched_mcp_agent_label(db: SqliteDb, rec: DschedRecord) -> str needs { SqliteFfi } {
+    if rec.agent_id is .Some(aid) {
+        let res: Result<Option<(str, str)>, ServerError> = try {
+            let s = db.prepare("SELECT name, runtime FROM agent WHERE id = ?1 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, aid)?
+            match s.step()? {
+                .Row => .Some((s.column_text(0)?, s.column_text(1)?)),
+                .Done => .None,
+            }
+        }
+        if res is .Ok(.Some((aname, art))) {
+            return "$aname ($art)"
+        }
+    }
+    match rec.runtime_id {
+        .Some(r) => r.clone(),
+        .None => "default",
+    }
+}
+
+priv fn dsched_mcp_creator_label(db: SqliteDb, rec: DschedRecord) -> str needs { SqliteFfi } {
+    if rec.created_by_kind != "agent" { return "user" }
+    if rec.created_by_agent_id is .Some(cid) {
+        if (try host_sql_query_opt_text_1(db, "SELECT name FROM agent WHERE id = ?1 LIMIT 1;", cid)) is .Ok(.Some(n)) && !n.trim().is_empty() {
+            return "agent:${n.trim()}"
+        }
+    }
+    "agent"
+}
+
+priv fn dsched_mcp_format_summary(
+    db: SqliteDb,
+    rec: DschedRecord,
+    now_ms: i64,
+    preview_count: i64,
+) -> str needs { SqliteFfi, std.sys.Fs } {
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(v) => v, .Err(_) => "primary" }
+    let is_remote = !sched_is_primary_machine(rec.machine_id, primary_id)
+    let mname = dsched_mcp_machine_name(db, rec.machine_id)
+    let host_label = if is_remote {
+        let sync_txt = if rec.remote_synced_at.is_some() { "synced" } else { "pending SSH sync" }
+        "$mname ($sync_txt)"
+    } else {
+        mname
+    }
+    let cwd = dsched_resolve_cwd(db, rec.project_id, rec.directory_id)
+    let run_count = match try dsched_count_completed_runs(db, rec.id) { .Ok(c) => c, .Err(_) => 0i64 }
+    let max_label = match rec.max_runs { .Some(m) => "$m", .None => "∞" }
+    let display_name = if rec.name.trim().is_empty() { "(unnamed)" } else { rec.name.trim() }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("Schedule: $display_name (id: ${rec.id}) [${rec.status}]\n")
+    out.push_str("Created by: ${dsched_mcp_creator_label(db, rec)} | Project: ${dsched_mcp_project_name(db, rec.project_id)} ($cwd) on $host_label\n")
+    out.push_str("Executor: ${dsched_mcp_agent_label(db, rec)}")
+    if rec.model is .Some(m) && !m.is_empty() { out.push_str(" | Model: $m") }
+    if rec.thinking_level is .Some(tl) && !tl.is_empty() { out.push_str(" | Thinking: $tl") }
+    out.push_str("\nCadence: ${rec.cron} (${rec.timezone}) | Isolation: ${rec.isolation} | Runs: $run_count/$max_label")
+    if rec.status == "active" && preview_count > 0 {
+        if (try sched_parse_cron(rec.cron)) is .Ok(cron) {
+            if (try sched_preview_next_runs_zoned(cron, now_ms, rec.timezone, preview_count)) is .Ok(nexts) && !nexts.is_empty() {
+                out.push_str("\nUpcoming runs: ")
+                for i in 0..nexts.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_str(sched_format_iso_utc(nexts[i]))
+                }
+            }
+        }
+    }
+    if rec.last_error is .Some(le) && !le.is_empty() {
+        out.push_str("\nLast error: $le")
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// HostMcpServer Registration & Dispatch (`list_schedules`, `manage_schedule`)
+// ============================================================================
+
+/// Registers `list_schedules` and `manage_schedule` on `HostMcpServer` under `HostMcpRole.Yuki`.
+pub fn domain_schedules_register_mcp_tools(
+    mut srv: HostMcpServer,
+) fails { ServerError } {
+    srv.register_tool(HostMcpTool {
+        name: "list_schedules",
+        role: .Yuki,
+        description: .Some("List recurring schedules in scope, or pass `id` to inspect one (full prompt, next 5 runs, recent runs)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"paused\",\"completed\"]},\"query\":{\"type\":\"string\"},\"include_completed\":{\"type\":\"boolean\"},\"runs_limit\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "manage_schedule",
+        role: .Yuki,
+        description: .Some("Create, update, pause, resume, or delete a recurring schedule on Yuki's unified local/SSH scheduler (>= 5m cadence). Only call when the user asks."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"create\",\"update\",\"pause\",\"resume\",\"delete\"]},\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"cron\":{\"type\":\"string\"},\"timezone\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"agent\":{\"type\":[\"string\",\"null\"]},\"runtime\":{\"type\":[\"string\",\"null\"]},\"model\":{\"type\":[\"string\",\"null\"]},\"thinking_level\":{\"type\":[\"string\",\"null\"]},\"isolation\":{\"type\":\"string\",\"enum\":[\"local\",\"worktree\"]},\"archive_on_finish\":{\"type\":\"boolean\"},\"max_runs\":{\"type\":[\"integer\",\"null\"]},\"paused\":{\"type\":\"boolean\"},\"allow_duplicate\":{\"type\":\"boolean\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":false,\"idempotentHint\":false}"),
+        mutating: true,
+        static_response: .None,
+    })?
+}
+
+priv fn dsched_mcp_bounded_text(raw: str, label: str, max_chars: u64) -> Result<str, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("$label is required") }
+    if s.len() > max_chars { return .Err("$label must be at most $max_chars characters") }
+    .Ok(s)
+}
+
+priv fn dsched_mcp_opt_binding(doc: std.json.Cursor, key: str) -> Result<Option<Option<str>>, str> {
+    match host_json_opt_nullable_str(doc, key) {
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(.None)) => .Ok(.Some(.None)),
+        .Ok(.Some(.Some(s))) => {
+            let t = s.trim()
+            if t.is_empty() { .Ok(.Some(.None)) } else { .Ok(.Some(.Some(t))) }
+        },
+        .Err(m) => .Err(m),
+    }
+}
+
+priv fn dsched_mcp_opt_max_runs(doc: std.json.Cursor) -> Result<Option<Option<i64>>, str> {
+    match host_json_opt_nullable_i64(doc, "max_runs") {
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(.None)) => .Ok(.Some(.None)),
+        .Ok(.Some(.Some(v))) if v >= 1 && v <= DSCHED_AGENT_MAX_RUNS_CAP => .Ok(.Some(.Some(v))),
+        _ => .Err("max_runs must be an integer 1..$DSCHED_AGENT_MAX_RUNS_CAP, or null"),
+    }
+}
+
+priv fn dsched_mcp_handle_list(
+    db: SqliteDb,
+    ctx: DschedMcpContext,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id_in = match host_json_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) => s.trim(),
+        .Ok(.None) => "",
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    if !id_in.is_empty() {
+        let rec = match dsched_mcp_require_schedule(db, ctx, id_in) {
+            .Ok(r) => r,
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let runs_limit = match host_json_opt_i64_checked(doc, "runs_limit") {
+            .Ok(.Some(v)) if v >= 1 && v <= 20 => v,
+            .Ok(.None) => 5i64,
+            _ => return HostMcpToolCallResult.err_text("runs_limit must be 1..20"),
+        }
+        let runs = match try dsched_list_runs(db, rec.id, runs_limit) {
+            .Ok(v) => v,
+            .Err(e) => return HostMcpToolCallResult.err_text(e.format()),
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str(dsched_mcp_format_summary(db, rec, now_ms, 5))
+        out.push_str("\n\nPrompt:\n")
+        out.push_str(rec.prompt)
+        out.push_str("\n\n")
+        if runs.is_empty() {
+            out.push_str("Recent runs: none.")
+        } else {
+            out.push_str("Recent runs (${runs.len()}):")
+            for i in 0..runs.len() {
+                let r = runs[i]
+                let st = dsched_wire_run_status(r.status)
+                let iso = sched_format_iso_utc(r.started_at)
+                let snippet = match r.error {
+                    .Some(e) if !e.is_empty() => "error: ${dsched_summarize_detail(.Some(e.clone()), e.clone())}",
+                    _ => dsched_summarize_detail(r.output, "(no output)"),
+                }
+                out.push_str("\n  - [$st, ${r.trigger}] $iso — $snippet")
+            }
+        }
+        return HostMcpToolCallResult.ok_text(out.into_str_lossy())
+    }
+
+    let scope = match dsched_mcp_get_scope(db, ctx) {
+        .Ok(s) => s,
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    let proj_filter: Option<str> = match host_json_opt_str_checked(doc, "project") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => match dsched_mcp_resolve_project(db, .Some(s), scope) {
+            .Ok(p) => .Some(p.id),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        },
+        .Ok(_) => .None,
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    let status_filter = match host_json_opt_str_checked(doc, "status") {
+        .Ok(.Some(s)) => s.trim(),
+        .Ok(.None) => "",
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    let include_completed = match host_json_opt_bool_checked(doc, "include_completed") {
+        .Ok(.Some(true)) => true,
+        .Ok(_) => status_filter == "completed",
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    let query_low = match host_json_opt_str_checked(doc, "query") {
+        .Ok(.Some(s)) => host_ascii_lower(s.trim()),
+        .Ok(.None) => "",
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+
+    let rows: Vec<DschedRecord> = []
+    let qres: Result<(), ServerError> = try {
+        let s = db.prepare(
+            "SELECT s.id, s.name, s.prompt, s.project_id, s.directory_id, s.machine_id, s.agent_id,
+                    s.runtime_id, s.model, s.thinking_level, s.cron, s.timezone, s.isolation,
+                    s.archive_on_finish, s.max_runs, s.status, s.next_run_at, s.last_run_at,
+                    s.paused_at, s.last_error, s.remote_synced_at, s.created_by_kind,
+                    s.created_by_agent_id, s.created_by_conversation_id, s.created_at, s.updated_at
+             FROM schedule s LEFT JOIN project p ON p.id = s.project_id
+             WHERE p.deleted_at IS NULL ORDER BY s.created_at DESC, s.rowid DESC;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let rec = dsched_read_record(s)?
+            if !dsched_mcp_in_scope(db, rec, scope) { continue }
+            if proj_filter is .Some(pf) && rec.project_id != pf { continue }
+            if !include_completed && rec.status == "completed" { continue }
+            if !status_filter.is_empty() && rec.status != status_filter { continue }
+            if !query_low.is_empty() {
+                if !host_ascii_lower(rec.name).contains(query_low) && !host_ascii_lower(rec.prompt).contains(query_low) {
+                    continue
+                }
+            }
+            rows.push(rec)
+        }
+    }
+    if qres is .Err(e) { return HostMcpToolCallResult.err_text(e.format()) }
+    if rows.is_empty() {
+        return HostMcpToolCallResult.ok_text("No matching schedules found.")
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + rows.len() * 128)
+    let plural = if rows.len() == 1u64 { "" } else { "s" }
+    out.push_str("${rows.len()} schedule$plural:")
+    for i in 0..rows.len() {
+        let s = rows[i]
+        let nm = if s.name.trim().is_empty() { "(unnamed)" } else { s.name.trim() }
+        let pclip = dsched_summarize_detail(.Some(s.prompt.clone()), "")
+        out.push_str("\n- $nm (id: ${s.id}) [${s.status}] — ${dsched_mcp_project_name(db, s.project_id)}, ${dsched_mcp_agent_label(db, s)}, ${s.cron} (${s.timezone}), by: ${dsched_mcp_creator_label(db, s)} — \"$pclip\"")
+    }
+    HostMcpToolCallResult.ok_text(out.into_str_lossy())
+}
+
+priv fn dsched_mcp_handle_manage(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DschedMcpContext,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let action = match host_json_opt_str_checked(doc, "action") {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return HostMcpToolCallResult.err_text("action must be create, update, pause, resume, delete"),
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    let limits = ctx.limits ?? DschedPolicyLimits.defaults()
+
+    if action == "pause" || action == "resume" || action == "delete" {
+        let raw_id = match host_json_opt_str_checked(doc, "id") {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => "",
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let cur = match dsched_mcp_require_schedule(db, ctx, raw_id) {
+            .Ok(r) => r,
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let id_payload = "{\"id\":${std.json.encode<str>(cur.id)}}"
+        let id_bytes = host_str_bytes(id_payload)
+        let id_cur = std.json.Cursor.new(id_bytes.view_of())
+        let id_doc = match host_json_parse_object(mut id_cur) {
+            .Ok(d) => d,
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        if action == "pause" {
+            return match dsched_handle_pause(db, mut rt, id_doc, now_ms) {
+                .Ok { .. } => {
+                    let fresh: Option<DschedRecord> = match try dsched_get(db, cur.id) { .Ok(v) => v, .Err(_) => .Some(cur) }
+                    let txt = match fresh { .Some(r) => dsched_mcp_format_summary(db, r, now_ms, 3), .None => "" }
+                    HostMcpToolCallResult.ok_text("Paused schedule.\n\n$txt")
+                },
+                .Err { message, .. } => HostMcpToolCallResult.err_text(message),
+            }
+        }
+        if action == "resume" {
+            let pol = DschedAgentPolicy { limits, allow_duplicate: true }
+            return match dsched_handle_resume_policy(db, rt, id_doc, .Some(pol), now_ms) {
+                .Ok { .. } => {
+                    let fresh: Option<DschedRecord> = match try dsched_get(db, cur.id) { .Ok(v) => v, .Err(_) => .Some(cur) }
+                    let txt = match fresh { .Some(r) => dsched_mcp_format_summary(db, r, now_ms, 3), .None => "" }
+                    HostMcpToolCallResult.ok_text("Resumed schedule.\n\n$txt")
+                },
+                .Err { message, .. } => HostMcpToolCallResult.err_text(message),
+            }
+        }
+        return match dsched_handle_delete(db, mut rt, id_doc, now_ms) {
+            .Ok { result_json, .. } => {
+                if result_json.contains("\"deleted\":true") {
+                    let nm = if cur.name.trim().is_empty() { cur.id.clone() } else { cur.name.trim() }
+                    HostMcpToolCallResult.ok_text("Deleted schedule \"$nm\" (id: ${cur.id}).")
+                } else {
+                    HostMcpToolCallResult.err_text("Schedule '${cur.id}' was already deleted.")
+                }
+            },
+            .Err { message, .. } => HostMcpToolCallResult.err_text(message),
+        }
+    }
+
+    let agent_bind = match dsched_mcp_opt_binding(doc, "agent") { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+    let rt_bind = match dsched_mcp_opt_binding(doc, "runtime") { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+    let has_agent_txt = match agent_bind { .Some(.Some(_)) => true, _ => false }
+    let has_rt_txt = match rt_bind { .Some(.Some(_)) => true, _ => false }
+    if has_agent_txt && has_rt_txt {
+        return HostMcpToolCallResult.err_text("Pass either `agent` or `runtime`, not both.")
+    }
+
+    if action == "create" {
+        let scope = match dsched_mcp_get_scope(db, ctx) { .Ok(s) => s, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let name = match host_json_opt_str_checked(doc, "name") {
+            .Ok(.Some(s)) => match dsched_mcp_bounded_text(s, "name", DSCHED_AGENT_MAX_NAME_CHARS) { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) },
+            .Ok(.None) => return HostMcpToolCallResult.err_text("name is required"),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let prompt = match host_json_opt_str_checked(doc, "prompt") {
+            .Ok(.Some(s)) => match dsched_mcp_bounded_text(s, "prompt", DSCHED_AGENT_MAX_PROMPT_CHARS) { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) },
+            .Ok(.None) => return HostMcpToolCallResult.err_text("prompt is required"),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let cron = match host_json_opt_str_checked(doc, "cron") {
+            .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+            .Ok(_) => return HostMcpToolCallResult.err_text("cron is required"),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let tz = match host_json_opt_str_checked(doc, "timezone") {
+            .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+            .Ok(_) => "UTC",
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let proj_arg = match host_json_opt_str_checked(doc, "project") { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let dir_arg = match host_json_opt_str_checked(doc, "directory") { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let proj = match dsched_mcp_resolve_project(db, proj_arg, scope) { .Ok(p) => p, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let (dir_id, dir_mid, _) = match dsched_mcp_resolve_directory(db, proj, dir_arg) { .Ok(d) => d, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+
+        let resolved_agent_id: Option<str> = match agent_bind {
+            .Some(.Some(a_name)) => match dsched_mcp_resolve_agent(db, a_name, dir_mid) {
+                .Ok(aid) => .Some(aid),
+                .Err(m) => return HostMcpToolCallResult.err_text(m),
+            },
+            _ => {
+                if !has_rt_txt && !ctx.agent_id.is_empty() {
+                    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(v) => v, .Err(_) => "primary" }
+                    let self_ok = match try db.prepare("SELECT machine_id, system_role, deleted_at FROM agent WHERE id = ?1 LIMIT 1;") {
+                        .Ok(st) => {
+                            defer st.finalize_quiet()
+                            if (try st.bind_text(1, ctx.agent_id)) is .Ok(_) && (try st.step()) is .Ok(.Row) {
+                                let mid: Option<str> = match try st.column_text_opt(0) { .Ok(v) => v, .Err(_) => .None }
+                                let sr: Option<str> = match try st.column_text_opt(1) { .Ok(v) => v, .Err(_) => .None }
+                                let del: Option<i64> = match try st.column_i64_opt(2) { .Ok(v) => v, .Err(_) => .None }
+                                del.is_none() && sr.is_none() && sched_same_machine(mid ?? primary_id, dir_mid, primary_id)
+                            } else { false }
+                        },
+                        .Err(_) => false,
+                    }
+                    if self_ok { .Some(ctx.agent_id.clone()) } else { .None }
+                } else {
+                    .None
+                }
+            },
+        }
+        let resolved_rt: Option<str> = match rt_bind { .Some(v) => v, .None => .None }
+        let model_opt: Option<str> = match dsched_mcp_opt_binding(doc, "model") { .Ok(.Some(v)) => v, .Ok(.None) => .None, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let think_opt: Option<str> = match dsched_mcp_opt_binding(doc, "thinking_level") { .Ok(.Some(v)) => v, .Ok(.None) => .None, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let iso = match dsched_parse_isolation(doc) { .Ok(.Some(v)) => v, .Ok(.None) => "local", .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let arch = match host_json_opt_bool_checked(doc, "archive_on_finish") { .Ok(v) => v ?? true, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let max_runs: Option<i64> = match dsched_mcp_opt_max_runs(doc) { .Ok(.Some(v)) => v, .Ok(.None) => .None, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let paused = match host_json_opt_bool_checked(doc, "paused") { .Ok(.Some(true)) => true, .Ok(_) => false, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let allow_dup = match host_json_opt_bool_checked(doc, "allow_duplicate") { .Ok(.Some(true)) => true, .Ok(_) => false, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_str("name", name)
+        w.field_str("prompt", prompt)
+        w.field_str("projectId", proj.id)
+        w.field_str("directoryId", dir_id)
+        host_json_write_opt_str(mut w, "agentId", resolved_agent_id)
+        host_json_write_opt_str(mut w, "runtimeId", resolved_rt)
+        host_json_write_opt_str(mut w, "model", model_opt)
+        host_json_write_opt_str(mut w, "thinkingLevel", think_opt)
+        w.field_str("cron", cron)
+        w.field_str("timezone", tz)
+        w.field_str("isolation", iso)
+        w.field_bool("archiveOnFinish", arch)
+        host_json_write_opt_i64(mut w, "maxRuns", max_runs)
+        w.end_object()
+        let cbytes = host_str_bytes(w.finish())
+        let ccur = std.json.Cursor.new(cbytes.view_of())
+        let cdoc = match host_json_parse_object(mut ccur) { .Ok(d) => d, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let meta = DschedCreateMeta {
+            initial_status: if paused { "paused" } else { "active" },
+            created_by_kind: "agent",
+            created_by_agent_id: if ctx.agent_id.is_empty() { .None } else { .Some(ctx.agent_id.clone()) },
+            created_by_conversation_id: dsched_clone_opt_str(ctx.conversation_id),
+            policy: .Some(DschedAgentPolicy { limits, allow_duplicate: allow_dup }),
+        }
+        return match dsched_handle_create_meta(db, rt, cdoc, meta, now_ms) {
+            .Ok { result_json, .. } => {
+                let created_id = match host_json_with_object(result_json, { rdoc =>
+                    match acp_json_opt_field(rdoc, "schedule") {
+                        .Some(sc) => acp_json_opt_str(sc, "id") ?? "",
+                        .None => "",
+                    }
+                }) {
+                    .Ok(s) => s,
+                    .Err(_) => "",
+                }
+                let created_rec: Option<DschedRecord> = match try dsched_get(db, created_id) { .Ok(v) => v, .Err(_) => .None }
+                let summary = match created_rec {
+                    .Some(rec) => dsched_mcp_format_summary(db, rec, now_ms, 3),
+                    .None => result_json,
+                }
+                HostMcpToolCallResult.ok_text("Created schedule.\n\n$summary")
+            },
+            .Err { message, .. } => HostMcpToolCallResult.err_text(message),
+        }
+    }
+
+    if action == "update" {
+        let raw_id = match host_json_opt_str_checked(doc, "id") { .Ok(.Some(s)) => s, .Ok(.None) => "", .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let cur = match dsched_mcp_require_schedule(db, ctx, raw_id) { .Ok(r) => r, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let scope = match dsched_mcp_get_scope(db, ctx) { .Ok(s) => s, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_str("id", cur.id)
+        let field_count: u64 = 0u64
+
+        match host_json_opt_str_checked(doc, "name") {
+            .Ok(.Some(s)) => match dsched_mcp_bounded_text(s, "name", DSCHED_AGENT_MAX_NAME_CHARS) {
+                .Ok(v) => { w.field_str("name", v); field_count += 1u64 },
+                .Err(m) => return HostMcpToolCallResult.err_text(m),
+            },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        match host_json_opt_str_checked(doc, "prompt") {
+            .Ok(.Some(s)) => match dsched_mcp_bounded_text(s, "prompt", DSCHED_AGENT_MAX_PROMPT_CHARS) {
+                .Ok(v) => { w.field_str("prompt", v); field_count += 1u64 },
+                .Err(m) => return HostMcpToolCallResult.err_text(m),
+            },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        let target_mid = cur.machine_id.clone()
+        let p_arg = match host_json_opt_str_checked(doc, "project") { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let d_arg = match host_json_opt_str_checked(doc, "directory") { .Ok(v) => v, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        if p_arg.is_some() || d_arg.is_some() {
+            let proj = match p_arg {
+                .Some(ps) => match dsched_mcp_resolve_project(db, .Some(ps), scope) { .Ok(p) => p, .Err(m) => return HostMcpToolCallResult.err_text(m) },
+                .None => match dsched_mcp_get_project(db, cur.project_id) { .Some(p) => p, .None => return HostMcpToolCallResult.err_text("Project '${cur.project_id}' not found") },
+            }
+            let pref_dir: Option<str> = match d_arg {
+                .Some(ds) => .Some(ds),
+                .None => if proj.id == cur.project_id { .Some(cur.directory_id.clone()) } else { .None },
+            }
+            let (did, mid, _) = match dsched_mcp_resolve_directory(db, proj, pref_dir) { .Ok(d) => d, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+            w.field_str("projectId", proj.id)
+            w.field_str("directoryId", did)
+            target_mid = mid
+            field_count += 1u64
+        }
+        match host_json_opt_str_checked(doc, "cron") {
+            .Ok(.Some(s)) => { w.field_str("cron", s.trim()); field_count += 1u64 },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        match host_json_opt_str_checked(doc, "timezone") {
+            .Ok(.Some(s)) => { w.field_str("timezone", s.trim()); field_count += 1u64 },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        if agent_bind is .Some(a_opt) {
+            match a_opt {
+                .Some(a_name) => match dsched_mcp_resolve_agent(db, a_name, target_mid) {
+                    .Ok(aid) => {
+                        w.field_str("agentId", aid)
+                        if rt_bind.is_none() { w.field_null("runtimeId") }
+                    },
+                    .Err(m) => return HostMcpToolCallResult.err_text(m),
+                },
+                .None => w.field_null("agentId"),
+            }
+            field_count += 1u64
+        }
+        if rt_bind is .Some(r_opt) {
+            host_json_write_opt_str(mut w, "runtimeId", r_opt)
+            if r_opt.is_some() && agent_bind.is_none() { w.field_null("agentId") }
+            field_count += 1u64
+        }
+        match dsched_mcp_opt_binding(doc, "model") {
+            .Ok(.Some(v)) => { host_json_write_opt_str(mut w, "model", v); field_count += 1u64 },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        match dsched_mcp_opt_binding(doc, "thinking_level") {
+            .Ok(.Some(v)) => { host_json_write_opt_str(mut w, "thinkingLevel", v); field_count += 1u64 },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        match dsched_parse_isolation(doc) {
+            .Ok(.Some(v)) => { w.field_str("isolation", v); field_count += 1u64 },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        match host_json_opt_bool_checked(doc, "archive_on_finish") {
+            .Ok(.Some(v)) => { w.field_bool("archiveOnFinish", v); field_count += 1u64 },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        match dsched_mcp_opt_max_runs(doc) {
+            .Ok(.Some(v)) => { host_json_write_opt_i64(mut w, "maxRuns", v); field_count += 1u64 },
+            .Ok(.None) => (),
+            .Err(m) => return HostMcpToolCallResult.err_text(m),
+        }
+        if field_count == 0u64 {
+            return HostMcpToolCallResult.err_text("Pass at least one field to update.")
+        }
+        w.end_object()
+        let ubytes = host_str_bytes(w.finish())
+        let ucur = std.json.Cursor.new(ubytes.view_of())
+        let udoc = match host_json_parse_object(mut ucur) { .Ok(d) => d, .Err(m) => return HostMcpToolCallResult.err_text(m) }
+        let pol = DschedAgentPolicy { limits, allow_duplicate: true }
+        return match dsched_handle_update_policy(db, mut rt, udoc, .Some(pol), now_ms) {
+            .Ok { .. } => {
+                let fresh: Option<DschedRecord> = match try dsched_get(db, cur.id) { .Ok(v) => v, .Err(_) => .Some(cur) }
+                let txt = match fresh { .Some(r) => dsched_mcp_format_summary(db, r, now_ms, 3), .None => "" }
+                HostMcpToolCallResult.ok_text("Updated schedule.\n\n$txt")
+            },
+            .Err { message, .. } => HostMcpToolCallResult.err_text(message),
+        }
+    }
+
+    HostMcpToolCallResult.err_text("action must be create, update, pause, resume, delete")
+}
+
+/// Dispatches `list_schedules` or `manage_schedule` MCP tool calls for a `HostMcpServer` session.
+/// Returns `.None` for unrelated tool names.
+pub fn domain_schedules_mcp_call(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DschedMcpContext,
+    tool_name: str,
+    args_json: str,
+    now_ms: i64,
+) -> Option<HostMcpToolCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name != "list_schedules" && tool_name != "manage_schedule" {
+        return .None
+    }
+    let bytes = host_str_bytes(if args_json.is_empty() { "{}" } else { args_json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(m) => return .Some(HostMcpToolCallResult.err_text(m)),
+    }
+    if tool_name == "list_schedules" {
+        return .Some(dsched_mcp_handle_list(db, ctx, doc, now_ms))
+    }
+    .Some(dsched_mcp_handle_manage(db, mut rt, ctx, doc, now_ms))
+}
+
+/// Consumes an empty probe `HostRuntimeState` (asserting no live sessions, PTYs, or handles).
+priv fn dsched_probe_dispose_empty_rt(
+    move rt: HostRuntimeState,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let HostRuntimeState { driver_registry, sessions, subs, .. } = move rt
+    let has_sessions = !sessions.is_empty()
+    for sess in move sessions {
+        let _ = api_reap_session(move sess, mut driver_registry, subs.data_dir, "probe", 10u64)
+    }
+    let HostSubsystemsState {
+        mem_db, lib_db, ext_db, plugins, ptys, magpie_probes, quota_probes, ssh_connects, model_probes, ..
+    } = move subs
+    let has_subs = !ptys.is_empty() || !mem_db.is_empty() || !lib_db.is_empty() || !ext_db.is_empty()
+        || plugins.is_some() || !magpie_probes.is_empty() || !quota_probes.is_empty()
+        || !ssh_connects.is_empty() || !model_probes.is_empty()
+    for p in move ptys {
+        let HostLivePty { pty, .. } = move p
+        let PtySession { .. } = move pty
+    }
+    for db_m in move mem_db { db_m.close_quiet() }
+    for db_l in move lib_db { db_l.close_quiet() }
+    for db_e in move ext_db { db_e.close_quiet() }
+    match move plugins {
+        .Some(pl) => dplug_stop(move pl),
+        .None => (),
+    }
+    for mp in move magpie_probes { mp.child.abort() }
+    for qp in move quota_probes { qp.child.abort() }
+    for sc in move ssh_connects { dssh_abort_connect_job(move sc) }
+    for md in move model_probes { md.child.abort() }
+    if has_sessions || has_subs {
+        fail ServerError.Assertion { detail: "probe rt unexpectedly holds live handles" }
+    }
+}
+
+/// Self-check invoked by `task_run_n4_probe` (`yuki-server tasks-probe`) inside an isolated
+/// TempDir verifying schedule MCP tool registration, agent policy, workspace prep/cleanup,
+/// timeout/output helpers, and fail-closed remote schedule RPC clients.
+priv fn dsched_n4_probe_verify(
+    work_dir: str,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
+    if dsched_effective_timeout_ms(.None) != DSCHED_DEFAULT_RUN_TIMEOUT_MS
+        || dsched_format_timeout(DSCHED_DEFAULT_RUN_TIMEOUT_MS) != "1800s"
+        || DSCHED_MCP_TOOLS_INSTRUCTIONS.is_empty()
+    {
+        fail ServerError.Assertion { detail: "schedule timeout/instructions constants mismatch" }
+    }
+    let srv = HostMcpServer.new("yuki", .Yuki, .Some(DSCHED_MCP_TOOLS_INSTRUCTIONS), "probe-tok")?
+    domain_schedules_register_mcp_tools(mut srv)?
+    let names = srv.visible_tool_names()
+    if !host_vec_contains_str(names, "list_schedules") || !host_vec_contains_str(names, "manage_schedule") {
+        fail ServerError.Assertion { detail: "schedule MCP tools missing from HostMcpServer" }
+    }
+    let db = SqliteDb.open(std.path.join(work_dir, "n4-sched-mcp.sqlite"), 5000)?
+    defer db.close_quiet()
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let now = 1_767_000_000_000i64
+    let _ = host_db_ensure_primary_machine(db, "probe-local", .Some(work_dir.clone()), server_platform(), now)?
+    let proj_dir = std.path.join(work_dir, "probe-proj")
+    try { std.sys.Fs.make_dir_all(proj_dir)? } catch { err => fail io_err("probe.mkdir_proj", err) }
+    db.exec(
+        "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('ssh-probe-off', 'ssh', 'OffBox', 'offline', 1000);
+         INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p-n4', 'primary', 'ProbeProj', 'project', 0, 1000, 1000);
+         INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('d-n4', 'primary', '$proj_dir', 1000, 1000);
+         INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-n4', 'd-n4', 0);
+         INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('ag-n4', 'ProbeAgent', 'claude', 'primary', 1000, 1000);",
+    )?
+    let rt = HostRuntimeState.new(false, .None, [], work_dir, .None, [])
+    let probe_err: Option<ServerError> = try {
+        let ctx = DschedMcpContext {
+            agent_id: "ag-n4",
+            conversation_id: .Some("conv-n4"),
+            bound_project_id: .Some("p-n4"),
+            is_general_chat: false,
+            led_project_ids: .None,
+            limits: .None,
+        }
+        let cr = domain_schedules_mcp_call(
+            db, mut rt, ctx, "manage_schedule",
+            "{\"action\":\"create\",\"name\":\"N4 Probe\",\"prompt\":\"Ping\",\"cron\":\"*/10 * * * *\",\"timezone\":\"UTC\"}",
+            now,
+        )
+        let cr_ok = match cr { .Some(r) => !r.is_error, .None => false }
+        let ls = domain_schedules_mcp_call(db, mut rt, ctx, "list_schedules", "{}", now)
+        let ls_ok = match ls { .Some(r) => !r.is_error && r.content_json.contains("N4 Probe"), .None => false }
+        if !cr_ok || !ls_ok {
+            fail ServerError.Assertion { detail: "schedule MCP create/list probe failed" }
+        }
+        let sid = db.query_text("SELECT id FROM schedule WHERE name = 'N4 Probe' LIMIT 1;")?
+        let ws = dsched_prepare_run_workspace(db, work_dir, sid, "srun-n4-probe")
+        if ws.status != .Ready || !dsched_cleanup_run_workspace(ws) {
+            fail ServerError.Assertion { detail: "schedule workspace prepare/cleanup probe failed" }
+        }
+        // Verify fail-closed offline refusal on remote schedule client entrypoints.
+        if dsched_remote_sync_machine(db, rt, "ssh-probe-off", now) is .Ok(_)
+            || dsched_remote_delete_plan(db, rt, "ssh-probe-off", "s-none") is .Ok(_)
+            || dsched_remote_probe_capabilities(db, rt, "ssh-probe-off") is .Ok(_)
+            || host_api_verify_remote_daemon_live(db, rt, "ssh-probe-off", .None) is .Ok(_)
+        {
+            fail ServerError.Assertion { detail: "offline remote schedule client unexpectedly succeeded" }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    dsched_probe_dispose_empty_rt(move rt)?
+    if probe_err is .Some(err) {
+        fail err
+    }
+}
+
+// ============================================================================
+// Timeout, Output Cap, Text Formatting & Local Worktree Isolation (M-075)
+// ============================================================================
+
+/// Returns effective local schedule run timeout in ms (defaults to 30m = 1,800,000ms).
+pub fn dsched_effective_timeout_ms(override_ms: Option<i64>) -> i64 {
+    match override_ms {
+        .Some(v) if v > 0 => v,
+        _ => DSCHED_DEFAULT_RUN_TIMEOUT_MS,
+    }
+}
+
+/// Formats timeout duration matching `blood-runner.ts:formatTimeout`.
+pub fn dsched_format_timeout(timeout_ms: i64) -> str {
+    let eff = if timeout_ms > 0 { timeout_ms } else { DSCHED_DEFAULT_RUN_TIMEOUT_MS }
+    if eff >= 1000 {
+        let secs = (eff + 500) / 1000
+        "${secs}s"
+    } else {
+        "${eff}ms"
+    }
+}
+
+/// UTF-8 codepoint-safe prefix slice of at most `max_bytes` bytes (never splits mid-codepoint).
+priv fn dsched_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = max_bytes
+    while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    host_str_slice(s, 0u64, cut)
+}
+
+/// Trims schedule output and caps at 64 KiB (`DSCHED_MAX_OUTPUT_CHARS`); empty -> `.None`.
+pub fn dsched_cap_output(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(dsched_utf8_prefix(trimmed, DSCHED_MAX_OUTPUT_CHARS))
+}
+
+/// Computes display title matching `apps/host/src/schedules/context.ts:titleFor`.
+pub fn dsched_title_for(name: str, prompt: str) -> str {
+    let t = name.trim()
+    if !t.is_empty() {
+        return t
+    }
+    let end = host_str_find_byte(prompt, '\n', 0u64) ?? prompt.len()
+    let line = host_str_slice(prompt, 0u64, end).trim()
+    if line.is_empty() {
+        return "Scheduled run"
+    }
+    if line.len() > 60u64 {
+        "${dsched_utf8_prefix(line, 59u64)}…"
+    } else {
+        line
+    }
+}
+
+/// Collapses whitespace and clips to 240 bytes for Inbox detail (`results.ts:summarize`).
+pub fn dsched_summarize_detail(text: Option<str>, fallback: str) -> str {
+    let .Some(raw) = text else { return fallback.clone() }
+    let buf = std.bytes.Bytes.with_capacity(if raw.len() < 256u64 { raw.len() } else { 256u64 })
+    let prev_ws = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_ws {
+            if !prev_ws {
+                buf.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            buf.push_byte(b)
+            prev_ws = false
+        }
+    }
+    let cleaned = buf.into_str_lossy().trim()
+    if cleaned.is_empty() {
+        return fallback.clone()
+    }
+    if cleaned.len() > 240u64 {
+        "${dsched_utf8_prefix(cleaned, 239u64)}…"
+    } else {
+        cleaned
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum DschedWorkspaceStatus {
+    Ready
+    TargetGone
+    Failed
+}
+
+/// Prepared local execution workspace for a scheduled run, carrying PM 040 `dev:ino` ownership.
+pub struct DschedPreparedWorkspace {
+    pub status: DschedWorkspaceStatus
+    pub cwd: Option<str>
+    pub repo_cwd: Option<str>
+    pub worktree_path: Option<str>
+    pub worktree_dev: u64
+    pub worktree_ino: u64
+    pub isolation: str
+    pub thinking_level: Option<str>
+    pub archive_on_finish: bool
+    pub error: Option<str>
+}
+
+priv fn dsched_valid_worktree_run_id(run_id: str) -> bool {
+    if run_id.is_empty() || run_id.len() > 160u64 || run_id == "." || run_id == ".." || run_id.contains("..") {
+        return false
+    }
+    for i in 0..run_id.len() {
+        let b = run_id.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 { return false }
+    }
+    true
+}
+
+/// Prepares the local workspace for a scheduled run:
+/// - Resolves `project_directory` AND git-mode `project_repo_checkout`.
+/// - Reads `isolation`, `thinking_level`, and `archive_on_finish`.
+/// - Checks `stat(cwd)` reporting `.TargetGone` when project/dir is missing, archived, or deleted.
+/// - For `isolation == "worktree"`, exclusively creates `<dataDir>/schedule-worktrees/<runId>`,
+///   records `(dev, ino)` ownership (PM 040), and attaches a detached Git worktree at `HEAD`.
+pub fn dsched_prepare_run_workspace(
+    db: SqliteDb,
+    data_dir: str,
+    schedule_id: str,
+    run_id: str,
+) -> DschedPreparedWorkspace needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sched_opt = match try dsched_get(db, schedule_id) {
+        .Ok(r) => r,
+        .Err(err) => return DschedPreparedWorkspace {
+            status: .Failed, cwd: .None, repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "local",
+            thinking_level: .None, archive_on_finish: true, error: .Some(err.format()),
+        },
+    }
+    let .Some(sched) = sched_opt else {
+        return DschedPreparedWorkspace {
+            status: .TargetGone, cwd: .None, repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "local",
+            thinking_level: .None, archive_on_finish: true, error: .Some("Schedule '$schedule_id' no longer exists"),
+        }
+    }
+    if dsched_check_project_active(db, sched.project_id).is_some() {
+        return DschedPreparedWorkspace {
+            status: .TargetGone, cwd: .None, repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: sched.isolation,
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Project no longer exists or is archived"),
+        }
+    }
+    let cwd = dsched_resolve_effective_cwd(db, sched.project_id, sched.directory_id)
+    if cwd.is_empty() {
+        return DschedPreparedWorkspace {
+            status: .TargetGone, cwd: .None, repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: sched.isolation,
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Working directory no longer exists"),
+        }
+    }
+    let stat_path = match try std.sys.Fs.resolve(cwd) {
+        .Ok(r) => r,
+        .Err(_) => cwd.clone(),
+    }
+    let meta = match try std.sys.Fs.stat(stat_path) {
+        .Ok(m) => m,
+        .Err(err) => {
+            let msg = err.kind.message()
+            let gone = err.kind == .NotFound || msg.contains("No such file") || msg.contains("Not a directory")
+            return DschedPreparedWorkspace {
+                status: if gone { .TargetGone } else { .Failed },
+                cwd: .Some(cwd.clone()), repo_cwd: .None, worktree_path: .None,
+                worktree_dev: 0u64, worktree_ino: 0u64, isolation: sched.isolation,
+                thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+                error: .Some(if gone { "Working directory no longer exists" } else { "Cannot access working directory '$cwd': $msg" }),
+            }
+        },
+    }
+    if meta.kind != .Dir {
+        return DschedPreparedWorkspace {
+            status: .TargetGone, cwd: .Some(cwd), repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: sched.isolation,
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Working directory no longer exists"),
+        }
+    }
+    if sched.isolation != "worktree" {
+        return DschedPreparedWorkspace {
+            status: .Ready, cwd: .Some(cwd), repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "local",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish, error: .None,
+        }
+    }
+    if !dsched_valid_worktree_run_id(run_id) {
+        return DschedPreparedWorkspace {
+            status: .Failed, cwd: .Some(cwd), repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "worktree",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Invalid schedule run ID"),
+        }
+    }
+    let rev = match try ws_git_run(cwd, ["rev-parse", "--show-toplevel"], 60_000u64) {
+        .Ok(r) => r,
+        .Err(err) => return DschedPreparedWorkspace {
+            status: .Failed, cwd: .Some(cwd.clone()), repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "worktree",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Worktree isolation requested, but '$cwd' is not a valid git repository (${err.format()})"),
+        },
+    }
+    let repo_root = rev.stdout.into_str_lossy().trim()
+    if !rev.ok || repo_root.is_empty() {
+        return DschedPreparedWorkspace {
+            status: .Failed, cwd: .Some(cwd.clone()), repo_cwd: .None, worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "worktree",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Worktree isolation requested, but '$cwd' is not a valid git repository (${rev.stderr_retained.trim()})"),
+        }
+    }
+    let wt_root = std.path.join(data_dir, "schedule-worktrees")
+    let target = std.path.join(wt_root, run_id)
+    if (try std.sys.Fs.make_dir_all(wt_root)) is .Err(err) {
+        return DschedPreparedWorkspace {
+            status: .Failed, cwd: .Some(cwd), repo_cwd: .Some(repo_root), worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "worktree",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Failed creating schedule-worktrees root: ${err.kind.message()}"),
+        }
+    }
+    if (try std.sys.Fs.create_dir_mode(target, 448u32)) is .Err(err) {
+        return DschedPreparedWorkspace {
+            status: .Failed, cwd: .Some(cwd), repo_cwd: .Some(repo_root), worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "worktree",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Schedule worktree directory collision at '$target': ${err.kind.message()}"),
+        }
+    }
+    let .Some(reserved) = swarm_read_dir_identity(target) else {
+        return DschedPreparedWorkspace {
+            status: .Failed, cwd: .Some(cwd), repo_cwd: .Some(repo_root), worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "worktree",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Failed to inspect reserved worktree identity at '$target'"),
+        }
+    }
+    let add_res = try ws_git_run(repo_root, ["worktree", "add", "--detach", target.clone(), "HEAD"], 60_000u64)
+    let add_ok = match add_res { .Ok(r) => r.ok, .Err(_) => false }
+    if !add_ok {
+        match try swarm_safe_rollback_dir(target, reserved) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let detail = match add_res {
+            .Ok(r) => r.stderr_retained.trim(),
+            .Err(e) => e.format(),
+        }
+        return DschedPreparedWorkspace {
+            status: .Failed, cwd: .Some(cwd), repo_cwd: .Some(repo_root), worktree_path: .None,
+            worktree_dev: 0u64, worktree_ino: 0u64, isolation: "worktree",
+            thinking_level: sched.thinking_level, archive_on_finish: sched.archive_on_finish,
+            error: .Some("Failed to create isolated git worktree at '$target': $detail"),
+        }
+    }
+    DschedPreparedWorkspace {
+        status: .Ready,
+        cwd: .Some(target.clone()),
+        repo_cwd: .Some(repo_root),
+        worktree_path: .Some(target),
+        worktree_dev: reserved.dev,
+        worktree_ino: reserved.ino,
+        isolation: "worktree",
+        thinking_level: sched.thinking_level,
+        archive_on_finish: sched.archive_on_finish,
+        error: .None,
+    }
+}
+
+/// Cleans up a worktree created by `dsched_prepare_run_workspace`, verifying PM 040 `dev:ino` ownership first.
+pub fn dsched_cleanup_run_workspace(
+    ws: DschedPreparedWorkspace,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(target) = ws.worktree_path else { return true }
+    let reserved = SwarmDirIdentity { dev: ws.worktree_dev, ino: ws.worktree_ino }
+    let cur_opt = swarm_read_dir_identity(target)
+    let owned = match cur_opt {
+        .Some(cur) => cur.dev == reserved.dev && cur.ino == reserved.ino,
+        .None => false,
+    }
+    if !owned {
+        return false
+    }
+    if ws.repo_cwd is .Some(repo) && !repo.is_empty() {
+        if (try ws_git_run(repo, ["worktree", "remove", "--force", target.clone()], 60_000u64)) is .Ok(r) && r.ok {
+            return true
+        }
+    }
+    match try swarm_safe_rollback_dir(target, reserved) {
+        .Ok(.Removed) => true,
+        _ => match try std.sys.Fs.exists(target) {
+            .Ok(false) => true,
+            _ => false,
+        },
+    }
+}

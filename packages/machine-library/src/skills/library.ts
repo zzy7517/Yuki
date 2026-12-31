@@ -15,6 +15,7 @@ import type {
   SkillView,
 } from "@yuki/client-contracts";
 import { type Args, Refusal } from "@yuki/host-core/wire";
+import { skillUpdateDecision } from "@yuki/native";
 import { type NewSkill, type SkillRow } from "./catalog";
 import {
   requireFolder,
@@ -231,12 +232,14 @@ export class Library {
     this.storage.catalog.refuseTaken(about.name);
     const { staging, hash } = await this.storage.staged(input.dir);
     try {
-      this.storage.catalog.refuseTaken(about.name);
-      const row = this.storage.catalog.insert({
-        about,
-        hash,
-        source: input.source,
-        ...(input.commit === undefined ? {} : { commit: input.commit }),
+      const row = await this.storage.change(() => {
+        this.storage.catalog.refuseTaken(about.name);
+        return this.storage.catalog.insert({
+          about,
+          hash,
+          source: input.source,
+          ...(input.commit === undefined ? {} : { commit: input.commit }),
+        });
       });
       await this.storage.landed(staging, row.id);
       return row;
@@ -301,12 +304,14 @@ export class Library {
         throw new Error("the new skill's folder could not be read");
       }
       // Re-check after async disk staging so concurrent `create` calls cannot slip past the first check.
-      this.storage.catalog.refuseTaken(about.name);
-      const row = this.storage.catalog.insert({
-        about,
-        hash,
-        // Made here: there is no folder it came from.
-        source: { kind: "folder", path: "" },
+      const row = await this.storage.change(() => {
+        this.storage.catalog.refuseTaken(about.name);
+        return this.storage.catalog.insert({
+          about,
+          hash,
+          // Made here: there is no folder it came from.
+          source: { kind: "folder", path: "" },
+        });
       });
       await this.storage.landed(staging, row.id);
       return row;
@@ -417,7 +422,9 @@ export class Library {
           `the skill could not be taken away from everywhere: ${failures.join("; ")}`,
         );
       }
-      this.storage.catalog.remove(id);
+      await this.storage.change(() => {
+        this.storage.catalog.remove(id);
+      });
       await rm(folder, { recursive: true, force: true });
       this.storage.hashes.forget(folder);
       this.placements.forget(id);
@@ -483,11 +490,15 @@ export class Library {
         await unlink(file);
       }
       await writeFile(file, text);
-      const after = this.storage.catalog.about(id, about);
+      const after = await this.storage.change(() =>
+        this.storage.catalog.about(id, about),
+      );
       if (about.name !== row.name) {
         await this.placements.takeAwayEverywhere(id, folder, row.name);
         // The choices made were about folders of the old name.
-        this.storage.catalog.unkeepAll(id);
+        await this.storage.change(() => {
+          this.storage.catalog.unkeepAll(id);
+        });
       }
       this.placements.allowRetry(id);
       const outcome = await this.placements.reconcile(after, true);
@@ -514,23 +525,36 @@ export class Library {
         if (head === undefined) {
           update = { state: "gone", note: this.noRef(address).message };
         } else if (head !== row.commit) {
-          update = await this.fetched(address, (got): SkillUpdate => {
-            if (skillFile(got.dir) === undefined) {
-              return { state: "gone" as const, note: null };
-            }
-            const hash = this.storage.hashes.of(got.dir);
-            this.storage.hashes.forget(got.dir);
-            // The head moved and the skill's files with it, or not. When they did not, the skill
-            // is where the head is now, and said to be.
-            if (hash === row.hash) {
-              this.storage.catalog.atCommit(id, got.commit);
-              return { state: "current" as const, note: null };
-            }
-            return {
-              state: "available" as const,
-              note: got.commit.slice(0, SHORT),
-            };
-          });
+          update = await this.fetched(
+            address,
+            async (got): Promise<SkillUpdate> => {
+              const hasSkillFile = skillFile(got.dir) !== undefined;
+              const hash = hasSkillFile
+                ? this.storage.hashes.of(got.dir)
+                : undefined;
+              if (hasSkillFile) {
+                this.storage.hashes.forget(got.dir);
+              }
+              const decision = skillUpdateDecision({
+                mode: "look",
+                hasSkillFile,
+                hashMatches: hash === row.hash,
+              });
+              if (decision === "gone") {
+                return { state: "gone" as const, note: null };
+              }
+              if (decision === "current_advance_commit") {
+                await this.storage.change(() => {
+                  this.storage.catalog.atCommit(id, got.commit);
+                });
+                return { state: "current" as const, note: null };
+              }
+              return {
+                state: "available" as const,
+                note: got.commit.slice(0, SHORT),
+              };
+            },
+          );
         }
       } catch (error) {
         if (!(error instanceof Refusal) || error.problem.code !== "gitFailed") {
@@ -541,7 +565,9 @@ export class Library {
           note: `${error.problem.params?.detail ?? error.message}`,
         };
       }
-      this.storage.catalog.setUpdate(id, update);
+      await this.storage.change(() =>
+        this.storage.catalog.setUpdate(id, update),
+      );
     });
   }
 
@@ -566,7 +592,15 @@ export class Library {
       const folder = this.storage.folderOf(id);
       const missing = !this.storage.here(folder);
       const edited = !missing && this.storage.hashes.of(folder) !== row.hash;
-      if (edited && !replaceEdited) {
+      const preEditDecision = skillUpdateDecision({
+        mode: "bring",
+        isGit: row.sourceKind === "git",
+        edited,
+        replaceEdited,
+        hasHead: true,
+        headMatchesCommit: false,
+      });
+      if (preEditDecision === "refuse_edited") {
         throw new Refusal(
           "edited",
           `${row.name} was changed in the library since it was fetched; ask again with replaceEdited to keep what was changed in the backups and update`,
@@ -575,16 +609,26 @@ export class Library {
       }
       const address = this.addressOf(row);
       const head = await this.headOf(address);
-      if (head === undefined) {
+      const bringDecision = skillUpdateDecision({
+        mode: "bring",
+        isGit: true,
+        edited,
+        replaceEdited,
+        hasHead: head !== undefined,
+        headMatchesCommit: head === row.commit,
+      });
+      if (bringDecision === "refuse_no_ref") {
         throw this.noRef(address);
       }
       this.placements.allowRetry(id);
       // Whether the library's folder was replaced: a copy is written again only then.
       let replaced = false;
       let after = row;
-      if (head === row.commit) {
+      if (bringDecision === "current_noop") {
         // The repository is where the skill is: nothing to bring in.
-        this.storage.catalog.setUpdate(id, { state: "current", note: null });
+        await this.storage.change(() =>
+          this.storage.catalog.setUpdate(id, { state: "current", note: null }),
+        );
         after = this.storage.catalog.require(id);
       } else {
         after = await this.fetched(address, async (got) => {
@@ -631,15 +675,14 @@ export class Library {
                 ? this.storage.backups.move(outgoing, `library-${row.name}`)
                 : rm(outgoing, { recursive: true, force: true }));
             }
-            const updated = this.storage.catalog.updated(
-              id,
-              about,
-              hash,
-              got.commit,
+            const updated = await this.storage.change(() =>
+              this.storage.catalog.updated(id, about, hash, got.commit),
             );
             if (about.name !== row.name) {
               await this.placements.takeAwayEverywhere(id, folder, row.name);
-              this.storage.catalog.unkeepAll(id);
+              await this.storage.change(() => {
+                this.storage.catalog.unkeepAll(id);
+              });
             }
             return updated;
           } finally {
@@ -692,7 +735,9 @@ export class Library {
           { projectId },
         );
       }
-      this.storage.catalog.give(projectId, id);
+      await this.storage.change(() => {
+        this.storage.catalog.give(projectId, id);
+      });
       this.placements.allowRetry(id);
       const outcome = await this.placements.reconcile(row, false);
       await this.placements.excludes([...outcome.projects, projectId]);

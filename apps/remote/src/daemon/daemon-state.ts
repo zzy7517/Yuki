@@ -1,11 +1,13 @@
 // Per-daemon state shared by the transport, session handlers and resource monitor.
-import type { RawEvent, Session } from "@botiverse/oar";
 import type { ReplyOf } from "@yuki/remote-protocol";
-import type { SessionWork } from "@yuki/runtimes";
+import type { Seat, SessionWork } from "@yuki/runtimes";
 import type { Socket } from "node:net";
 import type { RefusalShape } from "./errors";
 import type { Ring } from "./records";
 import type { Writer } from "./writer";
+
+export type DaemonSession = Awaited<ReturnType<Seat["runtime"]["session"]>>;
+export type DaemonRawEvent = ReturnType<DaemonSession["records"]>[number];
 
 export interface Entry {
   readonly work: SessionWork;
@@ -18,7 +20,7 @@ export interface Entry {
   readonly sessionId: string;
   readonly hostId: string;
   readonly runtimeId: string;
-  readonly session: Session;
+  readonly session: DaemonSession;
   readonly startedAt: number;
   /** The directory it was asked to work in (the host's `options.cwd`), for `daemon.status`. */
   readonly cwd: string | null;
@@ -32,7 +34,7 @@ export interface Entry {
   closeLocalMcp: (() => Promise<void>) | undefined;
   readonly ring: Ring;
   /** Unresolved `toApp` interactive requests (user questions / approvals) waiting for a host answer. */
-  readonly pendingRequests: Map<string, RawEvent>;
+  readonly pendingRequests: Map<string, DaemonRawEvent>;
   dead: boolean;
   diedAt: number | null;
   reason: string | null;

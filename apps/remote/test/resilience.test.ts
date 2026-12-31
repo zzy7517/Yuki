@@ -6,7 +6,7 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RawEvent } from "@botiverse/oar";
+import type { RawEvent } from "../../host/test/fixtures/oar-free-testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { Ring, sweepJournals } from "../src/daemon/records";
 import { encodeJson } from "@yuki/remote-protocol";

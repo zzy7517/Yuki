@@ -1,0 +1,1702 @@
+namespace yuki_server
+
+// ============================================================================
+// D15 Workspace Domain (`native/server/domain_workspace.blood`)
+//
+// Implements ALL 15 P0 canonical ops for `D15 Workspace` (11 `taskWorkspace.*`
+// Git/file/session ops + 4 `workspaces.*` cleanup ops) and the `workspaces`
+// static state target (`list`, `settings`, `report`) 100% aligned with
+// `@yuki/client-contracts` (`task-workspace.ts`, `workspace-search.ts`,
+// `workspaces.ts`, `state-targets.ts`).
+//
+// Security & Reliability Invariants:
+// - `domain_workspace_where(...)` resolves validated managed workspace roots
+//   strictly from `task` / `conversation` + `directory` DB bindings — NEVER
+//   trusts raw client filesystem paths!
+// - PM 086: Every relative path is validated component-by-component with
+//   `lstat` from the validated workspace root (rejects `..`, absolute paths,
+//   `.git`, NUL, and any intermediate or leaf symlink).
+// - PM 131 / PM 143 / PM 147: `workspaces.runNow` & `workspaces.remove` enforce
+//   non-reentrant per-task cleanup locks (`TaskCleanupLock` + `WsCleanupGuard`),
+//   close bound PTY terminals before deletion, and execute two-phase pre-delete
+//   live `keepIgnoredFiles` + claim + `dev:ino` recheck via
+//   `ws_safe_take_away_worktree_live`!
+// ============================================================================
+
+priv const DWS_GIT_TIMEOUT_MS: u64 = 60_000
+priv const DWS_FILE_BYTES_MAX: u64 = 524_288
+priv const DWS_FILE_LINES_MAX: u64 = 8_000
+priv const DWS_LINE_CHARS_MAX: u64 = 2_000
+priv const DWS_DIFF_LINES_MAX: u64 = 2_500
+priv const DWS_CHANGES_MAX: u64 = 1_000
+priv const DWS_COUNT_LINES_MAX: u64 = 2_000
+priv const DWS_COUNT_BYTES_MAX: u64 = 4_194_304
+priv const DWS_TREE_FILES_MAX: u64 = 5_000
+priv const DWS_TREE_LOOKED_MAX: u64 = 40_000
+priv const DWS_SEARCH_MATCH_LIMIT: u64 = 100
+priv const DWS_BATCH_ITEMS_MAX: u64 = 32
+priv const DWS_BATCH_BYTES_MAX: u64 = 2_097_152
+priv const DWS_COMMIT_MSG_MAX: u64 = 10_000
+priv const DWS_RUNS_KEPT: i64 = 20
+priv const DWS_SETTINGS_KEY: str = "workspaces.cleanup"
+priv const DWS_MS_PER_DAY: i64 = 86_400_000i64
+
+// ============================================================================
+// Public Exported Descriptor & Validated Workspace Resolution
+// ============================================================================
+
+/// Host-validated workspace binding resolved from `task` / `conversation` DB records.
+pub struct DomainWorkspaceWhere {
+    pub owner_kind: str        // "task" | "conversation"
+    pub owner_id: str          // taskId or conversationId
+    pub project_id: str
+    pub directory_id: str
+    pub machine_id: str
+    pub local: bool
+    pub path: str              // Validated absolute workspace root on disk
+    pub scope: str             // Canonical scope key shared with terminals & edit tokens
+    pub compare_key: str       // `setting` key for custom comparison branch
+    pub base: Option<str>
+    pub default_branch: Option<str>
+    pub explicit_base: bool
+    pub remote_name: Option<str>
+    pub task_branch_prefix: str
+    pub read_only: bool
+    pub is_git: bool
+}
+
+/// Returns the canonical non-browser Wire ops owned by `D15 Workspace` (17 `taskWorkspace.*` + 5 `workspaces.*`).
+pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(22)
+    ops.push(HostWireOpDesc { name: "taskWorkspace.status", target: "taskWorkspace", action: "status", description: "Read workspace Git status, diff counts, and branch comparison" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.setComparison", target: "taskWorkspace", action: "setComparison", description: "Set or reset the remote comparison target branch for a workspace" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.diff", target: "taskWorkspace", action: "diff", description: "Read one file's working or committed unified diff" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.diffBatch", target: "taskWorkspace", action: "diffBatch", description: "Read multiple file diffs in a single bounded batch" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.file", target: "taskWorkspace", action: "file", description: "Read a confined workspace file with optimistic edit version token" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.tree", target: "taskWorkspace", action: "tree", description: "Walk confined workspace files breadth-first without following symlinks" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.search", target: "taskWorkspace", action: "search", description: "Search confined workspace text, symbol definitions, or references" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.save", target: "taskWorkspace", action: "save", description: "Atomically save an edited workspace file with optimistic concurrency version check" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.commit", target: "taskWorkspace", action: "commit", description: "Stage and commit workspace changes with a validated commit message" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.sessionCreate", target: "taskWorkspace", action: "sessionCreate", description: "Create or resume a temporary draft session bound to a task workspace" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.sessionDiscard", target: "taskWorkspace", action: "sessionDiscard", description: "Discard an unsaved temporary workspace session draft" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.sessionList", target: "taskWorkspace", action: "sessionList", description: "List persisted workspace sessions bound to a task" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.sessionHistory", target: "taskWorkspace", action: "sessionHistory", description: "List recent task-workspace sessions with user messages" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.pullRequest", target: "taskWorkspace", action: "pullRequest", description: "Lookup cached or linked pull/merge request status for a workspace branch" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.pullRequestDetails", target: "taskWorkspace", action: "pullRequestDetails", description: "Inspect pull request checks, mergeability, and delivery evidence for a branch" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.delivery", target: "taskWorkspace", action: "delivery", description: "Read current delivery state, PR badge, token, and available actions for a task branch" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.requestDelivery", target: "taskWorkspace", action: "requestDelivery", description: "Authorize or pause a token-checked delivery action on a task workspace" })
+    ops.push(HostWireOpDesc { name: "workspaces.scan", target: "workspaces", action: "scan", description: "Scan managed worktrees and unclaimed leftovers across online machines" })
+    ops.push(HostWireOpDesc { name: "workspaces.setSettings", target: "workspaces", action: "setSettings", description: "Update automatic workspace cleanup rules and keepIgnoredFiles protection" })
+    ops.push(HostWireOpDesc { name: "workspaces.runNow", target: "workspaces", action: "runNow", description: "Run automatic workspace cleanup with PM 131/143/147 pre-delete rechecks" })
+    ops.push(HostWireOpDesc { name: "workspaces.remove", target: "workspaces", action: "remove", description: "Manually remove selected worktrees with live pre-delete recheck and keepIgnoredFiles guard" })
+    ops.push(HostWireOpDesc { name: "workspaces.unmountFinished", target: "workspaces", action: "unmountFinished", description: "Safely checkpoint and unmount finished tasks' LayerFS mounts" })
+    ops
+}
+
+// ============================================================================
+// String / JSON / Path Helpers
+// ============================================================================
+
+priv fn dws_utf8_char_width(lead: u8) -> u64 {
+    if lead < 0x80u8 { return 1 }
+    if (lead & 0xE0u8) == 0xC0u8 { return 2 }
+    if (lead & 0xF0u8) == 0xE0u8 { return 3 }
+    if (lead & 0xF8u8) == 0xF0u8 { return 4 }
+    1
+}
+
+/// Floors `max_len` to a valid UTF-8 character boundary within `bytes` so truncation
+/// never splits a multi-byte UTF-8 sequence or emits U+FFFD.
+priv fn dws_utf8_floor_bytes(bytes: [u8], max_len: u64) -> u64 {
+    let n = bytes.len()
+    let end = if max_len > n { n } else { max_len }
+    if end == 0 || end == n {
+        return end
+    }
+    // Walk back past any trailing continuation bytes (10xxxxxx) to the leading byte.
+    let lead_pos = end
+    while lead_pos > 0 && (bytes[lead_pos - 1] & 0xC0u8) == 0x80u8 {
+        lead_pos -= 1
+    }
+    if lead_pos == 0 {
+        return 0
+    }
+    let start = lead_pos - 1
+    let w = dws_utf8_char_width(bytes[start])
+    if start + w > end {
+        start
+    } else {
+        end
+    }
+}
+
+/// Floors `max_end` (relative to `start`) to a valid UTF-8 character boundary within `s`.
+priv fn dws_utf8_floor_str(s: str, start: u64, max_end: u64) -> u64 {
+    let n = s.len()
+    let end = if max_end > n { n } else { max_end }
+    if end <= start || end == n {
+        return end
+    }
+    let lead_pos = end
+    while lead_pos > start && (s.byte(lead_pos - 1) & 0xC0u8) == 0x80u8 {
+        lead_pos -= 1
+    }
+    if lead_pos <= start {
+        return start
+    }
+    let cstart = lead_pos - 1
+    let w = dws_utf8_char_width(s.byte(cstart))
+    if cstart + w > end {
+        cstart
+    } else {
+        end
+    }
+}
+
+priv fn dws_basename(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return host_str_slice(path, i + 1, end)
+        }
+    }
+    host_str_slice(path, 0, end)
+}
+
+priv fn dws_dirname(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            return host_str_slice(path, 0, i)
+        }
+    }
+    "."
+}
+
+priv fn dws_find_substr(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(start)
+    }
+    if start + nlen > hlen {
+        return .None
+    }
+    let limit = hlen - nlen + 1
+    let pos = start
+    while pos < limit {
+        let matched = for j in 0..nlen {
+            if haystack.byte(pos + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(pos)
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn dws_contains_substr(haystack: str, needle: str) -> bool {
+    dws_find_substr(haystack, needle, 0).is_some()
+}
+
+priv fn dws_parse_i64(text: str) -> Option<i64> {
+    let t = text.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let neg = false
+    let start: u64 = 0
+    if t.byte(0) == '-' {
+        neg = true
+        start = 1
+    }
+    if start >= t.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_i64()
+        if acc > (9_223_372_036_854_775_807i64 - d) / 10i64 {
+            return .None
+        }
+        acc = acc * 10i64 + d
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+/// Validates `tasks.branchPrefix` (`isTaskBranchPrefix` parity: 1..40 chars, lowercase alnum/`-`/`_`/`/`,
+/// no leading/trailing slash, no `//`, valid git ref prefix).
+pub fn domain_workspace_valid_branch_prefix(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 40u64 {
+        return false
+    }
+    if raw.byte(0) == '/' || raw.byte(raw.len() - 1) == '/' || raw.byte(0) == '-' {
+        return false
+    }
+    let prev_slash = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '/' {
+            if prev_slash { return false }
+            prev_slash = true
+            continue
+        }
+        prev_slash = false
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    ws_is_valid_branch_ref(raw)
+}
+
+priv fn dws_branch_prefix(db: SqliteDb) -> str needs { SqliteFfi } {
+    match try host_db_get_setting(db, "tasks.branchPrefix") {
+        .Ok(.Some(row)) => {
+            let trimmed = row.value.trim()
+            let candidate = if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
+                host_str_slice(trimmed, 1, trimmed.len() - 1).trim()
+            } else {
+                trimmed
+            }
+            if domain_workspace_valid_branch_prefix(candidate) {
+                candidate
+            } else {
+                "yuki"
+            }
+        },
+        _ => "yuki",
+    }
+}
+
+// ============================================================================
+// PM 086 Strict Relative Path Validation & Component-by-Component Confinement
+// ============================================================================
+
+/// Validates a client-supplied workspace-relative file path (`validWorkspacePath` parity).
+/// Rejects empty, >4096 bytes, NUL, `:`, `\`, absolute paths, `.`, `..`, and `.git`.
+pub fn domain_workspace_valid_rel_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 {
+        return false
+    }
+    if path.byte(0) == '/' {
+        return false
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0u8 || b == ':' || b == '\\' {
+            return false
+        }
+    }
+    let pos: u64 = 0
+    let n = path.len()
+    while pos <= n {
+        let end = pos
+        while end < n && path.byte(end) != '/' {
+            end += 1
+        }
+        let seg = host_str_slice(path, pos, end)
+        if seg.is_empty() || seg == "." || seg == ".." || host_ascii_lower(seg) == ".git" {
+            return false
+        }
+        if end == n {
+            break
+        }
+        pos = end + 1
+    }
+    true
+}
+
+priv fn dws_split_rel_path(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    let n = path.len()
+    while pos < n {
+        let end = pos
+        while end < n && path.byte(end) != '/' {
+            end += 1
+        }
+        out.push(host_str_slice(path, pos, end))
+        pos = end + 1
+    }
+    out
+}
+
+priv fn dws_is_under_real_root(candidate: str, root: str) -> bool {
+    if candidate == root {
+        return true
+    }
+    if root == "/" {
+        return host_starts_with(candidate, "/")
+    }
+    if candidate.len() <= root.len() {
+        return false
+    }
+    host_starts_with(candidate, root) && candidate.byte(root.len()) == '/'
+}
+
+priv enum DwsConfinedLookup {
+    File { full_path: str, len: u64, dev: u64, inode: u64, nlink: u64, mode: u16 }
+    Missing { full_path: str }
+    Blocked { code: str, message: str }
+}
+
+/// PM 086: Walks every single path segment from `root` downward with `lstat`.
+/// Every intermediate component MUST be a regular directory (never a symlink!),
+/// and the leaf MUST be a regular file (or missing).
+priv fn dws_resolve_confined(root: str, rel_path: str) -> DwsConfinedLookup needs { std.sys.Fs } {
+    if !domain_workspace_valid_rel_path(rel_path) {
+        return .Blocked { code: "bad_path", message: "Invalid workspace path" }
+    }
+    if root.is_empty() || root.byte(0) != '/' {
+        return .Blocked { code: "no_workspace", message: "This workspace is unavailable" }
+    }
+    match try std.sys.Fs.lstat(root) {
+        .Ok(rst) => {
+            if rst.kind != .Dir {
+                return .Blocked { code: "no_workspace", message: "This workspace is unavailable" }
+            }
+        },
+        .Err(_) => return .Blocked { code: "no_workspace", message: "This workspace is unavailable" },
+    }
+    let root_real = match try std.sys.Fs.resolve(root) {
+        .Ok(r) => r,
+        .Err(_) => return .Blocked { code: "no_workspace", message: "This workspace is unavailable" },
+    }
+    let segs = dws_split_rel_path(rel_path)
+    if segs.is_empty() {
+        return .Blocked { code: "bad_path", message: "Invalid workspace path" }
+    }
+    let cur = root.clone()
+    let last_idx = segs.len() - 1
+    for i in 0..last_idx {
+        cur = std.path.join(cur, segs[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    return .Blocked { code: "bad_path", message: "Invalid workspace path" }
+                }
+                if st.kind != .Dir {
+                    return .Missing { full_path: std.path.join(root, rel_path) }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound | .NotDir, .. }) => {
+                return .Missing { full_path: std.path.join(root, rel_path) }
+            },
+            .Err(_) => return .Blocked { code: "file_io", message: "Could not inspect workspace path" },
+        }
+    }
+    // Defense-in-depth: confirm parent resolves inside canonical workspace root.
+    let parent_real = match try std.sys.Fs.resolve(cur) {
+        .Ok(r) => r,
+        .Err(_) => return .Blocked { code: "bad_path", message: "Invalid workspace path" },
+    }
+    if !dws_is_under_real_root(parent_real, root_real) {
+        return .Blocked { code: "bad_path", message: "Invalid workspace path" }
+    }
+    let full = std.path.join(cur, segs[last_idx])
+    match try std.sys.Fs.lstat(full) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                return .Blocked { code: "bad_path", message: "Invalid workspace path" }
+            }
+            if st.kind != .File {
+                return .Blocked { code: "bad_path", message: "Invalid workspace path" }
+            }
+            .File { full_path: full, len: st.len, dev: st.dev, inode: st.inode, nlink: st.nlink, mode: st.mode }
+        },
+        .Err(std.sys.IoError { kind: .NotFound | .NotDir, .. }) => .Missing { full_path: full },
+        .Err(_) => .Blocked { code: "file_io", message: "Could not inspect workspace file" },
+    }
+}
+
+priv fn dws_has_git_marker(root: str) -> bool needs { std.sys.Fs } {
+    let cur = host_trim_trailing_slash(root.trim())
+    if cur.is_empty() { return false }
+    for _step in 0..64u64 {
+        let marker = std.path.join(cur, ".git")
+        if (try std.sys.Fs.lstat(marker)) is .Ok(st) && (st.kind == .Dir || st.kind == .File) {
+            return true
+        }
+        let parent = dws_dirname(cur)
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    false
+}
+
+priv fn dws_agent_machine_id(db: SqliteDb, agent_id: str, primary_id: str) -> str needs { SqliteFfi } {
+    match try host_sql_query_opt_text_1(db, "SELECT machine_id FROM agent WHERE id = ?1 LIMIT 1;", agent_id) {
+        .Ok(.Some(m)) if !m.is_empty() => m,
+        _ => primary_id.clone(),
+    }
+}
+
+// ============================================================================
+// `domain_workspace_where(...)`: Authoritative Managed Workspace Resolution
+// ============================================================================
+
+priv struct DwsDirRecord {
+    id: str
+    machine_id: str
+    path: str
+    default_branch: Option<str>
+    remote_name: Option<str>
+    canonical_key: Option<str>
+}
+
+priv fn dws_load_project_dirs(
+    db: SqliteDb,
+    project_id: str,
+) -> Vec<DwsDirRecord> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DwsDirRecord> = []
+    let stmt = db.prepare(
+        "SELECT d.id, d.machine_id, d.path, d.git_default_branch
+         FROM project_directory pd
+         JOIN directory d ON d.id = pd.directory_id
+         WHERE pd.project_id = ?1
+         ORDER BY pd.position ASC, d.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    while stmt.step()? is .Row {
+        out.push(DwsDirRecord {
+            id: stmt.column_text(0)?,
+            machine_id: stmt.column_text(1)?,
+            path: stmt.column_text(2)?,
+            default_branch: stmt.column_text_opt(3)?,
+            remote_name: .None,
+            canonical_key: .None,
+        })
+    }
+    if out.is_empty() {
+        let cstmt = db.prepare(
+            "SELECT d.id, d.machine_id, d.path, COALESCE(pr.default_branch, d.git_default_branch), prc.remote_name, pr.canonical_key
+             FROM project_repo_checkout prc
+             JOIN directory d ON d.id = prc.directory_id
+             JOIN project_repo pr ON pr.id = prc.repo_id
+             WHERE prc.project_id = ?1
+             ORDER BY pr.position ASC, prc.created_at ASC, d.id ASC;",
+        )?
+        defer cstmt.finalize_quiet()
+        cstmt.bind_text(1, project_id)?
+        while cstmt.step()? is .Row {
+            out.push(DwsDirRecord {
+                id: cstmt.column_text(0)?,
+                machine_id: cstmt.column_text(1)?,
+                path: cstmt.column_text(2)?,
+                default_branch: cstmt.column_text_opt(3)?,
+                remote_name: cstmt.column_text_opt(4)?,
+                canonical_key: cstmt.column_text_opt(5)?,
+            })
+        }
+    }
+    out
+}
+
+priv fn dws_get_directory(
+    db: SqliteDb,
+    directory_id: str,
+) -> Option<DwsDirRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, machine_id, path, git_default_branch FROM directory WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, directory_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(DwsDirRecord {
+            id: stmt.column_text(0)?,
+            machine_id: stmt.column_text(1)?,
+            path: stmt.column_text(2)?,
+            default_branch: stmt.column_text_opt(3)?,
+            remote_name: .None,
+            canonical_key: .None,
+        }),
+    }
+}
+
+priv struct DwsProjectMeta {
+    kind: str
+    mode: str
+    owner_agent_id: Option<str>
+}
+
+priv fn dws_load_project_meta(
+    db: SqliteDb,
+    project_id: str,
+) -> Option<DwsProjectMeta> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT kind, project_mode, owner_agent_id FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, project_id)?
+    match s.step()? {
+        .Done => .None,
+        .Row => .Some(DwsProjectMeta {
+            kind: s.column_text(0)?,
+            mode: s.column_text(1)?,
+            owner_agent_id: s.column_text_opt(2)?,
+        }),
+    }
+}
+
+priv fn dws_validate_project_agents(
+    db: SqliteDb,
+    meta: DwsProjectMeta,
+    agents: Vec<str>,
+    dir_machine_id: str,
+    primary_id: str,
+) -> Result<(), (str, str)> needs { SqliteFfi } {
+    if meta.kind == "agent_home" {
+        if agents.len() != 1u64 {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        match meta.owner_agent_id {
+            .Some(owner) if owner == agents[0] => (),
+            _ => return .Err(("no_workspace", "This workspace is unavailable")),
+        }
+    }
+    for i in 0..agents.len() {
+        let aid = agents[i]
+        let ag_mid_opt = match try host_sql_query_opt_text_1(db, "SELECT machine_id FROM agent WHERE id = ?1 LIMIT 1;", aid) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(("no_workspace", "This workspace is unavailable")),
+        }
+        let matches = match ag_mid_opt {
+            .Some(m) if !m.is_empty() => m == dir_machine_id,
+            _ => primary_id == dir_machine_id,
+        }
+        if !matches {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn dws_validate_git_project_checkout(
+    db: SqliteDb,
+    project_id: str,
+    directory_id: str,
+) -> Result<(Option<str>, Option<str>), (str, str)> needs { SqliteFfi } {
+    let res: Result<Option<(Option<str>, Option<str>)>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT prc.remote_name, pr.canonical_key
+             FROM project_repo_checkout prc
+             JOIN project_repo pr ON pr.id = prc.repo_id
+             WHERE prc.project_id = ?1 AND prc.directory_id = ?2
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        s.bind_text(2, directory_id)?
+        match s.step()? {
+            .Row => Option.Some((s.column_text_opt(0)?, s.column_text_opt(1)?)),
+            .Done => Option.None,
+        }
+    }
+    match res {
+        .Ok(.Some((rname, ckey))) => .Ok((rname, ckey)),
+        .Ok(.None) => .Err(("no_workspace", "This workspace is unavailable")),
+        .Err(err) => .Err(("db_error", err.format())),
+    }
+}
+
+priv fn dws_comparable_path(path: str, is_local: bool) -> str needs { std.sys.Fs } {
+    let trimmed = host_trim_trailing_slash(path.trim())
+    if !is_local {
+        return trimmed
+    }
+    match try std.sys.Fs.resolve(trimmed) {
+        .Ok(r) => host_trim_trailing_slash(r),
+        .Err(_) => trimmed,
+    }
+}
+
+priv fn dws_resolve_legacy_directory_id(
+    db: SqliteDb,
+    owner_project_id: Option<str>,
+    req_dir_id: Option<str>,
+    req_project_id: Option<str>,
+) -> Result<Option<str>, (str, str)> needs { SqliteFfi } {
+    if req_dir_id is .Some(d) && !d.is_empty() {
+        return .Ok(.Some(d.clone()))
+    }
+    let .Some(legacy_pid) = req_project_id else { return .Ok(.None) }
+    if legacy_pid.is_empty() {
+        return .Ok(.None)
+    }
+    if owner_project_id is .Some(opid) && opid == legacy_pid {
+        return .Ok(.None)
+    }
+    let dirs = match try dws_load_project_dirs(db, legacy_pid) {
+        .Ok(ds) => ds,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if dirs.is_empty() {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    .Ok(.Some(dirs[0].id.clone()))
+}
+
+priv struct DwsTaskWorkspaceRow {
+    directory_id: str
+    path: Option<str>
+    branch: Option<str>
+    branch_changed: bool
+    allocated_branch: Option<str>
+    base_ref: Option<str>
+    base_commit: Option<str>
+    base_sync: Option<str>
+}
+
+priv fn dws_list_task_workspaces(
+    db: SqliteDb,
+    task_id: str,
+) -> Vec<DwsTaskWorkspaceRow> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DwsTaskWorkspaceRow> = []
+    let stmt = db.prepare(
+        "SELECT directory_id, path, branch, branch_changed, allocated_branch, base_ref, base_commit, base_sync
+         FROM task_workspace
+         WHERE task_id = ?1
+         ORDER BY position ASC, directory_id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    while stmt.step()? is .Row {
+        out.push(DwsTaskWorkspaceRow {
+            directory_id: stmt.column_text(0)?,
+            path: stmt.column_text_opt(1)?,
+            branch: stmt.column_text_opt(2)?,
+            branch_changed: stmt.column_i64(3) != 0,
+            allocated_branch: stmt.column_text_opt(4)?,
+            base_ref: stmt.column_text_opt(5)?,
+            base_commit: stmt.column_text_opt(6)?,
+            base_sync: stmt.column_text_opt(7)?,
+        })
+    }
+    out
+}
+
+priv fn dws_extract_base_sync_upstream(raw_opt: Option<str>) -> Option<str> {
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.is_empty() {
+        return .None
+    }
+    let raw_b = host_str_bytes(raw)
+    let raw_cur = std.json.Cursor.new(raw_b.view_of())
+    let doc = match host_json_parse_object(mut raw_cur) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    match acp_json_opt_str(doc, "upstream") {
+        .Some(u) if !u.is_empty() => .Some(u),
+        _ => .None,
+    }
+}
+
+priv struct DwsScopeParts {
+    owner_kind: str
+    owner_id: str
+    directory_id: str
+    machine_id: str
+}
+
+priv fn dws_make_scope(parts: DwsScopeParts) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('[')
+    if parts.owner_kind == "task" {
+        out.push_str(std.json.encode<str>(parts.owner_id))
+    } else {
+        out.push_str("{\"conversationId\":")
+        out.push_str(std.json.encode<str>(parts.owner_id))
+        out.push_byte('}')
+    }
+    out.push_byte(',')
+    out.push_str(std.json.encode<str>(parts.directory_id))
+    out.push_byte(',')
+    out.push_str(std.json.encode<str>(parts.machine_id))
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn dws_make_compare_key(project_id: str, directory_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("workspace.compare.[")
+    out.push_str(std.json.encode<str>(project_id))
+    out.push_byte(',')
+    out.push_str(std.json.encode<str>(directory_id))
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// Resolves a validated managed workspace root & machine from `taskId` / `conversationId` +
+/// optional `directoryId` / legacy `projectId`. NEVER trusts raw client filesystem paths!
+/// Enforces Bug Review `readOnly`, `agent_home` single-owner, `machineForAgent`, fail-closed
+/// Swarm `share`/`branch` bindings, `task.layerfs_machine_id`, Git `matchedRepo`, and empty-participants guard.
+pub fn domain_workspace_where(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> Result<DomainWorkspaceWhere, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    let task_id_opt = acp_json_opt_str(doc, "taskId")
+    let conv_id_opt = acp_json_opt_str(doc, "conversationId")
+    let req_dir_id = acp_json_opt_str(doc, "directoryId")
+    let req_proj_id = acp_json_opt_str(doc, "projectId")
+
+    let has_task = match task_id_opt {
+        .Some(t) if !t.is_empty() => true,
+        _ => false,
+    }
+    let has_conv = match conv_id_opt {
+        .Some(c) if !c.is_empty() => true,
+        _ => false,
+    }
+    if has_task == has_conv {
+        return .Err(("bad_args", "Specify one task or conversation"))
+    }
+
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
+    let branch_prefix = dws_branch_prefix(db)
+
+    if has_task {
+        let orig_task_id = task_id_opt ?? ""
+        // M-086: Bug Review companion subtask reads parent's checkout read-only!
+        let (resolved_task_id, read_only) = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT task_id FROM task_bug_review WHERE review_task_id = ?1 LIMIT 1;",
+            orig_task_id,
+        ) {
+            .Ok(.Some(parent_tid)) if !parent_tid.is_empty() => (parent_tid, true),
+            _ => (orig_task_id.clone(), false),
+        }
+
+        let task_res: Result<Option<(str, Option<str>, str, Option<str>, Option<i64>, Option<str>, Option<str>, Option<str>)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT id, project_id, workspace_mode, base_branch, base_task_number, worktree_path, assignee_agent, layerfs_machine_id
+                 FROM task WHERE id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, resolved_task_id)?
+            match s.step()? {
+                .Done => Option.None,
+                .Row => Option.Some((
+                    s.column_text(0)?,
+                    s.column_text_opt(1)?,
+                    s.column_text(2)?,
+                    s.column_text_opt(3)?,
+                    s.column_i64_opt(4)?,
+                    s.column_text_opt(5)?,
+                    s.column_text_opt(6)?,
+                    s.column_text_opt(7)?,
+                )),
+            }
+        }
+        let task_tuple = match task_res {
+            .Ok(.Some(t)) => t,
+            .Ok(.None) => return .Err(("no_task", "No such task")),
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+        let (tid, proj_id_opt, ws_mode, base_branch, base_task_num, _wt_path, assignee_agent, layer_mid_opt) = task_tuple
+        let .Some(project_id) = proj_id_opt else {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        if project_id.is_empty() {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+
+        let proj_meta_opt = match try dws_load_project_meta(db, project_id) {
+            .Ok(m) => m,
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+        let .Some(proj_meta) = proj_meta_opt else {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+
+        let resolved_dir_req = match dws_resolve_legacy_directory_id(db, .Some(project_id.clone()), req_dir_id, req_proj_id) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+
+        let tws = match try dws_list_task_workspaces(db, tid) {
+            .Ok(rows) => rows,
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+        let pdirs = match try dws_load_project_dirs(db, project_id) {
+            .Ok(ds) => ds,
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+
+        let first_tw_dir: Option<str> = if !tws.is_empty() { .Some(tws[0].directory_id.clone()) } else { .None }
+        let target_dir_id: str = match resolved_dir_req {
+            .Some(d) => d,
+            .None => match first_tw_dir {
+                .Some(d) => d.clone(),
+                .None => if !pdirs.is_empty() { pdirs[0].id.clone() } else {
+                    return .Err(("no_workspace", "This workspace is unavailable"))
+                },
+            },
+        }
+
+        let bound_idx: Option<u64> = .None
+        for i in 0..tws.len() {
+            if tws[i].directory_id == target_dir_id {
+                bound_idx = .Some(i)
+                break
+            }
+        }
+        let dir_idx: Option<u64> = .None
+        for i in 0..pdirs.len() {
+            if pdirs[i].id == target_dir_id {
+                dir_idx = .Some(i)
+                break
+            }
+        }
+        let listed = bound_idx.is_some()
+            || (match first_tw_dir { .Some(f) => f == target_dir_id, .None => false })
+            || tws.is_empty()
+        let .Some(di) = dir_idx else {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        let dir = pdirs[di]
+        if !listed {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+
+        // M-086: Validate `agent_home` single-owner and `machineForAgent`!
+        let bound_agents: Vec<str> = []
+        if assignee_agent is .Some(ag) && !ag.is_empty() {
+            bound_agents.push(ag)
+        }
+        dws_validate_project_agents(db, proj_meta, bound_agents, dir.machine_id, primary_id)?
+
+        // M-087: Git projects MUST match an active `project_repo` checkout!
+        let (eff_remote_name, _eff_canonical_key): (Option<str>, Option<str>) = if proj_meta.mode == "git" {
+            dws_validate_git_project_checkout(db, project_id, dir.id)?
+        } else {
+            (dir.remote_name.clone(), dir.canonical_key.clone())
+        }
+
+        let is_local = dir.machine_id == primary_id || dir.machine_id == "primary"
+        let root_path: str = if layer_mid_opt is .Some(lmid) && !lmid.is_empty() {
+            // M-083: `task.layerfs_machine_id` resolves to `<dataDir>/layerfs-tasks/<taskId>`
+            if rt.subs.data_dir.is_empty() || lmid != primary_id || dir.machine_id != lmid {
+                return .Err(("no_workspace", "This workspace is unavailable"))
+            }
+            domain_layerfs_task_directory(rt.subs.data_dir, tid)
+        } else if ws_mode == "local" {
+            if bound_idx is .Some(bi) {
+                if tws[bi].path is .Some(bp) && !bp.is_empty() && bp != dir.path {
+                    return .Err(("no_workspace", "This workspace is unavailable"))
+                }
+            }
+            dir.path.clone()
+        } else {
+            match bound_idx {
+                .Some(bi) => match tws[bi].path {
+                    .Some(bp) if !bp.is_empty() => bp.clone(),
+                    _ => return .Err(("no_workspace", "This workspace is unavailable")),
+                },
+                .None => return .Err(("no_workspace", "This workspace is unavailable")),
+            }
+        }
+
+        if root_path.is_empty() || host_str_has_nul(root_path) {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        // M-082: NEVER call local `lstat` on non-local SSH paths!
+        let is_git = if is_local {
+            if root_path.byte(0) != '/' {
+                return .Err(("no_workspace", "This workspace is unavailable"))
+            }
+            match try std.sys.Fs.lstat(root_path) {
+                .Ok(st) if st.kind == .Dir => (),
+                _ => return .Err(("no_workspace", "This workspace is unavailable")),
+            }
+            dws_has_git_marker(root_path)
+        } else {
+            true
+        }
+
+        let is_first = match first_tw_dir {
+            .Some(f) => f == target_dir_id,
+            .None => true,
+        }
+        let base: Option<str> = .None
+        let explicit_base = false
+        if is_first {
+            if base_branch is .Some(bb) && !bb.is_empty() {
+                base = .Some(bb)
+                explicit_base = base_task_num.is_none()
+            }
+        }
+        if base.is_none() {
+            if bound_idx is .Some(bi) {
+                let b = tws[bi]
+                if dws_extract_base_sync_upstream(b.base_sync) is .Some(up) {
+                    base = .Some(up)
+                } else if b.base_ref is .Some(br) && !br.is_empty() {
+                    base = .Some(br.clone())
+                }
+            }
+        }
+
+        return .Ok(DomainWorkspaceWhere {
+            owner_kind: "task",
+            owner_id: orig_task_id.clone(),
+            project_id: project_id.clone(),
+            directory_id: dir.id.clone(),
+            machine_id: dir.machine_id.clone(),
+            local: is_local,
+            path: root_path,
+            scope: dws_make_scope(DwsScopeParts { owner_kind: "task", owner_id: orig_task_id.clone(), directory_id: dir.id.clone(), machine_id: dir.machine_id.clone() }),
+            compare_key: dws_make_compare_key(project_id, dir.id),
+            base,
+            default_branch: match dir.default_branch { .Some(v) => .Some(v.clone()), .None => .None },
+            explicit_base,
+            remote_name: eff_remote_name,
+            task_branch_prefix: branch_prefix,
+            read_only,
+            is_git,
+        })
+    }
+
+    // Conversation owner branch
+    let conv_id = conv_id_opt ?? ""
+    let conv_res: Result<Option<(str, str, str, Option<str>, Option<str>, Option<str>)>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT id, project_id, kind, task_id, workspace_task_id, swarm_id
+             FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, conv_id)?
+        match s.step()? {
+            .Done => Option.None,
+            .Row => Option.Some((
+                s.column_text(0)?,
+                s.column_text(1)?,
+                s.column_text(2)?,
+                s.column_text_opt(3)?,
+                s.column_text_opt(4)?,
+                s.column_text_opt(5)?,
+            )),
+        }
+    }
+    let conv_tuple = match conv_res {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return .Err(("no_workspace", "This workspace is unavailable")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let (cid, project_id, kind, c_task_id, c_ws_task_id, c_swarm_id) = conv_tuple
+    if kind != "group" || c_task_id.is_some() || c_ws_task_id.is_some() {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let proj_meta_opt = match try dws_load_project_meta(db, project_id) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let .Some(proj_meta) = proj_meta_opt else {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
+    // M-087: Empty-participants guard — a conversation with no participants has no bound workspace!
+    let members: Vec<str> = match try {
+        let out_m: Vec<str> = []
+        let ms = db.prepare("SELECT agent_id FROM participant WHERE conversation_id = ?1 ORDER BY invited_at ASC;")?
+        defer ms.finalize_quiet()
+        ms.bind_text(1, cid)?
+        while ms.step()? is .Row {
+            out_m.push(ms.column_text(0)?)
+        }
+        out_m
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if members.is_empty() {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
+    let resolved_dir_req = match dws_resolve_legacy_directory_id(db, .Some(project_id.clone()), req_dir_id, req_proj_id) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let conv_dirs: Vec<str> = match try {
+        let ds = db.prepare(
+            "SELECT directory_id FROM effective_conversation_directory
+             WHERE conversation_id = ?1 ORDER BY position ASC, directory_id ASC;",
+        )?
+        defer ds.finalize_quiet()
+        ds.bind_text(1, cid)?
+        let out: Vec<str> = []
+        while ds.step()? is .Row {
+            out.push(ds.column_text(0)?)
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if conv_dirs.is_empty() {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
+    // M-086: Fail-closed Swarm `share`/`branch` worker working-copy bindings!
+    let swarm_loc_opt: Option<(str, str)> = match try {
+        let ss = db.prepare(
+            "SELECT sm.cwd, s.task_id FROM swarm_member sm
+             JOIN swarm s ON s.id = sm.swarm_id
+             WHERE sm.conversation_id = ?1 AND sm.cwd <> '' LIMIT 1;",
+        )?
+        defer ss.finalize_quiet()
+        ss.bind_text(1, cid)?
+        match ss.step()? {
+            .Row => Option<(str, str)>.Some((ss.column_text(0)?, ss.column_text(1)?)),
+            .Done => Option<(str, str)>.None,
+        }
+    } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if c_swarm_id is .Some(swid) && !swid.is_empty() && swarm_loc_opt.is_none() {
+        // Missing worker binding MUST fail closed — never fall back to project checkout!
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
+    let matched_swarm_dir: Option<str> = .None
+    let swarm_cwd_val: Option<str> = .None
+    if swarm_loc_opt is .Some((scwd, stask_id)) {
+        let chat_dir_recs: Vec<DwsDirRecord> = []
+        for ci in 0..conv_dirs.len() {
+            if (try dws_get_directory(db, conv_dirs[ci])) is .Ok(.Some(dr)) {
+                chat_dir_recs.push(dr)
+            }
+        }
+        let owner_tws: Vec<DwsTaskWorkspaceRow> = if !stask_id.is_empty() {
+            match try dws_list_task_workspaces(db, stask_id) { .Ok(v) => v, .Err(_) => [] }
+        } else { [] }
+        let is_sw_local = !chat_dir_recs.is_empty() && (chat_dir_recs[0].machine_id == primary_id || chat_dir_recs[0].machine_id == "primary")
+        let matched = dws_match_swarm_directory(scwd, chat_dir_recs, owner_tws, is_sw_local)
+        if matched.is_none() {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        matched_swarm_dir = matched
+        swarm_cwd_val = .Some(scwd)
+    }
+
+    let default_target_dir = match matched_swarm_dir {
+        .Some(md) => md.clone(),
+        .None => conv_dirs[0].clone(),
+    }
+    let target_dir_id = match resolved_dir_req {
+        .Some(d) => d,
+        .None => default_target_dir.clone(),
+    }
+    let in_conv = for i in 0..conv_dirs.len() {
+        if conv_dirs[i] == target_dir_id { break true }
+    } else { false }
+    if !in_conv {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let dir_opt = match try dws_get_directory(db, target_dir_id) {
+        .Ok(d) => d,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let .Some(dir) = dir_opt else {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+
+    dws_validate_project_agents(db, proj_meta, members, dir.machine_id, primary_id)?
+    let (eff_remote_name, _eff_canonical_key): (Option<str>, Option<str>) = if proj_meta.mode == "git" {
+        dws_validate_git_project_checkout(db, project_id, dir.id)?
+    } else {
+        (Option<str>.None, Option<str>.None)
+    }
+
+    let use_swarm_cwd = match (swarm_cwd_val, matched_swarm_dir) {
+        (.Some(_), .Some(md)) => target_dir_id == md,
+        _ => false,
+    }
+    let eff_path = if use_swarm_cwd { swarm_cwd_val ?? dir.path } else { dir.path.clone() }
+    if eff_path.is_empty() || host_str_has_nul(eff_path) {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let is_local = dir.machine_id == primary_id || dir.machine_id == "primary"
+    let is_git = if is_local {
+        if eff_path.byte(0) != '/' {
+            return .Err(("no_workspace", "This workspace is unavailable"))
+        }
+        match try std.sys.Fs.lstat(eff_path) {
+            .Ok(st) if st.kind == .Dir => (),
+            _ => return .Err(("no_workspace", "This workspace is unavailable")),
+        }
+        dws_has_git_marker(eff_path)
+    } else {
+        true
+    }
+
+    .Ok(DomainWorkspaceWhere {
+        owner_kind: "conversation",
+        owner_id: cid.clone(),
+        project_id: project_id.clone(),
+        directory_id: dir.id.clone(),
+        machine_id: dir.machine_id.clone(),
+        local: is_local,
+        path: eff_path,
+        scope: dws_make_scope(DwsScopeParts { owner_kind: "conversation", owner_id: cid.clone(), directory_id: dir.id.clone(), machine_id: dir.machine_id.clone() }),
+        compare_key: dws_make_compare_key(project_id, dir.id),
+        base: .None,
+        default_branch: dir.default_branch,
+        explicit_base: false,
+        remote_name: eff_remote_name,
+        task_branch_prefix: branch_prefix,
+        read_only: false,
+        is_git,
+    })
+}
+
+
+// ============================================================================
+// Ephemeral Connection-Scoped Temp Tables (Drafts & Scan Facts Cache)
+// ============================================================================
+
+priv fn dws_has_temp_table(db: SqliteDb, name: str) -> bool needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, name)?
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dws_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_drafts (
+            conversation_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            directory_id TEXT NOT NULL,
+            machine_id TEXT NOT NULL,
+            agent_id TEXT,
+            name TEXT NOT NULL,
+            name_source TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_facts (
+            ws_key TEXT PRIMARY KEY,
+            facts_json TEXT NOT NULL,
+            checked_at INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_leftovers (
+            ws_key TEXT PRIMARY KEY,
+            machine_id TEXT NOT NULL,
+            project_dir_id TEXT NOT NULL,
+            path TEXT NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_scan_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            going INTEGER NOT NULL DEFAULT 0,
+            done INTEGER NOT NULL DEFAULT 0,
+            total INTEGER NOT NULL DEFAULT 0,
+            at INTEGER
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_git_locks (
+            lock_key TEXT PRIMARY KEY
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_pr_cache (
+            cache_key TEXT PRIMARY KEY,
+            result_json TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+         );",
+    )?
+}
+
+
+// ============================================================================
+// Standard Domain Dispatch & State Projection (`workspaces`)
+// ============================================================================
+
+/// Dispatches all 19 `D15 Workspace` canonical non-browser ops (15 `taskWorkspace.*` + 4 `workspaces.*`).
+/// Strictly verifies an in-process internal host caller (`conn_id == 0`, no paired device,
+/// local loopback) for unadvertised internal `_*` dispatch hooks.
+priv fn dws_is_internal_caller(caller: CallerContext) -> bool {
+    caller.conn_id == 0u64 && caller.device_id.is_none() && caller.transport == .LocalLoopback
+}
+
+pub fn domain_workspace_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if target == "layerfs" {
+        return domain_layerfs_dispatch(db, mut rt, target, action, args_raw, caller, now_ms)
+    }
+    if target == "rustAcceleration" {
+        return domain_rust_acceleration_dispatch(db, rt, target, action, args_raw, caller, now_ms)
+    }
+    if target == "taskWorkspace" {
+        let is_ours = action == "status"
+            || action == "setComparison"
+            || action == "diff"
+            || action == "diffBatch"
+            || action == "file"
+            || action == "tree"
+            || action == "search"
+            || action == "save"
+            || action == "commit"
+            || action == "sessionCreate"
+            || action == "sessionDiscard"
+            || action == "sessionList"
+            || action == "sessionHistory"
+            || action == "pullRequest"
+            || action == "pullRequestDetails"
+            || action == "pullRequestDiff"
+            || action == "delivery"
+            || action == "requestDelivery"
+        if !is_ours {
+            return .None
+        }
+        let args_bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
+        let args_cur = std.json.Cursor.new(args_bytes.view_of())
+        let doc = match host_json_parse_object(mut args_cur) {
+            .Ok(d) => d,
+            .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+        }
+        if action == "status" {
+            return .Some(dws_handle_status(db, rt, doc))
+        }
+        if action == "setComparison" {
+            return .Some(dws_handle_set_comparison(db, rt, doc, now_ms))
+        }
+        if action == "diff" {
+            return .Some(dws_handle_diff(db, rt, doc))
+        }
+        if action == "diffBatch" {
+            return .Some(dws_handle_diff_batch(db, rt, doc))
+        }
+        if action == "file" {
+            return .Some(dws_handle_file(db, rt, doc))
+        }
+        if action == "tree" {
+            return .Some(dws_handle_tree(db, rt, doc))
+        }
+        if action == "search" {
+            return .Some(dws_handle_search(db, rt, doc))
+        }
+        if action == "save" {
+            return .Some(dws_handle_save(db, rt, doc))
+        }
+        if action == "commit" {
+            return .Some(dws_handle_commit(db, rt, doc))
+        }
+        if action == "sessionCreate" {
+            return .Some(dws_handle_session_create(db, rt, doc, now_ms))
+        }
+        if action == "sessionDiscard" {
+            return .Some(dws_handle_session_discard(db, doc))
+        }
+        if action == "sessionList" {
+            return .Some(dws_handle_session_list(db, doc))
+        }
+        if action == "sessionHistory" {
+            return .Some(dws_handle_session_history(db))
+        }
+        if action == "pullRequest" {
+            return .Some(dws_handle_pull_request(db, rt, doc, now_ms))
+        }
+        if action == "pullRequestDetails" {
+            return .Some(dws_handle_pull_request_details(db, rt, doc))
+        }
+        if action == "pullRequestDiff" {
+            let tid = acp_json_opt_str(doc, "taskId") ?? ""
+            let url = acp_json_opt_str(doc, "url") ?? ""
+            let did = acp_json_opt_str(doc, "directoryId")
+            return .Some(domain_workspace_pull_request_diff(db, rt, tid, url, did))
+        }
+        if action == "delivery" {
+            return .Some(dws_handle_delivery(db, rt, doc))
+        }
+        if action == "requestDelivery" {
+            return .Some(dws_handle_request_delivery(db, rt, doc, now_ms))
+        }
+        return .None
+    }
+
+    if target == "workspaces" {
+        let is_ours = action == "scan"
+            || action == "setSettings"
+            || action == "runNow"
+            || action == "remove"
+            || action == "unmountFinished"
+            || action == "_pollDelivery"
+        if !is_ours {
+            return .None
+        }
+        let args_bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
+        let args_cur = std.json.Cursor.new(args_bytes.view_of())
+        let doc = match host_json_parse_object(mut args_cur) {
+            .Ok(d) => d,
+            .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+        }
+        if action == "scan" {
+            return .Some(dws_handle_workspaces_scan(db, rt, now_ms))
+        }
+        if action == "setSettings" {
+            return .Some(dws_handle_workspaces_set_settings(db, doc, now_ms))
+        }
+        if action == "runNow" {
+            return .Some(dws_handle_workspaces_run_now(db, mut rt, now_ms))
+        }
+        if action == "remove" {
+            return .Some(dws_handle_workspaces_remove(db, mut rt, doc, now_ms))
+        }
+        if action == "unmountFinished" {
+            let mid_opt = acp_json_opt_str(doc, "machineId")
+            return .Some(domain_layerfs_unmount_finished(db, mut rt, mid_opt, false, now_ms))
+        }
+        if action == "_pollDelivery" {
+            if !dws_is_internal_caller(caller) {
+                return .None
+            }
+            let evs = domain_workspace_poll_delivery(db, rt, now_ms)
+            return .Some(.Ok { result_json: "{\"polled\":true}", events: move evs })
+        }
+    }
+    .None
+}
+
+/// Projects the `workspaces` state target (`list`, `settings`, `report`) matching
+/// `STATE_TARGET_SECTIONS.workspaces` & `WorkspaceSections` in `@yuki/client-contracts`,
+/// and delegates `rustAcceleration` state projection cleanly until `W3D-1` mounts it top-level.
+pub fn domain_workspace_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target == "rustAcceleration" {
+        return domain_rust_acceleration_project_state(db, rt, target, compact, now_ms)
+    }
+    let _ = rt
+    let _ = compact
+    if target != "workspaces" {
+        return .None
+    }
+    let settings = dws_read_settings(db)
+    let settings_json = dws_encode_settings(settings)
+
+    // Load cached facts if temp table exists
+    let facts_raw: Map<str, (str, i64)> = if dws_has_temp_table(db, "_domain_workspace_facts") {
+        match try {
+            let m: Map<str, (str, i64)> = Map.new()
+            let s = db.prepare("SELECT ws_key, facts_json, checked_at FROM _domain_workspace_facts;")?
+            defer s.finalize_quiet()
+            while s.step()? is .Row {
+                m.insert(s.column_text(0)?, (s.column_text(1)?, s.column_i64(2)))
+            }
+            m
+        } {
+            .Ok(m) => m,
+            .Err(_) => Map.new(),
+        }
+    } else {
+        Map.new()
+    }
+
+    // Build `list: WorkspaceView[]`
+    let list_buf = std.bytes.Bytes.with_capacity(512)
+    list_buf.push_byte('[')
+    let list_count: u64 = 0
+    if (try dws_list_claimed_worktrees(db)) is .Ok(claimed) {
+        for i in 0..claimed.len() {
+            let one = claimed[i]
+            let key = dws_task_key(one.task_id, one.directory_id)
+            let is_run = match try host_task_running(db, one.task_id) { .Ok(v) => v, .Err(_) => false }
+            if list_count > 0 { list_buf.push_byte(',') }
+            list_count += 1
+            list_buf.push_str("{\"key\":")
+            list_buf.push_str(std.json.encode<str>(key))
+            list_buf.push_str(",\"kind\":\"task\",\"taskId\":")
+            list_buf.push_str(std.json.encode<str>(one.task_id))
+            list_buf.push_str(",\"number\":")
+            list_buf.push_i64(one.task_number)
+            list_buf.push_str(",\"title\":")
+            list_buf.push_str(std.json.encode<str>(one.title))
+            list_buf.push_str(",\"status\":")
+            list_buf.push_str(std.json.encode<str>(one.status))
+            list_buf.push_str(",\"archived\":")
+            list_buf.push_str(if one.archived { "true" } else { "false" })
+            list_buf.push_str(",\"running\":")
+            list_buf.push_str(if is_run { "true" } else { "false" })
+            if domain_layerfs_is_mounted(db, key) is .Some(lm) {
+                list_buf.push_str(",\"layerfsMounted\":")
+                list_buf.push_str(if lm { "true" } else { "false" })
+            }
+            list_buf.push_str(",\"projectId\":")
+            match one.project_id {
+                .Some(pid) => list_buf.push_str(std.json.encode<str>(pid)),
+                .None => list_buf.push_str("null"),
+            }
+            list_buf.push_str(",\"directoryId\":")
+            list_buf.push_str(std.json.encode<str>(one.directory_id))
+            list_buf.push_str(",\"projectName\":")
+            list_buf.push_str(std.json.encode<str>(dws_basename(one.directory_path)))
+            list_buf.push_str(",\"machineId\":")
+            list_buf.push_str(std.json.encode<str>(one.machine_id))
+            list_buf.push_str(",\"machineName\":")
+            list_buf.push_str(std.json.encode<str>(one.machine_name))
+            list_buf.push_str(",\"path\":")
+            list_buf.push_str(std.json.encode<str>(one.path))
+            list_buf.push_str(",\"branch\":")
+            match one.branch {
+                .Some(br) => list_buf.push_str(std.json.encode<str>(br)),
+                .None => list_buf.push_str("null"),
+            }
+            list_buf.push_str(",\"updatedAt\":")
+            list_buf.push_i64(one.updated_at)
+            match facts_raw.lookup(key) {
+                .Some((fjson, cat)) => {
+                    list_buf.push_str(",\"facts\":")
+                    list_buf.push_str(fjson)
+                    list_buf.push_str(",\"checkedAt\":")
+                    list_buf.push_i64(cat)
+                    list_buf.push_str(",\"verdict\":")
+                    match dws_parse_cached_facts(fjson) {
+                        .Some(pf) => {
+                            let vc = dws_auto_verdict_code(
+                                false,
+                                one.machine_online,
+                                pf,
+                                one.status,
+                                one.archived,
+                                one.has_children,
+                                is_run,
+                                one.updated_at,
+                                settings,
+                                now_ms,
+                            )
+                            list_buf.push_str(dws_encode_verdict(vc, one.updated_at, settings, now_ms))
+                        },
+                        .None => list_buf.push_str("null"),
+                    }
+                },
+                .None => {
+                    list_buf.push_str(",\"facts\":null,\"checkedAt\":null,\"verdict\":null")
+                },
+            }
+            list_buf.push_byte('}')
+        }
+    }
+
+    // Append scanned leftovers if any
+    if dws_has_temp_table(db, "_domain_workspace_leftovers") {
+        let lrows: Vec<(str, str, str, str)> = match try {
+            let out_l: Vec<(str, str, str, str)> = []
+            let ls = db.prepare("SELECT ws_key, machine_id, project_dir_id, path FROM _domain_workspace_leftovers ORDER BY ws_key ASC;")?
+            defer ls.finalize_quiet()
+            while ls.step()? is .Row {
+                out_l.push((ls.column_text(0)?, ls.column_text(1)?, ls.column_text(2)?, ls.column_text(3)?))
+            }
+            out_l
+        } {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        for li in 0..lrows.len() {
+            let (lkey, mid, dir_id, lpath) = lrows[li]
+            if list_count > 0 { list_buf.push_byte(',') }
+            list_count += 1
+            list_buf.push_str("{\"key\":")
+            list_buf.push_str(std.json.encode<str>(lkey))
+            list_buf.push_str(",\"kind\":\"leftover\",\"taskId\":null,\"number\":null,\"title\":null,\"status\":null,\"archived\":false,\"running\":false")
+            if domain_layerfs_is_mounted(db, lkey) is .Some(lm) {
+                list_buf.push_str(",\"layerfsMounted\":")
+                list_buf.push_str(if lm { "true" } else { "false" })
+            }
+            list_buf.push_str(",\"projectId\":null,\"directoryId\":")
+            list_buf.push_str(std.json.encode<str>(dir_id))
+            list_buf.push_str(",\"projectName\":null,\"machineId\":")
+            list_buf.push_str(std.json.encode<str>(mid))
+            list_buf.push_str(",\"machineName\":")
+            list_buf.push_str(std.json.encode<str>(mid))
+            list_buf.push_str(",\"path\":")
+            list_buf.push_str(std.json.encode<str>(lpath))
+            list_buf.push_str(",\"branch\":null,\"updatedAt\":null")
+            match facts_raw.lookup(lkey) {
+                .Some((fjson, cat)) => {
+                    list_buf.push_str(",\"facts\":")
+                    list_buf.push_str(fjson)
+                    list_buf.push_str(",\"checkedAt\":")
+                    list_buf.push_i64(cat)
+                    list_buf.push_str(",\"verdict\":")
+                    match dws_parse_cached_facts(fjson) {
+                        .Some(pf) => {
+                            let vc = dws_auto_verdict_code(true, true, pf, "", false, false, false, 0, settings, now_ms)
+                            list_buf.push_str(dws_encode_verdict(vc, 0, settings, now_ms))
+                        },
+                        .None => list_buf.push_str("null"),
+                    }
+                },
+                .None => list_buf.push_str(",\"facts\":null,\"checkedAt\":null,\"verdict\":null"),
+            }
+            list_buf.push_byte('}')
+        }
+    }
+    list_buf.push_byte(']')
+
+    // Build `report` section from `workspace_cleanup_run` + `_domain_workspace_scan_meta`
+    let run_rows_loaded: Vec<(str, str, i64, i64, i64, i64, i64, str)> = match try {
+        let out_r: Vec<(str, str, i64, i64, i64, i64, i64, str)> = []
+        let rs = db.prepare(
+            "SELECT id, trigger, started_at, finished_at, removed, kept, failed, rows
+             FROM workspace_cleanup_run ORDER BY started_at DESC LIMIT ?1;",
+        )?
+        defer rs.finalize_quiet()
+        rs.bind_i64(1, DWS_RUNS_KEPT)?
+        while rs.step()? is .Row {
+            out_r.push((
+                rs.column_text(0)?,
+                rs.column_text(1)?,
+                rs.column_i64(2),
+                rs.column_i64(3),
+                rs.column_i64(4),
+                rs.column_i64(5),
+                rs.column_i64(6),
+                rs.column_text(7)?,
+            ))
+        }
+        out_r
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let runs_buf = std.bytes.Bytes.with_capacity(256)
+    runs_buf.push_byte('[')
+    let last_finished: Option<i64> = .None
+    for ri in 0..run_rows_loaded.len() {
+        let (rid, trig, sat, fat, rem, kept, fail_c, rjson) = run_rows_loaded[ri]
+        if last_finished.is_none() {
+            last_finished = .Some(fat)
+        }
+        if ri > 0 { runs_buf.push_byte(',') }
+        runs_buf.push_str("{\"id\":")
+        runs_buf.push_str(std.json.encode<str>(rid))
+        runs_buf.push_str(",\"trigger\":")
+        runs_buf.push_str(std.json.encode<str>(trig))
+        runs_buf.push_str(",\"startedAt\":")
+        runs_buf.push_i64(sat)
+        runs_buf.push_str(",\"finishedAt\":")
+        runs_buf.push_i64(fat)
+        runs_buf.push_str(",\"counts\":{\"removed\":")
+        runs_buf.push_i64(rem)
+        runs_buf.push_str(",\"kept\":")
+        runs_buf.push_i64(kept)
+        runs_buf.push_str(",\"failed\":")
+        runs_buf.push_i64(fail_c)
+        runs_buf.push_str("},\"rows\":")
+        runs_buf.push_str(if rjson.is_empty() { "[]" } else { rjson })
+        runs_buf.push_byte('}')
+    }
+    runs_buf.push_byte(']')
+
+    let none_at: Option<i64> = .None
+    let (scan_going, scan_done, scan_total, scan_at): (bool, i64, i64, Option<i64>) =
+        if dws_has_temp_table(db, "_domain_workspace_scan_meta") {
+            match try {
+                let ms = db.prepare("SELECT going, done, total, at FROM _domain_workspace_scan_meta WHERE id = 1 LIMIT 1;")?
+                defer ms.finalize_quiet()
+                if ms.step()? is .Row {
+                    (ms.column_i64(0) != 0, ms.column_i64(1), ms.column_i64(2), ms.column_i64_opt(3)?)
+                } else {
+                    (false, 0i64, 0i64, none_at)
+                }
+            } {
+                .Ok(v) => v,
+                .Err(_) => (false, 0i64, 0i64, none_at),
+            }
+        } else {
+            (false, 0i64, 0i64, none_at)
+        }
+
+    let rep_buf = std.bytes.Bytes.with_capacity(256 + runs_buf.len())
+    rep_buf.push_str("{\"running\":false,\"nextRunAt\":")
+    if dws_any_rule_on(settings) {
+        let next_at = match last_finished {
+            .Some(lf) => lf + 3_600_000i64,
+            .None => now_ms,
+        }
+        rep_buf.push_i64(next_at)
+    } else {
+        rep_buf.push_str("null")
+    }
+    rep_buf.push_str(",\"runs\":")
+    rep_buf.push_bytes(runs_buf.view_of())
+    rep_buf.push_str(",\"scan\":{\"going\":")
+    rep_buf.push_str(if scan_going { "true" } else { "false" })
+    rep_buf.push_str(",\"done\":")
+    rep_buf.push_i64(scan_done)
+    rep_buf.push_str(",\"total\":")
+    rep_buf.push_i64(scan_total)
+    rep_buf.push_str(",\"at\":")
+    match scan_at {
+        .Some(at) => rep_buf.push_i64(at),
+        .None => rep_buf.push_str("null"),
+    }
+    rep_buf.push_byte('}')
+    if domain_layerfs_project_slots_json(db) is .Some(slots_json) {
+        rep_buf.push_str(",\"layerfsMachines\":")
+        rep_buf.push_str(slots_json)
+    }
+    rep_buf.push_byte('}')
+
+    let pairs: Vec<(str, str)> = [
+        ("list", list_buf.into_str_lossy()),
+        ("settings", settings_json),
+        ("report", rep_buf.into_str_lossy()),
+    ]
+    .Some(WireTargetSnapshot.from_pairs(pairs))
+}
+

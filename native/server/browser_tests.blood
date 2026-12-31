@@ -1,0 +1,1616 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 12 S3 Browser Companion Bridge, Agent HITL/Console & Unit Tests
+// ============================================================================
+
+/// Idle companion shutdown threshold (10 minutes in milliseconds).
+pub const DOMAIN_BROWSER_COMPANION_IDLE_TIMEOUT_MS: i64 = 600_000
+/// Maximum evaluate expression length (64 KiB).
+pub const DOMAIN_BROWSER_MAX_EVALUATE_CHARS: u64 = 65_536
+priv const DOMAIN_BROWSER_COMPANION_MAX_LINE_BYTES: u64 = 4_194_304
+priv const DOMAIN_BROWSER_COMPANION_STDERR_CAP: u64 = 4_096
+priv const DOMAIN_BROWSER_COMPANION_MAX_TIMEOUT_MS: u64 = 60_000
+
+priv fn dbrow_is_mutating_agent_cmd(kind: str) -> bool {
+    kind == "navigate"
+        || kind == "back"
+        || kind == "forward"
+        || kind == "reload"
+        || kind == "stop"
+        || kind == "click"
+        || kind == "fill"
+        || kind == "type"
+        || kind == "press"
+        || kind == "select"
+        || kind == "scroll"
+        || kind == "upload"
+        || kind == "wait"
+        || kind == "evaluate"
+        || kind == "input"
+}
+
+priv fn dbrow_is_secret_taint_blocked_for_agent(kind: str) -> bool {
+    dbrow_is_mutating_agent_cmd(kind)
+        || kind == "snapshot"
+        || kind == "screenshot"
+        || kind == "console"
+        || kind == "network"
+        || kind == "readDownload"
+        || kind == "close"
+}
+
+
+/// Validates agent-supplied evaluate script size against `DOMAIN_BROWSER_MAX_EVALUATE_CHARS` (64 KiB).
+pub fn domain_browser_fits_evaluate_expr(expr: str) -> bool {
+    expr.len() <= DOMAIN_BROWSER_MAX_EVALUATE_CHARS
+}
+
+/// Begins an agent automation operation on `browser_id` within `scope`:
+/// - Enforces workspace ownership (`unknown_browser`).
+/// - Fail-closed refusal (`browser_secret_tainted`) when `secretTaint == true` for all
+///   agent mutations/reads/close.
+/// - Refuses mutating ops / close under human takeover (`browser_control_conflict`).
+/// - Increments `active_agent_ops` refcount and transitions `"idle"` -> `"agent"`.
+/// Returns `.Ok((counted_as_drive, state_event_opt))`. Callers MUST pair every `.Ok((true, _))`
+/// with `domain_browser_agent_end(...)` (even on error!) to roll back `active_agent_ops`.
+pub fn domain_browser_agent_begin(
+    db: SqliteDb,
+    scope: str,
+    browser_id: str,
+    command_kind: str,
+    agent_label: Option<str>,
+    now_ms: i64,
+) -> Result<(bool, Option<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi } {
+    let .Some(tab) = dbrow_get_tab(db, browser_id) else {
+        return .Err(("unknown_browser", "That browser tab is not this workspace's"))
+    }
+    if !tab.open || tab.scope != scope {
+        return .Err(("unknown_browser", "That browser tab is not this workspace's"))
+    }
+    if tab.secret_taint || tab.control == "secretTaint" {
+        if dbrow_is_secret_taint_blocked_for_agent(command_kind) {
+            return .Err((
+                "browser_secret_tainted",
+                "Tab '$browser_id' is under secretTaint privacy protection; agent '$command_kind' is blocked",
+            ))
+        }
+        return .Ok((false, .None))
+    }
+    if tab.control == "human" && (dbrow_is_mutating_agent_cmd(command_kind) || command_kind == "close") {
+        return .Err((
+            "browser_control_conflict",
+            "Tab '$browser_id' is currently under human takeover control",
+        ))
+    }
+    if !dbrow_is_mutating_agent_cmd(command_kind) {
+        return .Ok((false, .None))
+    }
+    let next_ops = tab.active_agent_ops + 1i64
+    let next_ctrl = if tab.control == "idle" { "agent" } else { tab.control.clone() }
+    let next_label: Option<str> = match agent_label {
+        .Some(lbl) if !lbl.is_empty() => Option.Some(lbl.clone()),
+        _ => dbrow_clone_opt_str(tab.active_agent_label),
+    }
+    let transitioned = tab.control == "idle"
+    let next_rev = if transitioned { tab.state_rev + 1i64 } else { tab.state_rev }
+    if (try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET active_agent_ops = ?1, control = ?2, active_agent_label = ?3,
+                 state_rev = ?4, updated_at = ?5, last_activity_at = ?5
+             WHERE browser_id = ?6;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, next_ops)?
+        u.bind_text(2, next_ctrl)?
+        match next_label {
+            .Some(l) => u.bind_text(3, l)?,
+            .None => u.bind_null(3)?,
+        }
+        u.bind_i64(4, next_rev)?
+        u.bind_i64(5, now_ms)?
+        u.bind_text(6, browser_id)?
+        let _ = u.step()?
+    }) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+    if transitioned {
+        if dbrow_get_tab(db, browser_id) is .Some(updated) {
+            return .Ok((true, .Some(dbrow_make_state_event(updated, now_ms))))
+        }
+    }
+    .Ok((true, .None))
+}
+
+/// Completes or rolls back an agent automation operation's `active_agent_ops` refcount.
+/// Transitions `"agent"` -> `"idle"` ONLY when `active_agent_ops` drops to 0 AND control
+/// is still `"agent"` (preserving concurrent `"human"` / `"secretTaint"` takeovers per PM 065!).
+pub fn domain_browser_agent_end(
+    db: SqliteDb,
+    browser_id: str,
+    counted_as_drive: bool,
+    now_ms: i64,
+) -> Option<HostWireOutboundEvent> needs { SqliteFfi } {
+    if !counted_as_drive {
+        return .None
+    }
+    let .Some(tab) = dbrow_get_tab(db, browser_id) else {
+        return .None
+    }
+    if !tab.open {
+        return .None
+    }
+    let next_ops = if tab.active_agent_ops > 0i64 { tab.active_agent_ops - 1i64 } else { 0i64 }
+    let release_to_idle = next_ops == 0i64 && tab.control == "agent" && !tab.secret_taint
+    let next_ctrl = if release_to_idle { "idle" } else { tab.control.clone() }
+    let next_rev = if release_to_idle { tab.state_rev + 1i64 } else { tab.state_rev }
+    let updated_ok = match try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET active_agent_ops = ?1, control = ?2, active_agent_label = ?3,
+                 state_rev = ?4, updated_at = ?5, last_activity_at = ?5
+             WHERE browser_id = ?6;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, next_ops)?
+        u.bind_text(2, next_ctrl)?
+        if release_to_idle {
+            u.bind_null(3)?
+        } else {
+            match tab.active_agent_label {
+                .Some(l) => u.bind_text(3, l)?,
+                .None => u.bind_null(3)?,
+            }
+        }
+        u.bind_i64(4, next_rev)?
+        u.bind_i64(5, now_ms)?
+        u.bind_text(6, browser_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if updated_ok && release_to_idle {
+        if dbrow_get_tab(db, browser_id) is .Some(updated) {
+            return .Some(dbrow_make_state_event(updated, now_ms))
+        }
+    }
+    .None
+}
+
+
+/// Records one console entry for a live tab (updating `consoleErrorCount` when `level == "error"`).
+pub fn domain_browser_record_console(
+    db: SqliteDb,
+    browser_id: str,
+    level: str,
+    text: str,
+    ts: i64,
+    url: Option<str>,
+    line_number: Option<i64>,
+) -> bool needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return false
+    }
+    match try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_browser_console (browser_id, level, text, ts, url, line_number)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, browser_id)?
+        ins.bind_text(2, level)?
+        ins.bind_text(3, text)?
+        ins.bind_i64(4, ts)?
+        match url {
+            .Some(u) => ins.bind_text(5, u)?,
+            .None => ins.bind_null(5)?,
+        }
+        match line_number {
+            .Some(ln) => ins.bind_i64(6, ln)?,
+            .None => ins.bind_null(6)?,
+        }
+        let _ = ins.step()?
+        if level == "error" {
+            let u = db.prepare("UPDATE _domain_browser_tabs SET console_error_count = console_error_count + 1, state_rev = state_rev + 1, updated_at = ?1 WHERE browser_id = ?2;")?
+            defer u.finalize_quiet()
+            u.bind_i64(1, ts)?
+            u.bind_text(2, browser_id)?
+            let _ = u.step()?
+        }
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+
+// ============================================================================
+
+/// Parsed outbound NDJSON frame from `apps/host/browser-agent.mjs` (`src/browser-companion.ts`).
+pub enum BrowserCompanionOutboundFrame {
+    Ready { registration_json: str }
+    ResultOk { command_id: str, result_json: str }
+    ResultErr { command_id: str, error_code: str, error_message: str, error_json: str }
+    Event { event_json: str }
+    Fatal { message: str }
+}
+
+/// Reply returned by `browser_companion_roundtrip`.
+pub enum BrowserCompanionReply {
+    Ok { result_json: str }
+    Err { error_code: str, error_message: str, error_json: str }
+}
+
+/// On-demand supervisor for the local `browser-agent.mjs` NDJSON stdio companion process.
+/// Maintains ZERO idle processes at startup; spawns lazily only when a local tab is opened,
+/// and terminates cleanly via `{"type":"shutdown"}` on close/idle/host stop.
+pub struct BrowserCompanionHost {
+    pub command: str
+    pub base_args: Vec<str>
+    pub cwd: str
+    pub data_dir: str
+    pub next_cmd_seq: u64
+    pub child: Vec<std.sys.IoChild>
+    pub stdout_buf: std.bytes.Bytes
+    pub stderr_buf: BoundedStderr
+    pub buffered_events: Vec<str>
+    pub ready_registration_json: Option<str>
+    pub last_activity_ms: i64
+    pub active_tabs: u64
+    pub crash_count: u64
+    pub last_error: Option<str>
+}
+
+/// Creates an unstarted (lazy, 0-process) Scenario A companion supervisor.
+pub fn browser_companion_new(
+    command: str,
+    base_args: Vec<str>,
+    cwd: str,
+    data_dir: str,
+) -> BrowserCompanionHost {
+    let owned_args: Vec<str> = Vec.with_capacity(base_args.len())
+    for i in 0..base_args.len() {
+        owned_args.push(base_args[i].clone())
+    }
+    BrowserCompanionHost {
+        command: command.clone(),
+        base_args: owned_args,
+        cwd: cwd.clone(),
+        data_dir: data_dir.clone(),
+        next_cmd_seq: 1u64,
+        child: [],
+        stdout_buf: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: BoundedStderr.new(DOMAIN_BROWSER_COMPANION_STDERR_CAP),
+        buffered_events: [],
+        ready_registration_json: .None,
+        last_activity_ms: 0i64,
+        active_tabs: 0u64,
+        crash_count: 0u64,
+        last_error: .None,
+    }
+}
+
+pub fn browser_companion_is_running(comp: BrowserCompanionHost) -> bool {
+    !comp.child.is_empty()
+}
+
+pub fn browser_companion_pid(comp: BrowserCompanionHost) -> Option<u32> {
+    if !comp.child.is_empty() {
+        .Some(comp.child[0].pid())
+    } else {
+        .None
+    }
+}
+
+/// Encodes inbound frame #2: `{"type":"command","commandId":"...","command":{...}}`.
+pub fn browser_companion_encode_command(command_id: str, command_json: str) -> str {
+    let w = std.json.Writer.with_capacity(command_json.len() + command_id.len() + 48)
+    w.begin_object()
+    w.field_str("type", "command")
+    w.field_str("commandId", command_id)
+    w.key("command")
+    w.raw(command_json) ?? ()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes inbound frame #5: `{"type":"shutdown"}`.
+pub fn browser_companion_encode_shutdown() -> str {
+    "{\"type\":\"shutdown\"}"
+}
+
+/// Parses outbound NDJSON frames (`ready`, `result`, `event`, `fatal`) emitted by `browser-agent.mjs`.
+pub fn browser_companion_parse_frame(line: str) -> Result<BrowserCompanionOutboundFrame, str> {
+    let b = host_str_bytes(if line.is_empty() { "{}" } else { line })
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = host_json_parse_object(mut cur)?
+    let ftype = acp_json_opt_str(doc, "type") ?? ""
+    if ftype == "ready" {
+        let .Some(reg) = acp_json_opt_field(doc, "registration") else {
+            return .Err("ready frame missing registration")
+        }
+        let reg_raw = match dbrow_raw_str(reg) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("invalid ready registration"),
+        }
+        return .Ok(.Ready { registration_json: reg_raw })
+    }
+    if ftype == "result" {
+        let cmd_id = acp_json_opt_str(doc, "commandId") ?? ""
+        if cmd_id.is_empty() {
+            return .Err("result frame missing commandId")
+        }
+        let .Some(ok_flag) = acp_json_opt_bool(doc, "ok") else {
+            return .Err("result frame missing ok boolean")
+        }
+        if ok_flag {
+            let .Some(res) = acp_json_opt_field(doc, "result") else {
+                return .Err("ok result frame missing result")
+            }
+            let res_raw = match dbrow_raw_str(res) {
+                .Ok(r) => r,
+                .Err(_) => return .Err("invalid result payload"),
+            }
+            return .Ok(.ResultOk { command_id: cmd_id, result_json: res_raw })
+        }
+        let .Some(ef) = acp_json_opt_field(doc, "error") else {
+            return .Err("error result frame missing error")
+        }
+        let code = acp_json_opt_str(ef, "code") ?? "runtime_error"
+        let msg = acp_json_opt_str(ef, "message") ?? "companion command failed"
+        let err_raw = match dbrow_raw_str(ef) {
+            .Ok(r) => r,
+            .Err(_) => "{\"code\":\"runtime_error\",\"message\":\"companion command failed\"}",
+        }
+        return .Ok(.ResultErr {
+            command_id: cmd_id,
+            error_code: code,
+            error_message: msg,
+            error_json: err_raw,
+        })
+    }
+    if ftype == "event" {
+        let .Some(ev) = acp_json_opt_field(doc, "event") else {
+            return .Err("event frame missing event")
+        }
+        let ev_raw = match dbrow_raw_str(ev) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("invalid event payload"),
+        }
+        return .Ok(.Event { event_json: ev_raw })
+    }
+    if ftype == "fatal" {
+        let msg = acp_json_opt_str(doc, "message") ?? "companion fatal error"
+        return .Ok(.Fatal { message: msg })
+    }
+    .Err("unknown companion frame type '$ftype'")
+}
+
+priv fn dbrow_companion_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+priv fn dbrow_companion_drain_stderr(mut comp: BrowserCompanionHost) {
+    if comp.child.is_empty() {
+        return
+    }
+    let scratch = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        scratch.clear()
+        let n = try {
+            comp.child[0].read_stderr_within(mut scratch, 0)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        comp.stderr_buf.push(scratch.view_of())
+    }
+}
+
+priv fn dbrow_companion_abort_child(mut comp: BrowserCompanionHost, reason: str) needs { std.sys.Process } {
+    while !comp.child.is_empty() {
+        let popped: Option<std.sys.IoChild> = try {
+            .Some(comp.child.pop()?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if move popped is .Some(c) {
+            c.abort()
+        }
+    }
+    comp.stdout_buf.clear()
+    comp.ready_registration_json = .None
+    comp.crash_count += 1
+    comp.last_error = .Some(reason.clone())
+}
+
+priv fn dbrow_companion_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } fails { ServerError } {
+    if timeout_ms == 0 || timeout_ms > DOMAIN_BROWSER_COMPANION_MAX_TIMEOUT_MS {
+        fail ServerError.InvalidArg { detail: "companion timeoutMs out of range" }
+    }
+    let now = std.sys.Clock.now()
+    let delta = timeout_ms * 1_000_000u64
+    if now > 18_446_744_073_709_551_615u64 - delta {
+        18_446_744_073_709_551_615u64
+    } else {
+        now + delta
+    }
+}
+
+priv fn dbrow_companion_read_next_line(
+    mut comp: BrowserCompanionHost,
+    deadline_ns: u64,
+) -> str needs { std.sys.Clock } fails { ServerError } {
+    if comp.child.is_empty() {
+        fail ServerError.Process { detail: "browser companion process not running" }
+    }
+    loop {
+        match decode_line_frame(comp.stdout_buf, DOMAIN_BROWSER_COMPANION_MAX_LINE_BYTES)? {
+            .Ready { line, consumed } => {
+                comp.stdout_buf.consume(consumed)
+                if !line.trim().is_empty() {
+                    return line
+                }
+                continue
+            },
+            .Incomplete => {
+                dbrow_companion_drain_stderr(mut comp)
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    fail ServerError.Timeout { context: "browser_companion.read_stdout" }
+                }
+                let rem = deadline_ns - now
+                let step = if rem > 50_000_000 { 50_000_000 } else { rem }
+                let got: i64 = try {
+                    comp.child[0].read_stdout_within(mut comp.stdout_buf, step)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => -1,
+                    err => fail io_err("browser_companion.read_stdout", err),
+                }
+                if got == 0 {
+                    fail ServerError.Process { detail: "browser companion EOF (process exited)" }
+                }
+            },
+        }
+    }
+}
+
+/// Lazily spawns the Scenario A `browser-agent.mjs` companion and waits for its `ready` frame.
+/// Returns the `registration` JSON string (cached if already running).
+pub fn browser_companion_ensure_started(
+    mut comp: BrowserCompanionHost,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> str needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if !comp.child.is_empty() {
+        if comp.ready_registration_json is .Some(reg) {
+            comp.last_activity_ms = now_ms
+            return reg.clone()
+        }
+    }
+    let cmd = std.sys.command(comp.command)
+    for i in 0..comp.base_args.len() {
+        std.sys.arg(mut cmd, comp.base_args[i])
+    }
+    std.sys.in_dir(mut cmd, comp.cwd)
+    let child = try {
+        std.sys.spawn_io(cmd, dbrow_companion_spawn_options())?
+    } catch {
+        err => fail io_err("browser_companion.spawn", err),
+    }
+    comp.stdout_buf.clear()
+    comp.child.push(move child)
+    errdefer {
+        dbrow_companion_abort_child(mut comp, "companion failed during ready handshake")
+    }
+
+    let deadline = dbrow_companion_deadline(timeout_ms)?
+    loop {
+        let line = dbrow_companion_read_next_line(mut comp, deadline)?
+        let parsed = match browser_companion_parse_frame(line) {
+            .Ok(f) => f,
+            .Err(e) => fail ServerError.Framing { detail: e },
+        }
+        match parsed {
+            .Ready { registration_json } => {
+                comp.ready_registration_json = .Some(registration_json.clone())
+                comp.last_activity_ms = now_ms
+                return registration_json
+            },
+            .Event { event_json } => {
+                comp.buffered_events.push(event_json)
+            },
+            .Fatal { message } => {
+                fail ServerError.Process { detail: "browser companion fatal: $message" }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Sends one `command` NDJSON frame to the running companion and awaits its matching `result` frame,
+/// buffering any interleaved `event` frames into `comp.buffered_events`.
+pub fn browser_companion_roundtrip(
+    mut comp: BrowserCompanionHost,
+    command_id: str,
+    command_json: str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> BrowserCompanionReply needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if comp.child.is_empty() {
+        let _ = browser_companion_ensure_started(mut comp, timeout_ms, now_ms)?
+    }
+    let frame = browser_companion_encode_command(command_id, command_json)
+    let wire = std.bytes.Bytes.with_capacity(frame.len() + 1)
+    encode_line_frame(mut wire, frame, DOMAIN_BROWSER_COMPANION_MAX_LINE_BYTES)?
+    try {
+        comp.child[0].write_all(wire.view_of())?
+    } catch {
+        err => {
+            dbrow_companion_abort_child(mut comp, "companion stdin write failed")
+            fail io_err("browser_companion.write_stdin", err)
+        },
+    }
+    let deadline = dbrow_companion_deadline(timeout_ms)?
+    loop {
+        let line = match try dbrow_companion_read_next_line(mut comp, deadline) {
+            .Ok(l) => l,
+            .Err(err) => {
+                dbrow_companion_abort_child(mut comp, err.format())
+                fail err
+            },
+        }
+        let parsed = match browser_companion_parse_frame(line) {
+            .Ok(f) => f,
+            .Err(_) => continue,
+        }
+        match parsed {
+            .ResultOk { command_id: got_id, result_json } => {
+                if got_id == command_id {
+                    comp.last_activity_ms = now_ms
+                    return .Ok { result_json }
+                }
+            },
+            .ResultErr { command_id: got_id, error_code, error_message, error_json } => {
+                if got_id == command_id {
+                    comp.last_activity_ms = now_ms
+                    return .Err { error_code, error_message, error_json }
+                }
+            },
+            .Event { event_json } => {
+                comp.buffered_events.push(event_json)
+            },
+            .Fatal { message } => {
+                dbrow_companion_abort_child(mut comp, message)
+                fail ServerError.Process { detail: "browser companion fatal: $message" }
+            },
+            .Ready { registration_json } => {
+                comp.ready_registration_json = .Some(registration_json)
+            },
+        }
+    }
+}
+
+/// Drains buffered asynchronous `event` JSON payloads collected from the companion.
+pub fn browser_companion_take_events(mut comp: BrowserCompanionHost) -> Vec<str> {
+    std.mem.replace(mut comp.buffered_events, [])
+}
+
+/// Returns `true` when the companion is running with 0 active tabs past the `10m` idle timeout.
+pub fn browser_companion_should_idle_reap(comp: BrowserCompanionHost, now_ms: i64) -> bool {
+    !comp.child.is_empty()
+        && comp.active_tabs == 0u64
+        && now_ms >= comp.last_activity_ms
+        && (now_ms - comp.last_activity_ms) >= DOMAIN_BROWSER_COMPANION_IDLE_TIMEOUT_MS
+}
+
+/// Sends `{"type":"shutdown"}\n` to the companion and cleanly waits/reaps the child process (0 zombies!),
+/// keeping `comp` reusable for subsequent lazy spawns.
+pub fn browser_companion_shutdown(
+    mut comp: BrowserCompanionHost,
+    grace_ms: u64,
+) needs { std.sys.Process, std.sys.Clock } {
+    if comp.child.is_empty() {
+        return
+    }
+    let shutdown_wire = std.bytes.Bytes.with_capacity(24)
+    shutdown_wire.push_str(browser_companion_encode_shutdown())
+    shutdown_wire.push_byte('\n')
+    let wrote_shutdown = match try comp.child[0].write_all(shutdown_wire.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let _ = wrote_shutdown
+
+    // Wait up to `grace_ms` for stdout EOF confirming graceful shutdown before aborting
+    let wait_ns = if grace_ms > 5_000u64 { 5_000_000_000u64 } else { grace_ms * 1_000_000u64 }
+    let deadline = std.sys.Clock.now() + wait_ns
+    let scratch = std.bytes.Bytes.with_capacity(512)
+    while std.sys.Clock.now() < deadline {
+        scratch.clear()
+        let got: i64 = try {
+            comp.child[0].read_stdout_within(mut scratch, 25_000_000)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1,
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 {
+            break
+        }
+    }
+    while !comp.child.is_empty() {
+        let popped: Option<std.sys.IoChild> = try {
+            .Some(comp.child.pop()?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if move popped is .Some(c) {
+            c.abort()
+        }
+    }
+    comp.stdout_buf.clear()
+    comp.ready_registration_json = .None
+    comp.active_tabs = 0u64
+}
+
+/// Consumes a linear `BrowserCompanionHost`, shutting down and reaping any live child process.
+pub fn browser_companion_close(
+    move comp: BrowserCompanionHost,
+    grace_ms: u64,
+) needs { std.sys.Process, std.sys.Clock } {
+    browser_companion_shutdown(mut comp, grace_ms)
+    let BrowserCompanionHost { child, .. } = move comp
+    for c in move child {
+        c.abort()
+    }
+}
+
+// ============================================================================
+// Comprehensive Unit Tests (Isolated TempDir, ZERO `~/.yuki` Touches!)
+// ============================================================================
+
+priv fn dbrow_test_seed_two_workspaces(
+    db: SqliteDb,
+    ws1: str,
+    ws2: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let primary_id = host_db_ensure_primary_machine(db, "Test Machine", .None, "linux", now_ms)?
+    let ins_ag = db.prepare(
+        "INSERT INTO agent (id, name, runtime, model, created_at, updated_at)
+         VALUES ('ag-1', 'Coder', 'claude', NULL, ?1, ?1);",
+    )?
+    defer ins_ag.finalize_quiet()
+    ins_ag.bind_i64(1, now_ms)?
+    let _ = ins_ag.step()?
+    let ins_p = db.prepare(
+        "INSERT INTO project (id, machine_id, name, kind, description, archived, created_at, updated_at)
+         VALUES ('proj-1', ?1, 'Demo', 'project', '', 0, ?2, ?2);",
+    )?
+    defer ins_p.finalize_quiet()
+    ins_p.bind_text(1, primary_id)?
+    ins_p.bind_i64(2, now_ms)?
+    let _ = ins_p.step()?
+    let ins_d1 = db.prepare(
+        "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+         VALUES ('dir-1', ?1, ?2, 0, ?3, ?3);",
+    )?
+    defer ins_d1.finalize_quiet()
+    ins_d1.bind_text(1, primary_id)?
+    ins_d1.bind_text(2, ws1)?
+    ins_d1.bind_i64(3, now_ms)?
+    let _ = ins_d1.step()?
+    db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-1', 0);")?
+    let ins_t1 = db.prepare(
+        "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at)
+         VALUES ('task-1', 'Primary task', '', 'in_progress', 'proj-1', 'ag-1', 'local', ?1, ?1);",
+    )?
+    defer ins_t1.finalize_quiet()
+    ins_t1.bind_i64(1, now_ms)?
+    let _ = ins_t1.step()?
+    let ins_tw1 = db.prepare(
+        "INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+         VALUES ('task-1', 'dir-1', 0, ?1, NULL);",
+    )?
+    defer ins_tw1.finalize_quiet()
+    ins_tw1.bind_text(1, ws1)?
+    let _ = ins_tw1.step()?
+
+    let ins_d2 = db.prepare(
+        "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+         VALUES ('dir-2', ?1, ?2, 0, ?3, ?3);",
+    )?
+    defer ins_d2.finalize_quiet()
+    ins_d2.bind_text(1, primary_id)?
+    ins_d2.bind_text(2, ws2)?
+    ins_d2.bind_i64(3, now_ms)?
+    let _ = ins_d2.step()?
+    db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-2', 1);")?
+    let ins_t2 = db.prepare(
+        "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at)
+         VALUES ('task-2', 'Other task', '', 'todo', 'proj-1', 'ag-1', 'local', ?1, ?1);",
+    )?
+    defer ins_t2.finalize_quiet()
+    ins_t2.bind_i64(1, now_ms)?
+    let _ = ins_t2.step()?
+    let ins_tw2 = db.prepare(
+        "INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+         VALUES ('task-2', 'dir-2', 0, ?1, NULL);",
+    )?
+    defer ins_tw2.finalize_quiet()
+    ins_tw2.bind_text(1, ws2)?
+    let _ = ins_tw2.step()?
+}
+
+priv fn dbrow_test_extract_browser_id(open_json: str) -> str {
+    let b = host_str_bytes(if open_json.is_empty() { "{}" } else { open_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return "" }
+    let .Some(br) = acp_json_opt_field(doc, "browser") else { return "" }
+    acp_json_opt_str(br, "browserId") ?? ""
+}
+
+test "domain_browser catalog exposes exact 14 P1 ops and ordering guarantees" {
+    let ops = domain_browser_ops()
+    assert ops.len() == 14u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        let op = ops[i]
+        assert op.name == "${op.target}.${op.action}"
+        assert seen.lookup(op.name).is_none()
+        seen.insert(op.name.clone(), true)
+    }
+    // 3 browserHost.* ops
+    assert seen.lookup("browserHost.register").is_some()
+    assert seen.lookup("browserHost.unregister").is_some()
+    assert seen.lookup("browserHost.reply").is_some()
+    // 11 taskWorkspace.browser* ops
+    assert seen.lookup("taskWorkspace.browserNodes").is_some()
+    assert seen.lookup("taskWorkspace.browserList").is_some()
+    assert seen.lookup("taskWorkspace.browserOpen").is_some()
+    assert seen.lookup("taskWorkspace.browserClose").is_some()
+    assert seen.lookup("taskWorkspace.browserAttach").is_some()
+    assert seen.lookup("taskWorkspace.browserDetach").is_some()
+    assert seen.lookup("taskWorkspace.browserFrameAck").is_some()
+    assert seen.lookup("taskWorkspace.browserNavigate").is_some()
+    assert seen.lookup("taskWorkspace.browserInput").is_some()
+    assert seen.lookup("taskWorkspace.browserControl").is_some()
+    assert seen.lookup("taskWorkspace.browserConsole").is_some()
+
+    // Ordered ops (MUST be false!)
+    assert !domain_browser_is_unordered("taskWorkspace", "browserAttach")
+    assert !domain_browser_is_unordered("taskWorkspace", "browserInput")
+    // Unordered ops (MUST be true!)
+    assert domain_browser_is_unordered("taskWorkspace", "browserFrameAck")
+    assert domain_browser_is_unordered("taskWorkspace", "browserNodes")
+    assert domain_browser_is_unordered("taskWorkspace", "browserList")
+    assert domain_browser_is_unordered("taskWorkspace", "browserOpen")
+    assert domain_browser_is_unordered("taskWorkspace", "browserClose")
+    assert domain_browser_is_unordered("taskWorkspace", "browserDetach")
+    assert domain_browser_is_unordered("taskWorkspace", "browserNavigate")
+    assert domain_browser_is_unordered("taskWorkspace", "browserControl")
+    assert domain_browser_is_unordered("taskWorkspace", "browserConsole")
+    assert domain_browser_is_unordered("browserHost", "register")
+    assert domain_browser_is_unordered("browserHost", "unregister")
+    assert domain_browser_is_unordered("browserHost", "reply")
+    // Non-browser op -> false
+    assert !domain_browser_is_unordered("taskWorkspace", "status")
+}
+
+test "domain_browser URL allowlist, cloud metadata blocklist, loopback port, viewport, profile, and JPEG frame validators" {
+    // Allowed URLs (loopback dev servers + public http/https + about:blank)
+    assert domain_browser_is_allowed_url("about:blank")
+    assert domain_browser_is_allowed_url("http://127.0.0.1:3000/dashboard")
+    assert domain_browser_is_allowed_url("http://localhost:5173/")
+    assert domain_browser_is_allowed_url("http://[::1]:8080/app")
+    assert domain_browser_is_allowed_url("https://github.com/org/repo?tab=1")
+    assert domain_browser_is_allowed_url("HTTPS://Example.COM:443/path#frag")
+
+    // Denied dangerous schemes, userinfo, control chars, whitespace
+    assert !domain_browser_is_allowed_url("")
+    assert !domain_browser_is_allowed_url(" https://example.com")
+    assert !domain_browser_is_allowed_url("https://example.com ")
+    assert !domain_browser_is_allowed_url(" about:blank ")
+    assert !domain_browser_is_allowed_url("file:///etc/passwd")
+    assert !domain_browser_is_allowed_url("javascript:alert(1)")
+    assert !domain_browser_is_allowed_url("data:text/html,<script>alert(1)</script>")
+    assert !domain_browser_is_allowed_url("chrome://settings")
+    assert !domain_browser_is_allowed_url("chrome-extension://abcdef/index.html")
+    assert !domain_browser_is_allowed_url("about:srcdoc")
+    assert !domain_browser_is_allowed_url("http:example.com")
+    assert !domain_browser_is_allowed_url("http://user:pass@example.com/")
+    assert !domain_browser_is_allowed_url("https://token@example.com/")
+    assert !domain_browser_is_allowed_url("https://example.com/\nheader")
+
+    // Denied cloud metadata / IMDS endpoints (direct, link-local, DNS, IPv6, obfuscated decimal/hex/octal)
+    assert !domain_browser_is_allowed_url("http://169.254.169.254/latest/meta-data/")
+    assert !domain_browser_is_allowed_url("https://169.254.169.254:443/")
+    assert !domain_browser_is_allowed_url("http://169.254.0.1/")
+    assert !domain_browser_is_allowed_url("http://metadata.google.internal/computeMetadata/v1/")
+    assert !domain_browser_is_allowed_url("http://metadata.goog/")
+    assert !domain_browser_is_allowed_url("http://100.100.100.200/latest/meta-data/")
+    assert !domain_browser_is_allowed_url("http://[fd00:ec2::254]/latest/meta-data/")
+    assert !domain_browser_is_allowed_url("http://[::ffff:169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://2852039166/latest/meta-data/")
+    assert !domain_browser_is_allowed_url("http://0xa9fea9fe/")
+    assert !domain_browser_is_allowed_url("http://0251.0376.0251.0376/")
+
+    // Loopback ports
+    assert domain_browser_is_valid_loopback_port(1)
+    assert domain_browser_is_valid_loopback_port(9222)
+    assert domain_browser_is_valid_loopback_port(65535)
+    assert !domain_browser_is_valid_loopback_port(0)
+    assert !domain_browser_is_valid_loopback_port(-1)
+    assert !domain_browser_is_valid_loopback_port(65536)
+
+    // Profile names
+    assert domain_browser_is_valid_profile_name("default")
+    assert domain_browser_is_valid_profile_name("work_profile-2")
+    assert !domain_browser_is_valid_profile_name("")
+    assert !domain_browser_is_valid_profile_name("../escape")
+    assert !domain_browser_is_valid_profile_name("a/b")
+    assert !domain_browser_is_valid_profile_name("CON")
+    assert !domain_browser_is_valid_profile_name("nul")
+    assert !domain_browser_is_valid_profile_name("COM1")
+
+    // Fixed-point viewport (ZERO floats)
+    assert domain_browser_fits_viewport(1280, 800, 10_000)
+    assert domain_browser_fits_viewport(64, 64, 2_500)
+    assert domain_browser_fits_viewport(2048, 2048, 20_000)
+    assert !domain_browser_fits_viewport(63, 800, 10_000)
+    assert !domain_browser_fits_viewport(4097, 800, 10_000)
+    assert !domain_browser_fits_viewport(800, 600, 2_400)
+    assert !domain_browser_fits_viewport(800, 600, 41_000)
+    assert !domain_browser_fits_viewport(4096, 4096, 20_000)
+
+    // JPEG base64 frame validation
+    // `ffd8ffe000104a4649460001010000010001ffd9` = 20 bytes -> `/9j/4AAQSkZJRgABAQAAAQAB/9k=`
+    assert domain_browser_fits_frame_data("/9j/4AAQSkZJRgABAQAAAQAB/9k=", DOMAIN_BROWSER_MAX_FRAME_BYTES)
+    assert !domain_browser_fits_frame_data("/9j/", DOMAIN_BROWSER_MAX_FRAME_BYTES)
+    assert !domain_browser_fits_frame_data("iVBORw0KGgoAAAANSUhEUgAA", DOMAIN_BROWSER_MAX_FRAME_BYTES)
+
+    // Evaluate expression size bound (64 KiB)
+    assert domain_browser_fits_evaluate_expr("document.title")
+}
+
+test "domain_browser Scenario B reverse node register/command/reply/owner-mismatch/socket-drop and both dynamic state targets" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbrow-scenb")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dbrow_test_seed_two_workspaces(db, ws1, ws2, 10_000)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let owner_caller = CallerContext.local(101u64, 10_000)
+        let other_caller = CallerContext.local(202u64, 10_000)
+
+        // 1. Register Scenario B desktop reverse node on conn 101
+        let reg_args = "{\"nodeId\":\"mac-desk-1\",\"label\":\"MacBook Pro\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"attach\",\"supportedModes\":[\"managed\",\"attach\"],\"capabilities\":{\"managed\":true,\"attach\":true,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":8,\"maxFrameBytes\":262144}}"
+        let r_reg = domain_browser_dispatch(db, mut rt, "browserHost", "register", reg_args, owner_caller, 10_001)
+        let .Some(.Ok { result_json: reg_json, .. }) = r_reg else {
+            fail ServerError.Assertion { detail: "browserHost.register failed" }
+        }
+        assert reg_json.contains("\"nodeId\":\"mac-desk-1\"")
+        assert reg_json.contains("\"commandTarget\":\"browserHost.commands.mac-desk-1\"")
+        assert reg_json.contains("\"ackWindow\":1")
+
+        // 2. Dynamic state target `browserHost.commands.mac-desk-1` -> `{ status: { nodeId, active: true } }`
+        let cmd_snap = domain_browser_project_state(db, rt, "browserHost.commands.mac-desk-1", false, 10_002)
+            ?? fail ServerError.Assertion { detail: "missing browserHost.commands.mac-desk-1 snapshot" }
+        assert cmd_snap.sections.len() == 1u64
+        assert cmd_snap.sections[0].name == "status"
+        assert cmd_snap.sections[0].revision.len() == 16u64
+        assert cmd_snap.sections[0].json == "{\"nodeId\":\"mac-desk-1\",\"active\":true}"
+
+        // 3. Reject re-register, unregister, and reply from DIFFERENT conn_id (202) with `forbidden`!
+        let r_hijack = domain_browser_dispatch(db, mut rt, "browserHost", "register", reg_args, other_caller, 10_003)
+        assert r_hijack is .Some(.Err { problem_code: .Some("forbidden"), .. })
+        let r_unreg_other = domain_browser_dispatch(db, mut rt, "browserHost", "unregister", "{\"nodeId\":\"mac-desk-1\"}", other_caller, 10_004)
+        assert r_unreg_other is .Some(.Err { problem_code: .Some("forbidden"), .. })
+        let r_reply_other = domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"result\",\"nodeId\":\"mac-desk-1\",\"commandId\":\"cmd_1\",\"ok\":true,\"result\":{\"closed\":true}}", other_caller, 10_005)
+        assert r_reply_other is .Some(.Err { problem_code: .Some("forbidden"), .. })
+
+        // 4. `taskWorkspace.browserNodes` lists both local host node and client reverse node
+        let r_nodes = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNodes", "{\"taskId\":\"task-1\"}", owner_caller, 10_006)
+        let .Some(.Ok { result_json: nodes_json, .. }) = r_nodes else {
+            fail ServerError.Assertion { detail: "browserNodes failed" }
+        }
+        assert nodes_json.contains("\"kind\":\"host\"")
+        assert nodes_json.contains("\"nodeId\":\"mac-desk-1\"")
+        assert nodes_json.contains("\"kind\":\"client\"")
+
+        // 5. Open tab on `mac-desk-1` -> emits reverse `command` event on `browserHost.commands.mac-desk-1`
+        let r_open = domain_browser_dispatch(
+            db,
+            mut rt,
+            "taskWorkspace",
+            "browserOpen",
+            "{\"taskId\":\"task-1\",\"node\":\"client\",\"mode\":\"attach\",\"attachPort\":9222,\"url\":\"https://example.com\"}",
+            owner_caller,
+            10_010,
+        )
+        let .Some(.Ok { result_json: open_json, events: open_evs }) = r_open else {
+            fail ServerError.Assertion { detail: "browserOpen on client node failed" }
+        }
+        let bid = dbrow_test_extract_browser_id(open_json)
+        assert !bid.is_empty()
+        let open_cmd_id = ""
+        for i in 0..open_evs.len() {
+            if open_evs[i].target == "browserHost.commands.mac-desk-1" && open_evs[i].name == "command" {
+                let eb = host_str_bytes(if open_evs[i].data_json.is_empty() { "{}" } else { open_evs[i].data_json })
+                let ecur = std.json.Cursor.new(eb.view_of())
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
+                    open_cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
+                }
+            }
+        }
+        assert !open_cmd_id.is_empty()
+
+        // 6. Owner replies to command (`kind: "result"`) -> accepted: true
+        let reply_ok = "{\"kind\":\"result\",\"nodeId\":\"mac-desk-1\",\"commandId\":\"$open_cmd_id\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"$bid\"}}"
+        let r_rep = domain_browser_dispatch(db, mut rt, "browserHost", "reply", reply_ok, owner_caller, 10_011)
+        let .Some(.Ok { result_json: rep_json, .. }) = r_rep else {
+            fail ServerError.Assertion { detail: "owner browserHost.reply result failed" }
+        }
+        assert rep_json == "{\"accepted\":true}"
+
+        // 7. Attach viewer from conn 202 and deliver valid JPEG frame via owner `browserHost.reply`
+        let r_att = domain_browser_dispatch(
+            db,
+            mut rt,
+            "taskWorkspace",
+            "browserAttach",
+            "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"viewerId\":\"v-202\",\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1.5},\"quality\":80}",
+            other_caller,
+            10_012,
+        )
+        let .Some(.Ok { result_json: att_json, .. }) = r_att else {
+            fail ServerError.Assertion { detail: "browserAttach failed" }
+        }
+        assert att_json.contains("\"ackWindow\":1")
+        assert att_json.contains("\"viewerCount\":1")
+        assert att_json.contains("\"dpr\":1.5")
+
+        // Dynamic state target `taskWorkspace.browsers.<bid>` -> `{ state, status }`
+        let tab_snap = domain_browser_project_state(db, rt, "taskWorkspace.browsers.$bid", false, 10_013)
+            ?? fail ServerError.Assertion { detail: "missing taskWorkspace.browsers.<id> snapshot" }
+        assert tab_snap.sections.len() == 2u64
+        assert tab_snap.sections[0].name == "state"
+        assert tab_snap.sections[0].revision.len() == 16u64
+        assert tab_snap.sections[1].name == "status"
+        assert tab_snap.sections[1].revision.len() == 16u64
+        assert tab_snap.sections[1].json == "{\"open\":true,\"viewerCount\":1}"
+
+        // Frame event via owner reply (invalid frame rejected; valid JPEG accepted & emits `frame`)
+        let bad_frame = "{\"kind\":\"event\",\"nodeId\":\"mac-desk-1\",\"event\":{\"kind\":\"frame\",\"browserId\":\"$bid\",\"viewerId\":\"v-202\",\"seq\":1,\"jpegBase64\":\"notjpeg\",\"width\":1280,\"height\":800,\"timestamp\":10014}}"
+        let r_bf = domain_browser_dispatch(db, mut rt, "browserHost", "reply", bad_frame, owner_caller, 10_014)
+        assert r_bf is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        let good_frame = "{\"kind\":\"event\",\"nodeId\":\"mac-desk-1\",\"event\":{\"kind\":\"frame\",\"browserId\":\"$bid\",\"viewerId\":\"v-202\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":10015}}"
+        let r_gf = domain_browser_dispatch(db, mut rt, "browserHost", "reply", good_frame, owner_caller, 10_015)
+        let .Some(.Ok { result_json: gf_json, events: gf_evs }) = r_gf else {
+            fail ServerError.Assertion { detail: "valid JPEG frame reply failed" }
+        }
+        assert gf_json == "{\"accepted\":true}"
+        assert gf_evs.len() == 1u64
+        assert gf_evs[0].name == "frame"
+
+        // Frame ack on unordered lane
+        let r_ack = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserFrameAck", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"viewerId\":\"v-202\",\"seq\":1}", other_caller, 10_016)
+        let .Some(.Ok { result_json: ack_json, .. }) = r_ack else {
+            fail ServerError.Assertion { detail: "browserFrameAck failed" }
+        }
+        assert ack_json == "{\"ok\":true}"
+
+        // 8. Also open a local host tab and attach viewer from conn 202
+        let r_loc = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"https://local.test\"}", owner_caller, 10_017)
+        let .Some(.Ok { result_json: loc_json, .. }) = r_loc else {
+            fail ServerError.Assertion { detail: "local browserOpen failed" }
+        }
+        let loc_bid = dbrow_test_extract_browser_id(loc_json)
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserAttach", "{\"taskId\":\"task-1\",\"browserId\":\"$loc_bid\",\"viewerId\":\"v-loc\",\"viewport\":{\"width\":1024,\"height\":768,\"dpr\":1}}", other_caller, 10_018)
+
+        // 9. Drop conn 202: detaches viewer on local tab (tab stays alive!) without dropping conn 101's node!
+        let drop202_evs = domain_browser_on_socket_drop(db, mut rt, 202u64, 10_020)
+        assert !drop202_evs.is_empty()
+        let loc_snap = domain_browser_project_state(db, rt, "taskWorkspace.browsers.$loc_bid", false, 10_021)
+            ?? fail ServerError.Assertion { detail: "local tab should stay alive after viewer disconnect" }
+        assert loc_snap.sections[1].json == "{\"open\":true,\"viewerCount\":0}"
+        assert domain_browser_project_state(db, rt, "browserHost.commands.mac-desk-1", false, 10_021).is_some()
+
+        // 10. Drop conn 101: auto-unregisters `mac-desk-1` and closes its tab with `node_disconnected`!
+        let drop101_evs = domain_browser_on_socket_drop(db, mut rt, 101u64, 10_022)
+        let saw_closed = false
+        for i in 0..drop101_evs.len() {
+            if drop101_evs[i].name == "closed" && drop101_evs[i].data_json.contains("node_disconnected") {
+                saw_closed = true
+            }
+        }
+        assert saw_closed
+        assert domain_browser_project_state(db, rt, "browserHost.commands.mac-desk-1", false, 10_023).is_none()
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$bid", false, 10_023).is_none()
+
+        // 11. Shutdown closes remaining local tab cleanly
+        let sd_evs = domain_browser_shutdown(db, mut rt, 10_025)
+        assert !sd_evs.is_empty()
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$loc_bid", false, 10_026).is_none()
+    }
+}
+
+test "domain_browser workspace isolation, URL/port rejections, 5/16 quotas, and 45m idle timeout" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbrow-quota")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dbrow_test_seed_two_workspaces(db, ws1, ws2, 20_000)?
+        // Add 2 more tasks (task-3, task-4) with separate directories to test 16 host-wide cap!
+        let (primary_id, _) = dbrow_primary_machine_info(db)
+        for k in 3..5 {
+            let dir_k = std.path.join(tmp.path(), "ws$k")
+            std.sys.Fs.make_dir_all(dir_k)?
+            let id_d = db.prepare("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 20000, 20000);")?
+            defer id_d.finalize_quiet()
+            id_d.bind_text(1, "dir-$k")?
+            id_d.bind_text(2, primary_id)?
+            id_d.bind_text(3, dir_k)?
+            let _ = id_d.step()?
+            let id_pd = db.prepare("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', ?1, ?2);")?
+            defer id_pd.finalize_quiet()
+            id_pd.bind_text(1, "dir-$k")?
+            id_pd.bind_i64(2, k.to_i64())?
+            let _ = id_pd.step()?
+            let id_t = db.prepare("INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at) VALUES (?1, 'Task $k', '', 'todo', 'proj-1', 'ag-1', 'local', 20000, 20000);")?
+            defer id_t.finalize_quiet()
+            id_t.bind_text(1, "task-$k")?
+            let _ = id_t.step()?
+            let id_tw = db.prepare("INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES (?1, ?2, 0, ?3, NULL);")?
+            defer id_tw.finalize_quiet()
+            id_tw.bind_text(1, "task-$k")?
+            id_tw.bind_text(2, "dir-$k")?
+            id_tw.bind_text(3, dir_k)?
+            let _ = id_tw.step()?
+        }
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 20_000)
+
+        // Security rejections on browserOpen & browserNavigate
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"file:///etc/passwd\"}", caller, 20_001)
+            is .Some(.Err { problem_code: .Some("browser_policy_denied"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"javascript:alert(1)\"}", caller, 20_001)
+            is .Some(.Err { problem_code: .Some("browser_policy_denied"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"http://169.254.169.254/latest/meta-data/\"}", caller, 20_001)
+            is .Some(.Err { problem_code: .Some("browser_policy_denied"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"mode\":\"attach\",\"attachPort\":0}", caller, 20_001)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"mode\":\"attach\",\"attachPort\":70000}", caller, 20_001)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // Open 5 tabs in task-1 and attach viewers to all 5 -> 6th open MUST fail with `browser_limit_reached`!
+        let t1_ids: Vec<str> = []
+        for i in 0u64..5u64 {
+            let ts = 20_100i64 + i.to_i64()
+            let r = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"https://t1.test/$i\"}", caller, ts)
+            let .Some(.Ok { result_json: oj, .. }) = r else {
+                fail ServerError.Assertion { detail: "open tab $i failed" }
+            }
+            let bid = dbrow_test_extract_browser_id(oj)
+            t1_ids.push(bid.clone())
+            let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserAttach", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"viewerId\":\"v-$i\",\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1}}", caller, ts)
+        }
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\"}", caller, 20_200)
+            is .Some(.Err { problem_code: .Some("browser_limit_reached"), .. })
+
+        // Cross-workspace isolation: task-2 CANNOT navigate/close/console/control task-1's tab!
+        let first_t1 = t1_ids[0]
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-2\",\"browserId\":\"$first_t1\",\"action\":{\"kind\":\"reload\"}}", caller, 20_201)
+            is .Some(.Err { problem_code: .Some("unknown_browser"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserClose", "{\"taskId\":\"task-2\",\"browserId\":\"$first_t1\"}", caller, 20_201)
+            is .Some(.Err { problem_code: .Some("unknown_browser"), .. })
+
+        // Detach viewer from tab 0 -> now opening a 6th tab in task-1 evicts LRU idle tab 0!
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserDetach", "{\"taskId\":\"task-1\",\"browserId\":\"$first_t1\",\"viewerId\":\"v-0\"}", caller, 20_202)
+        let r_evict = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"https://t1.test/new\"}", caller, 20_203)
+        let .Some(.Ok { events: evict_evs, .. }) = r_evict else {
+            fail ServerError.Assertion { detail: "LRU eviction open failed" }
+        }
+        let saw_lru = false
+        for i in 0..evict_evs.len() {
+            if evict_evs[i].name == "closed" && evict_evs[i].data_json.contains("evicted_lru") {
+                saw_lru = true
+            }
+        }
+        assert saw_lru
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$first_t1", false, 20_204).is_none()
+
+        // Fill host-wide 16-tab quota across task-2 (5), task-3 (5), task-4 (1) with viewers attached
+        // Attach viewer to task-1's newly opened tab too so all 5 task-1 tabs are pinned
+        let r_list1 = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserList", "{\"taskId\":\"task-1\"}", caller, 20_205)
+        let .Some(.Ok { result_json: l1_json, .. }) = r_list1 else { fail ServerError.Assertion { detail: "list1 failed" } }
+        assert l1_json.contains("https://t1.test/new")
+        // Pin all open tabs by taking over control (so none are evictable)
+        let open_now = dbrow_list_open_tabs(db)
+        assert open_now.len() == 5u64
+        for i in 0..open_now.len() {
+            let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"${open_now[i].browser_id}\",\"action\":{\"kind\":\"takeover\"}}", caller, 20_210)
+        }
+        // Open 5 pinned tabs on task-2, 5 pinned tabs on task-3, 1 pinned tab on task-4 -> total 16!
+        for k in 0u64..5u64 {
+            let r = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\"}", caller, 20_300 + k.to_i64())
+            let .Some(.Ok { result_json: j, .. }) = r else { fail ServerError.Assertion { detail: "task-2 open failed" } }
+            let bid = dbrow_test_extract_browser_id(j)
+            let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-2\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"takeover\"}}", caller, 20_300 + k.to_i64())
+        }
+        for k in 0u64..5u64 {
+            let r = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-3\"}", caller, 20_400 + k.to_i64())
+            let .Some(.Ok { result_json: j, .. }) = r else { fail ServerError.Assertion { detail: "task-3 open failed" } }
+            let bid = dbrow_test_extract_browser_id(j)
+            let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-3\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"takeover\"}}", caller, 20_400 + k.to_i64())
+        }
+        let r16 = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-4\"}", caller, 20_500)
+        let .Some(.Ok { result_json: j16, .. }) = r16 else { fail ServerError.Assertion { detail: "16th tab open failed" } }
+        let bid16 = dbrow_test_extract_browser_id(j16)
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-4\",\"browserId\":\"$bid16\",\"action\":{\"kind\":\"takeover\"}}", caller, 20_500)
+        assert dbrow_list_open_tabs(db).len() == 16u64
+
+        // 17th tab across host MUST be rejected with `browser_limit_reached`!
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-4\"}", caller, 20_501)
+            is .Some(.Err { problem_code: .Some("browser_limit_reached"), .. })
+
+        // Release tab 16 so it becomes idle, advance clock by 45m -> idle sweep reaps ONLY tab 16!
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-4\",\"browserId\":\"$bid16\",\"action\":{\"kind\":\"release\"}}", caller, 20_502)
+        let (reaped, sweep_evs) = domain_browser_sweep_idle_tabs(db, 20_502 + DOMAIN_BROWSER_TAB_IDLE_TIMEOUT_MS)
+        assert reaped.len() == 1u64
+        assert reaped[0] == bid16
+        assert sweep_evs.len() == 1u64
+        assert sweep_evs[0].data_json.contains("idle_timeout")
+        assert dbrow_list_open_tabs(db).len() == 15u64
+    }
+}
+
+test "domain_browser HITL takeover, secretTaint fail-closed refusal, console errors, and activeAgentOps refcount rollback" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbrow-hitl")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dbrow_test_seed_two_workspaces(db, ws1, ws2, 30_000)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 30_000)
+
+        let r_open = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"https://login.example.com\"}", caller, 30_001)
+        let .Some(.Ok { result_json: oj, .. }) = r_open else { fail ServerError.Assertion { detail: "open failed" } }
+        let bid = dbrow_test_extract_browser_id(oj)
+        let scope = (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing tab" }).scope
+
+        // 1. Agent begins mutating command -> transitions idle -> agent, active_agent_ops == 1
+        let (counted1, ev1) = match domain_browser_agent_begin(db, scope, bid, "click", .Some("Coder"), 30_002) {
+            .Ok(v) => v,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert counted1
+        assert ev1.is_some()
+        let t_ag = dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert t_ag.control == "agent"
+        assert t_ag.active_agent_ops == 1i64
+
+        // Simulated error rollback via `domain_browser_agent_end` restores refcount=0 & control=idle!
+        let end_ev = domain_browser_agent_end(db, bid, counted1, 30_003)
+        assert end_ev.is_some()
+        let t_idle = dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert t_idle.control == "idle"
+        assert t_idle.active_agent_ops == 0i64
+
+        // 2. Non-takeover inputs (wheel, modifier-only keyDown) do NOT trigger human takeover
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"wheel\",\"x\":10,\"y\":10,\"deltaX\":0,\"deltaY\":120}}", caller, 30_004)
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"key\",\"action\":\"down\",\"key\":\"Shift\"}}", caller, 30_005)
+        assert (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }).control == "idle"
+
+        // 3. Human mouseDown triggers immediate HITL takeover even while an agent op is in flight (PM 065)!
+        let (counted2, _) = match domain_browser_agent_begin(db, scope, bid, "navigate", .Some("Coder"), 30_006) {
+            .Ok(v) => v,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert counted2
+        let r_in = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"mouse\",\"action\":\"down\",\"x\":100,\"y\":200,\"button\":\"left\"}}", caller, 30_007)
+        let .Some(.Ok { result_json: in_json, .. }) = r_in else { fail ServerError.Assertion { detail: "input failed" } }
+        assert in_json == "{\"ok\":true}"
+        assert (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }).control == "human"
+
+        // Ending the in-flight agent op MUST decrement refcount to 0 while PRESERVING human takeover!
+        let _ = domain_browser_agent_end(db, bid, counted2, 30_008)
+        let t_hum = dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }
+        assert t_hum.active_agent_ops == 0i64
+        assert t_hum.control == "human"
+        // Agent mutation under human takeover -> `browser_control_conflict`
+        assert domain_browser_agent_begin(db, scope, bid, "click", .Some("Coder"), 30_009)
+            is .Err(("browser_control_conflict", _))
+
+        // 4. Enable `secretTaint` -> hard-blocks BOTH agent mutations AND agent reads (`browser_secret_tainted`)!
+        let r_st = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":true}}", caller, 30_010)
+        let .Some(.Ok { result_json: st_json, .. }) = r_st else { fail ServerError.Assertion { detail: "secretTaint failed" } }
+        assert st_json.contains("\"control\":\"secretTaint\"")
+        assert st_json.contains("\"secretTaint\":true")
+
+        assert domain_browser_agent_begin(db, scope, bid, "click", .Some("Coder"), 30_011)
+            is .Err(("browser_secret_tainted", _))
+        assert domain_browser_agent_begin(db, scope, bid, "snapshot", .Some("Coder"), 30_011)
+            is .Err(("browser_secret_tainted", _))
+        assert domain_browser_agent_begin(db, scope, bid, "screenshot", .Some("Coder"), 30_011)
+            is .Err(("browser_secret_tainted", _))
+        assert domain_browser_agent_begin(db, scope, bid, "evaluate", .Some("Coder"), 30_011)
+            is .Err(("browser_secret_tainted", _))
+        assert domain_browser_agent_begin(db, scope, bid, "close", .Some("Coder"), 30_011)
+            is .Err(("browser_secret_tainted", _))
+
+        // `takeover` MUST NOT downgrade `secretTaint`; `secretTaint(false)` returns to `human`; `release` returns to `idle`!
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"takeover\"}}", caller, 30_012)
+        assert (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }).secret_taint
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":false}}", caller, 30_013)
+        let t_post_st = dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }
+        assert !t_post_st.secret_taint && t_post_st.control == "human"
+        let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"release\"}}", caller, 30_014)
+        assert (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }).control == "idle"
+
+        // 5. Console errors recorded & read back via `taskWorkspace.browserConsole`
+        assert domain_browser_record_console(db, bid, "error", "Uncaught ReferenceError: x", 30_015, .Some("https://login.example.com/app.js"), .Some(42))
+        assert domain_browser_record_console(db, bid, "log", "info noise", 30_016, .None, .None)
+        let r_con = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserConsole", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\"}", caller, 30_017)
+        let .Some(.Ok { result_json: con_json, .. }) = r_con else { fail ServerError.Assertion { detail: "browserConsole failed" } }
+        assert con_json.contains("Uncaught ReferenceError: x")
+        assert !con_json.contains("info noise")
+        assert (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }).console_error_count == 1i64
+    }
+}
+
+test "domain_browser Scenario A on-demand 5-frame NDJSON companion protocol (0 idle processes, lazy spawn, ready/command/event/result/shutdown)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbrow-comp")?
+        defer tmp.close_quiet()
+
+        // Pure 5-frame codec & parser verification
+        let cmd_frame = browser_companion_encode_command("c-1", "{\"kind\":\"probe\"}")
+        assert cmd_frame == "{\"type\":\"command\",\"commandId\":\"c-1\",\"command\":{\"kind\":\"probe\"}}"
+        assert browser_companion_encode_shutdown() == "{\"type\":\"shutdown\"}"
+        assert browser_companion_parse_frame("{\"type\":\"ready\",\"registration\":{\"label\":\"Local\"}}") is .Ok(.Ready { .. })
+        assert browser_companion_parse_frame("{\"type\":\"result\",\"commandId\":\"c-1\",\"ok\":true,\"result\":{\"kind\":\"probe\",\"available\":true}}") is .Ok(.ResultOk { .. })
+        assert browser_companion_parse_frame("{\"type\":\"result\",\"commandId\":\"c-2\",\"ok\":false,\"error\":{\"code\":\"browser_unavailable\",\"message\":\"no chrome\"}}") is .Ok(.ResultErr { error_code: "browser_unavailable", .. })
+        assert browser_companion_parse_frame("{\"type\":\"event\",\"event\":{\"kind\":\"closed\",\"browserId\":\"b1\",\"reason\":\"user_closed\"}}") is .Ok(.Event { .. })
+
+        // Spawn a zero-dependency POSIX `/bin/sh` mock speaking the exact 5-frame NDJSON companion protocol
+        let mock_script = std.path.join(tmp.path(), "mock-companion.sh")
+        let mock_src = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ready\",\"registration\":{\"label\":\"MockLocal\",\"platform\":\"linux\",\"arch\":\"x64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\",\"attach\"],\"capabilities\":{\"managed\":true,\"attach\":true,\"headless\":true,\"persistentProfiles\":true,\"maxTabs\":16,\"maxFrameBytes\":262144}}}'\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *'\"type\":\"shutdown\"'*) exit 0 ;;\n    *'\"commandId\":\"cmd-open-1\"'*)\n      printf '%s\\n' '{\"type\":\"event\",\"event\":{\"kind\":\"state\",\"state\":{\"browserId\":\"br-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://example.com\",\"title\":\"Example\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":1000}}}'\n      printf '%s\\n' '{\"type\":\"result\",\"commandId\":\"cmd-open-1\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"br-1\",\"mode\":\"managed\"}}'\n      ;;\n    *)\n      printf '%s\\n' '{\"type\":\"result\",\"commandId\":\"cmd-err-1\",\"ok\":false,\"error\":{\"code\":\"browser_policy_denied\",\"message\":\"blocked\"}}'\n      ;;\n  esac\ndone\n"
+        let mock_vec: Vec<u8> = Vec.with_capacity(mock_src.len())
+        for i in 0..mock_src.len() {
+            mock_vec.push(mock_src.byte(i))
+        }
+        std.sys.Fs.write(mock_script, mock_vec)?
+
+        // 1. ZERO idle processes at startup!
+        let comp = browser_companion_new("/bin/sh", [mock_script], tmp.path(), tmp.path())
+        defer browser_companion_close(move comp, 500u64)
+        assert !browser_companion_is_running(comp)
+        assert browser_companion_pid(comp).is_none()
+
+        // 2. Lazy spawn + `ready` handshake
+        let reg_json = browser_companion_ensure_started(mut comp, 5_000u64, 50_000i64)?
+        assert browser_companion_is_running(comp)
+        assert browser_companion_pid(comp).is_some()
+        assert reg_json.contains("\"label\":\"MockLocal\"")
+
+        // 3. `command` -> interleaved `event` + `result` (ok: true)
+        let rep1 = browser_companion_roundtrip(mut comp, "cmd-open-1", "{\"kind\":\"open\",\"scope\":\"s1\",\"url\":\"https://example.com\"}", 5_000u64, 50_001i64)?
+        assert rep1 is .Ok { .. }
+        let evs = browser_companion_take_events(mut comp)
+        assert evs.len() == 1u64
+        assert evs[0].contains("\"browserId\":\"br-1\"")
+
+        // 4. `command` -> `result` (ok: false)
+        let rep2 = browser_companion_roundtrip(mut comp, "cmd-err-1", "{\"kind\":\"navigate\",\"url\":\"file:///etc/passwd\"}", 5_000u64, 50_002i64)?
+        assert rep2 is .Err { error_code: "browser_policy_denied", .. }
+
+        // 5. Idle reap predicate (10m timeout when active_tabs == 0)
+        assert !browser_companion_should_idle_reap(comp, 50_002i64 + 599_999i64)
+        assert browser_companion_should_idle_reap(comp, 50_002i64 + DOMAIN_BROWSER_COMPANION_IDLE_TIMEOUT_MS)
+
+        // 6. Clean `shutdown` frame tears down child cleanly (0 leftover process!)
+        browser_companion_shutdown(mut comp, 1_000u64)
+        assert !browser_companion_is_running(comp)
+        assert browser_companion_pid(comp).is_none()
+    }
+}
+
+test "domain_browser all remaining op paths: unregister happy path, reply events/errors, navigate variants, input kinds, and browserClose" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbrow-all")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dbrow_test_seed_two_workspaces(db, ws1, ws2, 40_000)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(77u64, 40_000)
+
+        // Register reverse node & open tab on it
+        let reg_args = "{\"nodeId\":\"desk-77\",\"label\":\"Desktop 77\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\",\"attach\"],\"capabilities\":{\"managed\":true,\"attach\":true,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":6,\"maxFrameBytes\":262144}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", reg_args, caller, 40_001) is .Some(.Ok { .. })
+        let r_open = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"node\":\"desk-77\",\"profile\":{\"kind\":\"incognito\"},\"url\":\"https://app.local/start\"}", caller, 40_002)
+        let .Some(.Ok { result_json: oj, events: open_evs }) = r_open else { fail ServerError.Assertion { detail: "open failed" } }
+        assert oj.contains("\"kind\":\"incognito\"")
+        let bid = dbrow_test_extract_browser_id(oj)
+        let cmd_id = ""
+        for i in 0..open_evs.len() {
+            if open_evs[i].name == "command" {
+                let eb = host_str_bytes(if open_evs[i].data_json.is_empty() { "{}" } else { open_evs[i].data_json })
+                let ecur = std.json.Cursor.new(eb.view_of())
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
+                    cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
+                }
+            }
+        }
+        assert !cmd_id.is_empty()
+
+        // Confirm `open` succeeds so `$bid` stays open (M-095 rolls back failed `open` tabs),
+        // then test `ok=false` error reply + duplicate reply refusal on a subsequent command.
+        let ok_open_rep = "{\"kind\":\"result\",\"nodeId\":\"desk-77\",\"commandId\":\"$cmd_id\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"$bid\"}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", ok_open_rep, caller, 40_003)
+            is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
+        let r_cmd_nav = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"reload\"}}", caller, 40_003)
+        let .Some(.Ok { events: nav_cmd_evs, .. }) = r_cmd_nav else { fail ServerError.Assertion { detail: "reload cmd failed" } }
+        let nav_cmd_id = ""
+        for i in 0..nav_cmd_evs.len() {
+            if nav_cmd_evs[i].name == "command" {
+                let eb = host_str_bytes(if nav_cmd_evs[i].data_json.is_empty() { "{}" } else { nav_cmd_evs[i].data_json })
+                let ecur = std.json.Cursor.new(eb.view_of())
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
+                    nav_cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
+                }
+            }
+        }
+        assert !nav_cmd_id.is_empty()
+        let err_rep = "{\"kind\":\"result\",\"nodeId\":\"desk-77\",\"commandId\":\"$nav_cmd_id\",\"ok\":false,\"error\":{\"code\":\"browser_timeout\",\"message\":\"slow\"}}"
+        let r_err1 = domain_browser_dispatch(db, mut rt, "browserHost", "reply", err_rep, caller, 40_003)
+        assert r_err1 is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
+        let r_err2 = domain_browser_dispatch(db, mut rt, "browserHost", "reply", err_rep, caller, 40_004)
+        assert r_err2 is .Some(.Ok { result_json: "{\"accepted\":false}", .. })
+
+        // Reply with `state`, `dialog`, `selectPopup`, `download` events
+        let st_ev = "{\"kind\":\"event\",\"nodeId\":\"desk-77\",\"event\":{\"kind\":\"state\",\"state\":{\"browserId\":\"$bid\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://app.local/step2\",\"title\":\"Step 2\",\"loading\":false,\"canGoBack\":true,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":40005}}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", st_ev, caller, 40_005) is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
+        assert (dbrow_get_tab(db, bid) ?? fail ServerError.Assertion { detail: "missing" }).title == "Step 2"
+
+        let dlg_ev = "{\"kind\":\"event\",\"nodeId\":\"desk-77\",\"event\":{\"kind\":\"dialog\",\"browserId\":\"$bid\",\"dialogId\":\"d1\",\"dialogType\":\"confirm\",\"message\":\"Sure?\"}}"
+        let r_dlg = domain_browser_dispatch(db, mut rt, "browserHost", "reply", dlg_ev, caller, 40_006)
+        let .Some(.Ok { events: dlg_evs, .. }) = r_dlg else { fail ServerError.Assertion { detail: "dialog event failed" } }
+        assert dlg_evs.len() == 1u64 && dlg_evs[0].name == "dialog"
+
+        let pop_ev = "{\"kind\":\"event\",\"nodeId\":\"desk-77\",\"event\":{\"kind\":\"selectPopup\",\"browserId\":\"$bid\",\"popupId\":\"p1\",\"bounds\":{\"x\":1,\"y\":2,\"width\":100,\"height\":30},\"multiple\":false,\"options\":[{\"index\":0,\"label\":\"A\"}]}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", pop_ev, caller, 40_007) is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
+
+        let dl_ev = "{\"kind\":\"event\",\"nodeId\":\"desk-77\",\"event\":{\"kind\":\"download\",\"browserId\":\"$bid\",\"downloadId\":\"dl1\",\"filename\":\"report.pdf\",\"state\":\"started\"}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", dl_ev, caller, 40_008) is .Some(.Ok { result_json: "{\"accepted\":true}", .. })
+
+        // Navigate variants: url (allowed & denied), back, forward, reload, stop
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"url\",\"url\":\"http://169.254.169.254/\"}}", caller, 40_009)
+            is .Some(.Err { problem_code: .Some("browser_policy_denied"), .. })
+        let r_nav = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"url\",\"url\":\"https://app.local/step3\"}}", caller, 40_010)
+        let .Some(.Ok { result_json: nav_j, .. }) = r_nav else { fail ServerError.Assertion { detail: "navigate url failed" } }
+        assert nav_j.contains("\"url\":\"https://app.local/step3\"")
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"back\"}}", caller, 40_011) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"forward\"}}", caller, 40_012) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"reload\",\"ignoreCache\":true}}", caller, 40_013) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserNavigate", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"action\":{\"kind\":\"stop\"}}", caller, 40_014) is .Some(.Ok { .. })
+
+        // Input variants: key, insertText, clipboard, dialogResponse, selectPopupResponse
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"key\",\"action\":\"down\",\"key\":\"Enter\"}}", caller, 40_015) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"insertText\",\"text\":\"hello\"}}", caller, 40_016) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"clipboard\",\"action\":\"paste\",\"text\":\"clip\"}}", caller, 40_017) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"dialogResponse\",\"dialogId\":\"d1\",\"accept\":true}}", caller, 40_018) is .Some(.Ok { .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$bid\",\"event\":{\"kind\":\"selectPopupResponse\",\"popupId\":\"p1\",\"selectedIndices\":[0]}}", caller, 40_019) is .Some(.Ok { .. })
+
+        // Owner `browserHost.unregister` succeeds and closes tab on `desk-77`
+        let r_unreg = domain_browser_dispatch(db, mut rt, "browserHost", "unregister", "{\"nodeId\":\"desk-77\",\"reason\":\"user_disabled\"}", caller, 40_020)
+        let .Some(.Ok { result_json: uj, events: u_evs }) = r_unreg else { fail ServerError.Assertion { detail: "unregister failed" } }
+        assert uj == "{\"unregistered\":true}"
+        assert !u_evs.is_empty()
+        assert domain_browser_project_state(db, rt, "browserHost.commands.desk-77", false, 40_021).is_none()
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$bid", false, 40_021).is_none()
+
+        // Local tab `browserClose` happy path
+        let r_loc = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\"}", caller, 40_022)
+        let .Some(.Ok { result_json: lj, .. }) = r_loc else { fail ServerError.Assertion { detail: "local open failed" } }
+        let lbid = dbrow_test_extract_browser_id(lj)
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$lbid", false, 40_023).is_some()
+        let r_cls = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserClose", "{\"taskId\":\"task-1\",\"browserId\":\"$lbid\"}", caller, 40_024)
+        let .Some(.Ok { result_json: cj, events: c_evs }) = r_cls else { fail ServerError.Assertion { detail: "browserClose failed" } }
+        assert cj == "{\"closed\":true}"
+        assert c_evs.len() == 1u64 && c_evs[0].name == "closed" && c_evs[0].data_json.contains("user_closed")
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$lbid", false, 40_025).is_none()
+    }
+}
+
+test "domain_browser adversarial #737 regressions: strict IPv6 IMDS parser, forged download.attachment, unattached frame drop, atomic quota eviction, control label & strict types" {
+    // 1. Strict 8x u16 IPv6 SSRF / IMDS parser: EVERY repro URL from #737 MUST be rejected!
+    assert !domain_browser_is_allowed_url("http://[0::ffff:169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[0000:0000:0000:0000:0000:ffff:a9fe:a9fe]/")
+    assert !domain_browser_is_allowed_url("http://[0:0::ffff:a9fe:a9fe]/")
+    assert !domain_browser_is_allowed_url("http://[::0:ffff:169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[fd00:0ec2::254]/")
+    assert !domain_browser_is_allowed_url("http://[fd00:0ec2:0:0:0:0:0:254]/")
+    assert !domain_browser_is_allowed_url("http://[0::ffff:100.100.100.200]/")
+    assert !domain_browser_is_allowed_url("http://[::169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[::ffff:0:169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[64:ff9b::169.254.169.254]/")
+    assert !domain_browser_is_allowed_url("http://[not-an-ipv6]/")
+    assert !domain_browser_is_allowed_url("http://[1:2:3:4:5:6:7:8:9]/")
+    assert !domain_browser_is_allowed_url("http://[1::2::3]/")
+    // Legitimate IPv6 loopback & public literals MUST remain allowed
+    assert domain_browser_is_allowed_url("http://[::1]:8080/app")
+    assert domain_browser_is_allowed_url("https://[2001:db8::1]/page")
+
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbrow-737")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dbrow_test_seed_two_workspaces(db, ws1, ws2, 60_000)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(88u64, 60_000)
+
+        // 4a. Reject `defaultMode` absent from `supportedModes`!
+        let bad_modes_reg = "{\"nodeId\":\"cli-bad\",\"label\":\"Bad\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"attach\",\"supportedModes\":[\"managed\"],\"capabilities\":{\"managed\":true,\"attach\":false,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":4,\"maxFrameBytes\":262144}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", bad_modes_reg, caller, 60_001)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // Register valid client node with `maxTabs: 4`
+        let cli_reg = "{\"nodeId\":\"cli-cap4\",\"label\":\"Cap4\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\",\"attach\"],\"capabilities\":{\"managed\":true,\"attach\":true,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":4,\"maxFrameBytes\":262144}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", cli_reg, caller, 60_002) is .Some(.Ok { .. })
+
+        // Open 1 tab on `cli-cap4` to test #2 (reply security) and #4b (re-register clears pending cmds)
+        let r_o1 = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"node\":\"cli-cap4\"}", caller, 60_003)
+        let .Some(.Ok { result_json: o1j, events: o1_evs }) = r_o1 else { fail ServerError.Assertion { detail: "o1 failed" } }
+        let bid1 = dbrow_test_extract_browser_id(o1j)
+        let stale_cmd_id = ""
+        for i in 0..o1_evs.len() {
+            if o1_evs[i].name == "command" {
+                let eb = host_str_bytes(if o1_evs[i].data_json.is_empty() { "{}" } else { o1_evs[i].data_json })
+                let ecur = std.json.Cursor.new(eb.view_of())
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
+                    stale_cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
+                }
+            }
+        }
+        assert !stale_cmd_id.is_empty()
+
+        // 2a. Reject forged `attachment` on client-originated `download` event!
+        let forged_dl = "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"download\",\"browserId\":\"$bid1\",\"downloadId\":\"dl1\",\"filename\":\"x.txt\",\"state\":\"completed\",\"attachment\":{\"id\":\"stolen-att-id\"}}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", forged_dl, caller, 60_004)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // 2b. Reject missing/invalid required fields on dialog, selectPopup, download, frame!
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"dialog\",\"browserId\":\"$bid1\",\"dialogId\":\"d1\",\"dialogType\":\"bogus\",\"message\":\"hi\"}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"selectPopup\",\"browserId\":\"$bid1\",\"popupId\":\"p1\"}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"download\",\"browserId\":\"$bid1\",\"downloadId\":\"dl1\",\"filename\":\"x\",\"state\":\"bogus\"}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"frame\",\"browserId\":\"$bid1\",\"viewerId\":\"v1\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":0,\"height\":800,\"timestamp\":1}}", caller, 60_005)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // 2c. Unattached viewer frame MUST NOT broadcast `frame` event on `taskWorkspace.browsers.<bid1>`!
+        let unattached_frame = "{\"kind\":\"event\",\"nodeId\":\"cli-cap4\",\"event\":{\"kind\":\"frame\",\"browserId\":\"$bid1\",\"viewerId\":\"ghost-viewer\",\"seq\":1,\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"timestamp\":60006}}"
+        let r_uf = domain_browser_dispatch(db, mut rt, "browserHost", "reply", unattached_frame, caller, 60_006)
+        let .Some(.Ok { result_json: ufj, events: uf_evs }) = r_uf else { fail ServerError.Assertion { detail: "unattached frame failed" } }
+        assert ufj == "{\"accepted\":true}"
+        for i in 0..uf_evs.len() {
+            assert uf_evs[i].name != "frame"
+            assert uf_evs[i].target != "taskWorkspace.browsers.$bid1"
+        }
+
+        // 4b. Same-conn re-register clears stale `_domain_browser_pending_cmds`!
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", cli_reg, caller, 60_007) is .Some(.Ok { .. })
+        let r_stale = domain_browser_dispatch(db, mut rt, "browserHost", "reply", "{\"kind\":\"result\",\"nodeId\":\"cli-cap4\",\"commandId\":\"$stale_cmd_id\",\"ok\":true,\"result\":{\"closed\":true}}", caller, 60_008)
+        assert r_stale is .Some(.Ok { result_json: "{\"accepted\":false}", .. })
+
+        // 3. Atomic quota planning (#737 exact repro):
+        //    Scope has 5 tabs: 1 idle on `host` + 4 pinned on `cli-cap4` (`maxTabs: 4`).
+        //    Opening another tab on `cli-cap4` MUST fail with `browser_limit_reached`
+        //    AND leave the idle `host` tab intact (ZERO partial deletion)!
+        let r_host = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"url\":\"https://host-idle.test\"}", caller, 60_010)
+        let .Some(.Ok { result_json: host_j, .. }) = r_host else { fail ServerError.Assertion { detail: "host open failed" } }
+        let host_idle_bid = dbrow_test_extract_browser_id(host_j)
+        for k in 0u64..4u64 {
+            let r_c = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"node\":\"cli-cap4\"}", caller, 60_020 + k.to_i64())
+            let .Some(.Ok { result_json: cj, .. }) = r_c else { fail ServerError.Assertion { detail: "cli open $k failed" } }
+            let cbid = dbrow_test_extract_browser_id(cj)
+            let _ = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$cbid\",\"action\":{\"kind\":\"takeover\"}}", caller, 60_020 + k.to_i64())
+        }
+        assert dbrow_list_open_tabs(db).len() == 5u64
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-1\",\"node\":\"cli-cap4\"}", caller, 60_030)
+            is .Some(.Err { problem_code: .Some("browser_limit_reached"), .. })
+        // Idle host tab MUST STILL BE OPEN!
+        assert dbrow_list_open_tabs(db).len() == 5u64
+        assert domain_browser_project_state(db, rt, "taskWorkspace.browsers.$host_idle_bid", false, 60_031).is_some()
+
+        // 4c. `browserControl(secretTaint: false)` while in `control == "agent"` preserves `activeAgentLabel`!
+        let host_scope = (dbrow_get_tab(db, host_idle_bid) ?? fail ServerError.Assertion { detail: "missing host tab" }).scope
+        let (counted, _) = match domain_browser_agent_begin(db, host_scope, host_idle_bid, "click", .Some("Architect"), 60_032) {
+            .Ok(v) => v,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert counted
+        let r_st_off = domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserControl", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":false}}", caller, 60_033)
+        let .Some(.Ok { result_json: st_off_j, .. }) = r_st_off else { fail ServerError.Assertion { detail: "secretTaint off failed" } }
+        assert st_off_j.contains("\"control\":\"agent\"")
+        assert st_off_j.contains("\"activeAgentLabel\":\"Architect\"")
+        let _ = domain_browser_agent_end(db, host_idle_bid, counted, 60_034)
+
+        // 5. Strict JSON input type validation in `browserOpen` and `browserInput`!
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"url\":123}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"mode\":42}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"profile\":{\"kind\":\"named\",\"name\":99}}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserOpen", "{\"taskId\":\"task-2\",\"node\":true}", caller, 60_040)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"mouse\",\"action\":\"move\",\"x\":\"abc\",\"y\":10}}", caller, 60_041)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"wheel\",\"x\":1,\"y\":1,\"deltaX\":0,\"deltaY\":\"10\"}}", caller, 60_041)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"selectPopupResponse\",\"popupId\":\"p1\",\"selectedIndices\":[\"0\"]}}", caller, 60_041)
+            is .Some(.Err { problem_code: .Some("bad_request"), .. })
+        // Valid null `selectedIndices` MUST still pass!
+        assert domain_browser_dispatch(db, mut rt, "taskWorkspace", "browserInput", "{\"taskId\":\"task-1\",\"browserId\":\"$host_idle_bid\",\"event\":{\"kind\":\"selectPopupResponse\",\"popupId\":\"p1\",\"selectedIndices\":null}}", caller, 60_042)
+            is .Some(.Ok { .. })
+    }
+}
+
+
+

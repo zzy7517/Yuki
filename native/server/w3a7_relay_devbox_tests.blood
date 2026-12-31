@@ -1,0 +1,1616 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 7 Tests: M-013, M-027, M-028, M-029, M-030
+// ============================================================================
+//
+// Revert-fails unit + loopback E2E tests covering:
+// - M-028: Physical LAN IPv4 picker & `lanDirectOrigins`, `HostRelayServer` 0.0.0.0 bind
+//          + `EADDRINUSE` port-0 fallback, `/up` & `/version`, full loopback E2EE splice
+//          (pair -> encrypted Wire roundtrip -> resume -> PM 122 revoke eviction), and
+//          in-process `relay.startLocal` binding a real TCP socket & awaiting `hello-ack`.
+// - M-027: `host_relay_boot_load_config` & dynamic live bridge start/stop/reconfigure
+//          on `relay.configure` and Devbox `POST /relay`, closing old legs on URL change/disable.
+// - M-029: Synchronous `invite-created` ack & rejection handling, disconnected guard,
+//          `yuki://pair` URI `hostName` & `directOrigins`, `host_devbox_check_dir_owned_by`
+//          UID check, Devbox live `relayEpoch`, `e2ee-relay-available` push, `.Rotate`
+//          `credential-install` forwarding, independent Devbox relay URL & post-SSH TOCTOU.
+// - M-013: `drelay_request_offer` invokes `yuki-devbox offer|pair` (no `curl --unix-socket`)
+//          with exit 127 & exit 1 diagnostics.
+// - M-030: Duplicate `connId` rejection, WS 4408 `"host_stopping"` close on bridge & devbox
+//          shutdown, `wss://` enforcement on non-test `POST /relay`, and `0600` keypair tightening.
+//
+// Never touches `~/.yuki`.
+
+priv struct W3a7ClientE2ee {
+    session_id: [u8; 32]
+    transcript_hash_b64: str
+    c2h_key: [u8; 32]
+    h2c_key: [u8; 32]
+    send_wire_ctr: u64
+    send_auth_ctr: u64
+    recv_wire_ctr: u64
+    recv_auth_ctr: u64
+}
+
+priv fn w3a7_client_e2ee_complete(
+    relay_host_id: str,
+    host_x25519_pub_b64: str,
+    client_eph_priv: [u8; 32],
+    client_eph_pub_b64: str,
+    client_nonce: [u8],
+    client_nonce_b64: str,
+    ready: HostRelayE2eeReady,
+) -> W3a7ClientE2ee fails { ServerError } {
+    let host_static_b = host_relay_b64url_decode(host_x25519_pub_b64)?
+    let host_static = relay_bytes_to_arr32(host_static_b.view_of())?
+    let host_eph_b = host_relay_b64url_decode(ready.host_ephemeral_pub_b64)?
+    let host_eph = relay_bytes_to_arr32(host_eph_b.view_of())?
+    let sid_b = host_relay_b64url_decode(ready.session_id_b64)?
+    let session_id = relay_bytes_to_arr32(sid_b.view_of())?
+    let host_nonce_b = host_relay_b64url_decode(ready.host_nonce_b64)?
+
+    let canonical = "yuki-e2ee-v1\n$relay_host_id\n$host_x25519_pub_b64\n$client_eph_pub_b64\n$client_nonce_b64\n${ready.session_id_b64}\n${ready.host_ephemeral_pub_b64}\n${ready.host_nonce_b64}"
+    let cb = host_str_bytes(canonical)
+    let transcript_hash = std.crypto.sha256(cb.view_of())
+    let transcript_hash_b64 = host_relay_b64url_encode(transcript_hash)
+
+    let ee = try {
+        std.crypto.x25519_shared(client_eph_priv, host_eph)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail ServerError.InvalidArg { detail: "low order ee" },
+    }
+    let es = try {
+        std.crypto.x25519_shared(client_eph_priv, host_static)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail ServerError.InvalidArg { detail: "low order es" },
+    }
+    let ikm = std.bytes.Bytes.with_capacity(64)
+    ikm.push_bytes(ee)
+    ikm.push_bytes(es)
+    let salt_in = std.bytes.Bytes.with_capacity(12 + client_nonce.len + host_nonce_b.len())
+    salt_in.push_str("yuki-e2ee-v1")
+    salt_in.push_bytes(client_nonce)
+    salt_in.push_bytes(host_nonce_b.view_of())
+    let salt = std.crypto.sha256(salt_in.view_of())
+    let info = std.bytes.Bytes.with_capacity(44)
+    info.push_str("yuki-e2ee-v1")
+    info.push_bytes(transcript_hash)
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm.view_of())
+    let okm = try {
+        std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail ServerError.Assertion { detail: "hkdf fail" },
+    }
+    let c2h_key = relay_bytes_to_arr32(okm.view_of()[0..32])?
+    let h2c_key = relay_bytes_to_arr32(okm.view_of()[32..64])?
+    W3a7ClientE2ee {
+        session_id,
+        transcript_hash_b64,
+        c2h_key,
+        h2c_key,
+        send_wire_ctr: 0u64,
+        send_auth_ctr: 0u64,
+        recv_wire_ctr: 0u64,
+        recv_auth_ctr: 0u64,
+    }
+}
+
+priv fn w3a7_client_seal(mut c: W3a7ClientE2ee, ptype: u8, text: str) -> std.bytes.Bytes fails { ServerError } {
+    let ctr = if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
+        let v = c.send_wire_ctr
+        c.send_wire_ctr += 1u64
+        v
+    } else {
+        let v = c.send_auth_ctr
+        c.send_auth_ctr += 1u64
+        v
+    }
+    let hdr = relay_e2ee_build_header(c.session_id, HOST_RELAY_E2EE_DIR_C2H, ptype, ctr)
+    let iv = relay_e2ee_build_iv(HOST_RELAY_E2EE_DIR_C2H, ptype, ctr)
+    let pb = host_str_bytes(text)
+    let out = std.bytes.Bytes.with_capacity(42u64 + pb.len() + 16u64)
+    out.push_bytes(hdr.view_of())
+    try {
+        std.crypto.aes_gcm_seal(c.c2h_key, iv, hdr.view_of(), pb.view_of(), mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => fail ServerError.Assertion { detail: "client seal failed" },
+    }
+    out
+}
+
+priv fn w3a7_client_open(mut c: W3a7ClientE2ee, frame: [u8]) -> (u8, str) fails { ServerError } {
+    assert frame.len >= 58u64
+    let dir = frame[32]
+    assert dir == HOST_RELAY_E2EE_DIR_H2C
+    let ptype = frame[33]
+    let ctr: u64 = (frame[34].to_u64() << 56)
+        | (frame[35].to_u64() << 48)
+        | (frame[36].to_u64() << 40)
+        | (frame[37].to_u64() << 32)
+        | (frame[38].to_u64() << 24)
+        | (frame[39].to_u64() << 16)
+        | (frame[40].to_u64() << 8)
+        | frame[41].to_u64()
+    if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
+        assert ctr == c.recv_wire_ctr
+        c.recv_wire_ctr += 1u64
+    } else {
+        assert ctr == c.recv_auth_ctr
+        c.recv_auth_ctr += 1u64
+    }
+    let iv = relay_e2ee_build_iv(HOST_RELAY_E2EE_DIR_H2C, ptype, ctr)
+    let plain = std.bytes.Bytes.with_capacity(frame.len - 58u64)
+    try {
+        std.crypto.aes_gcm_open(c.h2c_key, iv, frame[0..42], frame[42..frame.len], mut plain)?
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => fail ServerError.Assertion { detail: "client open failed" },
+    }
+    (ptype, plain.into_str_lossy())
+}
+
+priv fn w3a7_sign_ed25519(priv_seed: [u8; 32], msg: str) -> str {
+    let mb = host_str_bytes(msg)
+    let sig = std.crypto.ed25519_sign(priv_seed, mb.into_vec())
+    host_relay_b64url_encode(sig)
+}
+
+priv fn w3a7_write_all_fd(fd: i32, data: std.bytes.Bytes, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        match host_fd_write(fd, data, sent) {
+            .Done { n } => {
+                if n == 0u64 { return false }
+                sent += n
+            },
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline { return false }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            },
+            .Eof | .Err { .. } => return false,
+        }
+    }
+    true
+}
+
+priv fn w3a7_http_get_tcp(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Clock } fails { ServerError } {
+    let sock = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+    } catch {
+        err => fail io_err("w3a7.http_connect", err),
+    }
+    let raw = std.os.into_raw(move sock)
+    defer host_fd_close(raw)
+    let sf = std.os.from_raw(raw)
+    std.sys.Net.set_nonblocking(sf, true) ?? ()
+    let _ = std.os.into_raw(move sf)
+    let req = std.bytes.Bytes.with_capacity(128)
+    req.push_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    assert w3a7_write_all_fd(raw, req, 2_000u64)
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let deadline = std.sys.Clock.now() + 3_000_000_000u64
+    loop {
+        match host_fd_read(raw, mut buf) {
+            .Done { .. } => continue,
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            },
+            .Eof | .Err { .. } => break,
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn w3a7_unix_http(sock_path: str, req_str: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ServerError } {
+    let sock = try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        err => fail io_err("w3a7.unix_connect", err),
+    }
+    let raw = std.os.into_raw(move sock)
+    defer host_fd_close(raw)
+    let sf = std.os.from_raw(raw)
+    std.sys.Net.set_nonblocking(sf, true) ?? ()
+    let _ = std.os.into_raw(move sf)
+    let req = host_str_bytes(req_str)
+    assert w3a7_write_all_fd(raw, req, 2_000u64)
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let deadline = std.sys.Clock.now() + 3_000_000_000u64
+    loop {
+        match host_fd_read(raw, mut buf) {
+            .Done { .. } => continue,
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline { break }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            },
+            .Eof | .Err { .. } => break,
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv struct W3a7WsClient {
+    fd: i32
+    inbox: std.bytes.Bytes
+    frag: RelayWsFragmenter
+}
+
+priv fn w3a7_ws_handshake_fd(raw_fd: i32, path: str, host_hdr: str, extra_hdr: str = "") -> W3a7WsClient needs { std.sys.Net, std.sys.Clock } fails { ServerError } {
+    let sf = std.os.from_raw(raw_fd)
+    std.sys.Net.set_nonblocking(sf, true) ?? ()
+    let _ = std.os.into_raw(move sf)
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let expected = host_ws_accept_key(key)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("GET $path HTTP/1.1\r\n")
+    out.push_str("Host: $host_hdr\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Key: $key\r\n")
+    out.push_str("Sec-WebSocket-Version: 13\r\n")
+    if !extra_hdr.is_empty() {
+        out.push_str(extra_hdr)
+    }
+    out.push_str("\r\n")
+    assert w3a7_write_all_fd(raw_fd, out, 3_000u64)
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let deadline = std.sys.Clock.now() + 4_000_000_000u64
+    loop {
+        match host_ws_client_check_response(inbox, expected) {
+            .Ready { consumed } => {
+                inbox.consume(consumed)
+                return W3a7WsClient { fd: raw_fd, inbox: move inbox, frag: RelayWsFragmenter.new() }
+            },
+            .Failed { .. } => {
+                host_fd_close(raw_fd)
+                fail ServerError.Framing { detail: "ws handshake failed" }
+            },
+            .Incomplete => {
+                match host_fd_read(raw_fd, mut inbox) {
+                    .Done { .. } => continue,
+                    .WouldBlock => {
+                        if std.sys.Clock.now() >= deadline {
+                            host_fd_close(raw_fd)
+                            fail ServerError.Framing { detail: "ws handshake timeout" }
+                        }
+                        std.sys.Clock.sleep(std.time.millis(5i64))
+                    },
+                    .Eof | .Err { .. } => {
+                        host_fd_close(raw_fd)
+                        fail ServerError.Framing { detail: "ws handshake eof" }
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn w3a7_ws_connect_tcp(port: u16, path: str) -> W3a7WsClient needs { std.sys.Net, std.sys.Clock } fails { ServerError } {
+    let sock = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+    } catch {
+        err => fail io_err("w3a7.ws_connect", err),
+    }
+    w3a7_ws_handshake_fd(std.os.into_raw(move sock), path, "127.0.0.1:$port")?
+}
+
+priv fn w3a7_ws_connect_unix(sock_path: str, path: str, extra_hdr: str = "") -> W3a7WsClient needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ServerError } {
+    let sock = try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        err => fail io_err("w3a7.ws_unix_connect", err),
+    }
+    w3a7_ws_handshake_fd(std.os.into_raw(move sock), path, "localhost", extra_hdr)?
+}
+
+priv fn w3a7_ws_send_text(ws: W3a7WsClient, text: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    assert host_ws_client_queue_text(mut out, text, 1_048_576u64)
+    assert w3a7_write_all_fd(ws.fd, out, 3_000u64)
+}
+
+priv fn w3a7_ws_send_bin(ws: W3a7WsClient, data: [u8]) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let out = std.bytes.Bytes.with_capacity(data.len + 16)
+    assert host_ws_client_queue_binary(mut out, data, 1_048_576u64)
+    assert w3a7_write_all_fd(ws.fd, out, 3_000u64)
+}
+
+priv enum W3a7WsMsg {
+    Text { text: str }
+    Binary { data: std.bytes.Bytes }
+    Close { code: u16, reason: str }
+    Timeout
+}
+
+priv fn w3a7_ws_recv(mut ws: W3a7WsClient, timeout_ms: u64) -> W3a7WsMsg needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        match host_ws_client_decode_frame(ws.inbox, 1_048_576u64) {
+            .Frame { fin, opcode, payload, consumed } => {
+                ws.inbox.consume(consumed)
+                match ws.frag.feed(fin, opcode, move payload, 1_048_576u64) {
+                    .NeedMore => continue,
+                    .Text { text } => return .Text { text },
+                    .Binary { data } => return .Binary { data: move data },
+                    .Close { code, reason } => return .Close { code, reason },
+                    .Ping { payload: p } => {
+                        let out = std.bytes.Bytes.with_capacity(p.len() + 16)
+                        let _ = host_ws_client_queue_pong(mut out, p.view_of(), 65_536u64)
+                        let _ = w3a7_write_all_fd(ws.fd, out, 1_000u64)
+                        continue
+                    },
+                    .Pong => continue,
+                    .Error { close_code, reason } => return .Close { code: close_code, reason },
+                }
+            },
+            .Error { close_code, reason } => return .Close { code: close_code, reason },
+            .Incomplete => {
+                match host_fd_read(ws.fd, mut ws.inbox) {
+                    .Done { .. } => continue,
+                    .WouldBlock => {
+                        if std.sys.Clock.now() >= deadline {
+                            return .Timeout
+                        }
+                        std.sys.Clock.sleep(std.time.millis(5i64))
+                    },
+                    .Eof | .Err { .. } => return .Close { code: 1006u16, reason: "eof" },
+                }
+            },
+        }
+    }
+}
+
+/// Minimal non-blocking loopback echo WebSocket server pretending to be the local Host Wire `/ws`.
+priv fn w3a7_run_echo_ws_server(
+    port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => { std.sys.Net.close_quiet(move listener); return },
+    }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let lfd = std.os.into_raw(move listener)
+    defer host_fd_close(lfd)
+    port_slot.with({ a => a.store(port, std.sync.Ordering.SeqCst) })
+
+    let clients: Map<i32, (bool, std.bytes.Bytes, std.bytes.Bytes)> = Map.new()
+    while !stop.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+        let lf = std.os.from_raw(lfd)
+        let acc: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(lf)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move lf)
+        match move acc {
+            .Some(cfd) => {
+                std.sys.Net.set_nonblocking(cfd, true) ?? ()
+                let raw = std.os.into_raw(move cfd)
+                clients.insert(raw, (false, std.bytes.Bytes.with_capacity(1024), std.bytes.Bytes.with_capacity(1024)))
+            },
+            .None => (),
+        }
+        let fds = clients.keys()
+        for i in 0..fds.len() {
+            let cfd = fds[i]
+            if clients.remove(cfd) is .Some((upgraded_init, inbox, outbox)) {
+                let upgraded = upgraded_init
+                let keep = true
+                match host_fd_read(cfd, mut inbox) {
+                    .Done { .. } | .WouldBlock => (),
+                    .Eof | .Err { .. } => keep = false,
+                }
+                if keep && !upgraded {
+                    if relay_find_hdr_end(inbox) is .Some(hend) {
+                        let hb = std.bytes.Bytes.with_capacity(hend)
+                        hb.push_bytes(inbox.view_range(0u64, hend))
+                        let htxt = hb.into_str_lossy()
+                        if host_ws_server_check_upgrade("GET", htxt) is .Some(acc_k) {
+                            inbox.consume(hend + 4u64)
+                            host_ws_write_upgrade_response(mut outbox, acc_k)
+                            upgraded = true
+                        } else {
+                            keep = false
+                        }
+                    }
+                }
+                if keep && upgraded {
+                    loop {
+                        match host_ws_decode_frame(inbox, 65_536u64) {
+                            .Incomplete => break,
+                            .Error { .. } => { keep = false; break },
+                            .Frame { opcode, payload, consumed, .. } => {
+                                inbox.consume(consumed)
+                                if opcode == HOST_WS_OP_TEXT {
+                                    let reply = "echo:${payload.into_str_lossy()}"
+                                    let _ = host_ws_queue_text(mut outbox, reply, 65_536u64)
+                                } else if opcode == HOST_WS_OP_CLOSE {
+                                    keep = false
+                                    break
+                                }
+                            },
+                        }
+                    }
+                }
+                if keep && outbox.len() > 0u64 {
+                    keep = relay_flush_outbox(cfd, mut outbox)
+                }
+                if keep {
+                    clients.insert(cfd, (upgraded, move inbox, move outbox))
+                } else {
+                    host_fd_close(cfd)
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    let rem = clients.keys()
+    for i in 0..rem.len() {
+        host_fd_close(rem[i])
+    }
+}
+
+priv fn w3a7_wait_port(slot: std.sync.Shared<std.sync.Atomic<u16>>, timeout_ms: u64) -> u16 needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let p = slot.with({ a => a.load(std.sync.Ordering.SeqCst) })
+        if p > 0u16 { return p }
+        assert std.sys.Clock.now() < deadline
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+priv fn w3a7_wait_connected(
+    snap: std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>,
+    want_connected: bool,
+    want_url_substr: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let (conn, url) = snap.with_mutex({ s => (s.connected, s.relay_url.clone()) })
+        let url_ok = want_url_substr.is_empty() || url.contains(want_url_substr)
+        if conn == want_connected && url_ok { return }
+        assert std.sys.Clock.now() < deadline
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn w3a7_wait_ctl_ready(data_dir: str, timeout_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while host_relay_ctl_read_endpoint(data_dir).is_none() {
+        assert std.sys.Clock.now() < deadline
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+priv fn w3a7_wait_file_exists(path: str, timeout_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while !(std.sys.Fs.exists(path) ?? false) {
+        assert std.sys.Clock.now() < deadline
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+// ============================================================================
+// Test 1: M-028 Physical LAN IPv4 Picker & lanDirectOrigins
+// ============================================================================
+
+test "W3A7 M-028: physical LAN IPv4 picker scoring and lanDirectOrigins" {
+    provide { std.sys.Host } {
+        // Virtual/tunnel/loopback/link-local interfaces lose to physical en0/eth0/wlan0.
+        let candidates: Vec<(str, str)> = [
+            ("lo", "127.0.0.1"),
+            ("docker0", "192.168.99.1"),
+            ("br-deadbeef", "172.18.0.1"),
+            ("utun0", "10.0.0.2"),
+            ("tailscale0", "100.64.1.2"),
+            ("eth1", "169.254.12.34"),
+            ("eth0", "10.4.1.150"),
+        ]
+        assert host_relay_pick_lan_ipv4_from(candidates) == .Some("10.4.1.150")
+
+        // RFC1918 preference on equal physical interfaces: 192.168.* > 10.* > 172.16-31.* > public/172.15.*
+        assert host_relay_score_lan_ipv4("en0", "192.168.1.42") > host_relay_score_lan_ipv4("en0", "10.0.0.5")
+        assert host_relay_score_lan_ipv4("en0", "10.0.0.5") > host_relay_score_lan_ipv4("en0", "172.16.5.1")
+        assert host_relay_score_lan_ipv4("en0", "172.16.5.1") > host_relay_score_lan_ipv4("en0", "172.15.5.1")
+        assert host_relay_score_lan_ipv4("eth0", "10.4.1.150") > host_relay_score_lan_ipv4("docker0", "192.168.1.1")
+
+        // All loopback/link-local -> None
+        assert host_relay_pick_lan_ipv4_from([("lo", "127.0.0.1"), ("eth0", "169.254.1.9")]).is_none()
+
+        // Loopback host detector
+        assert host_relay_is_loopback_host("127.0.0.1")
+        assert host_relay_is_loopback_host("127.0.0.42")
+        assert host_relay_is_loopback_host("localhost")
+        assert host_relay_is_loopback_host("::1")
+        assert host_relay_is_loopback_host("[::1]")
+        assert !host_relay_is_loopback_host("0.0.0.0")
+        assert !host_relay_is_loopback_host("192.168.1.42")
+
+        // lanDirectOrigins
+        assert host_relay_lan_direct_origins(8788u16, "127.0.0.1", true).is_empty()
+        assert host_relay_lan_direct_origins(8788u16, "192.168.1.42", false).is_empty()
+        let explicit = host_relay_lan_direct_origins(8788u16, "192.168.1.42", true)
+        assert explicit.len() == 1 && explicit[0] == "http://192.168.1.42:8788"
+        let ipv6 = host_relay_lan_direct_origins(8788u16, "fe80::1", true)
+        assert ipv6.len() == 1 && ipv6[0] == "http://[fe80::1]:8788"
+    }
+}
+
+// ============================================================================
+// Test 2: M-028 Native Blood Relay HTTP/WS Server Bind, EADDRINUSE Fallback, /up & /version
+// ============================================================================
+
+test "W3A7 M-028: HostRelayServer 0.0.0.0 bind, EADDRINUSE port-0 fallback, /up, /version, ready_file" {
+    provide { SqliteFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a7-srv")?
+        defer tmp.close_quiet()
+
+        // 1. Occupy a port on 0.0.0.0 to force EADDRINUSE.
+        let occupier = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0u16),
+            std.sys.ListenOptions { reuse_addr: true, backlog: 16 },
+        )?
+        defer std.sys.Net.close_quiet(move occupier)
+        let busy_port = std.sys.Net.local_port(occupier)?
+
+        // Without fallback, starting on busy_port fails!
+        let p_err = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut p_err) ?? ()
+        match try HostRelayServer.start(HostRelayServerConfig {
+            hostname: "0.0.0.0",
+            port: busy_port,
+            fallback_ephemeral_on_in_use: false,
+            db_path: std.path.join(tmp.path(), "fail.sqlite"),
+        }) {
+            .Ok(s) => {
+                s.stop(mut p_err)
+                assert false
+            },
+            .Err(_) => (),
+        }
+
+        // With fallback_ephemeral_on_in_use: true, HostRelayServer binds a free ephemeral port!
+        let ready_path = std.path.join(tmp.path(), "relay-ready.json")
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let port_slot = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move port_slot)
+        let cfg = HostRelayServerConfig {
+            hostname: "0.0.0.0",
+            port: busy_port,
+            fallback_ephemeral_on_in_use: true,
+            db_path: std.path.join(tmp.path(), "relay.sqlite"),
+            ready_file: .Some(ready_path.clone()),
+        }
+        scope {
+            let task = fork {
+                let _ = try host_relay_server_run(cfg, move .Some(stop.share()), .None, move .Some(port_slot.share()))
+                0u8
+            }
+            defer {
+                stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move task)
+            }
+            let bound_port = w3a7_wait_port(port_slot, 4_000u64)
+            assert bound_port != 0u16 && bound_port != busy_port
+
+            // Check /up and /version and ready_file!
+            let up_resp = w3a7_http_get_tcp(bound_port, "/up")?
+            assert up_resp.contains("200 OK") && up_resp.contains("ok\n")
+            let ver_resp = w3a7_http_get_tcp(bound_port, "/version")?
+            assert ver_resp.contains("200 OK") && ver_resp.contains("\"name\":\"yuki-relay\"") && ver_resp.contains("\"protocol\":1")
+            let ready_txt = std.sys.Fs.read_text(ready_path)?
+            assert ready_txt.contains("\"ready\":true") && ready_txt.contains("\"port\":$bound_port")
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: M-028 + M-029 + M-030 Full Loopback E2EE Splice E2E, startLocal, Resume, 4408 Shutdown
+// ============================================================================
+
+test "W3A7 M-028/M-029/M-030: live startLocal, sync invite ack, E2EE pair+wire+resume splice, and WS 4408 shutdown" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a7-e2e")?
+        defer tmp.close_quiet()
+
+        // 1. Start mock local Host Wire echo WS server & bridge inside `scope`.
+        let echo_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move echo_stop)
+        let echo_port_slot = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move echo_port_slot)
+        let bridge_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move bridge_stop)
+        let snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(""))
+        defer std.sync.Shared.release_mutex(move snap)
+        let yuki_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(yuki_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+
+        let data_dir = tmp.path().clone()
+        scope {
+            let echo_task = fork {
+                let es1 = echo_stop.share()
+                let ep1 = echo_port_slot.share()
+                defer std.sync.Shared.release_atomic(move es1)
+                defer std.sync.Shared.release_atomic(move ep1)
+                w3a7_run_echo_ws_server(ep1, es1)
+                0u8
+            }
+            defer {
+                echo_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move echo_task)
+            }
+            let echo_port = w3a7_wait_port(echo_port_slot, 3_000u64)
+
+            let bridge_task = fork {
+                let bcfg = HostRelayBridgeConfig {
+                    relay_url: "",
+                    data_dir: data_dir.clone(),
+                    host_ws_url: "ws://127.0.0.1:$echo_port/ws",
+                    host_name: "TestMac",
+                    reconnect_base_ms: 50u64,
+                    local_relay_port: 0u16,
+                    lan_ip_override: .Some("192.0.2.55"),
+                }
+                let _ = try host_relay_run_bridge(bcfg, move .Some(bridge_stop.share()), .None, move .Some(snap.share()))
+                0u8
+            }
+            defer {
+                bridge_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move bridge_task)
+            }
+
+            // Wait for relay-bridge.ctl to appear.
+            w3a7_wait_ctl_ready(tmp.path(), 4_000u64)
+
+            let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let now = host_now_ms()
+            let owner = CallerContext.local(1u64, now)
+
+            // 3. M-029: Creating a pairing code while disconnected MUST fail with `relay_not_connected`.
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now) {
+                .Some(.Err { problem_code: .Some("relay_not_connected"), .. }) => (),
+                _ => assert false,
+            }
+
+            // 4. M-028: `relay.startLocal` starts real in-process HostRelayServer & awaits hello-ack!
+            let local_port: u16 = 0u16
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "startLocal", "{}", owner, now + 10) {
+                .Some(.Ok { result_json, .. }) => {
+                    assert result_json.contains("\"managedLocal\":true")
+                    assert result_json.contains("\"status\":\"connected\"")
+                    assert !result_json.contains("127.0.0.1:8799")
+                    let rb = host_str_bytes(result_json)
+                    let rc = std.json.Cursor.new(rb.view_of())
+                    let rdoc = rc.next_doc()?.get()?
+                    let adv_url = acp_json_opt_str(rdoc, "url") ?? ""
+                    assert host_starts_with(adv_url, "ws://")
+                    let parsed = host_relay_parse_url(adv_url, true)?
+                    local_port = parsed.port
+                },
+                _ => assert false,
+            }
+            assert local_port > 0u16
+            let up_txt = w3a7_http_get_tcp(local_port, "/up")?
+            assert up_txt.contains("200 OK")
+
+            // 5. M-029: `relay.createPairingCode` awaits synchronous invite-created ack & returns full URI!
+            let invite_token = ""
+            let pair_nonce = ""
+            let relay_host_id = ""
+            let host_x25519_pub = ""
+            let pair_env = std.sys.Env.snapshot().set("YUKI_HOST_PORT", "$echo_port")?.set("YUKI_HOST_HOSTNAME", "192.0.2.55")?
+            provide { std.sys.Env.Fixed(move pair_env) } {
+                match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{\"mode\":\"auto\"}", owner, now + 20) {
+                    .Some(.Ok { result_json, .. }) => {
+                        let rb = host_str_bytes(result_json)
+                        let rc = std.json.Cursor.new(rb.view_of())
+                        let rdoc = rc.next_doc()?.get()?
+                        let uri = acp_json_opt_str(rdoc, "uri") ?? ""
+                        assert host_starts_with(uri, "yuki://pair?v=2&code=")
+                        let code_b64 = host_str_slice(uri, 21u64, uri.len())
+                        let decoded = host_relay_b64url_decode(code_b64)?
+                        let decoded_txt = decoded.into_str_lossy()
+                        assert decoded_txt.contains("http://192.0.2.55:$echo_port")
+                        let db_bytes = host_str_bytes(decoded_txt)
+                        let dc = std.json.Cursor.new(db_bytes.view_of())
+                        let pdoc = dc.next_doc()?.get()?
+                        relay_host_id = acp_json_opt_str(pdoc, "relayHostId") ?? ""
+                        host_x25519_pub = acp_json_opt_str(pdoc, "hostX25519PubB64") ?? ""
+                        pair_nonce = acp_json_opt_str(pdoc, "pairNonce") ?? ""
+                        assert !(acp_json_opt_str(pdoc, "hostName") ?? "").is_empty()
+                        let rf = acp_json_opt_field(pdoc, "relay").get()?
+                        invite_token = acp_json_opt_str(rf, "inviteToken") ?? ""
+                    },
+                    _ => assert false,
+                }
+            }
+        assert !invite_token.is_empty() && !pair_nonce.is_empty() && relay_host_id.len() == 16u64
+
+        // 6. Full E2EE Pair + Encrypted Wire Roundtrip over the native Blood Relay splice!
+        let dev_id = "w3a7-phone-e2e-1"
+        let dev_ed_priv = relay_random_32()?
+        let dev_ed_pub_b64 = host_relay_b64url_encode(std.crypto.ed25519_public(dev_ed_priv))
+        let resume_token = host_relay_random_token(32u64)?
+        let resume_hash = host_relay_sha256_b64url(host_str_bytes(resume_token).view_of())
+
+        {
+            let ws = w3a7_ws_connect_tcp(local_port, "/v1/connect/$relay_host_id")?
+            defer host_fd_close(ws.fd)
+            let ceph_priv = relay_random_32()?
+            let ceph_pub_b64 = host_relay_b64url_encode(std.crypto.x25519_public(ceph_priv))
+            let cnonce = relay_random_32()?
+            let cnonce_b64 = host_relay_b64url_encode(cnonce)
+
+            let auth_w = std.json.Writer.with_capacity(384)
+            auth_w.begin_object()
+            auth_w.field_str("type", "relay-auth")
+            auth_w.field_i64("v", 1i64)
+            auth_w.field_str("credential", invite_token)
+            auth_w.key("e2eeHello")
+            auth_w.begin_object()
+            auth_w.field_i64("v", 1i64)
+            auth_w.field_str("clientEphemeralPubB64", ceph_pub_b64)
+            auth_w.field_str("clientNonceB64", cnonce_b64)
+            auth_w.end_object()
+            auth_w.end_object()
+            w3a7_ws_send_text(ws, auth_w.finish())
+
+            let ready = match w3a7_ws_recv(mut ws, 4_000u64) {
+                .Text { text } => {
+                    let tb = host_str_bytes(text)
+                    let tc = std.json.Cursor.new(tb.view_of())
+                    let td = tc.next_doc()?.get()?
+                    assert (acp_json_opt_str(td, "type") ?? "") == "relay-hello"
+                    relay_srv_parse_e2ee_ready_cursor(acp_json_opt_field(td, "e2eeReady").get()?).get()?
+                },
+                _ => { assert false; return },
+            }
+            let e2ee = w3a7_client_e2ee_complete(
+                relay_host_id, host_x25519_pub, ceph_priv, ceph_pub_b64, cnonce, cnonce_b64, ready,
+            )?
+            let sig = w3a7_sign_ed25519(dev_ed_priv, host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                transcript_hash_b64: e2ee.transcript_hash_b64.clone(),
+                device_id: dev_id.clone(),
+                mode: "pair",
+                pair_nonce: pair_nonce.clone(),
+            }))
+            let ew = std.json.Writer.with_capacity(512)
+            ew.begin_object()
+            ew.field_str("type", "e2ee-auth")
+            ew.field_i64("v", 1i64)
+            ew.field_str("mode", "pair")
+            ew.field_str("transcriptHashB64", e2ee.transcript_hash_b64)
+            ew.field_str("deviceId", dev_id)
+            ew.field_str("deviceName", "W3A7 Phone")
+            ew.field_str("devicePubKeyB64", dev_ed_pub_b64)
+            ew.field_str("signatureB64", sig)
+            ew.field_str("pairNonce", pair_nonce)
+            ew.field_str("resumeTokenHash", resume_hash)
+            ew.field_str("installReqId", "w3a7-inst-1")
+            ew.end_object()
+            let sealed_auth = w3a7_client_seal(mut e2ee, HOST_RELAY_E2EE_TYPE_AUTH_JSON, ew.finish())?
+            w3a7_ws_send_bin(ws, sealed_auth.view_of())
+
+            match w3a7_ws_recv(mut ws, 4_000u64) {
+                .Binary { data } => {
+                    let (pt, plain) = w3a7_client_open(mut e2ee, data.view_of())?
+                    assert pt == HOST_RELAY_E2EE_TYPE_AUTH_JSON
+                    assert plain.contains("\"type\":\"e2ee-authenticated\"")
+                    assert plain.contains("\"resumeCommitted\":true")
+                },
+                _ => assert false,
+            }
+
+            // Encrypted Wire frame roundtrip through Relay -> Bridge -> Echo Host -> Bridge -> Relay!
+            let wire1 = "{\"op\":\"call\",\"id\":\"c1\",\"target\":\"relay\",\"action\":\"status\"}"
+            let sealed_wire = w3a7_client_seal(mut e2ee, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, wire1)?
+            w3a7_ws_send_bin(ws, sealed_wire.view_of())
+            match w3a7_ws_recv(mut ws, 4_000u64) {
+                .Binary { data } => {
+                    let (pt, plain) = w3a7_client_open(mut e2ee, data.view_of())?
+                    assert pt == HOST_RELAY_E2EE_TYPE_WIRE_TEXT
+                    assert plain == "echo:$wire1"
+                },
+                _ => assert false,
+            }
+        }
+
+        // 7. Reconnect using installed resumeToken + verify WS 4408 `host_stopping` on bridge shutdown!
+        {
+            let ws2 = w3a7_ws_connect_tcp(local_port, "/v1/connect/$relay_host_id")?
+            defer host_fd_close(ws2.fd)
+            let ceph_priv2 = relay_random_32()?
+            let ceph_pub_b64_2 = host_relay_b64url_encode(std.crypto.x25519_public(ceph_priv2))
+            let cnonce2 = relay_random_32()?
+            let cnonce_b64_2 = host_relay_b64url_encode(cnonce2)
+
+            let aw2 = std.json.Writer.with_capacity(384)
+            aw2.begin_object()
+            aw2.field_str("type", "relay-auth")
+            aw2.field_i64("v", 1i64)
+            aw2.field_str("credential", resume_token)
+            aw2.key("e2eeHello")
+            aw2.begin_object()
+            aw2.field_i64("v", 1i64)
+            aw2.field_str("clientEphemeralPubB64", ceph_pub_b64_2)
+            aw2.field_str("clientNonceB64", cnonce_b64_2)
+            aw2.end_object()
+            aw2.end_object()
+            w3a7_ws_send_text(ws2, aw2.finish())
+
+            let ready2 = match w3a7_ws_recv(mut ws2, 4_000u64) {
+                .Text { text } => {
+                    let tb = host_str_bytes(text)
+                    let tc = std.json.Cursor.new(tb.view_of())
+                    let td = tc.next_doc()?.get()?
+                    assert (acp_json_opt_str(td, "type") ?? "") == "relay-hello"
+                    relay_srv_parse_e2ee_ready_cursor(acp_json_opt_field(td, "e2eeReady").get()?).get()?
+                },
+                _ => { assert false; return },
+            }
+            let e2ee2 = w3a7_client_e2ee_complete(
+                relay_host_id, host_x25519_pub, ceph_priv2, ceph_pub_b64_2, cnonce2, cnonce_b64_2, ready2,
+            )?
+            let sig2 = w3a7_sign_ed25519(dev_ed_priv, host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                transcript_hash_b64: e2ee2.transcript_hash_b64.clone(),
+                device_id: dev_id.clone(),
+                mode: "device",
+                pair_nonce: "",
+            }))
+            let ew2 = std.json.Writer.with_capacity(384)
+            ew2.begin_object()
+            ew2.field_str("type", "e2ee-auth")
+            ew2.field_i64("v", 1i64)
+            ew2.field_str("mode", "device")
+            ew2.field_str("transcriptHashB64", e2ee2.transcript_hash_b64)
+            ew2.field_str("deviceId", dev_id)
+            ew2.field_str("signatureB64", sig2)
+            ew2.end_object()
+            w3a7_ws_send_bin(ws2, w3a7_client_seal(mut e2ee2, HOST_RELAY_E2EE_TYPE_AUTH_JSON, ew2.finish())?.view_of())
+            match w3a7_ws_recv(mut ws2, 4_000u64) {
+                .Binary { data } => {
+                    let (pt, plain) = w3a7_client_open(mut e2ee2, data.view_of())?
+                    assert pt == HOST_RELAY_E2EE_TYPE_AUTH_JSON && plain.contains("\"type\":\"e2ee-authenticated\"")
+                },
+                _ => assert false,
+            }
+            let wire2 = "{\"op\":\"call\",\"id\":\"c2\",\"target\":\"relay\",\"action\":\"status\"}"
+            w3a7_ws_send_bin(ws2, w3a7_client_seal(mut e2ee2, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, wire2)?.view_of())
+            match w3a7_ws_recv(mut ws2, 4_000u64) {
+                .Binary { data } => {
+                    let (_, plain) = w3a7_client_open(mut e2ee2, data.view_of())?
+                    assert plain == "echo:$wire2"
+                },
+                _ => assert false,
+            }
+
+            // M-030: Trigger graceful shutdown while leg is live -> must receive WS 4408!
+            bridge_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+            match w3a7_ws_recv(mut ws2, 4_000u64) {
+                .Close { code, .. } => assert code == RELAY_CLOSE_PEER_GONE.to_u16() || code == RELAY_CLOSE_DRAINING.to_u16(),
+                _ => assert false,
+            }
+        }
+        }
+    }
+}
+
+// ============================================================================
+// Test 4: M-027 Dynamic Bridge Lifecycle + M-029 Rejected Invite Ack
+// ============================================================================
+
+test "W3A7 M-027/M-029: dynamic bridge start/reconfigure/disable and rejected invite-create ack" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a7-dyn")?
+        defer tmp.close_quiet()
+
+        // Start Relay 1 (with 60s invite cooldown so 2nd invite-create returns ok:false!) and Relay 2.
+        let r1_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move r1_stop)
+        let r1_port_slot = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move r1_port_slot)
+        let r2_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move r2_stop)
+        let r2_port_slot = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move r2_port_slot)
+        let bridge_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move bridge_stop)
+        let snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(""))
+        defer std.sync.Shared.release_mutex(move snap)
+
+        let yuki_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(yuki_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+
+        // Verify host_relay_boot_load_config starts disabled.
+        let init_bcfg = host_relay_boot_load_config(db)?
+        assert !init_bcfg.configured && init_bcfg.mode == "disabled"
+
+        let data_dir = tmp.path().clone()
+        scope {
+            let r1_task = fork {
+                let r1_cfg = HostRelayServerConfig {
+                    hostname: "127.0.0.1",
+                    port: 0u16,
+                    db_path: std.path.join(data_dir, "r1.sqlite"),
+                    join_secret: .Some("sec-one"),
+                    invite_cooldown_ms: 60_000i64,
+                }
+                let _ = try host_relay_server_run(r1_cfg, move .Some(r1_stop.share()), .None, move .Some(r1_port_slot.share()))
+                0u8
+            }
+            defer {
+                r1_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move r1_task)
+            }
+            let r1_port = w3a7_wait_port(r1_port_slot, 3_000u64)
+
+            let r2_task = fork {
+                let r2_cfg = HostRelayServerConfig {
+                    hostname: "127.0.0.1",
+                    port: 0u16,
+                    db_path: std.path.join(data_dir, "r2.sqlite"),
+                    join_secret: .Some("sec-two"),
+                }
+                let _ = try host_relay_server_run(r2_cfg, move .Some(r2_stop.share()), .None, move .Some(r2_port_slot.share()))
+                0u8
+            }
+            defer {
+                r2_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move r2_task)
+            }
+            let r2_port = w3a7_wait_port(r2_port_slot, 3_000u64)
+
+            // Start bridge in standby mode (`relay_url: ""`).
+            let bridge_task = fork {
+                let bcfg = HostRelayBridgeConfig {
+                    relay_url: "",
+                    data_dir: data_dir.clone(),
+                    host_ws_url: "ws://127.0.0.1:19999/ws",
+                    reconnect_base_ms: 40u64,
+                }
+                let _ = try host_relay_run_bridge(bcfg, move .Some(bridge_stop.share()), .None, move .Some(snap.share()))
+                0u8
+            }
+            defer {
+                bridge_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move bridge_task)
+            }
+            w3a7_wait_ctl_ready(tmp.path(), 4_000u64)
+
+            let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let now = host_now_ms()
+            let owner = CallerContext.local(1u64, now)
+
+            // 1. Dynamically configure Relay 1 -> bridge connects without restart!
+            let r1_url = "ws://127.0.0.1:$r1_port"
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "configure", "{\"url\":\"$r1_url\",\"joinSecret\":\"sec-one\"}", owner, now + 10) {
+                .Some(.Ok { .. }) => (),
+                _ => assert false,
+            }
+            w3a7_wait_connected(snap, true, "$r1_port", 4_000u64)
+            let loaded1 = host_relay_boot_load_config(db)?
+            assert loaded1.configured && loaded1.mode == "external" && loaded1.url == .Some(r1_url)
+
+            // 2. Valid invite succeeds; an invite rejected by Relay (e.g. already-expired expiresAt)
+            //    returns `invite-created { ok: false }` -> MUST fail with `relay_invite_failed` & NO URI!
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now + 20) {
+                .Some(.Ok { result_json, .. }) => assert result_json.contains("yuki://pair?v=2&code="),
+                _ => assert false,
+            }
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{\"ttlMs\":1000}", owner, 1_000i64) {
+                .Some(.Err { problem_code: .Some("relay_invite_failed"), .. }) => (),
+                _ => assert false,
+            }
+
+            // 3. Dynamically reconfigure to Relay 2 -> bridge disconnects Relay 1 & connects Relay 2!
+            let r2_url = "ws://127.0.0.1:$r2_port"
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "configure", "{\"url\":\"$r2_url\",\"joinSecret\":\"sec-two\"}", owner, now + 100) {
+                .Some(.Ok { .. }) => (),
+                _ => assert false,
+            }
+            w3a7_wait_connected(snap, true, "$r2_port", 4_000u64)
+
+            // 4. Dynamically disable (`url: null`) -> bridge disconnects cleanly!
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "configure", "{\"url\":null}", owner, now + 200) {
+                .Some(.Ok { .. }) => (),
+                _ => assert false,
+            }
+            w3a7_wait_connected(snap, false, "", 4_000u64)
+        }
+    }
+}
+
+// ============================================================================
+// Test 5: M-013 yuki-devbox CLI, M-029 devboxPair Independent URL + TOCTOU + UID, M-030 0600 & Dup connId
+// ============================================================================
+
+test "W3A7 M-013/M-029/M-030: yuki-devbox CLI diagnostics, independent devboxPair + TOCTOU, UID check, keypair 0600, dup connId" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a7-m013")?
+        defer tmp.close_quiet()
+
+        // 1. M-029: UID ownership check (`host_devbox_check_dir_owned_by`).
+        let priv_dir = std.path.join(tmp.path(), "priv")
+        std.sys.Fs.create_dir_mode(priv_dir, 448u32)?
+        let euid = std.os.current_euid().get()?
+        host_devbox_check_dir_owned_by(priv_dir, euid)?
+        assert (try host_devbox_check_dir_owned_by(priv_dir, euid + 1u32)) is .Err(_)
+
+        // 2. M-030: Existing `relay-keypair.json` loosened to 0644 is tightened back to 0600 on load!
+        let id1 = host_relay_load_or_create_identity(priv_dir)?
+        let kp_path = std.path.join(priv_dir, "relay-keypair.json")
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "644")
+        std.sys.arg(mut chmod_cmd, kp_path)
+        let _ = std.sys.Process.run_status(chmod_cmd)?
+        assert (std.sys.Fs.stat(kp_path)?.mode & 511u16) == 420u16
+        let id2 = host_relay_load_or_create_identity(priv_dir)?
+        assert id2.relay_host_id == id1.relay_host_id
+        assert (std.sys.Fs.stat(kp_path)?.mode & 511u16) == 384u16
+
+        // 2b. M-030: Duplicate `connId` in `relay_open_data_leg` is rejected without replacing existing leg.
+        {
+            let poll_dup = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poll_dup) ?? ()
+            let dup_legs: Map<i32, RelayDataLeg> = Map.new()
+            let ceph_priv = relay_random_32()?
+            let ceph_pub_b64 = host_relay_b64url_encode(std.crypto.x25519_public(ceph_priv))
+            let cnonce_b64 = host_relay_b64url_encode(relay_random_32()?)
+            let (dummy_e2ee, _) = host_relay_e2ee_prepare(id1, HostRelayE2eeHello {
+                client_ephemeral_pub_b64: ceph_pub_b64.clone(),
+                client_nonce_b64: cnonce_b64.clone(),
+            })?
+            dup_legs.insert(9999i32, RelayDataLeg {
+                conn_id: "dup-conn-id-123456",
+                data_fd: 9999i32,
+                data_tls_handle: 0u64,
+                data_tls_hs_want_read: false,
+                data_tls_hs_want_write: false,
+                data_tls_read_want_write: false,
+                data_tls_write_want_read: false,
+                data_stage: .Open,
+                data_expected_accept: "",
+                data_inbox: std.bytes.Bytes.new(),
+                data_outbox: std.bytes.Bytes.new(),
+                data_frag: RelayWsFragmenter.new(),
+                e2ee: move dummy_e2ee,
+                authenticated: true,
+                auth_in_flight: false,
+                device_id: .None,
+                opened_at_ms: 1000i64,
+                upstream_fd: -1i32,
+                upstream_stage: .TcpConnecting,
+                upstream_expected_accept: "",
+                upstream_inbox: std.bytes.Bytes.new(),
+                upstream_outbox: std.bytes.Bytes.new(),
+                upstream_frag: RelayWsFragmenter.new(),
+                early_wire_frames: [],
+            })
+            let conn_open_json = "{\"type\":\"conn-open\",\"connId\":\"dup-conn-id-123456\",\"connTicket\":\"tk1\",\"e2eeHello\":{\"v\":1,\"clientEphemeralPubB64\":\"$ceph_pub_b64\",\"clientNonceB64\":\"$cnonce_b64\"}}"
+            let cob = host_str_bytes(conn_open_json)
+            let coc = std.json.Cursor.new(cob.view_of())
+            let cod = coc.next_doc()?.get()?
+            let rp = host_relay_parse_url("ws://127.0.0.1:19997", true)?
+            relay_open_data_leg(mut poll_dup, mut dup_legs, cod, id1, rp, std.sys.SocketAddr.localhost(19997u16), 1i64, 16u64, 2000i64)
+            assert dup_legs.len() == 1u64
+        }
+
+        // 3. M-013 & M-029: Test `drelay_request_offer` and `devboxPair` with a temp mock `ssh` script in PATH!
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir_mode(bin_dir, 448u32)?
+        let ssh_path = std.path.join(bin_dir, "ssh")
+        let args_log = std.path.join(tmp.path(), "ssh-args.log")
+        let mode_file = std.path.join(tmp.path(), "ssh-mode")
+        let payload_file = std.path.join(tmp.path(), "ssh-payload")
+        let toctou_started = std.path.join(tmp.path(), "toctou.started")
+        let toctou_done = std.path.join(tmp.path(), "toctou.done")
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$$*\" > \"$args_log\"\nm=$$(cat \"$mode_file\")\nif [ \"$$m\" = \"127\" ]; then exit 127; fi\nif [ \"$$m\" = \"1\" ]; then exit 1; fi\nif [ \"$$m\" = \"toctou\" ]; then\n  touch \"$toctou_started\"\n  i=0; while [ ! -f \"$toctou_done\" ] && [ $$i -lt 200 ]; do sleep 0.01; i=$$((i+1)); done\nfi\ncat \"$payload_file\"\n"
+        let sb = host_str_bytes(script)
+        std.sys.Fs.write_atomic(ssh_path, sb.view_of())?
+        let chmod_ssh = std.sys.command("chmod")
+        std.sys.arg(mut chmod_ssh, "755")
+        std.sys.arg(mut chmod_ssh, ssh_path)
+        let _ = std.sys.Process.run_status(chmod_ssh)?
+
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+        let now = host_now_ms()
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, home, created_at)
+             VALUES ('m-dbx', 'ssh', 'Devbox', 'online', '/home/dev', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, last_test_ok, created_at, updated_at)
+             VALUES ('sh-dbx', 'm-dbx', 'Devbox', 'dev.example', 22, 'manual', 1, 1000, 5000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at)
+             VALUES ('sh-dbx', 'connected', 1, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let patched_path = "$bin_dir:$old_path"
+        let env_map = std.sys.Env.snapshot().set("PATH", patched_path)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            // 3a. Exit 127 -> `ssh_failed` "Install yuki-devbox on the SSH host first."
+            std.sys.Fs.write_atomic(mode_file, host_str_bytes("127").view_of())?
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "devboxPair", "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}", owner, now) {
+                .Some(.Err { problem_code: .Some("ssh_failed"), message }) => {
+                    assert message.contains("Install yuki-devbox on the SSH host first.")
+                },
+                _ => assert false,
+            }
+            let logged = std.sys.Fs.read_text(args_log)?
+            assert logged.contains("yuki-devbox") && logged.contains("pair")
+            assert !logged.contains("curl --unix-socket")
+
+            // 3b. Exit 1 on `pair` -> `devbox_pair_failed` "Check that the Devbox Host is running and connected to its relay."
+            std.sys.Fs.write_atomic(mode_file, host_str_bytes("1").view_of())?
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "devboxPair", "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}", owner, now + 1) {
+                .Some(.Err { problem_code: .Some("devbox_pair_failed"), message }) => {
+                    assert message.contains("Check that the Devbox Host is running and connected to its relay.")
+                },
+                _ => assert false,
+            }
+
+            // 3c. `relay.devbox` (without pairedHostId) invokes `yuki-devbox offer` (no `curl --unix-socket`)!
+            std.sys.Fs.write_atomic(mode_file, host_str_bytes("0").view_of())?
+            let offer_exp = now + 300_000i64
+            let offer_json = "{\"relayHostId\":\"${id1.relay_host_id}\",\"hostX25519PubB64\":\"${id1.x25519_pub_b64}\",\"hostEd25519PubB64\":\"${id1.ed25519_pub_b64}\",\"hostName\":\"DevboxOne\",\"pairNonce\":\"nonce-off-1\",\"expiresAt\":$offer_exp,\"relayEpoch\":2,\"url\":\"wss://devbox-own.example.com\"}"
+            std.sys.Fs.write_atomic(payload_file, host_str_bytes(offer_json).view_of())?
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "devbox", "{\"hostId\":\"sh-dbx\"}", owner, now + 2) {
+                .Some(.Ok { result_json, .. }) => {
+                    assert result_json.contains("\"ticket\":\"") && result_json.contains("wss://devbox-own.example.com")
+                },
+                _ => assert false,
+            }
+            let logged_offer = std.sys.Fs.read_text(args_log)?
+            assert logged_offer.contains("yuki-devbox") && logged_offer.contains("offer")
+            assert !logged_offer.contains("curl --unix-socket")
+
+            // 3d. M-029: Independent Devbox relay URL succeeds EVEN when Mac relay is disabled!
+            let pair_uri = host_relay_encode_pairing_uri(
+                id1,
+                "DevboxOne",
+                "nonce-dbx-1",
+                offer_exp,
+                "wss://independent-devbox-relay.example.com",
+                2i64,
+                "inv-tok-dbx-1",
+            )
+            std.sys.Fs.write_atomic(payload_file, host_str_bytes("$pair_uri\n").view_of())?
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "devboxPair", "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}", owner, now + 3) {
+                .Some(.Ok { result_json, .. }) => {
+                    assert result_json.contains("yuki://pair?v=2&code=")
+                },
+                _ => assert false,
+            }
+
+            // 3e. M-029: Post-SSH `updatedAt` TOCTOU check rejects when ssh_host mutates DURING SSH!
+            std.sys.Fs.write_atomic(mode_file, host_str_bytes("toctou").view_of())?
+            let db_path_mut = db_path.clone()
+            let t_start = toctou_started.clone()
+            let t_done = toctou_done.clone()
+            scope {
+                let mutator = fork {
+                    w3a7_wait_file_exists(t_start, 3_000u64)
+                    if (try SqliteDb.open(db_path_mut, 5000)) is .Ok(mdb) {
+                        defer mdb.close_quiet()
+                        match try mdb.exec("UPDATE ssh_host SET updated_at = 5001 WHERE id = 'sh-dbx';") {
+                            .Ok(()) => (),
+                            .Err(_) => (),
+                        }
+                    }
+                    match try std.sys.Fs.write_atomic(t_done, host_str_bytes("ok").view_of()) {
+                        .Ok(()) => (),
+                        .Err(_) => (),
+                    }
+                    0u8
+                }
+                defer { let _ = std.tasks.Task.join_ok(move mutator) }
+                match domain_relay_devbox_dispatch(db, mut rt, "relay", "devboxPair", "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}", owner, now + 4) {
+                    .Some(.Err { problem_code: .Some("ssh_host_changed"), .. }) => (),
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 6: M-029 + M-030 Devbox Unix Socket Server Live E2EE (epoch, relay-available, .Rotate, wss://, 4408)
+// ============================================================================
+
+test "W3A7 M-029/M-030: Devbox live E2EE relayEpoch, e2ee-relay-available, .Rotate credential-install, wss:// gate, and 4408 shutdown" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a7-dbx")?
+        defer tmp.close_quiet()
+
+        let priv_dir = std.path.join(tmp.path(), "priv")
+        std.sys.Fs.create_dir_mode(priv_dir, 448u32)?
+        {
+            let init_db = SqliteDb.open(std.path.join(priv_dir, "yuki.sqlite"), 5000)?
+            defer init_db.close_quiet()
+            let _ = host_apply_migrations(init_db, host_load_migrations("")?)?
+        }
+
+        // 1. Start mock echo Host Wire WS + Relay Server + Bridge + Devbox Server sharing `priv_dir`.
+        let echo_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move echo_stop)
+        let echo_port_slot = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move echo_port_slot)
+        let r_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move r_stop)
+        let r_port_slot = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move r_port_slot)
+        let b_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move b_stop)
+        let snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(""))
+        defer std.sync.Shared.release_mutex(move snap)
+        let d_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move d_stop)
+        let sock_path = std.path.join(priv_dir, "host.sock")
+
+        let tmp_root = tmp.path().clone()
+        scope {
+            let echo_task = fork {
+                let es1 = echo_stop.share()
+                let ep1 = echo_port_slot.share()
+                defer std.sync.Shared.release_atomic(move es1)
+                defer std.sync.Shared.release_atomic(move ep1)
+                w3a7_run_echo_ws_server(ep1, es1)
+                0u8
+            }
+            defer {
+                echo_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move echo_task)
+            }
+            let echo_port = w3a7_wait_port(echo_port_slot, 3_000u64)
+
+            let r_task = fork {
+                let r_cfg = HostRelayServerConfig {
+                    hostname: "127.0.0.1",
+                    port: 0u16,
+                    db_path: std.path.join(tmp_root, "relay.sqlite"),
+                }
+                let _ = try host_relay_server_run(r_cfg, move .Some(r_stop.share()), .None, move .Some(r_port_slot.share()))
+                0u8
+            }
+            defer {
+                r_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move r_task)
+            }
+            let r_port = w3a7_wait_port(r_port_slot, 3_000u64)
+            let r_url = "ws://127.0.0.1:$r_port"
+
+            let b_task = fork {
+                let b_cfg = HostRelayBridgeConfig {
+                    relay_url: r_url.clone(),
+                    data_dir: priv_dir.clone(),
+                    host_ws_url: "ws://127.0.0.1:$echo_port/ws",
+                    host_name: "DevboxLive",
+                    reconnect_base_ms: 40u64,
+                }
+                let _ = try host_relay_run_bridge(b_cfg, move .Some(b_stop.share()), .None, move .Some(snap.share()))
+                0u8
+            }
+            defer {
+                b_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move b_task)
+            }
+            w3a7_wait_connected(snap, true, "$r_port", 4_000u64)
+
+            // Start Devbox Unix Socket Server (non-test mode: `allow_insecure_loopback_relay: false`).
+            let d_task = fork {
+                let d_cfg = HostDevboxConfig {
+                    data_dir: priv_dir.clone(),
+                    socket_path: .Some(sock_path.clone()),
+                    host_ws_url: "ws://127.0.0.1:$echo_port/ws",
+                    host_name: "DevboxLive",
+                    allow_insecure_loopback_relay: false,
+                }
+                let _ = try host_devbox_serve(d_cfg, move .Some(d_stop.share()), .None)
+                0u8
+            }
+            defer {
+                d_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move d_task)
+            }
+            w3a7_wait_file_exists(sock_path, 4_000u64)
+
+        // 2. M-030: Non-test `POST /relay` MUST reject `ws://127.0.0.1:...` with 400!
+        let bad_resp = w3a7_unix_http(
+            sock_path,
+            "POST /relay HTTP/1.1\r\nHost: localhost\r\nX-Yuki-Relay: ws://127.0.0.1:9999\r\nAuthorization: Bearer sec1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?
+        assert bad_resp.contains("400 Bad Request")
+
+        // 3. `POST /pair` returns live offer with identity & pairNonce.
+        let pair_resp = w3a7_unix_http(
+            sock_path,
+            "POST /pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?
+        assert pair_resp.contains("200 OK")
+        let body_pos = relay_find_hdr_end(host_str_bytes(pair_resp)).get()? + 4u64
+        let offer_body = host_str_slice(pair_resp, body_pos, pair_resp.len())
+        let ob = host_str_bytes(offer_body)
+        let oc = std.json.Cursor.new(ob.view_of())
+        let odoc = oc.next_doc()?.get()?
+        let relay_host_id = acp_json_opt_str(odoc, "relayHostId") ?? ""
+        let host_xpub = acp_json_opt_str(odoc, "hostX25519PubB64") ?? ""
+        let pair_nonce = acp_json_opt_str(odoc, "pairNonce") ?? ""
+        assert relay_host_id.len() == 16u64 && !pair_nonce.is_empty()
+
+        // 4. Direct E2EE connection on `/connect/<relayHostId>`:
+        //    - receives `relay-hello` with live `relayEpoch >= 1`
+        //    - pairs & receives `e2ee-authenticated` AND `e2ee-relay-available` push!
+        //    - sends `.Rotate` (`e2ee-rotate-credential`) -> Devbox forwards `credential-install`
+        //      to live bridge -> Relay -> returns `e2ee-rotate-credential-result { ok: true, committed: true }`!
+        //    - on Devbox shutdown, receives WS 4408 `"host_stopping"`!
+        {
+            let ceph_priv = relay_random_32()?
+            let ceph_pub_b64 = host_relay_b64url_encode(std.crypto.x25519_public(ceph_priv))
+            let cnonce = relay_random_32()?
+            let cnonce_b64 = host_relay_b64url_encode(cnonce)
+            let hw = std.json.Writer.with_capacity(256)
+            hw.begin_object()
+            hw.field_i64("v", 1i64)
+            hw.field_str("clientEphemeralPubB64", ceph_pub_b64)
+            hw.field_str("clientNonceB64", cnonce_b64)
+            hw.end_object()
+            let hello_b64 = host_relay_b64url_encode(hw.finish_bytes().view_of())
+            let ws = w3a7_ws_connect_unix(sock_path, "/connect/$relay_host_id", "X-Yuki-E2ee-Hello: $hello_b64\r\n")?
+            defer host_fd_close(ws.fd)
+
+            let ready = match w3a7_ws_recv(mut ws, 4_000u64) {
+                .Text { text } => {
+                    let tb = host_str_bytes(text)
+                    let tc = std.json.Cursor.new(tb.view_of())
+                    let td = tc.next_doc()?.get()?
+                    assert (acp_json_opt_str(td, "type") ?? "") == "relay-hello"
+                    assert (acp_json_opt_i64(td, "relayEpoch") ?? 0i64) >= 1i64
+                    relay_srv_parse_e2ee_ready_cursor(acp_json_opt_field(td, "e2eeReady").get()?).get()?
+                },
+                _ => { assert false; return },
+            }
+            let e2ee = w3a7_client_e2ee_complete(
+                relay_host_id, host_xpub, ceph_priv, ceph_pub_b64, cnonce, cnonce_b64, ready,
+            )?
+            let dev_id = "w3a7-direct-dev-1"
+            let dev_ed_priv = relay_random_32()?
+            let dev_ed_pub_b64 = host_relay_b64url_encode(std.crypto.ed25519_public(dev_ed_priv))
+            let sig = w3a7_sign_ed25519(dev_ed_priv, host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                transcript_hash_b64: e2ee.transcript_hash_b64.clone(),
+                device_id: dev_id.clone(),
+                mode: "pair",
+                pair_nonce: pair_nonce.clone(),
+            }))
+            let pw = std.json.Writer.with_capacity(512)
+            pw.begin_object()
+            pw.field_str("type", "e2ee-auth")
+            pw.field_i64("v", 1i64)
+            pw.field_str("mode", "pair")
+            pw.field_str("transcriptHashB64", e2ee.transcript_hash_b64)
+            pw.field_str("deviceId", dev_id)
+            pw.field_str("deviceName", "Direct Desktop")
+            pw.field_str("devicePubKeyB64", dev_ed_pub_b64)
+            pw.field_str("signatureB64", sig)
+            pw.field_str("pairNonce", pair_nonce)
+            pw.field_str("resumeTokenHash", host_relay_sha256_b64url(host_str_bytes("initial-direct-res-tok").view_of()))
+            pw.field_str("installReqId", "w3a7-direct-inst-1")
+            pw.end_object()
+            w3a7_ws_send_bin(ws, w3a7_client_seal(mut e2ee, HOST_RELAY_E2EE_TYPE_AUTH_JSON, pw.finish())?.view_of())
+
+            // Receive `e2ee-authenticated` and `e2ee-relay-available`!
+            let got_authed = false
+            let got_relay_avail = false
+            for _ in 0..2 {
+                match w3a7_ws_recv(mut ws, 4_000u64) {
+                    .Binary { data } => {
+                        let (pt, plain) = w3a7_client_open(mut e2ee, data.view_of())?
+                        assert pt == HOST_RELAY_E2EE_TYPE_AUTH_JSON
+                        if plain.contains("\"type\":\"e2ee-authenticated\"") {
+                            got_authed = true
+                        }
+                        if plain.contains("\"type\":\"e2ee-relay-available\"") && plain.contains(r_url) {
+                            got_relay_avail = true
+                        }
+                    },
+                    _ => assert false,
+                }
+            }
+            assert got_authed && got_relay_avail
+
+            // M-029: Forward `.Rotate` `credential-install` over direct Devbox leg -> live Relay!
+            let rot_tok = host_relay_random_token(32u64)?
+            let rot_hash = host_relay_sha256_b64url(host_str_bytes(rot_tok).view_of())
+            let rot_w = std.json.Writer.with_capacity(256)
+            rot_w.begin_object()
+            rot_w.field_str("type", "e2ee-rotate-credential")
+            rot_w.field_str("reqId", "rot-req-w3a7-1")
+            rot_w.field_str("resumeTokenHash", rot_hash)
+            rot_w.end_object()
+            w3a7_ws_send_bin(ws, w3a7_client_seal(mut e2ee, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rot_w.finish())?.view_of())
+            match w3a7_ws_recv(mut ws, 4_000u64) {
+                .Binary { data } => {
+                    let (pt, plain) = w3a7_client_open(mut e2ee, data.view_of())?
+                    assert pt == HOST_RELAY_E2EE_TYPE_AUTH_JSON
+                    assert plain.contains("\"type\":\"e2ee-rotate-credential-result\"")
+                    assert plain.contains("\"reqId\":\"rot-req-w3a7-1\"")
+                    assert plain.contains("\"ok\":true")
+                    assert plain.contains("\"committed\":true")
+                },
+                _ => assert false,
+            }
+
+            // M-030: Graceful Devbox shutdown closes direct E2EE leg with WS 4408 `"host_stopping"`!
+            d_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+            match w3a7_ws_recv(mut ws, 4_000u64) {
+                .Close { code, reason } => {
+                    assert code == RELAY_CLOSE_PEER_GONE.to_u16()
+                    assert reason == "host_stopping"
+                },
+                _ => assert false,
+            }
+        }
+        }
+    }
+}
+
+// ============================================================================
+// Test 5: Phase 4 Relay Cutover Parity Fixes (Grace Expiry, Splice Drain,
+//         Immediate Upgrade Admission 4404, Fallback Splice Attribution, /stats)
+// ============================================================================
+
+test "P4 relay parity: grace expiry, splice counter drain, fallback splice tagging, immediate 4404, and loopback /stats" {
+    provide { SqliteFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p4-relay")?
+        defer tmp.close_quiet()
+
+        // 1. Grace expiry returns grace_expires_at (distinct from current_expires_at).
+        let db = SqliteDb.open(std.path.join(tmp.path(), "grace.sqlite"), 5000)?
+        defer db.close_quiet()
+        relay_init_schema(db)?
+        relay_register_host(db, "host_p4_00000001", "xpub", "edpub", .MacHost, 1, 1000)?
+        let _ = relay_authorize_device(db, RelayAuthorizeRequest {
+            relay_host_id: "host_p4_00000001",
+            device_id: "dev-1",
+            device_name: "Phone",
+            device_pub_key: "pk",
+            req_id: "r1",
+            resume_hash: "h1",
+            expires_at: 500_000,
+            grace_ms: 86_400,
+            now_ms: 1000,
+        })?
+        let _ = relay_authorize_device(db, RelayAuthorizeRequest {
+            relay_host_id: "host_p4_00000001",
+            device_id: "dev-1",
+            device_name: "Phone",
+            device_pub_key: "pk",
+            req_id: "r2",
+            resume_hash: "h2",
+            expires_at: 900_000,
+            grace_ms: 86_400,
+            now_ms: 2000,
+        })?
+        assert relay_get_device_expiry(db, "host_p4_00000001", "dev-1")? == .Some(900_000)
+        assert relay_get_device_grace_expiry(db, "host_p4_00000001", "dev-1")? == .Some(88_400)
+
+        // 2. Splice counter drain clears queued_frames/queued_bytes/budget_used_bytes/paused on flush.
+        let sp = relay_splice_state_new(64, 128, 256, 2, 256)
+        assert relay_splice_push(mut sp, true, 128, 128) == .Enqueue
+        assert relay_splice_push(mut sp, true, 128, 128) == .Enqueue
+        assert sp.queued_frames == 2 && sp.paused
+        relay_splice_on_drain(mut sp, 256, 0)
+        assert sp.queued_frames == 0 && sp.queued_bytes == 0 && sp.budget_used_bytes == 0 && !sp.paused
+        assert relay_splice_push(mut sp, true, 0, 128) == .ForwardNow
+
+        // 3. Fallback splice attribution tags unique untracked splice & blocks cross-host connId tagging.
+        let smap: Map<str, RelaySrvSplice> = Map.new()
+        smap.insert("hostA.c1", RelaySrvSplice {
+            conn_id: "hostA.c1",
+            relay_host_id: "hostA",
+            client_fd: 10,
+            host_fd: 11,
+            device_id: .None,
+            c2h_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+            h2c_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+        })
+        smap.insert("hostB.c2", RelaySrvSplice {
+            conn_id: "hostB.c2",
+            relay_host_id: "hostB",
+            client_fd: 12,
+            host_fd: 13,
+            device_id: .None,
+            c2h_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+            h2c_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+        })
+        // Cross-host explicit connId MUST NOT tag hostB's splice!
+        relay_srv_tag_splice_device(mut smap, "hostA", .Some("hostB.c2"), "evil-dev")
+        assert smap.get_view("hostB.c2").get()?.device_id.is_none()
+        // Omitted connId tags hostA's unique untracked splice (hostB untouched).
+        relay_srv_tag_splice_device(mut smap, "hostA", .None, "dev-a")
+        assert smap.get_view("hostA.c1").get()?.device_id == .Some("dev-a")
+        assert smap.get_view("hostB.c2").get()?.device_id.is_none()
+
+        // 4. Loopback server: /stats returns 200 JSON, /v1/connect/<missing> fast-fails 4404 without waiting!
+        let lo_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move lo_stop)
+        let lo_port = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move lo_port)
+        let lan_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move lan_stop)
+        let lan_port = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move lan_port)
+        scope {
+            let t_lo = fork {
+                let cfg = HostRelayServerConfig {
+                    hostname: "127.0.0.1",
+                    port: 0u16,
+                    db_path: ":memory:",
+                }
+                let _ = try host_relay_server_run(cfg, move .Some(lo_stop.share()), .None, move .Some(lo_port.share()))
+                0u8
+            }
+            defer {
+                lo_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move t_lo)
+            }
+            let t_lan = fork {
+                let cfg = HostRelayServerConfig {
+                    hostname: "0.0.0.0",
+                    port: 0u16,
+                    db_path: ":memory:",
+                }
+                let _ = try host_relay_server_run(cfg, move .Some(lan_stop.share()), .None, move .Some(lan_port.share()))
+                0u8
+            }
+            defer {
+                lan_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move t_lan)
+            }
+            let p_lo = w3a7_wait_port(lo_port, 4_000u64)
+            let p_lan = w3a7_wait_port(lan_port, 4_000u64)
+
+            let stats_ok = w3a7_http_get_tcp(p_lo, "/stats")?
+            assert stats_ok.contains("200 OK") && stats_ok.contains("\"hosts\":0") && stats_ok.contains("\"activeSplices\":0")
+            let stats_denied = w3a7_http_get_tcp(p_lan, "/stats")?
+            assert stats_denied.contains("404 Not Found")
+
+            // Immediate 4404 host_offline without sending relay-auth!
+            let ws = w3a7_ws_connect_tcp(p_lo, "/v1/connect/missinghost1234")?
+            defer host_fd_close(ws.fd)
+            match w3a7_ws_recv(mut ws, 1_000u64) {
+                .Close { code, reason } => {
+                    assert code == RELAY_CLOSE_HOST_OFFLINE.to_u16()
+                    assert reason == "host_offline"
+                },
+                _ => assert false,
+            }
+        }
+    }
+}

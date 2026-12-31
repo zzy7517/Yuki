@@ -1,0 +1,187 @@
+namespace yuki_server
+
+// ============================================================================
+// Shared SQLite Helpers (`native/server/host_sql.blood` · Bottom Layer)
+//
+// Statement bind/column extensions for `Option<str>`, `Option<i64>`, `bool`,
+// `Option<bool>`, plus single-parameter query/exec/exists/schema/primary-machine
+// helpers.
+//
+// Dependency rule: depends ONLY on `std.*`, `error.blood`, and `sqlite.blood`.
+// Never references `host_db.blood` or any domain struct.
+// ============================================================================
+
+// ============================================================================
+// Statement Bind & Column Extensions
+// ============================================================================
+
+/// Binds `Some(text)` as SQLite TEXT or `None` as SQLite NULL at 1-based parameter `idx`.
+pub fn SqliteStmt.bind_opt_text(
+    stmt: SqliteStmt,
+    idx: i32,
+    val: Option<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    match val {
+        .Some(s) => stmt.bind_text(idx, s)?,
+        .None => stmt.bind_null(idx)?,
+    }
+}
+
+/// Binds `Some(v)` as SQLite INTEGER or `None` as SQLite NULL at 1-based parameter `idx`.
+pub fn SqliteStmt.bind_opt_i64(
+    stmt: SqliteStmt,
+    idx: i32,
+    val: Option<i64>,
+) needs { SqliteFfi } fails { ServerError } {
+    match val {
+        .Some(v) => stmt.bind_i64(idx, v)?,
+        .None => stmt.bind_null(idx)?,
+    }
+}
+
+/// Binds `Some(true)` as `1`, `Some(false)` as `0`, or `None` as SQLite NULL at 1-based `idx`.
+pub fn SqliteStmt.bind_opt_bool(
+    stmt: SqliteStmt,
+    idx: i32,
+    val: Option<bool>,
+) needs { SqliteFfi } fails { ServerError } {
+    let raw: Option<i64> = match val {
+        .Some(b) => .Some(if b { 1i64 } else { 0i64 }),
+        .None => .None,
+    }
+    stmt.bind_opt_i64(idx, raw)?
+}
+
+/// Binds `true` as `1` and `false` as `0` at 1-based parameter `idx`.
+pub fn SqliteStmt.bind_bool(
+    stmt: SqliteStmt,
+    idx: i32,
+    val: bool,
+) needs { SqliteFfi } fails { ServerError } {
+    stmt.bind_opt_bool(idx, .Some(val))?
+}
+
+/// Reads integer column `col` as a boolean (`!= 0`).
+pub fn SqliteStmt.column_bool(stmt: SqliteStmt, col: i32) -> bool needs { SqliteFfi } {
+    stmt.column_i64(col) != 0i64
+}
+
+/// Reads nullable integer column `col` as `Option<bool>` (`NULL` -> `.None`, `!= 0` -> `.Some(true)`).
+pub fn SqliteStmt.column_bool_opt(
+    stmt: SqliteStmt,
+    col: i32,
+) -> Option<bool> needs { SqliteFfi } fails { ServerError } {
+    match stmt.column_i64_opt(col)? {
+        .Some(v) => .Some(v != 0i64),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Single-Row / Existence / Schema / Primary-Machine Helpers
+// ============================================================================
+
+/// Runs a 1-parameter (`?1`) query and returns column 0 as `Option<str>`
+/// (`.None` when either no row matched or column 0 is NULL).
+pub fn host_sql_query_opt_text_1(
+    db: SqliteDb,
+    sql: str,
+    p1: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, p1)?
+    match stmt.step()? {
+        .Row => stmt.column_text_opt(0)?,
+        .Done => .None,
+    }
+}
+
+/// Runs a 1-parameter (`?1`) query and returns column 0 as `Option<i64>`
+/// (`.None` when either no row matched or column 0 is NULL).
+pub fn host_sql_query_opt_i64_1(
+    db: SqliteDb,
+    sql: str,
+    p1: str,
+) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, p1)?
+    match stmt.step()? {
+        .Row => stmt.column_i64_opt(0)?,
+        .Done => .None,
+    }
+}
+
+/// Runs a 1-parameter (`?1`) query and returns `true` iff at least one row is returned.
+pub fn host_sql_exists_1(
+    db: SqliteDb,
+    sql: str,
+    p1: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, p1)?
+    stmt.step()? is .Row
+}
+
+/// Executes a 1-parameter (`?1`) write statement (`INSERT`/`UPDATE`/`DELETE`).
+pub fn host_sql_exec_1_text(
+    db: SqliteDb,
+    sql: str,
+    p1: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, p1)?
+    let _ = stmt.step()?
+}
+
+/// Returns `true` iff table `table_name` exists in `sqlite_master` (returns `false` on error).
+pub fn host_sql_has_table(db: SqliteDb, table_name: str) -> bool needs { SqliteFfi } {
+    match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1;",
+        table_name,
+    ) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+/// Resolves the local primary machine ID via `machine.kind = 'primary'`
+/// (supporting both `"primary"` and Node-upgraded UUID primary machine IDs).
+/// Falls back to `"primary"` when no primary row exists.
+pub fn host_sql_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT id FROM machine WHERE kind = 'primary' ORDER BY created_at ASC LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    match stmt.step()? {
+        .Row => {
+            let id = stmt.column_text_opt(0)? ?? ""
+            if id.is_empty() { "primary" } else { id }
+        },
+        .Done => "primary",
+    }
+}
+
+/// Returns `true` iff `machine_id` identifies the local primary machine
+/// (either literal `"primary"`, the `machine.kind = 'primary'` ID, or a row with `kind = 'primary'`).
+pub fn host_sql_is_primary_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if machine_id.is_empty() {
+        return false
+    }
+    if machine_id == "primary" {
+        return true
+    }
+    let primary_id = host_sql_primary_machine_id(db)?
+    if machine_id == primary_id {
+        return true
+    }
+    match host_sql_query_opt_text_1(db, "SELECT kind FROM machine WHERE id = ?1 LIMIT 1;", machine_id)? {
+        .Some(kind) => kind == "primary",
+        .None => false,
+    }
+}

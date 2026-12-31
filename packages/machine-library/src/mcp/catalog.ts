@@ -1,3 +1,4 @@
+import { writeCatalog } from "../catalog-store";
 /**
  * The host's MCP catalog: one row a server, ticked for the agents whose new sessions receive
  * it. Header values and OAuth tokens are columns of the row. A view never carries them.
@@ -459,15 +460,21 @@ export class Catalog {
     this.store.run("DELETE FROM mcp_server WHERE id = ?", id);
   }
 
-  setAuth(id: string, auth: OAuthTokens | null, required: boolean): void {
-    this.require(id);
-    this.store.run(
-      "UPDATE mcp_server SET auth = ?, auth_required = ?, updated_at = ? WHERE id = ?",
-      auth === null ? null : JSON.stringify(auth),
-      required ? 1 : 0,
-      this.now(),
-      id,
-    );
+  async setAuth(
+    id: string,
+    auth: OAuthTokens | null,
+    required: boolean,
+  ): Promise<void> {
+    await writeCatalog(this.store, () => {
+      this.require(id);
+      this.store.run(
+        "UPDATE mcp_server SET auth = ?, auth_required = ?, updated_at = ? WHERE id = ?",
+        auth === null ? null : JSON.stringify(auth),
+        required ? 1 : 0,
+        this.now(),
+        id,
+      );
+    });
   }
 
   #rows(): McpRow[] {

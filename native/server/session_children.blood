@@ -1,0 +1,1686 @@
+namespace yuki_server
+
+/// Maximum recent native subagents retained per parent session (`native-children.ts`).
+pub const SESSION_MAX_NATIVE_CHILDREN: u64 = 24
+/// Maximum steps retained per native child (`native-child-steps.ts`).
+pub const SESSION_MAX_CHILD_STEPS: u64 = 200
+/// Maximum total bytes retained per native child snapshot (128 KiB).
+pub const SESSION_MAX_CHILD_BYTES: u64 = 131_072
+/// Maximum output characters per child tool step (local truncation does NOT trigger `SizeLimit`).
+pub const SESSION_MAX_CHILD_OUTPUT_CHARS: u64 = 4000
+/// Maximum text characters per child text step.
+pub const SESSION_MAX_CHILD_TEXT_CHARS: u64 = 8000
+/// Maximum manual subagents concurrently spawned (`children.ts`).
+pub const SESSION_MAX_MANUAL_CHILDREN: u64 = 2
+
+@derive(Copy, Eq)
+pub enum SessionChildStatus {
+    Running
+    Completed
+    Failed
+    Stopped
+}
+
+@derive(Copy, Eq)
+pub enum SessionChildCapability {
+    LiveStream
+    SummaryOnly
+}
+
+@derive(Copy, Eq)
+pub enum SessionChildTruncationReason {
+    StepLimit
+    SizeLimit
+    PrefixEvicted
+    SessionGap
+}
+
+@derive(Eq)
+pub enum SessionChildStepKind {
+    Status { status: SessionChildStatus, summary: Option<str>, model: Option<str> }
+    Text { text: str, truncated: bool }
+    Tool {
+        call_id: str
+        name: str
+        input: Option<str>
+        status: SessionChildStatus
+        output: Option<str>
+        output_truncated: bool
+        exit_code: Option<i64>
+    }
+}
+
+@derive(Eq)
+pub struct SessionChildStep {
+    pub seq: u64
+    pub round: u32
+    pub at_ms: i64
+    pub kind: SessionChildStepKind
+}
+
+/// Lightweight summary view of a native child (broadcast via `sessions.<id>.nativeChildren`).
+@derive(Eq)
+pub struct SessionNativeChildView {
+    pub child_key: str
+    pub parent_key: Option<str>
+    pub depth: u32
+    pub name: str
+    pub status: SessionChildStatus
+    pub background: bool
+    pub model: Option<str>
+    pub runtime: str
+    pub capability: SessionChildCapability
+    pub no_terminal_event: bool
+    pub summary: Option<str>
+    pub output: Option<str>
+    pub rounds: u32
+    pub step_count: u64
+    pub seq: u64
+    pub truncated: bool
+    pub truncation_reasons: Vec<SessionChildTruncationReason>
+    pub started_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Bounded redacted detail snapshot of one native child (`sessions.nativeChildDetail`).
+@derive(Eq)
+pub struct SessionNativeChildDetail {
+    pub session_id: str
+    pub child_key: str
+    pub view: SessionNativeChildView
+    pub seq: u64
+    pub live: bool
+    pub steps: Vec<SessionChildStep>
+}
+
+priv struct NativeChildEntry {
+    child_key: str
+    parent_key: Option<str>
+    child_session_id: Option<str>
+    owner_session_id: str
+    depth: u32
+    name: str
+    explicit_name: bool
+    status: SessionChildStatus
+    background: bool
+    model: Option<str>
+    runtime: str
+    capability: SessionChildCapability
+    no_terminal_event: bool
+    summary: Option<str>
+    output: Option<str>
+    rounds: u32
+    seq: u64
+    source_seq: i64
+    steps: Vec<SessionChildStep>
+    approx_bytes: u64
+    truncation_reasons: Vec<SessionChildTruncationReason>
+    started_at_ms: i64
+    updated_at_ms: i64
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_upper_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_ci_starts_at(s: str, pos: u64, needle_lower: str) -> bool {
+    if pos + needle_lower.len() > s.len() {
+        return false
+    }
+    for i in 0..needle_lower.len() {
+        if to_lower_ascii(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_word_boundary_before(s: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    let prev = s.byte(pos - 1)
+    !(is_ascii_alnum(prev) || prev == '_')
+}
+
+priv fn is_bearer_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
+}
+
+priv fn is_key_token_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn is_whitespace_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_secret_key_name_lower(key_lower: str) -> bool {
+    key_lower.contains("api_key")
+        || key_lower.contains("api-key")
+        || key_lower.contains("apikey")
+        || key_lower.contains("api key")
+        || key_lower.contains("access_key")
+        || key_lower.contains("access-key")
+        || key_lower.contains("access_token")
+        || key_lower.contains("refresh_token")
+        || key_lower.contains("id_token")
+        || key_lower.contains("auth_token")
+        || key_lower.contains("secret")
+        || key_lower.contains("password")
+        || key_lower.contains("passwd")
+        || key_lower.contains("private_key")
+        || key_lower.contains("token")
+        || key_lower == "authorization"
+        || key_lower == "proxy-authorization"
+        || key_lower == "cookie"
+        || key_lower == "set-cookie"
+}
+
+priv fn to_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_lower_ascii(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_pem_private_keys(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        let found: Option<u64> = try {
+            .Some(s.find_from("-----BEGIN ", pos)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(hit) = found else {
+            out.push_str(s[pos..s.len()])
+            break
+        }
+        let hdr_end: Option<u64> = try {
+            .Some(s.find_from("PRIVATE KEY-----", hit)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(pk_pos) = hdr_end else {
+            out.push_str(s[pos..(hit + 11)])
+            pos = hit + 11
+            continue
+        }
+        // Ensure no newline between "-----BEGIN " and "PRIVATE KEY-----".
+        let has_nl = for k in hit..pk_pos {
+            if s.byte(k) == '\n' || s.byte(k) == '\r' {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_nl {
+            out.push_str(s[pos..(hit + 11)])
+            pos = hit + 11
+            continue
+        }
+        out.push_str(s[pos..hit])
+        out.push_str("[REDACTED_PRIVATE_KEY]")
+        let after_hdr = pk_pos + 16
+        let end_found: Option<u64> = try {
+            .Some(s.find_from("-----END ", after_hdr)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match end_found {
+            .Some(ef) => {
+                let tail_found: Option<u64> = try {
+                    .Some(s.find_from("PRIVATE KEY-----", ef)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                match tail_found {
+                    .Some(tf) => { pos = tf + 16 },
+                    .None => { pos = s.len() },
+                }
+            },
+            .None => { pos = s.len() },
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_url_credentials(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        let found: Option<u64> = try {
+            .Some(s.find_from("://", pos)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(sep) = found else {
+            out.push_str(s[pos..s.len()])
+            break
+        }
+        let auth_start = sep + 3
+        let scan = auth_start
+        let colon_pos: Option<u64> = .None
+        let at_pos: Option<u64> = .None
+        while scan < s.len() {
+            let b = s.byte(scan)
+            if b == '/' || is_whitespace_byte(b) {
+                break
+            }
+            if b == ':' && colon_pos is .None {
+                colon_pos = .Some(scan)
+            } else if b == '@' {
+                at_pos = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        match (colon_pos, at_pos) {
+            (.Some(cpos), .Some(apos)) if apos > cpos + 1 => {
+                out.push_str(s[pos..(cpos + 1)])
+                out.push_str("[REDACTED]@")
+                pos = apos + 1
+            },
+            _ => {
+                out.push_str(s[pos..auth_start])
+                pos = auth_start
+            },
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_quoted_secret_fields(s: str, quote: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        if s.byte(pos) != quote {
+            out.push_byte(s.byte(pos))
+            pos += 1
+            continue
+        }
+        let key_start = pos + 1
+        let kscan = key_start
+        while kscan < s.len() && kscan - key_start <= 64 {
+            let b = s.byte(kscan)
+            if b == quote || b == '\\' || b == ':' || b == '\n' || b == '\r' {
+                break
+            }
+            kscan += 1
+        }
+        if kscan >= s.len() || s.byte(kscan) != quote {
+            out.push_byte(s.byte(pos))
+            pos += 1
+            continue
+        }
+        let key_lower = to_lower_str(s[key_start..kscan])
+        if !is_secret_key_name_lower(key_lower) {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+            continue
+        }
+        let after_key = kscan + 1
+        while after_key < s.len() && (s.byte(after_key) == ' ' || s.byte(after_key) == '\t') {
+            after_key += 1
+        }
+        if after_key >= s.len() || s.byte(after_key) != ':' {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+            continue
+        }
+        let val_q = after_key + 1
+        while val_q < s.len() && (s.byte(val_q) == ' ' || s.byte(val_q) == '\t') {
+            val_q += 1
+        }
+        if val_q >= s.len() || s.byte(val_q) != quote {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+            continue
+        }
+        let vscan = val_q + 1
+        while vscan < s.len() {
+            let b = s.byte(vscan)
+            if b == '\\' && vscan + 1 < s.len() {
+                vscan += 2
+                continue
+            }
+            if b == quote || b == '\n' || b == '\r' {
+                break
+            }
+            vscan += 1
+        }
+        if vscan < s.len() && s.byte(vscan) == quote && vscan > val_q + 1 {
+            out.push_str(s[pos..(val_q + 1)])
+            out.push_str("[REDACTED]")
+            out.push_byte(quote)
+            pos = vscan + 1
+        } else {
+            out.push_str(s[pos..(kscan + 1)])
+            pos = kscan + 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_prefixed_secrets(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        // 1. Case-insensitive "Bearer <base64/token>" (including +, /, =).
+        if is_word_boundary_before(s, pos) && ascii_ci_starts_at(s, pos, "bearer") {
+            let sp = pos + 6
+            if sp < s.len() && (s.byte(sp) == ' ' || s.byte(sp) == '\t') {
+                while sp < s.len() && (s.byte(sp) == ' ' || s.byte(sp) == '\t') {
+                    sp += 1
+                }
+                let end = sp
+                while end < s.len() && is_bearer_token_char(s.byte(end)) {
+                    end += 1
+                }
+                if end > sp {
+                    out.push_str("Bearer [REDACTED]")
+                    pos = end
+                    continue
+                }
+            }
+        }
+        // 2. AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars.
+        if is_word_boundary_before(s, pos) && pos + 20 <= s.len()
+            && (s[pos..(pos + 4)] == "AKIA" || s[pos..(pos + 4)] == "ASIA")
+        {
+            let all_ok = for k in (pos + 4)..(pos + 20) {
+                if !is_upper_alnum(s.byte(k)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            let after_ok = pos + 20 == s.len() || !(is_ascii_alnum(s.byte(pos + 20)) || s.byte(pos + 20) == '_')
+            if all_ok && after_ok {
+                out.push_str("[REDACTED_AWS_KEY]")
+                pos += 20
+                continue
+            }
+        }
+        // 3. Slack tokens: xox[a-z](.xox[a-z])?-[0-9A-Za-z-]{10,}
+        if is_word_boundary_before(s, pos) && pos + 5 <= s.len()
+            && s[pos..(pos + 3)] == "xox" && is_ascii_alpha(s.byte(pos + 3))
+        {
+            let dash = pos + 4
+            if dash + 5 <= s.len() && s.byte(dash) == '.' && s[(dash + 1)..(dash + 4)] == "xox" && is_ascii_alpha(s.byte(dash + 4)) {
+                dash += 5
+            }
+            if dash < s.len() && s.byte(dash) == '-' {
+                let end = dash + 1
+                while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '-') {
+                    end += 1
+                }
+                if end - (dash + 1) >= 10 {
+                    out.push_str("[REDACTED_SLACK_TOKEN]")
+                    pos = end
+                    continue
+                }
+            }
+        }
+        // 4. GitHub PAT (`github_pat_...`) and classic tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`).
+        if is_word_boundary_before(s, pos) && pos + 11 < s.len() && s[pos..(pos + 11)] == "github_pat_" {
+            let end = pos + 11
+            while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') {
+                end += 1
+            }
+            if end > pos + 11 {
+                out.push_str("[REDACTED_GH_PAT]")
+                pos = end
+                continue
+            }
+        }
+        if is_word_boundary_before(s, pos) && pos + 4 < s.len()
+            && (s[pos..(pos + 4)] == "ghp_"
+                || s[pos..(pos + 4)] == "gho_"
+                || s[pos..(pos + 4)] == "ghu_"
+                || s[pos..(pos + 4)] == "ghs_"
+                || s[pos..(pos + 4)] == "ghr_")
+        {
+            let end = pos + 4
+            while end < s.len() && (is_ascii_alnum(s.byte(end)) || s.byte(end) == '_') {
+                end += 1
+            }
+            if end > pos + 4 {
+                out.push_str("[REDACTED_GH_TOKEN]")
+                pos = end
+                continue
+            }
+        }
+        // 5. Provider keys (`sk-`/`pk-`/`rk-`).
+        if is_word_boundary_before(s, pos) && pos + 3 < s.len()
+            && (s[pos..(pos + 3)] == "sk-" || s[pos..(pos + 3)] == "pk-" || s[pos..(pos + 3)] == "rk-")
+        {
+            let end = pos + 3
+            while end < s.len() && is_key_token_char(s.byte(end)) {
+                end += 1
+            }
+            if end - (pos + 3) >= 6 {
+                out.push_str("[REDACTED_KEY]")
+                pos = end
+                continue
+            }
+        }
+        out.push_byte(s.byte(pos))
+        pos += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn redact_kv_secrets(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        if is_word_boundary_before(s, pos) {
+            let matched_len: u64 = if ascii_ci_starts_at(s, pos, "authorization") {
+                13
+            } else if ascii_ci_starts_at(s, pos, "password") {
+                8
+            } else if ascii_ci_starts_at(s, pos, "api_key") || ascii_ci_starts_at(s, pos, "api-key") {
+                7
+            } else if ascii_ci_starts_at(s, pos, "apikey") || ascii_ci_starts_at(s, pos, "secret") || ascii_ci_starts_at(s, pos, "passwd") {
+                6
+            } else if ascii_ci_starts_at(s, pos, "token") {
+                5
+            } else {
+                0
+            }
+            if matched_len > 0 {
+                let sep = pos + matched_len
+                while sep < s.len() && (s.byte(sep) == ' ' || s.byte(sep) == '\t') {
+                    sep += 1
+                }
+                if sep < s.len() && (s.byte(sep) == '=' || s.byte(sep) == ':') {
+                    let vstart = sep + 1
+                    while vstart < s.len() && (s.byte(vstart) == ' ' || s.byte(vstart) == '\t') {
+                        vstart += 1
+                    }
+                    // If already redacted as `Bearer [REDACTED]`, preserve it untouched.
+                    if vstart + 17 <= s.len() && s[vstart..(vstart + 17)] == "Bearer [REDACTED]" {
+                        out.push_str(s[pos..(vstart + 17)])
+                        pos = vstart + 17
+                        continue
+                    }
+                    let vend = vstart
+                    while vend < s.len() && !is_whitespace_byte(s.byte(vend)) && s.byte(vend) != ',' && s.byte(vend) != ';' {
+                        vend += 1
+                    }
+                    if vend > vstart && !s[vstart..vend].starts_with("[REDACTED") {
+                        out.push_str(s[pos..vstart])
+                        out.push_str("[REDACTED]")
+                        pos = vend
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(pos))
+        pos += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Redacts PEM private keys, URL credentials, AWS/Slack/GitHub/API keys, case-insensitive
+/// Bearer tokens (including base64 `+`, `/`, `=`), JSON/quoted secret fields, and inline
+/// `key=value` secrets — matching `apps/host/src/redact.ts`.
+pub fn session_redact_secret_text(raw: str) -> str {
+    let s = redact_pem_private_keys(raw)
+    s = redact_url_credentials(s)
+    s = redact_quoted_secret_fields(s, '"')
+    s = redact_quoted_secret_fields(s, '\'')
+    s = redact_prefixed_secrets(s)
+    redact_kv_secrets(s)
+}
+
+pub fn session_is_secret_key_name(key: str) -> bool {
+    is_secret_key_name_lower(to_lower_str(key))
+}
+
+priv fn clip_utf8_bytes(s: str, max_bytes: u64) -> (str, bool) {
+    if s.len() <= max_bytes {
+        return (s.clone(), false)
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    (s[0..cut].clone(), true)
+}
+
+priv fn approx_step_bytes(step: SessionChildStep) -> u64 {
+    let base: u64 = 64
+    match step.kind {
+        .Status { summary, model, .. } => {
+            let extra = match summary { .Some(s) => s.len(), .None => 0 }
+                + match model { .Some(m) => m.len(), .None => 0 }
+            base + extra
+        },
+        .Text { text, .. } => base + text.len(),
+        .Tool { call_id, name, input, output, .. } => {
+            let extra = call_id.len()
+                + name.len()
+                + match input { .Some(s) => s.len(), .None => 0 }
+                + match output { .Some(s) => s.len(), .None => 0 }
+            base + extra
+        },
+    }
+}
+
+priv fn NativeChildEntry.add_truncation(mut e: NativeChildEntry, reason: SessionChildTruncationReason) {
+    for r in e.truncation_reasons {
+        if r == reason {
+            return
+        }
+    }
+    e.truncation_reasons.push(reason)
+    e.seq += 1
+}
+
+priv fn NativeChildEntry.try_push_step(mut e: NativeChildEntry, move step: SessionChildStep, max_steps: u64, max_bytes: u64) -> bool {
+    if e.steps.len() >= max_steps {
+        e.add_truncation(.StepLimit)
+        return false
+    }
+    let cost = approx_step_bytes(step)
+    if e.approx_bytes + cost > max_bytes {
+        e.add_truncation(.SizeLimit)
+        return false
+    }
+    e.steps.push(move step)
+    e.approx_bytes += cost
+    true
+}
+
+priv fn NativeChildEntry.to_view(e: NativeChildEntry) -> SessionNativeChildView {
+    let reasons: Vec<SessionChildTruncationReason> = []
+    for r in e.truncation_reasons {
+        reasons.push(r)
+    }
+    SessionNativeChildView {
+        child_key: e.child_key.clone(),
+        parent_key: e.parent_key.clone(),
+        depth: e.depth,
+        name: e.name.clone(),
+        status: e.status,
+        background: e.background,
+        model: e.model.clone(),
+        runtime: e.runtime.clone(),
+        capability: e.capability,
+        no_terminal_event: e.no_terminal_event,
+        summary: e.summary.clone(),
+        output: e.output.clone(),
+        rounds: e.rounds,
+        step_count: e.steps.len(),
+        seq: e.seq,
+        truncated: !e.truncation_reasons.is_empty(),
+        truncation_reasons: move reasons,
+        started_at_ms: e.started_at_ms,
+        updated_at_ms: e.updated_at_ms,
+    }
+}
+
+priv fn child_status_of_str(raw: str) -> SessionChildStatus {
+    if raw == "completed" || raw == "done" || raw == "finished" || raw == "idle" {
+        .Completed
+    } else if raw == "failed" || raw == "error" {
+        .Failed
+    } else if raw == "stopped" || raw == "killed" || raw == "cancelled" || raw == "canceled" || raw == "aborted" {
+        .Stopped
+    } else {
+        .Running
+    }
+}
+
+priv fn is_terminal_child_status(s: SessionChildStatus) -> bool {
+    s == .Completed || s == .Failed || s == .Stopped
+}
+
+priv fn child_key_of(session_id: str, agent_path: [str], task_id: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    std.json.push_str(mut b, session_id)
+    for seg in agent_path {
+        b.push_byte(',')
+        std.json.push_str(mut b, seg)
+    }
+    b.push_byte(',')
+    std.json.push_str(mut b, task_id)
+    b.push_byte(']')
+    b.into_str_lossy()
+}
+
+priv fn child_parent_key_of(session_id: str, agent_path: [str]) -> Option<str> {
+    if agent_path.is_empty() {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    std.json.push_str(mut b, session_id)
+    for seg in agent_path {
+        b.push_byte(',')
+        std.json.push_str(mut b, seg)
+    }
+    b.push_byte(']')
+    .Some(b.into_str_lossy())
+}
+
+/// Parent/child & native subagent lifecycle manager (`native-children.ts` + `native-child-steps.ts`).
+pub struct SessionChildren {
+    pub runtime: str
+    pub no_terminal_default: bool
+    pub max_children: u64
+    pub max_steps: u64
+    pub max_bytes: u64
+    pub manual_active: Vec<str>
+    priv order: Vec<str>
+    priv entries: Map<str, NativeChildEntry>
+    priv session_to_key: Map<str, str>
+}
+
+pub fn SessionChildren.new(runtime: str, no_terminal_default: bool) -> SessionChildren {
+    let no_term = no_terminal_default || runtime == "vibe" || runtime == "antigravity"
+    SessionChildren {
+        runtime: runtime.clone(),
+        no_terminal_default: no_term,
+        max_children: SESSION_MAX_NATIVE_CHILDREN,
+        max_steps: SESSION_MAX_CHILD_STEPS,
+        max_bytes: SESSION_MAX_CHILD_BYTES,
+        manual_active: [],
+        order: [],
+        entries: Map.new(),
+        session_to_key: Map.new(),
+    }
+}
+
+pub fn SessionChildren.with_limits(runtime: str, max_children: u64, max_steps: u64, max_bytes: u64) -> SessionChildren {
+    let no_term = runtime == "vibe" || runtime == "antigravity"
+    SessionChildren {
+        runtime: runtime.clone(),
+        no_terminal_default: no_term,
+        max_children,
+        max_steps,
+        max_bytes,
+        manual_active: [],
+        order: [],
+        entries: Map.new(),
+        session_to_key: Map.new(),
+    }
+}
+
+priv fn SessionChildren.evict_if_full(mut c: SessionChildren) {
+    while c.order.len() > c.max_children {
+        let oldest = c.order[0].clone()
+        let next_order: Vec<str> = []
+        for i in 1..c.order.len() {
+            next_order.push(c.order[i].clone())
+        }
+        c.order = move next_order
+        if c.entries.remove(oldest) is .Some(removed) {
+            if removed.child_session_id is .Some(csid) {
+                let _ = c.session_to_key.remove(csid)
+            }
+        }
+    }
+}
+
+/// Track derived usage with the same source sequence as other child events.
+pub fn SessionChildren.accept_derived(mut c: SessionChildren, id: str, seq: i64) -> Option<str> {
+    let .Some(key) = c.session_to_key.get_view(id) else { return .None }
+    let .Some(entry) = c.entries.remove(key) else { return .None }
+    let parent: Option<str> = .None
+    if seq > entry.source_seq {
+        entry.source_seq = seq
+        parent = .Some(entry.owner_session_id.clone())
+    }
+    c.entries.insert(key.to_owned(), move entry)
+    parent
+}
+
+pub fn SessionChildren.owns(c: SessionChildren, id: str) -> bool {
+    c.session_to_key.contains(id)
+}
+
+/// Registers a manual subagent slot respecting `SESSION_MAX_MANUAL_CHILDREN = 2`.
+pub fn SessionChildren.spawn_manual(mut c: SessionChildren, child_id: str) -> bool {
+    if c.manual_active.len() >= SESSION_MAX_MANUAL_CHILDREN {
+        return false
+    }
+    for id in c.manual_active {
+        if id == child_id {
+            return true
+        }
+    }
+    c.manual_active.push(child_id.clone())
+    true
+}
+
+/// Closes a manual subagent slot (detaching keeps it alive on remote/broker).
+pub fn SessionChildren.close_manual(mut c: SessionChildren, child_id: str) {
+    let kept: Vec<str> = []
+    for id in c.manual_active {
+        if id != child_id {
+            kept.push(id.clone())
+        }
+    }
+    c.manual_active = move kept
+}
+
+/// True when any manual child or standard (`!no_terminal_event`) native child is actively running.
+/// `no_terminal_event` runtimes (Antigravity/Vibe) never keep `has_active_work` pinned true.
+pub fn SessionChildren.has_active_work(c: SessionChildren) -> bool {
+    if !c.manual_active.is_empty() {
+        return true
+    }
+    let active = false
+    c.entries.for_each { _, entry =>
+        if !entry.no_terminal_event && entry.status == .Running {
+            active = true
+        }
+    }
+    active
+}
+
+/// Count of currently active (running) native children.
+pub fn SessionChildren.active_count(c: SessionChildren) -> u64 {
+    let n: u64 = 0
+    c.entries.for_each { _, entry =>
+        if entry.status == .Running {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn SessionChildren.resolve_key_for_event(c: SessionChildren, event: SessionEvent, root_session_id: str) -> Option<str> {
+    if event.session_id != root_session_id {
+        if c.session_to_key.get_view(event.session_id) is .Some(k) {
+            return .Some(k.to_owned())
+        }
+    }
+    if !event.agent_path.is_empty() {
+        let full_key = child_parent_key_of(event.session_id, event.agent_path.view_of())
+        if full_key is .Some(fk) && c.entries.contains(fk) {
+            return .Some(fk)
+        }
+        let root_full = child_parent_key_of(root_session_id, event.agent_path.view_of())
+        if root_full is .Some(rk) && c.entries.contains(rk) {
+            return .Some(rk)
+        }
+    }
+    .None
+}
+
+priv fn clip_tail_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let start = s.len() - max_bytes
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
+/// Observes a session event to update native child lifecycles, steps, and redacted summaries.
+/// Deduplicates replayed events per-child via `entry.source_seq`.
+/// Returns `true` if any child state changed.
+pub fn SessionChildren.observe_event(mut c: SessionChildren, event: SessionEvent, root_session_id: str) -> bool {
+    let is_no_terminal = c.no_terminal_default || c.runtime == "vibe" || c.runtime == "antigravity"
+    let cap: SessionChildCapability = if is_no_terminal { .SummaryOnly } else { .LiveStream }
+
+    match event.kind {
+        .TaskStarted { task_id, task_type, description, child_session_id, model, background, ambient } => {
+            if ambient || (task_type != "agent" && task_type != "agent_no_terminal") {
+                return false
+            }
+            let entry_no_terminal = is_no_terminal || task_type == "agent_no_terminal"
+            let entry_cap: SessionChildCapability = if entry_no_terminal { .SummaryOnly } else { cap }
+            let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
+            let parent_key = child_parent_key_of(event.session_id, event.agent_path.view_of())
+            let depth = event.agent_path.len().to_u32()
+            let clean_desc: Option<str> = match description {
+                .Some(d) => {
+                    let t = session_redact_secret_text(d).trim()
+                    if t.is_empty() { .None } else { .Some(t) }
+                },
+                .None => .None,
+            }
+            let explicit = clean_desc is .Some(_)
+            let display_name = clean_desc.clone() ?? task_type.clone()
+
+            if c.entries.remove(key) is .Some(existing) {
+                // Replay deduplication: ignore already-processed seqs so reconnect never duplicates steps or bumps rounds!
+                if event.seq <= existing.source_seq {
+                    c.entries.insert(key.clone(), move existing)
+                    return false
+                }
+                // Multi-round Codex child reopen: completed -> running appends a new round and clears prior output/summary.
+                let reopened = is_terminal_child_status(existing.status)
+                if reopened {
+                    existing.rounds += 1
+                    existing.output = .None
+                    existing.summary = clean_desc.clone()
+                } else if clean_desc is .Some(cd) {
+                    existing.summary = .Some(cd)
+                }
+                existing.status = .Running
+                existing.seq += 1
+                existing.source_seq = event.seq
+                existing.updated_at_ms = event.received_at_ms
+                if model is .Some(m) && !m.is_empty() {
+                    existing.model = .Some(m.clone())
+                }
+                if child_session_id is .Some(csid) {
+                    if existing.child_session_id is .Some(old) && old != csid {
+                        let _ = c.session_to_key.remove(old)
+                    }
+                    existing.child_session_id = .Some(csid.clone())
+                    c.session_to_key.insert(csid.clone(), key.clone())
+                }
+                let step = SessionChildStep {
+                    seq: existing.seq,
+                    round: existing.rounds,
+                    at_ms: event.received_at_ms,
+                    kind: .Status { status: .Running, summary: existing.summary.clone(), model: existing.model.clone() },
+                }
+                let _ = existing.try_push_step(move step, c.max_steps, c.max_bytes)
+                c.entries.insert(key.clone(), move existing)
+                return true
+            }
+
+            if child_session_id is .Some(csid) {
+                c.session_to_key.insert(csid.clone(), key.clone())
+            }
+            let entry = NativeChildEntry {
+                owner_session_id: event.session_id.clone(),
+                child_key: key.clone(),
+                parent_key,
+                child_session_id: child_session_id.clone(),
+                depth,
+                name: display_name,
+                explicit_name: explicit,
+                status: .Running,
+                background,
+                model: model.clone(),
+                runtime: c.runtime.clone(),
+                capability: entry_cap,
+                no_terminal_event: entry_no_terminal,
+                summary: clean_desc.clone(),
+                output: .None,
+                rounds: 1,
+                seq: 1,
+                source_seq: event.seq,
+                steps: [],
+                approx_bytes: 0,
+                truncation_reasons: [],
+                started_at_ms: event.received_at_ms,
+                updated_at_ms: event.received_at_ms,
+            }
+            let init_step = SessionChildStep {
+                seq: 1,
+                round: 1,
+                at_ms: event.received_at_ms,
+                kind: .Status { status: .Running, summary: entry.summary.clone(), model: entry.model.clone() },
+            }
+            let _ = entry.try_push_step(move init_step, c.max_steps, c.max_bytes)
+            c.order.push(key.clone())
+            c.entries.insert(key.clone(), move entry)
+            c.evict_if_full()
+            true
+        },
+        .TaskUpdated { task_id, status, description, summary } => {
+            let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            let changed = false
+            // Never overwrite an established explicit `task_started` title with transient progress text.
+            if !entry.explicit_name {
+                if description is .Some(d) {
+                    let clean = session_redact_secret_text(d).trim()
+                    if !clean.is_empty() && clean != entry.name {
+                        entry.name = clean
+                        changed = true
+                    }
+                }
+            }
+            if summary is .Some(s) {
+                let clean = session_redact_secret_text(s).trim()
+                if !clean.is_empty() {
+                    entry.summary = .Some(clean)
+                    changed = true
+                }
+            }
+            if status is .Some(st_raw) {
+                let next_st = child_status_of_str(st_raw)
+                if next_st != entry.status {
+                    entry.status = next_st
+                    changed = true
+                }
+            }
+            entry.source_seq = event.seq
+            if changed {
+                entry.seq += 1
+                entry.updated_at_ms = event.received_at_ms
+                let step = SessionChildStep {
+                    seq: entry.seq,
+                    round: entry.rounds,
+                    at_ms: event.received_at_ms,
+                    kind: .Status { status: entry.status, summary: entry.summary.clone(), model: entry.model.clone() },
+                }
+                let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+            }
+            c.entries.insert(key.clone(), move entry)
+            changed
+        },
+        .TaskEnded { task_id, status, output, summary } => {
+            let key = child_key_of(event.session_id, event.agent_path.view_of(), task_id)
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            let next_st = child_status_of_str(status)
+            entry.status = if is_terminal_child_status(next_st) { next_st } else { .Completed }
+            if summary is .Some(s) {
+                let clean = session_redact_secret_text(s).trim()
+                if !clean.is_empty() {
+                    entry.summary = .Some(clean)
+                }
+            }
+            if output is .Some(o) {
+                let clean = session_redact_secret_text(o)
+                let (clipped, _) = clip_utf8_bytes(clean, SESSION_MAX_CHILD_OUTPUT_CHARS)
+                if !clipped.is_empty() {
+                    entry.output = .Some(clipped)
+                }
+            }
+            entry.seq += 1
+            entry.source_seq = event.seq
+            entry.updated_at_ms = event.received_at_ms
+            let step = SessionChildStep {
+                seq: entry.seq,
+                round: entry.rounds,
+                at_ms: event.received_at_ms,
+                kind: .Status { status: entry.status, summary: entry.summary.clone(), model: entry.model.clone() },
+            }
+            let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+            c.entries.insert(key.clone(), move entry)
+            true
+        },
+        .TextDelta { text, .. } => {
+            let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
+            if text.is_empty() {
+                return false
+            }
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            let clean = session_redact_secret_text(text)
+            entry.source_seq = event.seq
+            entry.updated_at_ms = event.received_at_ms
+            // Update bounded tail preview on the child view (`native-children.ts`).
+            let next_preview = match entry.output {
+                .Some(prev_out) => {
+                    let combined = prev_out.clone()
+                    combined.push(clean)
+                    clip_tail_utf8(combined, 4096)
+                },
+                .None => clip_tail_utf8(clean, 4096),
+            }
+            entry.output = .Some(next_preview)
+
+            // Merge consecutive text deltas in the same round (`native-child-steps.ts`).
+            let merged = false
+            if !entry.steps.is_empty() {
+                let last_idx = entry.steps.len() - 1
+                let cur_last = entry.steps[last_idx].clone()
+                if cur_last.round == entry.rounds {
+                    if cur_last.kind is .Text { text: prev_txt, truncated: prev_trunc } {
+                        let old_cost = approx_step_bytes(cur_last)
+                        let base_bytes = if entry.approx_bytes > old_cost { entry.approx_bytes - old_cost } else { 0 }
+                        let combined = prev_txt.clone()
+                        combined.push(clean)
+                        let (clipped, clipped_step) = clip_utf8_bytes(combined, SESSION_MAX_CHILD_TEXT_CHARS)
+                        entry.seq += 1
+                        let cand = SessionChildStep {
+                            seq: entry.seq,
+                            round: entry.rounds,
+                            at_ms: event.received_at_ms,
+                            kind: .Text { text: clipped, truncated: prev_trunc || clipped_step },
+                        }
+                        let new_cost = approx_step_bytes(cand)
+                        if base_bytes + new_cost <= c.max_bytes {
+                            entry.steps[last_idx] = move cand
+                            entry.approx_bytes = base_bytes + new_cost
+                        } else {
+                            entry.add_truncation(.SizeLimit)
+                        }
+                        merged = true
+                    }
+                }
+            }
+            if !merged {
+                let (clipped, local_trunc) = clip_utf8_bytes(clean, SESSION_MAX_CHILD_TEXT_CHARS)
+                entry.seq += 1
+                let step = SessionChildStep {
+                    seq: entry.seq,
+                    round: entry.rounds,
+                    at_ms: event.received_at_ms,
+                    kind: .Text { text: clipped, truncated: local_trunc },
+                }
+                let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+            }
+            c.entries.insert(key.clone(), move entry)
+            true
+        },
+        .ToolCallStarted { call_id, tool, input } => {
+            let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            let clean_in: Option<str> = match input {
+                .Some(raw) => {
+                    let red = session_redact_secret_text(raw)
+                    let (clipped, _) = clip_utf8_bytes(red, SESSION_MAX_CHILD_OUTPUT_CHARS)
+                    .Some(clipped)
+                },
+                .None => .None,
+            }
+            entry.seq += 1
+            entry.source_seq = event.seq
+            entry.updated_at_ms = event.received_at_ms
+            let step = SessionChildStep {
+                seq: entry.seq,
+                round: entry.rounds,
+                at_ms: event.received_at_ms,
+                kind: .Tool {
+                    call_id: call_id.clone(),
+                    name: tool.clone(),
+                    input: clean_in,
+                    status: .Running,
+                    output: .None,
+                    output_truncated: false,
+                    exit_code: .None,
+                },
+            }
+            let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+            c.entries.insert(key.clone(), move entry)
+            true
+        },
+        .ToolCallInput { call_id, input } => {
+            let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            entry.source_seq = event.seq
+            let red = session_redact_secret_text(input)
+            let (clipped, _) = clip_utf8_bytes(red, SESSION_MAX_CHILD_OUTPUT_CHARS)
+            let idx = entry.steps.len()
+            let updated = false
+            while idx > 0 {
+                idx -= 1
+                let cur_step = entry.steps[idx].clone()
+                if cur_step.round == entry.rounds {
+                    if cur_step.kind is .Tool { call_id: cid, name, status, output, output_truncated, exit_code, .. } && cid == call_id {
+                        let old_cost = approx_step_bytes(cur_step)
+                        let base_bytes = if entry.approx_bytes > old_cost { entry.approx_bytes - old_cost } else { 0 }
+                        entry.seq += 1
+                        entry.updated_at_ms = event.received_at_ms
+                        let next_step = SessionChildStep {
+                            seq: entry.seq,
+                            round: entry.rounds,
+                            at_ms: event.received_at_ms,
+                            kind: .Tool {
+                                call_id: cid.clone(),
+                                name: name.clone(),
+                                input: .Some(clipped.clone()),
+                                status,
+                                output: output.clone(),
+                                output_truncated,
+                                exit_code,
+                            },
+                        }
+                        let new_cost = approx_step_bytes(next_step)
+                        if base_bytes + new_cost <= c.max_bytes {
+                            entry.steps[idx] = move next_step
+                            entry.approx_bytes = base_bytes + new_cost
+                        } else {
+                            entry.add_truncation(.SizeLimit)
+                        }
+                        updated = true
+                        break
+                    }
+                }
+            }
+            c.entries.insert(key.clone(), move entry)
+            updated
+        },
+        .ToolCallInputDelta { call_id, delta } => {
+            let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            entry.source_seq = event.seq
+            let idx = entry.steps.len()
+            let updated = false
+            while idx > 0 {
+                idx -= 1
+                let cur_step = entry.steps[idx].clone()
+                if cur_step.round == entry.rounds {
+                    if cur_step.kind is .Tool { call_id: cid, name, input, status, output, output_truncated, exit_code } && cid == call_id {
+                        let old_cost = approx_step_bytes(cur_step)
+                        let base_bytes = if entry.approx_bytes > old_cost { entry.approx_bytes - old_cost } else { 0 }
+                        let combined = input.clone() ?? ""
+                        combined.push(delta)
+                        let red = session_redact_secret_text(combined)
+                        let (clipped, _) = clip_utf8_bytes(red, SESSION_MAX_CHILD_OUTPUT_CHARS)
+                        entry.seq += 1
+                        entry.updated_at_ms = event.received_at_ms
+                        let next_step = SessionChildStep {
+                            seq: entry.seq,
+                            round: entry.rounds,
+                            at_ms: event.received_at_ms,
+                            kind: .Tool {
+                                call_id: cid.clone(),
+                                name: name.clone(),
+                                input: .Some(clipped),
+                                status,
+                                output: output.clone(),
+                                output_truncated,
+                                exit_code,
+                            },
+                        }
+                        let new_cost = approx_step_bytes(next_step)
+                        if base_bytes + new_cost <= c.max_bytes {
+                            entry.steps[idx] = move next_step
+                            entry.approx_bytes = base_bytes + new_cost
+                        } else {
+                            entry.add_truncation(.SizeLimit)
+                        }
+                        updated = true
+                        break
+                    }
+                }
+            }
+            c.entries.insert(key.clone(), move entry)
+            updated
+        },
+        .ToolCallEnded { call_id, parts, failed, exit_code } => {
+            let .Some(key) = c.resolve_key_for_event(event, root_session_id) else { return false }
+            let .Some(entry) = c.entries.remove(key) else { return false }
+            if event.seq <= entry.source_seq {
+                c.entries.insert(key.clone(), move entry)
+                return false
+            }
+            let joined = ""
+            let first = true
+            for p in parts {
+                if p is .Text { text } {
+                    if !first {
+                        joined.push("\n")
+                    }
+                    joined.push(text)
+                    first = false
+                }
+            }
+            let clean = session_redact_secret_text(joined)
+            let (clipped, local_trunc) = clip_utf8_bytes(clean, SESSION_MAX_CHILD_OUTPUT_CHARS)
+            let out_opt: Option<str> = if clipped.is_empty() { .None } else { .Some(clipped) }
+            let st: SessionChildStatus = if failed { .Failed } else { .Completed }
+            entry.seq += 1
+            entry.source_seq = event.seq
+            entry.updated_at_ms = event.received_at_ms
+            let updated = false
+            let idx = entry.steps.len()
+            while idx > 0 {
+                idx -= 1
+                let cur_step = entry.steps[idx].clone()
+                if cur_step.round == entry.rounds {
+                    if cur_step.kind is .Tool { call_id: cid, name, input, .. } && cid == call_id {
+                        let old_cost = approx_step_bytes(cur_step)
+                        let next_step = SessionChildStep {
+                            seq: entry.seq,
+                            round: entry.rounds,
+                            at_ms: event.received_at_ms,
+                            kind: .Tool {
+                                call_id: cid.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                                status: st,
+                                output: out_opt.clone(),
+                                output_truncated: local_trunc,
+                                exit_code,
+                            },
+                        }
+                        let new_cost = approx_step_bytes(next_step)
+                        let base_bytes = if entry.approx_bytes > old_cost { entry.approx_bytes - old_cost } else { 0 }
+                        if base_bytes + new_cost <= c.max_bytes {
+                            entry.steps[idx] = move next_step
+                            entry.approx_bytes = base_bytes + new_cost
+                        } else {
+                            entry.add_truncation(.SizeLimit)
+                        }
+                        updated = true
+                        break
+                    }
+                }
+            }
+            if !updated {
+                let step = SessionChildStep {
+                    seq: entry.seq,
+                    round: entry.rounds,
+                    at_ms: event.received_at_ms,
+                    kind: .Tool {
+                        call_id: call_id.clone(),
+                        name: call_id.clone(),
+                        input: .None,
+                        status: st,
+                        output: out_opt,
+                        output_truncated: local_trunc,
+                        exit_code,
+                    },
+                }
+                let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+            }
+            c.entries.insert(key.clone(), move entry)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Deterministically settles active native children:
+/// - `only_no_terminal = true`: called on parent turn end -> converges `no_terminal_event` runtimes
+///   (Antigravity/Mistral Vibe) while preserving standard background children (Scenario 6!).
+/// - `only_no_terminal = false`: called on process exit / release / restart -> converges all active children.
+pub fn SessionChildren.settle_active(
+    mut c: SessionChildren,
+    status: SessionChildStatus,
+    only_no_terminal: bool,
+    at_ms: i64,
+) -> u64 {
+    let settled: u64 = 0
+    let keys: Vec<str> = []
+    for k in c.order {
+        keys.push(k.clone())
+    }
+    for key in keys {
+        if c.entries.remove(key) is .Some(entry) {
+            if entry.status == .Running && (!only_no_terminal || entry.no_terminal_event) {
+                entry.status = status
+                entry.seq += 1
+                entry.updated_at_ms = at_ms
+                let step = SessionChildStep {
+                    seq: entry.seq,
+                    round: entry.rounds,
+                    at_ms,
+                    kind: .Status { status, summary: entry.summary.clone(), model: entry.model.clone() },
+                }
+                let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+                settled += 1
+            }
+            c.entries.insert(key.clone(), move entry)
+        }
+    }
+    settled
+}
+
+/// Explicitly stops a single native child task by `task_id` or full `child_key` (`controls.ts` `stopTask`).
+pub fn SessionChildren.stop_task(mut c: SessionChildren, root_session_id: str, task_id: str, at_ms: i64) -> bool {
+    let direct_key = child_key_of(root_session_id, [], task_id)
+    let key = if c.entries.contains(direct_key) {
+        direct_key
+    } else if c.entries.contains(task_id) {
+        task_id.clone()
+    } else {
+        return false
+    }
+    let .Some(entry) = c.entries.remove(key) else { return false }
+    let changed = entry.status == .Running
+    if changed {
+        entry.status = .Stopped
+        entry.seq += 1
+        entry.updated_at_ms = at_ms
+        let step = SessionChildStep {
+            seq: entry.seq,
+            round: entry.rounds,
+            at_ms,
+            kind: .Status { status: .Stopped, summary: entry.summary.clone(), model: entry.model.clone() },
+        }
+        let _ = entry.try_push_step(move step, c.max_steps, c.max_bytes)
+    }
+    c.entries.insert(key, move entry)
+    changed
+}
+
+priv fn child_status_str(s: SessionChildStatus) -> str {
+    match s {
+        .Running => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Stopped => "stopped",
+    }
+}
+
+priv fn child_cap_str(cap: SessionChildCapability) -> str {
+    match cap {
+        .LiveStream => "live_stream",
+        .SummaryOnly => "summary_only",
+    }
+}
+
+priv fn child_trunc_reason_str(r: SessionChildTruncationReason) -> str {
+    match r {
+        .StepLimit => "step_limit",
+        .SizeLimit => "size_limit",
+        .PrefixEvicted => "prefix_evicted",
+        .SessionGap => "session_gap",
+    }
+}
+
+priv fn write_child_step_json(mut w: std.json.Writer, step: SessionChildStep) {
+    w.begin_object()
+    w.field_u64("seq", step.seq)
+    w.field_i64("round", step.round.to_i64())
+    w.field_i64("at", step.at_ms)
+    match step.kind {
+        .Status { status, summary, model } => {
+            w.field_str("kind", "status")
+            w.field_str("status", child_status_str(status))
+            if summary is .Some(s) {
+                w.field_str("summary", s)
+            }
+            if model is .Some(m) {
+                w.field_str("model", m)
+            }
+        },
+        .Text { text, truncated } => {
+            w.field_str("kind", "text")
+            w.field_str("text", text)
+            if truncated {
+                w.field_bool("truncated", true)
+            }
+        },
+        .Tool { call_id, name, input, status, output, output_truncated, exit_code } => {
+            w.field_str("kind", "tool")
+            w.field_str("callId", call_id)
+            w.field_str("name", name)
+            if input is .Some(inp) {
+                w.field_str("input", inp)
+            }
+            let tool_st = match status {
+                .Running => "running",
+                .Completed => "completed",
+                .Failed | .Stopped => "failed",
+            }
+            w.field_str("status", tool_st)
+            if output is .Some(out) {
+                w.field_str("output", out)
+            }
+            if output_truncated {
+                w.field_bool("outputTruncated", true)
+            }
+            if exit_code is .Some(ec) {
+                w.field_i64("exitCode", ec)
+            }
+        },
+    }
+    w.end_object()
+}
+
+/// Encodes all tracked native children as a JSON array matching Host `PersistedNativeChild`.
+pub fn SessionChildren.to_persisted_json(c: SessionChildren) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_array()
+    for key in c.order {
+        if c.entries.get_view(key) is .Some(e) {
+            w.begin_object()
+            w.field_str("childKey", e.child_key)
+            match e.parent_key {
+                .Some(pk) => w.field_str("parentKey", pk),
+                .None => w.field_null("parentKey"),
+            }
+            w.field_i64("depth", e.depth.to_i64())
+            w.field_str("name", e.name)
+            w.field_str("status", child_status_str(e.status))
+            w.field_bool("background", e.background)
+            if e.model is .Some(m) {
+                w.field_str("model", m)
+            }
+            w.field_str("runtime", e.runtime)
+            w.field_str("capability", child_cap_str(e.capability))
+            w.field_bool("noTerminalEvent", e.no_terminal_event)
+            if e.summary is .Some(s) {
+                w.field_str("summary", s)
+            }
+            if e.output is .Some(o) {
+                w.field_str("output", o)
+            }
+            w.field_i64("rounds", e.rounds.to_i64())
+            w.field_u64("stepCount", e.steps.len())
+            w.field_u64("seq", e.seq)
+            w.field_i64("sourceSeq", e.source_seq)
+            w.field_bool("truncated", !e.truncation_reasons.is_empty())
+            w.key("truncationReasons")
+            w.begin_array()
+            for r in e.truncation_reasons {
+                w.str(child_trunc_reason_str(r))
+            }
+            w.end_array()
+            w.key("steps")
+            w.begin_array()
+            for s in e.steps {
+                write_child_step_json(mut w, s)
+            }
+            w.end_array()
+            w.field_str("address", "")
+            w.field_i64("startedAt", e.started_at_ms)
+            w.field_i64("updatedAt", e.updated_at_ms)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Marks every tracked native child with `SessionGap` or `PrefixEvicted` when replay history was evicted.
+pub fn SessionChildren.mark_truncation_all(mut c: SessionChildren, reason: SessionChildTruncationReason, at_ms: i64) -> u64 {
+    let marked: u64 = 0
+    let keys: Vec<str> = []
+    for k in c.order {
+        keys.push(k.clone())
+    }
+    for key in keys {
+        if c.entries.remove(key) is .Some(entry) {
+            let before = entry.truncation_reasons.len()
+            entry.add_truncation(reason)
+            if entry.truncation_reasons.len() > before {
+                entry.updated_at_ms = at_ms
+                marked += 1
+            }
+            c.entries.insert(key.clone(), move entry)
+        }
+    }
+    marked
+}
+
+/// Returns lightweight redacted summary views of all tracked native children in insertion order.
+pub fn SessionChildren.snapshot_views(c: SessionChildren) -> Vec<SessionNativeChildView> {
+    let out: Vec<SessionNativeChildView> = []
+    for key in c.order {
+        if c.entries.get_view(key) is .Some(entry) {
+            out.push(entry.to_view())
+        }
+    }
+    out
+}
+
+/// Returns a bounded redacted detail snapshot for one child, filtered by `after_seq`.
+pub fn SessionChildren.snapshot_detail(
+    c: SessionChildren,
+    session_id: str,
+    child_key: str,
+    after_seq: Option<u64>,
+    live: bool,
+) -> Option<SessionNativeChildDetail> {
+    let .Some(entry) = c.entries.get_view(child_key) else { return .None }
+    let steps: Vec<SessionChildStep> = []
+    for s in entry.steps {
+        let include = match after_seq {
+            .Some(after) => s.seq > after,
+            .None => true,
+        }
+        if include {
+            steps.push(s.clone())
+        }
+    }
+    .Some(SessionNativeChildDetail {
+        session_id: session_id.clone(),
+        child_key: child_key.clone(),
+        view: entry.to_view(),
+        seq: entry.seq,
+        live,
+        steps: move steps,
+    })
+}
+
+/// Public snapshot of one child entry for SQLite persistence (`session_children_store.blood`).
+pub struct SessionNativeChildPersistRow {
+    pub child_key: str
+    pub parent_key: Option<str>
+    pub depth: u32
+    pub name: str
+    pub status: str
+    pub background: bool
+    pub model: Option<str>
+    pub runtime: str
+    pub capability: str
+    pub no_terminal_event: bool
+    pub summary: Option<str>
+    pub output: Option<str>
+    pub rounds: u32
+    pub step_count: u64
+    pub seq: u64
+    pub source_seq: i64
+    pub truncated: bool
+    pub truncation_reasons_json: str
+    pub steps_json: str
+    pub started_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Exports all tracked native children as structured rows ready for SQLite UPSERT.
+pub fn SessionChildren.export_persist_rows(c: SessionChildren) -> Vec<SessionNativeChildPersistRow> {
+    let out: Vec<SessionNativeChildPersistRow> = []
+    for key in c.order {
+        if c.entries.get_view(key) is .Some(e) {
+            let rw = std.json.Writer.with_capacity(64)
+            rw.begin_array()
+            for r in e.truncation_reasons { rw.str(child_trunc_reason_str(r)) }
+            rw.end_array()
+            let sw = std.json.Writer.with_capacity(512)
+            sw.begin_array()
+            for s in e.steps { write_child_step_json(mut sw, s) }
+            sw.end_array()
+            out.push(SessionNativeChildPersistRow {
+                child_key: e.child_key.clone(),
+                parent_key: e.parent_key.clone(),
+                depth: e.depth,
+                name: e.name.clone(),
+                status: child_status_str(e.status),
+                background: e.background,
+                model: e.model.clone(),
+                runtime: e.runtime.clone(),
+                capability: child_cap_str(e.capability),
+                no_terminal_event: e.no_terminal_event,
+                summary: e.summary.clone(),
+                output: e.output.clone(),
+                rounds: e.rounds,
+                step_count: e.steps.len(),
+                seq: e.seq,
+                source_seq: e.source_seq,
+                truncated: !e.truncation_reasons.is_empty(),
+                truncation_reasons_json: rw.finish(),
+                steps_json: sw.finish(),
+                started_at_ms: e.started_at_ms,
+                updated_at_ms: e.updated_at_ms,
+            })
+        }
+    }
+    out
+}
+
+/// Hydrates one persisted `session_native_child` row into `SessionChildren` (on reopen/reattach).
+pub fn SessionChildren.hydrate_row(
+    mut c: SessionChildren,
+    row: SessionNativeChildPersistRow,
+    move steps: Vec<SessionChildStep>,
+    move reasons: Vec<SessionChildTruncationReason>,
+) {
+    let status: SessionChildStatus = if row.status == "completed" {
+        .Completed
+    } else if row.status == "failed" {
+        .Failed
+    } else if row.status == "stopped" {
+        .Stopped
+    } else {
+        .Running
+    }
+    let cap: SessionChildCapability = if row.capability == "summary_only" { .SummaryOnly } else { .LiveStream }
+    let approx: u64 = 0u64
+    for s in steps { approx += approx_step_bytes(s) }
+    if !c.entries.contains(row.child_key) {
+        c.order.push(row.child_key.clone())
+    }
+    c.entries.insert(row.child_key.clone(), NativeChildEntry {
+        child_key: row.child_key.clone(),
+        parent_key: row.parent_key.clone(),
+        child_session_id: .None,
+        owner_session_id: "",
+        depth: row.depth,
+        name: row.name.clone(),
+        explicit_name: !row.name.is_empty(),
+        status,
+        background: row.background,
+        model: row.model.clone(),
+        runtime: row.runtime.clone(),
+        capability: cap,
+        no_terminal_event: row.no_terminal_event,
+        summary: row.summary.clone(),
+        output: row.output.clone(),
+        rounds: if row.rounds == 0u32 { 1u32 } else { row.rounds },
+        seq: row.seq,
+        source_seq: row.source_seq,
+        steps,
+        approx_bytes: approx,
+        truncation_reasons: reasons,
+        started_at_ms: row.started_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    })
+}

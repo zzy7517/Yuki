@@ -1,0 +1,188 @@
+namespace yuki_server
+
+// One live CLI per vendor. Cache only the projected catalog, never a vendor frame.
+priv struct ModelCatalog {
+    path: str
+    profile: Option<str>
+    expires: u64
+    json: str
+}
+
+priv struct ModelProbe {
+    runtime: str
+    path: str
+    profile: Option<str>
+    child: std.sys.IoChild
+    output: std.bytes.Bytes
+    deadline: u64
+    request: u64
+    models: std.json.Writer
+}
+
+priv fn model_rows(mut w: std.json.Writer, rows: std.json.Cursor, claude: bool) {
+    let arr = rows
+    loop {
+        let .Some(row) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_bool_or(row, "hidden", false) { continue }
+        let id = if claude { ext_str(row, "value") } else { acp_json_opt_str(row, "model") ?? ext_str(row, "id") }
+        if id.trim().is_empty() { continue }
+        let name = ext_str(row, "displayName")
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("name", if name.is_empty() { id } else { name })
+        w.field_bool("default", if claude { id == "default" } else { acp_json_bool_or(row, "isDefault", false) })
+        w.key("efforts")
+        w.begin_array()
+        let levels = if claude { "supportedEffortLevels" } else { "supportedReasoningEfforts" }
+        let support = acp_json_opt_bool(row, "supportsEffort")
+        let declared = false
+        let known = false
+        if support != .Some(false) && acp_json_opt_field(row, levels) is .Some(opts) && acp_json_kind_or_null(opts) == .Array {
+            declared = true
+            let options = opts
+            loop {
+                let .Some(opt) = acp_json_next_elem(mut options) else { break }
+                let level = if claude { acp_json_as_str_opt(opt) ?? "" } else { ext_str(opt, "reasoningEffort") }
+                if !level.is_empty() {
+                    known = true
+                    w.str(level)
+                }
+            }
+        }
+        w.end_array()
+        if !known && (support == .Some(true) || (!declared && support.is_none())) {
+            w.field_bool("effortsUnknown", true)
+        }
+        w.end_object()
+    }
+}
+
+priv fn model_pending(subs: HostSubsystemsState, runtime: str) -> bool {
+    for job in subs.model_probes {
+        if runtime.is_empty() || job.runtime == runtime { return true }
+    }
+    false
+}
+
+priv fn model_start(
+    mut subs: HostSubsystemsState, runtime: str, path: str, profile: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(path)
+    let claude = runtime == "claude"
+    let args: Vec<str> = if claude {
+        ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"]
+    } else { ["app-server"] }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let .Some(env) = domain_runtime_profiles_exec_env(subs.data_dir, runtime, profile, .Some(path.clone())) else { return }
+    cmd.env = .Some(env)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch { std.sys.IoError { .. } => return }
+    let init = if claude {
+        r#"{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}"#
+    } else {
+        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"yuki","version":"1"}}}"#
+    }
+    if !acp_try_write_line(mut child, init) {
+        child.abort()
+        return
+    }
+    let models = std.json.Writer.with_capacity(2048)
+    models.begin_array()
+    subs.model_probes.push(ModelProbe {
+        runtime: runtime.clone(), path: path.clone(), profile: profile.clone(),
+        child: move child, output: std.bytes.Bytes.with_capacity(4096),
+        deadline: std.sys.Clock.now() + 30_000_000_000u64, request: 1, models: move models,
+    })
+}
+
+// Only the initialize control response is needed for Claude. Codex paginates
+// model/list after initialize. Neither protocol opens a session or sends input.
+priv fn model_step(mut job: ModelProbe) -> Option<bool> needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= job.deadline { return .Some(false) }
+    for _ in 0..32 {
+        let line = match try decode_line_frame(job.output, 1_048_576) {
+            .Err(_) => return .Some(false),
+            .Ok(.Ready { line, consumed }) => {
+                job.output.consume(consumed)
+                line
+            },
+            .Ok(.Incomplete) => {
+                let got = try { job.child.read_stdout_within(mut job.output, 0)? } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .None,
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if got == 0 { return .Some(false) }
+                continue
+            },
+        }
+        let doc = std.json.Cursor.new(line)
+        if job.runtime == "claude" {
+            if ext_str(doc, "type") != "control_response" { continue }
+            let .Some(reply) = acp_json_opt_field(doc, "response") else { continue }
+            if ext_str(reply, "request_id") != "1" { continue }
+            if ext_str(reply, "subtype") != "success" { return .Some(false) }
+            let .Some(body) = acp_json_opt_field(reply, "response") else { return .Some(false) }
+            let .Some(rows) = acp_json_opt_field(body, "models") else { return .Some(false) }
+            model_rows(mut job.models, rows, true)
+            return .Some(true)
+        }
+        if acp_json_opt_u64(doc, "id") != .Some(job.request) { continue }
+        let .Some(result) = acp_json_opt_field(doc, "result") else { return .Some(false) }
+        let cursor: Option<str> = .None
+        if job.request == 1 {
+            if !acp_try_write_line(mut job.child, r#"{"method":"initialized"}"#) { return .Some(false) }
+        } else {
+            let .Some(rows) = acp_json_opt_field(result, "data") else { return .Some(false) }
+            model_rows(mut job.models, rows, false)
+            cursor = acp_json_opt_str(result, "nextCursor")
+            if cursor.is_none() { return .Some(true) }
+            if job.request >= 32 { return .Some(false) }
+        }
+        job.request += 1
+        let params = std.json.Writer.with_capacity(64)
+        params.begin_object()
+        if cursor is .Some(next) { params.field_str("cursor", next) }
+        params.end_object()
+        if !acp_try_write_line(mut job.child, acp_rpc(job.request, "model/list", params.finish())) { return .Some(false) }
+    }
+    .None
+}
+
+priv fn model_poll(mut subs: HostSubsystemsState) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let completed = false
+    for job in move std.mem.take(mut subs.model_probes) {
+        let .Some(ok) = model_step(mut job) else {
+            subs.model_probes.push(move job)
+            continue
+        }
+        let ModelProbe { runtime, path, profile, child, models, .. } = move job
+        child.abort()
+        models.end_array()
+        subs.model_catalogs.insert(runtime, ModelCatalog {
+            path, profile, expires: std.sys.Clock.now() + 60_000_000_000u64,
+            json: if ok { models.finish() } else { "[]" },
+        })
+        completed = true
+    }
+    completed
+}
+
+// None reads the result of a deferred request without starting a second scan.
+priv fn model_catalog(
+    db: SqliteDb, mut subs: HostSubsystemsState, runtime: str, path: str, refresh: Option<bool>,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mid = host_db_primary_machine_id(db) ?? { return "[]" }
+    let .Ok(profile) = rp_resolve_target_profile(db, std.json.Cursor.new("{}"), mid, runtime) else { return "[]" }
+    if refresh != .Some(true) && (try subs.model_catalogs.get(runtime)) is .Ok(cached)
+        && cached.path == path && cached.profile == profile && cached.expires > std.sys.Clock.now() {
+        return cached.json.clone()
+    }
+    if refresh.is_some() && !model_pending(subs, runtime) {
+        let _ = subs.model_catalogs.remove(runtime)
+        model_start(mut subs, runtime, path, profile)
+    }
+    "[]"
+}

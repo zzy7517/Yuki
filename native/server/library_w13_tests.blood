@@ -1,0 +1,1133 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 13 (W13-10): Target-Machine MCP & Skills L0-L3 Lifecycle Tests
+//
+// Strictly isolated to temporary directories (`std.r#test.TempDir`).
+// NEVER touches live `~/.yuki`, `~/.claude.json`, or `~/.codex/config.toml`.
+// ============================================================================
+
+priv fn w13_write_mock_mcp_script(dir: str, counter_file: str, tools_file: str, use_content_length: bool) -> str needs { std.sys.Fs } fails { ServerError } {
+    let script_path = std.path.join(dir, if use_content_length { "mock-mcp-cl.sh" } else { "mock-mcp.sh" })
+    let send_fn = if use_content_length {
+        r#"send_msg() { body="$1"; len=$(printf '%s' "$body" | wc -c | tr -d ' '); printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"; }"#
+    } else {
+        r#"send_msg() { printf '%s\n' "$1"; }"#
+    }
+    let body = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      send_msg '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"w13-mock-mcp","version":"1.2.3"}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      tools_json=$(cat "$TOOLS_FILE")
+      send_msg '{"jsonrpc":"2.0","id":'"$id"',"result":{"tools":'"$tools_json"'}}'
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      tname=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      c=0
+      if [ -f "$COUNTER_FILE" ]; then c=$(cat "$COUNTER_FILE"); fi
+      c=$((c + 1))
+      printf '%s' "$c" > "$COUNTER_FILE"
+      send_msg '{"jsonrpc":"2.0","id":'"$id"',"result":{"content":[{"type":"text","text":"exec#'"$c"':'"$tname"'"}]}}'
+      ;;
+  esac
+done
+"#
+    let script = "#!/bin/sh\nCOUNTER_FILE=${std.json.encode<str>(counter_file)}\nTOOLS_FILE=${std.json.encode<str>(tools_file)}\n$send_fn\n$body"
+    try {
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+    } catch {
+        err => fail io_err("w13.write_mock_mcp", err),
+    }
+    script_path
+}
+
+priv fn w13_read_counter(counter_file: str) -> i64 needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(counter_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(s) => {
+            let trimmed = s.trim()
+            try { std.num.parse_i64(trimmed)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+        },
+        .None => 0i64,
+    }
+}
+
+test "W13-10 Req 1 & 2: install, auth, session launch injection into ACP, dynamic refresh, unauthorized invisibility & revocation" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-mcp-life")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "library.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        let counter_file = std.path.join(tmp.path(), "exec-count.txt")
+        let tools_file = std.path.join(tmp.path(), "tools.json")
+        let claude_cfg = std.path.join(tmp.path(), "claude/.claude.json")
+        let tools_v1 = "[{\"name\":\"ping\",\"description\":\"Ping tool\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"write_note\",\"description\":\"Write a note\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"admin_reset\",\"description\":\"Dangerous admin tool\",\"inputSchema\":{\"type\":\"object\"}}]"
+        std.sys.Fs.write(tools_file, std.bytes.of_str(tools_v1))?
+        let mock_script = w13_write_mock_mcp_script(tmp.path(), counter_file, tools_file, false)?
+
+        // 1. Install MCP server on machine-a authorized ONLY for runtime:claude with admin_reset disabled.
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "machine-a",
+                server_id: "srv-alpha",
+                name: "alpha",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("/bin/sh"),
+                    args: [mock_script.clone()],
+                    url: .None,
+                    env: [LibMcpKv { key: "MCP_SECRET", value: "top_secret_val_999" }],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: ["admin_reset"],
+            },
+            1000i64,
+        )?
+        let sync_res = lib_mcp_sync_server(
+            db,
+            "machine-a",
+            "srv-alpha",
+            [LibMcpRuntimeTarget { runtime: "claude", file_path: claude_cfg.clone(), format: "json", writable: true }],
+            [],
+            1001i64,
+        )?
+        assert sync_res.written_runtimes.len() == 1 && sync_res.written_runtimes[0] == "claude"
+
+        // 2. Dynamic refresh discovers real tools from stdio MCP server via initialize + tools/list.
+        let probe = lib_mcp_refresh_server_tools(db, "machine-a", "srv-alpha", .Some(tmp.path()), 5000u64)?
+        assert probe.ok
+        assert probe.server_name == .Some("w13-mock-mcp")
+        assert probe.server_version == .Some("1.2.3")
+        assert probe.tools.len() == 3
+
+        // 3. Actual tool injection into ACP session launch (`AcpSessionMachine.plan_open_request`).
+        let launch_claude = lib_mcp_resolve_session_launch(db, "machine-a", "claude", "ag-1", false, .None)?
+        assert launch_claude.authorized_server_names.len() == 1
+        assert launch_claude.authorized_server_names[0] == "alpha"
+        assert launch_claude.authorized_tools.len() == 2
+        assert launch_claude.authorized_tools[0] == "alpha/ping"
+        assert launch_claude.authorized_tools[1] == "alpha/write_note"
+        // Disabled tool `admin_reset` MUST be completely invisible!
+        assert !launch_claude.open_options_json.contains("admin_reset")
+
+        let caps = DriverCapabilities.default_acp("1", true, .Unknown, ["stdio"], .Explicit)
+        let acp_machine = AcpSessionMachine.new("sess-claude-1", move caps)
+        let open_frame = acp_machine.plan_open_request(
+            1u64,
+            DriverOpenRequest {
+                host_id: "sess-claude-1",
+                runtime_id: "claude",
+                cwd: tmp.path(),
+                additional_directories: [],
+                model: .Some("claude-sonnet"),
+                effort: .None,
+                open_options: launch_claude.open_options_json.clone(),
+                resume_native_id: .None,
+                append_system_prompt: .None,
+                user_questions: true,
+                goals: false,
+                end_turn_processes_on_abort: true,
+                has_profile_env: false,
+                has_injected_env: false,
+                has_given_env: false,
+                restricted: false,
+                env_pairs: [],
+            },
+        )?
+        assert open_frame.contains("\"method\":\"session/new\"")
+        assert open_frame.contains("\"name\":\"alpha\"")
+        assert open_frame.contains("\"command\":\"/bin/sh\"")
+
+        // 4. Unauthorized tools/sessions MUST be completely invisible (0 servers, 0 tools, 0 executions)!
+        // 4a. Wrong runtime (`codex`) sees NOTHING from Claude-only server.
+        let launch_codex = lib_mcp_resolve_session_launch(db, "machine-a", "codex", "ag-2", false, .None)?
+        assert launch_codex.authorized_server_names.len() == 0
+        assert launch_codex.authorized_tools.len() == 0
+        assert launch_codex.mcp_servers_json == "[]"
+
+        // 4b. Wrong machine (`machine-b`) sees NOTHING from `machine-a`.
+        let launch_mb = lib_mcp_resolve_session_launch(db, "machine-b", "claude", "ag-1", false, .None)?
+        assert launch_mb.authorized_server_names.len() == 0
+        assert launch_mb.authorized_tools.len() == 0
+
+        // 4c. Leader session (`is_leader == true`) MUST receive ONLY `yuki` and ZERO catalog servers!
+        let yuki_stub = "{\"name\":\"yuki\",\"command\":\"/bin/true\",\"args\":[],\"env\":[]}"
+        let launch_leader = lib_mcp_resolve_session_launch(db, "machine-a", "claude", "ag-1", true, .Some(yuki_stub))?
+        assert launch_leader.authorized_server_names.len() == 1
+        assert launch_leader.authorized_server_names[0] == "yuki"
+        assert launch_leader.authorized_tools.len() == 0
+        assert !launch_leader.open_options_json.contains("\"alpha\"")
+
+        // Direct invocation attempts for unauthorized tools MUST fail closed with 0 subprocess runs!
+        let deny_disabled = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "machine-a", runtime: "claude", agent_id: "ag-1", is_leader: false,
+                server_name: "alpha", tool_name: "admin_reset", arguments_json: "{}",
+                bridge_id: "br-1", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "1",
+                now_ms: 1010i64, ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+            },
+        )?
+        assert !deny_disabled.ok && !deny_disabled.authorized && !deny_disabled.executed
+
+        let deny_wrong_rt = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "machine-a", runtime: "codex", agent_id: "ag-2", is_leader: false,
+                server_name: "alpha", tool_name: "ping", arguments_json: "{}",
+                bridge_id: "br-1", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "2",
+                now_ms: 1011i64, ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+            },
+        )?
+        assert !deny_wrong_rt.ok && !deny_wrong_rt.authorized && !deny_wrong_rt.executed
+
+        let deny_leader = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "machine-a", runtime: "claude", agent_id: "ag-1", is_leader: true,
+                server_name: "alpha", tool_name: "ping", arguments_json: "{}",
+                bridge_id: "br-1", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "3",
+                now_ms: 1012i64, ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+            },
+        )?
+        assert !deny_leader.ok && !deny_leader.authorized && !deny_leader.executed
+        assert w13_read_counter(counter_file) == 0i64
+
+        // 5. Authorized tool invocation succeeds and executes real stdio MCP server once.
+        let ok_call = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "machine-a", runtime: "claude", agent_id: "ag-1", is_leader: false,
+                server_name: "alpha", tool_name: "write_note", arguments_json: "{\"body\":\"hello\"}",
+                bridge_id: "br-1", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "10",
+                now_ms: 1020i64, ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+            },
+        )?
+        assert ok_call.ok && ok_call.authorized && ok_call.executed && !ok_call.replayed
+        assert ok_call.response_json.contains("exec#1")
+        assert w13_read_counter(counter_file) == 1i64
+
+        // 6. Dynamic refresh picks up a newly exposed tool (`deploy_v2`) and removes retired `ping`.
+        let tools_v2 = "[{\"name\":\"write_note\",\"description\":\"Write a note\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"deploy_v2\",\"description\":\"Deploy v2\",\"inputSchema\":{\"type\":\"object\"}}]"
+        std.sys.Fs.write(tools_file, std.bytes.of_str(tools_v2))?
+        let probe2 = lib_mcp_refresh_server_tools(db, "machine-a", "srv-alpha", .Some(tmp.path()), 5000u64)?
+        assert probe2.ok && probe2.tools.len() == 2
+        let launch_after_refresh = lib_mcp_resolve_session_launch(db, "machine-a", "claude", "ag-1", false, .None)?
+        assert launch_after_refresh.authorized_tools.len() == 2
+        assert launch_after_refresh.authorized_tools[0] == "alpha/deploy_v2"
+        assert launch_after_refresh.authorized_tools[1] == "alpha/write_note"
+        // Retired `ping` is now unauthorized and rejected!
+        let deny_retired = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "machine-a", runtime: "claude", agent_id: "ag-1", is_leader: false,
+                server_name: "alpha", tool_name: "ping", arguments_json: "{}",
+                bridge_id: "br-1", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "11",
+                now_ms: 1030i64, ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+            },
+        )?
+        assert !deny_retired.ok && !deny_retired.authorized && !deny_retired.executed
+
+        // 7. Revocation removes native config entry AND blocks all further calls (even replaying cached key!).
+        let rem = lib_mcp_remove_server(
+            db,
+            "machine-a",
+            "srv-alpha",
+            [LibMcpRuntimeTarget { runtime: "claude", file_path: claude_cfg.clone(), format: "json", writable: true }],
+        )?
+        assert rem.retracted_runtimes.len() == 1 && rem.retained_failed_retracts.len() == 0
+        let launch_revoked = lib_mcp_resolve_session_launch(db, "machine-a", "claude", "ag-1", false, .None)?
+        assert launch_revoked.authorized_server_names.len() == 0
+        assert launch_revoked.authorized_tools.len() == 0
+        let call_after_revoke = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "machine-a", runtime: "claude", agent_id: "ag-1", is_leader: false,
+                server_name: "alpha", tool_name: "write_note", arguments_json: "{\"body\":\"hello\"}",
+                bridge_id: "br-1", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "10",
+                now_ms: 1040i64, ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+            },
+        )?
+        assert !call_after_revoke.ok && !call_after_revoke.authorized && !call_after_revoke.executed && !call_after_revoke.replayed
+        assert w13_read_counter(counter_file) == 1i64
+    }
+}
+
+test "W13-10 Req 3: disconnect/replay NEVER double-executes mcp_tool_idempotency, canonical JSON keys, Content-Length, TTL sweep & secret scrubbing" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-mcp-idem")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "idem.sqlite")
+        let counter_file = std.path.join(tmp.path(), "count.txt")
+        let tools_file = std.path.join(tmp.path(), "tools.json")
+        std.sys.Fs.write(tools_file, std.bytes.of_str("[{\"name\":\"create_issue\",\"description\":\"Create issue\",\"inputSchema\":{\"type\":\"object\"}}]"))?
+        // Exercise Content-Length framed stdio MCP server too!
+        let mock_script = w13_write_mock_mcp_script(tmp.path(), counter_file, tools_file, true)?
+
+        // Connection 1: execute tool call once and persist in SQLite `mcp_tool_idempotency`.
+        let first_reply = ""
+        let first_key = ""
+        {
+            let db1 = SqliteDb.open(db_path, 5000)?
+            defer db1.close_quiet()
+            lib_init_schema(db1)?
+            lib_mcp_upsert_server(
+                db1,
+                LibMcpServerRec {
+                    machine_id: "m1",
+                    server_id: "srv-cl",
+                    name: "tracker",
+                    enabled: true,
+                    def: LibMcpDef {
+                        transport: .Stdio,
+                        command: .Some("/bin/sh"),
+                        args: [mock_script.clone()],
+                        url: .None,
+                        env: [],
+                        headers: [],
+                    },
+                    targets: ["runtime:codex"],
+                    disabled_tools: [],
+                },
+                5000i64,
+            )?
+            let p = lib_mcp_refresh_server_tools(db1, "m1", "srv-cl", .Some(tmp.path()), 5000u64)?
+            assert p.ok && p.tools.len() == 1
+
+            let r1 = lib_mcp_invoke_authorized_tool(
+                db1,
+                LibMcpToolInvokeReq {
+                    machine_id: "m1", runtime: "codex", agent_id: "ag-1", is_leader: false,
+                    server_name: "tracker", tool_name: "create_issue",
+                    arguments_json: "{\"z\":2,\"a\":1,\"nested\":{\"y\":\"b\",\"x\":\"a\"}}",
+                    bridge_id: "bridge-42", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "42",
+                    now_ms: 10_000i64, ttl_ms: 60_000i64, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+                },
+            )?
+            assert r1.ok && r1.executed && !r1.replayed
+            assert r1.response_json.contains("exec#1")
+            first_reply = r1.response_json
+            first_key = r1.key
+            assert w13_read_counter(counter_file) == 1i64
+        }
+
+        // Connection 2 (simulating disconnect + host restart on same SQLite DB):
+        // Replay with reordered JSON object keys -> MUST hit mcp_tool_idempotency with ZERO double execution!
+        {
+            let db2 = SqliteDb.open(db_path, 5000)?
+            defer db2.close_quiet()
+            let r_replay = lib_mcp_invoke_authorized_tool(
+                db2,
+                LibMcpToolInvokeReq {
+                    machine_id: "m1", runtime: "codex", agent_id: "ag-1", is_leader: false,
+                    server_name: "tracker", tool_name: "create_issue",
+                    arguments_json: "{\"a\":1,\"nested\":{\"x\":\"a\",\"y\":\"b\"},\"z\":2}",
+                    bridge_id: "bridge-42", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "42",
+                    now_ms: 20_000i64, ttl_ms: 60_000i64, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+                },
+            )?
+            assert r_replay.ok && !r_replay.executed && r_replay.replayed
+            assert r_replay.key == first_key
+            assert r_replay.response_json == first_reply
+            assert w13_read_counter(counter_file) == 1i64
+
+            // New shim_epoch (1) -> distinct key -> executes fresh (counter becomes 2).
+            let r_epoch = lib_mcp_invoke_authorized_tool(
+                db2,
+                LibMcpToolInvokeReq {
+                    machine_id: "m1", runtime: "codex", agent_id: "ag-1", is_leader: false,
+                    server_name: "tracker", tool_name: "create_issue",
+                    arguments_json: "{\"a\":1,\"nested\":{\"x\":\"a\",\"y\":\"b\"},\"z\":2}",
+                    bridge_id: "bridge-42", shim_epoch: 1i64, rpc_id_kind: "n", rpc_id: "42",
+                    now_ms: 20_001i64, ttl_ms: 60_000i64, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+                },
+            )?
+            assert r_epoch.ok && r_epoch.executed && !r_epoch.replayed
+            assert r_epoch.response_json.contains("exec#2")
+            assert w13_read_counter(counter_file) == 2i64
+
+            // TTL expiry + sweep removes expired keys, allowing fresh execution after TTL.
+            let swept = lib_mcp_idem_sweep(db2, 100_000i64, 60_000i64)?
+            assert swept == 2i64
+            let r_after_ttl = lib_mcp_invoke_authorized_tool(
+                db2,
+                LibMcpToolInvokeReq {
+                    machine_id: "m1", runtime: "codex", agent_id: "ag-1", is_leader: false,
+                    server_name: "tracker", tool_name: "create_issue",
+                    arguments_json: "{\"a\":1,\"nested\":{\"x\":\"a\",\"y\":\"b\"},\"z\":2}",
+                    bridge_id: "bridge-42", shim_epoch: 0i64, rpc_id_kind: "n", rpc_id: "42",
+                    now_ms: 100_001i64, ttl_ms: 60_000i64, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+                },
+            )?
+            assert r_after_ttl.ok && r_after_ttl.executed && !r_after_ttl.replayed
+            assert w13_read_counter(counter_file) == 3i64
+
+            // Crashing server MUST NOT poison mcp_tool_idempotency and MUST scrub secret env values!
+            lib_mcp_upsert_server(
+                db2,
+                LibMcpServerRec {
+                    machine_id: "m1",
+                    server_id: "srv-crash",
+                    name: "crashy",
+                    enabled: true,
+                    def: LibMcpDef {
+                        transport: .Stdio,
+                        command: .Some("/bin/sh"),
+                        args: ["-c", r#"echo "leak=$MY_TOKEN" >&2; exit 1"#],
+                        url: .None,
+                        env: [LibMcpKv { key: "MY_TOKEN", value: "sk-super-secret-w13" }],
+                        headers: [],
+                    },
+                    targets: ["runtime:codex"],
+                    disabled_tools: [],
+                },
+                100_002i64,
+            )?
+            let fail_call = lib_mcp_invoke_authorized_tool(
+                db2,
+                LibMcpToolInvokeReq {
+                    machine_id: "m1", runtime: "codex", agent_id: "ag-1", is_leader: false,
+                    server_name: "crashy", tool_name: "boom", arguments_json: "{}",
+                    bridge_id: "bridge-42", shim_epoch: 0i64, rpc_id_kind: "s", rpc_id: "req-err",
+                    now_ms: 100_003i64, ttl_ms: 60_000i64, timeout_ms: 5000u64, cwd: .Some(tmp.path()),
+                },
+            )?
+            assert !fail_call.ok && fail_call.authorized && !fail_call.replayed
+            let err_msg = fail_call.error ?? ""
+            assert !err_msg.contains("sk-super-secret-w13")
+            assert err_msg.contains("[REDACTED]")
+            // Ensure failed call was NOT cached in mcp_tool_idempotency!
+            assert lib_mcp_idem_get(db2, fail_call.key, 100_004i64, 60_000i64)?.is_none()
+        }
+    }
+}
+
+test "W13-10 Req 4: hand-edited .claude.json & .codex/config.toml preserved, failed revocation fails closed & symlink escape races blocked" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-cfg-sec")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "sec.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        // 1. Hand-edited .claude.json & .codex/config.toml preservation across sync and clean retract.
+        let claude_dir = std.path.join(tmp.path(), "claude-home")
+        let codex_dir = std.path.join(tmp.path(), "codex-home")
+        std.sys.Fs.make_dir_all(claude_dir)?
+        std.sys.Fs.make_dir_all(codex_dir)?
+        let claude_json = std.path.join(claude_dir, ".claude.json")
+        let codex_toml = std.path.join(codex_dir, "config.toml")
+
+        let hand_claude = "{\n  \"theme\": \"solarized\",\n  \"mcpServers\": {\n    \"user-custom\": {\"command\": \"my-tool\", \"args\": [\"--hand\"], \"timeout\": 45}\n  }\n}\n"
+        let hand_codex = "# user hand-edited codex config\nmodel = \"o3\"\n\n[mcp_servers.user_own]\ncommand = \"custom-codex-mcp\"\nargs = [\"--keep\"]\n"
+        std.sys.Fs.write(claude_json, std.bytes.of_str(hand_claude))?
+        std.sys.Fs.write(codex_toml, std.bytes.of_str(hand_codex))?
+
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "m1",
+                server_id: "srv-dual",
+                name: "yuki-managed",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("npx"),
+                    args: ["-y", "managed-mcp"],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude", "runtime:codex"],
+                disabled_tools: [],
+            },
+            100i64,
+        )?
+        let targets_orig: Vec<LibMcpRuntimeTarget> = [
+            LibMcpRuntimeTarget { runtime: "claude", file_path: claude_json.clone(), format: "json", writable: true },
+            LibMcpRuntimeTarget { runtime: "codex", file_path: codex_toml.clone(), format: "toml", writable: true },
+        ]
+        let synced = lib_mcp_sync_server(db, "m1", "srv-dual", targets_orig, [], 101i64)?
+        assert synced.written_runtimes.len() == 2
+
+        let c_after = std.sys.Fs.read_text(claude_json)?
+        assert c_after.contains("\"theme\":\"solarized\"")
+        assert c_after.contains("\"user-custom\"")
+        assert c_after.contains("\"timeout\": 45")
+        assert c_after.contains("\"yuki-managed\"")
+
+        let x_after = std.sys.Fs.read_text(codex_toml)?
+        assert x_after.contains("# user hand-edited codex config")
+        assert x_after.contains("model = \"o3\"")
+        assert x_after.contains("[mcp_servers.user_own]")
+        assert x_after.contains("yuki-managed")
+
+        // 2. Symlink escape on native MCP config file MUST be blocked on BOTH write and retract!
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let victim = std.path.join(outside, "victim.json")
+        std.sys.Fs.write(victim, std.bytes.of_str("{\"victim\":true}\n"))?
+        let symlink_cfg = std.path.join(tmp.path(), "symlink-claude.json")
+        std.sys.Fs.symlink(victim, symlink_cfg)?
+
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "m1",
+                server_id: "srv-sym",
+                name: "evil-sym",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("echo"),
+                    args: [],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: [],
+            },
+            102i64,
+        )?
+        let sym_sync = lib_mcp_sync_server(
+            db,
+            "m1",
+            "srv-sym",
+            [LibMcpRuntimeTarget { runtime: "claude", file_path: symlink_cfg, format: "json", writable: true }],
+            [],
+            103i64,
+        )?
+        assert sym_sync.written_runtimes.len() == 0
+        assert sym_sync.errors.len() == 1 && sym_sync.errors[0].contains("symlink_blocked")
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":true}\n"
+
+        // 3. Symlink swap race BEFORE revocation -> MUST fail closed, retain applied row & leave victim intact!
+        let claude_backup = std.path.join(tmp.path(), "claude-orig-saved.json")
+        std.sys.Fs.rename(claude_json, claude_backup)?
+        std.sys.Fs.symlink(victim, claude_json)?
+        let fail_rev = lib_mcp_remove_server(db, "m1", "srv-dual", targets_orig)?
+        assert fail_rev.retained_failed_retracts.len() == 1 && fail_rev.retained_failed_retracts[0] == "claude"
+        assert fail_rev.retracted_runtimes.len() == 1 && fail_rev.retracted_runtimes[0] == "codex"
+        // Victim untouched & server/applied row retained for retry!
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":true}\n"
+        assert lib_mcp_list_servers(db, "m1")?.len() == 2
+        assert lib_mcp_list_applied(db, "m1")?.len() == 1
+        // Codex user hand-edited config survived retract!
+        let x_final = std.sys.Fs.read_text(codex_toml)?
+        assert x_final.contains("# user hand-edited codex config")
+        assert x_final.contains("[mcp_servers.user_own]")
+        assert !x_final.contains("yuki-managed")
+
+        // Restore real .claude.json -> retry revocation succeeds and preserves user entries!
+        std.sys.Fs.remove(claude_json)?
+        std.sys.Fs.rename(claude_backup, claude_json)?
+        let retry_rev = lib_mcp_remove_server(db, "m1", "srv-dual", targets_orig)?
+        assert retry_rev.retracted_runtimes.len() == 1 && retry_rev.retained_failed_retracts.len() == 0
+        let c_final = std.sys.Fs.read_text(claude_json)?
+        assert c_final.contains("\"theme\":\"solarized\"") && c_final.contains("\"user-custom\"")
+        assert !c_final.contains("\"yuki-managed\"")
+
+        // 4. Skill symlink escape races: symlinked skill_root AND symlinked placement parent blocked!
+        let real_skill = std.path.join(tmp.path(), "real-skill")
+        std.sys.Fs.make_dir_all(real_skill)?
+        std.sys.Fs.write(std.path.join(real_skill, "SKILL.md"), std.bytes.of_str("---\nname: s1\ndescription: ok\n---\n"))?
+        let sym_root = std.path.join(tmp.path(), "sym-root")
+        std.sys.Fs.symlink(real_skill, sym_root)?
+        assert lib_skill_preview_file(sym_root, "SKILL.md", 4096) is .Rejected { reason: "symlink_blocked" }
+
+        let sym_parent = std.path.join(tmp.path(), "sym-parent")
+        std.sys.Fs.symlink(outside, sym_parent)?
+        let outside_copy = std.path.join(outside, "s1")
+        std.sys.Fs.make_dir_all(outside_copy)?
+        std.sys.Fs.write(std.path.join(outside_copy, ".yuki-skill.json"), std.bytes.of_str("{\"id\":\"sk-1\"}"))?
+        let place_sym_parent = lib_skill_place(
+            db,
+            LibSkillPlaceReq {
+                machine_id: "m1",
+                skill_id: "sk-1",
+                placement_key: "user:claude",
+                scope: "user",
+                runtime: .Some("claude"),
+                library_dir: real_skill,
+                target_path: std.path.join(sym_parent, "s1"),
+                backup_dir: .Some(std.path.join(tmp.path(), "backups")),
+                strategy: .CopyFallback,
+                rewrite: true,
+                now_ms: 200i64,
+            },
+        )?
+        assert std.sys.Fs.exists(outside_copy)?
+        assert place_sym_parent.standing is .Error { detail: "symlink_blocked" }
+    }
+}
+
+test "W13-10 domain_library Wire ops: real stdio mcp.tools/mcp.check with disabledTools & secret scrubbing" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-dom-mcp")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let counter_file = std.path.join(tmp.path(), "dom-count.txt")
+        let tools_file = std.path.join(tmp.path(), "dom-tools.json")
+        std.sys.Fs.write(
+            tools_file,
+            std.bytes.of_str("[{\"name\":\"search\",\"description\":\"Search docs\"},{\"name\":\"delete_all\",\"description\":\"Dangerous\"}]"),
+        )?
+        let mock_script = w13_write_mock_mcp_script(tmp.path(), counter_file, tools_file, false)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+
+        let add_res = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"live-stdio\",\"transport\":\"stdio\",\"command\":\"/bin/sh\",\"args\":[${std.json.encode<str>(mock_script)}],\"disabledTools\":[\"delete_all\"],\"agents\":[\"runtime:claude\"]}",
+            caller, 2000i64,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let sid = std.json.Value.parse(add_json)?.get("server")?.get("id")?.as_str() ?? ""
+        assert !sid.is_empty()
+
+        // mcp.tools discovers real tools and marks `delete_all` as off=true!
+        let tls_res = domain_library_dispatch(
+            db, mut rt, "mcp", "tools",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 2001i64,
+        )
+        let .Some(.Ok { result_json: tls_json, .. }) = tls_res else { assert false; return }
+        let parsed_tls = std.json.Value.parse(tls_json)?
+        assert parsed_tls.get("tools")?.len() == 2
+        assert (parsed_tls.get("health")?.get("state")?.as_str() ?? "") == "ok"
+        assert (parsed_tls.get("health")?.get("tools")?.as_i64() ?? 0i64) == 2i64
+        assert (parsed_tls.get("health")?.get("name")?.as_str() ?? "") == "w13-mock-mcp"
+        assert tls_json.contains("\"name\":\"search\"") && tls_json.contains("\"off\":false")
+        assert tls_json.contains("\"name\":\"delete_all\"") && tls_json.contains("\"off\":true")
+
+        // mcp.check reports real tool count = 2 and serverInfo!
+        let chk_res = domain_library_dispatch(db, mut rt, "mcp", "check", "{}", caller, 2002i64)
+        let .Some(.Ok { result_json: chk_json, .. }) = chk_res else { assert false; return }
+        assert chk_json.contains("\"tools\":2")
+        assert chk_json.contains("\"w13-mock-mcp\"")
+    }
+}
+
+test "W13-10 security regressions: empty-sync fail-closed, reserved name block, and JSON-RPC injection rejection" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-sec-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "sec.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        let counter_file = std.path.join(tmp.path(), "sec-count.txt")
+        let tools_file = std.path.join(tmp.path(), "sec-tools.json")
+        std.sys.Fs.write(
+            tools_file,
+            std.bytes.of_str("[{\"name\":\"ping\",\"description\":\"Ping\"},{\"name\":\"echo\",\"description\":\"Echo\"}]"),
+        )?
+        let mock_script = w13_write_mock_mcp_script(tmp.path(), counter_file, tools_file, false)?
+
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "m-sec",
+                server_id: "srv-sec",
+                name: "sec-srv",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("/bin/sh"),
+                    args: [mock_script.clone()],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: [],
+            },
+            1000i64,
+        )?
+
+        // Reserved server name in catalog must NEVER be invokable!
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "m-sec",
+                server_id: "srv-yuki-spoof",
+                name: "yuki",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("/bin/sh"),
+                    args: [mock_script.clone()],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: [],
+            },
+            1001i64,
+        )?
+        let res_reserved = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "yuki",
+                tool_name: "ping",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "1",
+                now_ms: 1002i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )?
+        assert !res_reserved.ok && !res_reserved.authorized && !res_reserved.executed
+        assert (res_reserved.error ?? "").contains("unauthorized_reserved")
+        assert w13_read_counter(counter_file) == 0
+
+        // JSON-RPC injection via malformed numeric `rpc_id` or `arguments_json` MUST fail closed with InvalidArg!
+        for bad_id in ["1,\"evil\":true", " 1", "01", "abc", "1e", "1."] {
+            let k_res = try lib_mcp_idempotency_key(LibMcpIdemKeyReq {
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: bad_id.clone(),
+                tool_name: "sec-srv/ping",
+                arguments_json: "{}",
+            })
+            assert k_res is .Err(ServerError.InvalidArg { .. })
+        }
+        for bad_args in ["{},\"evil\":true", "not-json", "[1,2]", "\"str\"", "42", "{} {}"] {
+            let a_res = try lib_mcp_idempotency_key(LibMcpIdemKeyReq {
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "7",
+                tool_name: "sec-srv/ping",
+                arguments_json: bad_args.clone(),
+            })
+            assert a_res is .Err(ServerError.InvalidArg { .. })
+        }
+
+        // End-to-end invoke & direct stdio call MUST reject injection before spawning child!
+        let inj_id_res = try lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "ping",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "1,\"evil\":true",
+                now_ms: 1003i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )
+        assert inj_id_res is .Err(ServerError.InvalidArg { .. })
+
+        let inj_args_res = try lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "ping",
+                arguments_json: "{},\"evil\":true",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "2",
+                now_ms: 1004i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )
+        assert inj_args_res is .Err(ServerError.InvalidArg { .. })
+
+        let direct_bad_id = lib_mcp_stdio_call_tool(
+            "/bin/sh", [mock_script.clone()], [], .Some(tmp.path()), "ping", "{}", "1,\"evil\":true", 5000u64,
+        )
+        assert direct_bad_id is .Err(ServerError.InvalidArg { .. })
+        let direct_bad_args = lib_mcp_stdio_call_tool(
+            "/bin/sh", [mock_script.clone()], [], .Some(tmp.path()), "ping", "{},\"evil\":true", "3", 5000u64,
+        )
+        assert direct_bad_args is .Err(ServerError.InvalidArg { .. })
+        assert w13_read_counter(counter_file) == 0
+
+        // Refresh tools to ["ping", "echo"], confirm "ping" succeeds, then refresh to [] -> MUST fail closed!
+        let ref1 = lib_mcp_refresh_server_tools(db, "m-sec", "srv-sec", .Some(tmp.path()), 5000u64)?
+        assert ref1.ok && ref1.tools.len() == 2
+
+        let ok_ping = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "ping",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "10",
+                now_ms: 1005i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )?
+        assert ok_ping.ok && ok_ping.executed && w13_read_counter(counter_file) == 1
+
+        // Dynamically refresh to 0 tools (`[]`): allowlist MUST stay enforced (deny all retired & arbitrary tools)!
+        std.sys.Fs.write(tools_file, std.bytes.of_str("[]"))?
+        let ref_empty = lib_mcp_refresh_server_tools(db, "m-sec", "srv-sec", .Some(tmp.path()), 5000u64)?
+        assert ref_empty.ok && ref_empty.tools.len() == 0
+
+        for blocked_tool in ["ping", "echo", "arbitrary_tool"] {
+            let denied = lib_mcp_invoke_authorized_tool(
+                db,
+                LibMcpToolInvokeReq {
+                    machine_id: "m-sec",
+                    runtime: "claude",
+                    agent_id: "",
+                    is_leader: false,
+                    server_name: "sec-srv",
+                    tool_name: blocked_tool.clone(),
+                    arguments_json: "{}",
+                    bridge_id: "br-sec",
+                    shim_epoch: 1i64,
+                    rpc_id_kind: "n",
+                    rpc_id: "11",
+                    now_ms: 1006i64,
+                    ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                    timeout_ms: 5000u64,
+                    cwd: .Some(tmp.path()),
+                },
+            )?
+            assert !denied.ok && !denied.authorized && !denied.executed
+        }
+        assert w13_read_counter(counter_file) == 1
+
+        // Re-refreshing to ["echo"] re-authorizes ONLY "echo" while keeping "ping" denied.
+        std.sys.Fs.write(tools_file, std.bytes.of_str("[{\"name\":\"echo\",\"description\":\"Echo\"}]"))?
+        let ref_echo = lib_mcp_refresh_server_tools(db, "m-sec", "srv-sec", .Some(tmp.path()), 5000u64)?
+        assert ref_echo.ok && ref_echo.tools.len() == 1
+        let ok_echo = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "echo",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 2i64,
+                rpc_id_kind: "n",
+                rpc_id: "12",
+                now_ms: 1007i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )?
+        assert ok_echo.ok && ok_echo.executed && w13_read_counter(counter_file) == 2
+    }
+}
+
+
+// ============================================================================
+// Unit Tests (extracted from `library_serve.blood`)
+// ============================================================================
+
+test "library-serve RPC dispatches mcp, skills, preview, traversal block, and shutdown" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yl-srv")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "library.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        let st = lib_serve_dispatch_line(db, db_path, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"params\":{}}")
+        assert !st.should_shutdown
+        assert st.reply_json.contains("\"tablesSeparated\":true")
+
+        // Machine A vs Machine B MCP isolation
+        let cfg_a = std.path.join(tmp.path(), "a.json")
+        let cfg_b = std.path.join(tmp.path(), "b.json")
+        let up_a = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"mcp.upsert\",\"params\":{\"machineId\":\"ma\",\"serverId\":\"s1\",\"name\":\"shared\",\"command\":\"npx\",\"args\":[\"-y\",\"a\"],\"targets\":[\"runtime:claude\"],\"tools\":[\"t1\",\"t2\"],\"disabledTools\":[\"t2\"],\"runtimeTargets\":[{\"runtime\":\"claude\",\"filePath\":${std.json.encode<str>(cfg_a)},\"format\":\"json\",\"writable\":true}]}}",
+        )
+        assert up_a.reply_json.contains("\"writtenRuntimes\":[\"claude\"]")
+
+        let up_b = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"mcp.upsert\",\"params\":{\"machineId\":\"mb\",\"serverId\":\"s1\",\"name\":\"shared\",\"transport\":\"http\",\"url\":\"https://b.local/mcp\",\"targets\":[\"runtime:claude\"],\"tools\":[\"tb\"],\"runtimeTargets\":[{\"runtime\":\"claude\",\"filePath\":${std.json.encode<str>(cfg_b)},\"format\":\"json\",\"writable\":true}]}}",
+        )
+        assert up_b.reply_json.contains("\"writtenRuntimes\":[\"claude\"]")
+
+        let eff_a = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"mcp.effectiveTools\",\"params\":{\"machineId\":\"ma\",\"runtime\":\"claude\"}}",
+        )
+        assert eff_a.reply_json.contains("\"shared/t1\"")
+        assert !eff_a.reply_json.contains("t2")
+        assert !eff_a.reply_json.contains("tb")
+
+        // Skill traversal block (both skillId and folderName without skillMd)
+        let bad_sk = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"skills.upsert\",\"params\":{\"machineId\":\"ma\",\"skillId\":\"../escape\",\"sourcePath\":\"/tmp/x\"}}",
+        )
+        assert bad_sk.reply_json.contains("-32602")
+        assert bad_sk.reply_json.contains("invalid_skill_id")
+
+        let bad_folder = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"skills.upsert\",\"params\":{\"machineId\":\"ma\",\"skillId\":\"ok-id\",\"folderName\":\"../../escape\",\"sourcePath\":\"/tmp/x\"}}",
+        )
+        assert bad_folder.reply_json.contains("-32602")
+        assert bad_folder.reply_json.contains("invalid_folder_name")
+
+        // Non-object params MUST be rejected with -32602
+        let bad_mcp_params = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"mcp.scan\",\"params\":123}",
+        )
+        assert bad_mcp_params.reply_json.contains("-32602")
+        let bad_skill_params = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":53,\"method\":\"skills.scan\",\"params\":\"not-obj\"}",
+        )
+        assert bad_skill_params.reply_json.contains("-32602")
+
+        // Skill preview PM 086 intermediate symlink block
+        let sk_root = std.path.join(tmp.path(), "sk-root")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(std.path.join(sk_root, "sub"))?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write(std.path.join(outside, "secret.txt"), std.bytes.of_str("SECRET"))?
+        std.sys.Fs.symlink(outside, std.path.join(std.path.join(sk_root, "sub"), "link"))?
+        let prev = lib_serve_dispatch_line(
+            db, db_path,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"skills.preview\",\"params\":{\"skillRoot\":${std.json.encode<str>(sk_root)},\"relPath\":\"sub/link/secret.txt\"}}",
+        )
+        assert prev.reply_json.contains("\"ok\":false")
+        assert prev.reply_json.contains("symlink_blocked")
+
+        let sd = lib_serve_dispatch_line(db, db_path, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}")
+        assert sd.should_shutdown
+        assert sd.reply_json.contains("\"ok\":true")
+    }
+}
+
+test "library-serve line resync preserves pipelined requests after invalid UTF-8 and suppresses duplicate errors on chunked oversized lines" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yl-resync")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "library.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        // 1. Invalid UTF-8 line followed by a valid pipelined status request in the same buffer.
+        let buf = std.bytes.Bytes.with_capacity(256)
+        buf.push_byte(0xFF)
+        buf.push_byte(0xFE)
+        buf.push_byte('\n')
+        buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"status\",\"params\":{}}\n")
+        let r1 = lib_serve_drain_buffer(db, db_path, mut buf, false)
+        assert !r1.discard_until_newline
+        assert r1.replies.len() == 2
+        assert r1.replies[0].contains("-32700")
+        assert r1.replies[1].contains("\"id\":10")
+        assert r1.replies[1].contains("\"tablesSeparated\":true")
+
+        // 2. Chunked >4 MiB line emits exactly ONE -32700 and recovers on the next newline.
+        let big = std.bytes.Bytes.with_capacity(LIB_SERVE_MAX_LINE_BYTES + 16)
+        let pad = std.bytes.Bytes.with_capacity(4096)
+        for _ in 0..4096 { pad.push_byte('x') }
+        let chunks = (LIB_SERVE_MAX_LINE_BYTES / 4096) + 1
+        for _ in 0..chunks { big.push_bytes(pad.view_of()) }
+        let r2 = lib_serve_drain_buffer(db, db_path, mut big, false)
+        assert r2.discard_until_newline
+        assert r2.replies.len() == 1
+        assert r2.replies[0].contains("-32700")
+
+        // Tail of oversized line + valid next request -> 0 duplicate errors, valid reply emitted!
+        let tail = std.bytes.Bytes.with_capacity(128)
+        tail.push_str("still-oversized-tail\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"status\",\"params\":{}}\n")
+        let r3 = lib_serve_drain_buffer(db, db_path, mut tail, r2.discard_until_newline)
+        assert !r3.discard_until_newline
+        assert r3.replies.len() == 1
+        assert r3.replies[0].contains("\"id\":11")
+        assert r3.replies[0].contains("\"tablesSeparated\":true")
+    }
+}
+
+// ============================================================================
+// Unit Tests (`D08 Library: Wave 12 P1 Ops`) — isolated TempDir, never touches ~/.yuki
+// Tests ALL 11 P1 ops: mcp.{login,completeLogin,logout,market} and
+// skills.{probe,install,checkUpdate,applyUpdate,checkUpdates,updateAll,market},
+// including URL/remote-helper (`ext::`/`fd::`/`-*`) rejection and PM 086/165 guards!
+// ============================================================================
+
+test "W13-10 domain_library rollback undo blocks symlink swap overwrite and unlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-undo-sym")?
+        defer tmp.close_quiet()
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let victim = std.path.join(outside, ".claude.json")
+        std.sys.Fs.write(victim, std.bytes.of_str("{\"victim\":\"untouched\"}\n"))?
+
+        // Case 1: Parent directory swapped to a symlink pointing outside.
+        // Without `lib_mcp_reject_symlink_path`, `existed: true` would overwrite `victim`
+        // and `existed: false` would unlink `victim`!
+        let sym_parent = std.path.join(tmp.path(), "sym-claude-dir")
+        std.sys.Fs.symlink(outside, sym_parent)?
+        let escaped_path = std.path.join(sym_parent, ".claude.json")
+
+        let overwrite_bytes = std.bytes.Bytes.with_capacity(32)
+        overwrite_bytes.push_str("{\"overwritten\":true}\n")
+        lib_dom_mcp_restore_undos([
+            LibDomFileUndo { file_path: escaped_path.clone(), existed: true, content: overwrite_bytes },
+        ])
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":\"untouched\"}\n"
+
+        lib_dom_mcp_restore_undos([
+            LibDomFileUndo { file_path: escaped_path, existed: false, content: std.bytes.Bytes.new() },
+        ])
+        assert std.sys.Fs.exists(victim)?
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":\"untouched\"}\n"
+
+        // Case 2: Target file itself swapped to a symlink pointing outside.
+        let real_dir = std.path.join(tmp.path(), "real-dir")
+        std.sys.Fs.make_dir_all(real_dir)?
+        let sym_file = std.path.join(real_dir, ".claude.json")
+        std.sys.Fs.symlink(victim, sym_file)?
+
+        let overwrite_bytes2 = std.bytes.Bytes.with_capacity(32)
+        overwrite_bytes2.push_str("{\"clobbered\":true}\n")
+        lib_dom_mcp_restore_undos([
+            LibDomFileUndo { file_path: sym_file.clone(), existed: true, content: overwrite_bytes2 },
+            LibDomFileUndo { file_path: sym_file.clone(), existed: false, content: std.bytes.Bytes.new() },
+        ])
+        // Symlink itself must remain untouched (neither replaced nor unlinked) and victim intact.
+        let lst = std.sys.Fs.lstat(sym_file)?
+        assert lst.kind is .Symlink
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":\"untouched\"}\n"
+    }
+}
+
+test "0085 mcp_oauth_pending: login, completeLogin, logout, and remove use normalized table with zero setting writes" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-mcp-oauth-0085")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data_dir)?
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let add_res = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"oauth-tbl-srv\",\"transport\":\"http\",\"url\":\"https://mcp.example.test/rpc\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let ab = host_str_bytes(add_json)
+        let ac = std.json.Cursor.new(ab.view_of())
+        let .Ok(.Some(adoc)) = try ac.next_doc() else { assert false; return }
+        let .Some(sdoc) = acp_json_opt_field(adoc, "server") else { assert false; return }
+        let sid = acp_json_opt_str(sdoc, "id") ?? ""
+        assert !sid.is_empty()
+
+        // 1. mcp.login persists into `mcp_oauth_pending` and NEVER writes `mcp.oauth.pending.*` in `setting`.
+        let login_res = domain_library_dispatch(
+            db, mut rt, "mcp", "login",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: login_json, .. }) = login_res else { assert false; return }
+        assert host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.None)
+
+        let snap_wait = domain_library_project_state(db, rt, "mcp", false, 1002i64)
+        let .Some(sw) = snap_wait else { assert false; return }
+        assert sw.sections[0].json.contains("\"signIn\":{\"state\":\"waiting\"}")
+
+        // 2. Extract state from `mcp_oauth_pending` and verify completeLogin clears the row.
+        let state = host_sql_query_opt_text_1(db, "SELECT state FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)? ?? ""
+        assert !state.is_empty()
+        assert login_json.contains("authorizationUrl")
+
+        let cb_url = "http://127.0.0.1/callback?code=code-0085&state=$state"
+        let ok_cb = domain_library_dispatch(
+            db, mut rt, "mcp", "completeLogin",
+            "{\"id\":${std.json.encode<str>(sid)},\"callback\":${std.json.encode<str>(cb_url)}}",
+            caller, 1003i64,
+        )
+        assert ok_cb is .Some(.Ok { result_json: "{\"ok\":true}", .. })
+        assert !host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+
+        // 3. Re-login then logout clears `mcp_oauth_pending`.
+        assert domain_library_dispatch(db, mut rt, "mcp", "login", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1004i64) is .Some(.Ok { .. })
+        assert host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        assert domain_library_dispatch(db, mut rt, "mcp", "logout", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1005i64) is .Some(.Ok { .. })
+        assert !host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+
+        // 4. Re-login then mcp.remove removes `mcp_oauth_pending` row cleanly with zero setting keys.
+        assert domain_library_dispatch(db, mut rt, "mcp", "login", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1006i64) is .Some(.Ok { .. })
+        assert host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.None)
+        assert domain_library_dispatch(db, mut rt, "mcp", "remove", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1007i64) is .Some(.Ok { .. })
+        assert !host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.None)
+    }
+}

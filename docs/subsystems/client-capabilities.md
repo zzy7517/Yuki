@@ -8,11 +8,13 @@
 
 [主机推送](../../packages/host-core/src/pipe/wire-service.ts)在同一轮同步通知里为就绪的连接共享一次状态读取和区段版本计算。每个连接按自己的已送达版本计算差异，独立计费和限速。[调度器](../../packages/host-core/src/pipe/pacer.ts)等当前帧送达再处理重入推送，延迟到期时重读最新值。目标注销后，旧帧不能覆盖重新注册的版本。见[多连接与重入回归](../../apps/host/test/pipe-projections.test.ts)。
 
+[独立 Blood Host 的首屏](../../native/server/host_snapshot.blood)在 `hello.state` 中用 `sections.list` 提供智能体、项目、聊天、任务和机器。每个区段按实际内容生成版本号。任务列表不加载任务正文和运行历史。独立主机的 `GET /api/v1/ops` 与 `hello.ops` 使用同一份按设备权限过滤的操作目录。WebSocket 发送队列默认上限为 16 MiB。队列达到 2 MiB 时暂缓投影，降至 512 KiB 以下后重读待发送目标。只有入队成功才推进订阅版本。首屏和订阅使用同一份投影，设置列表排除主机交接与配对记录。见[大库重连测试](../../apps/host/test/blood-n7-client-parity.test.ts)。
+
 [导航层](../../apps/client/src/navigation/task-links.ts)只描述想打开的任务和标签，以及如何判断选中状态。[工作区](../../apps/client/src/app/workspace.tsx)装配[标签操作](../../apps/client/src/app/task-links.ts)，让侧栏、任务页和会话跳转使用同一份选中记录。任务标记、[任务状态](../../apps/client/src/services/task-facts.ts)和[子智能体状态](../../apps/client/src/services/native-child-status.ts)由共享组件及服务提供。[依赖守卫](../../apps/host/test/architecture-boundaries.test.ts)检查导航直接引入页面的静态导入、类型导入、再导出和动态导入。
 
 ## 事实来源
 
-- 操作名单由主机维护。[Wire](../../packages/client-transport/src/index.ts) 收到 `hello` 后从 `hello.ops` 初始化。插件切换完成时，[主机](../../apps/host/src/plugins/wire.ts) 用同一注册表广播 `ops` 帧，完整替换当前连接的名单，保留订阅、快照和未完成调用。握手前忽略更新。新连接总以这次握手的声明为准。
+- 操作名单由主机维护。[Wire](../../packages/client-transport/src/index.ts) 收到 `hello` 后从 `hello.ops` 初始化。插件切换完成时，[主机](../../apps/host/src/plugins/wire.ts) 用同一注册表广播 `ops` 帧，完整替换当前连接的名单，保留订阅、快照和未完成调用。握手前忽略更新。新连接总以这次握手的声明为准。[独立 Blood 主机](../../native/server/host_boot.blood)会按每条连接的权限更新名单，[双客户端回归](../../apps/host/test/blood-n7-plugin-wire.test.ts)同时检查定向事件只发给指定的订阅者。
 - Generative UI 的新差异卡片在调用前查询 `host.can("generativeUi.resolveDiff")`。同一连接停用后隐藏入口，再启用即可调用。[主机切换测试](../../apps/host/test/generative-ui-plugin.test.ts)和[客户端协议测试](../../packages/client-transport/test/wire.test.ts)覆盖名单增删及连接重建。
 - 多个组件同时查看同一会话时，[客户端](../../apps/client/src/services/host.ts)在当前连接内共享一次 `sessions.resync`。失败后仍尝试订阅，再次进入时重新同步。[重连](../../apps/client/test/follow-session-reconnect.test.tsx)后不复用上次的结果。
 - [待发消息](../../apps/client/src/pages/chat/outbox.ts)按消息 ID 去重，主机确认的位置优先。发送成功、丢弃或取回编辑时清除本次排队记录，移交草稿时保留。

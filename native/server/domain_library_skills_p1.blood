@@ -1,0 +1,1504 @@
+namespace yuki_server
+
+// ============================================================================
+// PART D: Wave 12 P1 Skills Ops (`probe`, `install`, `checkUpdate`, `applyUpdate`,
+//         `checkUpdates`, `updateAll`, `market`) + Hardened Git Address Guard
+// ============================================================================
+
+priv struct LibDomSkillGitAddress {
+    url: str
+    ref_name: Option<str>
+    sub_path: Option<str>
+}
+
+priv fn lib_dom_has_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 { return true }
+    }
+    false
+}
+
+priv fn lib_dom_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn lib_dom_is_shorthand_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '.'
+        || b == '-'
+}
+
+priv fn lib_dom_skill_normalize_subpath(raw: str) -> Result<Option<str>, str> {
+    if lib_dom_has_control_chars(raw) {
+        return .Err("the folder in the repository has a control character in it")
+    }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' || c == 0u8 {
+            return .Err("a folder in a repository does not climb out of it: $raw")
+        }
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..(raw.len() + 1) {
+        if i == raw.len() || raw.byte(i) == '/' {
+            if i > start {
+                let seg = raw[start..i].clone()
+                if seg == "." || seg == ".." {
+                    return .Err("a folder in a repository does not climb out of it: $raw")
+                }
+                parts.push(seg)
+            }
+            start = i + 1
+        }
+    }
+    if parts.is_empty() { return .Ok(.None) }
+    // Strip trailing `SKILL.md` so pointing to a file selects its parent folder.
+    let n = parts.len()
+    let end = if parts[n - 1] == "SKILL.md" { n - 1 } else { n }
+    if end == 0 { return .Ok(.None) }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..end {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(parts[i])
+    }
+    .Ok(.Some(out.into_str_lossy()))
+}
+
+/// Strictly validates a git repository address (`git-source.ts` parity):
+/// - Rejects leading `-` option injection
+/// - Rejects git remote helpers (`ext::`, `fd::`, or any `<scheme>::`)
+/// - Rejects control characters and embedded passwords
+/// - Strips username/token from `http(s)://user@host/...` URLs
+priv fn lib_dom_skill_parse_git_address(
+    raw: str,
+    given_ref: Option<str>,
+    given_sub: Option<str>,
+) -> Result<LibDomSkillGitAddress, str> {
+    let address = raw.trim().clone()
+    if address.is_empty() {
+        return .Err("the address is empty")
+    }
+    if address.starts_with("-") {
+        return .Err("an address does not start with `-`")
+    }
+    if lib_dom_has_control_chars(address) {
+        return .Err("the address has a control character in it")
+    }
+    // Reject ANY `[A-Za-z0-9._+-]+::` git remote helper (e.g. `ext::`, `fd::`, `remote-ext::`).
+    let helper_end: u64 = 0
+    while helper_end < address.len() {
+        let hc = address.byte(helper_end)
+        let ok = lib_dom_is_ascii_alpha(hc)
+            || (hc >= '0' && hc <= '9')
+            || hc == '.'
+            || hc == '_'
+            || hc == '+'
+            || hc == '-'
+        if !ok { break }
+        helper_end += 1
+    }
+    if helper_end > 0 && helper_end + 1 < address.len()
+        && address.byte(helper_end) == ':'
+        && address.byte(helper_end + 1) == ':'
+    {
+        let helper = address[0..helper_end].clone()
+        return .Err("$helper:: is one of git's own transports, which run a command; a repository's address is wanted")
+    }
+
+    let url = address.clone()
+    let ref_opt: Option<str> = .None
+    let sub_opt: Option<str> = .None
+
+    // Check `.../tree/<ref>/<subPath>` or `.../blob/<ref>/<subPath>`
+    let marker_pos: Option<(u64, u64)> = for i in 0..address.len() {
+        if i + 6 <= address.len() && address[i..(i + 6)] == "/tree/" {
+            break .Some((i, 6u64))
+        }
+        if i + 6 <= address.len() && address[i..(i + 6)] == "/blob/" {
+            break .Some((i, 6u64))
+        }
+    } else { .None }
+    if marker_pos is .Some((mp, mlen)) && mp > 0 {
+        let base_part = address[0..mp].clone()
+        url = if base_part.ends_with("/-") && base_part.len() > 2 {
+            base_part[0..(base_part.len() - 2)].clone()
+        } else {
+            base_part
+        }
+        let rest = address[(mp + mlen)..address.len()].clone()
+        let slash: Option<u64> = for i in 0..rest.len() {
+            if rest.byte(i) == '/' { break .Some(i) }
+        } else { .None }
+        match slash {
+            .Some(si) => {
+                if si > 0 { ref_opt = .Some(rest[0..si].clone()) }
+                let sp = rest[(si + 1)..rest.len()].clone()
+                sub_opt = match lib_dom_skill_normalize_subpath(sp) {
+                    .Ok(s) => s,
+                    .Err(msg) => return .Err(msg),
+                }
+            },
+            .None => {
+                if !rest.is_empty() { ref_opt = .Some(rest) }
+            },
+        }
+    } else {
+        // Check GitHub `owner/repo` shorthand
+        let slash_count: u64 = 0
+        let slash_at: u64 = 0
+        let all_ok = for i in 0..address.len() {
+            let c = address.byte(i)
+            if c == '/' {
+                slash_count += 1
+                slash_at = i
+            } else if !lib_dom_is_shorthand_char(c) {
+                break false
+            }
+        } else { true }
+        if all_ok && slash_count == 1 && slash_at > 0 && slash_at + 1 < address.len() {
+            url = "https://github.com/$address"
+        }
+    }
+
+    if given_ref is .Some(gr) && !gr.trim().is_empty() {
+        ref_opt = .Some(gr.trim().clone())
+    }
+    if given_sub is .Some(gs) && !gs.trim().is_empty() {
+        sub_opt = match lib_dom_skill_normalize_subpath(gs.trim().clone()) {
+            .Ok(s) => s,
+            .Err(msg) => return .Err(msg),
+        }
+    }
+
+    if ref_opt is .Some(r) {
+        if r.starts_with("-") {
+            return .Err("a ref does not start with `-`")
+        }
+        if lib_dom_has_control_chars(r) {
+            return .Err("the ref has a control character in it")
+        }
+    }
+
+    // Check scheme:// URL for embedded credentials (reject passwords, multi-`@` smuggling,
+    // leading-`-` SSH hosts, and strip http(s) usernames).
+    let scheme_sep: Option<u64> = for i in 0..url.len() {
+        if i + 3 <= url.len() && url[i..(i + 3)] == "://" {
+            break .Some(i)
+        }
+    } else { .None }
+    if scheme_sep is .Some(ss) {
+        let scheme = host_ascii_lower(url[0..ss].clone())
+        let auth_start = ss + 3
+        let auth_end = for i in auth_start..url.len() {
+            let c = url.byte(i)
+            if c == '/' || c == '?' || c == '#' { break i }
+        } else { url.len() }
+        let authority = url[auth_start..auth_end].clone()
+        let at_count: u64 = 0
+        let last_at: u64 = 0
+        for i in 0..authority.len() {
+            if authority.byte(i) == '@' {
+                at_count += 1
+                last_at = i
+            }
+        }
+        if at_count > 1u64 {
+            return .Err("the address has more than one `@` in its authority")
+        }
+        if at_count == 1u64 {
+            let userinfo = authority[0..last_at].clone()
+            let host_part = authority[(last_at + 1)..authority.len()].clone()
+            let has_colon = for i in 0..userinfo.len() {
+                if userinfo.byte(i) == ':' { break true }
+            } else { false }
+            if has_colon {
+                return .Err("an address with a password in it is not kept: give one without, and let git's own credentials answer")
+            }
+            if scheme == "git" {
+                return .Err("git:// addresses do not accept a user or token")
+            }
+            if scheme == "http" || scheme == "https" {
+                let host_rest = url[(auth_start + last_at + 1)..url.len()].clone()
+                url = "$scheme://$host_rest"
+            } else if scheme == "ssh" {
+                if !lib_dom_is_safe_git_user(userinfo) {
+                    return .Err("the ssh user in this address is not valid")
+                }
+                if host_part.is_empty() || host_part.starts_with("-") {
+                    return .Err("the ssh host in this address is not valid")
+                }
+            }
+        } else if scheme == "ssh" {
+            if authority.is_empty() || authority.starts_with("-") {
+                return .Err("the ssh host in this address is not valid")
+            }
+        }
+    } else {
+        // Check SCP-like `user@host:repo` (reject multi-`@`, passwords, leading `-` user/host, or shell metachars).
+        let head_end = for i in 0..url.len() {
+            let c = url.byte(i)
+            if c == '/' || c == '\\' { break i }
+        } else { url.len() }
+        let head = url[0..head_end].clone()
+        let at_count: u64 = 0
+        let last_at: u64 = 0
+        for i in 0..head.len() {
+            if head.byte(i) == '@' {
+                at_count += 1
+                last_at = i
+            }
+        }
+        if at_count > 1u64 {
+            return .Err("the address has more than one `@` before the repository path")
+        }
+        if at_count == 1u64 {
+            let prefix = head[0..last_at].clone()
+            let host_part = head[(last_at + 1)..head.len()].clone()
+            let has_colon = for i in 0..prefix.len() {
+                if prefix.byte(i) == ':' { break true }
+            } else { false }
+            if has_colon {
+                return .Err("an address with a password in it is not kept: give one without, and let git's own credentials answer")
+            }
+            if !lib_dom_is_safe_git_user(prefix) {
+                return .Err("the ssh user in this address is not valid")
+            }
+            if host_part.is_empty() || host_part.starts_with("-") {
+                return .Err("the ssh host in this address is not valid")
+            }
+        }
+    }
+
+    .Ok(LibDomSkillGitAddress { url, ref_name: ref_opt, sub_path: sub_opt })
+}
+
+priv fn lib_dom_is_safe_git_user(user: str) -> bool {
+    if user.is_empty() || user.starts_with("-") { return false }
+    for i in 0..user.len() {
+        let c = user.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn lib_dom_skill_repo_name(url: str) -> str {
+    let end = for i in 0..url.len() {
+        let c = url.byte(i)
+        if c == '?' || c == '#' { break i }
+    } else { url.len() }
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && url.byte(start - 1) != '/' && url.byte(start - 1) != ':' { start -= 1 }
+    let raw = url[start..end].clone()
+    let trimmed = if raw.ends_with(".git") && raw.len() > 4 {
+        raw[0..(raw.len() - 4)].clone()
+    } else {
+        raw
+    }
+    if trimmed.is_empty() { "skill" } else { trimmed }
+}
+
+/// Validates a candidate key (`""` or clean relative path) and walks every component
+/// with `lstat` refusing symlinks and path escapes (PM 086).
+priv fn lib_dom_skill_safe_subpath(root: str, key: str) -> Result<str, str> needs { std.sys.Fs } {
+    if key.is_empty() {
+        match try std.sys.Fs.lstat(root) {
+            .Ok(st) if st.kind is .Dir => return .Ok(root.clone()),
+            _ => return .Err("skill root is not a regular directory"),
+        }
+    }
+    if key.starts_with("/") || key.ends_with("/") || lib_dom_has_control_chars(key) {
+        return .Err("$key does not name a folder inside it")
+    }
+    for i in 0..key.len() {
+        if key.byte(i) == '\\' || key.byte(i) == 0u8 {
+            return .Err("$key does not name a folder inside it")
+        }
+    }
+    match try std.sys.Fs.lstat(root) {
+        .Ok(st) if st.kind is .Dir => (),
+        _ => return .Err("skill root is not a regular directory"),
+    }
+    let cur = root.clone()
+    let start: u64 = 0
+    for i in 0..(key.len() + 1) {
+        if i == key.len() || key.byte(i) == '/' {
+            if i == start {
+                return .Err("$key does not name a folder inside it")
+            }
+            let seg = key[start..i].clone()
+            if seg == "." || seg == ".." {
+                return .Err("$key does not name a folder inside it")
+            }
+            cur = std.path.join(cur, seg)
+            match try std.sys.Fs.lstat(cur) {
+                .Ok(st) if st.kind is .Dir => (),
+                _ => return .Err("refusing symlink or non-directory component in $key"),
+            }
+            start = i + 1
+        }
+    }
+    .Ok(cur)
+}
+
+pub fn lib_dom_skill_git_env() -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let env: Vec<str> = Vec.with_capacity(entries.len() + 6)
+    let has_ssh = false
+    for i in 0..entries.len() {
+        let kb = std.bytes.Bytes.with_capacity(entries[i].key.len())
+        kb.push_bytes(entries[i].key.view_of())
+        let k = kb.into_str_lossy()
+        if k == "GIT_TERMINAL_PROMPT"
+            || k == "GIT_ASKPASS"
+            || k == "SSH_ASKPASS"
+            || k == "SSH_ASKPASS_REQUIRE"
+            || k == "GIT_SSH"
+            || k == "LC_ALL"
+            || k == "YUKI_SUPERVISOR"
+            || k == "YUKI_SUPERVISOR_TOKEN"
+        {
+            continue
+        }
+        if k == "GIT_SSH_COMMAND" { has_ssh = true }
+        let vb = std.bytes.Bytes.with_capacity(entries[i].value.len())
+        vb.push_bytes(entries[i].value.view_of())
+        let v = vb.into_str_lossy()
+        env.push("$k=$v")
+    }
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("LC_ALL=C")
+    env.push("SSH_ASKPASS=")
+    env.push("SSH_ASKPASS_REQUIRE=never")
+    if !has_ssh {
+        env.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+    }
+    env
+}
+
+priv fn lib_dom_skill_run_git(
+    cwd: str,
+    args: Vec<str>,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(git_bin) = places_find_in_path("git") else {
+        return .Err("git is not installed on this machine")
+    }
+    let cmd = std.sys.command(git_bin)
+    // Hardened git rules: disable symlink checkout and disable ext::/fd:: remote helpers!
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.symlinks=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.ext.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.fd.allow=never")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = .Some(lib_dom_skill_git_env())
+    std.sys.timeout(mut cmd, LIB_DOM_GIT_TIMEOUT_NS)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(err.kind.message()),
+    }
+    if out.timed_out {
+        return .Err("git did not answer in time")
+    }
+    match out.status {
+        .Code { code: 0u8 } => .Ok(out.stdout),
+        .Code { code } => {
+            let msg = out.stderr.trim()
+            .Err(if msg.is_empty() { "git ended with $code" } else { msg.clone() })
+        },
+        _ => .Err("git terminated unexpectedly"),
+    }
+}
+
+priv fn lib_dom_skill_git_checkout(
+    data_dir: str,
+    addr: LibDomSkillGitAddress,
+    now_ms: i64,
+) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let root = lib_dom_skills_root(data_dir)
+    let salt = match try host_relay_random_token(8u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let scratch = std.path.join(root, ".git-scratch-$now_ms-$salt")
+    if lib_dom_create_exclusive_staging(root, scratch) is .Err((msg, _)) {
+        return .Err(msg)
+    }
+    if lib_dom_skill_run_git(scratch, ["init", "--quiet"]) is .Err(msg) {
+        lib_dom_rm_tree_quiet(scratch)
+        return .Err(msg)
+    }
+    let ref_target = match addr.ref_name {
+        .Some(r) => r.clone(),
+        .None => "HEAD",
+    }
+    if lib_dom_skill_run_git(scratch, ["fetch", "--depth", "1", "--no-tags", "--", addr.url.clone(), ref_target]) is .Err(msg) {
+        lib_dom_rm_tree_quiet(scratch)
+        return .Err(msg)
+    }
+    let commit = match lib_dom_skill_run_git(scratch, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]) {
+        .Ok(s) => s.trim().clone(),
+        .Err(msg) => {
+            lib_dom_rm_tree_quiet(scratch)
+            return .Err(msg)
+        },
+    }
+    if lib_dom_skill_run_git(scratch, ["checkout", "--quiet", "--detach", "FETCH_HEAD"]) is .Err(msg) {
+        lib_dom_rm_tree_quiet(scratch)
+        return .Err(msg)
+    }
+    .Ok((scratch, commit))
+}
+
+priv fn lib_dom_skill_remote_head(
+    data_dir: str,
+    url: str,
+    ref_opt: Option<str>,
+    now_ms: i64,
+) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let root = lib_dom_skills_root(data_dir)
+    let salt = match try host_relay_random_token(8u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let scratch = std.path.join(root, ".git-ls-$now_ms-$salt")
+    if lib_dom_create_exclusive_staging(root, scratch) is .Err((msg, _)) {
+        return .Err(msg)
+    }
+    defer lib_dom_rm_tree_quiet(scratch)
+    let want = match ref_opt {
+        .Some(r) => r.clone(),
+        .None => "HEAD",
+    }
+    let out = match lib_dom_skill_run_git(scratch, ["ls-remote", "--", url.clone(), want.clone()]) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(msg),
+    }
+    let first_sha: Option<str> = .None
+    let branch_ref = "refs/heads/$want"
+    let start: u64 = 0
+    for i in 0..(out.len() + 1) {
+        if i == out.len() || out.byte(i) == '\n' {
+            let line = out[start..i].trim()
+            if !line.is_empty() {
+                let sp: Option<u64> = for j in 0..line.len() {
+                    let c = line.byte(j)
+                    if c == ' ' || c == '\t' { break .Some(j) }
+                } else { .None }
+                if sp is .Some(at) && at >= 40 {
+                    let sha = line[0..at].clone()
+                    let rname = line[at..line.len()].trim().clone()
+                    if first_sha.is_none() { first_sha = .Some(sha.clone()) }
+                    if rname == branch_ref {
+                        return .Ok(.Some(sha))
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    .Ok(first_sha)
+}
+
+/// Scans `dir` up to depth 3 for subfolders containing a real non-symlink `SKILL.md` (PM 086).
+priv fn lib_dom_skill_probe_folders_rec(
+    dir: str,
+    prefix: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 3u64 || out.len() >= 100u64 { return }
+    if lib_skill_preview_file(dir, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) is .Ok { .. } {
+        out.push(prefix.clone())
+        return
+    }
+    if depth == 3u64 { return }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    let n = names.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1)..n {
+            if names[j] < names[best] { best = j }
+        }
+        if best != i {
+            let tmp = names[i].clone()
+            names[i] = names[best].clone()
+            names[best] = tmp
+        }
+    }
+    for i in 0..names.len() {
+        let name = names[i]
+        if name == ".git" || name == "node_modules" || name.starts_with(".") { continue }
+        let full = std.path.join(dir, name)
+        let st = match try std.sys.Fs.lstat(full) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if !(st.kind is .Dir) { continue }
+        let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        lib_dom_skill_probe_folders_rec(full, rel, depth + 1, mut out)
+    }
+}
+
+priv fn lib_dom_skill_expand_home(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" {
+        return std.sys.Env.var("HOME") ?? raw.clone()
+    }
+    if raw.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.is_empty() {
+            return std.path.join(home, raw[2..raw.len()].clone())
+        }
+    }
+    raw.clone()
+}
+
+priv fn lib_dom_skill_name_taken(db: SqliteDb, name: str) -> bool needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("SELECT 1 FROM skill WHERE name = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, name)?
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn lib_dom_skill_encode_candidates(
+    db: SqliteDb,
+    root_dir: str,
+    keys: Vec<str>,
+) -> str needs { SqliteFfi, std.sys.Fs } {
+    let w = std.json.Writer.with_capacity(256 + keys.len() * 128)
+    w.begin_array()
+    let root_fallback = lib_dom_skill_basename(root_dir)
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let dir = if key.is_empty() { root_dir } else { std.path.join(root_dir, key) }
+        let fallback = if key.is_empty() { root_fallback } else { lib_dom_skill_basename(key) }
+        let name = fallback.clone()
+        let desc = ""
+        if lib_skill_preview_file(dir, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) is .Ok { content } {
+            let fm = lib_skill_parse_frontmatter(content)
+            if (try lib_skill_resolve_identity(fm, fallback)) is .Ok(resolved) {
+                name = resolved
+            }
+            if fm.description is .Some(d) {
+                desc = d.clone()
+            }
+        }
+        let in_lib = lib_dom_skill_name_taken(db, name)
+        w.begin_object()
+        w.field_str("key", key)
+        w.field_str("name", name)
+        w.field_str("description", desc)
+        w.field_bool("inLibrary", in_lib)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn lib_dom_skill_handle_probe(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let shown = (acp_json_opt_str(doc, "where") ?? "").trim().clone()
+    if shown.is_empty() {
+        return .Err { message: "write where to look for skills", problem_code: .Some("noSkill") }
+    }
+    let expanded = lib_dom_skill_expand_home(shown)
+    let is_dir = match try std.sys.Fs.lstat(expanded) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if is_dir {
+        let keys: Vec<str> = []
+        lib_dom_skill_probe_folders_rec(expanded, "", 0u64, mut keys)
+        if keys.is_empty() {
+            return .Err {
+                message: "$shown has no SKILL.md, and no folder in it, to a depth of three, has one",
+                problem_code: .Some("noSkill"),
+            }
+        }
+        let cands_json = lib_dom_skill_encode_candidates(db, expanded, keys)
+        let result_json = "{\"from\":{\"kind\":\"folder\",\"path\":${std.json.encode<str>(expanded)}},\"candidates\":$cands_json}"
+        return .Ok { result_json, events: [] }
+    }
+    if shown.starts_with("/") || shown.starts_with("~") || shown.starts_with("./") || shown.starts_with("../") {
+        return .Err { message: "$shown is not a folder", problem_code: .Some("notAFolder") }
+    }
+
+    let addr = match lib_dom_skill_parse_git_address(shown, .None, .None) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("gitAddress") },
+    }
+    let (scratch_dir, _commit) = match lib_dom_skill_git_checkout(data_dir, addr, now_ms) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("gitFailed") },
+    }
+    defer lib_dom_rm_tree_quiet(scratch_dir)
+
+    let keys: Vec<str> = []
+    match addr.sub_path {
+        .Some(sp) => {
+            if lib_dom_skill_safe_subpath(scratch_dir, sp) is .Ok(sub_dir) {
+                if lib_skill_preview_file(sub_dir, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) is .Ok { .. } {
+                    keys.push(sp)
+                }
+            }
+        },
+        .None => {
+            lib_dom_skill_probe_folders_rec(scratch_dir, "", 0u64, mut keys)
+        },
+    }
+    if keys.is_empty() {
+        return .Err {
+            message: "$shown has no SKILL.md, and no folder in it, to a depth of three, has one",
+            problem_code: .Some("noSkill"),
+        }
+    }
+    let cands_json = lib_dom_skill_encode_candidates(db, scratch_dir, keys)
+    let ref_json = match addr.ref_name {
+        .Some(r) => std.json.encode<str>(r),
+        .None => "null",
+    }
+    let result_json = "{\"from\":{\"kind\":\"git\",\"url\":${std.json.encode<str>(addr.url)},\"ref\":$ref_json},\"candidates\":$cands_json}"
+    .Ok { result_json, events: [] }
+}
+
+priv fn lib_dom_skill_handle_install(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let .Some(from_obj) = acp_json_opt_field(doc, "from") else {
+        return .Err { message: "skills.install: from is a folder or a repository", problem_code: .Some("bad_args") }
+    }
+    if acp_json_kind_or_null(from_obj) != .Object {
+        return .Err { message: "skills.install: from is a folder or a repository", problem_code: .Some("bad_args") }
+    }
+    let from_kind = acp_json_opt_str(from_obj, "kind") ?? ""
+    if from_kind != "folder" && from_kind != "git" {
+        return .Err { message: "skills.install: from is a folder or a repository", problem_code: .Some("bad_args") }
+    }
+    let keys = match host_json_opt_str_array(doc, "keys") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        .Ok(.None) => return .Err { message: "skills.install requires keys array", problem_code: .Some("bad_args") },
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    if keys.is_empty() {
+        return .Err { message: "choose at least one skill to add", problem_code: .Some("noSkill") }
+    }
+    // Validate every key syntactically before any filesystem/git action!
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !k.is_empty() {
+            if k.starts_with("/") || k.ends_with("/") || lib_dom_has_control_chars(k) {
+                return .Err { message: "$k does not name a folder inside it", problem_code: .Some("badPath") }
+            }
+            for j in 0..k.len() {
+                if k.byte(j) == '\\' || k.byte(j) == 0u8 {
+                    return .Err { message: "$k does not name a folder inside it", problem_code: .Some("badPath") }
+                }
+            }
+            let st: u64 = 0
+            for j in 0..(k.len() + 1) {
+                if j == k.len() || k.byte(j) == '/' {
+                    if j == st { return .Err { message: "$k does not name a folder inside it", problem_code: .Some("badPath") } }
+                    let seg = k[st..j].clone()
+                    if seg == "." || seg == ".." {
+                        return .Err { message: "$k does not name a folder inside it", problem_code: .Some("badPath") }
+                    }
+                    st = j + 1
+                }
+            }
+        }
+    }
+
+    let installed_views: Vec<str> = []
+    let failed: Vec<(str, str)> = []
+
+    if from_kind == "folder" {
+        let raw_path = (acp_json_opt_str(from_obj, "path") ?? "").trim().clone()
+        if raw_path.is_empty() {
+            return .Err { message: "skills.install(folder) requires from.path", problem_code: .Some("bad_args") }
+        }
+        let base_path = lib_dom_skill_expand_home(raw_path)
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let sub_dir = match lib_dom_skill_safe_subpath(base_path, key) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    failed.push((key.clone(), msg))
+                    continue
+                },
+            }
+            let fallback = if key.is_empty() { lib_dom_skill_basename(base_path) } else { lib_dom_skill_basename(key) }
+            match lib_dom_skill_import_dir(
+                db,
+                LibDomSkillImportSpec {
+                    data_dir: data_dir.clone(),
+                    src_dir: sub_dir.clone(),
+                    fallback_name: fallback,
+                    source_kind: "folder",
+                    source_str: sub_dir,
+                    ref_opt: .None,
+                    sub_path_opt: .None,
+                    commit_id_opt: .None,
+                    now_ms,
+                },
+            ) {
+                .Ok(sid) => {
+                    if (try lib_dom_skill_get_row(db, sid)) is .Ok(.Some(r)) {
+                        if (try lib_dom_skill_encode_view(db, data_dir, r)) is .Ok(vj) {
+                            installed_views.push(vj)
+                        }
+                    }
+                },
+                .Err(.Err { message, .. }) => failed.push((key.clone(), message)),
+                .Err(.Ok { .. }) => (),
+            }
+        }
+    } else {
+        let raw_url = (acp_json_opt_str(from_obj, "url") ?? "").trim().clone()
+        let raw_ref = acp_json_opt_str(from_obj, "ref")
+        let addr = match lib_dom_skill_parse_git_address(raw_url, raw_ref, .None) {
+            .Ok(a) => a,
+            .Err(msg) => return .Err { message: msg, problem_code: .Some("gitAddress") },
+        }
+        let (scratch_dir, commit_sha) = match lib_dom_skill_git_checkout(data_dir, addr, now_ms) {
+            .Ok(r) => r,
+            .Err(msg) => return .Err { message: msg, problem_code: .Some("gitFailed") },
+        }
+        defer lib_dom_rm_tree_quiet(scratch_dir)
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let sub_dir = match lib_dom_skill_safe_subpath(scratch_dir, key) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    failed.push((key.clone(), msg))
+                    continue
+                },
+            }
+            let fallback = if key.is_empty() { lib_dom_skill_repo_name(addr.url) } else { lib_dom_skill_basename(key) }
+            let sub_opt: Option<str> = if key.is_empty() { .None } else { .Some(key.clone()) }
+            match lib_dom_skill_import_dir(
+                db,
+                LibDomSkillImportSpec {
+                    data_dir: data_dir.clone(),
+                    src_dir: sub_dir,
+                    fallback_name: fallback,
+                    source_kind: "git",
+                    source_str: addr.url.clone(),
+                    ref_opt: match addr.ref_name { .Some(r) => .Some(r.clone()), .None => .None },
+                    sub_path_opt: sub_opt,
+                    commit_id_opt: .Some(commit_sha.clone()),
+                    now_ms,
+                },
+            ) {
+                .Ok(sid) => {
+                    if (try lib_dom_skill_get_row(db, sid)) is .Ok(.Some(r)) {
+                        if (try lib_dom_skill_encode_view(db, data_dir, r)) is .Ok(vj) {
+                            installed_views.push(vj)
+                        }
+                    }
+                },
+                .Err(.Err { message, .. }) => failed.push((key.clone(), message)),
+                .Err(.Ok { .. }) => (),
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(128 + installed_views.len() * 384)
+    out.push_str("{\"skills\":[")
+    for i in 0..installed_views.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(installed_views[i])
+    }
+    out.push_str("],\"failed\":[")
+    for i in 0..failed.len() {
+        if i > 0 { out.push_byte(',') }
+        let (fk, fw) = failed[i]
+        out.push_str("{\"key\":")
+        out.push_str(std.json.encode<str>(fk))
+        out.push_str(",\"why\":")
+        out.push_str(std.json.encode<str>(fw))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    let result_json = out.into_str_lossy()
+    let evs: Vec<HostWireOutboundEvent> = if !installed_views.is_empty() {
+        [HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms }]
+    } else {
+        []
+    }
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_check_one_update(
+    db: SqliteDb,
+    data_dir: str,
+    row: LibDomSkillRow,
+    now_ms: i64,
+) -> Result<(), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if row.source_kind != "git" {
+        return .Err(("only git skills check for updates", "notGit"))
+    }
+    let addr = match lib_dom_skill_parse_git_address(row.source, row.ref_name, row.sub_path) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err((msg, "gitAddress")),
+    }
+    let (up_state, up_note): (str, Option<str>) = match lib_dom_skill_remote_head(data_dir, addr.url, addr.ref_name, now_ms) {
+        .Ok(.Some(head_sha)) => {
+            if row.commit_id == .Some(head_sha.clone()) {
+                ("current", .None)
+            } else {
+                ("available", .Some(head_sha))
+            }
+        },
+        .Ok(.None) => ("gone", .None),
+        .Err(msg) => ("failed", .Some(msg)),
+    }
+    let res: Result<(), ServerError> = try {
+        let s = db.prepare("UPDATE skill SET update_state = ?1, update_note = ?2, updated_at = ?3 WHERE id = ?4;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, up_state)?
+        s.bind_opt_text(2, up_note)?
+        s.bind_i64(3, now_ms)?
+        s.bind_text(4, row.id)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err((err.format(), "db_error")),
+    }
+}
+
+priv fn lib_dom_skill_handle_check_update(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "skills.checkUpdate requires id", problem_code: .Some("bad_args") }
+    }
+    let row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if lib_dom_skill_check_one_update(db, data_dir, row, now_ms) is .Err((msg, code)) {
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+    let updated = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_apply_one_update(
+    db: SqliteDb,
+    data_dir: str,
+    row: LibDomSkillRow,
+    replace_edited: bool,
+    now_ms: i64,
+) -> Result<(), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if row.source_kind != "git" {
+        return .Err(("only git skills can be updated", "notGit"))
+    }
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    if lib_dom_skill_tree_hash(folder) is .Some(cur_h) {
+        if cur_h != row.hash && !replace_edited {
+            return .Err(("skill was changed in the library; pass replaceEdited to replace it", "edited"))
+        }
+    }
+    let addr = match lib_dom_skill_parse_git_address(row.source, row.ref_name, row.sub_path) {
+        .Ok(a) => a,
+        .Err(msg) => return .Err((msg, "gitAddress")),
+    }
+    let (scratch_dir, commit_sha) = match lib_dom_skill_git_checkout(data_dir, addr, now_ms) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err((msg, "gitFailed")),
+    }
+    defer lib_dom_rm_tree_quiet(scratch_dir)
+
+    let src_dir = match addr.sub_path {
+        .Some(sp) => match lib_dom_skill_safe_subpath(scratch_dir, sp) {
+            .Ok(p) => p,
+            .Err(msg) => return .Err((msg, "badPath")),
+        },
+        .None => scratch_dir.clone(),
+    }
+    let skill_md = match lib_skill_preview_file(src_dir, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) {
+        .Ok { content } => content,
+        .Rejected { .. } => return .Err(("updated skill is missing SKILL.md", "noSkill")),
+    }
+    let fm = lib_skill_parse_frontmatter(skill_md)
+    let new_name = match try lib_skill_resolve_identity(fm, row.name) {
+        .Ok(n) => n,
+        .Err(_) => row.name.clone(),
+    }
+    let new_desc = match fm.description {
+        .Some(d) => d.clone(),
+        .None => "",
+    }
+    let fm_label = if fm.status != 2 { "ok" } else { "unreadable" }
+
+    // Exclusive staging dir (PM 165)
+    let root = lib_dom_skills_root(data_dir)
+    let salt = match try host_relay_random_token(6u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    let staging = std.path.join(root, ".update-$now_ms-$salt")
+    if lib_dom_create_exclusive_staging(root, staging) is .Err(e) {
+        return .Err(e)
+    }
+    if (try lib_dom_skill_copy_no_symlinks(src_dir, staging)) is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        return .Err((err.format(), "io_error"))
+    }
+    let .Some(new_hash) = lib_dom_skill_tree_hash(staging) else {
+        lib_dom_rm_tree_quiet(staging)
+        return .Err(("failed to hash updated skill folder", "io_error"))
+    }
+
+    // Check name uniqueness before swapping folder on disk.
+    let dup_res: Result<bool, ServerError> = try {
+        let s = db.prepare("SELECT id FROM skill WHERE name = ?1 AND id != ?2 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, new_name)?
+        s.bind_text(2, row.id)?
+        .Ok(s.step()? is .Row)
+    } catch {
+        err => .Err(err),
+    }
+    match dup_res {
+        .Ok(true) => {
+            lib_dom_rm_tree_quiet(staging)
+            return .Err(("a skill named $new_name is already in the library", "nameTaken"))
+        },
+        .Ok(false) => (),
+        .Err(err) => {
+            lib_dom_rm_tree_quiet(staging)
+            return .Err((err.format(), "db_error"))
+        },
+    }
+
+    // Swap folder safely via sibling backup, then commit DB row.
+    let backup = std.path.join(root, ".prev-$now_ms-$salt")
+    let had_old = match try std.sys.Fs.lstat(folder) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if had_old {
+        if (try std.sys.Fs.rename(folder, backup)) is .Err(err) {
+            lib_dom_rm_tree_quiet(staging)
+            return .Err((err.kind.message(), "io_error"))
+        }
+    }
+    if (try std.sys.Fs.rename(staging, folder)) is .Err(err) {
+        lib_dom_rm_tree_quiet(staging)
+        if had_old { match try std.sys.Fs.rename(backup, folder) { .Ok(_) | .Err(_) => () } }
+        return .Err((err.kind.message(), "io_error"))
+    }
+    let up_res: Result<(), ServerError> = try {
+        let s = db.prepare(
+            "UPDATE skill
+             SET name = ?1, description = ?2, commit_id = ?3, hash = ?4, frontmatter = ?5,
+                 update_state = 'current', update_note = NULL, updated_at = ?6
+             WHERE id = ?7;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, new_name)?
+        s.bind_text(2, new_desc)?
+        s.bind_text(3, commit_sha)?
+        s.bind_text(4, new_hash)?
+        s.bind_text(5, fm_label)?
+        s.bind_i64(6, now_ms)?
+        s.bind_text(7, row.id)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if up_res is .Err(err) {
+        lib_dom_rm_tree_quiet(folder)
+        if had_old { match try std.sys.Fs.rename(backup, folder) { .Ok(_) | .Err(_) => () } }
+        return .Err((err.format(), "db_error"))
+    }
+    if had_old { lib_dom_rm_tree_quiet(backup) }
+    if (try lib_dom_skill_get_row(db, row.id)) is .Ok(.Some(after_row)) {
+        lib_dom_skill_reconcile(db, data_dir, after_row, .Some(row.name.clone()), true, now_ms)
+    }
+    .Ok(())
+}
+
+priv fn lib_dom_skill_handle_apply_update(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err { message: "skills.applyUpdate requires id", problem_code: .Some("bad_args") }
+    }
+    let replace_edited = acp_json_opt_bool(doc, "replaceEdited") ?? false
+    let row = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if lib_dom_skill_apply_one_update(db, data_dir, row, replace_edited, now_ms) is .Err((msg, code)) {
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+    let updated = match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skill\":$vjson}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_encode_all_views(
+    db: SqliteDb,
+    data_dir: str,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let rows = lib_dom_skill_list_rows(db)?
+    let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(lib_dom_skill_encode_view(db, data_dir, rows[i])?)
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn lib_dom_skill_handle_check_updates(
+    db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let rows = match try lib_dom_skill_list_rows(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    for i in 0..rows.len() {
+        if rows[i].source_kind == "git" {
+            let _ = lib_dom_skill_check_one_update(db, data_dir, rows[i], now_ms)
+        }
+    }
+    let skills_json = match try lib_dom_skill_encode_all_views(db, data_dir) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"skills\":$skills_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv fn lib_dom_skill_handle_update_all(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let replace_edited = acp_json_opt_bool(doc, "replaceEdited") ?? false
+    let rows = match try lib_dom_skill_list_rows(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let failed: Vec<(str, str)> = []
+    for i in 0..rows.len() {
+        if rows[i].source_kind != "git" { continue }
+        let rid = rows[i].id.clone()
+        if rows[i].update_state.is_none() {
+            if lib_dom_skill_check_one_update(db, data_dir, rows[i], now_ms) is .Err((msg, _)) {
+                failed.push((rid, msg))
+                continue
+            }
+        }
+        let fresh_opt: Option<LibDomSkillRow> = match try lib_dom_skill_get_row(db, rid) {
+            .Ok(r) => r,
+            .Err(_) => .None,
+        }
+        let .Some(fresh) = fresh_opt else { continue }
+        if fresh.update_state == .Some("available") {
+            if lib_dom_skill_apply_one_update(db, data_dir, fresh, replace_edited, now_ms) is .Err((msg, _)) {
+                failed.push((rid, msg))
+            }
+        }
+    }
+    let skills_json = match try lib_dom_skill_encode_all_views(db, data_dir) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let fbuf = std.bytes.Bytes.with_capacity(32 + failed.len() * 64)
+    fbuf.push_byte('[')
+    for i in 0..failed.len() {
+        if i > 0 { fbuf.push_byte(',') }
+        let (fid, fwhy) = failed[i]
+        fbuf.push_str("{\"id\":")
+        fbuf.push_str(std.json.encode<str>(fid))
+        fbuf.push_str(",\"why\":")
+        fbuf.push_str(std.json.encode<str>(fwhy))
+        fbuf.push_byte('}')
+    }
+    fbuf.push_byte(']')
+    let result_json = "{\"skills\":$skills_json,\"failed\":${fbuf.into_str_lossy()}}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+priv struct LibDomSkillMarketItem {
+    source: str
+    skill_id: str
+    installs: i64
+}
+
+priv fn lib_dom_skill_market_catalog() -> Vec<LibDomSkillMarketItem> {
+    [
+        LibDomSkillMarketItem { source: "anthropics/skills", skill_id: "frontend-design", installs: 185000i64 },
+        LibDomSkillMarketItem { source: "anthropics/skills", skill_id: "pdf", installs: 142000i64 },
+        LibDomSkillMarketItem { source: "anthropics/skills", skill_id: "docx", installs: 118000i64 },
+        LibDomSkillMarketItem { source: "anthropics/skills", skill_id: "xlsx", installs: 109000i64 },
+        LibDomSkillMarketItem { source: "anthropics/skills", skill_id: "pptx", installs: 96000i64 },
+        LibDomSkillMarketItem { source: "anthropics/skills", skill_id: "webapp-testing", installs: 88000i64 },
+        LibDomSkillMarketItem { source: "anthropics/skills", skill_id: "mcp-builder", installs: 81000i64 },
+        LibDomSkillMarketItem { source: "vercel-labs/agent-skills", skill_id: "react-best-practices", installs: 76000i64 },
+        LibDomSkillMarketItem { source: "vercel-labs/agent-skills", skill_id: "web-design-guidelines", installs: 69000i64 },
+        LibDomSkillMarketItem { source: "obra/superpowers", skill_id: "systematic-debugging", installs: 64000i64 },
+        LibDomSkillMarketItem { source: "obra/superpowers", skill_id: "test-driven-development", installs: 61000i64 },
+        LibDomSkillMarketItem { source: "obra/superpowers", skill_id: "code-review", installs: 57000i64 },
+    ]
+}
+
+priv const LIB_SKILL_MARKET_TTL_MS: i64 = 10 * 60_000
+priv const LIB_SKILL_MARKET_DEFAULT_BASE: str = "https://www.skills.sh"
+
+priv fn lib_skill_market_base(db: SqliteDb) -> str needs { SqliteFfi, std.sys.Env } {
+    if (try host_db_get_setting(db, "library.skills.marketUrl")) is .Ok(.Some(u)) {
+        let t = host_trim_trailing_slash(u.value.trim().clone())
+        if !t.is_empty() { return t }
+    }
+    if std.sys.Env.var("YUKI_SKILLS_MARKET_URL") is .Some(u) {
+        let t = host_trim_trailing_slash(u.trim().clone())
+        if !t.is_empty() { return t }
+    }
+    LIB_SKILL_MARKET_DEFAULT_BASE
+}
+
+priv fn lib_skill_market_parse_items_array(raw_json: str, from_field: Option<str>) -> Vec<LibDomSkillMarketItem> {
+    let out: Vec<LibDomSkillMarketItem> = []
+    let b = host_str_bytes(raw_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else { return out }
+    let arr_opt: Option<std.json.Cursor> = match from_field {
+        .Some(k) => acp_json_opt_field(doc, k),
+        .None => .Some(doc),
+    }
+    let .Some(arr_init) = arr_opt else { return out }
+    if acp_json_kind_or_null(arr_init) != .Array { return out }
+    let arr = arr_init
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        let source = acp_json_opt_str(el, "source") ?? ""
+        let skill_id = acp_json_opt_str(el, "skillId") ?? ""
+        if source.is_empty() || skill_id.is_empty() { continue }
+        let installs: i64 = match acp_json_opt_field(el, "installs") {
+            .Some(inf) => match try inf.as_i64() { .Ok(v) => v, .Err(_) => 0i64 },
+            .None => 0i64,
+        }
+        out.push(LibDomSkillMarketItem { source, skill_id, installs })
+    }
+    out
+}
+
+priv fn lib_skill_market_extract_embedded_html(html: str) -> Vec<LibDomSkillMarketItem> {
+    let marker = "initialSkills\\\":["
+    if marker.len() > html.len() { return [] }
+    let lim = html.len() - marker.len() + 1
+    let found_at: Option<u64> = for i in 0..lim {
+        let ok = for j in 0..marker.len() {
+            if html.byte(i + j) != marker.byte(j) { break false }
+        } else { true }
+        if ok { break .Some(i) }
+    } else { .None }
+    let .Some(at) = found_at else { return [] }
+    let .Some(start) = host_str_find_byte(html, '[', at) else { return [] }
+    let depth: i64 = 0
+    let in_str = false
+    let i = start
+    while i < html.len() {
+        let ch = html.byte(i)
+        if ch == '\\' {
+            if i + 1 < html.len() && html.byte(i + 1) == '"' {
+                in_str = !in_str
+            }
+            i += 2
+            continue
+        }
+        if in_str {
+            i += 1
+            continue
+        }
+        if ch == '[' {
+            depth += 1
+        } else if ch == ']' {
+            depth -= 1
+            if depth == 0i64 {
+                let raw_slice = host_str_slice(html, start, i + 1)
+                let wrapped = "\"$raw_slice\""
+                let unescaped_opt: Option<str> = try {
+                    std.json.Value.parse(wrapped)?.as_str()
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if unescaped_opt is .Some(arr_json) {
+                    let items = lib_skill_market_parse_items_array(arr_json, .None)
+                    if items.len() > 12 {
+                        let top: Vec<LibDomSkillMarketItem> = []
+                        for k in 0..12 {
+                            top.push(LibDomSkillMarketItem {
+                                source: items[k].source.clone(),
+                                skill_id: items[k].skill_id.clone(),
+                                installs: items[k].installs,
+                            })
+                        }
+                        return top
+                    }
+                    return items
+                }
+                return []
+            }
+        }
+        i += 1
+    }
+    []
+}
+
+priv fn lib_skill_market_fetch_live(
+    db: SqliteDb,
+    data_dir: str,
+    q: str,
+    now_ms: i64,
+) -> Option<(Vec<LibDomSkillMarketItem>, Option<str>)> needs {
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock
+} {
+    let base = lib_skill_market_base(db)
+    let is_lo = lib_http_is_loopback_url(base)
+    if !is_lo && lib_http_is_offline_env() {
+        return .None
+    }
+    let cache_dir = std.path.join(data_dir, "cache/market")
+    let cache_file = std.path.join(cache_dir, "skills-${host_str_slice(host_sha256_str("$base\n$q"), 0u64, 16u64)}.json")
+    let cached_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if cached_opt is .Some(cached_val) {
+        let cb = host_str_bytes(cached_val)
+        let cc = std.json.Cursor.new(cb.view_of())
+        if (try cc.next_doc()) is .Ok(.Some(cdoc)) {
+            let at_ms = match acp_json_opt_field(cdoc, "at") {
+                .Some(af) => match try af.as_i64() { .Ok(v) => v, .Err(_) => 0i64 },
+                .None => 0i64,
+            }
+            if at_ms > 0i64 && now_ms >= at_ms && now_ms - at_ms < LIB_SKILL_MARKET_TTL_MS {
+                let items_json = acp_json_opt_str(cdoc, "itemsJson") ?? "[]"
+                return .Some((lib_skill_market_parse_items_array(items_json, .None), .None))
+            }
+        }
+    }
+
+    let url = if q.is_empty() {
+        "$base/"
+    } else {
+        "$base/api/search?q=${lib_dom_url_encode_component(q)}&limit=30"
+    }
+    let resp = match lib_http_request("GET", url, [], .None, 8_000u64) {
+        .Ok(r) => r,
+        .Err((_, msg)) => return .Some(([], .Some(msg))),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Some(([], .Some("skills.sh answered ${resp.status}")))
+    }
+    let items = if q.is_empty() {
+        lib_skill_market_extract_embedded_html(resp.body)
+    } else {
+        lib_skill_market_parse_items_array(resp.body, .Some("skills"))
+    }
+    if q.is_empty() && items.is_empty() {
+        return .Some(([], .Some("skills.sh did not say which skills are the most installed")))
+    }
+    let iw = std.json.Writer.with_capacity(64 + items.len() * 80)
+    iw.begin_array()
+    for it in items {
+        iw.begin_object()
+        iw.field_str("source", it.source)
+        iw.field_str("skillId", it.skill_id)
+        iw.field_i64("installs", it.installs)
+        iw.end_object()
+    }
+    iw.end_array()
+    let items_json = iw.finish()
+    let cw = std.json.Writer.with_capacity(64 + items_json.len())
+    cw.begin_object()
+    cw.field_i64("at", now_ms)
+    cw.field_str("itemsJson", items_json)
+    cw.end_object()
+    let payload_b = host_str_bytes(cw.finish())
+    match try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(cache_file, payload_b.view_of())?
+        ()
+    } {
+        .Ok(()) | .Err(_) => (),
+    }
+    .Some((items, .None))
+}
+
+priv fn lib_dom_skill_handle_market(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let q = host_ascii_lower((acp_json_opt_str(doc, "query") ?? "").trim().clone())
+    let rows = match try lib_dom_skill_list_rows(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let natives = lib_dom_skill_discover_native(db, data_dir)
+    let featured = q.is_empty()
+    let items: Vec<LibDomSkillMarketItem> = []
+    let market_err: Option<str> = .None
+    match lib_skill_market_fetch_live(db, data_dir, q, now_ms) {
+        .Some((live_items, err_opt)) => {
+            market_err = err_opt
+            if !live_items.is_empty() {
+                items = live_items
+            } else {
+                let bundled = lib_dom_skill_market_catalog()
+                for i in 0..bundled.len() {
+                    let it = bundled[i]
+                    let full_id = "${it.source}/${it.skill_id}"
+                    if q.is_empty() || lib_dom_contains_str(host_ascii_lower(full_id), q) {
+                        items.push(LibDomSkillMarketItem {
+                            source: it.source.clone(),
+                            skill_id: it.skill_id.clone(),
+                            installs: it.installs,
+                        })
+                    }
+                }
+            }
+        },
+        .None => {
+            let bundled = lib_dom_skill_market_catalog()
+            for i in 0..bundled.len() {
+                let it = bundled[i]
+                let full_id = "${it.source}/${it.skill_id}"
+                if q.is_empty() || lib_dom_contains_str(host_ascii_lower(full_id), q) {
+                    items.push(LibDomSkillMarketItem {
+                        source: it.source.clone(),
+                        skill_id: it.skill_id.clone(),
+                        installs: it.installs,
+                    })
+                }
+            }
+        },
+    }
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.key("skills")
+    w.begin_array()
+    for i in 0..items.len() {
+        let it = items[i]
+        let full_id = "${it.source}/${it.skill_id}"
+        let have_name: Option<str> = for r in 0..rows.len() {
+            let row = rows[r]
+            if row.name == it.skill_id {
+                break .Some(row.name.clone())
+            }
+            if row.source_kind == "git"
+                && host_ascii_lower(lib_dom_skill_repo_name(row.source)) == host_ascii_lower(it.source)
+                && (row.sub_path == .Some(it.skill_id.clone()) || row.sub_path.is_none())
+            {
+                break .Some(row.name.clone())
+            }
+        } else { .None }
+        if have_name.is_none() {
+            have_name = for n in natives {
+                if n.name == it.skill_id { break .Some(n.name.clone()) }
+            } else { .None }
+        }
+        w.begin_object()
+        w.field_str("id", full_id)
+        w.field_str("name", it.skill_id)
+        w.field_str("by", it.source)
+        w.field_i64("installs", it.installs)
+        host_json_write_opt_str(mut w, "have", have_name)
+        w.field_bool("featured", featured)
+        w.end_object()
+    }
+    w.end_array()
+    host_json_write_opt_str(mut w, "error", market_err)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+

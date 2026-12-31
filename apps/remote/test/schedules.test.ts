@@ -11,13 +11,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
-  Event,
-  EventObserver,
-  Runtime,
-  Session,
-  SessionOptions,
-} from "@botiverse/oar";
-import type {
   RemoteScheduleRun,
   RemoteScheduleSpec,
 } from "@yuki/client-contracts";
@@ -25,6 +18,12 @@ import { gitEnv } from "@yuki/reposcan";
 import type { Registry } from "@yuki/runtimes";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRemoteSchedules } from "../src/daemon/schedules";
+
+type Runtime = ReturnType<Registry["list"]>[number];
+type Session = Awaited<ReturnType<Runtime["session"]>>;
+type SessionOptions = Parameters<Runtime["session"]>[1];
+type EventObserver = Parameters<Session["events"]>[0];
+type Event = Parameters<EventObserver>[0];
 
 const dirs: string[] = [];
 

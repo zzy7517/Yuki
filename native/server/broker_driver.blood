@@ -1,0 +1,1645 @@
+namespace yuki_server
+
+/// Backend execution driver kind backing one `BrokerSession`.
+@derive(Copy, Eq)
+pub enum BrokerDriverKind {
+    Synthetic
+    Acp
+    Oar
+}
+
+pub fn BrokerDriverKind.as_str(k: BrokerDriverKind) -> str {
+    match k {
+        .Synthetic => "synthetic",
+        .Acp => "acp",
+        .Oar => "oar",
+    }
+}
+
+/// One live Blood Native ACP client bound to its broker session ID (`native_id`).
+pub struct BrokerLiveAcp {
+    pub session_id: str
+    pub client: AcpClient
+}
+
+/// Non-linear metadata for an in-flight asynchronous ACP `session.start`.
+pub struct BrokerPendingAcpMeta {
+    pub client_fd: i32
+    pub client_id: u64
+    pub req_id: i64
+    pub host_id: str
+    pub runtime_id: str
+    pub cwd: Option<str>
+    pub profile_id: Option<str>
+    pub restricted: bool
+    pub additional_directories: Vec<str>
+    pub rust_signature: str
+    pub model_opt: Option<str>
+    pub purpose_str: Option<str>
+    pub persisted_remote_seq: Option<i64>
+    pub started_at_ms: i64
+    pub acp_child: SysmonProcId
+}
+
+/// One in-flight non-blocking ACP `session.start` handshake owned by `BrokerDrivers`.
+pub struct BrokerPendingAcpOpen {
+    pub meta: BrokerPendingAcpMeta
+    pub opening: AcpOpening
+}
+
+/// Linear owner of all live external driver subprocesses managed by `yuki-server broker`:
+/// - Unbounded dynamic list of concurrent Blood Native ACP CLI processes (zero Node.js!)
+/// - Unbounded dynamic list of in-flight non-blocking ACP `session.start` handshakes
+/// Blood's linear type system guarantees every live child process group is reaped on shutdown.
+pub struct BrokerDrivers {
+    priv acp: Vec<BrokerLiveAcp>
+    priv pending_acp: Vec<BrokerPendingAcpOpen>
+}
+
+pub fn BrokerDrivers.new() -> BrokerDrivers {
+    BrokerDrivers {
+        acp: [],
+        pending_acp: [],
+    }
+}
+
+pub fn BrokerDrivers.has_live(d: BrokerDrivers) -> bool {
+    !d.acp.is_empty() || !d.pending_acp.is_empty()
+}
+
+pub fn BrokerDrivers.insert_pending_acp(mut d: BrokerDrivers, move entry: BrokerPendingAcpOpen) {
+    d.pending_acp.push(move entry)
+}
+
+priv fn unwrap_live_acp(move entry: BrokerLiveAcp) -> AcpClient {
+    let BrokerLiveAcp { session_id: _, client } = move entry
+    move client
+}
+
+pub fn BrokerDrivers.insert_acp(
+    mut d: BrokerDrivers,
+    session_id: str,
+    move client: AcpClient,
+) {
+    d.acp.push(BrokerLiveAcp { session_id: session_id.clone(), client })
+}
+
+pub fn BrokerDrivers.take_acp(mut d: BrokerDrivers, session_id: str) -> Option<AcpClient> {
+    let old = std.mem.replace(mut d.acp, [])
+    let found: Option<AcpClient> = .None
+    for entry in move old {
+        if found.is_none() && entry.session_id == session_id {
+            let prev = std.mem.replace(mut found, .Some(unwrap_live_acp(move entry)))
+            match move prev {
+                .None => (),
+                .Some(dup) => d.acp.push(BrokerLiveAcp { session_id: session_id.clone(), client: move dup }),
+            }
+        } else {
+            d.acp.push(move entry)
+        }
+    }
+    move found
+}
+
+/// ACP keeps its stdio server across Host replacement. Redirect future calls
+/// only after the ordinary session.attach identity and cursor checks pass.
+pub fn BrokerDrivers.rebind_task(d: BrokerDrivers, session_id: str, endpoint: str) -> bool needs { std.sys.Fs } {
+    for i in 0..d.acp.len() {
+        if d.acp[i].session_id != session_id { continue }
+        let .Some(link) = d.acp[i].client.task_link else { return false }
+        let stage = "$link.next"
+        if (try std.sys.Fs.symlink(endpoint, stage)) is .Err(_) { return false }
+        if (try std.sys.Fs.rename(stage, link)) is .Ok(_) { return true }
+        std.sys.Fs.remove(stage) ?? ()
+        return false
+    }
+    false
+}
+
+pub fn BrokerDrivers.shutdown_all(
+    move d: BrokerDrivers,
+    mut registry: DriverRegistry,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let BrokerDrivers { acp, pending_acp } = move d
+    for entry in move acp {
+        let cli = unwrap_live_acp(move entry)
+        let _ = cli.cancel_and_reap(mut registry, "disposed", 150u64)
+    }
+    for pend in move pending_acp {
+        let BrokerPendingAcpOpen { meta: _, opening } = move pend
+        opening.abort(mut registry)
+    }
+}
+
+// ============================================================================
+// Contract A.5 JSON codecs: SessionCommitBatch -> JSON, JSON -> SessionCommitAck
+// ============================================================================
+
+priv fn write_usage_counts_json(mut w: std.json.Writer, u: SessionUsageCounts) {
+    w.begin_object()
+    w.field_i64("input", u.input)
+    w.field_i64("output", u.output)
+    w.field_i64("cacheRead", u.cache_read)
+    w.field_i64("cacheWrite", u.cache_write)
+    if u.reasoning is .Some(r) {
+        w.field_i64("reasoning", r)
+    }
+    w.field_i64("totalTokens", u.total_tokens)
+    w.key("cost")
+    w.begin_object()
+    w.field_i64("input", 0)
+    w.field_i64("output", 0)
+    w.field_i64("cacheRead", 0)
+    w.field_i64("cacheWrite", 0)
+    w.field_i64("total", 0)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_token_totals_json(mut w: std.json.Writer, t: SessionTokenTotals) {
+    w.begin_object()
+    w.field_i64("input", t.input)
+    w.field_i64("output", t.output)
+    if t.cache_read is .Some(cr) {
+        w.field_i64("cacheRead", cr)
+    }
+    if t.cache_write is .Some(cw) {
+        w.field_i64("cacheWrite", cw)
+    }
+    if t.reasoning is .Some(r) {
+        w.field_i64("reasoning", r)
+    }
+    w.end_object()
+}
+
+priv fn write_content_blocks_json(mut w: std.json.Writer, blocks: [SessionContentBlock]) {
+    w.begin_array()
+    for blk in blocks {
+        match blk {
+            .Text { text } => {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", text)
+                w.end_object()
+            },
+            .Thinking { thinking, redacted } => {
+                w.begin_object()
+                w.field_str("type", "thinking")
+                w.field_str("thinking", thinking)
+                if redacted {
+                    w.field_bool("redacted", true)
+                }
+                w.end_object()
+            },
+            .ToolCall { id, name, arguments_json } => {
+                w.begin_object()
+                w.field_str("type", "toolCall")
+                w.field_str("id", id)
+                w.field_str("name", name)
+                w.field_raw("arguments", arguments_json) ?? w.field_raw("arguments", "{}") ?? ()
+                w.end_object()
+            },
+            .Image { mime_type, data } => {
+                w.begin_object()
+                w.field_str("type", "image")
+                w.field_str("mimeType", mime_type)
+                w.field_str("data", data)
+                w.end_object()
+            },
+        }
+    }
+    w.end_array()
+}
+
+priv fn write_session_message_json(mut w: std.json.Writer, msg: SessionMessage) {
+    w.begin_object()
+    match msg.role {
+        .User => {
+            w.field_str("role", "user")
+            w.key("content")
+            write_content_blocks_json(mut w, msg.content.view_of())
+            w.field_i64("timestamp", msg.timestamp_ms)
+        },
+        .Assistant => {
+            w.field_str("role", "assistant")
+            w.key("content")
+            write_content_blocks_json(mut w, msg.content.view_of())
+            w.field_str("api", msg.api)
+            w.field_str("provider", msg.provider)
+            w.field_str("model", msg.model)
+            w.key("usage")
+            write_usage_counts_json(mut w, msg.usage)
+            w.field_str("stopReason", msg.stop_reason)
+            if msg.error_message is .Some(em) {
+                w.field_str("errorMessage", em)
+            }
+            w.field_i64("timestamp", msg.timestamp_ms)
+        },
+        .ToolResult => {
+            w.field_str("role", "toolResult")
+            w.field_str("toolCallId", msg.tool_call_id ?? "")
+            w.field_str("toolName", msg.tool_name ?? "tool")
+            w.key("content")
+            write_content_blocks_json(mut w, msg.content.view_of())
+            w.field_bool("isError", msg.is_error)
+            if msg.exit_code is .Some(ec) {
+                w.key("details")
+                w.begin_object()
+                w.field_i64("exitCode", ec)
+                w.end_object()
+            }
+            w.field_i64("timestamp", msg.timestamp_ms)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_run_end_json(mut w: std.json.Writer, end: SessionRunEnd) {
+    w.begin_object()
+    match end.status {
+        .Completed => w.field_str("status", "completed"),
+        .Aborted => w.field_str("status", "aborted"),
+        .Failed => {
+            w.field_str("status", "failed")
+            w.field_str("error", end.error ?? "turn failed")
+            if end.failure is .Some(f) {
+                w.field_str("failure", f)
+            }
+            if end.credential is .Some(c) {
+                w.field_str("credential", c)
+            }
+        },
+    }
+    w.end_object()
+}
+
+/// Encodes a `SessionCommitBatch` into the exact Contract A.5 JSON params object.
+pub fn broker_commit_batch_to_json(batch: SessionCommitBatch) -> str {
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_u64("connGen", batch.conn_gen)
+    w.field_str("sessionId", batch.session_id)
+    w.field_str("nativeId", batch.native_id)
+    w.field_str("turnId", batch.turn_id)
+    w.field_u64("batchSeq", batch.batch_seq)
+    w.field_i64("fromRemoteSeq", batch.from_remote_seq)
+    w.field_i64("toRemoteSeq", batch.to_remote_seq)
+    match batch.commit_cursor_seq {
+        .Some(c) => w.field_i64("commitCursorSeq", c),
+        .None => w.field_null("commitCursorSeq"),
+    }
+    w.key("rows")
+    w.begin_array()
+    for i in 0..batch.rows.len() {
+        write_session_message_json(mut w, batch.rows[i])
+    }
+    w.end_array()
+    w.key("usageDeltas")
+    w.begin_array()
+    for i in 0..batch.usage_deltas.len() {
+        let d = batch.usage_deltas[i]
+        w.begin_object()
+        w.field_str("idempotencyKey", d.idempotency_key)
+        w.field_str("turnId", d.turn_id)
+        w.field_i64("seq", d.seq)
+        w.field_u64("index", d.index)
+        w.field_str("model", d.model)
+        if d.provider_cost is .Some(cost) { w.field_f64("providerCost", cost) }
+        w.key("usage")
+        write_usage_counts_json(mut w, d.usage)
+        w.field_bool("cacheReported", d.cache_reported)
+        match d.cache_write_1h {
+            .Some(cw1h) => w.field_i64("cacheWrite1h", cw1h),
+            .None => w.field_null("cacheWrite1h"),
+        }
+        w.field_bool("aggregate", d.aggregate)
+        w.field_str("thread", d.thread)
+        match d.parent {
+            .Some(p) => w.field_str("parent", p),
+            .None => w.field_null("parent"),
+        }
+        match d.span_id {
+            .Some(sp) => w.field_str("spanId", sp),
+            .None => w.field_null("spanId"),
+        }
+        w.field_i64("at", d.at_ms)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("extraUsage")
+    w.begin_array()
+    for i in 0..batch.extra_usage.len() {
+        let eu = batch.extra_usage[i]
+        w.begin_object()
+        w.field_str("model", eu.model)
+        w.key("usage")
+        write_usage_counts_json(mut w, eu.usage)
+        w.field_bool("cacheReported", eu.cache_reported)
+        match eu.cache_write_1h {
+            .Some(cw1h) => w.field_i64("cacheWrite1h", cw1h),
+            .None => w.field_null("cacheWrite1h"),
+        }
+        w.field_str("status", eu.status)
+        match eu.error {
+            .Some(e) => w.field_str("error", e),
+            .None => w.field_null("error"),
+        }
+        w.field_i64("at", eu.at_ms)
+        w.end_object()
+    }
+    w.end_array()
+    match batch.charged_baseline {
+        .Some(cb) => {
+            w.key("chargedBaseline")
+            w.begin_object()
+            if cb.root is .Some(rt) {
+                w.key("root")
+                write_token_totals_json(mut w, rt)
+            }
+            if cb.total is .Some(tot) {
+                w.key("total")
+                write_token_totals_json(mut w, tot)
+            }
+            if cb.children.len() > 0 {
+                w.key("children")
+                w.begin_object()
+                cb.children.for_each { k, v =>
+                    w.key(k)
+                    write_token_totals_json(mut w, v)
+                }
+                w.end_object()
+            }
+            w.end_object()
+        },
+        .None => w.field_null("chargedBaseline"),
+    }
+    w.field_bool("final", batch.is_final)
+    match batch.end {
+        .Some(e) => {
+            w.key("end")
+            write_run_end_json(mut w, e)
+        },
+        .None => w.field_null("end"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Parses an incoming `session.commitAck` JSON-RPC params cursor into `SessionCommitAck`.
+pub fn broker_parse_commit_ack(params: std.json.Cursor) -> Option<SessionCommitAck> {
+    let conn_gen = acp_json_opt_u64(params, "connGen")?
+    let session_id = acp_json_opt_str(params, "sessionId")?
+    let native_id = acp_json_opt_str(params, "nativeId")?
+    let turn_id = acp_json_opt_str(params, "turnId")?
+    let batch_seq = acp_json_opt_u64(params, "batchSeq")?
+    let ok = acp_json_opt_bool(params, "ok")?
+    let committed_remote_seq = acp_json_opt_i64(params, "committedRemoteSeq")
+    let committed_entry_seq = acp_json_opt_i64(params, "committedEntrySeq") ?? 0
+    let error = acp_json_opt_str(params, "error")
+    .Some(SessionCommitAck {
+        conn_gen,
+        session_id,
+        native_id,
+        turn_id,
+        batch_seq,
+        ok,
+        committed_remote_seq,
+        committed_entry_seq,
+        error,
+    })
+}
+
+// ============================================================================
+// DriverEvent -> BrokerRing + SessionEngine + session.commitBatch pipeline
+// ============================================================================
+
+priv fn run_end_from_status(status: str, error: Option<str>) -> SessionRunEnd {
+    if status == "aborted" || status == "cancelled" {
+        SessionRunEnd.aborted()
+    } else if status == "failed" {
+        SessionRunEnd.failed(error ?? "turn failed", .None, .None)
+    } else {
+        SessionRunEnd.completed()
+    }
+}
+
+priv fn driver_event_to_session_event(ev: DriverEvent, ring_seq: i64, now_ms: i64) -> Option<SessionEvent> {
+    let at_ms = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
+    let kind: SessionEventKind = match ev.payload {
+        .TextDelta { text } => .TextDelta { text: text.clone(), message_id: .None },
+        .ThinkingDelta { text } => .Reasoning { text: text.clone(), redacted: false, empty: text.is_empty(), message_id: .None },
+        .ModelChanged { model } => .ModelChanged { model: model.clone() },
+        .ContextUsage { used, size } => .Usage {
+            tokens: .None,
+            total: .None,
+            cache_write_1h: .None,
+            context: .Some(SessionContextSample {
+                tokens: .Some(used.to_i64()),
+                context_window: if size > 0 { .Some(size.to_i64()) } else { .None },
+                percent: .None,
+            }),
+        },
+        .Signal { .. } | .SteerApplied { .. } => return .None,
+        .Metered { totals, meter, .. } => .Metered { totals, meter: meter.clone() },
+        .UsageReported { input, output, cache_read, cache_write } => .Usage {
+            tokens: .Some(SessionTokenTotals {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                reasoning: .None,
+            }),
+            total: .None,
+            cache_write_1h: .None,
+            context: .None,
+        },
+        .ToolCallStarted { call_id, name, raw_input } => .ToolCallStarted {
+            call_id: call_id.clone(),
+            tool: name.clone(),
+            input: if raw_input.is_empty() { .None } else { .Some(raw_input.clone()) },
+        },
+        .ToolCallInput { call_id, delta } => .ToolCallInput { call_id: call_id.clone(), input: delta.clone() },
+        .ToolCallFinished { call_id, result, is_error } => .ToolCallEnded {
+            call_id: call_id.clone(),
+            parts: [.Text { text: result.clone() }],
+            failed: is_error,
+            exit_code: if is_error { .Some(1) } else { .Some(0) },
+        },
+        .AppRequest { request_id, kind: rkind, title, .. } => .AppRequest {
+            request_id: request_id.clone(),
+            kind: rkind.clone(),
+            summary: title.clone(),
+        },
+        .AppRequestCancelled { request_id } => .AppRequestCancelled { request_id: request_id.clone() },
+        .AppAnswered { request_id, .. } => .AppAnswered { request_id: request_id.clone() },
+        .TurnEnded { status, error, .. } => .TurnEnded {
+            end: run_end_from_status(status, error),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        },
+        .Exited { code, reason, .. } => .Exited {
+            code: match code {
+                .Some(c) => .Some(c.to_i32()),
+                .None => .None,
+            },
+            reason: .Some(reason.clone()),
+        },
+        .TurnStarted { .. } | .CommandsUpdated { .. } | .TitleUpdated { .. } | .ProtocolError { .. } => {
+            return .None
+        },
+    }
+    .Some(SessionEvent {
+        session_id: ev.native_id.clone(),
+        agent_path: [],
+        span_id: .Some("span-1"),
+        seq: ring_seq,
+        received_at_ms: at_ms,
+        kind,
+    })
+}
+
+priv fn driver_event_to_ring_record_json(session_id: str, seq: i64, now_ms: i64, ev: DriverEvent) -> str {
+    let at_ms = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
+    match ev.payload {
+        .AppRequest { request_id, kind, title, .. } => {
+            broker_raw_request_json(session_id, seq, at_ms, request_id, "toApp", kind, .Some(title.clone()))
+        },
+        .AppAnswered { request_id, outcome } => {
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_str("sessionId", session_id)
+            w.key("agentPath")
+            w.begin_array()
+            w.end_array()
+            w.field_i64("seq", seq)
+            w.field_i64("receivedAt", at_ms)
+            w.field_str("kind", "response")
+            w.field_str("requestId", request_id)
+            w.key("body")
+            w.begin_object()
+            w.field_str("kind", "answered")
+            w.field_str("outcome", outcome)
+            w.end_object()
+            w.end_object()
+            w.finish()
+        },
+        _ => {
+            let ev_json = ev.to_json()
+            let w = std.json.Writer.with_capacity(ev_json.len() + 128)
+            w.begin_object()
+            w.field_str("sessionId", session_id)
+            w.key("agentPath")
+            w.begin_array()
+            w.end_array()
+            w.field_i64("seq", seq)
+            w.field_i64("receivedAt", at_ms)
+            w.field_str("kind", "frame")
+            w.key("body")
+            w.begin_object()
+            w.field_str("type", "blood/driver_event")
+            w.key("events")
+            w.begin_array()
+            w.raw(ev_json) ?? ()
+            w.end_array()
+            w.end_object()
+            w.end_object()
+            w.finish()
+        },
+    }
+}
+
+pub struct ApprovalNotifyPayload {
+    pub conn_gen: u64
+    pub host_id: str
+    pub native_id: str
+    pub turn_id: str
+    pub request_id: str
+    pub kind: str
+    pub call_id: str
+    pub title: str
+    pub form: Option<str>
+}
+
+pub fn approval_request_notify_json(p: ApprovalNotifyPayload) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("connGen", p.conn_gen)
+    w.field_str("sessionId", p.host_id)
+    w.field_str("nativeId", p.native_id)
+    w.field_str("turnId", p.turn_id)
+    w.field_str("requestId", p.request_id)
+    w.field_str("kind", p.kind)
+    w.field_str("callId", p.call_id)
+    w.field_str("title", p.title)
+    if p.form is .Some(form) { w.field_raw("form",form) ?? () }
+    w.end_object()
+    w.finish()
+}
+
+/// Sends a notification to the host client currently owning `conn_gen` (if still connected).
+priv fn broker_notify_conn_gen(
+    mut state: BrokerState,
+    target_conn_gen: u64,
+    method: str,
+    params_json: str,
+) -> bool {
+    let fds = state.clients.keys()
+    let sent = false
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if !cli.closed && cli.conn_gen == target_conn_gen && !sent {
+                broker_send_notify(mut state, mut cli, method, params_json)
+                sent = true
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+    sent
+}
+
+/// Checks if a host client with `target_conn_gen` is currently connected in `state.clients`.
+priv fn broker_has_client_with_gen(state: BrokerState, target_conn_gen: u64) -> bool {
+    let found = false
+    state.clients.for_each { _, c =>
+        if !c.closed && c.conn_gen == target_conn_gen {
+            found = true
+        }
+    }
+    found
+}
+
+/// Peeks and emits a `session.commitBatch` notification to the owning host client (in `state.clients`)
+/// when the session's Blood `Fold` has pending data and NO unacknowledged batch in flight.
+pub fn broker_emit_commit_batch_if_ready(
+    mut state: BrokerState,
+    session_id: str,
+    force_recovery: bool,
+) {
+    let .Some(session) = state.sessions.remove(session_id) else { return }
+    let target_gen = match session.engine {
+        .Some(eng) => eng.identity.conn_gen,
+        .None => {
+            state.sessions.insert(session_id.clone(), move session)
+            return
+        },
+    }
+    if !broker_has_client_with_gen(state, target_gen) {
+        state.sessions.insert(session_id.clone(), move session)
+        return
+    }
+    let batch_json_opt: Option<str> = match std.mem.take(mut session.engine) {
+        .None => .None,
+        .Some(eng) => {
+            let can_emit = match eng.fold {
+                .Some(f) => !f.has_in_flight() && (f.has_pending() || session.pending_final_end.is_some()),
+                .None => false,
+            }
+            let out: Option<str> = if can_emit {
+                let is_final = session.pending_final_end.is_some()
+                let end_opt = session.pending_final_end.clone()
+                let batch_opt = if force_recovery || eng.uncommitted_turn {
+                    eng.peek_recovery_batch(is_final, end_opt)
+                } else {
+                    eng.peek_commit_batch(SessionCommitBatchOptions {
+                        flush_cursor: is_final,
+                        is_final,
+                        end: end_opt,
+                    })
+                }
+                match move batch_opt {
+                    .Some(b) => {
+                        session.in_flight_final = b.is_final
+                        .Some(broker_commit_batch_to_json(b))
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            session.engine = .Some(move eng)
+            out
+        },
+    }
+    state.sessions.insert(session_id.clone(), move session)
+    if batch_json_opt is .Some(bjson) {
+        let _ = broker_notify_conn_gen(mut state, target_gen, "session.commitBatch", bjson)
+    }
+}
+
+/// Variant of `broker_emit_commit_batch_if_ready` used inside an RPC handler where the caller's
+/// `BrokerClient` is temporarily removed from `state.clients`.
+pub fn broker_emit_commit_batch_to_client(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    session_id: str,
+    force_recovery: bool,
+) {
+    let .Some(session) = state.sessions.remove(session_id) else { return }
+    let target_gen = match session.engine {
+        .Some(eng) => eng.identity.conn_gen,
+        .None => {
+            state.sessions.insert(session_id.clone(), move session)
+            return
+        },
+    }
+    if client.closed || client.conn_gen != target_gen {
+        state.sessions.insert(session_id.clone(), move session)
+        return
+    }
+    let batch_json_opt: Option<str> = match std.mem.take(mut session.engine) {
+        .None => .None,
+        .Some(eng) => {
+            let can_emit = match eng.fold {
+                .Some(f) => !f.has_in_flight() && (f.has_pending() || session.pending_final_end.is_some()),
+                .None => false,
+            }
+            let out: Option<str> = if can_emit {
+                let is_final = session.pending_final_end.is_some()
+                let end_opt = session.pending_final_end.clone()
+                let batch_opt = if force_recovery || eng.uncommitted_turn {
+                    eng.peek_recovery_batch(is_final, end_opt)
+                } else {
+                    eng.peek_commit_batch(SessionCommitBatchOptions {
+                        flush_cursor: is_final,
+                        is_final,
+                        end: end_opt,
+                    })
+                }
+                match move batch_opt {
+                    .Some(b) => {
+                        session.in_flight_final = b.is_final
+                        .Some(broker_commit_batch_to_json(b))
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            session.engine = .Some(move eng)
+            out
+        },
+    }
+    state.sessions.insert(session_id.clone(), move session)
+    if batch_json_opt is .Some(bjson) {
+        broker_send_notify(mut state, mut client, "session.commitBatch", bjson)
+    }
+}
+
+priv fn subagent_meta_parse(raw_json: str, fallback_id: str) -> (str, Option<str>, Option<str>, Option<str>, bool, bool) {
+    let task_id = fallback_id.clone()
+    let desc: Option<str> = .None
+    let child_sid: Option<str> = .None
+    let model: Option<str> = .None
+    let background = true
+    let no_term = false
+    if !raw_json.is_empty() {
+        let bytes = std.bytes.Bytes.with_capacity(raw_json.len())
+        bytes.push_str(raw_json)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+        if doc_opt is .Some(doc) {
+            if acp_json_opt_str(doc, "taskId") is .Some(tid) && !tid.is_empty() {
+                task_id = tid
+            } else if acp_json_opt_str(doc, "childSessionId") is .Some(csid) && !csid.is_empty() {
+                task_id = csid.clone()
+                child_sid = .Some(csid)
+            }
+            if child_sid is .None {
+                if acp_json_opt_str(doc, "childSessionId") is .Some(csid) && !csid.is_empty() {
+                    child_sid = .Some(csid)
+                }
+            }
+            desc = acp_json_opt_str(doc, "description")
+            if desc is .None { desc = acp_json_opt_str(doc, "Role") }
+            if desc is .None { desc = acp_json_opt_str(doc, "TypeName") }
+            if desc is .None { desc = acp_json_opt_str(doc, "name") }
+            if acp_json_opt_str(doc, "model") is .Some(m) && !m.is_empty() && m != "inherit" {
+                model = .Some(m)
+            } else if acp_json_opt_str(doc, "Model") is .Some(m) && !m.is_empty() && m != "inherit" {
+                model = .Some(m)
+            }
+            background = acp_json_bool_or(doc, "background", true)
+            no_term = acp_json_bool_or(doc, "noTerminalEvent", false)
+        }
+    }
+    (task_id, desc, child_sid, model, background, no_term)
+}
+
+priv fn subagent_update_parse(raw_json: str) -> (Option<str>, Option<str>, Option<str>) {
+    if raw_json.is_empty() {
+        return (.None, .None, .None)
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw_json.len())
+    bytes.push_str(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return (.None, .None, .None) }
+    (
+        acp_json_opt_str(doc, "status"),
+        acp_json_opt_str(doc, "description"),
+        acp_json_opt_str(doc, "summary"),
+    )
+}
+
+pub fn broker_goal_json(goal: Option<str>, status: Option<str>, budget: Option<i64>) -> str {
+    let .Some(obj) = goal else { return "null" }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("objective", obj)
+    if status is .Some(st) {
+        w.field_str("status", st)
+    }
+    if budget is .Some(b) {
+        w.field_i64("tokenBudget", b)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn broker_context_notify_json(
+    conn_gen: u64,
+    host_id: str,
+    native_id: str,
+    context_json: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(context_json.len() + 128)
+    w.begin_object()
+    w.field_u64("connGen", conn_gen)
+    w.field_str("sessionId", host_id)
+    w.field_str("nativeId", native_id)
+    w.field_raw("context", context_json) ?? w.field_null("context")
+    w.end_object()
+    w.finish()
+}
+
+pub fn broker_children_notify_json(
+    conn_gen: u64,
+    host_id: str,
+    native_id: str,
+    children_json: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(children_json.len() + 128)
+    w.begin_object()
+    w.field_u64("connGen", conn_gen)
+    w.field_str("sessionId", host_id)
+    w.field_str("nativeId", native_id)
+    w.field_raw("children", children_json) ?? w.field_raw("children", "[]") ?? ()
+    w.end_object()
+    w.finish()
+}
+
+priv struct CommandsNotifyPayload {
+    conn_gen: u64
+    host_id: str
+    native_id: str
+    runtime_id: str
+    cwd: str
+    commands_json: str
+    observed_at_ms: i64
+}
+
+priv fn broker_commands_notify_json(p: CommandsNotifyPayload) -> str {
+    let w = std.json.Writer.with_capacity(p.commands_json.len() + 160)
+    w.begin_object()
+    w.field_u64("connGen", p.conn_gen)
+    w.field_str("sessionId", p.host_id)
+    w.field_str("nativeId", p.native_id)
+    w.field_str("runtime", p.runtime_id)
+    w.field_str("cwd", p.cwd)
+    w.field_raw("commands", p.commands_json) ?? w.field_raw("commands", "[]") ?? ()
+    w.field_i64("observedAt", p.observed_at_ms)
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_title_notify_json(
+    conn_gen: u64,
+    host_id: str,
+    native_id: str,
+    title: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(title.len() + 128)
+    w.begin_object()
+    w.field_u64("connGen", conn_gen)
+    w.field_str("sessionId", host_id)
+    w.field_str("nativeId", native_id)
+    w.field_str("title", title)
+    w.end_object()
+    w.finish()
+}
+
+priv struct BrokerControlReceipt {
+    turn: str
+    op: str
+    id: str
+    outcome: str
+}
+
+/// Send only the terminal decision to the current owner, before its final commit batch.
+priv fn broker_control_receipt(
+    conn_gen: u64, host_id: str, native_id: str, receipt: BrokerControlReceipt,
+) -> (u64,str,str) {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("connGen",conn_gen)
+    w.field_str("sessionId",host_id)
+    w.field_str("nativeId",native_id)
+    if !receipt.turn.is_empty() { w.field_str("turnId",receipt.turn) }
+    w.field_str("operation",receipt.op)
+    w.field_str("requestId",receipt.id)
+    w.field_str("outcome",receipt.outcome)
+    w.end_object()
+    (conn_gen,"session.controlResult",w.finish())
+}
+
+/// Feeds a batch of real `DriverEvent`s from Blood ACP into:
+/// 1. `BrokerRing` (monotonic `session.record` WAL + replay ring)
+/// 2. Blood `SessionEngine` (`session_state.blood` + `session_fold.blood` + `session_children.blood` + `session_context.blood`)
+/// 3. Host notifications (`session.approvalRequest`, `session.commitBatch`, `session.contextUpdated`,
+///    `session.nativeChildrenUpdated`, `session.commandsUpdated`, `session.titleUpdated`, `session.closed`)
+pub fn broker_ingest_driver_events(
+    mut state: BrokerState,
+    session_id: str,
+    events: Vec<DriverEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if events.is_empty() {
+        return
+    }
+    let now_ms = host_now_ms()
+    let approvals_to_notify: Vec<(u64, str)> = []
+    let extra_notifies: Vec<(u64, str, str)> = []
+    let left_outs: Vec<(i64, u64, str)> = []
+    let became_dead_reason: Option<(str, i64)> = .None
+    let saw_final = false
+    let context_dirty = false
+    let children_dirty = false
+
+    let .Some(session) = state.sessions.remove(session_id) else { return }
+    let host_id = session.host_id.clone()
+    let runtime_id = session.runtime_id.clone()
+    let cwd_str = session.cwd.clone() ?? ""
+    let conn_gen = match session.engine {
+        .Some(eng) => eng.identity.conn_gen,
+        .None => 0u64,
+    }
+
+    for i in 0..events.len() {
+        let ev = events[i]
+        // ACP timestamps measure elapsed time. Use the broker's epoch clock for all
+        // durable copies (ring, transcript and usage), preserving the driver's wall time.
+        if session.driver_kind == .Acp {
+            ev.received_at_ms = now_ms.to_u64()
+        }
+        // The adapter can buffer a rejected prompt's end until the next hold is running.
+        let event_turn: Option<str> = match ev.payload {
+            .TurnStarted { turn_id } => .Some(turn_id.clone()),
+            .TurnEnded { turn_id, .. } => .Some(turn_id.clone()),
+            .AppRequest { turn_id, .. } => .Some(turn_id.clone()),
+            _ => .None,
+        }
+        if event_turn is .Some(tid) {
+            let current = session.running && session.engine is .Some(eng)
+                && eng.active_turn_id is .Some(active) && active == tid
+            if !current { continue }
+        }
+        let rseq = session.next_seq
+        session.next_seq += 1
+        let rec_json = driver_event_to_ring_record_json(session_id, rseq, now_ms, ev)
+        let push_res = session.ring.push(rseq, rec_json)
+        if push_res.left_out {
+            left_outs.push((rseq, push_res.left_out_bytes, push_res.left_out_kind))
+        }
+
+        let skip_fold_for_idle_child = false
+        let at_ms = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
+
+        match ev.payload {
+            .Signal { name, data } => {
+                let src = std.json.Cursor.new(data)
+                if name == "steer_receipt" {
+                    let outcome = ext_str(src,"outcome")
+                    if outcome == "failed" || outcome == "rejected" || outcome == "unknown" {
+                        extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
+                            turn: ext_str(src,"turnId"),op: "steer",id: ext_str(src,"steerId"),outcome,
+                        }))
+                    }
+                } else if name == "control_result" && ext_str(src,"operation") == "cancelSubagent" {
+                    let outcome = if acp_json_bool_or(src,"ok",false) { "applied" } else { "failed" }
+                    extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
+                        turn: ext_str(src,"turnId"),op: "cancelSubagent",id: ext_str(src,"requestId"),outcome,
+                    }))
+                }
+                if name == "session_metadata"
+                    && acp_json_opt_field(src,"activity") is .Some(act)
+                    && ext_str(act,"kind") == "context_compaction" {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        let _ = eng.context.compact_now(at_ms)
+                        session.engine = .Some(move eng)
+                        context_dirty = true
+                    }
+                }
+                let snapshot: Option<std.json.Cursor> = if name == "session_metadata" {
+                    ext_field(src,"goal")
+                } else if name == "control_result" && ext_str(src,"operation") == "goal" && acp_json_bool_or(src,"ok",false) {
+                    match acp_json_opt_field(src,"result") {
+                        .Some(result) => ext_field(result,"goal"),
+                        .None => .None,
+                    }
+                } else { .None }
+                if snapshot is .Some(goal) && std.mem.take(mut session.engine) is .Some(eng) {
+                    session.goal = acp_json_opt_str(goal,"objective")
+                    eng.goal = session.goal.clone()
+                    eng.goal_status = acp_json_opt_str(goal,"status")
+                    eng.goal_token_budget = acp_json_opt_i64(goal,"tokenBudget")
+                    let w = std.json.Writer.with_capacity(196)
+                    w.begin_object()
+                    w.field_u64("connGen",conn_gen)
+                    w.field_str("sessionId",host_id)
+                    w.field_str("nativeId",session_id)
+                    w.field_raw("goal",broker_goal_json(eng.goal,eng.goal_status,eng.goal_token_budget)) ?? ()
+                    w.end_object()
+                    extra_notifies.push((conn_gen,"session.goalUpdated",w.finish()))
+                    session.engine = .Some(move eng)
+                }
+            },
+            .SteerApplied { turn_id, steer_id, text } => {
+                extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
+                    turn: turn_id.clone(),op: "steer",id: steer_id.clone(),outcome: "applied",
+                }))
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    if eng.phase == .Running && eng.stopping_turn_id.is_none()
+                        && eng.active_turn_id == .Some(turn_id.clone()) {
+                        let _ = eng.submit_input(text,.DefaultSteer,steer_id,false,now_ms)
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
+            .CommandsUpdated { commands } => {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    eng.context.set_commands(commands.view_of(),at_ms)
+                    if eng.context.commands is .Some(cmds) {
+                        state.command_cache.put("local", runtime_id, cwd_str, cmds)
+                        let cjson = session_commands_to_json(cmds.entries.view_of())
+                        if conn_gen > 0 {
+                            extra_notifies.push((
+                                conn_gen,
+                                "session.commandsUpdated",
+                                broker_commands_notify_json(CommandsNotifyPayload {
+                                    conn_gen,
+                                    host_id: host_id.clone(),
+                                    native_id: session_id.clone(),
+                                    runtime_id: runtime_id.clone(),
+                                    cwd: cwd_str.clone(),
+                                    commands_json: cjson,
+                                    observed_at_ms: at_ms,
+                                }),
+                            ))
+                        }
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
+            .TitleUpdated { title } => {
+                let clean = title.trim()
+                if !clean.is_empty() {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        eng.context.title = .Some(clean.clone())
+                        session.engine = .Some(move eng)
+                    }
+                    if conn_gen > 0 {
+                        extra_notifies.push((
+                            conn_gen,
+                            "session.titleUpdated",
+                            broker_title_notify_json(conn_gen, host_id, session_id, clean),
+                        ))
+                    }
+                }
+            },
+            .ToolCallStarted { call_id, name, raw_input } => {
+                if name == "subagent_task" {
+                    let (tid, desc, csid, mdl, bg, no_term) = subagent_meta_parse(raw_input, call_id)
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        eng.subagent_calls.insert(call_id.clone(), tid.clone())
+                        let cev = SessionEvent {
+                            session_id: session_id.clone(),
+                            agent_path: [],
+                            span_id: .None,
+                            seq: rseq,
+                            received_at_ms: at_ms,
+                            kind: .TaskStarted {
+                                task_id: tid,
+                                task_type: if no_term { "agent_no_terminal" } else { "agent" },
+                                description: desc,
+                                child_session_id: csid,
+                                model: mdl,
+                                background: bg,
+                                ambient: false,
+                            },
+                        }
+                        if eng.children.observe_event(cev, session_id) {
+                            children_dirty = true
+                        }
+                        session.engine = .Some(move eng)
+                    }
+                } else if name == "invoke_subagent" || name == "agents.spawn" {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        eng.subagent_pending_spawns.insert(call_id.clone(), raw_input.clone())
+                        session.engine = .Some(move eng)
+                    }
+                }
+            },
+            .ToolCallInput { call_id, delta } => {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    if eng.subagent_calls.get_view(call_id) is .Some(tid_view) {
+                        let tid = tid_view.to_owned()
+                        let (st, desc, sum) = subagent_update_parse(delta)
+                        let uev = SessionEvent {
+                            session_id: session_id.clone(),
+                            agent_path: [],
+                            span_id: .None,
+                            seq: rseq,
+                            received_at_ms: at_ms,
+                            kind: .TaskUpdated {
+                                task_id: tid,
+                                status: st,
+                                description: desc,
+                                summary: sum,
+                            },
+                        }
+                        if eng.children.observe_event(uev, session_id) {
+                            children_dirty = true
+                        }
+                        if eng.phase == .Idle {
+                            skip_fold_for_idle_child = true
+                        }
+                    } else if eng.subagent_pending_spawns.contains(call_id) {
+                        eng.subagent_pending_spawns.insert(call_id.clone(), delta.clone())
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
+            .ToolCallFinished { call_id, result, is_error } => {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    if eng.subagent_pending_spawns.remove(call_id) is .Some(raw_meta) {
+                        if !is_error {
+                            let (tid, desc, csid, mdl, bg, _nt) = subagent_meta_parse(raw_meta, call_id)
+                            let cev = SessionEvent {
+                                session_id: session_id.clone(),
+                                agent_path: [],
+                                span_id: .None,
+                                seq: rseq,
+                                received_at_ms: at_ms,
+                                kind: .TaskStarted {
+                                    task_id: tid,
+                                    task_type: "agent_no_terminal",
+                                    description: desc,
+                                    child_session_id: csid,
+                                    model: mdl,
+                                    background: bg,
+                                    ambient: false,
+                                },
+                            }
+                            if eng.children.observe_event(cev, session_id) {
+                                children_dirty = true
+                            }
+                        }
+                    } else if eng.subagent_calls.remove(call_id) is .Some(tid) {
+                        let eev = SessionEvent {
+                            session_id: session_id.clone(),
+                            agent_path: [],
+                            span_id: .None,
+                            seq: rseq,
+                            received_at_ms: at_ms,
+                            kind: .TaskEnded {
+                                task_id: tid,
+                                status: if is_error { "failed" } else { "completed" },
+                                output: if result.is_empty() { .None } else { .Some(result.clone()) },
+                                summary: .None,
+                            },
+                        }
+                        if eng.children.observe_event(eev, session_id) {
+                            children_dirty = true
+                        }
+                        if eng.phase == .Idle {
+                            skip_fold_for_idle_child = true
+                        }
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
+            .ContextUsage { .. } | .ModelChanged { .. } => {
+                context_dirty = true
+            },
+            .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload } => {
+                session.pending_requests.insert(request_id.clone(), rec_json)
+                let note = approval_request_notify_json(ApprovalNotifyPayload {
+                    conn_gen,
+                    host_id: host_id.clone(),
+                    native_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                    kind: kind.clone(),
+                    call_id: call_id.clone(),
+                    title: title.clone(),
+                    form: if kind == "input" { .Some(raw_payload.clone()) } else { .None },
+                })
+                approvals_to_notify.push((conn_gen, note))
+            },
+            .AppRequestCancelled { request_id } | .AppAnswered { request_id, .. } => {
+                let _ = session.pending_requests.remove(request_id)
+            },
+            .TurnEnded { status, error, .. } => {
+                if session.running {
+                    session.running = false
+                    session.pending_requests.clear()
+                    session.pending_final_end = .Some(run_end_from_status(status, error))
+                    saw_final = true
+                    context_dirty = true
+                    children_dirty = true
+                } else {
+                    skip_fold_for_idle_child = true
+                }
+            },
+            .Exited { reason, .. } => {
+                if !session.dead {
+                    session.dead = true
+                    session.died_at_ms = .Some(now_ms)
+                    session.reason = .Some(reason.clone())
+                    became_dead_reason = .Some((reason.clone(), session.ring.last_seq))
+                }
+                if session.running {
+                    session.running = false
+                    session.pending_final_end = .Some(SessionRunEnd.failed("runtime exited: $reason", .Some("exited"), .None))
+                    saw_final = true
+                }
+                session.pending_requests.clear()
+                children_dirty = true
+            },
+            _ => {},
+        }
+
+        if !skip_fold_for_idle_child {
+            if driver_event_to_session_event(ev, rseq, now_ms) is .Some(sev) {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    let _ = eng.ingest_event(eng.identity.conn_gen, session_id, sev)
+                    session.engine = .Some(move eng)
+                }
+            }
+        }
+    }
+
+    if conn_gen > 0 && (context_dirty || children_dirty) {
+        if std.mem.take(mut session.engine) is .Some(eng) {
+            if context_dirty {
+                let ctx_json = eng.context.reading.to_json(runtime_id)
+                extra_notifies.push((
+                    conn_gen,
+                    "session.contextUpdated",
+                    broker_context_notify_json(conn_gen, host_id, session_id, ctx_json),
+                ))
+            }
+            if children_dirty && !eng.children.snapshot_views().is_empty() {
+                let ch_json = eng.children.to_persisted_json()
+                extra_notifies.push((
+                    conn_gen,
+                    "session.nativeChildrenUpdated",
+                    broker_children_notify_json(conn_gen, host_id, session_id, ch_json),
+                ))
+            }
+            session.engine = .Some(move eng)
+        }
+    }
+
+    state.sessions.insert(session_id.clone(), move session)
+
+    // Notify host of approval requests first so interactive UI can respond immediately.
+    for i in 0..approvals_to_notify.len() {
+        let (tgen, note) = approvals_to_notify[i]
+        if tgen > 0 {
+            let _ = broker_notify_conn_gen(mut state, tgen, "session.approvalRequest", note)
+        }
+    }
+
+    for i in 0..extra_notifies.len() {
+        let (tgen, method, payload) = extra_notifies[i]
+        if tgen > 0 {
+            let _ = broker_notify_conn_gen(mut state, tgen, method, payload)
+        }
+    }
+
+    // Queue `session.closed` on attached clients if the driver exited.
+    if became_dead_reason is .Some((reason, last_seq)) {
+        let fds = state.clients.keys()
+        for i in 0..fds.len() {
+            let fd = fds[i]
+            if state.clients.remove(fd) is .Some(cli) {
+                if !cli.closed && cli.attached.contains(session_id) {
+                    cli.pending_closed.push(BrokerPendingClosed {
+                        session_id: session_id.clone(),
+                        reason: reason.clone(),
+                        last_seq,
+                    })
+                }
+                state.clients.insert(fd, move cli)
+            }
+        }
+    }
+
+    // Emit `session.record_left_out` for any oversized driver events replaced in ring (Contract A.1).
+    for li in 0..left_outs.len() {
+        let (lseq, lbytes, lkind) = left_outs[li]
+        broker_broadcast_left_out(mut state, session_id, lseq, lbytes, lkind)
+    }
+
+    // Emit `session.commitBatch` if Fold has pending rows/deltas (and retry recovery on final turn_ended).
+    broker_emit_commit_batch_if_ready(mut state, session_id, saw_final)
+    broker_pump_all(mut state)
+}
+
+/// Applies an incoming `session.commitAck` from `client` with strict `connGen` fencing
+/// (Postmortem 083) and Peek-then-Ack rollback freeze (Postmortem 130).
+pub fn broker_handle_commit_ack(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    params: std.json.Cursor,
+) -> (bool, str, bool) {
+    let .Some(ack) = broker_parse_commit_ack(params) else {
+        return (false, "invalid session.commitAck params", false)
+    }
+    if ack.conn_gen != client.conn_gen {
+        return (false, "stale_owner: connGen ${ack.conn_gen} != client connGen ${client.conn_gen}", false)
+    }
+    let sid = ack.native_id.clone()
+    let .Some(session) = state.sessions.remove(sid) else {
+        return (false, "unknown session $sid", false)
+    }
+    let outcome_label = "stale_owner"
+    let accepted = false
+    let cleared_final = false
+    if std.mem.take(mut session.engine) is .Some(eng) {
+        let out = eng.apply_commit_ack(ack)
+        match out {
+            .Accepted { .. } => {
+                accepted = true
+                outcome_label = "accepted"
+                let was_final = session.in_flight_final
+                session.in_flight_final = false
+                if was_final {
+                    let still_pending = match eng.fold {
+                        .Some(f) => f.has_pending(),
+                        .None => false,
+                    }
+                    if !still_pending {
+                        session.pending_final_end = .None
+                        cleared_final = true
+                    }
+                }
+            },
+            .RejectedRollback { error, .. } => {
+                session.in_flight_final = false
+                outcome_label = "rejected_rollback: $error"
+            },
+            .StaleOwner { reason } => {
+                outcome_label = "stale_owner: $reason"
+            },
+            .BatchMismatch { expected_batch_seq, got_batch_seq } => {
+                outcome_label = "batch_mismatch: expected $expected_batch_seq got $got_batch_seq"
+            },
+        }
+        session.engine = .Some(move eng)
+    }
+    state.sessions.insert(sid.clone(), move session)
+
+    // If accepted and more rows/deltas (or turn_ended!) accumulated while this batch was in flight,
+    // immediately emit the next commit batch!
+    if accepted && !cleared_final {
+        broker_emit_commit_batch_to_client(mut state, mut client, sid, false)
+    }
+    (accepted, outcome_label, cleared_final)
+}
+
+/// Dispatches either a specific unstarted hold (`target_hold_id = .Some(id)`) or the next
+/// unstarted hold (`target_hold_id = .None`) to the real Blood ACP driver subprocess.
+/// The error carries the reason and whether the failed input was removed.
+pub fn broker_dispatch_hold(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut client: BrokerClient,
+    session_id: str,
+    target_hold_id: Option<str>,
+) -> Result<(str, str), (str, bool)> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(session) = state.sessions.remove(session_id) else {
+        return .Err(("session not found", false))
+    }
+    if session.dead || session.running || session.driver_kind == .Synthetic || broker_session_has_uncommitted_engine(session) {
+        state.sessions.insert(session_id.clone(), move session)
+        return .Err(("session is not idle", false))
+    }
+    let now_ms = host_now_ms()
+    let next_hold: Option<(str, str, str, u64)> = match std.mem.take(mut session.engine) {
+        .Some(eng) => {
+            let picked: Option<(str, str)> = match target_hold_id {
+                .Some(want_id) => match eng.unstarted_hold_text(want_id) {
+                    .Some(htxt) => .Some((want_id.clone(), htxt)),
+                    .None => .None,
+                },
+                .None => eng.next_unstarted_hold(),
+            }
+            let info: Option<(str, str, str, u64)> = match picked {
+                .Some((hid, htxt)) => {
+                    let n = eng.next_turn_seq
+                    eng.next_turn_seq += 1
+                    let tid = "turn-${eng.identity.session_id}-${eng.identity.instance_id}-${eng.identity.conn_gen}-$now_ms-$n"
+                    .Some((hid, htxt, tid, eng.identity.conn_gen))
+                },
+                .None => .None,
+            }
+            session.engine = .Some(move eng)
+            info
+        },
+        .None => .None,
+    }
+    let .Some((hold_id, hold_text, turn_id, owner_gen)) = next_hold else {
+        state.sessions.insert(session_id.clone(), move session)
+        return .Err(("hold is not waiting", false))
+    }
+    let host_id = session.host_id.clone()
+    let dkind = session.driver_kind
+    let produced_events: Vec<DriverEvent> = []
+    let dispatch_err: Option<str> = if dkind == .Acp {
+        let start_res: Result<Vec<DriverEvent>, ServerError> = match drivers.take_acp(session_id) {
+            .Some(acp) => {
+                let r = try { .Ok(acp.start_prompt(turn_id, hold_text)?) } catch { err => .Err(err) }
+                drivers.insert_acp(session_id, move acp)
+                r
+            },
+            .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+        }
+        match move start_res {
+            .Ok(evs) => {
+                produced_events = move evs
+                .None
+            },
+            .Err(err) => .Some(err.format()),
+        }
+    } else {
+        .Some("legacy OAR driver removed; use Blood ACP or external Lody adapter")
+    }
+    if dispatch_err is .Some(err_msg) {
+        let removed = false
+        if std.mem.take(mut session.engine) is .Some(eng) {
+            removed = eng.withdraw_hold(hold_id)
+            session.engine = .Some(move eng)
+        }
+        state.sessions.insert(session_id.clone(), move session)
+        let fw = std.json.Writer.with_capacity(err_msg.len() + 192)
+        fw.begin_object()
+        fw.field_u64("connGen", owner_gen)
+        fw.field_str("sessionId", host_id)
+        fw.field_str("nativeId", session_id)
+        fw.field_str("holdId", hold_id)
+        fw.field_str("error", err_msg)
+        fw.end_object()
+        let fail_note = fw.finish()
+        if !client.closed && client.conn_gen == owner_gen {
+            broker_send_notify(mut state, mut client, "session.heldFailed", fail_note)
+        } else if owner_gen > 0 {
+            let _ = broker_notify_conn_gen(mut state, owner_gen, "session.heldFailed", fail_note)
+        }
+        return .Err((err_msg, removed))
+    }
+
+    if std.mem.take(mut session.engine) is .Some(eng) {
+        let _ = eng.begin_turn(.Some(turn_id.clone()), .Some(hold_text.clone()), now_ms)
+        let _ = eng.mark_hold_started(hold_id, turn_id)
+        session.engine = .Some(move eng)
+    }
+    session.running = true
+    session.pending_final_end = .None
+    session.in_flight_final = false
+    state.sessions.insert(session_id.clone(), move session)
+
+    let hw = std.json.Writer.with_capacity(192)
+    hw.begin_object()
+    hw.field_u64("connGen", owner_gen)
+    hw.field_str("sessionId", host_id)
+    hw.field_str("nativeId", session_id)
+    hw.field_str("holdId", hold_id)
+    hw.field_str("turnId", turn_id)
+    hw.end_object()
+    let held_note = hw.finish()
+    if !client.closed && client.conn_gen == owner_gen {
+        broker_send_notify(mut state, mut client, "session.heldStarted", held_note)
+        broker_emit_commit_batch_to_client(mut state, mut client, session_id, false)
+    } else if owner_gen > 0 {
+        let _ = broker_notify_conn_gen(mut state, owner_gen, "session.heldStarted", held_note)
+        broker_emit_commit_batch_if_ready(mut state, session_id, false)
+    }
+    if !produced_events.is_empty() {
+        broker_ingest_driver_events(mut state, session_id, produced_events)
+    }
+    .Ok((hold_id, turn_id))
+}
+
+/// Automatically starts the next queued hold from `SessionEngine.holds` once the prior turn
+/// has ended and been confirmed by SQLite `commitAck(ok: true)`.
+pub fn broker_dispatch_next_hold(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut client: BrokerClient,
+    session_id: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    // A rejected prompt has no future commitAck. Advance only after removing it.
+    loop {
+        match broker_dispatch_hold(mut state, mut drivers, mut client, session_id, .None) {
+            .Err((_, removed)) if removed => continue,
+            _ => return,
+        }
+    }
+}
+
+/// Non-blockingly advances all pending ACP `session.start` handshakes and polls all live
+/// Blood ACP clients. Each ACP session owns an isolated subprocess so crashing or killing
+/// one ACP subprocess leaves all sibling ACP sessions completely unaffected.
+pub fn broker_poll_live_drivers(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    // 0. Advance every pending non-blocking ACP `session.start` handshake in parallel.
+    // Client disconnects abort & reap immediately without publishing (Postmortem 095);
+    // deadlines are strictly enforced per-open (Postmortem 168).
+    let old_pending = std.mem.replace(mut drivers.pending_acp, [])
+    for pend in move old_pending {
+        let BrokerPendingAcpOpen { meta, opening } = move pend
+        if !broker_client_is_alive(state, meta.client_fd, meta.client_id) {
+            opening.abort(mut state.driver_registry)
+            broker_cancel_pending_acp_open(mut state, meta)
+            continue
+        }
+        match opening.poll(mut state.driver_registry, 0u64) {
+            .Pending { opening: next } => {
+                drivers.pending_acp.push(BrokerPendingAcpOpen { meta, opening: move next })
+            },
+            .Ready { client: acp_cli, events: init_events } => {
+                broker_complete_pending_acp_open(mut state, mut drivers, move meta, move acp_cli, init_events)
+            },
+            .Failed { error } => {
+                broker_fail_pending_acp_open(mut state, meta, "ACP spawn failed: ${error.format()}")
+            },
+        }
+    }
+
+    // 1. Poll every live Blood Native ACP client session (unbounded concurrent sessions).
+    // Exited or dead (e.g. unattended-reaped) clients are immediately reaped and released
+    // from `DriverRegistry` so `hostId` can reopen cleanly and no child process groups leak (M-005).
+    let old_acp = std.mem.replace(mut drivers.acp, [])
+    let collected_acp: Vec<(str, Vec<DriverEvent>)> = []
+    for entry in move old_acp {
+        let BrokerLiveAcp { session_id: sid, client: cli } = move entry
+        let session_dead = match state.sessions.get_view(sid) {
+            .Some(s) => s.dead,
+            .None => true,
+        }
+        if session_dead {
+            let reason = match state.sessions.get_view(sid) {
+                .Some(s) => s.reason.clone() ?? "unattended",
+                .None => "forgotten",
+            }
+            let _ = cli.cancel_and_reap(mut state.driver_registry, reason, 150u64)
+            continue
+        }
+        let evs = cli.poll_events(0u64)
+        if !evs.is_empty() {
+            collected_acp.push((sid.clone(), move evs))
+        }
+        if cli.exited {
+            let _ = cli.cancel_and_reap(mut state.driver_registry, "exited", 50u64)
+        } else {
+            drivers.acp.push(BrokerLiveAcp { session_id: move sid, client: move cli })
+        }
+    }
+    for ci in 0..collected_acp.len() {
+        let (sid, evs) = collected_acp[ci]
+        broker_ingest_driver_events(mut state, sid, evs)
+    }
+}
+
+/// Reaps any live ACP child processes whose sessions were marked dead (e.g. by unattended
+/// timeout in `broker_maintenance_tick`) and advances `read_to` when nothing was unread
+/// before letting go so closing records never pin the daemon alive (M-005 / G37).
+pub fn broker_reap_dead_and_unattended_drivers(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reaped: u64 = 0
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        let is_dead = match state.sessions.get_view(sid) {
+            .Some(s) => s.dead,
+            .None => false,
+        }
+        if !is_dead {
+            continue
+        }
+        if drivers.take_acp(sid) is .Some(acp_cli) {
+            let reason = match state.sessions.get_view(sid) {
+                .Some(s) => s.reason.clone() ?? "unattended",
+                .None => "unattended",
+            }
+            let was_all_read = match state.sessions.get_view(sid) {
+                .Some(s) => s.read_to >= s.ring.last_seq,
+                .None => false,
+            }
+            let _ = acp_cli.cancel_and_reap(mut state.driver_registry, reason, 150u64)
+            reaped += 1
+            if was_all_read {
+                if state.sessions.remove(sid) is .Some(s) {
+                    if s.ring.last_seq > s.read_to {
+                        s.read_to = s.ring.last_seq
+                    }
+                    state.sessions.insert(sid.clone(), move s)
+                }
+            }
+        }
+    }
+    // Also reap any orphaned ACP driver whose session entry was already forgotten.
+    let old_acp = std.mem.replace(mut drivers.acp, [])
+    for entry in move old_acp {
+        let BrokerLiveAcp { session_id: sid, client: cli } = move entry
+        if state.sessions.get_view(sid).is_none() {
+            let _ = cli.cancel_and_reap(mut state.driver_registry, "forgotten", 150u64)
+            reaped += 1
+        } else {
+            drivers.acp.push(BrokerLiveAcp { session_id: move sid, client: move cli })
+        }
+    }
+    reaped
+}
+
+/// Runs 1-second broker maintenance ALWAYS (even when remote PTYs are open), immediately
+/// reaping any unattended ACP children and advancing `read_to`. Live PTYs ONLY gate
+/// daemon-level idle-exit, NEVER dead-WAL eviction or unattended session reaping (M-005 / G37).
+pub fn broker_maintenance_tick_with_drivers(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    now_ms: i64,
+    has_live_ptys: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let was_stopping = state.stopping
+    let prev_reason = state.stop_reason.clone()
+    broker_maintenance_tick(mut state, now_ms)
+    let reaped = broker_reap_dead_and_unattended_drivers(mut state, mut drivers)
+    if has_live_ptys {
+        // Live PTYs keep the daemon alive (preventing idle exit), while maintenance still ran.
+        state.idle_since_ms = .None
+        if !was_stopping && state.stopping && state.stop_reason == "idle" {
+            state.stopping = false
+            state.stop_reason = prev_reason
+        }
+    }
+    reaped
+}

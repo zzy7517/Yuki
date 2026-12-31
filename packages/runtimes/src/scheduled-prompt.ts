@@ -1,4 +1,10 @@
-import type { Event, Runtime, Session, SessionOptions } from "@botiverse/oar";
+import type {
+  ScheduledPromptRuntime,
+  ScheduledPromptSession,
+  SessionEnvOverlay,
+  SessionEvent,
+  SessionOptions,
+} from "./contracts";
 
 const DEFAULT_RUN_TIMEOUT_MS = 30 * 60_000;
 const MAX_OUTPUT_CHARS = 64 * 1024;
@@ -49,10 +55,10 @@ interface ScheduledPrompt {
   readonly prompt: string;
   readonly cwd: string;
   readonly runtimeId: string;
-  readonly runtime: Runtime | undefined;
+  readonly runtime: ScheduledPromptRuntime | undefined;
   readonly model: string | null;
   readonly thinkingLevel: string | null;
-  readonly env?: SessionOptions["env"];
+  readonly env?: SessionEnvOverlay | undefined;
   readonly runTimeoutMs: number | undefined;
   readonly activeSessions: Set<ActiveScheduleSession>;
   readonly stopped: () => boolean;
@@ -61,7 +67,7 @@ interface ScheduledPrompt {
 
 // A timeout, shutdown and finally can all reach the same native session.
 function cleanupFor(
-  session: Session,
+  session: ScheduledPromptSession,
 ): Pick<ActiveScheduleSession, "abort" | "dispose"> {
   let aborting: Promise<void> | null = null;
   let disposing: Promise<void> | null = null;
@@ -95,7 +101,7 @@ function cleanupFor(
 }
 
 async function send(
-  session: Session,
+  session: ScheduledPromptSession,
   prompt: string,
   finish: (error: string) => void,
 ): Promise<void> {
@@ -132,7 +138,7 @@ export async function runScheduledPrompt(
     };
   }
 
-  let session: Session | null = null;
+  let session: ScheduledPromptSession | null = null;
   let off: (() => void) | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   let activeEntry: ActiveScheduleSession | null = null;
@@ -219,7 +225,7 @@ export async function runScheduledPrompt(
       timeoutTimer.unref();
     }
 
-    off = session.events((event: Event) => {
+    off = session.events((event: SessionEvent) => {
       if (event.sessionId !== rootId || event.agentPath.length > 0) {
         return;
       }

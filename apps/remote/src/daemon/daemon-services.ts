@@ -79,8 +79,6 @@ export async function daemonServices(
     warn: (message) => {
       log("deps", message);
     },
-    oar: await import("@botiverse/oar"),
-    kernel: await import("@botiverse/oar/kernel"),
   });
 
   const library = machineLibrary(

@@ -1,0 +1,1759 @@
+namespace yuki_server
+
+// ============================================================================
+// D06: RuntimeProfiles (`runtimeProfiles.*` — 3/3 P0 Canonical Ops + `runtimeProfiles` State Target)
+//
+// Owns SQLite `runtime_profile` (migration 0076) and `<dataDir>/agent-profiles/<runtime>/<id>`
+// (`0700` isolated credential directories, symlink-rejecting).
+// Strictly aligned with `packages/client-contracts/src/runtime-profiles.ts`.
+// ============================================================================
+
+pub const RUNTIME_PROFILE_MAX_LABEL_LEN: u64 = 64
+
+/// Persisted `runtime_profile` row.
+pub struct RuntimeProfileRow {
+    pub id: str
+    pub machine_id: str
+    pub runtime: str
+    pub label: str
+    pub shared_host_assets: bool
+    pub deleting_at: Option<i64>
+    pub cleanup_status: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+    pub deleted_at: Option<i64>
+}
+
+pub fn domain_runtime_profiles_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(3)
+    ops.push(HostWireOpDesc {
+        name: "runtimeProfiles.create",
+        target: "runtimeProfiles",
+        action: "create",
+        description: "Create an isolated per-account runtime profile with a 0700 credential directory",
+    })
+    ops.push(HostWireOpDesc {
+        name: "runtimeProfiles.update",
+        target: "runtimeProfiles",
+        action: "update",
+        description: "Update an isolated runtime profile label or shared host assets setting",
+    })
+    ops.push(HostWireOpDesc {
+        name: "runtimeProfiles.delete",
+        target: "runtimeProfiles",
+        action: "delete",
+        description: "Delete an unused isolated runtime profile and clean up its credential directory",
+    })
+    ops
+}
+
+priv fn rp_is_isolated_runtime(runtime: str) -> bool {
+    runtime == "claude" || runtime == "codex" || runtime == "grok"
+}
+
+priv fn rp_is_restricted_runtime(runtime: str) -> bool {
+    runtime == "antigravity" || runtime == "kimi"
+}
+
+priv fn rp_new_id(mut rt: HostRuntimeState, now_ms: i64) -> str needs { std.sys.Random } {
+    host_random_id("prof-", 8u64) ?? "prof-$now_ms-${rt.subs.data_dir.len()}"
+}
+
+priv fn rp_read_row(stmt: SqliteStmt) -> RuntimeProfileRow needs { SqliteFfi } fails { ServerError } {
+    RuntimeProfileRow {
+        id: stmt.column_text(0)?,
+        machine_id: stmt.column_text(1)?,
+        runtime: stmt.column_text(2)?,
+        label: stmt.column_text(3)?,
+        shared_host_assets: stmt.column_bool(4),
+        deleting_at: stmt.column_i64_opt(5)?,
+        cleanup_status: stmt.column_text_opt(6)?,
+        created_at: stmt.column_i64(7),
+        updated_at: stmt.column_i64(8),
+        deleted_at: stmt.column_i64_opt(9)?,
+    }
+}
+
+priv fn rp_get_living(db: SqliteDb, profile_id: str) -> Option<RuntimeProfileRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, machine_id, runtime, label, shared_host_assets, deleting_at, cleanup_status, created_at, updated_at, deleted_at
+         FROM runtime_profile WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, profile_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(rp_read_row(stmt)?),
+    }
+}
+
+priv fn rp_is_deleted(db: SqliteDb, profile_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exists_1(db, "SELECT 1 FROM runtime_profile WHERE id = ?1 AND deleted_at IS NOT NULL LIMIT 1;", profile_id)?
+}
+
+/// Verifies `profile_id` exists, is active, and belongs to `(machine_id, runtime)`.
+pub fn domain_runtime_profiles_require_for(
+    db: SqliteDb,
+    profile_id: str,
+    machine_id: str,
+    runtime: str,
+) -> Result<RuntimeProfileRow, HostApiCallResult> needs { SqliteFfi } fails { ServerError } {
+    match rp_get_living(db, profile_id)? {
+        .Some(row) => {
+            if row.deleting_at.is_some() {
+                return .Err(.Err {
+                    message: "This isolated account is being removed or waiting for credential cleanup retry.",
+                    problem_code: .Some("profile_deleting"),
+                })
+            }
+            if row.machine_id != machine_id || row.runtime != runtime {
+                return .Err(.Err {
+                    message: "Selected account profile does not belong to this machine and runtime.",
+                    problem_code: .Some("profile_mismatch"),
+                })
+            }
+            .Ok(row)
+        },
+        .None => {
+            if rp_is_deleted(db, profile_id)? {
+                .Err(.Err {
+                    message: "This isolated account was removed. Choose another account or runtime configuration before continuing.",
+                    problem_code: .Some("profile_removed"),
+                })
+            } else {
+                .Err(.Err {
+                    message: "No account profile $profile_id",
+                    problem_code: .Some("unknown_profile"),
+                })
+            }
+        },
+    }
+}
+
+/// Computes `<dataDir>/agent-profiles/<runtime>/<profileId>`.
+pub fn domain_runtime_profiles_dir(data_dir: str, runtime: str, profile_id: str) -> str {
+    let root = std.path.join(data_dir, "agent-profiles")
+    let rt_dir = std.path.join(root, runtime)
+    std.path.join(rt_dir, profile_id)
+}
+
+priv fn rp_env_key_for_runtime(runtime: str) -> Option<str> {
+    if runtime == "codex" { return .Some("CODEX_HOME") }
+    if runtime == "claude" { return .Some("CLAUDE_CONFIG_DIR") }
+    if runtime == "grok" { return .Some("GROK_HOME") }
+    .None
+}
+
+// Both quota probes and prompt turns must use the selected account or refuse to launch.
+// Verify only profile-relative components below `data_dir` via `lstat` so macOS `/var -> /private/var`
+// or a symlinked parent above `data_dir` still works while symlinks inside `agent-profiles/` fail closed.
+priv fn rp_adapter_env(data_dir: str, runtime: str, id: str) -> Option<Vec<str>>
+    needs { std.sys.Env, std.sys.Fs } {
+    let .Some(key) = rp_env_key_for_runtime(runtime) else { return .None }
+    if !domain_attachments_valid_id(id) { return .None }
+    if !(rp_verify_local_storage_nofollow(data_dir, runtime, id) is .Ok(true)) { return .None }
+    let prof_dir = domain_runtime_profiles_dir(data_dir, runtime, id)
+    let home = std.path.join(prof_dir, "home")
+    let cache = std.path.join(prof_dir, "cache")
+    if (try rp_ensure_private_0700(cache)) is .Err(_) { return .None }
+    if !(rp_verify_dir_nofollow_0700(cache) is .Ok(true)) { return .None }
+    let env: Vec<str> = [
+        "$key=$home",
+        "XDG_CONFIG_HOME=$home",
+        "XDG_CACHE_HOME=$cache",
+        "YUKI_PROFILE_ID=$id",
+    ]
+    for name in ["HOME", "PATH", "LANG", "TMPDIR", "CODEX_PATH", "CLAUDE_CODE_EXECUTABLE"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
+    }
+    .Some(env)
+}
+
+/// Builds a strictly isolated execution environment for `testConnection` / `queryQuota` / CLI probes,
+/// binding credentials (`home/`) and caches (`cache/`) exclusively to the selected account and
+/// pointing vendor CLI override variables at `resolved_bin` when provided.
+pub fn domain_runtime_profiles_exec_env(
+    data_dir: str,
+    runtime: str,
+    profile_id_opt: Option<str>,
+    resolved_bin_opt: Option<str>,
+) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let env: Vec<str> = match profile_id_opt {
+        .Some(id) => {
+            let .Some(key) = rp_env_key_for_runtime(runtime) else { return .None }
+            if !domain_attachments_valid_id(id) { return .None }
+            if !(rp_verify_local_storage_nofollow(data_dir, runtime, id) is .Ok(true)) { return .None }
+            let prof_dir = domain_runtime_profiles_dir(data_dir, runtime, id)
+            let home = std.path.join(prof_dir, "home")
+            let cache = std.path.join(prof_dir, "cache")
+            if (try rp_ensure_private_0700(cache)) is .Err(_) { return .None }
+            if !(rp_verify_dir_nofollow_0700(cache) is .Ok(true)) { return .None }
+            let out: Vec<str> = [
+                "$key=$home",
+                "XDG_CONFIG_HOME=$home",
+                "XDG_CACHE_HOME=$cache",
+                "YUKI_PROFILE_ID=$id",
+            ]
+            for name in ["HOME", "PATH", "LANG", "TMPDIR"] {
+                if std.sys.Env.var(name) is .Some(v) { out.push("$name=$v") }
+            }
+            out
+        },
+        .None => {
+            let base = domain_upgrade_sanitized_child_env()
+            let out: Vec<str> = Vec.with_capacity(base.len() + 2)
+            for i in 0..base.len() {
+                let entry = base[i]
+                if entry.starts_with("YUKI_PROFILE_ID=")
+                    || entry.starts_with("CODEX_PATH=")
+                    || entry.starts_with("CLAUDE_CODE_EXECUTABLE=")
+                {
+                    continue
+                }
+                out.push(entry.clone())
+            }
+            out
+        },
+    }
+    if resolved_bin_opt is .Some(bin) && !bin.is_empty() {
+        if runtime == "codex" {
+            env.push("CODEX_PATH=$bin")
+        } else if runtime == "claude" {
+            env.push("CLAUDE_CODE_EXECUTABLE=$bin")
+        }
+    }
+    .Some(env)
+}
+
+pub fn rp_ensure_private_0700(path: str) needs { std.sys.Fs } fails { ServerError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind == .Symlink || st.kind != .Dir {
+                fail ServerError.InvalidArg {
+                    detail: "profile storage path must be a real directory (no symlinks): $path",
+                }
+            }
+            if (st.mode & 63u16) != 0u16 {
+                fail ServerError.InvalidArg {
+                    detail: "profile directory must be private (0700): $path",
+                }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            try {
+                std.sys.Fs.create_dir_mode(path, HOST_DIR_MODE)?
+            } catch {
+                err => fail io_err("runtime_profiles.create_dir_mode", err),
+            }
+        },
+        .Err(err) => fail io_err("runtime_profiles.lstat", err),
+    }
+}
+
+pub fn rp_prepare_local_dir(data_dir: str, runtime: str, profile_id: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    if data_dir.is_empty() {
+        fail ServerError.InvalidArg { detail: "host dataDir is empty" }
+    }
+    let base = std.path.join(data_dir, "agent-profiles")
+    rp_ensure_private_0700(base)?
+    let rt_dir = std.path.join(base, runtime)
+    rp_ensure_private_0700(rt_dir)?
+    let prof_dir = domain_runtime_profiles_dir(data_dir, runtime, profile_id)
+    rp_ensure_private_0700(prof_dir)?
+    let home_dir = std.path.join(prof_dir, "home")
+    rp_ensure_private_0700(home_dir)?
+    let cache_dir = std.path.join(prof_dir, "cache")
+    rp_ensure_private_0700(cache_dir)?
+    prof_dir
+}
+
+priv fn rp_verify_dir_nofollow_0700(path: str) -> Result<bool, ()> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(false),
+        .Ok(st) => {
+            if st.kind != .Dir || (st.mode & 63u16) != 0u16 {
+                return .Err(())
+            }
+            .Ok(true)
+        },
+        .Err(_) => .Err(()),
+    }
+}
+
+priv fn rp_remove_local_dir(data_dir: str, runtime: str, profile_id: str) -> bool needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return true
+    }
+    let base = std.path.join(data_dir, "agent-profiles")
+    match rp_verify_dir_nofollow_0700(base) {
+        .Ok(false) => return true,
+        .Ok(true) => (),
+        .Err(_) => return false,
+    }
+    let rt_dir = std.path.join(base, runtime)
+    match rp_verify_dir_nofollow_0700(rt_dir) {
+        .Ok(false) => return true,
+        .Ok(true) => (),
+        .Err(_) => return false,
+    }
+    let prof_dir = std.path.join(rt_dir, profile_id)
+    match rp_verify_dir_nofollow_0700(prof_dir) {
+        .Ok(false) => return true,
+        .Ok(true) => (),
+        .Err(_) => return false,
+    }
+    (try std.sys.Fs.remove_tree(prof_dir)) is .Ok(_)
+}
+
+priv fn rp_encode_view(r: RuntimeProfileRow) -> str {
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("machineId", r.machine_id)
+    w.field_str("runtime", r.runtime)
+    w.field_str("label", r.label)
+    w.field_bool("sharedHostAssets", r.shared_host_assets)
+    if r.deleting_at.is_some() {
+        let state = match r.cleanup_status {
+            .Some(s) if s == "failed" || s == "unverified" => s.clone(),
+            _ => "deleting",
+        }
+        w.field_str("cleanupState", state)
+    }
+    w.field_i64("createdAt", r.created_at)
+    w.field_i64("updatedAt", r.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn rp_list_rows(db: SqliteDb, include_deleting: bool) -> Vec<RuntimeProfileRow> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<RuntimeProfileRow> = []
+    let sql = if include_deleting {
+        "SELECT id, machine_id, runtime, label, shared_host_assets, deleting_at, cleanup_status, created_at, updated_at, deleted_at
+         FROM runtime_profile WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC;"
+    } else {
+        "SELECT id, machine_id, runtime, label, shared_host_assets, deleting_at, cleanup_status, created_at, updated_at, deleted_at
+         FROM runtime_profile WHERE deleted_at IS NULL AND deleting_at IS NULL ORDER BY created_at ASC, id ASC;"
+    }
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        out.push(rp_read_row(stmt)?)
+    }
+    out
+}
+
+priv struct RpLabelQuery {
+    machine_id: str
+    runtime: str
+    label: str
+    exclude_id: str
+}
+
+priv fn rp_label_taken(
+    db: SqliteDb,
+    q: RpLabelQuery,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT 1 FROM runtime_profile
+         WHERE machine_id = ?1 AND runtime = ?2 AND lower(label) = lower(?3)
+           AND id <> ?4 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, q.machine_id)?
+    stmt.bind_text(2, q.runtime)?
+    stmt.bind_text(3, q.label)?
+    stmt.bind_text(4, q.exclude_id)?
+    stmt.step()? is .Row
+}
+
+priv fn rp_validate_label(
+    db: SqliteDb,
+    q: RpLabelQuery,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi } fails { ServerError } {
+    let label = q.label.trim()
+    if label.is_empty() {
+        return .Err(.Err {
+            message: "Account name cannot be empty.",
+            problem_code: .Some("label_required"),
+        })
+    }
+    if label.len() > RUNTIME_PROFILE_MAX_LABEL_LEN {
+        return .Err(.Err {
+            message: "Account name must be at most 64 characters.",
+            problem_code: .Some("label_long"),
+        })
+    }
+    if host_str_has_nul(label) {
+        return .Err(.Err {
+            message: "Account name contains invalid characters.",
+            problem_code: .Some("invalid_label"),
+        })
+    }
+    let taken = rp_label_taken(
+        db,
+        RpLabelQuery {
+            machine_id: q.machine_id.clone(),
+            runtime: q.runtime.clone(),
+            label: label.clone(),
+            exclude_id: q.exclude_id.clone(),
+        },
+    )?
+    if taken {
+        return .Err(.Err {
+            message: "An account named \"$label\" already exists for ${q.runtime} on this machine.",
+            problem_code: .Some("profile_label_taken"),
+        })
+    }
+    .Ok(label)
+}
+
+priv fn rp_runtime_binding_ids(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<str> = []
+    let .Some(row) = host_db_get_setting(db, "runtime.bindings")? else { return out }
+    let bytes = host_str_bytes(if row.value.is_empty() { "{}" } else { row.value })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(doc) = doc_opt else { return out }
+    let arr = doc
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        if (try item.as_str()) is .Ok(s) && !s.is_empty() {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+priv fn rp_profile_has_active_work(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    profile_id: str,
+    bound_agent_ids: Vec<str>,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    for i in 0..bound_agent_ids.len() {
+        let aid = bound_agent_ids[i]
+        if host_api_has_active_turn_for_agent(rt, aid) || host_api_has_pending_commit_for_agent(rt, aid) {
+            return true
+        }
+    }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM task_run r
+             JOIN task t ON t.id = r.task_id
+             JOIN agent a ON a.id = COALESCE(r.agent_id, t.assignee_agent, t.created_by_agent)
+             WHERE a.profile_id = ?1 AND r.status IN ('queued', 'starting', 'running') LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, profile_id)?
+        if s.step()? is .Row { return true }
+    }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM schedule_run r
+             JOIN agent a ON a.id = r.agent_id
+             WHERE a.profile_id = ?1 AND r.status = 'running' LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, profile_id)?
+        if s.step()? is .Row { return true }
+    }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM message m
+             JOIN agent a ON a.id = m.agent_id
+             WHERE a.profile_id = ?1 AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping') LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, profile_id)?
+        if s.step()? is .Row { return true }
+    }
+    false
+}
+
+priv fn rp_handle_create(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
+        .Ok(.Some(v)) => v.trim(),
+        .Ok(.None) => return .Err { message: "runtimeProfiles.create requires runtime", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if rp_is_restricted_runtime(runtime) {
+        return .Err {
+            message: "$runtime is excluded from isolated multi-account profiles per vendor Terms of Service.",
+            problem_code: .Some("runtime_profile_restricted"),
+        }
+    }
+    if !rp_is_isolated_runtime(runtime) {
+        return .Err {
+            message: "$runtime does not support isolated account profiles.",
+            problem_code: .Some("runtime_profile_unsupported"),
+        }
+    }
+    let label_raw = match host_json_opt_str_checked(doc, "label") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let (machine_id, is_primary) = match rp_resolve_machine_arg(db, rt, doc) {
+        .Ok(pair) => pair,
+        .Err(e) => return e,
+    }
+    let shared_host_assets = match host_json_opt_bool_checked(doc, "sharedHostAssets") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let label = match try rp_validate_label(
+        db,
+        RpLabelQuery {
+            machine_id: machine_id.clone(),
+            runtime: runtime.clone(),
+            label: label_raw,
+            exclude_id: "",
+        },
+    ) {
+        .Ok(.Ok(v)) => v,
+        .Ok(.Err(e)) => return e,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let id = rp_new_id(mut rt, now_ms)
+    if is_primary {
+        if (try rp_prepare_local_dir(rt.subs.data_dir, runtime, id)) is .Err(err) {
+            return .Err {
+                message: err.format(),
+                problem_code: .Some("profile_storage_error"),
+            }
+        }
+        if shared_host_assets {
+            if (try rp_sync_shared_host_assets(rt.subs.data_dir, runtime, id, true, .None)) is .Err(err) {
+                let _ = rp_remove_local_dir(rt.subs.data_dir, runtime, id)
+                return .Err {
+                    message: err.format(),
+                    problem_code: .Some("profile_storage_error"),
+                }
+            }
+        }
+    } else {
+        if rp_remote_profile_prepare(db, rt, machine_id, runtime, id, shared_host_assets, true) is .Err(e) {
+            return e
+        }
+    }
+
+    let insert_res = try {
+        db.with_transaction() {
+            let stmt = db.prepare(
+                "INSERT INTO runtime_profile (id, machine_id, runtime, label, shared_host_assets, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, id)?
+            stmt.bind_text(2, machine_id)?
+            stmt.bind_text(3, runtime)?
+            stmt.bind_text(4, label)?
+            stmt.bind_i64(5, if shared_host_assets { 1 } else { 0 })?
+            stmt.bind_i64(6, now_ms)?
+            stmt.bind_i64(7, now_ms)?
+            let _ = stmt.step()?
+        }?
+    }
+    if insert_res is .Err(err) {
+        if is_primary {
+            let _ = rp_remove_local_dir(rt.subs.data_dir, runtime, id)
+        } else {
+            let _ = rp_remote_profile_remove(db, rt, machine_id, runtime, id, true)
+        }
+        return .Err {
+            message: err.format(),
+            problem_code: .Some("db_error"),
+        }
+    }
+
+    let row = match try rp_get_living(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "created profile disappeared", problem_code: .Some("db_error") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = rp_encode_view(row)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "runtimeProfiles",
+            name: "runtimeProfile:created",
+            data_json: view_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    if da_is_subscription_source(runtime) {
+        evs.push(HostWireOutboundEvent {
+            target: "subscription",
+            name: "runtimeProfile:created",
+            data_json: view_json.clone(),
+            at_ms: now_ms,
+        })
+    }
+    .Ok { result_json: "{\"profile\":$view_json}", events: move evs }
+}
+
+priv fn rp_handle_update(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let profile_id = match host_json_opt_str_checked(doc, "profileId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
+        .Ok(_) => return .Err { message: "runtimeProfiles.update requires profileId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let label_opt = match host_json_opt_str_checked(doc, "label") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let shared_opt = match host_json_opt_bool_checked(doc, "sharedHostAssets") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let current = match try rp_get_living(db, profile_id) {
+        .Ok(.Some(r)) => {
+            if r.deleting_at.is_some() {
+                return .Err {
+                    message: "This isolated account is being removed or waiting for credential cleanup retry.",
+                    problem_code: .Some("profile_deleting"),
+                }
+            }
+            r
+        },
+        .Ok(.None) => {
+            let was_deleted = match try rp_is_deleted(db, profile_id) { .Ok(v) => v, .Err(_) => false }
+            return if was_deleted {
+                .Err {
+                    message: "This isolated account was removed.",
+                    problem_code: .Some("profile_removed"),
+                }
+            } else {
+                .Err {
+                    message: "No account profile $profile_id",
+                    problem_code: .Some("unknown_profile"),
+                }
+            }
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let next_label = match label_opt {
+        .Some(raw) => match try rp_validate_label(
+            db,
+            RpLabelQuery {
+                machine_id: current.machine_id.clone(),
+                runtime: current.runtime.clone(),
+                label: raw.clone(),
+                exclude_id: current.id.clone(),
+            },
+        ) {
+            .Ok(.Ok(v)) => v,
+            .Ok(.Err(e)) => return e,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        },
+        .None => current.label.clone(),
+    }
+    let next_shared = shared_opt ?? current.shared_host_assets
+    let is_primary = match try host_sql_is_primary_machine(db, current.machine_id) {
+        .Ok(b) => b,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    if next_shared != current.shared_host_assets {
+        if is_primary {
+            if (try rp_prepare_local_dir(rt.subs.data_dir, current.runtime, current.id)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("profile_storage_error") }
+            }
+            if (try rp_sync_shared_host_assets(rt.subs.data_dir, current.runtime, current.id, next_shared, .None)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("profile_storage_error") }
+            }
+        } else {
+            if rp_remote_profile_prepare(db, rt, current.machine_id, current.runtime, current.id, next_shared, false) is .Err(e) {
+                return e
+            }
+        }
+    }
+
+    let upd_res = try {
+        db.with_transaction() {
+            let stmt = db.prepare(
+                "UPDATE runtime_profile
+                 SET label = ?1, shared_host_assets = ?2, updated_at = ?3
+                 WHERE id = ?4 AND deleted_at IS NULL AND deleting_at IS NULL;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, next_label)?
+            stmt.bind_i64(2, if next_shared { 1 } else { 0 })?
+            stmt.bind_i64(3, now_ms)?
+            stmt.bind_text(4, current.id)?
+            let _ = stmt.step()?
+        }?
+    }
+    if upd_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    if shared_opt.is_some() && !is_primary {
+        rp_sync_remote_schedules_quiet(db, rt, current.machine_id)
+    }
+
+    let updated = match try rp_get_living(db, current.id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "No account profile $profile_id", problem_code: .Some("unknown_profile") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = rp_encode_view(updated)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "runtimeProfiles",
+            name: "runtimeProfile:updated",
+            data_json: view_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    if label_opt.is_some() {
+        evs.push(HostWireOutboundEvent {
+            target: "agents",
+            name: "runtimeProfile:updated",
+            data_json: view_json.clone(),
+            at_ms: now_ms,
+        })
+    }
+    if da_is_subscription_source(current.runtime) {
+        evs.push(HostWireOutboundEvent {
+            target: "subscription",
+            name: "runtimeProfile:updated",
+            data_json: view_json.clone(),
+            at_ms: now_ms,
+        })
+    }
+    .Ok { result_json: "{\"profile\":$view_json}", events: move evs }
+}
+
+priv fn rp_delete_precheck_tx(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    profile_id: str,
+    now_ms: i64,
+) -> Result<Vec<str>, HostApiCallResult> needs { SqliteFfi } fails { ServerError } {
+    let bindings = rp_runtime_binding_ids(db)?
+    let bound_ids: Vec<str> = []
+    let named_names: Vec<str> = []
+    {
+        let stmt = db.prepare(
+            "SELECT id, name FROM agent WHERE profile_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, profile_id)?
+        while stmt.step()? is .Row {
+            let aid = stmt.column_text(0)?
+            let aname = stmt.column_text(1)?
+            bound_ids.push(aid.clone())
+            if !host_vec_contains_str(bindings, aid) {
+                named_names.push(aname)
+            }
+        }
+    }
+    if !named_names.is_empty() {
+        let names = std.bytes.Bytes.new()
+        for i in 0..named_names.len() {
+            if i > 0 { names.push_str(", ") }
+            names.push_str(named_names[i])
+        }
+        let joined = names.into_str_lossy()
+        return .Err(.Err {
+            message: "This account is used by $joined. Switch or delete those agents first.",
+            problem_code: .Some("profile_in_use"),
+        })
+    }
+    if !bound_ids.is_empty() {
+        let def_agent = host_db_get_default_agent(db)?
+        if def_agent is .Some(did) && host_vec_contains_str(bound_ids, did) {
+            return .Err(.Err {
+                message: "This account is used by default agent. Switch those settings first.",
+                problem_code: .Some("profile_in_use"),
+            })
+        }
+        for i in 0..bound_ids.len() {
+            if da_is_global_leader_agent(db, bound_ids[i])? {
+                return .Err(.Err {
+                    message: "This account is used by the global Leader. Switch the global Leader configuration first.",
+                    problem_code: .Some("profile_in_use"),
+                })
+            }
+        }
+        for i in 0..bound_ids.len() {
+            if da_setting_references_agent(db, "conversation.naming", bound_ids[i])?
+                || da_setting_references_agent(db, "chat.naming", bound_ids[i])?
+            {
+                return .Err(.Err {
+                    message: "This account is used by chat naming. Switch those settings first.",
+                    problem_code: .Some("profile_in_use"),
+                })
+            }
+            if da_setting_references_agent(db, "leader.memory", bound_ids[i])?
+                || da_setting_references_agent(db, "memory", bound_ids[i])?
+            {
+                return .Err(.Err {
+                    message: "This account is used by memory. Switch those settings first.",
+                    problem_code: .Some("profile_in_use"),
+                })
+            }
+        }
+        for i in 0..bound_ids.len() {
+            let s = db.prepare(
+                "SELECT 1 FROM project_machine_config WHERE default_agent_id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, bound_ids[i])?
+            if s.step()? is .Row {
+                return .Err(.Err {
+                    message: "This account is used by project defaults. Switch those settings first.",
+                    problem_code: .Some("profile_in_use"),
+                })
+            }
+        }
+    }
+    if rp_profile_has_active_work(db, rt, profile_id, bound_ids)? {
+        return .Err(.Err {
+            message: "This account has active sessions or tasks running. Stop them first.",
+            problem_code: .Some("profile_in_use"),
+        })
+    }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM schedule sc JOIN agent a ON a.id = sc.agent_id
+             WHERE a.profile_id = ?1 AND sc.status = 'active' LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, profile_id)?
+        if s.step()? is .Row {
+            return .Err(.Err {
+                message: "This account is bound to an active schedule. Pause or delete it first.",
+                problem_code: .Some("profile_in_use"),
+            })
+        }
+    }
+    let upd = db.prepare(
+        "UPDATE runtime_profile SET deleting_at = COALESCE(deleting_at, ?1), updated_at = ?1
+         WHERE id = ?2 AND deleted_at IS NULL;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_i64(1, now_ms)?
+    upd.bind_text(2, profile_id)?
+    let _ = upd.step()?
+    .Ok(bound_ids)
+}
+
+pub fn rp_verify_local_storage_nofollow(data_dir: str, runtime: str, profile_id: str) -> Result<bool, ()> needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return .Ok(false)
+    }
+    let base = std.path.join(data_dir, "agent-profiles")
+    match rp_verify_dir_nofollow_0700(base) {
+        .Ok(false) => return .Ok(false),
+        .Ok(true) => (),
+        .Err(_) => return .Err(()),
+    }
+    let rt_dir = std.path.join(base, runtime)
+    match rp_verify_dir_nofollow_0700(rt_dir) {
+        .Ok(false) => return .Ok(false),
+        .Ok(true) => (),
+        .Err(_) => return .Err(()),
+    }
+    let prof_dir = std.path.join(rt_dir, profile_id)
+    match rp_verify_dir_nofollow_0700(prof_dir) {
+        .Ok(false) => return .Ok(false),
+        .Ok(true) => (),
+        .Err(_) => return .Err(()),
+    }
+    let home_dir = std.path.join(prof_dir, "home")
+    match rp_verify_dir_nofollow_0700(home_dir) {
+        .Ok(true) => .Ok(true),
+        .Ok(false) => .Ok(false),
+        .Err(_) => .Err(()),
+    }
+}
+
+priv fn rp_handle_delete(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let profile_id = match host_json_opt_str_checked(doc, "profileId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
+        .Ok(_) => return .Err { message: "runtimeProfiles.delete requires profileId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let force = match host_json_opt_bool_checked(doc, "force") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let record = match try rp_get_living(db, profile_id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => {
+            let was_deleted = match try rp_is_deleted(db, profile_id) { .Ok(v) => v, .Err(_) => false }
+            return if was_deleted {
+                .Err {
+                    message: "This isolated account was removed.",
+                    problem_code: .Some("profile_removed"),
+                }
+            } else {
+                .Err {
+                    message: "No account profile $profile_id",
+                    problem_code: .Some("unknown_profile"),
+                }
+            }
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let is_primary = match try host_sql_is_primary_machine(db, record.machine_id) {
+        .Ok(b) => b,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !is_primary {
+        if da_check_machine_online(db, rt, record.machine_id) is .Err(e) {
+            return e
+        }
+        if rp_check_remote_schedule_guard(db, rt, record) is .Err(e) {
+            return e
+        }
+    }
+
+    let precheck: Result<Vec<str>, HostApiCallResult> = match (try db.with_transaction() {
+        rp_delete_precheck_tx(db, rt, profile_id, now_ms)?
+    }) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let bound_ids = match precheck {
+        .Ok(ids) => ids,
+        .Err(reply) => return reply,
+    }
+
+    for i in 0..bound_ids.len() {
+        let _ = host_api_reap_sessions_for_agent(mut rt, bound_ids[i], "profile_deleted")
+    }
+
+    let credentials_cleared = false
+    let cleanup_status = "unverified"
+    if is_primary {
+        // Cancel any active interactive login tickets for this profile before running native logout.
+        let _ = da_cancel_profile_admin_tickets(rt.subs.data_dir, record.runtime, record.id)
+        let logout_status = rp_run_native_logout(db, rt, record, now_ms)
+        credentials_cleared = logout_status == "cleared"
+        cleanup_status = logout_status.clone()
+        if credentials_cleared || force {
+            let removed_dir = rp_remove_local_dir(rt.subs.data_dir, record.runtime, record.id)
+            if !removed_dir {
+                credentials_cleared = false
+                cleanup_status = "failed"
+            }
+        }
+    } else {
+        match rp_remote_profile_remove(db, rt, record.machine_id, record.runtime, record.id, force) {
+            .Ok((cleared, st)) => {
+                credentials_cleared = cleared
+                cleanup_status = st
+            },
+            .Err(e) => return e,
+        }
+    }
+
+    let finalize_res = try {
+        db.with_transaction() {
+            if credentials_cleared || force {
+                let stmt = db.prepare(
+                    "UPDATE runtime_profile
+                     SET deleted_at = ?1, deleting_at = NULL, cleanup_status = ?2, updated_at = ?1
+                     WHERE id = ?3 AND deleted_at IS NULL;",
+                )?
+                defer stmt.finalize_quiet()
+                stmt.bind_i64(1, now_ms)?
+                stmt.bind_text(2, cleanup_status)?
+                stmt.bind_text(3, record.id)?
+                let _ = stmt.step()?
+            } else {
+                let stmt = db.prepare(
+                    "UPDATE runtime_profile
+                     SET cleanup_status = ?1, updated_at = ?2
+                     WHERE id = ?3 AND deleted_at IS NULL;",
+                )?
+                defer stmt.finalize_quiet()
+                stmt.bind_text(1, cleanup_status)?
+                stmt.bind_i64(2, now_ms)?
+                stmt.bind_text(3, record.id)?
+                let _ = stmt.step()?
+            }
+        }?
+    }
+    if finalize_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    if (try mcli_get_selected_profile(db, record.machine_id, record.runtime)) is .Ok(.Some(sel)) && sel == record.id {
+        match try mcli_set_selected_profile(db, record.machine_id, record.runtime, .None, now_ms) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    da_invalidate_subscription_cache(db, record.machine_id, record.runtime, .Some(record.id.clone()), now_ms)
+    if !is_primary {
+        rp_sync_remote_schedules_quiet(db, rt, record.machine_id)
+    }
+
+    let w = std.json.Writer.with_capacity(144)
+    w.begin_object()
+    w.field_str("profileId", record.id)
+    w.field_bool("credentialsCleared", credentials_cleared)
+    w.field_str("cleanupStatus", cleanup_status)
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "runtimeProfiles",
+            name: "runtimeProfile:deleted",
+            data_json: json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    if da_is_subscription_source(record.runtime) {
+        evs.push(HostWireOutboundEvent {
+            target: "subscription",
+            name: "subscription:invalidated",
+            data_json: json.clone(),
+            at_ms: now_ms,
+        })
+    }
+    .Ok { result_json: json, events: move evs }
+}
+
+// ============================================================================
+// W13-01 Managed CLI & Account-Scoped Operations (`managed_cli.blood` callers)
+// ============================================================================
+
+priv fn rp_runtime_arg(doc: std.json.Cursor, op_name: str) -> Result<str, HostApiCallResult> {
+    match host_json_opt_str_checked(doc, "runtime") {
+        .Ok(.Some(r)) if !r.trim().is_empty() => .Ok(r.trim()),
+        .Ok(_) => .Err(.Err { message: "$op_name requires runtime", problem_code: .Some("invalid_args") }),
+        .Err(m) => .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+}
+
+priv fn rp_handle_configure_runtime(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let (machine_id, _) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.configureRuntime") { .Ok(v) => v, .Err(e) => return e }
+    let cfg = match try mcli_load_config(db, machine_id, runtime) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    match host_json_opt_nullable_str(doc, "explicitCliPath") {
+        .Ok(.Some(.Some(p))) => { cfg.explicit_cli_path = .Some(p) },
+        .Ok(.Some(.None)) => { cfg.explicit_cli_path = .None },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match host_json_opt_bool_checked(doc, "reuseLocalCli") {
+        .Ok(.Some(b)) => { cfg.reuse_local_cli = b },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    match host_json_opt_bool_checked(doc, "autoInstall") {
+        .Ok(.Some(b)) => { cfg.auto_install = b },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    match host_json_opt_nullable_str(doc, "pinnedVersion") {
+        .Ok(.Some(.Some(v))) => { cfg.pinned_version = .Some(v) },
+        .Ok(.Some(.None)) => { cfg.pinned_version = .None },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match host_json_opt_nullable_str(doc, "customAcpCommand") {
+        .Ok(.Some(.Some(c))) => { cfg.custom_acp_command = .Some(c) },
+        .Ok(.Some(.None)) => { cfg.custom_acp_command = .None },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if acp_json_opt_field(doc, "customAcpArgs") is .Some(arr_field) {
+        let kind = acp_json_kind_or_null(arr_field)
+        if kind == .Null {
+            cfg.custom_acp_args = []
+        } else if kind == .Array {
+            let args: Vec<str> = []
+            let iter = arr_field
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                match acp_json_as_str_opt(el) {
+                    .Some(s) => args.push(s),
+                    .None => return .Err { message: "customAcpArgs entries must be strings", problem_code: .Some("invalid_args") },
+                }
+                continue
+            }
+            cfg.custom_acp_args = args
+        } else {
+            return .Err { message: "customAcpArgs must be an array of strings or null", problem_code: .Some("invalid_args") }
+        }
+    }
+    match host_json_opt_nullable_str(doc, "registryBaseUrl") {
+        .Ok(.Some(.Some(u))) => { cfg.registry_base_url = .Some(u) },
+        .Ok(.Some(.None)) => { cfg.registry_base_url = .None },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if acp_json_opt_field(doc, "sourceOverride") is .Some(ov_field) {
+        let kind = acp_json_kind_or_null(ov_field)
+        if kind == .Null {
+            cfg.source_override = .None
+        } else if kind == .Object {
+            let .Some(url) = acp_json_opt_str(ov_field, "url") else {
+                return .Err { message: "sourceOverride requires url", problem_code: .Some("invalid_args") }
+            }
+            let .Some(sha) = acp_json_opt_str(ov_field, "sha256") else {
+                return .Err { message: "sourceOverride requires sha256", problem_code: .Some("invalid_args") }
+            }
+            let .Some(ver) = acp_json_opt_str(ov_field, "version") else {
+                return .Err { message: "sourceOverride requires version", problem_code: .Some("invalid_args") }
+            }
+            cfg.source_override = .Some(McliArtifactSpec {
+                runtime: acp_json_opt_str(ov_field, "runtime") ?? runtime.clone(),
+                platform: acp_json_opt_str(ov_field, "platform") ?? server_platform(),
+                arch: acp_json_opt_str(ov_field, "arch") ?? broker_arch_str(),
+                version: ver,
+                binary_name: acp_json_opt_str(ov_field, "binaryName") ?? mcli_default_binary_name(runtime),
+                url,
+                sha256: sha,
+            })
+        } else {
+            return .Err { message: "sourceOverride must be an object or null", problem_code: .Some("invalid_args") }
+        }
+    }
+
+    if (try mcli_save_config(db, cfg, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("machine", machine_id)
+    w.field_str("runtime", runtime)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn rp_handle_resolve_runtime_cli(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let (machine_id, is_primary) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.resolveRuntimeCli") { .Ok(v) => v, .Err(e) => return e }
+    if !is_primary {
+        return rp_forward_remote_management_op(db, rt, "resolveRuntimeCli", machine_id, runtime, .None, now_ms)
+    }
+    let platform_raw = match host_json_opt_str_checked(doc, "platform") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let arch_raw = match host_json_opt_str_checked(doc, "arch") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let allow_auto = match host_json_opt_bool_checked(doc, "autoInstall") { .Ok(v) => v ?? true, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let cfg = match try mcli_load_config(db, machine_id, runtime) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, platform_raw, arch_raw, allow_auto, now_ms)
+    .Ok { result_json: mcli_encode_resolution_json(res), events: [] }
+}
+
+priv fn rp_handle_runtime_status(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let (machine_id, is_primary) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.runtimeStatus") { .Ok(v) => v, .Err(e) => return e }
+    let profile_id: Option<str> = match host_json_opt_nullable_str(doc, "profileId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    if !is_primary {
+        return rp_forward_remote_management_op(db, rt, "runtimeStatus", machine_id, runtime, profile_id, now_ms)
+    }
+    let platform_raw = match host_json_opt_str_checked(doc, "platform") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let arch_raw = match host_json_opt_str_checked(doc, "arch") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    match mcli_compute_settings_status_json(db, rt.subs.data_dir, machine_id, runtime, profile_id, platform_raw, arch_raw, now_ms) {
+        .Ok(json) => .Ok { result_json: json, events: [] },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+priv fn rp_handle_cli_install_start(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let (machine_id, is_primary) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.cliInstallStart") { .Ok(v) => v, .Err(e) => return e }
+    if !is_primary {
+        return rp_forward_remote_management_op(db, rt, "cliInstallStart", machine_id, runtime, .None, now_ms)
+    }
+    let platform_raw = match host_json_opt_str_checked(doc, "platform") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let arch_raw = match host_json_opt_str_checked(doc, "arch") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let version_raw = match host_json_opt_str_checked(doc, "version") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let waiter_id = match host_json_opt_str_checked(doc, "waiterId") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let cfg = match try mcli_load_config(db, machine_id, runtime) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    match mcli_flight_start(db, rt.subs.data_dir, cfg, platform_raw, arch_raw, version_raw, waiter_id, now_ms) {
+        .Ok((job, joined)) => .Ok {
+            result_json: mcli_encode_job_json(job, rt.subs.data_dir, .Some(joined)),
+            events: [],
+        },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+priv fn rp_handle_cli_install_poll(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let job_id = match host_json_opt_str_checked(doc, "jobId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
+        .Ok(_) => return .Err { message: "runtimeProfiles.cliInstallPoll requires jobId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let waiter_id = match host_json_opt_str_checked(doc, "waiterId") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    match mcli_flight_poll(db, rt.subs.data_dir, job_id, waiter_id, now_ms) {
+        .Ok((job, waiter_was_cancelled)) => {
+            if waiter_was_cancelled {
+                let w = std.json.Writer.with_capacity(192)
+                w.begin_object()
+                w.field_str("jobId", job.job_id)
+                w.field_str("state", "cancelled")
+                w.field_bool("waiterCancelled", true)
+                w.field_str("jobState", job.state)
+                w.field_u64("remainingWaiters", job.waiters.len())
+                w.end_object()
+                return .Ok { result_json: w.finish(), events: [] }
+            }
+            .Ok {
+                result_json: mcli_encode_job_json(job, rt.subs.data_dir, .None),
+                events: [],
+            }
+        },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+priv fn rp_handle_cli_install_cancel(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let job_id = match host_json_opt_str_checked(doc, "jobId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
+        .Ok(_) => return .Err { message: "runtimeProfiles.cliInstallCancel requires jobId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let waiter_id = match host_json_opt_str_checked(doc, "waiterId") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let cancel_all = match host_json_opt_bool_checked(doc, "cancelAll") { .Ok(v) => v ?? false, .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") } }
+    match mcli_flight_cancel(db, job_id, waiter_id, cancel_all, now_ms) {
+        .Ok((job, waiter_cancelled, job_cancelled)) => {
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_str("jobId", job.job_id)
+            w.field_bool("waiterCancelled", waiter_cancelled)
+            w.field_bool("jobCancelled", job_cancelled)
+            w.field_u64("remainingWaiters", job.waiters.len())
+            w.field_str("state", job.state)
+            w.field_str("phase", job.phase)
+            w.end_object()
+            .Ok { result_json: w.finish(), events: [] }
+        },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+// `rp_handle_cli_session_lease` moved to `domain_runtime_profiles_assets.blood` (file-size budget <= 1,800).
+
+priv fn rp_handle_select_account(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (machine_id, is_primary) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.selectAccount") { .Ok(v) => v, .Err(e) => return e }
+    let profile_id: Option<str> = match host_json_opt_nullable_str(doc, "profileId") {
+        .Ok(.Some(.Some(p))) if !p.trim().is_empty() => .Some(p.trim()),
+        .Ok(_) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home_dir: Option<str> = .None
+    let cache_dir: Option<str> = .None
+    if profile_id is .Some(pid) {
+        let prof_row = match try domain_runtime_profiles_require_for(db, pid, machine_id, runtime) {
+            .Ok(.Ok(r)) => r,
+            .Ok(.Err(e)) => return e,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if is_primary {
+            match try rp_prepare_local_dir(rt.subs.data_dir, runtime, pid) {
+                .Ok(pdir) => {
+                    home_dir = .Some(std.path.join(pdir, "home"))
+                    cache_dir = .Some(std.path.join(pdir, "cache"))
+                },
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("profile_storage_error") },
+            }
+        } else {
+            if rp_remote_profile_prepare(db, rt, machine_id, runtime, pid, prof_row.shared_host_assets, false) is .Err(e) {
+                return e
+            }
+        }
+    }
+    if (try mcli_set_selected_profile(db, machine_id, runtime, profile_id, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("machine", machine_id)
+    w.field_str("runtime", runtime)
+    host_json_write_opt_str(mut w, "profileId", profile_id)
+    if home_dir is .Some(h) { w.field_str("homeDir", h) }
+    if cache_dir is .Some(c) { w.field_str("cacheDir", c) }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn rp_resolve_target_profile(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    machine_id: str,
+    runtime: str,
+) -> Result<Option<str>, HostApiCallResult> needs { SqliteFfi } {
+    let explicit = match host_json_opt_nullable_str(doc, "profileId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match try mcli_get_selected_profile(db, machine_id, runtime) {
+            .Ok(sel) => sel,
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        },
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    let pid_opt: Option<str> = match explicit {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+    if pid_opt is .Some(pid) {
+        match try domain_runtime_profiles_require_for(db, pid, machine_id, runtime) {
+            .Ok(.Ok(_)) => (),
+            .Ok(.Err(e)) => return .Err(e),
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+    }
+    .Ok(pid_opt)
+}
+
+priv fn rp_handle_test_connection(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let (machine_id, is_primary) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.testConnection") { .Ok(v) => v, .Err(e) => return e }
+    let platform_raw = match host_json_opt_str_checked(doc, "platform") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let arch_raw = match host_json_opt_str_checked(doc, "arch") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let profile_id = match rp_resolve_target_profile(db, doc, machine_id, runtime) { .Ok(v) => v, .Err(e) => return e }
+    if !is_primary {
+        return rp_forward_remote_management_op(db, rt, "testConnection", machine_id, runtime, profile_id, now_ms)
+    }
+    let cfg = match try mcli_load_config(db, machine_id, runtime) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, platform_raw, arch_raw, false, now_ms)
+    if !res.ok || res.binary_path.is_none() {
+        match try mcli_save_probe_status(
+            db,
+            machine_id,
+            runtime,
+            profile_id,
+            McliProbeStatus {
+                state: "failed",
+                checked_at: now_ms,
+                account_hint: .None,
+                detail: res.detail.clone(),
+                error_code: res.error_code.clone(),
+            },
+            now_ms,
+        ) {
+            .Ok(_) | .Err(_) => (),
+        }
+        let w = std.json.Writer.with_capacity(320)
+        w.begin_object()
+        w.field_bool("ok", false)
+        w.field_str("state", "failed")
+        w.field_str("machine", machine_id)
+        w.field_str("runtime", runtime)
+        w.field_str("source", res.source)
+        host_json_write_opt_str(mut w, "version", res.version)
+        host_json_write_opt_str(mut w, "profileId", profile_id)
+        if res.error_code is .Some(ec) { w.field_str("errorCode", ec) }
+        if res.detail is .Some(dt) { w.field_str("detail", dt) }
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+    let .Some(bin_path) = res.binary_path else {
+        return .Err { message: "resolved binary path missing", problem_code: .Some("internal_error") }
+    }
+    let .Some(env_pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, runtime, profile_id, .Some(bin_path.clone())) else {
+        return .Err {
+            message: "isolated credential/cache environment unavailable for selected account",
+            problem_code: .Some("profile_storage_error"),
+        }
+    }
+    let (code, stdout_raw, stderr_raw) = match mcli_run_cli_probe(bin_path, ["auth", "status"], env_pairs) {
+        .Ok(o) => o,
+        .Err((ec, em)) => {
+            match try mcli_save_probe_status(
+                db,
+                machine_id,
+                runtime,
+                profile_id,
+                McliProbeStatus { state: "failed", checked_at: now_ms, account_hint: .None, detail: .Some(em.clone()), error_code: .Some(ec.clone()) },
+                now_ms,
+            ) {
+                .Ok(_) | .Err(_) => (),
+            }
+            return .Err { message: em, problem_code: .Some(ec) }
+        },
+    }
+
+    let trimmed_out = stdout_raw.trim()
+    let parsed_status: Option<str> = .None
+    let account_hint: Option<str> = .None
+    let probe_detail: Option<str> = .None
+    if !trimmed_out.is_empty() && trimmed_out.byte(0) == '{' {
+        let b = host_str_bytes(trimmed_out)
+        let c = std.json.Cursor.new(b.view_of())
+        if (try c.next_doc()) is .Ok(.Some(jdoc)) {
+            parsed_status = acp_json_opt_str(jdoc, "status")
+            account_hint = acp_json_opt_str(jdoc, "account")
+            probe_detail = acp_json_opt_str(jdoc, "detail")
+        }
+    }
+    let combined_lower = host_ascii_lower("$trimmed_out ${stderr_raw.trim()}")
+    let next_state = if parsed_status == .Some("needs_login")
+        || parsed_status == .Some("logged_out")
+        || code == 2u8
+        || combined_lower.contains("needs_login")
+        || combined_lower.contains("not logged in")
+        || combined_lower.contains("login required")
+    {
+        "needs_login"
+    } else if code == 0u8 && (parsed_status.is_none() || parsed_status == .Some("ready") || parsed_status == .Some("ok")) {
+        "ready"
+    } else {
+        "failed"
+    }
+    let err_code: Option<str> = if next_state == "needs_login" {
+        .Some("needs_login")
+    } else if next_state == "failed" {
+        .Some("connection_failed")
+    } else {
+        .None
+    }
+    let final_detail: Option<str> = match probe_detail {
+        .Some(d) => .Some(d),
+        .None => if next_state == "failed" && !stderr_raw.trim().is_empty() {
+            .Some(stderr_raw.trim())
+        } else if next_state == "needs_login" {
+            .Some("selected account is not signed in")
+        } else {
+            .None
+        },
+    }
+    match try mcli_save_probe_status(
+        db,
+        machine_id,
+        runtime,
+        profile_id,
+        McliProbeStatus {
+            state: next_state.clone(),
+            checked_at: now_ms,
+            account_hint: account_hint.clone(),
+            detail: final_detail.clone(),
+            error_code: err_code.clone(),
+        },
+        now_ms,
+    ) {
+        .Ok(_) | .Err(_) => (),
+    }
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", next_state == "ready")
+    w.field_str("state", next_state)
+    w.field_str("machine", machine_id)
+    w.field_str("runtime", runtime)
+    w.field_str("source", res.source)
+    host_json_write_opt_str(mut w, "version", res.version)
+    host_json_write_opt_str(mut w, "profileId", profile_id)
+    w.field_str("binaryPath", bin_path)
+    if account_hint is .Some(ah) { w.field_str("accountHint", ah) }
+    if err_code is .Some(ec) { w.field_str("errorCode", ec) }
+    if final_detail is .Some(dt) { w.field_str("detail", dt) }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn rp_handle_query_quota(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let (machine_id, is_primary) = match rp_resolve_machine_arg(db, rt, doc) { .Ok(v) => v, .Err(e) => return e }
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.queryQuota") { .Ok(v) => v, .Err(e) => return e }
+    let platform_raw = match host_json_opt_str_checked(doc, "platform") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let arch_raw = match host_json_opt_str_checked(doc, "arch") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let profile_id = match rp_resolve_target_profile(db, doc, machine_id, runtime) { .Ok(v) => v, .Err(e) => return e }
+    if !is_primary {
+        return rp_forward_remote_management_op(db, rt, "queryQuota", machine_id, runtime, profile_id, now_ms)
+    }
+    let cfg = match try mcli_load_config(db, machine_id, runtime) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, platform_raw, arch_raw, false, now_ms)
+    if !res.ok || res.binary_path.is_none() {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", false)
+        w.field_str("status", "failed")
+        w.field_str("machine", machine_id)
+        w.field_str("runtime", runtime)
+        w.field_str("source", res.source)
+        host_json_write_opt_str(mut w, "version", res.version)
+        host_json_write_opt_str(mut w, "profileId", profile_id)
+        if res.error_code is .Some(ec) { w.field_str("errorCode", ec) }
+        if res.detail is .Some(dt) { w.field_str("detail", dt) }
+        w.key("pools")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+    let .Some(bin_path) = res.binary_path else {
+        return .Err { message: "resolved binary path missing", problem_code: .Some("internal_error") }
+    }
+    let .Some(env_pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, runtime, profile_id, .Some(bin_path.clone())) else {
+        return .Err {
+            message: "isolated credential/cache environment unavailable for selected account",
+            problem_code: .Some("profile_storage_error"),
+        }
+    }
+    let (code, stdout_raw, stderr_raw) = match mcli_run_cli_probe(bin_path, ["quota", "--json"], env_pairs) {
+        .Ok(o) => o,
+        .Err((ec, em)) => return .Err { message: em, problem_code: .Some(ec) },
+    }
+    let trimmed_out = stdout_raw.trim()
+    let status = if code == 2u8 { "needs_login" } else if code == 0u8 { "ok" } else { "failed" }
+    let plan: Option<str> = .None
+    let account_hint: Option<str> = .None
+    let pools_json = "[]"
+    let detail: Option<str> = if code != 0u8 && !stderr_raw.trim().is_empty() { .Some(stderr_raw.trim()) } else { .None }
+    if !trimmed_out.is_empty() && trimmed_out.byte(0) == '{' {
+        let b = host_str_bytes(trimmed_out)
+        let c = std.json.Cursor.new(b.view_of())
+        if (try c.next_doc()) is .Ok(.Some(jdoc)) {
+            if acp_json_opt_str(jdoc, "status") is .Some(st) { status = st }
+            plan = acp_json_opt_str(jdoc, "plan")
+            account_hint = acp_json_opt_str(jdoc, "account")
+            if acp_json_opt_str(jdoc, "detail") is .Some(d) { detail = .Some(d) }
+            if acp_json_opt_field(jdoc, "pools") is .Some(pf) {
+                let raw_pools = acp_cursor_raw_str(pf) ?? "[]"
+                if !raw_pools.is_empty() { pools_json = raw_pools }
+            }
+        }
+    }
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("ok", status == "ok")
+    w.field_str("status", status)
+    w.field_str("machine", machine_id)
+    w.field_str("runtime", runtime)
+    w.field_str("source", res.source)
+    host_json_write_opt_str(mut w, "version", res.version)
+    host_json_write_opt_str(mut w, "profileId", profile_id)
+    w.field_str("binaryPath", bin_path)
+    if plan is .Some(pl) { w.field_str("plan", pl) }
+    if account_hint is .Some(ah) { w.field_str("accountHint", ah) }
+    if detail is .Some(dt) { w.field_str("detail", dt) }
+    w.field_raw("pools", pools_json) ?? {
+        w.key("pools")
+        w.begin_array()
+        w.end_array()
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+/// Standard Wave 11B domain dispatch entrypoint for `runtimeProfiles.*`.
+pub fn domain_runtime_profiles_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if target != "runtimeProfiles" {
+        return .None
+    }
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+    }
+    if action == "create" { return .Some(rp_handle_create(db, mut rt, doc, now_ms)) }
+    if action == "update" { return .Some(rp_handle_update(db, rt, doc, now_ms)) }
+    if action == "delete" { return .Some(rp_handle_delete(db, mut rt, doc, now_ms)) }
+    if action == "runtimeStatus" { return .Some(rp_handle_runtime_status(db, rt, doc, now_ms)) }
+    // Mutating / subprocess-executing W13-01 managed CLI & account actions require owner authority.
+    if !caller_is_owner(caller) {
+        return .Some(.Err {
+            message: "owner scope required for runtimeProfiles.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    if action == "resolveRuntimeCli" { return .Some(rp_handle_resolve_runtime_cli(db, rt, doc, now_ms)) }
+    if action == "testConnection" { return .Some(rp_handle_test_connection(db, rt, doc, now_ms)) }
+    if action == "queryQuota" { return .Some(rp_handle_query_quota(db, rt, doc, now_ms)) }
+    if action == "configureRuntime" { return .Some(rp_handle_configure_runtime(db, rt, doc, now_ms)) }
+    if action == "cliInstallStart" || action == "cliInstallRetry" { return .Some(rp_handle_cli_install_start(db, rt, doc, now_ms)) }
+    if action == "cliInstallPoll" { return .Some(rp_handle_cli_install_poll(db, rt, doc, now_ms)) }
+    if action == "cliInstallCancel" { return .Some(rp_handle_cli_install_cancel(db, doc, now_ms)) }
+    if action == "cliSessionLease" { return .Some(rp_handle_cli_session_lease(rt, doc, now_ms)) }
+    if action == "selectAccount" { return .Some(rp_handle_select_account(db, rt, doc, now_ms)) }
+    .None
+}
+
+/// Standard Wave 11B state target projector for `runtimeProfiles` (`sections: { list }`).
+pub fn domain_runtime_profiles_project_state(
+    db: SqliteDb,
+    _rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "runtimeProfiles" {
+        return .None
+    }
+    let rows = match try rp_list_rows(db, true) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let arr = std.bytes.Bytes.with_capacity(256)
+    arr.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0 {
+            arr.push_byte(',')
+        }
+        arr.push_str(rp_encode_view(rows[i]))
+    }
+    arr.push_byte(']')
+    .Some(WireTargetSnapshot.from_pairs([("list", arr.into_str_lossy())]))
+}
+
+// ============================================================================
+// Unit Tests (`D06 RuntimeProfiles`)
+// ============================================================================
+

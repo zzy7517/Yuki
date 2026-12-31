@@ -1,0 +1,1419 @@
+namespace yuki_server
+
+// ============================================================================
+// Git Porcelain / Numstat / Diff / Comparison Parsers & Runners
+// ============================================================================
+
+priv struct DwsChangeItem {
+    path: str
+    from: Option<str>
+    change: str      // "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted"
+    staged: bool
+    unstaged: bool
+    plus: i64
+    minus: i64
+}
+
+priv struct DwsStatusParsed {
+    branch: Option<str>
+    entries: Vec<DwsChangeItem>
+}
+
+priv fn dws_is_conflict(x: u8, y: u8) -> bool {
+    x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D')
+}
+
+priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
+    let branch: Option<str> = .None
+    let entries: Vec<DwsChangeItem> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let end = i
+        while end < n && raw[end] != 0u8 {
+            end += 1
+        }
+        let rec_len = end - i
+        if rec_len >= 3 && raw[i] == '#' && raw[i + 1] == '#' && raw[i + 2] == ' ' {
+            let b = std.bytes.Bytes.with_capacity(rec_len - 3)
+            for k in (i + 3)..end {
+                b.push_byte(raw[k])
+            }
+            let header = b.into_str_lossy().trim()
+            // Strip `No commits yet on ` or `Initial commit on `
+            let rest = if host_starts_with(header, "No commits yet on ") {
+                host_str_slice(header, 18, header.len())
+            } else if host_starts_with(header, "Initial commit on ") {
+                host_str_slice(header, 18, header.len())
+            } else {
+                header
+            }
+            if !host_starts_with(rest, "HEAD ") && rest != "HEAD" {
+                let stop = match dws_find_substr(rest, "...", 0) {
+                    .Some(p) => p,
+                    .None => match host_str_find_byte(rest, ' ', 0) {
+                        .Some(p) => p,
+                        .None => rest.len(),
+                    },
+                }
+                let br = host_str_slice(rest, 0, stop).trim()
+                if !br.is_empty() {
+                    branch = .Some(br)
+                }
+            }
+            i = end + 1
+            continue
+        }
+        if rec_len >= 4 && raw[i + 2] == ' ' {
+            let x = raw[i]
+            let y = raw[i + 1]
+            let pb = std.bytes.Bytes.with_capacity(rec_len - 3)
+            for k in (i + 3)..end {
+                pb.push_byte(raw[k])
+            }
+            let path = pb.into_str_lossy()
+            let from: Option<str> = .None
+            if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+                let next_start = end + 1
+                if next_start < n {
+                    let next_end = next_start
+                    while next_end < n && raw[next_end] != 0u8 {
+                        next_end += 1
+                    }
+                    let fb = std.bytes.Bytes.with_capacity(next_end - next_start)
+                    for k in next_start..next_end {
+                        fb.push_byte(raw[k])
+                    }
+                    from = .Some(fb.into_str_lossy())
+                    end = next_end
+                }
+            }
+            if x == '!' && y == '!' {
+                i = end + 1
+                continue
+            }
+            let change: str = if x == '?' && y == '?' {
+                "untracked"
+            } else if dws_is_conflict(x, y) {
+                "conflicted"
+            } else if x == 'R' || y == 'R' {
+                "renamed"
+            } else if x == 'A' || y == 'A' {
+                "added"
+            } else if x == 'D' || y == 'D' {
+                "deleted"
+            } else {
+                "modified"
+            }
+            let staged = x != ' ' && x != '?'
+            let unstaged = y != ' ' && y != '?'
+            entries.push(DwsChangeItem {
+                path,
+                from,
+                change,
+                staged,
+                unstaged,
+                plus: 0,
+                minus: 0,
+            })
+        }
+        i = end + 1
+    }
+    DwsStatusParsed { branch, entries }
+}
+
+priv fn dws_parse_numstat_z(raw: [u8]) -> Map<str, (i64, i64)> {
+    let counts: Map<str, (i64, i64)> = Map.new()
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let end = i
+        while end < n && raw[end] != 0u8 {
+            end += 1
+        }
+        let b = std.bytes.Bytes.with_capacity(end - i)
+        for k in i..end {
+            b.push_byte(raw[k])
+        }
+        let line = b.into_str_lossy()
+        if host_str_find_byte(line, '\t', 0) is .Some(t1) {
+            if host_str_find_byte(line, '\t', t1 + 1) is .Some(t2) {
+                let p_s = host_str_slice(line, 0, t1)
+                let m_s = host_str_slice(line, t1 + 1, t2)
+                let path = host_str_slice(line, t2 + 1, line.len())
+                let plus: i64 = if p_s == "-" { -1 } else { dws_parse_i64(p_s) ?? 0 }
+                let minus: i64 = if m_s == "-" { -1 } else { dws_parse_i64(m_s) ?? 0 }
+                if !path.is_empty() {
+                    counts.insert(path, (plus, minus))
+                } else {
+                    // Rename format: `<plus>\t<minus>\t\0<old>\0<new>\0`
+                    let old_s = end + 1
+                    let old_e = old_s
+                    while old_e < n && raw[old_e] != 0u8 { old_e += 1 }
+                    let new_s = old_e + 1
+                    let new_e = new_s
+                    while new_e < n && raw[new_e] != 0u8 { new_e += 1 }
+                    if new_e <= n && new_s < new_e {
+                        let nb = std.bytes.Bytes.with_capacity(new_e - new_s)
+                        for k in new_s..new_e { nb.push_byte(raw[k]) }
+                        counts.insert(nb.into_str_lossy(), (plus, minus))
+                    }
+                    end = new_e
+                }
+            }
+        }
+        i = end + 1
+    }
+    counts
+}
+
+priv fn dws_count_file_lines_local(root: str, rel_path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    match dws_resolve_confined(root, rel_path) {
+        .File { full_path, len: flen, .. } => {
+            if flen == 0 {
+                return .Some((0, 0))
+            }
+            if flen > DWS_COUNT_BYTES_MAX {
+                return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0))
+            }
+            let raw = match try std.sys.Fs.read(full_path) {
+                .Ok(b) => b,
+                .Err(_) => return .None,
+            }
+            let bytes = raw.view_of()
+            let sample_len = if bytes.len() > 8192 { 8192 } else { bytes.len() }
+            for i in 0..sample_len {
+                if bytes[i] == 0u8 {
+                    return .Some((-1, -1))
+                }
+            }
+            let lines: i64 = 0
+            for i in 0..bytes.len() {
+                if bytes[i] == '\n' {
+                    lines += 1
+                    if lines >= DWS_COUNT_LINES_MAX.to_i64() {
+                        return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0))
+                    }
+                }
+            }
+            if bytes.len() > 0 && bytes[bytes.len() - 1] != '\n' {
+                lines += 1
+            }
+            .Some((lines, 0))
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_encode_change_view(c: DwsChangeItem) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("path", c.path)
+    match c.from {
+        .Some(f) => w.field_str("from", f),
+        .None => w.field_null("from"),
+    }
+    w.field_str("change", c.change)
+    w.field_bool("staged", c.staged)
+    if c.unstaged {
+        w.field_bool("unstaged", true)
+    }
+    w.field_i64("plus", c.plus)
+    w.field_i64("minus", c.minus)
+    w.end_object()
+    w.finish()
+}
+
+priv struct DwsComparisonRange {
+    target: str
+    oid: str
+    base: str
+    head: str
+    snapshot: str
+}
+
+priv fn dws_parse_raw_z(raw: [u8]) -> Vec<DwsChangeItem> {
+    let out: Vec<DwsChangeItem> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        // Raw header starts with ':'
+        if raw[i] != ':' {
+            break
+        }
+        let end = i
+        while end < n && raw[end] != 0u8 {
+            end += 1
+        }
+        let hb = std.bytes.Bytes.with_capacity(end - i)
+        for k in i..end { hb.push_byte(raw[k]) }
+        let hdr = hb.into_str_lossy()
+        // Status letter is the last space-delimited token in hdr
+        let last_sp = hdr.len()
+        while last_sp > 0 {
+            last_sp -= 1
+            if hdr.byte(last_sp) == ' ' {
+                break
+            }
+        }
+        let status = host_str_slice(hdr, last_sp + 1, hdr.len())
+        let status_ch = if !status.is_empty() { status.byte(0) } else { 'M' }
+        let p1_start = end + 1
+        let p1_end = p1_start
+        while p1_end < n && raw[p1_end] != 0u8 { p1_end += 1 }
+        let p1b = std.bytes.Bytes.with_capacity(p1_end - p1_start)
+        for k in p1_start..p1_end { p1b.push_byte(raw[k]) }
+        let p1 = p1b.into_str_lossy()
+        let next_i = p1_end + 1
+
+        let path = p1.clone()
+        let from: Option<str> = .None
+        if status_ch == 'R' || status_ch == 'C' {
+            let p2_start = next_i
+            let p2_end = p2_start
+            while p2_end < n && raw[p2_end] != 0u8 { p2_end += 1 }
+            let p2b = std.bytes.Bytes.with_capacity(p2_end - p2_start)
+            for k in p2_start..p2_end { p2b.push_byte(raw[k]) }
+            path = p2b.into_str_lossy()
+            from = .Some(p1)
+            next_i = p2_end + 1
+        }
+        let change: str = if status_ch == 'A' {
+            "added"
+        } else if status_ch == 'D' {
+            "deleted"
+        } else if status_ch == 'R' {
+            "renamed"
+        } else {
+            "modified"
+        }
+        out.push(DwsChangeItem {
+            path,
+            from,
+            change,
+            staged: false,
+            unstaged: false,
+            plus: 0,
+            minus: 0,
+        })
+        i = next_i
+    }
+    out
+}
+
+priv fn dws_saved_comparison(db: SqliteDb, compare_key: str) -> Option<str> needs { SqliteFfi } {
+    match try host_db_get_setting(db, compare_key) {
+        .Ok(.Some(row)) => {
+            let t = row.value.trim()
+            if t.is_empty() || t == "null" {
+                return .None
+            }
+            if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+                let inner = host_str_slice(t, 1, t.len() - 1)
+                return if inner.is_empty() { .None } else { .Some(inner) }
+            }
+            .Some(t)
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_resolve_comparison_range(
+    where: DomainWorkspaceWhere,
+    saved: Option<str>,
+    refresh_remote: bool,
+) -> (Vec<str>, Option<str>, Option<str>, str, str, Option<str>, Option<DwsComparisonRange>) needs {
+    std.sys.Env, std.sys.Process, std.sys.Clock
+} {
+    let freshness = "cached"
+    let refs_res = match try ws_git_run(
+        where.path,
+        [
+            "--literal-pathspecs",
+            "--no-replace-objects",
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(symref)",
+            "refs/remotes/",
+        ],
+        DWS_GIT_TIMEOUT_MS,
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return ([], saved.clone(), .None, freshness, "error", .None, .None),
+    }
+    if !refs_res.ok {
+        return ([], saved.clone(), .None, freshness, "error", .None, .None)
+    }
+    let parsed = ws_parse_remote_refs(refs_res.stdout.into_str_lossy())
+    let opts = WsCompareOptions {
+        saved_comparison: saved.clone(),
+        base: match where.base { .Some(b) => b.clone(), .None => "" },
+        default_branch: match where.default_branch { .Some(b) => b.clone(), .None => "" },
+        remote_name: where.remote_name.clone(),
+        explicit_base: where.explicit_base,
+        task_branch_prefix: where.task_branch_prefix.clone(),
+    }
+    let target_opt = ws_select_compare_target(parsed, opts)
+
+    if refresh_remote {
+        // Safe fetch honoring --no-tags --no-prune --no-write-fetch-head --no-recurse-submodules --refmap=
+        let rem_res = try ws_git_run(where.path, ["remote"], DWS_GIT_TIMEOUT_MS)
+        let fetched_ok = false
+        if rem_res is .Ok(rr) && rr.ok {
+            let remotes = rr.stdout.into_str_lossy().lines()
+            let chosen_remote = ""
+            for i in 0..remotes.len() {
+                let rn = remotes[i].trim()
+                if rn.is_empty() { continue }
+                if target_opt is .Some(t) && host_starts_with(t, "$rn/") {
+                    chosen_remote = rn
+                    break
+                }
+                if chosen_remote.is_empty() || rn == "origin" {
+                    chosen_remote = rn
+                }
+            }
+            if !chosen_remote.is_empty() {
+                let fetch_args: Vec<str> = [
+                    "--no-replace-objects",
+                    "fetch",
+                    "--no-tags",
+                    "--no-prune",
+                    "--no-write-fetch-head",
+                    "--no-recurse-submodules",
+                    "--refmap=",
+                    "--",
+                    chosen_remote.clone(),
+                ]
+                // M-086: Explicit target branch refspec so deleted remote branch fails fetch explicitly!
+                if target_opt is .Some(t) && host_starts_with(t, "$chosen_remote/") {
+                    let t_branch = host_str_slice(t, chosen_remote.len() + 1u64, t.len())
+                    if ws_is_valid_branch_ref(t_branch) {
+                        fetch_args.push("+refs/heads/$t_branch:refs/remotes/$chosen_remote/$t_branch")
+                    }
+                }
+                fetch_args.push("+refs/heads/*:refs/remotes/$chosen_remote/*")
+                if (try ws_git_run(where.path, fetch_args, DWS_GIT_TIMEOUT_MS)) is .Ok(fr) && fr.ok {
+                    fetched_ok = true
+                }
+            }
+        }
+        freshness = if fetched_ok { "fetched" } else { "failed" }
+        if fetched_ok {
+            if (try ws_git_run(
+                where.path,
+                [
+                    "--literal-pathspecs",
+                    "--no-replace-objects",
+                    "for-each-ref",
+                    "--format=%(refname)%09%(objectname)%09%(symref)",
+                    "refs/remotes/",
+                ],
+                DWS_GIT_TIMEOUT_MS,
+            )) is .Ok(r2) && r2.ok {
+                parsed = ws_parse_remote_refs(r2.stdout.into_str_lossy())
+                target_opt = ws_select_compare_target(parsed, opts)
+            }
+        }
+    }
+
+    let branches: Vec<str> = []
+    for i in 0..parsed.refs.len() {
+        branches.push(parsed.refs[i].name.clone())
+    }
+    let .Some(target_name) = target_opt else {
+        return (branches, .None, .None, freshness, "missing", .None, .None)
+    }
+    let .Some(oid) = parsed.ref_oids.lookup(target_name) else {
+        return (branches, .Some(target_name), .None, freshness, "missing", .None, .None)
+    }
+    let head_res = match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None),
+    }
+    if !head_res.ok {
+        let st = if head_res.exit_code == 1 { "unborn" } else { "error" }
+        return (branches, .Some(target_name), .Some(oid), freshness, st, .None, .None)
+    }
+    let head = head_res.stdout.into_str_lossy().trim()
+    let mb_res = match try ws_git_run(where.path, ["--no-replace-objects", "merge-base", "--all", oid.clone(), head.clone()], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None),
+    }
+    if !mb_res.ok {
+        let st = if mb_res.exit_code == 1 { "unrelated" } else { "error" }
+        return (branches, .Some(target_name), .Some(oid), freshness, st, .None, .None)
+    }
+    let raw_lines = mb_res.stdout.into_str_lossy().trim().lines()
+    let bases: Vec<str> = []
+    for i in 0..raw_lines.len() {
+        let l = raw_lines[i].trim()
+        if !l.is_empty() { bases.push(l) }
+    }
+    if bases.len() > 1 {
+        return (branches, .Some(target_name), .Some(oid), freshness, "error", .Some("crossed"), .None)
+    }
+    if bases.is_empty() {
+        return (branches, .Some(target_name), .Some(oid), freshness, "error", .None, .None)
+    }
+    let base = bases[0].clone()
+    let snapshot = "$target_name:$oid:$base:$head"
+    (
+        branches,
+        .Some(target_name.clone()),
+        .Some(oid.clone()),
+        freshness,
+        "ok",
+        .None,
+        .Some(DwsComparisonRange { target: target_name, oid, base, head, snapshot }),
+    )
+}
+
+priv fn dws_compare_state_str(st: WsCompareState) -> str {
+    match st {
+        .Merged => "merged",
+        .Same => "same",
+        .Ahead => "ahead",
+        .Diverged => "diverged",
+        .Equivalent => "equivalent",
+        .Missing => "missing",
+        .Detached => "detached",
+        .Unborn => "unborn",
+        .Unrelated => "unrelated",
+        .Crossed => "error",
+        .Error => "error",
+    }
+}
+
+// ============================================================================
+// Unified Diff Parser (`WorkspaceDiffView`)
+// ============================================================================
+
+priv struct DwsDiffLine {
+    kind: str   // "context" | "add" | "del"
+    text: str
+}
+
+priv struct DwsDiffHunk {
+    old_start: i64
+    old_lines: i64
+    new_start: i64
+    new_lines: i64
+    heading: str
+    lines: Vec<DwsDiffLine>
+}
+
+priv struct DwsDiffView {
+    path: str
+    from: Option<str>
+    change: str
+    binary: bool
+    truncated: bool
+    hunks: Vec<DwsDiffHunk>
+    plus: i64
+    minus: i64
+}
+
+priv fn dws_parse_hunk_header(line: str) -> Option<(i64, i64, i64, i64, str)> {
+    if !host_starts_with(line, "@@ -") {
+        return .None
+    }
+    let close_pos = match dws_find_substr(line, " @@", 4) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let mid = host_str_slice(line, 4, close_pos)
+    let sp = match dws_find_substr(mid, " +", 0) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let old_part = host_str_slice(mid, 0, sp)
+    let new_part = host_str_slice(mid, sp + 2, mid.len())
+    let (os, ol) = match host_str_find_byte(old_part, ',', 0) {
+        .Some(c) => (
+            dws_parse_i64(host_str_slice(old_part, 0, c)) ?? return .None,
+            dws_parse_i64(host_str_slice(old_part, c + 1, old_part.len())) ?? return .None,
+        ),
+        .None => (dws_parse_i64(old_part) ?? return .None, 1i64),
+    }
+    let (ns, nl) = match host_str_find_byte(new_part, ',', 0) {
+        .Some(c) => (
+            dws_parse_i64(host_str_slice(new_part, 0, c)) ?? return .None,
+            dws_parse_i64(host_str_slice(new_part, c + 1, new_part.len())) ?? return .None,
+        ),
+        .None => (dws_parse_i64(new_part) ?? return .None, 1i64),
+    }
+    let heading_start = close_pos + 3
+    let heading = if heading_start < line.len() && line.byte(heading_start) == ' ' {
+        host_str_slice(line, heading_start + 1, line.len())
+    } else {
+        host_str_slice(line, heading_start, line.len())
+    }
+    .Some((os, ol, ns, nl, heading))
+}
+
+priv fn dws_parse_unified_diff(path: str, raw_out: str) -> Option<DwsDiffView> {
+    if raw_out.trim().is_empty() {
+        return .None
+    }
+    let lines = raw_out.lines()
+    let seen = false
+    let binary = false
+    let change = "modified"
+    let from: Option<str> = .None
+    let hunks: Vec<DwsDiffHunk> = []
+    let shown: u64 = 0
+    let truncated = false
+    let plus: i64 = 0
+    let minus: i64 = 0
+    let in_hunk = false
+
+    for i in 0..lines.len() {
+        let raw_line = lines[i]
+        let line = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == '\r' {
+            host_str_slice(raw_line, 0, raw_line.len() - 1)
+        } else {
+            raw_line
+        }
+        if host_starts_with(line, "diff --git ") {
+            seen = true
+            in_hunk = false
+            continue
+        }
+        if !in_hunk {
+            if host_starts_with(line, "new file mode ") {
+                change = "added"
+                continue
+            }
+            if host_starts_with(line, "deleted file mode ") {
+                change = "deleted"
+                continue
+            }
+            if host_starts_with(line, "rename from ") {
+                change = "renamed"
+                from = .Some(host_str_slice(line, 12, line.len()))
+                continue
+            }
+            if host_starts_with(line, "Binary files ") || line == "GIT binary patch" {
+                seen = true
+                binary = true
+                continue
+            }
+            if host_starts_with(line, "--- ") || host_starts_with(line, "+++ ") || host_starts_with(line, "index ") || host_starts_with(line, "similarity index ") || host_starts_with(line, "rename to ") || host_starts_with(line, "old mode ") || host_starts_with(line, "new mode ") {
+                seen = true
+                continue
+            }
+        }
+        if dws_parse_hunk_header(line) is .Some((os, ol, ns, nl, heading)) {
+            seen = true
+            in_hunk = true
+            if shown >= DWS_DIFF_LINES_MAX {
+                truncated = true
+                continue
+            }
+            hunks.push(DwsDiffHunk {
+                old_start: os,
+                old_lines: ol,
+                new_start: ns,
+                new_lines: nl,
+                heading,
+                lines: [],
+            })
+            continue
+        }
+        if in_hunk && !line.is_empty() {
+            let prefix = line.byte(0)
+            if prefix == '+' || prefix == '-' || prefix == ' ' {
+                let kind = if prefix == '+' {
+                    plus += 1
+                    "add"
+                } else if prefix == '-' {
+                    minus += 1
+                    "del"
+                } else {
+                    "context"
+                }
+                if shown < DWS_DIFF_LINES_MAX && !hunks.is_empty() {
+                    let body = host_str_slice(line, 1, line.len())
+                    let clipped = if body.len() > DWS_LINE_CHARS_MAX {
+                        truncated = true
+                        let cut = dws_utf8_floor_str(body, 0, DWS_LINE_CHARS_MAX)
+                        host_str_slice(body, 0, cut)
+                    } else {
+                        body
+                    }
+                    let idx = hunks.len() - 1
+                    hunks[idx].lines.push(DwsDiffLine { kind, text: clipped })
+                    shown += 1
+                } else {
+                    truncated = true
+                }
+            }
+        }
+    }
+    if !seen {
+        return .None
+    }
+    if binary {
+        return .Some(DwsDiffView {
+            path: path.clone(),
+            from,
+            change,
+            binary: true,
+            truncated: false,
+            hunks: [],
+            plus: -1,
+            minus: -1,
+        })
+    }
+    .Some(DwsDiffView { path: path.clone(), from, change, binary: false, truncated, hunks, plus, minus })
+}
+
+priv fn dws_encode_diff_view(d: DwsDiffView) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("path", d.path)
+    match d.from {
+        .Some(f) => w.field_str("from", f),
+        .None => w.field_null("from"),
+    }
+    w.field_str("change", d.change)
+    w.field_bool("binary", d.binary)
+    w.field_bool("truncated", d.truncated)
+    w.key("hunks")
+    w.begin_array()
+    for i in 0..d.hunks.len() {
+        let h = d.hunks[i]
+        w.begin_object()
+        w.field_i64("oldStart", h.old_start)
+        w.field_i64("oldLines", h.old_lines)
+        w.field_i64("newStart", h.new_start)
+        w.field_i64("newLines", h.new_lines)
+        w.field_str("heading", h.heading)
+        w.key("lines")
+        w.begin_array()
+        for j in 0..h.lines.len() {
+            let l = h.lines[j]
+            w.begin_object()
+            w.field_str("kind", l.kind)
+            w.field_str("text", l.text)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_i64("plus", d.plus)
+    w.field_i64("minus", d.minus)
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Confined File Snapshot, Edit Version Token, & Atomic Save
+// ============================================================================
+
+priv const DWS_IMAGE_BYTES_MAX: u64 = 2_097_152
+
+priv struct DwsImagePreview {
+    mime: str
+    width: u32
+    height: u32
+    data_b64: str
+}
+
+priv struct DwsFileSnapshot {
+    path: str
+    kind: str               // "text" | "binary" | "missing"
+    lines: Vec<str>
+    truncated: bool
+    image: Option<DwsImagePreview>
+    edit_version: Option<str>
+    final_newline: bool
+    crlf: bool
+    has_bom: bool
+    mode: u32
+}
+
+priv fn dws_image_mime_for_path(path: str) -> Option<str> {
+    let low = host_ascii_lower(path)
+    if host_ends_with(low, ".png") { return .Some("image/png") }
+    if host_ends_with(low, ".jpg") || host_ends_with(low, ".jpeg") { return .Some("image/jpeg") }
+    if host_ends_with(low, ".webp") { return .Some("image/webp") }
+    if host_ends_with(low, ".gif") { return .Some("image/gif") }
+    .None
+}
+
+priv fn dws_fits_image(w: u32, h: u32) -> bool {
+    w > 0u32 && w <= 8192u32 && h > 0u32 && h <= 8192u32 && (w.to_u64() * h.to_u64()) <= 16_777_216u64
+}
+
+priv fn dws_be16(b: [u8], i: u64) -> u32 {
+    (b[i].to_u32() * 256u32) + b[i + 1u64].to_u32()
+}
+
+priv fn dws_be32(b: [u8], i: u64) -> u32 {
+    (dws_be16(b, i) * 65536u32) + dws_be16(b, i + 2u64)
+}
+
+priv fn dws_le16(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() + (b[i + 1u64].to_u32() * 256u32)
+}
+
+priv fn dws_le24(b: [u8], i: u64) -> u32 {
+    dws_le16(b, i) + (b[i + 2u64].to_u32() * 65536u32)
+}
+
+priv fn dws_le32(b: [u8], i: u64) -> u32 {
+    dws_le16(b, i) + (dws_le16(b, i + 2u64) * 65536u32)
+}
+
+priv fn dws_bytes_match(b: [u8], off: u64, tag: str) -> bool {
+    if off + tag.len() > b.len() { return false }
+    for k in 0..tag.len() {
+        if b[off + k] != tag.byte(k) { return false }
+    }
+    true
+}
+
+priv fn dws_crc32_ieee(b: [u8], start: u64, end: u64) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for i in start..end {
+        crc = crc ^ b[i].to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Validates a bounded single-frame raster image (`image/png`, `image/jpeg`, `image/gif`,
+/// `image/webp`) matching `native/core/image.blood` & `packages/reposcan/src/workspace-image.ts`.
+pub fn domain_workspace_parse_raster_image(mime: str, b: [u8]) -> Option<(u32, u32)> {
+    let size = b.len()
+    if size == 0u64 || size > DWS_IMAGE_BYTES_MAX {
+        return .None
+    }
+    if mime == "image/png" {
+        if size < 45u64 { return .None }
+        if b[0] != 0x89u8 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' || b[4] != 0x0Du8 || b[5] != 0x0Au8 || b[6] != 0x1Au8 || b[7] != 0x0Au8 {
+            return .None
+        }
+        let w = dws_be32(b, 16u64)
+        let h = dws_be32(b, 20u64)
+        if !dws_fits_image(w, h) { return .None }
+        let depth = b[24]
+        let color = b[25]
+        let depth_ok = depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 || depth == 16u8
+        let color_ok = color == 0u8 || (color == 3u8 && depth != 16u8) || (depth >= 8u8 && (color == 2u8 || color == 4u8 || color == 6u8))
+        if !depth_ok || !color_ok || b[26] != 0u8 || b[27] != 0u8 || b[28] > 1u8 {
+            return .None
+        }
+        let pos: u64 = 8u64
+        let saw_idat = false
+        let saw_iend = false
+        while pos + 12u64 <= size {
+            let n = dws_be32(b, pos).to_u64()
+            let end = pos + 8u64 + n
+            if end + 4u64 > size { return .None }
+            let is_ihdr = dws_bytes_match(b, pos + 4u64, "IHDR")
+            if (pos == 8u64 && (!is_ihdr || n != 13u64)) || (pos != 8u64 && is_ihdr) || dws_bytes_match(b, pos + 4u64, "acTL") {
+                return .None
+            }
+            let expected_crc = dws_be32(b, end)
+            if dws_crc32_ieee(b, pos + 4u64, end) != expected_crc {
+                return .None
+            }
+            if dws_bytes_match(b, pos + 4u64, "IDAT") && n > 0u64 {
+                saw_idat = true
+            } else if dws_bytes_match(b, pos + 4u64, "IEND") {
+                if !saw_idat || n != 0u64 || end + 4u64 != size { return .None }
+                saw_iend = true
+                break
+            }
+            pos = end + 4u64
+        }
+        return if saw_iend { .Some((w, h)) } else { .None }
+    }
+    if mime == "image/jpeg" {
+        if size < 4u64 || b[0] != 0xFFu8 || b[1] != 0xD8u8 || b[2] != 0xFFu8 { return .None }
+        if b[size - 2u64] != 0xFFu8 || b[size - 1u64] != 0xD9u8 { return .None }
+        let i: u64 = 2u64
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let saw_sof = false
+        while i + 4u64 <= size {
+            if b[i] != 0xFFu8 { return .None }
+            while i < size && b[i] == 0xFFu8 { i += 1u64 }
+            if i >= size { return .None }
+            let marker = b[i]
+            i += 1u64
+            if marker == 0xD9u8 { break }
+            if i + 2u64 > size { return .None }
+            let n = dws_be16(b, i).to_u64()
+            if n < 2u64 || i + n > size - 2u64 { return .None }
+            if marker == 0xDAu8 {
+                if !saw_sof || n < 8u64 { return .None }
+                return if dws_fits_image(w, h) { .Some((w, h)) } else { .None }
+            }
+            if marker >= 0xC0u8 && marker <= 0xC2u8 {
+                if saw_sof || n < 11u64 { return .None }
+                saw_sof = true
+                h = dws_be16(b, i + 3u64)
+                w = dws_be16(b, i + 5u64)
+            }
+            i += n
+        }
+        return .None
+    }
+    if mime == "image/gif" {
+        if size < 14u64 { return .None }
+        if !dws_bytes_match(b, 0u64, "GIF87a") && !dws_bytes_match(b, 0u64, "GIF89a") { return .None }
+        let w = dws_le16(b, 6u64)
+        let h = dws_le16(b, 8u64)
+        if !dws_fits_image(w, h) { return .None }
+        let flags = b[10]
+        let gct: u64 = if flags >= 128u8 {
+            let p: u64 = 6u64
+            for _ in 0..(flags & 7u8).to_u64() { p *= 2u64 }
+            p
+        } else { 0u64 }
+        let pos: u64 = 13u64 + gct
+        let saw_img = false
+        while pos < size {
+            let tag = b[pos]
+            if tag == 0x3Bu8 {
+                return if pos + 1u64 == size && saw_img { .Some((w, h)) } else { .None }
+            } else if tag == 0x21u8 {
+                pos += 2u64
+                while pos < size && b[pos] != 0u8 { pos += 1u64 + b[pos].to_u64() }
+                if pos >= size { return .None }
+                pos += 1u64
+            } else if tag == 0x2Cu8 {
+                if saw_img || pos + 11u64 > size { return .None }
+                saw_img = true
+                let lflags = b[pos + 9u64]
+                let lct: u64 = if lflags >= 128u8 {
+                    let p: u64 = 6u64
+                    for _ in 0..(lflags & 7u8).to_u64() { p *= 2u64 }
+                    p
+                } else { 0u64 }
+                pos += 11u64 + lct
+                if pos >= size || b[pos] == 0u8 { return .None }
+                while pos < size && b[pos] != 0u8 { pos += 1u64 + b[pos].to_u64() }
+                if pos >= size { return .None }
+                pos += 1u64
+            } else {
+                return .None
+            }
+        }
+        return .None
+    }
+    if mime == "image/webp" {
+        if size < 30u64 || !dws_bytes_match(b, 0u64, "RIFF") || !dws_bytes_match(b, 8u64, "WEBP") { return .None }
+        if dws_le32(b, 4u64).to_u64() != size - 8u64 { return .None }
+        let pos: u64 = 12u64
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let saw_frame = false
+        while pos + 8u64 <= size {
+            let n = dws_le32(b, pos + 4u64).to_u64()
+            let data_pos = pos + 8u64
+            let next = data_pos + n + (n % 2u64)
+            if next > size || dws_bytes_match(b, pos, "ANIM") || dws_bytes_match(b, pos, "ANMF") { return .None }
+            if dws_bytes_match(b, pos, "VP8X") {
+                if pos != 12u64 || n != 10u64 || (b[data_pos] & 2u8) != 0u8 { return .None }
+                if !dws_fits_image(1u32 + dws_le24(b, data_pos + 4u64), 1u32 + dws_le24(b, data_pos + 7u64)) { return .None }
+            } else if dws_bytes_match(b, pos, "VP8 ") {
+                if saw_frame || n <= 10u64 || b[data_pos + 3u64] != 0x9Du8 || b[data_pos + 4u64] != 0x01u8 || b[data_pos + 5u64] != 0x2Au8 { return .None }
+                saw_frame = true
+                w = dws_le16(b, data_pos + 6u64) & 0x3FFFu32
+                h = dws_le16(b, data_pos + 8u64) & 0x3FFFu32
+            } else if dws_bytes_match(b, pos, "VP8L") {
+                if saw_frame || n <= 5u64 || b[data_pos] != 0x2Fu8 { return .None }
+                saw_frame = true
+                let packed = dws_le32(b, data_pos + 1u64)
+                w = (packed & 0x3FFFu32) + 1u32
+                h = ((packed >> 14) & 0x3FFFu32) + 1u32
+            }
+            pos = next
+        }
+        return if saw_frame && pos == size && dws_fits_image(w, h) { .Some((w, h)) } else { .None }
+    }
+    .None
+}
+
+priv fn dws_bytes_has_nul(bytes: [u8]) -> bool {
+    let lim = if bytes.len() > 8192 { 8192 } else { bytes.len() }
+    for i in 0..lim {
+        if bytes[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dws_bytes_is_valid_utf8(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            if i + 1 >= n { return false }
+            let b1 = bytes[i + 1]
+            if (b1 & 0xC0u8) != 0x80u8 || b0 < 0xC2u8 { return false }
+            i += 2
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            if i + 2 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
+            i += 3
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            if i + 3 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false }
+            if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
+            if b0 > 0xF4u8 || (b0 == 0xF4u8 && b1 >= 0x90u8) { return false }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dws_snapshot_file(
+    where: DomainWorkspaceWhere,
+    rel_path: str,
+    want_edit: bool,
+    want_image: bool,
+) -> Result<DwsFileSnapshot, (str, str)> needs { std.sys.Fs } {
+    let (full_path, st_len, st_dev, st_inode, st_nlink, st_mode) = match dws_resolve_confined(where.path, rel_path) {
+        .File { full_path, len, dev, inode, nlink, mode } => (full_path, len, dev, inode, nlink, mode),
+        .Missing { .. } => return .Ok(DwsFileSnapshot {
+            path: rel_path.clone(),
+            kind: "missing",
+            lines: [],
+            truncated: false,
+            image: .None,
+            edit_version: .None,
+            final_newline: false,
+            crlf: false,
+            has_bom: false,
+            mode: 420u32,
+        }),
+        .Blocked { code, message } => return .Err((code, message)),
+    }
+
+    let raw_bytes = match try std.sys.Fs.read(full_path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(("file_io", "the file is there and could not be read")),
+    }
+    let slice = raw_bytes.view_of()
+    let truncated = slice.len() > DWS_FILE_BYTES_MAX
+    let capped_len = if truncated { dws_utf8_floor_bytes(slice, DWS_FILE_BYTES_MAX) } else { slice.len() }
+
+    if dws_bytes_has_nul(slice) {
+        let preview_opt: Option<DwsImagePreview> = if want_image && slice.len() <= DWS_IMAGE_BYTES_MAX {
+            match dws_image_mime_for_path(rel_path) {
+                .Some(mime) => match domain_workspace_parse_raster_image(mime, slice) {
+                    .Some((w, h)) => .Some(DwsImagePreview {
+                        mime,
+                        width: w,
+                        height: h,
+                        data_b64: host_base64_encode(slice),
+                    }),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        return .Ok(DwsFileSnapshot {
+            path: rel_path.clone(),
+            kind: "binary",
+            lines: [],
+            truncated: if preview_opt.is_some() { false } else { truncated },
+            image: preview_opt,
+            edit_version: .None,
+            final_newline: false,
+            crlf: false,
+            has_bom: false,
+            mode: (st_mode & 511u16).to_u32(),
+        })
+    }
+
+    let has_bom = capped_len >= 3 && slice[0] == 0xEFu8 && slice[1] == 0xBBu8 && slice[2] == 0xBFu8
+    let start_off: u64 = if has_bom { 3 } else { 0 }
+    let body_bytes = std.bytes.Bytes.with_capacity(capped_len - start_off)
+    for i in start_off..capped_len {
+        body_bytes.push_byte(slice[i])
+    }
+    let valid_utf8 = !truncated && dws_bytes_is_valid_utf8(slice)
+    let text = body_bytes.into_str_lossy()
+
+    // Check CRLF consistency for round-trip writability.
+    let has_crlf = false
+    let has_bare_cr = false
+    let has_bare_lf = false
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == '\r' {
+            if i + 1 < text.len() && text.byte(i + 1) == '\n' {
+                has_crlf = true
+            } else {
+                has_bare_cr = true
+            }
+        } else if ch == '\n' {
+            if i == 0 || text.byte(i - 1) != '\r' {
+                has_bare_lf = true
+            }
+        }
+    }
+
+    let final_newline = !text.is_empty() && text.byte(text.len() - 1) == '\n'
+    let lines: Vec<str> = []
+    if !text.is_empty() {
+        let pos: u64 = 0
+        let tlen = text.len()
+        while pos < tlen {
+            let nl = pos
+            while nl < tlen && text.byte(nl) != '\n' {
+                nl += 1
+            }
+            let line_end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            if lines.len() >= DWS_FILE_LINES_MAX {
+                truncated = true
+                break
+            }
+            let line_len = line_end - pos
+            if line_len > DWS_LINE_CHARS_MAX {
+                truncated = true
+                let cut = dws_utf8_floor_str(text, pos, pos + DWS_LINE_CHARS_MAX)
+                lines.push(host_str_slice(text, pos, cut))
+            } else {
+                lines.push(host_str_slice(text, pos, line_end))
+            }
+            pos = nl + 1
+        }
+    }
+
+    // Re-lstat to confirm no concurrent change during read.
+    let st2 = match try std.sys.Fs.lstat(full_path) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(("file_io", "File changed during read")),
+    }
+    if st2.dev != st_dev || st2.inode != st_inode || st2.len != st_len || st2.kind != .File {
+        return .Err(("file_io", "File changed during read"))
+    }
+
+    let edit_version: Option<str> = if want_edit
+        && !where.read_only
+        && !truncated
+        && valid_utf8
+        && st_nlink == 1
+        && !has_bare_cr
+        && (!has_crlf || !has_bare_lf)
+        && ((st_mode & 0x0080u16) != 0u16)
+    {
+        let ver_in = std.bytes.Bytes.with_capacity(128 + slice.len())
+        ver_in.push_str(where.scope)
+        ver_in.push_byte(0u8)
+        ver_in.push_str(where.path)
+        ver_in.push_byte(0u8)
+        ver_in.push_str(rel_path)
+        ver_in.push_byte(0u8)
+        ver_in.push_str("$st_dev:$st_inode:$st_len")
+        ver_in.push_byte(0u8)
+        ver_in.push_bytes(slice)
+        .Some(host_sha256_hex(ver_in.view_of()))
+    } else {
+        .None
+    }
+
+    .Ok(DwsFileSnapshot {
+        path: rel_path.clone(),
+        kind: "text",
+        lines,
+        truncated,
+        image: .None,
+        edit_version,
+        final_newline,
+        crlf: has_crlf,
+        has_bom,
+        mode: (st_mode & 511u16).to_u32(),
+    })
+}
+
+priv fn dws_encode_file_view(snap: DwsFileSnapshot) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("path", snap.path)
+    w.field_str("kind", snap.kind)
+    w.key("lines")
+    w.begin_array()
+    for i in 0..snap.lines.len() {
+        w.str(snap.lines[i])
+    }
+    w.end_array()
+    if snap.image is .Some(img) {
+        w.key("image")
+        w.begin_object()
+        w.field_str("mime", img.mime)
+        w.field_u64("width", img.width.to_u64())
+        w.field_u64("height", img.height.to_u64())
+        w.field_str("data", img.data_b64)
+        w.end_object()
+    }
+    if snap.edit_version is .Some(ver) {
+        w.key("edit")
+        w.begin_object()
+        w.field_str("version", ver)
+        w.field_bool("finalNewline", snap.final_newline)
+        w.end_object()
+    }
+    w.field_bool("truncated", snap.truncated)
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Confined Breadth-First Tree Walk & Symbol/Text Search
+// ============================================================================
+
+priv fn dws_is_skipped_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".svn"
+        || name == ".hg"
+        || name == ".jj"
+        || name == ".sl"
+        || name == ".repo"
+        || name == "CVS"
+        || name == "node_modules"
+        || name == ".next"
+        || name == ".nuxt"
+        || name == "dist"
+        || name == "build"
+        || name == "out"
+        || name == "target"
+        || name == "venv"
+        || name == ".venv"
+        || name == "coverage"
+        || name == ".cache"
+        || name == "vendor"
+        || name == "__pycache__"
+        || name == ".turbo"
+        || name == ".parcel-cache"
+        || name == ".nsh"
+        || name == ".eta"
+        || name == ".yuki"
+        || name == ".idea"
+}
+
+priv fn dws_sort_strings(mut items: Vec<str>) {
+    // Simple insertion sort per directory level (levels are modest, deterministic ASCII order).
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0 && items[j - 1] > key {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = key
+        i += 1
+    }
+}
+
+priv fn dws_walk_tree(root: str, max_files: u64) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let truncated = false
+    let looked: u64 = 0
+    let level: Vec<str> = [""]
+
+    while !level.is_empty() && !truncated {
+        let next_dirs: Vec<str> = []
+        for li in 0..level.len() {
+            let rel_dir = level[li]
+            let entries = if rel_dir.is_empty() {
+                match try std.sys.Fs.list(root) { .Ok(es) => es, .Err(_) => continue }
+            } else {
+                match try std.sys.Fs.list(std.path.join(root, rel_dir)) { .Ok(es) => es, .Err(_) => continue }
+            }
+            let names: Vec<str> = Vec.with_capacity(entries.len())
+            for ei in 0..entries.len() {
+                let nm = entries[ei].name
+                if !dws_is_skipped_dir(nm) {
+                    names.push(nm.clone())
+                }
+            }
+            dws_sort_strings(mut names)
+            for ni in 0..names.len() {
+                looked += 1
+                if looked > DWS_TREE_LOOKED_MAX {
+                    truncated = true
+                    break
+                }
+                let nm = names[ni]
+                let child_rel = if rel_dir.is_empty() { nm.clone() } else { "$rel_dir/$nm" }
+                let child_full = if rel_dir.is_empty() { std.path.join(root, nm) } else { std.path.join(std.path.join(root, rel_dir), nm) }
+                let st = match try std.sys.Fs.lstat(child_full) {
+                    .Ok(s) => s,
+                    .Err(_) => continue,
+                }
+                if st.kind == .Symlink {
+                    continue
+                }
+                if st.kind == .Dir {
+                    next_dirs.push(child_rel)
+                } else if st.kind == .File {
+                    if files.len() >= max_files {
+                        truncated = true
+                        break
+                    }
+                    files.push(child_rel)
+                }
+            }
+            if truncated {
+                break
+            }
+        }
+        level = next_dirs
+    }
+    (files, truncated)
+}
+
+priv fn dws_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '$'
+        || b >= 0x80u8
+}
+
+priv fn dws_is_decl_keyword(word: str) -> bool {
+    word == "function"
+        || word == "class"
+        || word == "interface"
+        || word == "enum"
+        || word == "type"
+        || word == "struct"
+        || word == "trait"
+        || word == "const"
+        || word == "let"
+        || word == "var"
+        || word == "def"
+        || word == "fn"
+        || word == "func"
+        || word == "fun"
+        || word == "val"
+        || word == "record"
+        || word == "module"
+}
+
+priv fn dws_is_declaration(before: str, after: str) -> bool {
+    let bt = before.trim()
+    if host_starts_with(bt, "//")
+        || host_starts_with(bt, "*")
+        || host_starts_with(bt, "#")
+        || host_starts_with(bt, "/*")
+        || host_starts_with(bt, "import ")
+        || host_starts_with(bt, "export {")
+    {
+        return false
+    }
+    // Check if `before` ends with `<decl_keyword> `
+    if !before.is_empty() {
+        let end = before.len()
+        while end > 0 && (before.byte(end - 1) == ' ' || before.byte(end - 1) == '\t') {
+            end -= 1
+        }
+        if end < before.len() {
+            // Optional `*` after `function`
+            if end > 0 && before.byte(end - 1) == '*' {
+                end -= 1
+                while end > 0 && (before.byte(end - 1) == ' ' || before.byte(end - 1) == '\t') {
+                    end -= 1
+                }
+            }
+            let start = end
+            while start > 0 && dws_is_ident_byte(before.byte(start - 1)) {
+                start -= 1
+            }
+            let kw = host_str_slice(before, start, end)
+            if dws_is_decl_keyword(kw) {
+                return true
+            }
+        }
+    }
+    // Assignment at start of line (`name = ...`, not `==` or `=>`)
+    if bt.is_empty() {
+        let at = after.trim()
+        if !at.is_empty() && at.byte(0) == '=' {
+            if at.len() == 1 || (at.byte(1) != '=' && at.byte(1) != '>') {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn dws_utf16_len(s: str, byte_end: u64) -> u64 {
+    let lim = if byte_end > s.len() { s.len() } else { byte_end }
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < lim {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            units += 1
+            i += 1
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            units += 1
+            i += 2
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            units += 1
+            i += 3
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            units += 2
+            i += 4
+        } else {
+            units += 1
+            i += 1
+        }
+    }
+    units
+}
+
+priv fn dws_match_line(line: str, query: str, mode: str) -> Option<u64> {
+    let pos: u64 = 0
+    while dws_find_substr(line, query, pos) is .Some(found) {
+        if mode == "text" {
+            return .Some(found)
+        }
+        let end = found + query.len()
+        let left_ok = found == 0 || !dws_is_ident_byte(line.byte(found - 1))
+        let right_ok = end >= line.len() || !dws_is_ident_byte(line.byte(end))
+        if left_ok && right_ok {
+            let is_decl = dws_is_declaration(host_str_slice(line, 0, found), host_str_slice(line, end, line.len()))
+            if is_decl == (mode == "definition") {
+                return .Some(found)
+            }
+        }
+        pos = end
+    }
+    .None
+}
+

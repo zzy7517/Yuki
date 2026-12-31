@@ -1,7 +1,7 @@
 // Run on the execution machine. Only this projection may leave it. A context
 // reading is never a charge. Codex input includes cache and output includes reasoning.
 import type { DatabaseSync as SqliteDatabase } from "node:sqlite";
-import type { Session, TokenTotals } from "@botiverse/oar";
+import type { NativeUsageSession, TokenTotals } from "./contracts";
 import { createReadStream, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -372,7 +372,7 @@ function addIndexedChildren(
   }
 }
 
-type OpenSession = Pick<Session, "id" | "graph" | "nativeSessionFile">;
+type OpenSession = NativeUsageSession;
 
 /** A missing index, old CLI, retired session or unreadable child is normal.
  * Only traverse edges reachable from the exact root. No directory or time scan. */

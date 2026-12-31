@@ -5,8 +5,11 @@
  *
  * Layout inside Yuki.app/Contents/Resources:
  *   nsh/yuki-bootstrap         launcher the client starts
+ *   host/bin/yuki-server       optional Universal (arm64 + x86_64) Blood server
+ *   host/bin/libsqlite3.dylib  optional Universal SQLite >= 3.51.3 beside yuki-server
+ *   host/assets/               relocated Blood runtime assets (`native/server/assets/`)
  *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
- *   host/runtime/              deployed @yuki/host tree, run by that Node
+ *   host/runtime/              deployed @yuki/host tree + @yuki/browser-engine companion
  *   host/apps/remote/dist/     prebuilt @yuki/remote bundle for SSH deploys
  */
 import { execFileSync } from "node:child_process";
@@ -17,6 +20,7 @@ import {
   chmodSync,
   closeSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -47,6 +51,7 @@ const UNIVERSAL_MACH_O_MAGICS = new Map([
 
 export const NODE_VERSION = "24.22.3";
 export const NODE_DIST = `https://nodejs.org/dist/v${NODE_VERSION}`;
+export const UNIVERSAL_MACOS_ARCHES = ["arm64", "x86_64"];
 
 /** Official Darwin archives of the pinned Node, checked against SHASUMS256.txt. */
 export const DARWIN_NODE = {
@@ -68,13 +73,35 @@ export const REMOTE_BUNDLE_FILES = {
   relay: "yuki-remote-relay.cjs",
 };
 
+export const SERVER_ASSET_PATHS = {
+  artifactsLibs: "artifacts-libs",
+  artifactsTemplates: "artifacts-templates",
+  bundledPrices: "bundled-prices.json.gz",
+};
+
+export const REQUIRED_ARTIFACT_TEMPLATES = [
+  "3d.html",
+  "data.html",
+  "design.html",
+  "docs.html",
+  "motion.html",
+  "sheets.html",
+  "slides.html",
+  "whiteboard.html",
+];
+
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
 
 export function hostLayout(resources) {
   const host = join(resources, "host");
+  const bin = join(host, "bin");
   return {
     launcher: join(resources, "nsh", "yuki-bootstrap"),
     host,
+    bin,
+    bloodServer: join(bin, "yuki-server"),
+    bloodSqlite: join(bin, "libsqlite3.dylib"),
+    assets: join(host, "assets"),
     runtime: join(host, "runtime"),
     remoteDist: join(host, "apps", "remote", "dist"),
     node: (arch) => join(host, "node", arch, "bin", "node"),
@@ -350,7 +377,7 @@ export function deployHost(root, dest) {
   );
   chmodSync(join(dest, "desktop-launch.mjs"), 0o755);
   copyFileSync(
-    join(root, "apps/host/browser-agent.mjs"),
+    join(root, "packages/browser-engine/bin/browser-agent.mjs"),
     join(dest, "browser-agent.mjs"),
   );
   chmodSync(join(dest, "browser-agent.mjs"), 0o755);
@@ -449,7 +476,222 @@ export function assertEmbeddedRemote(hostDir) {
   }
 }
 
-export async function embedDesktopHost({ root, bundle, cacheDir }) {
+/**
+ * Verify via `lipo -verify_arch` that a Mach-O binary carries every required
+ * Universal macOS architecture slice (`arm64` and `x86_64` by default).
+ */
+export function verifyUniversalBinary(
+  binaryPath,
+  { exec = run, arches = UNIVERSAL_MACOS_ARCHES } = {},
+) {
+  if (!existsSync(binaryPath)) {
+    throw new Error(`Universal Mach-O binary is missing: ${binaryPath}`);
+  }
+  if (!isMachOFile(binaryPath)) {
+    throw new Error(`File is not a valid Mach-O binary: ${binaryPath}`);
+  }
+  exec("lipo", [binaryPath, "-verify_arch", ...arches]);
+}
+
+/**
+ * Combine thin architecture slices (`arm64`, `x86_64`) into a Universal Mach-O
+ * binary using `lipo -create` and immediately verify all slices.
+ */
+export function createUniversalBinary(
+  inputs,
+  outputPath,
+  { exec = run, arches = UNIVERSAL_MACOS_ARCHES } = {},
+) {
+  if (!Array.isArray(inputs) || inputs.length < 2) {
+    throw new Error(
+      "createUniversalBinary requires at least two thin Mach-O inputs",
+    );
+  }
+  for (const input of inputs) {
+    if (!existsSync(input) || !isMachOFile(input)) {
+      throw new Error(`Invalid Mach-O slice input: ${String(input)}`);
+    }
+  }
+  mkdirSync(resolve(outputPath, ".."), { recursive: true });
+  exec("lipo", ["-create", ...inputs, "-output", outputPath]);
+  verifyUniversalBinary(outputPath, { exec, arches });
+  return outputPath;
+}
+
+/**
+ * Bundle Universal `yuki-server` and optional sibling Universal `libsqlite3.dylib`
+ * into `Contents/Resources/host/bin/`. Keeps the existing Node 24 rollback runtime
+ * untouched (`YUKI_HOST_BACKEND=node`).
+ */
+export function embedBloodBinaries({
+  resources,
+  bloodServer,
+  bloodSqlite,
+  verifyUniversal = true,
+  exec = run,
+}) {
+  if (!bloodServer && !bloodSqlite) {
+    return { bundled: false, bloodServer: null, bloodSqlite: null };
+  }
+  if (!bloodServer) {
+    throw new Error("Cannot bundle libsqlite3.dylib without yuki-server");
+  }
+  if (!existsSync(bloodServer) || !isMachOFile(bloodServer)) {
+    throw new Error(
+      `Blood server binary is missing or not a Mach-O file: ${bloodServer}`,
+    );
+  }
+  if (bloodSqlite && (!existsSync(bloodSqlite) || !isMachOFile(bloodSqlite))) {
+    throw new Error(
+      `Blood libsqlite3.dylib is missing or not a Mach-O file: ${bloodSqlite}`,
+    );
+  }
+  if (verifyUniversal) {
+    verifyUniversalBinary(bloodServer, { exec });
+    if (bloodSqlite) {
+      verifyUniversalBinary(bloodSqlite, { exec });
+    }
+  }
+  const layout = hostLayout(resources);
+  mkdirSync(layout.bin, { recursive: true });
+  copyFileSync(bloodServer, layout.bloodServer);
+  chmodSync(layout.bloodServer, 0o755);
+  let bundledSqlite = null;
+  if (bloodSqlite) {
+    copyFileSync(bloodSqlite, layout.bloodSqlite);
+    chmodSync(layout.bloodSqlite, 0o755);
+    bundledSqlite = layout.bloodSqlite;
+  }
+  return {
+    bundled: true,
+    bloodServer: layout.bloodServer,
+    bloodSqlite: bundledSqlite,
+  };
+}
+
+/**
+ * Validate `Contents/Resources/host/bin/{yuki-server,libsqlite3.dylib}` when
+ * bundled (or fail closed if `requireBlood` is set and missing).
+ */
+export function assertEmbeddedBloodBinaries(
+  bundle,
+  { requireBlood = false, verifyUniversal = false, exec = run } = {},
+) {
+  const layout = hostLayout(join(bundle, "Contents", "Resources"));
+  const hasServer = existsSync(layout.bloodServer);
+  const hasSqlite = existsSync(layout.bloodSqlite);
+  if (!hasServer && !hasSqlite) {
+    if (requireBlood) {
+      throw new Error(`Packaged host is missing ${layout.bloodServer}`);
+    }
+    return { bundled: false, bloodServer: null, bloodSqlite: null };
+  }
+  if (hasSqlite && !hasServer) {
+    throw new Error(
+      `Packaged host has ${layout.bloodSqlite} without ${layout.bloodServer}`,
+    );
+  }
+  if (!isMachOFile(layout.bloodServer)) {
+    throw new Error(
+      `Packaged yuki-server is not a valid Mach-O binary: ${layout.bloodServer}`,
+    );
+  }
+  accessSync(layout.bloodServer, constants.X_OK);
+  if (hasSqlite && !isMachOFile(layout.bloodSqlite)) {
+    throw new Error(
+      `Packaged libsqlite3.dylib is not a valid Mach-O binary: ${layout.bloodSqlite}`,
+    );
+  }
+  if (verifyUniversal) {
+    verifyUniversalBinary(layout.bloodServer, { exec });
+    if (hasSqlite) {
+      verifyUniversalBinary(layout.bloodSqlite, { exec });
+    }
+  }
+  return {
+    bundled: true,
+    bloodServer: layout.bloodServer,
+    bloodSqlite: hasSqlite ? layout.bloodSqlite : null,
+  };
+}
+
+/**
+ * Copy relocated server runtime assets (`native/server/assets/`) into
+ * `Contents/Resources/host/assets/` so packaged Blood builds carry offline
+ * artifact libraries, HTML templates, and bundled model prices without
+ * depending on legacy `apps/host/src/` paths.
+ */
+export function embedServerAssets(root, dest) {
+  const srcRoot = join(root, "native", "server", "assets");
+  const libsSrc = join(srcRoot, SERVER_ASSET_PATHS.artifactsLibs);
+  const templatesSrc = join(srcRoot, SERVER_ASSET_PATHS.artifactsTemplates);
+  const pricesSrc = join(srcRoot, SERVER_ASSET_PATHS.bundledPrices);
+  for (const path of [libsSrc, templatesSrc, pricesSrc]) {
+    if (!existsSync(path)) {
+      throw new Error(`Missing server runtime asset source: ${path}`);
+    }
+  }
+  rmSync(dest, { recursive: true, force: true });
+  mkdirSync(dest, { recursive: true });
+  cpSync(libsSrc, join(dest, SERVER_ASSET_PATHS.artifactsLibs), {
+    recursive: true,
+  });
+  cpSync(templatesSrc, join(dest, SERVER_ASSET_PATHS.artifactsTemplates), {
+    recursive: true,
+  });
+  copyFileSync(pricesSrc, join(dest, SERVER_ASSET_PATHS.bundledPrices));
+  return dest;
+}
+
+/**
+ * Verify `Contents/Resources/host/assets/` carries non-empty artifact libs,
+ * all 8 HTML artifact templates, and `bundled-prices.json.gz`.
+ */
+export function assertEmbeddedAssets(hostDir) {
+  const assetsDir = join(hostDir, "assets");
+  const libsDir = join(assetsDir, SERVER_ASSET_PATHS.artifactsLibs);
+  const templatesDir = join(assetsDir, SERVER_ASSET_PATHS.artifactsTemplates);
+  const pricesPath = join(assetsDir, SERVER_ASSET_PATHS.bundledPrices);
+  if (!existsSync(libsDir) || !statSync(libsDir).isDirectory()) {
+    throw new Error(`Packaged host is missing ${libsDir}`);
+  }
+  if (readdirSync(libsDir).length === 0) {
+    throw new Error(
+      `Packaged host artifact libs directory is empty: ${libsDir}`,
+    );
+  }
+  if (!existsSync(templatesDir) || !statSync(templatesDir).isDirectory()) {
+    throw new Error(`Packaged host is missing ${templatesDir}`);
+  }
+  for (const template of REQUIRED_ARTIFACT_TEMPLATES) {
+    const file = join(templatesDir, template);
+    if (
+      !existsSync(file) ||
+      !statSync(file).isFile() ||
+      statSync(file).size === 0
+    ) {
+      throw new Error(`Packaged host is missing artifact template ${file}`);
+    }
+  }
+  if (
+    !existsSync(pricesPath) ||
+    !statSync(pricesPath).isFile() ||
+    statSync(pricesPath).size === 0
+  ) {
+    throw new Error(`Packaged host is missing ${pricesPath}`);
+  }
+  return assetsDir;
+}
+
+export async function embedDesktopHost({
+  root,
+  bundle,
+  cacheDir,
+  bloodServer,
+  bloodSqlite,
+  verifyUniversal = true,
+  exec = run,
+}) {
   const resources = join(bundle, "Contents", "Resources");
   const layout = hostLayout(resources);
   mkdirSync(join(resources, "nsh"), { recursive: true });
@@ -473,13 +715,21 @@ export async function embedDesktopHost({ root, bundle, cacheDir }) {
     chmodSync(layout.node(arch), 0o755);
   }
   deployHost(root, layout.runtime);
+  embedServerAssets(root, layout.assets);
   buildEmbeddedRemote(root, layout.remoteDist);
+  embedBloodBinaries({
+    resources,
+    bloodServer,
+    bloodSqlite,
+    verifyUniversal,
+    exec,
+  });
   writeFileSync(layout.launcher, launcherScript());
   chmodSync(layout.launcher, 0o755);
   return layout;
 }
 
-export function assertEmbedded(bundle) {
+export function assertEmbedded(bundle, options = {}) {
   const layout = hostLayout(join(bundle, "Contents", "Resources"));
   for (const path of [
     layout.launcher,
@@ -487,12 +737,15 @@ export function assertEmbedded(bundle) {
     layout.node("x64"),
     join(layout.runtime, "supervisor.mjs"),
     join(layout.runtime, "desktop-launch.mjs"),
+    join(layout.runtime, "browser-agent.mjs"),
   ]) {
     if (!existsSync(path)) {
       throw new Error(`Packaged host is missing ${path}`);
     }
   }
   assertUniversalRuntime(layout.runtime);
+  assertEmbeddedAssets(layout.host);
   assertEmbeddedRemote(layout.host);
+  assertEmbeddedBloodBinaries(bundle, options);
   return layout;
 }

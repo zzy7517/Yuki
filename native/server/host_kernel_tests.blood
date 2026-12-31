@@ -1,0 +1,1065 @@
+namespace yuki_server
+
+priv fn kernel_decode_ws_server_texts(buf: std.bytes.Bytes) -> Vec<str> fails { ServerError } {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    let total = buf.len()
+    while pos < total {
+        if pos + 2 > total {
+            fail ServerError.Framing { detail: "truncated server ws frame header" }
+        }
+        let b0 = buf.byte(pos)
+        let b1 = buf.byte(pos + 1)
+        let opcode = b0 & 0x0Fu8
+        let masked = (b1 & 0x80u8) != 0u8
+        if masked {
+            fail ServerError.Framing { detail: "server ws frame must be unmasked" }
+        }
+        let len7 = (b1 & 0x7Fu8).to_u64()
+        let hdr_len: u64 = 2
+        let plen: u64 = len7
+        if len7 == 126u64 {
+            if pos + 4 > total {
+                fail ServerError.Framing { detail: "truncated 16-bit ws length" }
+            }
+            plen = (buf.byte(pos + 2).to_u64() << 8) | buf.byte(pos + 3).to_u64()
+            hdr_len = 4
+        } else if len7 == 127u64 {
+            if pos + 10 > total {
+                fail ServerError.Framing { detail: "truncated 64-bit ws length" }
+            }
+            plen = (buf.byte(pos + 2).to_u64() << 56)
+                | (buf.byte(pos + 3).to_u64() << 48)
+                | (buf.byte(pos + 4).to_u64() << 40)
+                | (buf.byte(pos + 5).to_u64() << 32)
+                | (buf.byte(pos + 6).to_u64() << 24)
+                | (buf.byte(pos + 7).to_u64() << 16)
+                | (buf.byte(pos + 8).to_u64() << 8)
+                | buf.byte(pos + 9).to_u64()
+            hdr_len = 10
+        }
+        if pos + hdr_len + plen > total {
+            fail ServerError.Framing { detail: "truncated ws payload" }
+        }
+        if opcode == HOST_WS_OP_TEXT {
+            let text_bytes = std.bytes.Bytes.with_capacity(plen)
+            text_bytes.push_bytes(buf.view_range(pos + hdr_len, pos + hdr_len + plen))
+            out.push(text_bytes.into_str_lossy())
+        }
+        pos += hdr_len + plen
+    }
+    out
+}
+
+priv fn kernel_init_test_db(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS setting (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS mutation_dedup (
+            id TEXT PRIMARY KEY,
+            op TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS tx_probe_item (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL
+         );",
+    )?
+}
+
+priv fn kernel_make_large_string(n: u64, ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+priv fn kernel_str_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1u64
+    for i in 0..limit {
+        let ok = for j in 0..nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+test "kernel-probe runs end-to-end in isolated TempDir" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-kprobe")?
+        defer tmp.close_quiet()
+        let summary = host_kernel_run_probe(tmp.path())?
+        assert kernel_str_contains(summary, "ok kernel-probe")
+    }
+}
+
+// ============================================================================
+// Exhaustive Blood Unit Tests (S1, F1, F2, F3, F4)
+// ============================================================================
+
+test "F2 HostTxStager nested poisoned rollback discards overlay, dirty, events, and io" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-txrb")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "tx.sqlite"), 5000)?
+        defer db.close_quiet()
+        kernel_init_test_db(db)?
+
+        let stager = HostTxStager.new()
+        let overlay = HostTxOverlayState.new()
+        overlay.drafts.insert("existing", "{\"keep\":true}")
+
+        // Outer begins and writes a SQLite row + stages overlay/dirty/events/io.
+        stager.begin(db)?
+        assert stager.depth() == 1u32
+        db.exec("INSERT INTO tx_probe_item (id, label) VALUES ('row-1', 'outer');")?
+        stager.stage_overlay(.RemoveDraft { conv_id: "existing" })
+        stager.stage_dirty_now("conversations")
+        stager.stage_event(HostWireOutboundEvent {
+            target: "conversations",
+            name: "draft:removed",
+            data_json: "{}",
+            at_ms: 10i64,
+        })
+        stager.stage_io(.CancelAndReapAcpSessions { session_ids: ["s1"], min_turn_gen: 1u64 })
+
+        // Nested inner begins, writes a second row, then fails and aborts.
+        stager.begin(db)?
+        assert stager.depth() == 2u32
+        db.exec("INSERT INTO tx_probe_item (id, label) VALUES ('row-2', 'inner');")?
+        stager.stage_dirty_paced("tasks")
+        stager.abort_scope(db, "inner FK violation")
+        assert stager.depth() == 1u32
+        assert stager.is_poisoned()
+
+        // Even if outer catches the inner failure and attempts commit_scope, poisoned forces ROLLBACK!
+        let res = try stager.commit_scope(db)
+        assert res is .Err(ServerError.Assertion { .. })
+        assert stager.depth() == 0u32
+        assert !stager.is_poisoned()
+
+        let (ov_n, dt_n, ev_n, io_n) = stager.staged_counts()
+        assert ov_n == 0u64 && dt_n == 0u64 && ev_n == 0u64 && io_n == 0u64
+        // Zero DB rows persisted, zero overlay mutations!
+        assert db.query_i64("SELECT COUNT(*) FROM tx_probe_item;")? == 0i64
+        assert overlay.drafts.lookup("existing") == .Some("{\"keep\":true}")
+
+        // Subsequent clean nested transaction commits atomically and deduplicates DirtySet.
+        stager.begin(db)?
+        db.exec("INSERT INTO tx_probe_item (id, label) VALUES ('row-ok', 'clean');")?
+        stager.begin(db)?
+        stager.stage_dirty_paced("tasks")
+        stager.stage_dirty_now("tasks")
+        stager.stage_dirty_paced("tasks")
+        stager.stage_dirty_now("conversations")
+        stager.stage_dirty_unregistered("tasks.gone")
+        stager.stage_overlay(.PutDraft { conv_id: "c-new", payload_json: "{\"v\":1}" })
+        stager.stage_io(.EvictRevokedDeviceConns { device_id: "dev-9" })
+        // Inner commit returns .None (defers to outermost).
+        let inner_out = stager.commit_scope(db)?
+        assert inner_out.is_none()
+        assert stager.depth() == 1u32
+
+        let .Some(bundle) = stager.commit_scope(db)? else {
+            assert false
+            return
+        }
+        assert stager.depth() == 0u32
+        assert db.query_i64("SELECT COUNT(*) FROM tx_probe_item;")? == 1i64
+        // "tasks" promoted from paced -> immediate, not downgraded by later paced mark.
+        assert bundle.dirty.immediate.len() == 2u64
+        assert bundle.dirty.paced.len() == 0u64
+        assert bundle.dirty.unregistered.len() == 1u64
+        assert bundle.dirty.unregistered[0] == "tasks.gone"
+        assert bundle.io_actions.len() == 1u64
+
+        host_tx_apply_overlay_effects(mut overlay, move bundle.overlay_effects)
+        assert overlay.drafts.lookup("c-new") == .Some("{\"v\":1}")
+    }
+}
+
+test "S1 writer_epoch monotonic advance, crash vs clean handoff detection, and 4-tuple TurnFence" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-epoch")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "epoch.sqlite"), 5000)?
+        defer db.close_quiet()
+        kernel_init_test_db(db)?
+
+        // Fresh DB: epoch 0, clean handoff true (nothing crashed before first boot).
+        assert host_tx_read_writer_epoch(db)? == 0i64
+        assert host_tx_was_clean_handoff(db, 0i64)?
+
+        // Instance 1 starts -> epoch 1. Crashes without marking clean handoff!
+        let e1 = host_tx_advance_writer_epoch(db, 1000i64)?
+        assert e1 == 1i64
+        assert !host_tx_was_clean_handoff(db, e1)?
+
+        // Instance 2 starts -> observes prev_epoch=1 was NOT clean, advances to epoch 2.
+        let prev_before_2 = host_tx_read_writer_epoch(db)?
+        assert prev_before_2 == 1i64
+        assert !host_tx_was_clean_handoff(db, prev_before_2)?
+        let e2 = host_tx_advance_writer_epoch(db, 2000i64)?
+        assert e2 == 2i64
+
+        // Instance 2 performs graceful Phase 3 handoff.
+        host_tx_mark_clean_handoff(db, e2, 2500i64)?
+        assert host_tx_was_clean_handoff(db, e2)?
+
+        // Instance 3 starts -> observes prev_epoch=2 WAS clean, advances to epoch 3.
+        let e3 = host_tx_advance_writer_epoch(db, 3000i64)?
+        assert e3 == 3i64
+        assert (try host_tx_mark_clean_handoff(db, e1, 3500i64)) is .Err(ServerError.InvalidArg { .. })
+        assert host_tx_was_clean_handoff(db, e2)?
+        assert !host_tx_was_clean_handoff(db, e3)?
+
+        // 4-tuple TurnFence validation: all 4 components must match strictly.
+        let expected = TurnFence { host_epoch: e3, session_id: "sess-1", turn_gen: 4u64, run_token: "rt-4" }
+        assert expected.matches(TurnFence { host_epoch: e3, session_id: "sess-1", turn_gen: 4u64, run_token: "rt-4" })
+        assert !expected.matches(TurnFence { host_epoch: e2, session_id: "sess-1", turn_gen: 4u64, run_token: "rt-4" })
+        assert !expected.matches(TurnFence { host_epoch: e3, session_id: "sess-2", turn_gen: 4u64, run_token: "rt-4" })
+        assert !expected.matches(TurnFence { host_epoch: e3, session_id: "sess-1", turn_gen: 5u64, run_token: "rt-4" })
+        assert !expected.matches(TurnFence { host_epoch: e3, session_id: "sess-1", turn_gen: 4u64, run_token: "rt-old" })
+        assert expected.is_epoch_current(e3)
+        assert !expected.is_epoch_current(e3 + 1i64)
+    }
+}
+
+test "F1 CallerContext scopes and cross-channel mutation_dedup across RelayE2ee and DevboxUnixE2ee" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dedup")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "dedup.sqlite"), 5000)?
+        defer db.close_quiet()
+        kernel_init_test_db(db)?
+
+        let local = CallerContext.local(1u64, 100i64)
+        let relay = CallerContext.paired(2u64, "dev-ios-1", .RelayE2ee, .Some(["client"]), .None, 100i64)
+        let devbox = CallerContext.paired(3u64, "dev-ios-1", .DevboxUnixE2ee, .Some(["tasks.read", "tasks.create"]), .Some(501u32), 100i64)
+        let other_dev = CallerContext.paired(4u64, "dev-mac-2", .SshTunnel, .Some(["read"]), .None, 100i64)
+
+        // Owner vs non-owner & wildcard target="*" prohibition.
+        assert caller_is_owner(local)
+        assert caller_permits_target_read(local, "*")
+        assert !caller_is_owner(relay)
+        assert !caller_is_owner(devbox)
+        assert !caller_permits_target_read(relay, "*")
+        assert !caller_permits_target_read(devbox, "*")
+        assert !caller_permits_target_read(other_dev, "*")
+        // Scoped device permissions.
+        assert caller_permits_target_read(devbox, "tasks")
+        assert caller_permits_target_read(devbox, "tasks.t42")
+        assert !caller_permits_target_read(devbox, "conversations")
+        assert caller_permits_op(devbox, "tasks", "create")
+        assert !caller_permits_op(devbox, "tasks", "delete")
+        assert !caller_permits_op(relay, "relay", "revokeDevice")
+        assert !caller_permits_op(relay, "plugins", "setEnabled")
+        assert caller_permits_op(relay, "tasks", "create")
+        assert caller_permits_op(other_dev, "tasks", "list")
+        assert !caller_permits_op(other_dev, "tasks", "create")
+
+        // Validation rejects empty and > 128 byte clientMutationId.
+        assert (try host_mutation_validate_id("")) is .Err(ServerError.InvalidArg { .. })
+        assert (try host_mutation_validate_id(kernel_make_large_string(129u64, 'x'))) is .Err(ServerError.InvalidArg { .. })
+        host_mutation_validate_id(kernel_make_large_string(128u64, 'x'))?
+
+        // Cross-channel key derivation: RelayE2ee + DevboxUnixE2ee with same device_id -> IDENTICAL key!
+        let k_relay = host_mutation_dedup_key(relay, "cmid-001")?
+        let k_devbox = host_mutation_dedup_key(devbox, "cmid-001")?
+        let k_other = host_mutation_dedup_key(other_dev, "cmid-001")?
+        let k_local = host_mutation_dedup_key(local, "cmid-001")?
+        assert k_relay == k_devbox
+        assert k_relay.len() == 64u64
+        assert k_relay != k_other
+        assert kernel_str_contains(k_local, "local:")
+        assert k_local != k_relay
+
+        // First call over RelayE2ee -> Miss -> record in DB.
+        let now_ms: i64 = 10_000i64
+        let args_a = "{\"projectId\":\"p1\",\"title\":\"Ship N7\"}"
+        match host_mutation_dedup_check(db, relay, "cmid-001", "tasks.create", args_a, now_ms)? {
+            .Miss { dedup_key, payload_hash } => {
+                assert dedup_key == k_relay
+                host_mutation_dedup_record(
+                    db,
+                    HostMutationDedupEntry {
+                        dedup_key,
+                        op: "tasks.create",
+                        payload_hash,
+                        response_json: "{\"id\":\"task-1\",\"number\":1}",
+                        now_ms,
+                        ttl_ms: HOST_MUTATION_DEDUP_TTL_MS,
+                    },
+                )?
+            },
+            _ => assert false,
+        }
+
+        // Exact retry over DevboxUnixE2ee (same device_id, switched transport) -> Replay cached response!
+        match host_mutation_dedup_check(db, devbox, "cmid-001", "tasks.create", args_a, now_ms + 500i64)? {
+            .Replay { response_json } => assert response_json == "{\"id\":\"task-1\",\"number\":1}",
+            _ => assert false,
+        }
+
+        // Same clientMutationId with different payload -> Conflict!
+        match host_mutation_dedup_check(db, devbox, "cmid-001", "tasks.create", "{\"projectId\":\"p1\",\"title\":\"Different\"}", now_ms + 501i64)? {
+            .Conflict { detail } => assert kernel_str_contains(detail, "mutation_id_conflict"),
+            _ => assert false,
+        }
+
+        // Same clientMutationId with different op -> Conflict!
+        match host_mutation_dedup_check(db, devbox, "cmid-001", "tasks.update", args_a, now_ms + 502i64)? {
+            .Conflict { detail } => assert kernel_str_contains(detail, "mutation_id_conflict"),
+            _ => assert false,
+        }
+
+        // Different device with same clientMutationId -> independent namespace (Miss)!
+        assert (host_mutation_dedup_check(db, other_dev, "cmid-001", "tasks.create", args_a, now_ms + 503i64)?) is .Miss { .. }
+
+        // After 24h TTL expires, lookup evicts expired entry and returns Miss.
+        let after_ttl = now_ms + HOST_MUTATION_DEDUP_TTL_MS + 1i64
+        assert (host_mutation_dedup_check(db, devbox, "cmid-001", "tasks.create", args_a, after_ttl)?) is .Miss { .. }
+
+        // Record two rows (one short TTL, one long TTL) and verify purge_expired.
+        host_mutation_dedup_record(
+            db,
+            HostMutationDedupEntry {
+                dedup_key: "exp-1",
+                op: "tasks.create",
+                payload_hash: "h1",
+                response_json: "{}",
+                now_ms: 1000i64,
+                ttl_ms: 500i64,
+            },
+        )?
+        host_mutation_dedup_record(
+            db,
+            HostMutationDedupEntry {
+                dedup_key: "live-1",
+                op: "tasks.create",
+                payload_hash: "h2",
+                response_json: "{}",
+                now_ms: 1000i64,
+                ttl_ms: 5000i64,
+            },
+        )?
+        assert host_mutation_dedup_purge_expired(db, 2000i64)? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM mutation_dedup;")? == 1i64
+    }
+}
+
+test "F3 target:missing retains sub, auto-pushes v1 snapshot on creation, and omits at field" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(10u64, CallerContext.local(10u64, 0i64), [])
+
+    // Subscribe to a target that does not exist yet.
+    let res = eng.subscribe(10u64, "tasks.t99", .None, false, .None, 1_000_000_000u64)
+    assert res is .Enqueued { .. }
+    assert eng.conn_is_subscribed(10u64, "tasks.t99")
+    let .Some(b0) = eng.conn_baseline(10u64, "tasks.t99") else {
+        assert false
+        return
+    }
+    assert !b0.has_baseline && b0.version == 0i64
+
+    let frames0 = kernel_decode_ws_server_texts(eng.conn_take_outbox(10u64))?
+    assert frames0.len() == 1u64
+    assert frames0[0] == "{\"type\":\"event\",\"target\":\"tasks.t99\",\"name\":\"target:missing\",\"data\":null}"
+    assert !kernel_str_contains(frames0[0], "\"at\"")
+
+    // Target appears later -> engine automatically pushes v1 full snapshot without re-subscribing!
+    let snap1 = WireTargetSnapshot.from_pairs([
+        ("task", "{\"id\":\"t99\",\"title\":\"Created\"}"),
+        ("usage", "{\"total\":0}"),
+    ])
+    assert eng.on_target_dirty("tasks.t99", .Some(snap1.clone_snap()), true, 2_000_000_000u64) == 1u64
+    let .Some(b1) = eng.conn_baseline(10u64, "tasks.t99") else {
+        assert false
+        return
+    }
+    assert b1.has_baseline && b1.version == 1i64
+    let frames1 = kernel_decode_ws_server_texts(eng.conn_take_outbox(10u64))?
+    assert frames1.len() == 1u64
+    assert kernel_str_contains(frames1[0], "\"type\":\"state\"")
+    assert kernel_str_contains(frames1[0], "\"version\":1")
+    assert kernel_str_contains(frames1[0], "\"snapshot\":")
+
+    // Idempotent re-subscribe with same compact=false and version>=1 sends 0 frames (PM 058)!
+    let _ = eng.subscribe(10u64, "tasks.t99", .None, false, .Some(snap1.clone_snap()), 2_100_000_000u64)
+    assert eng.conn_outbox_len(10u64) == 0u64
+
+    // Only "usage" changes -> sends minimal patch (v2) with ONLY "usage" in patch.sections!
+    let snap2 = WireTargetSnapshot.from_pairs([
+        ("task", "{\"id\":\"t99\",\"title\":\"Created\"}"),
+        ("usage", "{\"total\":42}"),
+    ])
+    assert eng.on_target_dirty("tasks.t99", .Some(snap2.clone_snap()), true, 3_000_000_000u64) == 1u64
+    let frames2 = kernel_decode_ws_server_texts(eng.conn_take_outbox(10u64))?
+    assert frames2.len() == 1u64
+    assert kernel_str_contains(frames2[0], "\"version\":2")
+    assert kernel_str_contains(frames2[0], "\"patch\":{\"sections\":{\"usage\":{\"total\":42}}")
+    assert !kernel_str_contains(frames2[0], "\"title\":\"Created\"")
+
+    // Identical dirty snapshot -> 0 bytes sent!
+    assert eng.on_target_dirty("tasks.t99", .Some(snap2.clone_snap()), true, 4_000_000_000u64) == 0u64
+    assert eng.conn_outbox_len(10u64) == 0u64
+
+    // Target unregistered -> resets baseline, KEEPS subscription, sends target:missing (NO at)!
+    assert eng.on_target_dirty("tasks.t99", .None, true, 5_000_000_000u64) == 1u64
+    assert eng.conn_is_subscribed(10u64, "tasks.t99")
+    let .Some(b_reset) = eng.conn_baseline(10u64, "tasks.t99") else {
+        assert false
+        return
+    }
+    assert !b_reset.has_baseline && b_reset.version == 0i64
+    let frames_miss = kernel_decode_ws_server_texts(eng.conn_take_outbox(10u64))?
+    assert frames_miss.len() == 1u64
+    assert frames_miss[0] == "{\"type\":\"event\",\"target\":\"tasks.t99\",\"name\":\"target:missing\",\"data\":null}"
+
+    // Re-created -> auto-pushes fresh v1 full snapshot!
+    assert eng.on_target_dirty("tasks.t99", .Some(snap2), true, 6_000_000_000u64) == 1u64
+    let frames_re = kernel_decode_ws_server_texts(eng.conn_take_outbox(10u64))?
+    assert frames_re.len() == 1u64
+    assert kernel_str_contains(frames_re[0], "\"version\":1")
+    assert kernel_str_contains(frames_re[0], "\"snapshot\":")
+}
+
+test "F3 dual-watermark backpressure preserves baseline until drain and allows 16 MiB empty-outbox pass-through" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(20u64, CallerContext.local(20u64, 0i64), [])
+
+    // 1. Empty-outbox single-frame pass-through: a 2.5 MiB snapshot succeeds when outbox == 0!
+    let big_body = kernel_make_large_string(2_500_000u64, 'a')
+    let big_snap = WireTargetSnapshot.from_pairs([("list", "\"$big_body\"")])
+    let pass_res = eng.subscribe(20u64, "tasks", .None, false, .Some(big_snap), 1_000_000_000u64)
+    assert pass_res is .Enqueued { .. }
+    assert eng.conn_outbox_len(20u64) > WIRE_OUTBOX_SOFT_HIGH_BYTES
+    let .Some(bt) = eng.conn_baseline(20u64, "tasks") else {
+        assert false
+        return
+    }
+    assert bt.has_baseline && bt.version == 1i64
+
+    // 2. While outbox >= 2 MiB (SOFT_HIGH), subscribing to "agents" defers under backpressure
+    //    and MUST leave baseline UNTOUCHED (has_baseline=false, version=0)!
+    let agents_v1 = WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"a1\"}]")])
+    let def_res = eng.subscribe(20u64, "agents", .None, false, .Some(agents_v1), 1_100_000_000u64)
+    assert def_res is .DeferredBackpressure
+    let .Some(ba0) = eng.conn_baseline(20u64, "agents") else {
+        assert false
+        return
+    }
+    assert !ba0.has_baseline && ba0.version == 0i64
+    // Multiple dirty notifications deduplicate in pending_state_targets and still keep baseline untouched!
+    let agents_v2 = WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"a1\"},{\"id\":\"a2\"}]")])
+    assert eng.on_target_dirty("agents", .Some(agents_v2.clone_snap()), true, 1_200_000_000u64) == 0u64
+    let pending_list = eng.conn_pending_targets(20u64)
+    assert pending_list.len() == 1u64 && pending_list[0] == "agents"
+    let .Some(ba1) = eng.conn_baseline(20u64, "agents") else {
+        assert false
+        return
+    }
+    assert !ba1.has_baseline && ba1.version == 0i64
+
+    // 3. Partial drain leaving outbox >= 512 KiB (LOW watermark) MUST NOT pull pending targets yet!
+    let cur_len = eng.conn_outbox_len(20u64)
+    let partial_drain = cur_len - (WIRE_OUTBOX_LOW_WATERMARK_BYTES + 10_000u64)
+    let fresh_snaps: Map<str, WireTargetSnapshot> = Map.new()
+    fresh_snaps.insert("agents", agents_v2.clone_snap())
+    assert eng.on_outbox_drained(20u64, partial_drain, fresh_snaps, 1_300_000_000u64) == .Some(0u64)
+    assert eng.conn_pending_targets(20u64).len() == 1u64
+
+    // 4. Drain below 512 KiB (LOW watermark) -> pulls "agents" with FRESH snapshot and commits v1!
+    let remaining = eng.conn_outbox_len(20u64)
+    let fresh_snaps2: Map<str, WireTargetSnapshot> = Map.new()
+    fresh_snaps2.insert("agents", agents_v2)
+    assert eng.on_outbox_drained(20u64, remaining, fresh_snaps2, 1_400_000_000u64) == .Some(1u64)
+    assert eng.conn_pending_targets(20u64).is_empty()
+    let .Some(ba2) = eng.conn_baseline(20u64, "agents") else {
+        assert false
+        return
+    }
+    assert ba2.has_baseline && ba2.version == 1i64
+    let drained_frames = kernel_decode_ws_server_texts(eng.conn_take_outbox(20u64))?
+    assert drained_frames.len() == 1u64
+    assert kernel_str_contains(drained_frames[0], "\"target\":\"agents\"")
+    assert kernel_str_contains(drained_frames[0], "\"version\":1")
+    assert kernel_str_contains(drained_frames[0], "\"id\":\"a2\"")
+}
+
+test "F3 FramePacer 600ms floor, 4 MB/s budget, 16-hex SHA-256 revisions, and ?defer=" {
+    // 1. Exact 16-hex SHA-256 fingerprint.
+    let rev_empty = wire_section_rev("[]")
+    assert rev_empty.len() == 16u64
+    let full_sha = host_sha256_str("[]")
+    for i in 0u64..16u64 {
+        assert rev_empty.byte(i) == full_sha.byte(i)
+    }
+    assert rev_empty != wire_section_rev("[1]")
+
+    // 2. FramePacer quiet_ms budget formula: max(600, bytes * 1000 / 4_000_000).
+    assert wire_pacer_quiet_ms(10_000u64, WIRE_PACER_MIN_INTERVAL_MS, WIRE_PACER_BYTES_PER_SEC) == 600u64
+    assert wire_pacer_quiet_ms(2_400_000u64, WIRE_PACER_MIN_INTERVAL_MS, WIRE_PACER_BYTES_PER_SEC) == 600u64
+    assert wire_pacer_quiet_ms(8_000_000u64, WIRE_PACER_MIN_INTERVAL_MS, WIRE_PACER_BYTES_PER_SEC) == 2000u64
+
+    // 3. Paced dirty coalescing + TimerHeap due flush.
+    let eng = HostStateEngine.new()
+    eng.register_conn(30u64, CallerContext.local(30u64, 0i64), [])
+    let s1 = WireTargetSnapshot.from_pairs([("transcript", "[\"tok1\"]")])
+    let t0: u64 = 10_000_000_000u64
+    let _ = eng.subscribe(30u64, "sessions.s1", .None, false, .Some(s1), t0)
+    let _ = eng.conn_take_outbox(30u64)
+
+    // Non-immediate updates within 600ms quiet floor coalesce (0 frames sent immediately).
+    let s2 = WireTargetSnapshot.from_pairs([("transcript", "[\"tok1\",\"tok2\"]")])
+    let s3 = WireTargetSnapshot.from_pairs([("transcript", "[\"tok1\",\"tok2\",\"tok3\"]")])
+    assert eng.on_target_dirty("sessions.s1", .Some(s2), false, t0 + 100_000_000u64) == 0u64
+    assert eng.on_target_dirty("sessions.s1", .Some(s3.clone_snap()), false, t0 + 250_000_000u64) == 0u64
+    assert eng.conn_outbox_len(30u64) == 0u64
+    assert eng.due_paced_targets(t0 + 599_000_000u64).is_empty()
+
+    // Once 600ms elapses, due_paced_targets surfaces (30, "sessions.s1") and flush sends latest s3 patch!
+    let due = eng.due_paced_targets(t0 + 600_000_000u64)
+    assert due.len() == 1u64
+    let (dcid, dtgt) = due[0]
+    assert dcid == 30u64 && dtgt == "sessions.s1"
+    let fl_res = eng.flush_paced_target(30u64, "sessions.s1", .Some(s3), t0 + 600_000_000u64)
+    assert fl_res is .Enqueued { .. }
+    let pf = kernel_decode_ws_server_texts(eng.conn_take_outbox(30u64))?
+    assert pf.len() == 1u64
+    assert kernel_str_contains(pf[0], "\"version\":2")
+    assert kernel_str_contains(pf[0], "tok3")
+
+    // 4. ?defer= query parser and caller-filtered hello.state.
+    let def = wire_parse_defer_targets("/ws?token=xyz&defer=conversations%2Ctasks&extra=1")
+    assert def.len() == 2u64 && def[0] == "conversations" && def[1] == "tasks"
+    let scoped = CallerContext.paired(31u64, "dev-1", .ScopedBearer, .Some(["agents.list"]), .None, 0i64)
+    eng.register_conn(31u64, scoped, wire_parse_defer_targets("/ws?defer=tasks"))
+    let .Some(hello_json) = eng.build_hello_frame(
+        31u64,
+        [
+            ("agents", WireTargetSnapshot.from_pairs([("list", "[]")])),
+            ("tasks", WireTargetSnapshot.from_pairs([("list", "[]")])),
+            ("relay", WireTargetSnapshot.from_pairs([("devices", "[]")])),
+        ],
+    ) else {
+        assert false
+        return
+    }
+    assert kernel_str_contains(hello_json, "\"agents\":")
+    assert !kernel_str_contains(hello_json, "\"tasks\":")
+    assert !kernel_str_contains(hello_json, "\"relay\":")
+}
+
+test "F4 3-layer WireOpCatalog plugin namespace isolation, generation fence, and caller filtering" {
+    let eng = HostStateEngine.new()
+    eng.catalog.register_core_op(HostWireOpDesc {
+        name: "tasks.list",
+        target: "tasks",
+        action: "list",
+        description: "List tasks",
+    })
+    eng.catalog.register_core_op(HostWireOpDesc {
+        name: "tasks.create",
+        target: "tasks",
+        action: "create",
+        description: "Create task",
+    })
+    eng.catalog.register_core_op(HostWireOpDesc {
+        name: "relay.revokeDevice",
+        target: "relay",
+        action: "revokeDevice",
+        description: "Revoke device",
+    })
+
+    // Plugin CANNOT collide with CORE_OPS target ("tasks" or "tasks.sub").
+    let core_collision = try eng.catalog.register_plugin_ops(
+        "evil.plugin",
+        1i64,
+        ["tasks", "marketWatch"],
+        [HostWireOpDesc { name: "tasks.hijack", target: "tasks", action: "hijack", description: "bad" }],
+    )
+    assert core_collision is .Err(ServerError.InvalidArg { .. })
+
+    let core_sub_collision = try eng.catalog.register_plugin_ops(
+        "evil.plugin",
+        1i64,
+        ["tasks.sub"],
+        [HostWireOpDesc { name: "tasks.sub.hijack", target: "tasks.sub", action: "hijack", description: "bad" }],
+    )
+    assert core_sub_collision is .Err(ServerError.InvalidArg { .. })
+
+    // Plugin CANNOT register target outside its manifest allowlist.
+    let unauth_target = try eng.catalog.register_plugin_ops(
+        "yuki.market-watch",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "codeReview.run", target: "codeReview", action: "run", description: "bad" }],
+    )
+    assert unauth_target is .Err(ServerError.InvalidArg { .. })
+
+    // Valid isolated plugin registration succeeds.
+    eng.catalog.register_plugin_ops(
+        "yuki.market-watch",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "Quotes" }],
+    )?
+
+    // Another plugin CANNOT steal an active plugin op name.
+    let cross_plugin = try eng.catalog.register_plugin_ops(
+        "other.plugin",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "dup" }],
+    )
+    assert cross_plugin is .Err(ServerError.InvalidArg { .. })
+
+    // Layer 3 caller filtering & per-connection ops broadcast.
+    let owner = CallerContext.local(100u64, 0i64)
+    let scoped = CallerContext.paired(101u64, "dev-s", .ScopedBearer, .Some(["tasks.list", "marketWatch.quotes"]), .None, 0i64)
+    eng.register_conn(100u64, owner, [])
+    eng.register_conn(101u64, scoped, [])
+    assert eng.broadcast_ops() == 2u64
+
+    let owner_frames = kernel_decode_ws_server_texts(eng.conn_take_outbox(100u64))?
+    let scoped_frames = kernel_decode_ws_server_texts(eng.conn_take_outbox(101u64))?
+    assert owner_frames.len() == 1u64 && scoped_frames.len() == 1u64
+    assert kernel_str_contains(owner_frames[0], "\"type\":\"ops\"")
+    assert kernel_str_contains(owner_frames[0], "relay.revokeDevice")
+    assert kernel_str_contains(owner_frames[0], "marketWatch.quotes")
+    assert kernel_str_contains(scoped_frames[0], "tasks.list")
+    assert kernel_str_contains(scoped_frames[0], "marketWatch.quotes")
+    assert !kernel_str_contains(scoped_frames[0], "tasks.create")
+    assert !kernel_str_contains(scoped_frames[0], "relay.revokeDevice")
+
+    // Unregistering removes dynamic ops while preserving high-water generation (PM 144)!
+    assert eng.catalog.unregister_plugin_ops("yuki.market-watch")
+    let stale_reinstall = try eng.catalog.register_plugin_ops(
+        "yuki.market-watch",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "stale" }],
+    )
+    assert stale_reinstall is .Err(ServerError.InvalidArg { .. })
+    // Higher generation 2 succeeds.
+    eng.catalog.register_plugin_ops(
+        "yuki.market-watch",
+        2i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "v2" }],
+    )?
+}
+
+test "Wire subscribe.compact parsing and strict PM 058 field type validation" {
+    match host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"compact\":true}")? {
+        .Subscribe { target, filter: .None, compact: true } => assert target == "tasks.1",
+        _ => assert false,
+    }
+    match host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"filter\":\"tool\"}")? {
+        .Subscribe { target, filter: .Some(f), compact: false } => {
+            assert target == "tasks.1" && f == "tool"
+        },
+        _ => assert false,
+    }
+    // Non-bool `compact` and non-string `filter` MUST be rejected (PM 058).
+    assert (try host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"compact\":\"true\"}")) is .Err(ServerError.Framing { .. })
+    assert (try host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"compact\":1}")) is .Err(ServerError.Framing { .. })
+    assert (try host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"compact\":null}")) is .Err(ServerError.Framing { .. })
+    assert (try host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"filter\":5}")) is .Err(ServerError.Framing { .. })
+    assert (try host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"filter\":[]}")) is .Err(ServerError.Framing { .. })
+    assert (try host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"filter\":null}")) is .Err(ServerError.Framing { .. })
+
+    // Verify wire encoders produce exact ADR-0012 shapes.
+    assert host_wire_encode_target_missing("sessions.s1") == "{\"type\":\"event\",\"target\":\"sessions.s1\",\"name\":\"target:missing\",\"data\":null}"
+    let snap_frame = host_wire_encode_state_snapshot("agents", 1i64, "{\"list\":[]}", "{\"list\":\"0123456789abcdef\"}")
+    assert snap_frame == "{\"type\":\"state\",\"target\":\"agents\",\"version\":1,\"snapshot\":{\"sections\":{\"list\":[]},\"revisions\":{\"list\":\"0123456789abcdef\"}}}"
+    let patch_frame = host_wire_encode_state_patch("agents", 2i64, "{\"list\":[1]}", "{\"list\":\"fedcba9876543210\"}")
+    assert patch_frame == "{\"type\":\"state\",\"target\":\"agents\",\"version\":2,\"patch\":{\"sections\":{\"list\":[1]},\"revisions\":{\"list\":\"fedcba9876543210\"}}}"
+}
+
+test "F3 EventRing bounded eviction, monotonic at, filter replay, section removal diff, and device eviction" {
+    let ring = WireEventRing.new(3u64)
+    let e1 = ring.push("sessions.s1", "tool:start", "{\"id\":1}", 5000i64, true)
+    let e2 = ring.push("sessions.s1", "token:delta", "{\"t\":\"a\"}", 5000i64, true)
+    let e3 = ring.push("sessions.s1", "tool:end", "{\"id\":1}", 5000i64, true)
+    let e4 = ring.push("sessions.s1", "turn:done", "{}", 5000i64, true)
+    // Monotonic timestamps even with identical wall-clock ms.
+    assert e1.at_ms == 5000i64 && e2.at_ms == 5001i64 && e3.at_ms == 5002i64 && e4.at_ms == 5003i64
+    // Capacity 3 evicted e1, retaining e2, e3, e4.
+    let all = ring.tail("sessions.s1", .None)
+    assert all.len() == 3u64 && all[0].name == "token:delta" && all[2].name == "turn:done"
+    // Case-insensitive trimmed substring filter catches "tool:end".
+    let tools = ring.tail("sessions.s1", .Some("  TOOL "))
+    assert tools.len() == 1u64 && tools[0].name == "tool:end"
+    // retain == false does not pollute ring.
+    let e5 = ring.push("sessions.s1", "tool:ephemeral", "{}", 5000i64, false)
+    assert e5.at_ms == 5004i64
+    assert ring.tail("sessions.s1", .Some("ephemeral")).is_empty()
+
+    // Section removal produces a patch with absent revision key, and stale commit_pending is ignored.
+    let eng = HostStateEngine.new()
+    eng.register_conn(40u64, CallerContext.local(40u64, 0i64), [])
+    let snap_two = WireTargetSnapshot.from_pairs([("a", "1"), ("b", "2")])
+    let _ = eng.subscribe(40u64, "tasks.t1", .None, false, .Some(snap_two), 1_000_000_000u64)
+    let _ = eng.conn_take_outbox(40u64)
+
+    let .Some(base_before) = eng.conn_baseline(40u64, "tasks.t1") else {
+        assert false
+        return
+    }
+    let snap_one = WireTargetSnapshot.from_pairs([("a", "1")])
+    let .Some(stale_pending) = wire_compute_pending_diff(40u64, "tasks.t1", snap_one.clone_snap(), base_before) else {
+        assert false
+        return
+    }
+    assert stale_pending.kind == .Patch
+    assert kernel_str_contains(stale_pending.frame_json, "\"sections\":{}")
+    assert !kernel_str_contains(stale_pending.frame_json, "\"b\":")
+
+    // Reset target via target:missing, then stale_pending MUST NOT commit against the reset baseline!
+    let _ = eng.on_target_dirty("tasks.t1", .None, true, 2_000_000_000u64)
+    assert !eng.commit_pending(move stale_pending, 2_100_000_000u64)
+    let .Some(base_after) = eng.conn_baseline(40u64, "tasks.t1") else {
+        assert false
+        return
+    }
+    assert !base_after.has_baseline && base_after.version == 0i64
+
+    // Multi-leg device eviction drops all connections for revoked device while preserving others.
+    eng.register_conn(41u64, CallerContext.paired(41u64, "dev-rev", .RelayE2ee, .None, .None, 0i64), [])
+    eng.register_conn(42u64, CallerContext.paired(42u64, "dev-rev", .DevboxUnixE2ee, .None, .None, 0i64), [])
+    eng.register_conn(43u64, CallerContext.paired(43u64, "dev-keep", .RelayE2ee, .None, .None, 0i64), [])
+    let evicted = eng.evict_device("dev-rev")
+    assert evicted.len() == 2u64 && evicted[0] == 41u64 && evicted[1] == 42u64
+    let _ = eng.subscribe(43u64, "tasks.t1", .None, false, .Some(snap_one), 3_000_000_000u64)
+    assert eng.conn_is_subscribed(43u64, "tasks.t1")
+    assert !eng.conn_is_subscribed(41u64, "tasks.t1")
+}
+
+test "F3 regression: baseline_gen advances on every commit, blocking double-commit, rewind, and reset-resubscribe collision" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(50u64, CallerContext.local(50u64, 0i64), [])
+
+    let snap1 = WireTargetSnapshot.from_pairs([("task", "{\"v\":1}")])
+    let snap2 = WireTargetSnapshot.from_pairs([("task", "{\"v\":2}")])
+    let snap3 = WireTargetSnapshot.from_pairs([("task", "{\"v\":3}")])
+
+    // 1. Double-commit rejection: two PendingStateFrames computed from same baseline; only first commits.
+    let _ = eng.subscribe(50u64, "tasks.t50", .None, false, .Some(snap1.clone_snap()), 1_000_000_000u64)
+    let .Some(b1) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    let .Some(p1) = wire_compute_pending_diff(50u64, "tasks.t50", snap2.clone_snap(), b1) else {
+        assert false
+        return
+    }
+    let .Some(p2) = wire_compute_pending_diff(50u64, "tasks.t50", snap2.clone_snap(), b1) else {
+        assert false
+        return
+    }
+    assert eng.commit_pending(move p1, 1_100_000_000u64)
+    assert !eng.commit_pending(move p2, 1_200_000_000u64)
+    let .Some(b_after_p1) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    assert b_after_p1.version == 2i64 && b_after_p1.baseline_gen != b1.baseline_gen
+
+    // 2. Out-of-order version rewind rejection: stale pending computed at v2 MUST NOT clobber v3!
+    let .Some(p_stale) = wire_compute_pending_diff(50u64, "tasks.t50", snap1.clone_snap(), b_after_p1) else {
+        assert false
+        return
+    }
+    assert eng.on_target_dirty("tasks.t50", .Some(snap3.clone_snap()), true, 2_000_000_000u64) == 1u64
+    let .Some(b_v3) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    assert b_v3.version == 3i64
+    assert !eng.commit_pending(move p_stale, 2_100_000_000u64)
+    let .Some(b_still_v3) = eng.conn_baseline(50u64, "tasks.t50") else {
+        assert false
+        return
+    }
+    assert b_still_v3.version == 3i64
+    assert b_still_v3.revisions.lookup("task") == .Some(wire_section_rev("{\"v\":3}"))
+
+    // 3. Reset-then-resubscribe uniqueness: baseline_gen MUST NOT collide after target:missing reset!
+    let eng2 = HostStateEngine.new()
+    eng2.register_conn(51u64, CallerContext.local(51u64, 0i64), [])
+    let _ = eng2.subscribe(51u64, "tasks.t51", .None, false, .Some(snap1.clone_snap()), 1_000_000_000u64)
+    let _ = eng2.on_target_dirty("tasks.t51", .None, true, 1_500_000_000u64)
+    let .Some(b_reset) = eng2.conn_baseline(51u64, "tasks.t51") else {
+        assert false
+        return
+    }
+    let .Some(p_old_reset) = wire_compute_pending_diff(51u64, "tasks.t51", snap2.clone_snap(), b_reset) else {
+        assert false
+        return
+    }
+    // Re-subscribe with compact=true allocates a strictly new baseline_gen (no pre/post-increment collision!).
+    let _ = eng2.subscribe(51u64, "tasks.t51", .None, true, .Some(snap3.clone_snap()), 2_000_000_000u64)
+    let .Some(b_compact) = eng2.conn_baseline(51u64, "tasks.t51") else {
+        assert false
+        return
+    }
+    assert b_compact.compact
+    assert b_compact.baseline_gen != p_old_reset.baseline_gen
+    assert !eng2.commit_pending(move p_old_reset, 2_100_000_000u64)
+    let .Some(b_compact_after) = eng2.conn_baseline(51u64, "tasks.t51") else {
+        assert false
+        return
+    }
+    assert b_compact_after.revisions.lookup("task") == .Some(wire_section_rev("{\"v\":3}"))
+}
+
+test "F4 regression: register_plugin_ops rejects spoofed op.name, empty target/action, and intra-batch duplicates" {
+    let cat = WireOpCatalog.new()
+    cat.register_core_op(HostWireOpDesc {
+        name: "tasks.delete",
+        target: "tasks",
+        action: "delete",
+        description: "Delete task",
+    })
+
+    // Spoofed op.name attempting to impersonate a core op while passing target allowlist MUST fail!
+    let spoofed = try cat.register_plugin_ops(
+        "evil.spoofer",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "tasks.delete", target: "marketWatch", action: "spoof", description: "spoof" }],
+    )
+    assert spoofed is .Err(ServerError.InvalidArg { .. })
+
+    // Empty action or empty target MUST fail!
+    let empty_act = try cat.register_plugin_ops(
+        "evil.empty",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: "marketWatch.", target: "marketWatch", action: "", description: "bad" }],
+    )
+    assert empty_act is .Err(ServerError.InvalidArg { .. })
+
+    let empty_tgt = try cat.register_plugin_ops(
+        "evil.empty",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc { name: ".quotes", target: "", action: "quotes", description: "bad" }],
+    )
+    assert empty_tgt is .Err(ServerError.InvalidArg { .. })
+
+    // Duplicate op.name within the same batch MUST fail atomically (zero ops registered)!
+    let dup_batch = try cat.register_plugin_ops(
+        "yuki.market-watch",
+        1i64,
+        ["marketWatch"],
+        [
+            HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "q1" },
+            HostWireOpDesc { name: "marketWatch.quotes", target: "marketWatch", action: "quotes", description: "q2" },
+        ],
+    )
+    assert dup_batch is .Err(ServerError.InvalidArg { .. })
+    // Verify catalog remained completely clean (only the 1 core op).
+    assert cat.effective_ops(CallerContext.local(1u64, 0i64)).len() == 1u64
+}
+
+test "F3 regression: on_outbox_drained and flush_paced_target clear pending_flush, disarm timers, and reset next_allowed_ns" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(60u64, CallerContext.local(60u64, 0i64), [])
+    let t0: u64 = 10_000_000_000u64
+
+    // Subscribe to "agents" (v1), then mark paced inside quiet floor so pending_flush=true & timer armed.
+    let snap_a1 = WireTargetSnapshot.from_pairs([("list", "[1]")])
+    let snap_a2 = WireTargetSnapshot.from_pairs([("list", "[1,2]")])
+    let _ = eng.subscribe(60u64, "agents", .None, false, .Some(snap_a1), t0)
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.on_target_dirty("agents", .Some(snap_a2.clone_snap()), false, t0 + 100_000_000u64) == 0u64
+    let .Some(b_paced) = eng.conn_baseline(60u64, "agents") else {
+        assert false
+        return
+    }
+    assert b_paced.pending_flush
+
+    // Now push outbox >= 2 MiB so an immediate dirty puts "agents" into pending_state_targets too.
+    let filler = kernel_make_large_string(2_200_000u64, 'x')
+    assert eng.enqueue_text(60u64, "{\"type\":\"pong\",\"pad\":\"$filler\"}")
+    assert eng.conn_outbox_len(60u64) >= WIRE_OUTBOX_SOFT_HIGH_BYTES
+    assert eng.on_target_dirty("agents", .Some(snap_a2.clone_snap()), true, t0 + 200_000_000u64) == 0u64
+    // Re-arm paced flag so both pending_state_targets AND pending_flush are active simultaneously.
+    assert eng.on_target_dirty("agents", .Some(snap_a2.clone_snap()), false, t0 + 250_000_000u64) == 0u64
+    assert eng.conn_pending_targets(60u64).len() == 1u64
+    let .Some(b_both) = eng.conn_baseline(60u64, "agents") else {
+        assert false
+        return
+    }
+    assert b_both.pending_flush
+
+    // Drain outbox completely while "agents" disappeared (.None in fresh_snaps):
+    // MUST send ONE target:missing, clear pending_flush, reset next_allowed_ns=0, and leave due_paced_targets empty!
+    let empty_snaps: Map<str, WireTargetSnapshot> = Map.new()
+    let drain_n = eng.conn_outbox_len(60u64)
+    assert eng.on_outbox_drained(60u64, drain_n, empty_snaps, t0 + 300_000_000u64) == .Some(1u64)
+    let .Some(b_missing) = eng.conn_baseline(60u64, "agents") else {
+        assert false
+        return
+    }
+    assert !b_missing.has_baseline && !b_missing.pending_flush && b_missing.next_allowed_ns == 0u64
+    assert eng.due_paced_targets(t0 + 10_000_000_000u64).is_empty()
+    let frames_m = kernel_decode_ws_server_texts(eng.conn_take_outbox(60u64))?
+    assert frames_m.len() == 1u64
+    assert frames_m[0] == "{\"type\":\"event\",\"target\":\"agents\",\"name\":\"target:missing\",\"data\":null}"
+
+    // Also test on_outbox_drained with .Some(snap) clears pending_flush & disarms timer.
+    let _ = eng.subscribe(60u64, "projects", .None, false, .Some(WireTargetSnapshot.from_pairs([("list", "[]")])), t0 + 400_000_000u64)
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.enqueue_text(60u64, "{\"type\":\"pong\",\"pad\":\"$filler\"}")
+    let snap_p2 = WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"p1\"}]")])
+    assert eng.on_target_dirty("projects", .Some(snap_p2.clone_snap()), true, t0 + 450_000_000u64) == 0u64
+    assert eng.on_target_dirty("projects", .Some(snap_p2.clone_snap()), false, t0 + 460_000_000u64) == 0u64
+    let snaps_p: Map<str, WireTargetSnapshot> = Map.new()
+    snaps_p.insert("projects", snap_p2)
+    assert eng.on_outbox_drained(60u64, eng.conn_outbox_len(60u64), snaps_p, t0 + 500_000_000u64) == .Some(1u64)
+    let .Some(b_proj) = eng.conn_baseline(60u64, "projects") else {
+        assert false
+        return
+    }
+    assert !b_proj.pending_flush && b_proj.version == 2i64
+    assert eng.due_paced_targets(t0 + 10_000_000_000u64).is_empty()
+
+    // Also test flush_paced_target with .None resets next_allowed_ns=0 and clears pending_state_targets.
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.enqueue_text(60u64, "{\"type\":\"pong\",\"pad\":\"$filler\"}")
+    assert eng.on_target_dirty("projects", .Some(WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"p2\"}]")])), true, t0 + 600_000_000u64) == 0u64
+    assert eng.conn_pending_targets(60u64).len() == 1u64
+    assert eng.flush_paced_target(60u64, "projects", .None, t0 + 1_200_000_000u64) is .DeferredBackpressure
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.flush_paced_target(60u64, "projects", .None, t0 + 1_300_000_000u64) is .Enqueued { .. }
+    let .Some(b_flushed_none) = eng.conn_baseline(60u64, "projects") else {
+        assert false
+        return
+    }
+    assert !b_flushed_none.has_baseline && b_flushed_none.next_allowed_ns == 0u64
+    assert eng.conn_pending_targets(60u64).is_empty()
+}
+
+test "F3 blocked explicit commit and missing retry never advance the delivered baseline" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(77u64, CallerContext.local(77u64, 0i64), [])
+    let first = WireTargetSnapshot.from_pairs([("list", "[1]")])
+    let next = WireTargetSnapshot.from_pairs([("list", "[2]")])
+    let _ = eng.subscribe(77u64, "agents", .None, false, .Some(first), 1u64)
+    let _ = eng.conn_take_outbox(77u64)
+    let .Some(before) = eng.conn_baseline(77u64, "agents") else {
+        assert false
+        return
+    }
+    let .Some(frame) = wire_compute_pending_diff(77u64, "agents", next, before) else {
+        assert false
+        return
+    }
+    assert eng.enqueue_text(77u64, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'a'))
+    assert !eng.commit_pending(move frame, 2u64)
+    let .Some(held) = eng.conn_baseline(77u64, "agents") else {
+        assert false
+        return
+    }
+    assert held.version == 1i64 && held.revisions.lookup("list") == before.revisions.lookup("list")
+    assert eng.flush_paced_target(77u64, "agents", .None, 3u64) is .DeferredBackpressure
+    let .Some(still_held) = eng.conn_baseline(77u64, "agents") else {
+        assert false
+        return
+    }
+    assert still_held.has_baseline && still_held.version == 1i64
+    assert eng.conn_pending_targets(77u64).len() == 1u64
+    let none: Map<str, WireTargetSnapshot> = Map.new()
+    let _ = eng.on_outbox_drained(77u64, eng.conn_outbox_len(77u64), none, 4u64)
+    let frames = kernel_decode_ws_server_texts(eng.conn_take_outbox(77u64))?
+    assert frames.len() == 1u64 && kernel_str_contains(frames[0], "target:missing")
+    assert eng.conn_pending_targets(77u64).is_empty()
+}
+
+test "F3 exact and wildcard subscriptions independently match events without duplicate delivery" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(78u64, CallerContext.local(78u64, 0i64), [])
+    let _ = eng.subscribe(78u64, "*", .Some("  TOOL "), false, .None, 1u64)
+    assert eng.conn_outbox_len(78u64) == 0u64
+    let _ = eng.subscribe(78u64, "tasks", .Some("run"), false, .None, 2u64)
+    let _ = eng.conn_take_outbox(78u64)
+    assert eng.emit_event("tasks", "tool:start", "{}", 3i64, false) == 1u64
+    assert eng.emit_event("tasks", "tool:run", "{}", 4i64, false) == 1u64
+    assert eng.emit_event("tasks", "step", "{}", 5i64, false) == 0u64
+    assert kernel_decode_ws_server_texts(eng.conn_take_outbox(78u64))?.len() == 2u64
+}
+
+test "F3 socket queue defers state, discards replaced subscriptions and reports oversized frames" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(79u64, CallerContext.local(79u64, 0i64), [])
+    let socket = std.bytes.Bytes.new()
+    host_ws_encode_text(mut socket, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'a'))
+    let queued = socket.len()
+    eng.swap_outbox(79u64, mut socket)
+    let snap = WireTargetSnapshot.from_pairs([("list", "[]")])
+    assert eng.subscribe(79u64, "tasks", .None, false, .Some(snap.clone_snap()), 1u64) is .DeferredBackpressure
+    assert eng.subscribe(79u64, "agents", .None, false, .Some(snap.clone_snap()), 1u64) is .DeferredBackpressure
+    eng.unsubscribe(79u64, "agents")
+    eng.swap_outbox(79u64, mut socket)
+    assert socket.len() == queued
+    socket.clear()
+    eng.swap_outbox(79u64, mut socket)
+    assert eng.subscribe(79u64, "tasks", .None, true, .Some(snap), 2u64) is .Enqueued { .. }
+    assert eng.conn_pending_targets(79u64).is_empty()
+    let _ = eng.conn_take_outbox(79u64)
+    assert eng.enqueue_text(79u64, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'b'))
+    assert eng.flush_paced_target(79u64, "tasks", .None, 3u64) is .DeferredBackpressure
+    let fresh: Map<str, WireTargetSnapshot> = Map.new()
+    let oversized = kernel_make_large_string(WIRE_OUTBOX_HARD_CAP_BYTES, 'x')
+    fresh.insert("tasks", WireTargetSnapshot.from_pairs([("list", "\"$oversized\"")]))
+    assert eng.on_outbox_drained(79u64, eng.conn_outbox_len(79u64), fresh, 4u64).is_none()
+    let .Some(held) = eng.conn_baseline(79u64, "tasks") else {
+        assert false
+        return
+    }
+    assert held.has_baseline && held.version == 1i64
+}
+
+test "F3 delayed first snapshot replays retained events without duplicating live delivery" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(80u64, CallerContext.local(80u64, 0i64), [])
+    assert eng.emit_event("tasks", "run:past", "{}", 1i64, true) == 0u64
+    assert eng.enqueue_text(80u64, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'x'))
+    let snap = WireTargetSnapshot.from_pairs([("list", "[]")])
+    assert eng.subscribe(80u64, "tasks", .None, false, .Some(snap.clone_snap()), 2u64) is .DeferredBackpressure
+    assert eng.emit_event("tasks", "run:live", "{}", 3i64, true) == 1u64
+    let _ = eng.conn_take_outbox(80u64)
+    let fresh: Map<str, WireTargetSnapshot> = Map.new()
+    fresh.insert("tasks", move snap)
+    assert eng.on_outbox_drained(80u64, 0u64, fresh, 4u64) == .Some(1u64)
+    let frames = kernel_decode_ws_server_texts(eng.conn_take_outbox(80u64))?
+    assert frames.len() == 2u64
+    assert kernel_str_contains(frames[0], "\"snapshot\"")
+    assert kernel_str_contains(frames[1], "run:past")
+}

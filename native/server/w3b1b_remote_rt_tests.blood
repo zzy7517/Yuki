@@ -1,0 +1,887 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3B Track 2 Revert-Fails Unit & In-Process RPC Tests
+// (`native/server/w3b1b_remote_rt_tests.blood`)
+//
+// Covers:
+// - M-033: 14 Remote `runtime.*` RPCs & Daemon-Side Session Launch Policies
+// - M-034: Remote Schedules 7 RPCs + 1s Autonomous Offline Runner & Guards
+// - M-035: Remote Embedded Browser 7 RPCs + 6 Notifications + 1-Frame Backpressure
+//
+// Uses isolated `std.r#test.TempDir` ONLY — NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3b1b_dispatch_collect(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut remote: RemoteDaemonExt,
+    mut rt_ext: RemoteRtState,
+    mut sched_ext: RemoteSchedState,
+    mut brw_ext: RemoteBrwState,
+    mut cli: BrokerClient,
+    req_json: str,
+) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
+    let b = host_str_bytes(req_json)
+    remote_dispatch_json_frame_w3b1b(
+        mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, b.view_of(),
+    )
+    let out: Vec<str> = []
+    loop {
+        match decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                cli.outbox.consume(consumed)
+                out.push(frame.payload.into_str_lossy())
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn w3b1b_drain_frames(mut cli: BrokerClient) -> Vec<str> fails { ServerError } {
+    let out: Vec<str> = []
+    loop {
+        match decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                cli.outbox.consume(consumed)
+                out.push(frame.payload.into_str_lossy())
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn w3b1b_valid_pcm16_wav_b64() -> str {
+    // Valid 48-byte mono PCM16 16kHz WAV (44-byte RIFF/WAVE header + 4 bytes of silence).
+    let b = std.bytes.Bytes.with_capacity(48)
+    b.push_str("RIFF")
+    // chunkSize = 48 - 8 = 40 (LE)
+    b.push_byte(40u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+    b.push_str("WAVEfmt ")
+    // subchunk1Size = 16
+    b.push_byte(16u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+    // audioFormat = 1 (PCM), numChannels = 1
+    b.push_byte(1u8); b.push_byte(0u8); b.push_byte(1u8); b.push_byte(0u8)
+    // sampleRate = 16000 (0x3E80)
+    b.push_byte(0x80u8); b.push_byte(0x3Eu8); b.push_byte(0u8); b.push_byte(0u8)
+    // byteRate = 32000 (0x7D00)
+    b.push_byte(0x00u8); b.push_byte(0x7Du8); b.push_byte(0u8); b.push_byte(0u8)
+    // blockAlign = 2, bitsPerSample = 16
+    b.push_byte(2u8); b.push_byte(0u8); b.push_byte(16u8); b.push_byte(0u8)
+    b.push_str("data")
+    // subchunk2Size = 4
+    b.push_byte(4u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+    b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+    pty_serve_b64_encode(b.view_of())
+}
+
+priv fn w3b1b_valid_jpeg_b64() -> str {
+    // 24-byte JPEG payload with SOI (FF D8 FF E0) + EOI (FF D9) markers (>= 16 bytes min).
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_byte(0xFFu8); b.push_byte(0xD8u8); b.push_byte(0xFFu8); b.push_byte(0xE0u8)
+    for i in 0..18 {
+        b.push_byte((i % 250).to_u8())
+    }
+    b.push_byte(0xFFu8); b.push_byte(0xD9u8)
+    pty_serve_b64_encode(b.view_of())
+}
+
+// ============================================================================
+// M-033 Tests: 14 Remote `runtime.*` RPCs & Daemon-Side Session Launch Policies
+// ============================================================================
+
+test "M-033: hello advertises all 28 new RPCs and runtime.{inventory,commands,skills,mcpServers,dictation,tools,models,library,admin,profilePrepare,profileRemove,magpieCards,accountUsage,authStatus} work end-to-end" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-m033-rt")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let fake_home = std.path.join(tmp.path(), "home")
+        let proj_cwd = std.path.join(tmp.path(), "workspace")
+        std.sys.Fs.make_dir_all(std.path.join(fake_home, ".claude/skills/host-skill"))?
+        std.sys.Fs.write(
+            std.path.join(fake_home, ".claude/skills/host-skill/SKILL.md"),
+            std.bytes.of_str("---\nname: host-skill\ndescription: Shared host skill\n---\nBody\n"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(fake_home, ".claude/.credentials.json"),
+            std.bytes.of_str("{\"token\":\"secret-must-not-sync\"}"),
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(proj_cwd, ".claude/commands"))?
+        std.sys.Fs.write(
+            std.path.join(proj_cwd, ".claude/commands/review.md"),
+            std.bytes.of_str("# Review\n"),
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(proj_cwd, ".claude/skills/local-skill"))?
+        std.sys.Fs.write(
+            std.path.join(proj_cwd, ".claude/skills/local-skill/SKILL.md"),
+            std.bytes.of_str("---\nname: local-skill\ndescription: Project skill\n---\nContent\n"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(proj_cwd, ".mcp.json"),
+            std.bytes.of_str("{\"mcpServers\":{\"docs\":{\"command\":\"node\",\"env\":{\"API_SECRET\":\"never-leak-this\"}}}}"),
+        )?
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-m033")
+        cfg.home = fake_home.clone()
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4001u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        remote.login_env.overlay.insert("HOME", fake_home.clone())
+        remote.login_env.overlay.insert("ANTHROPIC_API_KEY", "sk-test-ant-key")
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
+        let cli = BrokerClient.new(1u64, 21i32, now_ms)
+
+        // 1. hello advertises all 14 runtime.*, 7 schedules.*, 7 browser.* capabilities.
+        let r_hello = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}",
+        )?
+        assert r_hello.len() == 1
+        for cap in [
+            "runtime.inventory", "runtime.commands", "runtime.skills", "runtime.mcpServers",
+            "runtime.dictation", "runtime.tools", "runtime.models", "runtime.library",
+            "runtime.admin", "runtime.profilePrepare", "runtime.profileRemove",
+            "runtime.magpieCards", "runtime.accountUsage", "runtime.authStatus",
+            "schedules.bind", "schedules.guard", "schedules.sync", "schedules.upsert",
+            "schedules.delete", "schedules.runNow", "schedules.pullRuns",
+            "browser.probe", "browser.open", "browser.close", "browser.command",
+            "browser.streamAttach", "browser.streamDetach", "browser.streamAck",
+        ] {
+            assert r_hello[0].contains("\"$cap\"")
+        }
+
+        // 2. runtime.inventory: valid + unknown runtime (-32004).
+        let r_inv = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"claude\"}}",
+        )?
+        assert r_inv[0].contains("\"id\":\"claude\"")
+        assert r_inv[0].contains("\"listModels\":true")
+        let r_inv_bad = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.inventory\",\"params\":{\"runtimeId\":\"no-such-rt\"}}",
+        )?
+        assert r_inv_bad[0].contains("-32004")
+
+        // 3. runtime.commands, runtime.skills, runtime.mcpServers (with strict secret redaction!).
+        let inst = "{\"kind\":\"available\",\"via\":\"executable\",\"command\":\"/usr/bin/claude\"}"
+        let cwd_enc = std.json.encode<str>(proj_cwd)
+        let r_cmd = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.commands\",\"params\":{\"runtimeId\":\"claude\",\"installation\":$inst,\"cwd\":$cwd_enc}}",
+        )?
+        assert r_cmd[0].contains("\"view\":\"commands\"")
+        assert r_cmd[0].contains("\"name\":\"review\"")
+
+        let r_sk = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"runtime.skills\",\"params\":{\"runtimeId\":\"claude\",\"installation\":$inst,\"cwd\":$cwd_enc}}",
+        )?
+        assert r_sk[0].contains("\"view\":\"skills\"")
+        assert r_sk[0].contains("\"name\":\"local-skill\"")
+        assert r_sk[0].contains("\"name\":\"host-skill\"")
+
+        let r_mcp = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"runtime.mcpServers\",\"params\":{\"runtimeId\":\"claude\",\"installation\":$inst,\"cwd\":$cwd_enc}}",
+        )?
+        assert r_mcp[0].contains("\"view\":\"mcpServers\"")
+        assert r_mcp[0].contains("\"name\":\"docs\"")
+        assert !r_mcp[0].contains("never-leak-this")
+
+        // 4. runtime.dictation: valid WAV vs corrupt WAV vs invalid input.
+        assert remote_rt_valid_wav_recording(w3b1b_valid_pcm16_wav_b64())
+        assert !remote_rt_valid_wav_recording("AAAA")
+        let r_dic_bad = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"runtime.dictation\",\"params\":{\"runtimeId\":\"claude\",\"cwd\":$cwd_enc,\"input\":{\"kind\":\"transcribe\",\"location\":\"cloud\",\"id\":\"s1\",\"data\":\"bm90LWEtd2F2\"}}}",
+        )?
+        assert r_dic_bad[0].contains("\"invalid_audio\"")
+        let wav = w3b1b_valid_pcm16_wav_b64()
+        let r_dic_ok = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"runtime.dictation\",\"params\":{\"runtimeId\":\"claude\",\"cwd\":$cwd_enc,\"input\":{\"kind\":\"transcribe\",\"location\":\"cloud\",\"id\":\"s1\",\"data\":\"$wav\"}}}",
+        )?
+        assert r_dic_ok[0].contains("\"kind\":\"unsupported\"")
+
+        // 5. runtime.tools & runtime.models & runtime.authStatus.
+        let r_tools = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"runtime.tools\",\"params\":{\"runtimeId\":\"claude\",\"installation\":$inst}}",
+        )?
+        assert r_tools[0].contains("\"Bash\"")
+        let r_models = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"runtime.models\",\"params\":{\"runtimeId\":\"codex\",\"installation\":$inst}}",
+        )?
+        assert r_models[0].contains("\"gpt-5.4\"")
+        let r_auth = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"runtime.authStatus\",\"params\":{\"runtimeId\":\"claude\",\"installation\":$inst}}",
+        )?
+        assert r_auth[0].contains("\"kind\":\"logged_in\"")
+        assert r_auth[0].contains("\"apiKey\"")
+
+        // 6. runtime.library (real SQLite catalog.sqlite upsert + list + preview).
+        let sk_dir = std.json.encode<str>(std.path.join(proj_cwd, ".claude/skills/local-skill"))
+        let r_lib = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"runtime.library\",\"params\":{\"target\":\"skills\",\"machineId\":\"mach-ssh-1\",\"action\":\"upsert\",\"input\":{\"skillId\":\"sk-1\",\"name\":\"local-skill\",\"description\":\"Project skill\",\"canonicalDir\":$sk_dir}}}",
+        )?
+        assert r_lib[0].contains("\"sequence\":1")
+        assert r_lib[0].contains("\"machineId\":\"mach-ssh-1\"")
+        assert r_lib[0].contains("\"upserted\":true")
+        assert r_lib[0].contains("\"id\":\"sk-1\"")
+        let r_lib_prev = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"runtime.library\",\"params\":{\"target\":\"skills\",\"machineId\":\"mach-ssh-1\",\"action\":\"preview\",\"input\":{\"root\":$sk_dir,\"relativePath\":\"SKILL.md\"}}}",
+        )?
+        assert r_lib_prev[0].contains("\"sequence\":2")
+        assert r_lib_prev[0].contains("Project skill")
+
+        // 7. runtime.profilePrepare (sharedHostAssets symlinks non-credential assets only!) +
+        //    runtime.admin (ticket lifecycle) + runtime.profileRemove (clears tickets + 0700 dir).
+        let r_prep = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"runtime.profilePrepare\",\"params\":{\"runtimeId\":\"claude\",\"profileId\":\"prof_work\",\"sharedHostAssets\":true}}",
+        )?
+        assert r_prep[0].contains("\"ready\":true")
+        let prof_home = std.path.join(domain_runtime_profiles_dir(root, "claude", "prof_work"), "home")
+        assert (try std.sys.Fs.lstat(std.path.join(prof_home, "skills"))) is .Ok(st) && st.kind == .Symlink
+        // Credentials file MUST NEVER be symlinked/copied into isolated profile!
+        assert (try std.sys.Fs.lstat(std.path.join(prof_home, ".credentials.json"))).is_err()
+
+        let r_adm_login = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"profile\":{\"id\":\"prof_work\"},\"request\":{\"action\":\"login\"}}}",
+        )?
+        assert r_adm_login[0].contains("\"kind\":\"pending\"")
+        assert r_adm_login[0].contains("\"ticket\":\"adm-1\"")
+        let r_adm_plan = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"plan\"}}}",
+        )?
+        assert r_adm_plan[0].contains("\"kind\":\"plan\"")
+
+        let r_rm = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"runtime.profileRemove\",\"params\":{\"runtimeId\":\"claude\",\"profileId\":\"prof_work\"}}",
+        )?
+        assert r_rm[0].contains("\"removed\":true")
+        assert r_rm[0].contains("\"credentialsCleared\":true")
+        assert r_rm[0].contains("\"cleanupStatus\":\"cleared\"")
+        assert (try std.sys.Fs.lstat(domain_runtime_profiles_dir(root, "claude", "prof_work"))).is_err()
+        // Admin ticket for removed profile must have been cancelled!
+        let r_poll_gone = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"runtime.admin\",\"params\":{\"runtimeId\":\"claude\",\"request\":{\"action\":\"poll\",\"ticket\":\"adm-1\"}}}",
+        )?
+        assert r_poll_gone[0].contains("\"no_active_ticket\"")
+
+        remote_rt_shutdown(mut rt_ext)
+    }
+}
+
+test "M-033: daemon-side session.start enforces layerfsSessionEnv, options.env layering, profile prep, and Leader sandbox verification" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-m033-sess")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let layer_ws = std.path.join(tmp.path(), "layer-ws")
+        let nested_cwd = std.path.join(layer_ws, "apps/sub")
+        std.sys.Fs.make_dir_all(std.path.join(layer_ws, ".git"))?
+        std.sys.Fs.write(std.path.join(layer_ws, ".git/yuki-layerfs"), std.bytes.of_str("layer=1"))?
+        std.sys.Fs.make_dir_all(nested_cwd)?
+
+        // 1. layerfsSessionEnv detects `.git/yuki-layerfs` from nested subdir & respects explicit override.
+        assert remote_rt_inside_layer_workspace(nested_cwd)
+        assert !remote_rt_inside_layer_workspace(tmp.path())
+        let empty_env: Map<str, str> = Map.new()
+        assert remote_rt_layerfs_session_env(nested_cwd, empty_env) == .Some(("pnpm_config_verify_deps_before_run", "warn"))
+        let user_env: Map<str, str> = Map.new()
+        user_env.insert("PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN", "error")
+        assert remote_rt_layerfs_session_env(nested_cwd, user_env).is_none()
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-m033-sess")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4002u32, now_ms, std.sys.Clock.now())
+        let remote = remote_new_ext()
+        remote.login_env.overlay.insert("LOGIN_ONLY", "from-login")
+        remote.login_env.overlay.insert("SHARED_KEY", "from-login")
+        defer { remote_shutdown_all_ptys(move remote) }
+
+        // 2. Non-profile ACP session: layerfs < login.overlay < options.env + codex Leader verification.
+        let cwd_enc = std.json.encode<str>(nested_cwd)
+        let req_leader_ok = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-1\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"restricted\":true},\"options\":{\"cwd\":$cwd_enc,\"env\":{\"SHARED_KEY\":\"from-options\"}}}}",
+        )
+        let .Ok(.Some(rewritten)) = remote_rt_prepare_session_start(state, remote, req_leader_ok.view_of()) else {
+            assert false; return
+        }
+        let rw_str = rewritten.into_str_lossy()
+        assert rw_str.contains("\"leaderEnforcement\":\"verified\"")
+        assert rw_str.contains("OAR_CODEX_SANDBOX=read-only")
+        assert rw_str.contains("pnpm_config_verify_deps_before_run=warn")
+        assert rw_str.contains("LOGIN_ONLY=from-login")
+        assert rw_str.contains("SHARED_KEY=from-options")
+        assert !rw_str.contains("SHARED_KEY=from-login")
+
+        // 3. Unsupported Leader runtime (`opencode`) MUST fail closed!
+        let req_leader_bad = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-2\",\"runtimeId\":\"opencode\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"restricted\":true},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, req_leader_bad.view_of()) is .Err((-32_008, _))
+
+        // 4. Forbidden injection env key in `options.env` MUST fail closed!
+        let req_bad_env = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-3\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\"},\"options\":{\"cwd\":$cwd_enc,\"env\":{\"LD_PRELOAD\":\"/tmp/evil.so\"}}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, req_bad_env.view_of()) is .Err((-32_008, _))
+
+        // 5. Daemon-side `profile` prep synthesizes `hasProfileEnv: true` + `CODEX_HOME` without leaking `LOGIN_ONLY`!
+        let req_prof = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-4\",\"runtimeId\":\"codex\",\"profile\":{\"id\":\"prof_iso_1\"},\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\"},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        let .Ok(.Some(prof_rw)) = remote_rt_prepare_session_start(state, remote, req_prof.view_of()) else {
+            assert false; return
+        }
+        let prof_str = prof_rw.into_str_lossy()
+        assert prof_str.contains("\"hasProfileEnv\":true")
+        assert prof_str.contains("CODEX_HOME=")
+        assert prof_str.contains("YUKI_PROFILE_ID=prof_iso_1")
+        assert !prof_str.contains("LOGIN_ONLY=from-login")
+    }
+}
+
+// ============================================================================
+// M-034 Tests: Remote Schedules 7 RPCs + 1s Autonomous Runner + Guards
+// ============================================================================
+
+test "M-034: persistent endpoint UUID, v1->v2 bind adoption, 7 schedules.* RPCs, offline autonomous tick, and guard/disconnect release" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-m034-sched")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let work_cwd = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(work_cwd)?
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-m034")
+        let now_ms = 1_800_000_000_000i64
+        let state = BrokerState.new(move cfg, move paths, 4003u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
+        let cli = BrokerClient.new(10u64, 31i32, now_ms)
+
+        // 1. Pre-bind RPC rejected with bad_request.
+        let r_unb = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"schedules.pullRuns\",\"params\":{}}",
+        )?
+        assert r_unb[0].contains("-32008")
+
+        // 2. schedules.bind creates persistent 36-char UUID endpoint and rejects mismatched expectedEndpoint.
+        let r_bind = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"host-A\",\"localIds\":[]}}",
+        )?
+        assert r_bind[0].contains("\"bound\":true")
+        let b_cur = std.json.Cursor.new(host_str_bytes(r_bind[0]).view_of())
+        let .Some(b_res) = acp_json_opt_field(b_cur, "result") else { assert false; return }
+        let .Some(ep1) = acp_json_opt_str(b_res, "endpoint") else { assert false; return }
+        assert ep1.len() == 36u64
+
+        // Wrong expectedEndpoint refused.
+        let r_bad_ep = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"host-A\",\"localIds\":[],\"expectedEndpoint\":\"00000000-0000-0000-0000-000000000000\"}}",
+        )?
+        assert r_bad_ep[0].contains("-32008")
+
+        // 3. schedules.upsert + schedules.runNow -> executes blood-echo and emits schedules.runUpdated.
+        let cwd_enc = std.json.encode<str>(work_cwd)
+        let due_at = now_ms - 1000i64
+        let spec_json = "{\"id\":\"sched-1\",\"name\":\"Nightly\",\"prompt\":\"check build\",\"cwd\":$cwd_enc,\"runtimeId\":\"blood-echo\",\"cron\":\"*/5 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"nextRunAt\":$due_at,\"runCount\":0,\"updatedAt\":$now_ms}"
+        let r_up = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"schedules.upsert\",\"params\":{\"schedule\":$spec_json}}",
+        )?
+        assert r_up[0].contains("\"synced\":true")
+
+        let r_now = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"schedules.runNow\",\"params\":{\"id\":\"sched-1\"}}",
+        )?
+        // Expect push notification `schedules.runUpdated` + RPC reply `{ run: ... }`!
+        assert r_now.len() >= 2
+        assert r_now[0].contains("\"schedules.runUpdated\"")
+        assert r_now[r_now.len() - 1].contains("\"status\":\"succeeded\"")
+        assert r_now[r_now.len() - 1].contains("echo:check build")
+
+        // 4. Disconnect all host clients and run 1s offline autonomous tick -> fires due schedule while offline!
+        remote_sched_on_disconnect(mut sched_ext, cli.id)
+        remote_sched_tick(mut state, mut sched_ext, remote.login_env, now_ms)
+        assert sched_ext.schedules[0].run_count == 1i64
+        assert sched_ext.pending_runs.len() == 2
+
+        // 5. Simulate daemon restart: reload v2 state.json & persistent endpoint UUID on fresh RemoteSchedState!
+        let sched_restarted = remote_sched_state_new(root)
+        remote_sched_init(mut sched_restarted, now_ms + 500i64)
+        let .Ok(ep2) = remote_sched_ensure_endpoint(mut sched_restarted) else { assert false; return }
+        assert ep2 == ep1
+        assert sched_restarted.pending_runs.len() == 2
+
+        // Reconnect and pull offline receipts, then acknowledge them!
+        let cli2 = BrokerClient.new(11u64, 32i32, now_ms + 1000i64)
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"host-A\",\"localIds\":[],\"expectedEndpoint\":\"$ep1\"}}",
+        )?
+        let r_pull = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"schedules.pullRuns\",\"params\":{}}",
+        )?
+        assert r_pull[0].contains("\"runs\":[")
+        assert r_pull[0].contains("\"trigger\":\"schedule\"")
+        assert r_pull[0].contains("\"runCount\":1")
+
+        // Ack all receipts -> pending_runs becomes empty.
+        let ack1 = sched_restarted.pending_runs[0].id.clone()
+        let ack2 = sched_restarted.pending_runs[1].id.clone()
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"schedules.pullRuns\",\"params\":{\"ackRunIds\":[\"$ack1\",\"$ack2\"]}}",
+        )?
+        assert sched_restarted.pending_runs.is_empty()
+
+        // 6. schedules.guard two-phase prepare -> write barrier -> disconnect releaseGuards -> apply pause -> delete!
+        let r_prep = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"schedules.guard\",\"params\":{\"phase\":\"prepare\",\"token\":\"tok-1\",\"operation\":\"pause\",\"ids\":[\"sched-1\"]}}",
+        )?
+        assert r_prep[0].contains("\"status\":\"ready\"")
+        // Write barrier rejects upsert while guard is held (PM 154)!
+        let r_blocked = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"schedules.upsert\",\"params\":{\"schedule\":$spec_json}}",
+        )?
+        assert r_blocked[0].contains("-32008")
+        // Disconnect releases guard automatically!
+        remote_sched_on_disconnect(mut sched_restarted, cli2.id)
+        let cli3 = BrokerClient.new(12u64, 33i32, now_ms + 2000i64)
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"host-A\",\"localIds\":[]}}",
+        )?
+        let r_prep2 = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"schedules.guard\",\"params\":{\"phase\":\"prepare\",\"token\":\"tok-2\",\"operation\":\"pause\",\"ids\":[\"sched-1\"]}}",
+        )?
+        assert r_prep2[0].contains("\"status\":\"ready\"")
+        let r_apply = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"schedules.guard\",\"params\":{\"phase\":\"apply\",\"token\":\"tok-2\"}}",
+        )?
+        assert r_apply[0].contains("\"status\":\"applied\"")
+        assert sched_restarted.schedules[0].status == "paused"
+        let r_rel = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"schedules.guard\",\"params\":{\"phase\":\"release\",\"token\":\"tok-2\"}}",
+        )?
+        assert r_rel[0].contains("\"status\":\"released\"")
+
+        // schedules.sync + schedules.delete
+        let r_sync = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"schedules.sync\",\"params\":{\"schedules\":[$spec_json]}}",
+        )?
+        assert r_sync[0].contains("\"synced\":1")
+        let r_del = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_restarted, mut brw_ext, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"schedules.delete\",\"params\":{\"id\":\"sched-1\"}}",
+        )?
+        assert r_del[0].contains("\"deleted\":true")
+        assert sched_restarted.schedules.is_empty()
+    }
+}
+
+test "M-034: worktree-isolated schedule runs inside disposable detached worktree and cleans up cleanly" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-m034-wt")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let repo = std.path.join(tmp.path(), "git-repo")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.write(std.path.join(repo, "README.md"), std.bytes.of_str("hi\n"))?
+        // Initialize isolated test git repo (no user global gitconfig needed).
+        for args in [
+            ["init", "-b", "main"],
+            ["config", "user.email", "test@invalid.local"],
+            ["config", "user.name", "Test"],
+            ["add", "--", "."],
+            ["commit", "-m", "init"],
+        ] {
+            let cmd = std.sys.command("git")
+            std.sys.arg(mut cmd, "-C"); std.sys.arg(mut cmd, repo)
+            for a in args { std.sys.arg(mut cmd, a) }
+            let out = std.sys.Process.run_status(cmd)?
+            assert out.status is .Code { code: 0u8 }
+        }
+
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-m034-wt")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4004u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 600_000u64, 600_000u64)
+        let cli = BrokerClient.new(1u64, 41i32, now_ms)
+
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"host-wt\",\"localIds\":[]}}",
+        )?
+        let repo_enc = std.json.encode<str>(repo)
+        let spec_json = "{\"id\":\"sched-wt\",\"name\":\"WT\",\"prompt\":\"test wt\",\"cwd\":$repo_enc,\"runtimeId\":\"blood-echo\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"worktree\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"schedules.upsert\",\"params\":{\"schedule\":$spec_json}}",
+        )?
+        let r_run = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"schedules.runNow\",\"params\":{\"id\":\"sched-wt\"}}",
+        )?
+        let reply = r_run[r_run.len() - 1]
+        assert reply.contains("\"status\":\"succeeded\"")
+        assert reply.contains("schedule-worktrees/sched-")
+        // Disposable worktree MUST be cleaned up after run finishes!
+        let wt_entries = match try std.sys.Fs.list(sched_ext.worktree_root) {
+            .Ok(e) => e.len(),
+            .Err(_) => 0u64,
+        }
+        assert wt_entries == 0u64
+    }
+}
+
+// ============================================================================
+// M-035 Tests: Remote Embedded Browser 7 RPCs + 6 Notifications + Backpressure
+// ============================================================================
+
+test "M-035: all 7 browser.* RPCs, all 6 push notifications, 1-frame ack backpressure, HITL/URL policy, disconnect detach, and idle/unattended reaping" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-m035-brw")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-m035")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4005u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 60_000u64, 5_000u64)
+        brw_ext.tab_idle_timeout_ms = 20_000i64
+        let cli = BrokerClient.new(20u64, 51i32, now_ms)
+
+        // 1. browser.probe (valid + invalid port).
+        let r_probe = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"browser.probe\",\"params\":{}}",
+        )?
+        assert r_probe[0].contains("\"capabilities\"")
+        assert r_probe[0].contains("\"maxFrameBytes\":262144")
+        let r_probe_bad = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"browser.probe\",\"params\":{\"checkAttachPort\":99999}}",
+        )?
+        assert r_probe_bad[0].contains("-32008")
+
+        // 2. browser.open: rejects disallowed URLs (-32012) & opens valid tab.
+        let r_open_bad = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"browser.open\",\"params\":{\"scope\":\"ws-1\",\"url\":\"http://169.254.169.254/latest/meta-data\"}}",
+        )?
+        assert r_open_bad[0].contains("-32012")
+        let r_open = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"browser.open\",\"params\":{\"scope\":\"ws-1\",\"url\":\"https://example.com\",\"profile\":{\"kind\":\"named\",\"name\":\"dev\"}}}",
+        )?
+        assert r_open[0].contains("\"browserId\":\"brw-1\"")
+        assert r_open[0].contains("\"name\":\"dev\"")
+
+        // 3. browser.command: navigate (emits browser.state #1), HITL takeover blocks agent (-32013),
+        //    secretTaint blocks agent (-32012), selectPopup (#2), download (#3), openPopup (#4 browser.opened)!
+        let r_nav = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"actor\":\"human\",\"command\":{\"kind\":\"navigate\",\"action\":{\"kind\":\"url\",\"url\":\"https://example.com/page2\"}}}}",
+        )?
+        assert r_nav[0].contains("\"browser.state\"")
+        assert r_nav[0].contains("\"canGoBack\":true")
+
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"actor\":\"human\",\"command\":{\"kind\":\"control\",\"action\":{\"kind\":\"takeover\"}}}}",
+        )?
+        let r_conflict = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"actor\":\"agent\",\"command\":{\"kind\":\"click\"}}}",
+        )?
+        assert r_conflict[0].contains("-32013")
+
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"actor\":\"human\",\"command\":{\"kind\":\"control\",\"action\":{\"kind\":\"secretTaint\",\"enabled\":true}}}}",
+        )?
+        let r_taint = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"actor\":\"agent\",\"command\":{\"kind\":\"snapshot\"}}}",
+        )?
+        assert r_taint[0].contains("-32012")
+
+        let r_sel = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"emitSelectPopup\",\"popupId\":\"p-1\",\"options\":[{\"index\":0,\"label\":\"A\"}]}}}",
+        )?
+        assert r_sel[0].contains("\"browser.selectPopup\"")
+
+        let r_dl = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"emitDownload\",\"downloadId\":\"d-1\",\"filename\":\"out.pdf\",\"state\":\"completed\",\"receivedBytes\":1024}}}",
+        )?
+        assert r_dl[0].contains("\"browser.download\"")
+
+        let r_pop = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"openPopup\",\"url\":\"https://example.com/popup\"}}}",
+        )?
+        assert r_pop[0].contains("\"browser.opened\"")
+        assert r_pop[0].contains("\"scope\":\"ws-1\"")
+
+        // 4. browser.streamAttach + 1-frame ack backpressure (browser.frame #5) + browser.streamAck + streamDetach!
+        let r_att = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"browser.streamAttach\",\"params\":{\"browserId\":\"brw-1\",\"viewerId\":\"v-1\",\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1}}}",
+        )?
+        assert r_att[r_att.len() - 1].contains("\"ackWindow\":1")
+
+        let jpeg = w3b1b_valid_jpeg_b64()
+        // Frame 1 delivers immediately.
+        let r_f1 = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"emitFrame\",\"jpegBase64\":\"$jpeg\",\"cursor\":\"pointer\"}}}",
+        )?
+        assert r_f1[0].contains("\"browser.frame\"")
+        assert r_f1[0].contains("\"seq\":1")
+        assert r_f1[1].contains("\"delivered\":1")
+
+        // Frames 2 & 3 while Frame 1 is unacked MUST NOT be delivered (strict 1-frame window!).
+        let r_f2 = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"emitFrame\",\"jpegBase64\":\"$jpeg\"}}}",
+        )?
+        assert r_f2.len() == 1 && r_f2[0].contains("\"delivered\":0")
+        let r_f3 = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"emitFrame\",\"jpegBase64\":\"$jpeg\"}}}",
+        )?
+        assert r_f3.len() == 1 && r_f3[0].contains("\"delivered\":0")
+
+        // Acknowledging seq=1 immediately flushes the latest coalesced deferred frame (seq=3)!
+        let r_ack = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"browser.streamAck\",\"params\":{\"browserId\":\"brw-1\",\"viewerId\":\"v-1\",\"seq\":1}}",
+        )?
+        assert r_ack.len() == 2
+        assert r_ack[0].contains("\"ok\":true")
+        assert r_ack[1].contains("\"browser.frame\"")
+        assert r_ack[1].contains("\"seq\":3")
+
+        // 5. Disconnect detaches viewer & pushes browser.state (viewerCount: 0) to remaining host clients!
+        let observer = BrokerClient.new(21u64, 52i32, now_ms)
+        state.clients.insert(52i32, move observer)
+        remote_brw_on_disconnect(mut state, mut brw_ext, cli.id)
+        if state.clients.remove(52i32) is .Some(obs) {
+            let obs_frames = w3b1b_drain_frames(mut obs)?
+            assert obs_frames.len() >= 1 && obs_frames[0].contains("\"viewerCount\":0")
+            state.clients.insert(52i32, move obs)
+        }
+
+        // streamDetach on already-detached viewer returns detached: false.
+        let r_det = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"browser.streamDetach\",\"params\":{\"browserId\":\"brw-1\",\"viewerId\":\"v-1\"}}",
+        )?
+        assert r_det[0].contains("\"detached\":false")
+
+        // 6. browser.close emits browser.closed (#6).
+        let r_cls = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"browser.close\",\"params\":{\"browserId\":\"brw-1\",\"reason\":\"user_closed\"}}",
+        )?
+        assert r_cls[0].contains("\"browser.closed\"")
+        assert r_cls[1].contains("\"closed\":true")
+
+        // 7. Unattended reaping closes remaining popup tab (`brw-2`) after `unattended_ms`!
+        assert remote_brw_has_live_tabs(brw_ext)
+        remote_brw_tick(mut state, mut brw_ext, now_ms + 1_000i64, true)
+        assert brw_ext.unattended_since.is_none()
+        remote_brw_tick(mut state, mut brw_ext, now_ms + 2_000i64, false)
+        assert brw_ext.unattended_since == .Some(now_ms + 2_000i64)
+        remote_brw_tick(mut state, mut brw_ext, now_ms + 8_000i64, false)
+        assert !remote_brw_has_live_tabs(brw_ext)
+    }
+}
+
+test "W3B-1B review regressions: daemon.stop/drain gate on schedules+browsers, openPopup tab quotas, and strict blood.envPairs validation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-reg")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let work_cwd = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(work_cwd)?
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-w3b1b-reg")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4006u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        remote.login_env.overlay.insert("LOGIN_VAR", "present")
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        brw_ext.max_tabs_per_scope = 2u64
+        brw_ext.max_total_tabs = 2u64
+        let cli = BrokerClient.new(30u64, 61i32, now_ms)
+
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}",
+        )?
+
+        // 1. Strict `blood.envPairs` validation rejects non-array, non-string, and missing `=` even with login.overlay!
+        let cwd_enc = std.json.encode<str>(work_cwd)
+        let bad_non_arr = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-1\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"envPairs\":\"not-an-array\"},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, bad_non_arr.view_of()) is .Err((-32_008, _))
+        let bad_non_str = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-2\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"envPairs\":[123]},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, bad_non_str.view_of()) is .Err((-32_008, _))
+        let bad_no_eq = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-3\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"envPairs\":[\"NO_EQUALS_SIGN\"]},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, bad_no_eq.view_of()) is .Err((-32_008, _))
+
+        // 2. `openPopup` enforces per-scope & global tab quotas (evicts LRU idle victim; refuses -32014 when all viewed!).
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"browser.open\",\"params\":{\"scope\":\"ws-q\",\"url\":\"https://example.com/1\"}}",
+        )?
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"browser.open\",\"params\":{\"scope\":\"ws-q\",\"url\":\"https://example.com/2\"}}",
+        )?
+        // Attach viewers to both tabs so neither can be LRU-evicted.
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"browser.streamAttach\",\"params\":{\"browserId\":\"brw-1\",\"viewerId\":\"v1\",\"viewport\":{\"width\":800,\"height\":600,\"dpr\":1}}}",
+        )?
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"browser.streamAttach\",\"params\":{\"browserId\":\"brw-2\",\"viewerId\":\"v2\",\"viewport\":{\"width\":800,\"height\":600,\"dpr\":1}}}",
+        )?
+        let r_pop_lim = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"openPopup\",\"url\":\"https://example.com/3\"}}}",
+        )?
+        assert r_pop_lim[0].contains("-32014")
+        // Detach v2 so brw-2 becomes LRU victim -> openPopup evicts brw-2 and succeeds!
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"browser.streamDetach\",\"params\":{\"browserId\":\"brw-2\",\"viewerId\":\"v2\"}}",
+        )?
+        let r_pop_evict = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"openPopup\",\"url\":\"https://example.com/3\"}}}",
+        )?
+        assert r_pop_evict.len() >= 3
+        assert r_pop_evict[0].contains("\"evicted_lru\"")
+        assert r_pop_evict[1].contains("\"browser.opened\"")
+        assert r_pop_evict[2].contains("\"browserId\":\"brw-3\"")
+
+        // 3. `daemon.stop({ ifIdle: true })` & `drain({ stopWhenIdle: true })` refuse/defer while browser tabs or active schedules exist!
+        let r_stop_brw = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )?
+        assert r_stop_brw[0].contains("-32007")
+        assert !state.stopping
+        let r_drain_brw = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"drain\",\"params\":{\"stopWhenIdle\":true}}",
+        )?
+        assert r_drain_brw[0].contains("\"idle\":false")
+        assert !state.stopping
+
+        // Close all browser tabs, then register an active schedule -> still busy!
+        remote_brw_close_all(mut state, mut brw_ext, "user_closed")
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"host-reg\",\"localIds\":[]}}",
+        )?
+        let spec_json = "{\"id\":\"sched-busy\",\"name\":\"Active\",\"prompt\":\"hi\",\"cwd\":$cwd_enc,\"runtimeId\":\"blood-echo\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"schedules.upsert\",\"params\":{\"schedule\":$spec_json}}",
+        )?
+        let r_stop_sched = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )?
+        assert r_stop_sched[0].contains("-32007")
+        assert !state.stopping
+
+        // Delete active schedule -> now genuinely idle, `daemon.stop({ ifIdle: true })` succeeds!
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"schedules.delete\",\"params\":{\"id\":\"sched-busy\"}}",
+        )?
+        let r_stop_ok = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )?
+        assert r_stop_ok[0].contains("\"stopping\":true")
+        assert state.stopping
+    }
+}

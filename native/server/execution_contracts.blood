@@ -1,0 +1,535 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-00 Shared Execution Contracts ("可编译的共同起点")
+//
+// Single source of truth for cross-module value types exchanged between:
+// - Initiators (conversations, tasks/swarms, schedules) -> Session/Dispatch (T03/T01)
+// - Target resolution (local Broker vs verified SSH daemon vs offline / mismatch)
+// - Broker execution-endpoint query (`session.queryDispatch` + `session.queryDispatchV1`)
+// - Transactional dispatch ledger stored in the normalized `execution_dispatch` table
+//   (migration 0085, ZERO expanded argv/env)
+// ============================================================================
+
+/// Broker capability string negotiated in `hello.capabilities` for `session.queryDispatch`.
+pub const BROKER_CAP_QUERY_DISPATCH_V1: str = "session.queryDispatchV1"
+
+/// Typed origin of an execution run (W13-00 §一).
+@derive(Eq)
+pub enum RunSource {
+    Reply { reply_id: str }
+    Task { task_run_id: str }
+    Schedule { schedule_run_id: str }
+}
+
+pub fn RunSource.tag(s: RunSource) -> str {
+    match s {
+        .Reply { .. } => "reply",
+        .Task { .. } => "task",
+        .Schedule { .. } => "schedule",
+    }
+}
+
+pub fn RunSource.id(s: RunSource) -> str {
+    match s {
+        .Reply { reply_id } => reply_id.clone(),
+        .Task { task_run_id } => task_run_id.clone(),
+        .Schedule { schedule_run_id } => schedule_run_id.clone(),
+    }
+}
+
+pub fn RunSource.clone_src(s: RunSource) -> RunSource {
+    match s {
+        .Reply { reply_id } => .Reply { reply_id: reply_id.clone() },
+        .Task { task_run_id } => .Task { task_run_id: task_run_id.clone() },
+        .Schedule { schedule_run_id } => .Schedule { schedule_run_id: schedule_run_id.clone() },
+    }
+}
+
+priv fn run_source_from_parts(tag: str, id: str) -> Option<RunSource> {
+    if id.is_empty() {
+        return .None
+    }
+    if tag == "reply" {
+        .Some(.Reply { reply_id: id.clone() })
+    } else if tag == "task" {
+        .Some(.Task { task_run_id: id.clone() })
+    } else if tag == "schedule" {
+        .Some(.Schedule { schedule_run_id: id.clone() })
+    } else {
+        .None
+    }
+}
+
+/// Stable cross-module run reference binding Yuki `session_id`, typed `RunSource`, and `turn_id`.
+/// Connection switches NEVER change `RunRef.dispatch_key`.
+@derive(Eq)
+pub struct RunRef {
+    pub session_id: str
+    pub source: RunSource
+    pub turn_id: str
+}
+
+pub fn RunRef.clone_ref(r: RunRef) -> RunRef {
+    RunRef {
+        session_id: r.session_id.clone(),
+        source: r.source.clone_src(),
+        turn_id: r.turn_id.clone(),
+    }
+}
+
+/// Computes the deterministic connection-independent dispatch key scoped to
+/// `(owner_host_id, source.tag, source.id, session_id, turn_id)`.
+pub fn RunRef.dispatch_key(r: RunRef, owner_host_id: str) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_array()
+    w.str(owner_host_id)
+    w.str(r.source.tag())
+    w.str(r.source.id())
+    w.str(r.session_id)
+    w.str(r.turn_id)
+    w.end_array()
+    host_sha256_str(w.finish())
+}
+
+/// Fixed runtime configuration reference carried in `PostCommitIoAction` and dispatch records.
+/// Invariant (W13-00 §二.2): stores ONLY references & version — ZERO expanded `argv` or `env`!
+@derive(Eq)
+pub struct RuntimeConfigRef {
+    pub machine_id: str
+    pub agent_id: str
+    pub runtime_id: str
+    pub profile_id: Option<str>
+    pub model: str
+    pub role: str
+    pub config_version: u64
+}
+
+pub fn RuntimeConfigRef.clone_ref(c: RuntimeConfigRef) -> RuntimeConfigRef {
+    RuntimeConfigRef {
+        machine_id: c.machine_id.clone(),
+        agent_id: c.agent_id.clone(),
+        runtime_id: c.runtime_id.clone(),
+        profile_id: match c.profile_id {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        model: c.model.clone(),
+        role: c.role.clone(),
+        config_version: c.config_version,
+    }
+}
+
+/// Canonical SHA-256 fingerprint of `RuntimeConfigRef` for pre-claim consistency verification.
+pub fn RuntimeConfigRef.fingerprint(c: RuntimeConfigRef) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("machineId", c.machine_id)
+    w.field_str("agentId", c.agent_id)
+    w.field_str("runtimeId", c.runtime_id)
+    host_json_write_opt_str(mut w, "profileId", c.profile_id)
+    w.field_str("model", c.model)
+    w.field_str("role", c.role)
+    w.field_u64("configVersion", c.config_version)
+    w.end_object()
+    host_sha256_str(w.finish())
+}
+
+/// Resolved execution endpoint for a target `machine_id` (W13-00 §一).
+/// `TemporarilyOffline` and `IdentityMismatch` are kept strictly distinct, and NEITHER
+/// permits falling back to a different machine.
+@derive(Eq)
+pub enum ExecutionTarget {
+    LocalBroker {
+        machine_id: str
+        host_epoch: i64
+    }
+    RemoteSsh {
+        machine_id: str
+        host_fingerprint: str
+        owner_host_id: str
+        ssh_conn_gen: u64
+    }
+    TemporarilyOffline {
+        machine_id: str
+        reason: str
+    }
+    IdentityMismatch {
+        machine_id: str
+        expected_fingerprint: str
+        actual_fingerprint: str
+    }
+}
+
+/// Returns `true` iff `t` resolves to the local Host's primary broker.
+pub fn ExecutionTarget.is_local_ready(t: ExecutionTarget) -> bool {
+    match t {
+        .LocalBroker { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns the structured rejection problem code when `t` cannot be executed, or `.None`.
+pub fn ExecutionTarget.reject_code(t: ExecutionTarget) -> Option<str> {
+    match t {
+        .LocalBroker { .. } | .RemoteSsh { .. } => .None,
+        .TemporarilyOffline { .. } => .Some("machine_offline"),
+        .IdentityMismatch { .. } => .Some("machine_identity_mismatch"),
+    }
+}
+
+/// Resolves `machine_id` against persisted `machine` / `ssh_host` metadata without ever
+/// falling back to a different machine on offline or identity-mismatch states.
+pub fn execution_resolve_target(
+    db: SqliteDb,
+    machine_id: str,
+    expected_fingerprint: Option<str>,
+    host_epoch: i64,
+) -> ExecutionTarget needs { SqliteFfi } fails { ServerError } {
+    if machine_id.is_empty() || machine_id == "primary" {
+        return .LocalBroker { machine_id: "primary", host_epoch }
+    }
+    let .Some(m) = host_db_get_machine(db, machine_id)? else {
+        return .TemporarilyOffline {
+            machine_id: machine_id.clone(),
+            reason: "remote machine '$machine_id' is not registered",
+        }
+    }
+    if m.kind == "primary" {
+        return .LocalBroker { machine_id: m.id.clone(), host_epoch }
+    }
+    if m.status == "identity_mismatch" {
+        let exp_fp = match expected_fingerprint {
+            .Some(e) => e.clone(),
+            .None => "",
+        }
+        let act_fp = match m.fingerprint {
+            .Some(a) => a.clone(),
+            .None => "",
+        }
+        return .IdentityMismatch {
+            machine_id: m.id.clone(),
+            expected_fingerprint: exp_fp,
+            actual_fingerprint: act_fp,
+        }
+    }
+    if expected_fingerprint is .Some(exp) && !exp.is_empty() {
+        if m.fingerprint is .Some(actual) && !actual.is_empty() && actual != exp {
+            return .IdentityMismatch {
+                machine_id: m.id.clone(),
+                expected_fingerprint: exp.clone(),
+                actual_fingerprint: actual.clone(),
+            }
+        }
+    }
+    if m.status == "online" && m.fingerprint is .Some(fp) && !fp.is_empty() {
+        if dssh_find_host_by_machine(db, m.id)? is .Some(host) {
+            let gen = domain_ssh_read_conn_gen(db, host.id)?
+            if gen > 0u64 && dssh_get_connection(db, host.id, host.created_at)?.status == "connected" {
+                return .RemoteSsh {
+                    machine_id: m.id.clone(),
+                    host_fingerprint: fp.clone(),
+                    owner_host_id: host_db_primary_machine_id(db)?,
+                    ssh_conn_gen: gen,
+                }
+            }
+        }
+    }
+    .TemporarilyOffline {
+        machine_id: m.id.clone(),
+        reason: "remote machine '${m.id}' is offline or unverifiable",
+    }
+}
+
+/// Combined execution fence binding `TurnFence` (`host_epoch`, `session_id`, `turn_gen`, `run_token`)
+/// with active session connection generation (`conn_gen`).
+@derive(Eq)
+pub struct ExecutionFence {
+    pub turn: TurnFence
+    pub conn_gen: u64
+}
+
+pub fn ExecutionFence.clone_fence(f: ExecutionFence) -> ExecutionFence {
+    ExecutionFence {
+        turn: TurnFence {
+            host_epoch: f.turn.host_epoch,
+            session_id: f.turn.session_id.clone(),
+            turn_gen: f.turn.turn_gen,
+            run_token: f.turn.run_token.clone(),
+        },
+        conn_gen: f.conn_gen,
+    }
+}
+
+/// Returns `true` iff all 5 fence dimensions strictly match and are non-zero/non-empty.
+pub fn ExecutionFence.matches(expected: ExecutionFence, incoming: ExecutionFence) -> bool {
+    expected.conn_gen > 0u64
+        && expected.conn_gen == incoming.conn_gen
+        && expected.turn.matches(incoming.turn)
+}
+
+/// Returns `true` iff `f` matches both the running Host's `current_host_epoch` and active `conn_gen`.
+pub fn ExecutionFence.is_current(f: ExecutionFence, current_host_epoch: i64, current_conn_gen: u64) -> bool {
+    f.turn.is_epoch_current(current_host_epoch)
+        && current_conn_gen > 0u64
+        && f.conn_gen == current_conn_gen
+}
+
+/// Four-way result of querying an execution endpoint (`session.queryDispatch`, W13-00 §二).
+@derive(Eq)
+pub enum DispatchQueryResult {
+    NotAccepted { sealed_token: str }
+    Running { identity: SessionIdentity, replay_from_seq: i64, last_seq: i64 }
+    Finished { status: str, error: Option<str>, last_seq: i64 }
+    Unknown { reason: str }
+}
+
+/// Encodes `DispatchQueryResult` into the canonical JSON payload returned by `session.queryDispatch`.
+pub fn DispatchQueryResult.to_json(r: DispatchQueryResult) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    match r {
+        .NotAccepted { sealed_token } => {
+            w.field_str("status", "not_accepted")
+            w.field_str("sealedToken", sealed_token)
+        },
+        .Running { identity, replay_from_seq, last_seq } => {
+            w.field_str("status", "running")
+            w.field_str("sessionId", identity.session_id)
+            w.field_str("nativeId", identity.native_id)
+            w.field_str("runtime", identity.runtime)
+            w.field_u64("connGen", identity.conn_gen)
+            w.field_u64("instanceId", identity.instance_id)
+            w.field_i64("replayFromSeq", replay_from_seq)
+            w.field_i64("lastSeq", last_seq)
+        },
+        .Finished { status, error, last_seq } => {
+            w.field_str("status", "finished")
+            w.field_str("runStatus", status)
+            host_json_write_opt_str(mut w, "error", error)
+            w.field_i64("lastSeq", last_seq)
+        },
+        .Unknown { reason } => {
+            w.field_str("status", "unknown")
+            w.field_str("reason", reason)
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a `session.queryDispatch` response JSON object; malformed payloads fail closed to `.Unknown`.
+pub fn dispatch_query_result_from_json(cur: std.json.Cursor) -> DispatchQueryResult {
+    let status = acp_json_opt_str(cur, "status") ?? ""
+    if status == "not_accepted" {
+        let sealed = acp_json_opt_str(cur, "sealedToken") ?? ""
+        if sealed.is_empty() {
+            return .Unknown { reason: "not_accepted response missing sealedToken" }
+        }
+        return .NotAccepted { sealed_token: sealed }
+    }
+    if status == "running" {
+        let sid = acp_json_opt_str(cur, "sessionId") ?? ""
+        let nid = acp_json_opt_str(cur, "nativeId") ?? ""
+        let rt = acp_json_opt_str(cur, "runtime") ?? ""
+        let cgen = acp_json_opt_u64(cur, "connGen") ?? 0u64
+        let inst = acp_json_opt_u64(cur, "instanceId") ?? 0u64
+        if sid.is_empty() || nid.is_empty() {
+            return .Unknown { reason: "running response missing session identity" }
+        }
+        let replay_from_seq = acp_json_opt_i64(cur, "replayFromSeq") ?? 0i64
+        let last_seq = acp_json_opt_i64(cur, "lastSeq") ?? replay_from_seq
+        return .Running {
+            identity: SessionIdentity {
+                session_id: sid,
+                native_id: nid,
+                runtime: rt,
+                conn_gen: cgen,
+                instance_id: inst,
+            },
+            replay_from_seq,
+            last_seq,
+        }
+    }
+    if status == "finished" {
+        let .Some(run_status) = acp_json_opt_str(cur, "runStatus") else {
+            return .Unknown { reason: "finished response missing outcome" }
+        }
+        let .Some(last_seq) = acp_json_opt_i64(cur, "lastSeq") else {
+            return .Unknown { reason: "finished response missing lastSeq" }
+        }
+        let err = acp_json_opt_str(cur, "error")
+        return .Finished { status: run_status, error: err, last_seq }
+    }
+    let reason = acp_json_opt_str(cur, "reason") ?? "unrecognized queryDispatch status"
+    .Unknown { reason }
+}
+
+/// Checks whether a broker's negotiated `hello.capabilities` advertises `session.queryDispatchV1`.
+pub fn execution_broker_supports_query_dispatch(capabilities: Vec<str>) -> bool {
+    host_vec_contains_str(capabilities, BROKER_CAP_QUERY_DISPATCH_V1)
+}
+
+/// Deterministic recovery action derived from `DispatchQueryResult` + persisted `committed_seq`.
+@derive(Eq)
+pub enum DispatchRecoveryAction {
+    ReclaimAllowed { sealed_token: str }
+    AttachAndReplay { session_id: str, native_id: str, from_seq: i64, last_seq: i64 }
+    DrainAndSettle { status: str, error: Option<str>, from_seq: i64, last_seq: i64 }
+    HoldUnknown { reason: str }
+}
+
+/// Maps an execution-endpoint query result into the exact allowed recovery step:
+/// - `NotAccepted` -> reclaim allowed only after token is sealed
+/// - `Running` -> attach/replay from `committed_seq` (ZERO resend!)
+/// - `Finished` -> drain remaining events from `committed_seq` then settle (ZERO resend!)
+/// - `Unknown` -> retain run & lease, ZERO auto-resend!
+pub fn execution_plan_dispatch_recovery(
+    query: DispatchQueryResult,
+    committed_seq: Option<i64>,
+) -> DispatchRecoveryAction {
+    match query {
+        .NotAccepted { sealed_token } => .ReclaimAllowed { sealed_token: sealed_token.clone() },
+        .Running { identity, replay_from_seq, last_seq } => {
+            let from_seq = match committed_seq {
+                .Some(cs) if cs >= replay_from_seq - 1i64 => cs,
+                _ => replay_from_seq - 1i64,
+            }
+            .AttachAndReplay {
+                session_id: identity.session_id.clone(),
+                native_id: identity.native_id.clone(),
+                from_seq,
+                last_seq,
+            }
+        },
+        .Finished { status, error, last_seq } => {
+            let err_copy: Option<str> = match error {
+                .Some(e) => .Some(e.clone()),
+                .None => .None,
+            }
+            .DrainAndSettle {
+                status: status.clone(),
+                error: err_copy,
+                from_seq: committed_seq ?? -1i64,
+                last_seq,
+            }
+        },
+        .Unknown { reason } => .HoldUnknown { reason: reason.clone() },
+    }
+}
+
+/// Lifecycle phase of a transactional dispatch ledger row in `execution_dispatch`.
+@derive(Copy, Eq)
+pub enum DispatchPhase {
+    Pending
+    Claimed
+    Delivered
+    Committed
+    Cancelled
+    Failed
+}
+
+pub fn DispatchPhase.as_str(p: DispatchPhase) -> str {
+    match p {
+        .Pending => "pending",
+        .Claimed => "claimed",
+        .Delivered => "delivered",
+        .Committed => "committed",
+        .Cancelled => "cancelled",
+        .Failed => "failed",
+    }
+}
+
+pub fn dispatch_phase_from_str(raw: str) -> Option<DispatchPhase> {
+    if raw == "pending" {
+        .Some(.Pending)
+    } else if raw == "claimed" {
+        .Some(.Claimed)
+    } else if raw == "delivered" {
+        .Some(.Delivered)
+    } else if raw == "committed" {
+        .Some(.Committed)
+    } else if raw == "cancelled" {
+        .Some(.Cancelled)
+    } else if raw == "failed" {
+        .Some(.Failed)
+    } else {
+        .None
+    }
+}
+
+/// Durable dispatch ledger record persisted in the normalized `execution_dispatch` table.
+/// Stores ONLY `RunRef` + `RuntimeConfigRef` + phase + fence + cursors + cached commit ack;
+/// NEVER stores expanded command argv or environment pairs!
+@derive(Eq)
+pub struct DispatchLedgerRecord {
+    pub dispatch_key: str
+    pub run_ref: RunRef
+    pub config_ref: RuntimeConfigRef
+    pub phase: DispatchPhase
+    pub host_epoch: i64
+    pub turn_gen: u64
+    pub run_token: str
+    pub conn_gen: u64
+    pub native_id: Option<str>
+    pub committed_remote_seq: Option<i64>
+    pub committed_entry_seq: i64
+    pub ack_json: Option<str>
+    pub delivery_attempts: u64
+    pub updated_at: i64
+}
+
+pub fn DispatchLedgerRecord.to_json(rec: DispatchLedgerRecord) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("dispatchKey", rec.dispatch_key)
+    w.key("runRef")
+    w.begin_object()
+    w.field_str("sessionId", rec.run_ref.session_id)
+    w.field_str("sourceKind", rec.run_ref.source.tag())
+    w.field_str("sourceId", rec.run_ref.source.id())
+    w.field_str("turnId", rec.run_ref.turn_id)
+    w.end_object()
+    w.key("configRef")
+    w.begin_object()
+    w.field_str("machineId", rec.config_ref.machine_id)
+    w.field_str("agentId", rec.config_ref.agent_id)
+    w.field_str("runtimeId", rec.config_ref.runtime_id)
+    host_json_write_opt_str(mut w, "profileId", rec.config_ref.profile_id)
+    w.field_str("model", rec.config_ref.model)
+    w.field_str("role", rec.config_ref.role)
+    w.field_u64("configVersion", rec.config_ref.config_version)
+    w.field_str("fingerprint", rec.config_ref.fingerprint())
+    w.end_object()
+    w.field_str("phase", rec.phase.as_str())
+    w.field_i64("hostEpoch", rec.host_epoch)
+    w.field_u64("turnGen", rec.turn_gen)
+    w.field_str("runToken", rec.run_token)
+    w.field_u64("connGen", rec.conn_gen)
+    host_json_write_opt_str(mut w, "nativeId", rec.native_id)
+    host_json_write_opt_i64(mut w, "committedRemoteSeq", rec.committed_remote_seq)
+    w.field_i64("committedEntrySeq", rec.committed_entry_seq)
+    host_json_write_opt_str(mut w, "ackJson", rec.ack_json)
+    w.field_u64("deliveryAttempts", rec.delivery_attempts)
+    w.field_i64("updatedAt", rec.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a `SessionCommitAck` into canonical JSON stored alongside a committed dispatch ledger row
+/// for idempotent ack replay when a commit ack is lost in transit.
+pub fn execution_build_commit_ack_json(ack: SessionCommitAck) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("connGen", ack.conn_gen)
+    w.field_str("sessionId", ack.session_id)
+    w.field_str("nativeId", ack.native_id)
+    w.field_str("turnId", ack.turn_id)
+    w.field_u64("batchSeq", ack.batch_seq)
+    w.field_bool("ok", ack.ok)
+    host_json_write_opt_i64(mut w, "committedRemoteSeq", ack.committed_remote_seq)
+    w.field_i64("committedEntrySeq", ack.committed_entry_seq)
+    host_json_write_opt_str(mut w, "error", ack.error)
+    w.end_object()
+    w.finish()
+}

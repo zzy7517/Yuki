@@ -36,6 +36,20 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+it("rejects shared placement before opening a Cursor process", async () => {
+  await expect(
+    cursorRuntime
+      .withPlacement("shared")
+      .session(
+        { kind: "available", via: "executable", command: "unused" },
+        { cwd: root, resume: "chat-123" },
+      ),
+  ).rejects.toMatchObject({
+    name: "UnsupportedOptionError",
+    option: "placement",
+  });
+});
+
 function fake(script: string): { bin: string; log: string } {
   const bin = mkdtempSync(join(tmpdir(), "cursor-bin-"));
   const log = join(bin, "log");

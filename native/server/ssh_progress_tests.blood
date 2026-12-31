@@ -1,0 +1,291 @@
+namespace yuki_server
+
+// ============================================================================
+// P0 SSH Connect Progress & Non-Blocking State Machine Tests
+// (`native/server/ssh_progress_tests.blood`)
+//
+// Uses isolated TempDir + gated mock SSH scripts only.
+// NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn sshp_make_mock_ssh(
+    bin_dir: str,
+    control_dir: str,
+    remote_home: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    let ssh_path = std.path.join(bin_dir, "ssh")
+    let script = "#!/bin/sh\nset -eu\nCTRL=${ssh_shell_quote(control_dir)}\nRHOME=${ssh_shell_quote(remote_home)}\nMODE=\"ok\"\nif [ -r \"$$CTRL/mode\" ]; then MODE=$$(cat \"$$CTRL/mode\"); fi\nCMD=\"\"\nSEEN=0\nHOST=\"\"\nfor arg in \"$$@\"; do\n  if [ \"$$SEEN\" = \"1\" ]; then\n    if [ -z \"$$HOST\" ]; then HOST=\"$$arg\"\n    elif [ -z \"$$CMD\" ]; then CMD=\"$$arg\"\n    else CMD=\"$$CMD $$arg\"; fi\n    continue\n  fi\n  if [ \"$$arg\" = \"--\" ]; then SEEN=1; fi\ndone\nif [ \"$$MODE\" = \"auth\" ]; then\n  printf 'Permission denied (publickey).\\n' >&2\n  exit 255\nfi\nif [ \"$$MODE\" = \"refused\" ]; then\n  printf 'ssh: connect to host %s port 22: Connection refused\\n' \"$$HOST\" >&2\n  exit 255\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_HANDSHAKE'; then\n  : > \"$$CTRL/handshake.started\"\n  while [ ! -f \"$$CTRL/handshake.go\" ]; do sleep 0.01; done\n  printf 'YUKI_HANDSHAKE\\t%s\\tLinux\\tx86_64\\tfp-progress-unit-01\\tldd (GNU libc) 2.39\\n' \"$$RHOME\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_DEPLOY_OK'; then\n  : > \"$$CTRL/deploy.started\"\n  while [ ! -f \"$$CTRL/deploy.go\" ]; do sleep 0.01; done\n  cat >/dev/null\n  SHA=$$(cat \"$$CTRL/deploy.sha\")\n  printf 'YUKI_DEPLOY_OK\\t%s/.yuki-remote/versions/blood-%s/yuki-server\\t%s\\t\\n' \"$$RHOME\" \"$$SHA\" \"$$SHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_START_OK'; then\n  : > \"$$CTRL/start.started\"\n  while [ ! -f \"$$CTRL/start.go\" ]; do sleep 0.01; done\n  printf 'YUKI_START_OK\\t%s/.yuki-remote/versions/current/yuki-server\\n' \"$$RHOME\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'stdio-bridge'; then\n  : > \"$$CTRL/hello.started\"\n  while [ ! -f \"$$CTRL/hello.go\" ]; do sleep 0.01; done\n  cat \"$$CTRL/hello.wire\"\n  exit 0\nfi\nexit 0\n"
+    let script_bytes = host_str_bytes(script)
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ssh_path), .CreateNew, 448u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, script_bytes.view_of())?
+    } catch {
+        err => fail io_err("sshp.write_mock_ssh", err),
+    }
+}
+
+priv fn sshp_write_hello_wire(path: str) needs { std.sys.Fs } fails { ServerError } {
+    let payload_str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0-test\",\"node\":\"blood-0.0.25\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":4242,\"connGen\":7,\"home\":\"/remote\",\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}"
+    let payload = host_str_bytes(payload_str)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("YUKI-REMOTE v1 READY\n")
+    encode_wire_frame(mut out, FRAME_TYPE_REGULAR, 1u32, 0u32, payload.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, out.view_of())?
+    } catch {
+        err => fail io_err("sshp.write_hello_wire", err),
+    }
+}
+
+priv fn sshp_poll_until_status_stage(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    host_id: str,
+    want_status: str,
+    want_stage: Option<str>,
+    now_base: i64,
+) -> (Vec<HostWireOutboundEvent>, Vec<str>) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let all_events: Vec<HostWireOutboundEvent> = []
+    let all_dirty: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let step_idx: i64 = 0i64
+    while std.sys.Clock.now() < deadline {
+        step_idx += 1i64
+        domain_ssh_poll(db, mut rt.subs, now_base + step_idx, mut all_events, mut all_dirty)
+        let conn = dssh_get_connection(db, host_id, now_base)?
+        if conn.status == want_status && conn.stage == want_stage {
+            return (move all_events, move all_dirty)
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let final_conn = dssh_get_connection(db, host_id, now_base)?
+    fail ServerError.Assertion {
+        detail: "timed out waiting for status='$want_status' (got status='${final_conn.status}', stage='${final_conn.stage ?? "null"}')",
+    }
+}
+
+test "P0 SSH progress: connect returns immediately in connecting and domain_ssh_poll emits live intermediate stages" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ssh-prog")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let ctrl_dir = std.path.join(tmp.path(), "ctrl")
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let remote_home = std.path.join(tmp.path(), "remote-home")
+        let remote_root = std.path.join(remote_home, ".yuki-remote")
+        std.sys.Fs.create_dir(bin_dir)?
+        std.sys.Fs.create_dir(ctrl_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(remote_home)?
+        std.sys.write_text(std.path.join(cfg_dir, "known_hosts"), "prog.lab ssh-ed25519 AAAA\n")?
+
+        let fake_bin = std.path.join(tmp.path(), "fake-yuki-server")
+        let fake_bin_text = "#!/bin/sh\necho yuki-server 0.1.0\n"
+        let fake_bin_bytes = host_str_bytes(fake_bin_text)
+        std.sys.write_text(fake_bin, fake_bin_text)?
+        let fake_sha = host_sha256_hex(fake_bin_bytes.view_of())
+        std.sys.write_text(std.path.join(ctrl_dir, "deploy.sha"), fake_sha)?
+        sshp_write_hello_wire(std.path.join(ctrl_dir, "hello.wire"))?
+        sshp_make_mock_ssh(bin_dir, ctrl_dir, remote_home)?
+
+        let add_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"name\":\"Progress Box\",\"host\":\"dev@prog.lab\"}",
+            caller,
+            cfg_dir,
+            now,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let add_b = host_str_bytes(add_json)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
+        let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
+        let .Some(host_id) = acp_json_opt_str(host_obj, "id") else { assert false; return }
+
+        // 1. `sshHosts.connect` MUST return IMMEDIATELY in `connecting` (stage: `connecting`)
+        //    with immediate `sshHosts` + `machines` events while handshake is paused on gate!
+        let conn_res = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", cfg_dir)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", remote_root)
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            dssh_dispatch_mut_with_config_dir(
+                db,
+                mut rt,
+                "sshHosts",
+                "connect",
+                "{\"hostId\":${std.json.encode<str>(host_id)}}",
+                caller,
+                cfg_dir,
+                now + 10i64,
+            )
+        }
+        let .Some(.Ok { result_json: conn_json, events: conn_evs }) = conn_res else { assert false; return }
+        assert conn_json.contains("\"status\":\"connecting\"")
+        assert conn_json.contains("\"stage\":\"connecting\"")
+        assert conn_evs.len() == 2u64
+        assert conn_evs[0].target == "sshHosts"
+        assert conn_evs[1].target == "machines"
+        assert rt.subs.ssh_connects.len() == 1u64
+
+        // Idempotent second connect while in flight MUST NOT spawn a duplicate job.
+        let dup_conn = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", cfg_dir)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", remote_root)
+            std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
+            dssh_dispatch_mut_with_config_dir(
+                db,
+                mut rt,
+                "sshHosts",
+                "connect",
+                "{\"hostId\":${std.json.encode<str>(host_id)}}",
+                caller,
+                cfg_dir,
+                now + 12i64,
+            )
+        }
+        assert dup_conn is .Some(.Ok { .. })
+        assert rt.subs.ssh_connects.len() == 1u64
+
+        // Polling while handshake gate is held is strictly non-blocking and emits nothing yet.
+        let evs0: Vec<HostWireOutboundEvent> = []
+        let dirty0: Vec<str> = []
+        domain_ssh_poll(db, mut rt.subs, now + 15i64, mut evs0, mut dirty0)
+        assert rt.subs.ssh_connects.len() == 1u64
+        assert evs0.is_empty()
+        assert dirty0.is_empty()
+
+        // 2. Release handshake gate -> transitions to `deploying` (`uploading`) with live `sshHosts` + `machines` updates!
+        std.sys.write_text(std.path.join(ctrl_dir, "handshake.go"), "1")?
+        let (evs1, dirty1) = sshp_poll_until_status_stage(db, mut rt, host_id, "deploying", .Some("uploading"), now + 20i64)?
+        assert host_tx_vec_contains(dirty1, "sshHosts")
+        assert host_tx_vec_contains(dirty1, "machines")
+        assert evs1.len() >= 2u64
+
+        // 3. Release deploy gate -> transitions to `deploying` (`starting`) with live updates!
+        std.sys.write_text(std.path.join(ctrl_dir, "deploy.go"), "1")?
+        let (_, dirty2) = sshp_poll_until_status_stage(db, mut rt, host_id, "deploying", .Some("starting"), now + 200i64)?
+        assert host_tx_vec_contains(dirty2, "sshHosts")
+        assert host_tx_vec_contains(dirty2, "machines")
+
+        // 4. Release start gate -> transitions to `deploying` (`connecting`)!
+        std.sys.write_text(std.path.join(ctrl_dir, "start.go"), "1")?
+        let (_, dirty3) = sshp_poll_until_status_stage(db, mut rt, host_id, "deploying", .Some("connecting"), now + 400i64)?
+        assert host_tx_vec_contains(dirty3, "sshHosts")
+
+        // 5. Release hello gate -> transitions through `updating` (publish) -> `connected` (`stage: null`)!
+        std.sys.write_text(std.path.join(ctrl_dir, "hello.go"), "1")?
+        let (_, dirty4) = sshp_poll_until_status_stage(db, mut rt, host_id, "connected", .None, now + 600i64)?
+        assert host_tx_vec_contains(dirty4, "sshHosts")
+        assert host_tx_vec_contains(dirty4, "machines")
+        assert rt.subs.ssh_connects.is_empty()
+
+        let .Some(final_snap) = domain_ssh_project_state(db, rt, "sshHosts", false, now + 900i64) else {
+            assert false
+            return
+        }
+        assert final_snap.sections[0].json.contains("\"status\":\"connected\"")
+        assert final_snap.sections[0].json.contains("\"stage\":null")
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_host_runtime WHERE host_id = '${host_id}' AND conn_gen > 0 AND remote_meta_json IS NOT NULL AND deploy_meta_json IS NOT NULL;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'ssh.%';")? == 0
+    }
+}
+
+test "P0 SSH progress: mid-connect disconnect aborts child & fences stale state; auth and refused settle cleanly" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ssh-prog-err")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let ctrl_dir = std.path.join(tmp.path(), "ctrl")
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let remote_home = std.path.join(tmp.path(), "remote-home")
+        std.sys.Fs.create_dir(bin_dir)?
+        std.sys.Fs.create_dir(ctrl_dir)?
+        std.sys.Fs.create_dir(cfg_dir)?
+        std.sys.Fs.create_dir(remote_home)?
+        sshp_make_mock_ssh(bin_dir, ctrl_dir, remote_home)?
+
+        let add_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"name\":\"Cancel Box\",\"host\":\"dev@cancel.lab\"}",
+            caller,
+            cfg_dir,
+            now,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let add_b = host_str_bytes(add_json)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
+        let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
+        let .Some(host_id) = acp_json_opt_str(host_obj, "id") else { assert false; return }
+
+        // 1. Mid-connect disconnect aborts in-flight child immediately and fences state.
+        let c1 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", cfg_dir)
+            dssh_dispatch_mut_with_config_dir(db, mut rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 10i64)
+        }
+        assert c1 is .Some(.Ok { .. })
+        assert rt.subs.ssh_connects.len() == 1u64
+        let disc = dssh_dispatch_mut_with_config_dir(db, mut rt, "sshHosts", "disconnect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 20i64)
+        let .Some(.Ok { result_json: disc_json, .. }) = disc else { assert false; return }
+        assert disc_json.contains("\"status\":\"disconnected\"")
+        assert rt.subs.ssh_connects.is_empty()
+
+        // 2. Auth failure: returns `connecting` immediately, then settles to `auth-failed`.
+        std.sys.write_text(std.path.join(ctrl_dir, "mode"), "auth")?
+        let c2 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", cfg_dir)
+            dssh_dispatch_mut_with_config_dir(db, mut rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 30i64)
+        }
+        let .Some(.Ok { result_json: c2_json, .. }) = c2 else { assert false; return }
+        assert c2_json.contains("\"status\":\"connecting\"")
+        let (_, dirty_auth) = sshp_poll_until_status_stage(db, mut rt, host_id, "auth-failed", .None, now + 40i64)?
+        assert host_tx_vec_contains(dirty_auth, "sshHosts")
+        let auth_conn = dssh_get_connection(db, host_id, now)?
+        assert auth_conn.failure is .Some(f) && f.kind == "auth"
+        assert rt.subs.ssh_connects.is_empty()
+
+        // 3. Refused failure: returns `connecting` immediately, then settles to `error` (never fake `reconnecting` — PM 232).
+        std.sys.write_text(std.path.join(ctrl_dir, "mode"), "refused")?
+        let c3 = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", cfg_dir)
+            dssh_dispatch_mut_with_config_dir(db, mut rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 100i64)
+        }
+        let .Some(.Ok { result_json: c3_json, .. }) = c3 else { assert false; return }
+        assert c3_json.contains("\"status\":\"connecting\"")
+        let (_, dirty_ref) = sshp_poll_until_status_stage(db, mut rt, host_id, "error", .None, now + 110i64)?
+        assert host_tx_vec_contains(dirty_ref, "sshHosts")
+        let ref_conn = dssh_get_connection(db, host_id, now)?
+        assert ref_conn.failure is .Some(f) && f.kind == "refused"
+        assert rt.subs.ssh_connects.is_empty()
+    }
+}

@@ -1,0 +1,294 @@
+namespace yuki_server
+
+// ============================================================================
+// Daemon-less POSIX `sh -c` SSH Places (M-026 / G29 / G52)
+// (`native/server/ssh_places.blood`)
+//
+// - Exact `GIT_MARKERS` (`common_git_dir`, `worktree_marker`, `bare_marker`)
+//   detecting standard repos, linked worktrees, and bare repos (no false
+//   positives on empty `.git`).
+// - Real `command -v git` probe (`ssh_place_probe_git` + `domain_ssh_host_has_git`).
+// - Unsearchable existing directories resolve as `{ exists: true, directory: true,
+//   real_path: .None }` instead of `denied`.
+// - `ssh_is_reported_path` bounds (<= 4096 bytes, absolute, no control chars)
+//   and 1 MiB stdout cap (`TOO_MUCH` on overflow).
+// ============================================================================
+
+/// POSIX shell helper matching `apps/host/src/ssh/shell-places.ts:GIT_MARKERS`.
+priv const SSH_PLACES_GIT_MARKERS: str = "common_git_dir() { [ -f \"$$1/HEAD\" ] && [ -d \"$$1/objects\" ] && [ -d \"$$1/refs\" ]; }
+worktree_marker() {
+  gd=\"$$1/.git\"
+  if [ -L \"$$gd\" ]; then return 1; fi
+  if [ -f \"$$gd\" ]; then
+    read -r key target < \"$$gd\" || [ -n \"$$target\" ] || return 1
+    [ \"$$key\" = 'gitdir:' ] && [ -n \"$$target\" ] || return 1
+    case \"$$target\" in /*) gd=\"$$target\";; *) gd=\"$$1/$$target\";; esac
+  fi
+  common_git_dir \"$$gd\" && return 0
+  [ -f \"$$gd/HEAD\" ] && [ -f \"$$gd/commondir\" ] || return 1
+  read -r common < \"$$gd/commondir\" || [ -n \"$$common\" ] || return 1
+  case \"$$common\" in /*) common_git_dir \"$$common\";; *) common_git_dir \"$$gd/$$common\";; esac
+}
+bare_marker() {
+  common_git_dir \"$$1\" && [ -f \"$$1/config\" ] || return 1
+  awk '
+    /^[[:space:]]*\\[/ { core = tolower($$0) ~ /^[[:space:]]*\\[core\\]/ }
+    core && tolower($$0) ~ /^[[:space:]]*bare[[:space:]]*=/ {
+      sub(/^[^=]*=/, \"\"); sub(/[;#].*/, \"\"); gsub(/[[:space:]\\042\\047]/, \"\")
+      exit (tolower($$0) ~ /^(false|off|0|no|)$$/)
+    }
+  ' < \"$$1/config\" 2>/dev/null
+}
+has_git() { worktree_marker \"$$1\" || bare_marker \"$$1\"; }"
+
+priv fn ssh_place_host(db: SqliteDb, machine_id: str) -> Result<DsshHostRow, HostApiCallResult> needs { SqliteFfi } {
+    let lookup: Result<Option<DsshHostRow>, ServerError> = try {
+        match dssh_find_host_by_machine(db, machine_id)? {
+            .Some(h) => {
+                let conn = dssh_get_connection(db, h.id, h.created_at)?
+                if conn.status == "connected" && ssh_is_reported_path(h.machine_home ?? "") {
+                    Option.Some(move h)
+                } else { Option.None }
+            },
+            .None => Option.None,
+        }
+    }
+    match lookup {
+        .Ok(.Some(h)) => .Ok(move h),
+        .Ok(.None) => .Err(.Err { message: "Machine $machine_id is offline.", problem_code: .Some("offline") }),
+        .Err(err) => .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+}
+
+priv fn ssh_place_invalid() -> HostApiCallResult {
+    .Err { message: "Incomplete or invalid SSH directory response", problem_code: .Some("other") }
+}
+
+/// Returns whether the connected SSH host reported `git` installed (`command -v git`).
+pub fn domain_ssh_host_has_git(db: SqliteDb, machine_id: str) -> bool needs { SqliteFfi } {
+    let host = match try dssh_find_host_by_machine(db, machine_id) {
+        .Ok(.Some(h)) => h,
+        _ => return false,
+    }
+    let raw = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+        host.id,
+    ) {
+        .Ok(.Some(s)) if !s.is_empty() => s,
+        _ => return false,
+    }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    match try cur.next_doc() {
+        .Ok(.Some(doc)) => acp_json_bool_or(doc, "hasGit", false),
+        _ => false,
+    }
+}
+
+// The SSH handshake can succeed without installing a daemon. Reuse the pinned
+// route and recheck identity in the same shell before touching a requested path.
+priv fn ssh_place_read(
+    db: SqliteDb, rt: HostRuntimeState, host: DsshHostRow, path: str, script: str,
+) -> Result<Vec<str>, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fingerprint = match try dssh_get_machine_fingerprint(db, host.machine_id) {
+        .Ok(.Some(fp)) if !fp.is_empty() => fp,
+        .Ok(_) => return .Err(.Err { message: "SSH identity is not pinned", problem_code: .Some("offline") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let .Some(ssh) = places_find_in_path("ssh") else {
+        return .Err(.Err { message: "ssh not found", problem_code: .Some("unsupported") })
+    }
+    let dir = dssh_config_dir(rt)
+    let cfg = std.path.join(dir, "config")
+    let conf: Option<str> = if dssh_is_confined_file_no_symlink(dir, cfg) { .Some(cfg) } else { .None }
+    let keys = dssh_resolve_host_keys(db, .Some(ssh.clone()), host, dir, conf, rt.subs.data_dir, .Some(fingerprint.clone()), host_now_ms())
+    let isolated = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    let sock_opt = dssh_read_active_master_socket(db, host.id)
+    let args = match sock_opt {
+        .Some(sock) => dssh_slave_base_args(host, conf, keys, sock, isolated),
+        .None => dssh_direct_base_args(host, conf, keys, isolated),
+    }
+    let cmd = std.sys.command(ssh)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    dssh_apply_ssh_env(mut cmd, .None)
+    let home = host.machine_home ?? ""
+    let body = "$DSSH_READ_IDENTITY
+        rh=\"$${HOME:-$$(getent passwd \"$$(id -u)\" 2>/dev/null | cut -d: -f6)}\"
+        [ \"$$fp\" = ${ssh_shell_quote(fingerprint)} ] && [ \"$$rh\" = ${ssh_shell_quote(home)} ] || exit 6
+        export LC_ALL=C
+        p=${ssh_shell_quote(path)}
+        $SSH_PLACES_GIT_MARKERS
+        printf '\\000/places\\000'
+        $script
+        printf '/end\\000'"
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(body)}")
+    let (code, stdout, stderr, timed_out) = match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
+        .Ok(v) => v,
+        .Err(err) => {
+            if host_starts_with(err, "output_overflow") {
+                return .Err(.Err { message: dssh_too_much_failure().text, problem_code: .Some("other") })
+            }
+            return .Err(.Err { message: err, problem_code: .Some("other") })
+        },
+    }
+    if timed_out {
+        return .Err(.Err { message: "SSH directory request timed out", problem_code: .Some("timeout") })
+    }
+    if code != 0 {
+        let (problem, message) = match code {
+            3 => ("not_found", "Directory not found"),
+            4 => ("not_directory", "Not a directory"),
+            5 => ("denied", "Directory access denied"),
+            6 => ("offline", "SSH machine identity changed"),
+            _ => {
+                let kind = ssh_classify_failure(stderr)
+                let problem = match kind {
+                    .Timeout => "timeout",
+                    .Auth | .HostKey => "auth",
+                    .Other => "other",
+                    _ => "network",
+                }
+                (problem, dssh_failure_for_kind(kind).text)
+            },
+        }
+        return .Err(.Err { message, problem_code: .Some(problem) })
+    }
+    // Ignore login banners. A filename cannot contain NUL or '/', so even
+    // newlines cannot forge fields or the mandatory completion marker.
+    let fields: Vec<str> = []
+    let start = 0u64
+    let fenced = false
+    for i in 0..stdout.len() {
+        if stdout.byte(i) != 0u8 { continue }
+        let field = host_str_slice(stdout, start, i)
+        if !fenced {
+            fenced = field == "/places"
+        } else if field == "/end" && i + 1 == stdout.len() {
+            return .Ok(move fields)
+        } else {
+            fields.push(move field)
+        }
+        start = i + 1
+    }
+    .Err(ssh_place_invalid())
+}
+
+/// Probes `command -v git` over SSH on a connected machine (`M-026` / G29),
+/// respecting the 5s negative failure cache (`DSSH_FAILED_CACHE_MS`).
+pub fn ssh_place_probe_git(
+    db: SqliteDb, rt: HostRuntimeState, host: DsshHostRow,
+) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if dssh_recent_failure_cached(host, host_now_ms()) {
+        return .Ok(false)
+    }
+    let script = "if command -v git >/dev/null 2>&1; then printf 'yes\\000'; else printf 'no\\000'; fi"
+    let fields = match ssh_place_read(db, rt, host, host.machine_home ?? "/", script) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if fields.len() == 1u64 && (fields[0] == "yes" || fields[0] == "no") {
+        .Ok(fields[0] == "yes")
+    } else {
+        .Err(ssh_place_invalid())
+    }
+}
+
+priv struct SshPlaceInfo {
+    exists: bool
+    directory: bool
+    real_path: Option<str>
+    git_root: Option<str>
+}
+
+priv fn ssh_place_resolve(
+    db: SqliteDb, rt: HostRuntimeState, host: DsshHostRow, path: str,
+) -> Result<SshPlaceInfo, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Unsearchable existing directories still resolve as `{ exists: true, directory: true, real_path: .None }`
+    // matching `shell-places.ts:resolveShellPlace`.
+    let script = "if [ -d \"$$p\" ]; then
+        if cd -P -- \"$$p\" >/dev/null 2>&1; then
+            r=$$PWD
+            while ! has_git \"$$r\"; do
+                if [ \"$$r\" = / ]; then r=''; break; fi
+                r=$${r%/*}; [ -n \"$$r\" ] || r=/
+            done
+            printf 'd\\000%s\\000%s\\000' \"$$PWD\" \"$$r\"
+        else
+            printf 'u\\000'
+        fi
+    elif [ -e \"$$p\" ] || [ -L \"$$p\" ]; then printf 'f\\000'
+    else printf 'n\\000'; fi"
+    let fields = match ssh_place_read(db, rt, host, path, script) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if fields.len() == 1u64 && fields[0] == "u" {
+        return .Ok(SshPlaceInfo { exists: true, directory: true, real_path: .None, git_root: .None })
+    }
+    if fields.len() == 1u64 && (fields[0] == "f" || fields[0] == "n") {
+        return .Ok(SshPlaceInfo { exists: fields[0] == "f", directory: false, real_path: .None, git_root: .None })
+    }
+    if fields.len() != 3u64 || fields[0] != "d" || !fields[1].starts_with("/") || fields[1].len() > 4096u64 {
+        return .Err(ssh_place_invalid())
+    }
+    let root = fields[2]
+    if !root.is_empty() && (!root.starts_with("/") || root.len() > 4096u64 || (root != "/" && root != fields[1] && !fields[1].starts_with("$root/"))) {
+        return .Err(ssh_place_invalid())
+    }
+    if !root.is_empty() && !domain_ssh_host_has_git(db, host.machine_id) {
+        let _ = ssh_place_probe_git(db, rt, host)
+    }
+    .Ok(SshPlaceInfo {
+        exists: true, directory: true, real_path: .Some(fields[1].clone()),
+        git_root: if root.is_empty() { .None } else { .Some(root.clone()) },
+    })
+}
+
+priv fn ssh_place_list(
+    db: SqliteDb, rt: HostRuntimeState, host: DsshHostRow, path: str, files: bool,
+) -> Result<(Vec<DplListedEntry>, bool), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Limit the scan and both kinds independently under dssh_run_captured's 1 MiB limit.
+    let want = if files { "1" } else { "0" }
+    let script = "[ -e \"$$p\" ] || [ -L \"$$p\" ] || exit 3
+        [ -d \"$$p\" ] || exit 4
+        cd -P -- \"$$p\" >/dev/null 2>&1 && [ -r . ] || exit 5
+        command ls -A >/dev/null 2>&1 || exit 5
+        n=0; files=0; dirs=0; bytes=0; filebytes=0; more=0
+        for f in ./* ./.[!.]* ./..?*; do
+            n=$$((n+1)); if [ $$n -gt 20000 ]; then more=1; break; fi
+            if [ -d \"$$f\" ]; then
+                dirs=$$((dirs+1)); if [ $$dirs -gt 2001 ]; then more=1; continue; fi
+                k=d; if has_git \"$$f\"; then k=g; fi
+            elif [ $want = 1 ] && { [ -e \"$$f\" ] || [ -L \"$$f\" ]; }; then
+                files=$$((files+1)); filebytes=$$((filebytes+$${#f}))
+                if [ $$files -gt 2001 ] || [ $$filebytes -gt 380000 ]; then more=1; continue; fi
+                k=f
+            else continue; fi
+            bytes=$$((bytes+$${#f})); if [ $$bytes -gt 900000 ]; then more=1; break; fi
+            printf '%s%s\\000' \"$$k\" \"$${f#./}\"
+        done
+        if [ $$more = 1 ]; then printf '/more\\000'; fi"
+    let fields = match ssh_place_read(db, rt, host, path, script) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let entries: Vec<DplListedEntry> = []
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if field == "/more" && i + 1u64 == fields.len() { return .Ok((move entries, true)) }
+        let name = host_str_slice(field, 1u64, field.len())
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") {
+            return .Err(ssh_place_invalid())
+        }
+        let kind = field.byte(0)
+        if kind != 'd' && kind != 'g' && !(files && kind == 'f') { return .Err(ssh_place_invalid()) }
+        entries.push(dpl_entry(std.path.join(path, name), name, kind == 'f', kind == 'g'))
+    }
+    .Ok((move entries, false))
+}

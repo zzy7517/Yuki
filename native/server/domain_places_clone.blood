@@ -1,0 +1,1146 @@
+namespace yuki_server
+
+// ============================================================================
+// D07 Async `places.clone` Progress Engine & Remote Places RPC Bridge (M-045 / M-048)
+// (`native/server/domain_places_clone.blood`)
+//
+// - Spawns local `git clone --progress` asynchronously in its own detached process group,
+//   returns `status: "running"` immediately, streams throttled `CloneProgress { phase, percent }`
+//   pushes on `"places"` via `domain_places_poll_clones`, and never mutates `places.recent` on clone.
+// - Forwards remote `places.{capabilities,resolve,list,mkdir,search,repos,clone,cancel}` to the
+//   remote daemon over `host_ssh_client.blood` (`ssh_remote_machine_rpc`).
+// ============================================================================
+
+priv const DPL_CLONE_PROGRESS_THROTTLE_MS: i64 = 100i64
+priv const DPL_CLONE_STALL_MS: i64 = 600_000i64
+
+priv fn dpl_clone_run_dir(data_dir: str, clone_id: str) -> str {
+    std.path.join(std.path.join(data_dir, "places-clones"), clone_id)
+}
+
+/// Extracts raw JSON slice of top-level field `key` from JSON object `raw`.
+pub fn dpl_json_extract_raw_field(raw: str, key: str) -> Option<str> {
+    let val_opt: Option<std.json.Value> = try {
+        let root = std.json.Value.parse(raw)?
+        root.get(key)?
+    }
+    match val_opt {
+        .Some(v) => .Some(std.json.encode<std.json.Value>(v)),
+        .None => .None,
+    }
+}
+
+/// Invokes remote daemon `places.serve` RPC (`{ callId, op }`) and unwraps `MachinePlaceReply`
+/// (`{ ok: true, value }` or `{ ok: false, failure: { code, detail } }`).
+pub fn dpl_remote_places_serve(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    op_json: str,
+    timeout_ms: u64,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let call_id = match try host_random_id("place-", 8u64) {
+        .Ok(id) => id,
+        .Err(_) => "place-${host_now_ms()}",
+    }
+    let params = "{\"callId\":${std.json.encode<str>(call_id)},\"op\":$op_json}"
+    let (raw_reply, _) = match ssh_remote_machine_rpc(
+        db,
+        rt,
+        machine_id,
+        "places.serve",
+        params,
+        timeout_ms,
+        .Some("places.serve"),
+    ) {
+        .Ok(pair) => pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let rb = host_str_bytes(raw_reply)
+    let rcur = std.json.Cursor.new(rb.view_of())
+    let rdoc = match host_json_parse_object(mut rcur) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(.Err { message: "Invalid remote places.serve response", problem_code: .Some("other") }),
+    }
+    let ok_flag = acp_json_bool_or(rdoc, "ok", false)
+    if ok_flag {
+        match dpl_json_extract_raw_field(raw_reply, "value") {
+            .Some(v) => .Ok(v),
+            .None => .Err(.Err { message: "Missing value in remote places.serve reply", problem_code: .Some("other") }),
+        }
+    } else {
+        let code = match acp_json_opt_field(rdoc, "failure") {
+            .Some(f) => acp_json_opt_str(f, "code") ?? "other",
+            .None => "other",
+        }
+        let detail = match acp_json_opt_field(rdoc, "failure") {
+            .Some(f) => acp_json_opt_str(f, "detail") ?? "Remote place operation failed",
+            .None => "Remote place operation failed",
+        }
+        .Err(.Err { message: detail, problem_code: .Some(code) })
+    }
+}
+
+/// Sanitizes embedded URL credentials (`https://user:token@host` -> `https://***@host`) and bounds length.
+pub fn dpl_sanitize_git_detail(raw: str, max_len: u64) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        if i + 3u64 <= n && trimmed.byte(i) == ':' && trimmed.byte(i + 1u64) == '/' && trimmed.byte(i + 2u64) == '/' {
+            out.push_str("://")
+            i += 3u64
+            let scan = i
+            let at_pos: Option<u64> = .None
+            while scan < n {
+                let b = trimmed.byte(scan)
+                if b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                    break
+                }
+                if b == '@' {
+                    at_pos = .Some(scan)
+                }
+                scan += 1u64
+            }
+            if at_pos is .Some(ap) && ap > i {
+                out.push_str("***@")
+                i = ap + 1u64
+            }
+            continue
+        }
+        out.push_byte(trimmed.byte(i))
+        i += 1u64
+    }
+    let clean = out.into_str_lossy()
+    if clean.len() > max_len { host_str_slice(clean, 0u64, max_len) } else { clean }
+}
+
+/// Classifies `git clone` stderr into `(failure_code, sanitized_detail)`.
+pub fn dpl_classify_clone_failure(stderr: str) -> (str, str) {
+    let detail = dpl_sanitize_git_detail(stderr, 500u64)
+    let lower = host_ascii_lower(stderr)
+    if lower.contains("already exists and is not an empty directory") {
+        return ("exists", detail)
+    }
+    if lower.contains("repository not found")
+        || lower.contains("could not find repository")
+        || lower.contains("does not appear to be a git repository")
+        || lower.contains("returned error: 404")
+    {
+        return ("repo_not_found", detail)
+    }
+    if lower.contains("authentication failed")
+        || lower.contains("permission denied")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("publickey")
+        || lower.contains("host key verification failed")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("returned error: 401")
+        || lower.contains("returned error: 403")
+    {
+        return ("auth", detail)
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("network is unreachable")
+        || lower.contains("unable to access")
+        || lower.contains("could not read from remote repository")
+    {
+        return ("network", detail)
+    }
+    let msg = if detail.is_empty() { "git clone failed" } else { detail }
+    ("other", msg)
+}
+
+priv fn dpl_parse_percent_before_pct_sign(line: str) -> Option<i64> {
+    let pct_pos: Option<u64> = .None
+    for i in 0..line.len() {
+        if line.byte(i) == '%' {
+            pct_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pp) = pct_pos else { return .None }
+    let start = pp
+    while start > 0u64 && host_is_ascii_digit(line.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if start == pp {
+        return .None
+    }
+    let val: i64 = 0i64
+    for i in start..pp {
+        val = val * 10i64 + (line.byte(i) - '0').to_i64()
+    }
+    if val < 0i64 || val > 100i64 { .None } else { .Some(val) }
+}
+
+/// Parses Git `--progress` stderr output (`\r` / `\n` separated lines) into the latest
+/// `CloneProgress { phase, percent }` tuple (matching `simple-git` / `packages/places/src/clone.ts`).
+pub fn dpl_parse_clone_progress(stderr_text: str) -> Option<(str, Option<i64>)> {
+    let best: Option<(str, Option<i64>)> = .None
+    let pos: u64 = 0u64
+    let n = stderr_text.len()
+    while pos <= n {
+        let end = pos
+        while end < n && stderr_text.byte(end) != '\r' && stderr_text.byte(end) != '\n' {
+            end += 1u64
+        }
+        let raw_line = host_str_slice(stderr_text, pos, end).trim()
+        pos = end + 1u64
+        if raw_line.is_empty() {
+            continue
+        }
+        let line = if host_starts_with_ci(raw_line, "remote:") {
+            host_str_slice(raw_line, 7u64, raw_line.len()).trim()
+        } else {
+            raw_line
+        }
+        let lower = host_ascii_lower(line)
+        let pct = dpl_parse_percent_before_pct_sign(line)
+        if host_starts_with(lower, "counting objects:") {
+            best = .Some(("counting", pct))
+        } else if host_starts_with(lower, "compressing objects:") {
+            best = .Some(("compressing", pct))
+        } else if host_starts_with(lower, "receiving objects:") {
+            best = .Some(("receiving", pct))
+        } else if host_starts_with(lower, "resolving deltas:") {
+            best = .Some(("resolving", pct))
+        } else if host_starts_with(lower, "updating files:") {
+            best = .Some(("updating", pct))
+        } else if host_starts_with(lower, "checking out files:") {
+            best = .Some(("checkout", pct))
+        } else if host_starts_with(lower, "cloning into ") {
+            best = .Some(("cloning", .None))
+        }
+    }
+    best
+}
+
+priv fn dpl_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try { std.sys.Fs.read_text(path)? }
+    res
+}
+
+priv fn dpl_parse_i64_opt(s: str) -> Option<i64> {
+    let res: Option<i64> = try { s.parse_i64()? }
+    res
+}
+
+priv fn dpl_read_last_progress_file(clone_dir: str) -> Option<(str, Option<i64>, i64)> needs { std.sys.Fs } {
+    let .Some(raw_text) = dpl_read_text_opt(std.path.join(clone_dir, "last_progress")) else { return .None }
+    let text = raw_text.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let .Some(t1) = host_str_find_byte(text, '\t', 0u64) else { return .None }
+    let .Some(t2) = host_str_find_byte(text, '\t', t1 + 1u64) else { return .None }
+    let phase = host_str_slice(text, 0u64, t1)
+    let pct_s = host_str_slice(text, t1 + 1u64, t2)
+    let at_s = host_str_slice(text, t2 + 1u64, text.len())
+    let pct_opt: Option<i64> = if pct_s == "-" || pct_s.is_empty() {
+        .None
+    } else {
+        dpl_parse_i64_opt(pct_s)
+    }
+    let at_ms = dpl_parse_i64_opt(at_s) ?? 0i64
+    .Some((phase, pct_opt, at_ms))
+}
+
+priv fn dpl_write_last_progress_file(
+    clone_dir: str,
+    phase: str,
+    pct_opt: Option<i64>,
+    at_ms: i64,
+) needs { std.sys.Fs } {
+    let pct_s = match pct_opt { .Some(v) => "$v", .None => "-" }
+    let line = "$phase\t$pct_s\t$at_ms\n"
+    let _ = std.sys.Fs.write(std.path.join(clone_dir, "last_progress"), std.bytes.of_str(line)) ?? ()
+}
+
+/// Reads the last observed progress for a running clone (for `places` state projection).
+priv fn dpl_read_clone_live_progress(data_dir: str, clone_id: str) -> Option<(str, Option<i64>)> needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return .None
+    }
+    let clone_dir = dpl_clone_run_dir(data_dir, clone_id)
+    match dpl_read_last_progress_file(clone_dir) {
+        .Some((phase, pct, _)) => .Some((phase, pct)),
+        .None => .None,
+    }
+}
+
+priv fn dpl_reap_clone_process_group(pid: i64) needs { std.sys.Process, std.sys.Clock } {
+    if pid <= 0i64 {
+        return
+    }
+    let term_cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut term_cmd, "-c")
+    std.sys.arg(mut term_cmd, "kill -TERM -- -$pid 2>/dev/null || true")
+    let term_out: Option<std.sys.Output> = try std.sys.Process.run(term_cmd)
+    if term_out.is_none() {
+        // Best-effort signal; fall through to direct PID reap and SIGKILL.
+    }
+    dpl_reap_pid(pid)
+    let kill_cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut kill_cmd, "-c")
+    std.sys.arg(mut kill_cmd, "kill -KILL -- -$pid 2>/dev/null || true")
+    let kill_out: Option<std.sys.Output> = try std.sys.Process.run(kill_cmd)
+    if kill_out.is_none() {
+        // Process group may already have exited.
+    }
+}
+
+priv fn dpl_push_unique_dirty(mut dirty: Vec<str>, target: str) {
+    if !host_vec_contains_str(dirty, target) {
+        dirty.push(target.clone())
+    }
+}
+
+priv struct DplRemoteCloneSpawn {
+    machine_id: str,
+    clone_dir: str,
+    op_json: str,
+    call_id: str,
+}
+
+priv fn dpl_spawn_remote_async_clone(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    req: DplRemoteCloneSpawn,
+) -> Result<i64, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let machine_id = req.machine_id
+    let clone_dir = req.clone_dir
+    let op_json = req.op_json
+    let call_id = req.call_id
+    let target = match try execution_resolve_target(db, machine_id, .None, rt.writer_epoch) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let (owner_host_id, ssh_conn_gen) = match target {
+        .RemoteSsh { owner_host_id, ssh_conn_gen, .. } => (owner_host_id, ssh_conn_gen),
+        other => {
+            let (code, msg) = api_target_unavailable_msg(other)
+            return .Err(.Err { message: msg, problem_code: .Some(code) })
+        },
+    }
+    let spec = match api_resolve_remote_ssh_spec(db, rt, machine_id, owner_host_id, ssh_conn_gen) {
+        .Ok(s) => s,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let _ = std.sys.Fs.write(std.path.join(clone_dir, "remote_call_id"), std.bytes.of_str(call_id)) ?? ()
+    let _ = std.sys.Fs.write(std.path.join(clone_dir, "remote_machine_id"), std.bytes.of_str(machine_id)) ?? ()
+
+    // Write the framed `hello` + `places.serve` RPC sequence for the remote stdio-bridge worker.
+    let hello_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
+    let serve_json = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"places.serve\",\"params\":{\"callId\":${std.json.encode<str>(call_id)},\"op\":$op_json}}"
+    let wire_req = std.bytes.Bytes.with_capacity(hello_json.len() + serve_json.len() + 64u64)
+    let hb = host_str_bytes(hello_json)
+    let sb = host_str_bytes(serve_json)
+    if (try {
+        encode_wire_frame(mut wire_req, FRAME_TYPE_REGULAR, 1u32, 0u32, hb.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        encode_wire_frame(mut wire_req, FRAME_TYPE_REGULAR, 2u32, 0u32, sb.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+    }) is .Err(err) {
+        return .Err(.Err { message: err.format(), problem_code: .Some("other") })
+    }
+    let req_file = std.path.join(clone_dir, "remote_req.bin")
+    let fifo_file = std.path.join(clone_dir, "in.fifo")
+    let out_file = std.path.join(clone_dir, "remote_out.bin")
+    let err_file = std.path.join(clone_dir, "stderr.log")
+    let exit_tmp = std.path.join(clone_dir, "exit.tmp")
+    let exit_file = std.path.join(clone_dir, "exit")
+    let _ = std.sys.Fs.write_atomic(req_file, wire_req.view_of()) ?? ()
+
+    let q_bin = ssh_shell_quote(spec.binary_path)
+    let q_sock = ssh_shell_quote(spec.socket_path)
+    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+
+    // Keep ssh stdin open via a read-write FIFO so the remote daemon does NOT observe
+    // immediate stdin EOF (which would cancel the in-flight `places.serve` call!).
+    let wrapper = std.sys.command("/bin/sh")
+    std.sys.arg(mut wrapper, "-c")
+    std.sys.arg(
+        mut wrapper,
+        "req=\"$$1\"; fifo=\"$$2\"; out=\"$$3\"; err=\"$$4\"; tmp=\"$$5\"; fin=\"$$6\"; shift 6; rm -f \"$$fifo\" && mkfifo \"$$fifo\"; exec 3<>\"$$fifo\"; cat \"$$req\" >&3; \"$$@\" <&3 >\"$$out\" 2>\"$$err\"; rc=$$?; exec 3>&-; rm -f \"$$fifo\"; printf '%d\\n' \"$$rc\" >\"$$tmp\" && mv -f \"$$tmp\" \"$$fin\"",
+    )
+    std.sys.arg(mut wrapper, "yuki-remote-clone")
+    std.sys.arg(mut wrapper, req_file)
+    std.sys.arg(mut wrapper, fifo_file)
+    std.sys.arg(mut wrapper, out_file)
+    std.sys.arg(mut wrapper, err_file)
+    std.sys.arg(mut wrapper, exit_tmp)
+    std.sys.arg(mut wrapper, exit_file)
+    std.sys.arg(mut wrapper, spec.ssh_bin)
+    for i in 0..spec.base_args.len() {
+        std.sys.arg(mut wrapper, spec.base_args[i])
+    }
+    std.sys.arg(mut wrapper, "sh -c ${ssh_shell_quote(bridge_script)}")
+
+    let child = match try std.sys.spawn_io(
+        wrapper,
+        std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        },
+    ) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err(.Err { message: io_err("places.clone.remote_spawn", err).format(), problem_code: .Some("other") }),
+    }
+    let pid = child.pid().to_i64()
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(err) => {
+            let std.sys.IoDetachError { child: leftover, .. } = move err
+            leftover.abort()
+        },
+    }
+    .Ok(pid)
+}
+
+priv fn dpl_read_bytes_opt(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try { std.sys.Fs.read(path)? }
+    match raw_opt {
+        .Some(v) => {
+            let b = std.bytes.Bytes.with_capacity(v.len())
+            b.push_bytes(v.view_of())
+            .Some(b)
+        },
+        .None => .None,
+    }
+}
+
+priv fn dpl_parse_remote_clone_output(clone_dir: str) -> (Option<(str, Option<i64>)>, Option<(bool, Option<str>, Option<str>, Option<str>)>) needs { std.sys.Fs } {
+    let .Some(buf) = dpl_read_bytes_opt(std.path.join(clone_dir, "remote_out.bin")) else { return (.None, .None) }
+    let latest_prog: Option<(str, Option<i64>)> = .None
+    let settled: Option<(bool, Option<str>, Option<str>, Option<str>)> = .None
+    let sentinel = SshSentinelReader.new()
+    match sentinel.feed(mut buf) {
+        .Waiting => return (.None, .None),
+        .Ready { .. } => (),
+        .NoDaemon { said, .. } => {
+            return (.None, .Some((false, .None, .Some("machine_offline"), .Some("remote daemon unavailable: $said"))))
+        },
+        .Refused { said, .. } => {
+            return (.None, .Some((false, .None, .Some("machine_offline"), .Some("remote bridge refused: $said"))))
+        },
+    }
+    loop {
+        let decoded = match try decode_wire_frame(buf, WIRE_MAX_PAYLOAD_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => break,
+        }
+        let .Ready { frame, consumed } = decoded else { break }
+        buf.consume(consumed)
+        if frame.kind != FRAME_TYPE_REGULAR {
+            continue
+        }
+        let line = frame.payload.into_str_lossy().trim()
+        if line.is_empty() || line.byte(0) != '{' {
+            continue
+        }
+        let lb = host_str_bytes(line)
+        let lc = std.json.Cursor.new(lb.view_of())
+        let ldoc = match host_json_parse_object(mut lc) {
+            .Ok(d) => d,
+            .Err(_) => continue,
+        }
+        if acp_json_opt_str(ldoc, "method") == .Some("places.event") {
+            if acp_json_opt_field(ldoc, "params") is .Some(p) {
+                if acp_json_opt_field(p, "event") is .Some(ev) {
+                    if acp_json_opt_str(ev, "phase") is .Some(phase) && !phase.is_empty() {
+                        let pct = acp_json_opt_i64(ev, "percent")
+                        latest_prog = .Some((phase, pct))
+                    }
+                }
+            }
+            continue
+        }
+        if acp_json_opt_i64(ldoc, "id") == .Some(2i64) {
+            if acp_json_opt_field(ldoc, "result") is .Some(res) {
+                if acp_json_bool_or(res, "ok", false) {
+                    let target_path: Option<str> = match acp_json_opt_field(res, "value") {
+                        .Some(v) => acp_json_opt_str(v, "path"),
+                        .None => .None,
+                    }
+                    settled = .Some((true, target_path, .None, .None))
+                } else {
+                    let code = match acp_json_opt_field(res, "failure") {
+                        .Some(f) => acp_json_opt_str(f, "code") ?? "other",
+                        .None => "other",
+                    }
+                    let det: Option<str> = match acp_json_opt_field(res, "failure") {
+                        .Some(f) => acp_json_opt_str(f, "detail"),
+                        .None => .None,
+                    }
+                    settled = .Some((false, .None, .Some(code), det))
+                }
+            } else if acp_json_opt_field(ldoc, "error") is .Some(err_obj) {
+                let msg = acp_json_opt_str(err_obj, "message") ?? "Remote clone RPC failed"
+                settled = .Some((false, .None, .Some("other"), .Some(msg)))
+            }
+        }
+    }
+    (latest_prog, settled)
+}
+
+/// Non-blocking poller for in-flight async `places.clone` processes (`M-045`).
+/// Streams throttled `CloneProgress { phase, percent }` pushes on `"places"`,
+/// settles completed/failed/stalled clones in `places_clone`, and cleans up partial
+/// target directories on failure without mutating `places.recent`.
+pub fn domain_places_poll_clones(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    now_ms: i64,
+    mut events: Vec<HostWireOutboundEvent>,
+    mut dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if rt.subs.data_dir.is_empty() {
+        return
+    }
+    let running: Vec<(DplCloneRecord, Option<i64>)> = []
+    let load_ok = try {
+        let stmt = db.prepare(
+            "SELECT id, machine_id, repo, target_path, target_display, status,
+                    failure_code, failure_detail, started_at, ended_at, pid
+             FROM places_clone
+             WHERE status = 'running'
+             ORDER BY started_at ASC, id ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            running.push((
+                DplCloneRecord {
+                    id: stmt.column_text(0)?,
+                    machine_id: stmt.column_text(1)?,
+                    repo: stmt.column_text(2)?,
+                    target_path: stmt.column_text(3)?,
+                    target_display: stmt.column_text(4)?,
+                    status: stmt.column_text(5)?,
+                    failure_code: stmt.column_text_opt(6)?,
+                    failure_detail: stmt.column_text_opt(7)?,
+                    started_at: stmt.column_i64(8),
+                    ended_at: stmt.column_i64_opt(9)?,
+                },
+                stmt.column_i64_opt(10)?,
+            ))
+        }
+    }
+    if load_ok is .Err(_) || running.is_empty() {
+        return
+    }
+
+    for i in 0..running.len() {
+        let (rec, pid_opt) = running[i]
+        let clone_dir = dpl_clone_run_dir(rt.subs.data_dir, rec.id)
+        if !(std.sys.Fs.exists(clone_dir) ?? false) {
+            continue
+        }
+        let is_remote = std.sys.Fs.exists(std.path.join(clone_dir, "remote_call_id")) ?? false
+        let stderr_text = dpl_read_text_opt(std.path.join(clone_dir, "stderr.log")) ?? ""
+        let no_remote: Option<(bool, Option<str>, Option<str>, Option<str>)> = .None
+        let (prog_opt, remote_settled) = if is_remote {
+            dpl_parse_remote_clone_output(clone_dir)
+        } else {
+            (dpl_parse_clone_progress(stderr_text), no_remote)
+        }
+
+        // Emit throttled CloneProgress push when progress advances.
+        if prog_opt is .Some((phase, pct_opt)) {
+            let prev = dpl_read_last_progress_file(clone_dir)
+            let changed = match prev {
+                .Some((p_phase, p_pct, _)) => p_phase != phase || p_pct != pct_opt,
+                .None => true,
+            }
+            let elapsed_ok = match prev {
+                .Some((p_phase, _, p_at)) => {
+                    p_phase != phase
+                        || pct_opt == .Some(100i64)
+                        || (now_ms - p_at) >= DPL_CLONE_PROGRESS_THROTTLE_MS
+                },
+                .None => true,
+            }
+            if changed && elapsed_ok {
+                dpl_write_last_progress_file(clone_dir, phase, pct_opt, now_ms)
+                let pw = std.json.Writer.with_capacity(160)
+                pw.begin_object()
+                pw.field_str("cloneId", rec.id)
+                pw.key("progress")
+                pw.begin_object()
+                pw.field_str("phase", phase)
+                match pct_opt {
+                    .Some(pct) => pw.field_i64("percent", pct),
+                    .None => pw.field_null("percent"),
+                }
+                pw.end_object()
+                pw.end_object()
+                events.push(HostWireOutboundEvent {
+                    target: "places",
+                    name: "place:clone_progress",
+                    data_json: pw.finish(),
+                    at_ms: now_ms,
+                })
+                dpl_push_unique_dirty(mut dirty, "places")
+            }
+        }
+
+        let exit_code_opt: Option<i32> = match dpl_read_text_opt(std.path.join(clone_dir, "exit")) {
+            .Some(s) => match dpl_parse_i64_opt(s.trim()) {
+                .Some(v) => .Some(v.to_i32()),
+                .None => .Some(-1i32),
+            },
+            .None => .None,
+        }
+        let pid_dead = match pid_opt {
+            .Some(pid) if pid > 0i64 => pid_is_gone(pid.to_u32()),
+            _ => false,
+        }
+        let stalled = (now_ms - rec.started_at) >= DPL_CLONE_STALL_MS
+        if exit_code_opt.is_none() && remote_settled.is_none() && !pid_dead && !stalled {
+            continue
+        }
+
+        // Re-check DB status in case `places.cancelClone` settled it concurrently.
+        if dpl_clone_was_cancelled(db, rec.id) {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            continue
+        }
+
+        let (final_status, f_code, f_detail): (str, Option<str>, Option<str>) = if stalled && exit_code_opt.is_none() {
+            if pid_opt is .Some(pid) {
+                dpl_reap_clone_process_group(pid)
+            }
+            if !is_remote && !rec.target_path.is_empty() {
+                let _ = std.sys.Fs.remove_tree(rec.target_path) ?? ()
+            }
+            ("failed", .Some("timeout"), .Some("git clone timed out"))
+        } else if remote_settled is .Some((ok, _, rcode, rdet)) {
+            if pid_opt is .Some(pid) {
+                dpl_reap_clone_process_group(pid)
+            }
+            if ok {
+                ("done", .None, .None)
+            } else if rcode == .Some("cancelled") {
+                ("cancelled", .Some("cancelled"), .None)
+            } else {
+                ("failed", .Some(rcode ?? "other"), rdet)
+            }
+        } else if is_remote {
+            // Remote bridge exited or died without ever sending an `id: 2` JSON-RPC reply:
+            // NEVER falsely mark `"done"` on exit 0!
+            if pid_opt is .Some(pid) {
+                dpl_reap_clone_process_group(pid)
+            }
+            let det = dpl_sanitize_git_detail(stderr_text, 600u64)
+            let msg = if det.is_empty() { "remote clone ended before replying" } else { det }
+            ("failed", .Some("machine_offline"), .Some(msg))
+        } else if exit_code_opt == .Some(0i32) {
+            ("done", .None, .None)
+        } else {
+            if !is_remote && !rec.target_path.is_empty() {
+                let _ = std.sys.Fs.remove_tree(rec.target_path) ?? ()
+            }
+            let (cc, cd) = dpl_classify_clone_failure(stderr_text)
+            ("failed", .Some(cc), .Some(cd))
+        }
+
+        let settled_rec = DplCloneRecord {
+            id: rec.id.clone(),
+            machine_id: rec.machine_id.clone(),
+            repo: rec.repo.clone(),
+            target_path: rec.target_path.clone(),
+            target_display: rec.target_display.clone(),
+            status: final_status,
+            failure_code: f_code,
+            failure_detail: f_detail,
+            started_at: rec.started_at,
+            ended_at: .Some(now_ms),
+        }
+        let clone_json = dpl_encode_clone(settled_rec)
+        match try {
+            dpl_upsert_clone_record(db, move settled_rec, now_ms)?
+            let _ = dpl_untrack_clone_pid(db, rec.id, now_ms)?
+        } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+        events.push(HostWireOutboundEvent {
+            target: "places",
+            name: "place:clone_updated",
+            data_json: clone_json,
+            at_ms: now_ms,
+        })
+        dpl_push_unique_dirty(mut dirty, "places")
+    }
+}
+
+priv fn dpl_handle_clone(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let (machine_id, remote) = match dpl_target(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
+    }
+    let url = match host_json_opt_str_checked(doc, "url") {
+        .Ok(.Some(u)) => u.trim(),
+        .Ok(.None) => return .Err { message: "places.clone requires url", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let parent_raw = match host_json_opt_str_checked(doc, "parent") {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err { message: "places.clone requires parent", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let name_opt = match host_json_opt_str_checked(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let protocol_opt = match host_json_opt_str_checked(doc, "protocol") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let branch_opt = match host_json_opt_str_checked(doc, "branch") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let shallow = match host_json_opt_bool_checked(doc, "shallow") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    if name_opt is .Some(n) {
+        if !places_valid_folder_name(n) {
+            return .Err {
+                message: "a clone's name is one folder's name, not '$n'",
+                problem_code: .Some("invalid"),
+            }
+        }
+    }
+    if !dpl_is_cloneable_url(url) {
+        return .Err {
+            message: "$url is not a repository git can clone",
+            problem_code: .Some("invalid"),
+        }
+    }
+    if protocol_opt is .Some(proto) {
+        if proto != "https" && proto != "ssh" {
+            return .Err {
+                message: "$proto is not a way to reach a repository",
+                problem_code: .Some("unknown_protocol"),
+            }
+        }
+    }
+    let branch: Option<str> = match branch_opt {
+        .Some(b) => {
+            let trimmed = b.trim()
+            if trimmed.is_empty() {
+                .None
+            } else if !dpl_valid_git_branch(trimmed) {
+                return .Err {
+                    message: "Enter a valid Git branch name.",
+                    problem_code: .Some("invalid_branch"),
+                }
+            } else {
+                .Some(trimmed)
+            }
+        },
+        .None => .None,
+    }
+    let folder_name = match name_opt {
+        .Some(n) => n.clone(),
+        .None => dpl_repo_name_from_url(url),
+    }
+    if !places_valid_folder_name(folder_name) {
+        return .Err {
+            message: "invalid clone folder name '$folder_name'",
+            problem_code: .Some("invalid"),
+        }
+    }
+
+    let home = dpl_home(rt, remote)
+    let clone_id = dpl_new_clone_id(now_ms)
+    let clone_dir = dpl_clone_run_dir(rt.subs.data_dir, clone_id)
+    if (try std.sys.Fs.make_dir_all(clone_dir)) is .Err(err) {
+        return dpl_fs_error(err)
+    }
+
+    // Remote SSH machine clone: validate parent & destination via remote daemon `places.serve`,
+    // then spawn detached background stdio-bridge clone streaming `places.event` progress!
+    if remote.is_some() {
+        let res_parent_json = match dpl_remote_places_serve(
+            db,
+            rt,
+            machine_id,
+            "{\"op\":\"resolve\",\"path\":${std.json.encode<str>(parent_raw)}}",
+            15_000u64,
+        ) {
+            .Ok(j) => j,
+            .Err(e) => {
+                let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+                return e
+            },
+        }
+        let pb = host_str_bytes(res_parent_json)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let pdoc = match host_json_parse_object(mut pc) {
+            .Ok(d) => d,
+            .Err(_) => {
+                let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+                return .Err { message: "Invalid remote resolve response", problem_code: .Some("other") }
+            },
+        }
+        let parent_path = acp_json_opt_str(pdoc, "path") ?? parent_raw.clone()
+        if !acp_json_bool_or(pdoc, "directory", false) {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            let code = if acp_json_bool_or(pdoc, "exists", false) { "not_directory" } else { "not_found" }
+            return .Err { message: "there is no folder at that path on the host", problem_code: .Some(code) }
+        }
+        let target_path = if parent_path == "/" { "/$folder_name" } else { "$parent_path/$folder_name" }
+        let res_dest_json = match dpl_remote_places_serve(
+            db,
+            rt,
+            machine_id,
+            "{\"op\":\"resolve\",\"path\":${std.json.encode<str>(target_path)}}",
+            15_000u64,
+        ) {
+            .Ok(j) => j,
+            .Err(e) => {
+                let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+                return e
+            },
+        }
+        let db_b = host_str_bytes(res_dest_json)
+        let db_c = std.json.Cursor.new(db_b.view_of())
+        if host_json_parse_object(mut db_c) is .Ok(ddoc) && acp_json_bool_or(ddoc, "exists", false) {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: "there is already something at that path", problem_code: .Some("exists") }
+        }
+        let op_w = std.json.Writer.with_capacity(256)
+        op_w.begin_object()
+        op_w.field_str("op", "clone")
+        op_w.field_str("url", url)
+        op_w.field_str("target", target_path)
+        if protocol_opt is .Some(proto) { op_w.field_str("protocol", proto) }
+        if branch is .Some(br) { op_w.field_str("branch", br) }
+        if shallow { op_w.field_bool("shallow", true) }
+        op_w.end_object()
+        let call_id = match try host_random_id("rclone-", 8u64) { .Ok(s) => s, .Err(_) => clone_id.clone() }
+        let spawn_req = DplRemoteCloneSpawn {
+            machine_id: machine_id.clone(),
+            clone_dir: clone_dir.clone(),
+            op_json: op_w.finish(),
+            call_id,
+        }
+        let pid = match dpl_spawn_remote_async_clone(db, rt, spawn_req) {
+            .Ok(p) => p,
+            .Err(e) => {
+                let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+                return e
+            },
+        }
+        let running_rec = DplCloneRecord {
+            id: clone_id.clone(),
+            machine_id: machine_id.clone(),
+            repo: url.clone(),
+            target_path: target_path.clone(),
+            target_display: places_display_path(target_path, home),
+            status: "running",
+            failure_code: .None,
+            failure_detail: .None,
+            started_at: now_ms,
+            ended_at: .None,
+        }
+        let clone_json = dpl_encode_clone(running_rec)
+        if (try {
+            dpl_upsert_clone_record(db, move running_rec, now_ms)?
+            dpl_track_clone_pid(db, clone_id, pid, target_path, now_ms)?
+        }) is .Err(err) {
+            dpl_reap_clone_process_group(pid)
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "places", name: "place:clone_updated", data_json: clone_json.clone(), at_ms: now_ms },
+        ]
+        return .Ok { result_json: "{\"clone\":$clone_json}", events: move evs }
+    }
+
+    // Local async clone (`M-045`): resolve parent (allowing symlink ancestors), reserve target,
+    // spawn detached `git clone --progress`, persist `status = "running"`, and return IMMEDIATELY!
+    let parent_norm = match places_resolve_posix_path(parent_raw, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: msg, problem_code: .Some(code) }
+        },
+    }
+    let parent_path = match try std.sys.Fs.resolve(parent_norm) {
+        .Ok(r) => r,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: "directory not found: $parent_norm", problem_code: .Some("not_found") }
+        },
+        .Err(err) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return dpl_fs_error(err)
+        },
+    }
+    match try std.sys.Fs.stat(parent_path) {
+        .Ok(st) if st.kind == .Dir => (),
+        .Ok(_) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: "$parent_norm is not a directory", problem_code: .Some("not_directory") }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: "directory not found: $parent_norm", problem_code: .Some("not_found") }
+        },
+        .Err(err) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return dpl_fs_error(err)
+        },
+    }
+    let target_path = if parent_path == "/" { "/$folder_name" } else { "$parent_path/$folder_name" }
+    let .Some(git_bin) = places_find_in_path("git") else {
+        let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+        return .Err { message: "git is not installed on this machine", problem_code: .Some("no_git") }
+    }
+    match try std.sys.Fs.create_dir(target_path) {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: "there is already something at that path", problem_code: .Some("exists") }
+        },
+        .Err(err) => {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return dpl_fs_error(err)
+        },
+    }
+
+    let clone_url = dpl_expand_clone_url(url, protocol_opt)
+    let err_log = std.path.join(clone_dir, "stderr.log")
+    let exit_tmp = std.path.join(clone_dir, "exit.tmp")
+    let exit_file = std.path.join(clone_dir, "exit")
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(
+        mut cmd,
+        "err=\"$$1\"; tmp=\"$$2\"; fin=\"$$3\"; shift 3; \"$$@\" >/dev/null 2>\"$$err\"; rc=$$?; printf '%d\\n' \"$$rc\" >\"$$tmp\" && mv -f \"$$tmp\" \"$$fin\"",
+    )
+    std.sys.arg(mut cmd, "yuki-git-clone")
+    std.sys.arg(mut cmd, err_log)
+    std.sys.arg(mut cmd, exit_tmp)
+    std.sys.arg(mut cmd, exit_file)
+    std.sys.arg(mut cmd, git_bin)
+    std.sys.arg(mut cmd, "clone")
+    std.sys.arg(mut cmd, "--progress")
+    if shallow {
+        std.sys.arg(mut cmd, "--depth")
+        std.sys.arg(mut cmd, "1")
+        std.sys.arg(mut cmd, "--single-branch")
+    }
+    if branch is .Some(b) {
+        std.sys.arg(mut cmd, "--branch")
+        std.sys.arg(mut cmd, b)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, clone_url)
+    std.sys.arg(mut cmd, target_path)
+
+    let env_vars: Vec<str> = [
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_ASKPASS=",
+        "SSH_ASKPASS=",
+        "SSH_ASKPASS_REQUIRE=never",
+        "GCM_INTERACTIVE=never",
+        "LC_ALL=C",
+        "LANG=C",
+        "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15",
+    ]
+    if std.sys.Env.var("PATH") is .Some(pv) { env_vars.push("PATH=$pv") }
+    if std.sys.Env.var("HOME") is .Some(hv) { env_vars.push("HOME=$hv") }
+    cmd.env = .Some(env_vars)
+
+    let child = match try std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        },
+    ) {
+        .Ok(c) => move c,
+        .Err(err) => {
+            let _ = std.sys.Fs.remove_tree(target_path) ?? ()
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: io_err("places.clone.spawn", err).format(), problem_code: .Some("other") }
+        },
+    }
+    let cpid = child.pid().to_i64()
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(err) => {
+            let std.sys.IoDetachError { child: leftover, .. } = move err
+            leftover.abort()
+        },
+    }
+
+    let running_rec = DplCloneRecord {
+        id: clone_id.clone(),
+        machine_id: machine_id.clone(),
+        repo: url.clone(),
+        target_path: target_path.clone(),
+        target_display: places_display_path(target_path, home),
+        status: "running",
+        failure_code: .None,
+        failure_detail: .None,
+        started_at: now_ms,
+        ended_at: .None,
+    }
+    let clone_json = dpl_encode_clone(running_rec)
+    if (try {
+        dpl_upsert_clone_record(db, move running_rec, now_ms)?
+        dpl_track_clone_pid(db, clone_id, cpid, target_path, now_ms)?
+    }) is .Err(err) {
+        dpl_reap_clone_process_group(cpid)
+        let _ = std.sys.Fs.remove_tree(target_path) ?? ()
+        let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "places",
+            name: "place:clone_updated",
+            data_json: clone_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json: "{\"clone\":$clone_json}", events: move evs }
+}
+
+priv fn dpl_valid_clone_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b == '/' || b == '\\' || b == '\0' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dpl_handle_cancel_clone(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let clone_id = match host_json_opt_str_checked(doc, "cloneId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "places.cancelClone requires cloneId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if !dpl_valid_clone_id(clone_id) {
+        return .Ok { result_json: "{\"cancelled\":false}", events: [] }
+    }
+    let (cancelled, tracked_opt) = match (try {
+        db.with_transaction() {
+            let sel = db.prepare(
+                "SELECT pid, target_path FROM places_clone WHERE id = ?1 AND status = 'running' LIMIT 1;",
+            )?
+            defer sel.finalize_quiet()
+            sel.bind_text(1, clone_id)?
+            let row_info: Option<(Option<i64>, str)> = match sel.step()? {
+                .Row => .Some((sel.column_i64_opt(0)?, sel.column_text(1)?)),
+                .Done => .None,
+            }
+            match row_info {
+                .Some((pid_opt, target_path)) => {
+                    let upd = db.prepare(
+                        "UPDATE places_clone
+                         SET status = 'cancelled',
+                             failure_code = 'cancelled',
+                             failure_detail = NULL,
+                             pid = NULL,
+                             ended_at = ?1,
+                             updated_at = ?1
+                         WHERE id = ?2 AND status = 'running';",
+                    )?
+                    defer upd.finalize_quiet()
+                    upd.bind_i64(1, now_ms)?
+                    upd.bind_text(2, clone_id)?
+                    let _ = upd.step()?
+                    let tracked: Option<DplTrackedClonePid> = match pid_opt {
+                        .Some(pid) => .Some(DplTrackedClonePid {
+                            clone_id: clone_id.clone(),
+                            pid,
+                            target_path,
+                        }),
+                        .None => .None,
+                    }
+                    (true, move tracked)
+                },
+                .None => {
+                    let none_tr: Option<DplTrackedClonePid> = .None
+                    (false, move none_tr)
+                },
+            }
+        }?
+    }) {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    if cancelled {
+        let clone_dir = if rt.subs.data_dir.is_empty() { "" } else { dpl_clone_run_dir(rt.subs.data_dir, clone_id) }
+        let is_remote = !clone_dir.is_empty() && (std.sys.Fs.exists(std.path.join(clone_dir, "remote_call_id")) ?? false)
+        if is_remote {
+            let rcall = (dpl_read_text_opt(std.path.join(clone_dir, "remote_call_id")) ?? "").trim()
+            let rmid = (dpl_read_text_opt(std.path.join(clone_dir, "remote_machine_id")) ?? "").trim()
+            if !rcall.is_empty() && !rmid.is_empty() {
+                let _ = ssh_remote_machine_rpc(
+                    db,
+                    rt,
+                    rmid,
+                    "places.cancel",
+                    "{\"callId\":${std.json.encode<str>(rcall)}}",
+                    5_000u64,
+                    .Some("places.cancel"),
+                )
+            }
+        }
+        if tracked_opt is .Some(tr) {
+            dpl_reap_clone_process_group(tr.pid)
+            if !is_remote && !tr.target_path.is_empty() {
+                let _ = std.sys.Fs.remove_tree(tr.target_path) ?? ()
+            }
+        }
+        if !clone_dir.is_empty() {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+        }
+    }
+
+    let json = if cancelled { "{\"cancelled\":true}" } else { "{\"cancelled\":false}" }
+    let evs: Vec<HostWireOutboundEvent> = if cancelled {
+        [HostWireOutboundEvent { target: "places", name: "place:clone_cancelled", data_json: json.clone(), at_ms: now_ms }]
+    } else {
+        []
+    }
+    .Ok { result_json: json, events: move evs }
+}

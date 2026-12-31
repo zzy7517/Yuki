@@ -1,0 +1,1787 @@
+namespace yuki_server
+
+// ============================================================================
+// D19 Conversations P0 Turn, Queue & History Handlers
+// (`native/server/domain_conversations_p0.blood` · Tier L5)
+//
+// P0 ops 11-25: stop, answerAsk, retry, rewind, retract, recall, editQueued*,
+// deliverNow, read, history, resetContext, commands, setModelOverride.
+// ============================================================================
+
+// ============================================================================
+// P0 Op Handlers 11-20: stop, answerAsk, retry, rewind, retract, recall,
+//   editQueuedLock, editQueuedUnlock, editQueuedSave, deliverNow
+// ============================================================================
+
+priv fn domain_conv_dequeue(db: SqliteDb, reply: str) needs { SqliteFfi } fails { ServerError } {
+    host_sql_exec_1_text(db, "DELETE FROM conversation_input WHERE reply_id=?1;", reply)?
+}
+
+priv fn domain_conv_restore_queue(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    domain_conv_ensure_temp_tables(db)?
+    // M-054: Run Steers.recover() BEFORE draining conversation_input so crashed steers settle cleanly!
+    let _ = domain_conv_steers_recover(db, 0i64)?
+    // M-063: Mirror any waiting native asks into `inbox_item` (`ask:<msg>:<req>`).
+    conv_sync_pending_native_asks(db, 0i64)?
+    // M-063: Wake `@Name` mentions ONLY on latest completed agent replies (`seq == conv.last_seq`).
+    conv_sweep_latest_mention_wakes(db, 0i64)?
+    let primary_mid = host_sql_primary_machine_id(db)?
+    let q = db.prepare(
+        "SELECT m.id, COALESCE(a.machine_id,'primary'), COALESCE(p.machine_id,'primary'), COALESCE(p.project_mode,'local')
+         FROM conversation_input q JOIN message m ON m.id=q.reply_id
+         JOIN conversation c ON c.id=m.conversation_id JOIN agent a ON a.id=m.agent_id
+         LEFT JOIN project p ON p.id=c.project_id
+         WHERE m.author='agent' AND m.status='queued' AND c.scope <> 'task'
+         ORDER BY q.seq;",
+    )?
+    defer q.finalize_quiet()
+    let pending: Vec<str> = []
+    while q.step()? is .Row {
+        let rid = q.column_text(0)?
+        let am = q.column_text(1)?
+        let pm = q.column_text(2)?
+        let pmode = q.column_text(3)?
+        let owner_mid = if pmode != "git" { pm } else { am }
+        if api_is_primary_machine(owner_mid, primary_mid) {
+            pending.push(rid)
+        } else if execution_resolve_target(db, owner_mid, .None, 1i64)? is .RemoteSsh { .. } {
+            pending.push(rid)
+        }
+    }
+    pending
+}
+
+priv fn domain_conv_handle_stop(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.stop requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let msg_id_opt = acp_json_opt_str(doc, "messageId")
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let task_sched_opt: Option<ConvTaskScheduleInfo> = match conv_opt {
+        .Some(ref_c) => match try conv_task_schedule_for(db, ref_c) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        },
+        .None => .None,
+    }
+
+    // Collect in-flight target rows first so we can send graceful `withdrawHold` / `abort` without
+    // hard-killing the live session child process (M-059).
+    let targets: Vec<(str, str, Option<str>)> = match try {
+        let out: Vec<(str, str, Option<str>)> = []
+        if msg_id_opt is .Some(mid) && !mid.is_empty() {
+            let s = db.prepare(
+                "SELECT id, status, reply_to_id FROM message WHERE conversation_id = ?1 AND id = ?2
+                 AND status IN ('queued', 'working', 'waiting_for_input', 'stopping');",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            s.bind_text(2, mid)?
+            while s.step()? is .Row {
+                out.push((s.column_text(0)?, s.column_text(1)?, s.column_text_opt(2)?))
+            }
+        } else {
+            let s = db.prepare(
+                "SELECT id, status, reply_to_id FROM message WHERE conversation_id = ?1
+                 AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+                 ORDER BY seq ASC;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            while s.step()? is .Row {
+                out.push((s.column_text(0)?, s.column_text(1)?, s.column_text_opt(2)?))
+            }
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let graceful_ids: Vec<str> = []
+    for i in 0..targets.len() {
+        let (tid, st, _) = targets[i]
+        if st == "queued" {
+            let _ = conv_graceful_cancel_live_turn(mut rt, cid, tid, true)
+        } else if st == "working" || st == "waiting_for_input" {
+            if conv_graceful_cancel_live_turn(mut rt, cid, tid, false) {
+                graceful_ids.push(tid.clone())
+            }
+        }
+    }
+
+    let stopped_rows: Vec<DomainMessageRow> = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let out: Vec<DomainMessageRow> = []
+        for i in 0..targets.len() {
+            let (tid, st, reply_to_opt) = targets[i]
+            if reply_to_opt is .Some(rtid) && !rtid.is_empty() {
+                let dl = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE message_id = ?1;")?
+                defer dl.finalize_quiet()
+                dl.bind_text(1, rtid)?
+                let _ = dl.step()?
+            }
+            conv_steer_withdraw(db, tid)?
+            let _ = conv_clear_native_ask(db, tid, .None, now_ms)?
+            let is_graceful = host_vec_contains_str(graceful_ids, tid)
+            let next_status = if is_graceful && (st == "working" || st == "waiting_for_input") {
+                "stopping"
+            } else if st == "stopping" && is_graceful {
+                "stopping"
+            } else {
+                "stopped"
+            }
+            let u = db.prepare(
+                "UPDATE message SET status = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3;",
+            )?
+            defer u.finalize_quiet()
+            u.bind_text(1, next_status)?
+            u.bind_i64(2, now_ms)?
+            u.bind_text(3, tid)?
+            let _ = u.step()?
+            domain_conv_dequeue(db, tid)?
+            if domain_conv_load_message(db, tid)? is .Some(row) {
+                out.push(row)
+            }
+        }
+        if msg_id_opt.is_none() {
+            if task_sched_opt is .Some(tsched) {
+                conv_task_stop_pending_tx(db, mut rt, tsched, cid, now_ms)?
+            }
+        }
+        db.exec("COMMIT")?
+        out
+    } {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    // For rows with NO live graceful cancel handler, remove from pending_replies / tombstone cancelled_turns.
+    for row in stopped_rows {
+        if !host_vec_contains_str(graceful_ids, row.id) {
+            let _ = host_api_stop_conversation_turn(db, mut rt, cid, row.id.clone(), now_ms)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"stopped\":[")
+    for i in 0..stopped_rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(domain_conv_encode_message(stopped_rows[i]))
+    }
+    out.push_str("]}")
+    let json = out.into_str_lossy()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations.$cid", name: "message:stopped", data_json: json.clone(), at_ms: now_ms },
+    ]
+    if task_sched_opt is .Some(ts) {
+        evs.push(HostWireOutboundEvent { target: "tasks.${ts.task_id}", name: "task:updated", data_json: json.clone(), at_ms: now_ms })
+    }
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn domain_conv_approval_choice(answer: std.json.Cursor) -> Option<str> {
+    if ext_str(answer, "kind") == "declined" { return .Some("reject_once") }
+    let .Some(answers) = acp_json_opt_field(answer, "answers") else { return .None }
+    let .Some(choice) = acp_json_opt_field(answers, "decision") else { return .None }
+    let selected = domain_conv_json_str_array(choice, "selected")
+    if selected.len() != 1 { return .None }
+    let v = selected[0]
+    if v == "allow_once" || v == "reject_once" { .Some(v.clone()) } else { .None }
+}
+
+priv fn domain_conv_form_args(ask: std.json.Cursor, answer: std.json.Cursor) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("requestId", ext_str(ask, "requestId"))
+    w.field_str("turnId", ext_str(ask, "turnId"))
+    if acp_json_opt_field(answer, "answers") is .Some(answers) && ext_str(answer,"kind") == "answered" {
+        w.field_str("action", "accept")
+        w.key("content")
+        w.begin_object()
+        if acp_json_opt_field(ask, "questions") is .Some(items) {
+            let qs = items
+            loop {
+                let .Some(q) = acp_json_next_elem(mut qs) else { break }
+                let id = ext_str(q, "id")
+                let .Some(a) = acp_json_opt_field(answers, id) else { continue }
+                let picks = domain_conv_json_str_array(a, "selected")
+                let free_text: Option<str> = match acp_json_opt_str(a, "text") {
+                    .Some(t) if !t.trim().is_empty() => .Some(t.trim()),
+                    _ => .None,
+                }
+                if acp_json_opt_bool(q,"multiSelect") == .Some(true) {
+                    if free_text is .Some(ft) {
+                        let merged: Vec<str> = Vec.with_capacity(picks.len() + 1u64)
+                        for pi in 0..picks.len() { merged.push(picks[pi].clone()) }
+                        merged.push(ft)
+                        w.field_raw(id, host_json_encode_str_array(merged)) ?? ()
+                    } else {
+                        w.field_raw(id, host_json_encode_str_array(picks)) ?? ()
+                    }
+                } else if picks.len() == 1 {
+                    match free_text {
+                        .Some(ft) => w.field_str(id, "${picks[0]}: $ft"),
+                        .None => w.field_str(id, picks[0]),
+                    }
+                } else if free_text is .Some(ft) {
+                    w.field_str(id, ft)
+                }
+            }
+        }
+        w.end_object()
+    } else { w.field_str("action","decline") }
+    w.end_object()
+    w.finish()
+}
+
+priv fn domain_conv_handle_answer_ask(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    let req_id = acp_json_opt_str(doc, "requestId") ?? ""
+    if cid.is_empty() || mid.is_empty() || req_id.is_empty() {
+        return .Err { message: "conversations.answerAsk requires conversationId, messageId, and requestId", problem_code: .Some("invalid_args") }
+    }
+    let .Some(ans_cur) = acp_json_opt_field(doc, "answer") else {
+        return .Err { message: "an answer is a choice, some text, or a decline", problem_code: .Some("bad_answer") }
+    }
+    if acp_json_kind_or_null(ans_cur) != .Object {
+        return .Err { message: "an answer is a choice, some text, or a decline", problem_code: .Some("bad_answer") }
+    }
+    let ans_kind = acp_json_opt_str(ans_cur, "kind") ?? ""
+    if ans_kind != "answered" && ans_kind != "declined" {
+        return .Err { message: "an answer is a choice, some text, or a decline", problem_code: .Some("bad_answer") }
+    }
+    if ans_kind == "answered" {
+        let .Some(ans_map) = acp_json_opt_field(ans_cur, "answers") else {
+            return .Err { message: "an answer is a choice, some text, or a decline", problem_code: .Some("bad_answer") }
+        }
+        if acp_json_kind_or_null(ans_map) != .Object {
+            return .Err { message: "an answer is a choice, some text, or a decline", problem_code: .Some("bad_answer") }
+        }
+    }
+    // PM 180: reject approval-decision payloads smuggled into a form answer without touching active asks.
+    if acp_json_opt_field(ans_cur, "decision").is_some() {
+        return .Err { message: "approval decision cannot answer an input form", problem_code: .Some("bad_answer") }
+    }
+
+    // Optional 5-tuple fencing arguments `(connGen, sessionId, turnId, requestId, requestKind)`.
+    let opt_conn_gen = acp_json_opt_u64(doc, "connGen")
+    let opt_session_id = acp_json_opt_str(doc, "sessionId")
+    let opt_turn_id = acp_json_opt_str(doc, "turnId")
+    let answered = match try {
+        db.exec("BEGIN IMMEDIATE;")?
+        errdefer { db.exec("ROLLBACK;") ?? () }
+
+        let .Some(msg) = domain_conv_load_message(db, mid)? else {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        if msg.conversation_id != cid || msg.status != "waiting_for_input" {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let b = host_str_bytes(msg.data_json)
+        let cur = std.json.Cursor.new(b.view_of())
+        let ask_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+            .Ok(.Some(d)) => acp_json_opt_field(d, "ask"),
+            _ => .None,
+        }
+        let .Some(ask_obj) = ask_opt else {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let pending_req_id = acp_json_opt_str(ask_obj, "requestId") ?? ""
+        let pending_kind = acp_json_opt_str(ask_obj, "requestKind")
+            ?? acp_json_opt_str(ask_obj, "kind")
+            ?? "input_form"
+        let pending_session_id = acp_json_opt_str(ask_obj, "sessionId")
+        let pending_turn_id = acp_json_opt_str(ask_obj, "turnId") ?? mid.clone()
+        let pending_conn_gen = acp_json_opt_u64(ask_obj, "connGen")
+
+        // The chat contract omits the driver kind. Only the persisted ask can select
+        // a reply channel. An explicit stale or contradictory fence still fails.
+        if pending_req_id != req_id || pending_turn_id != mid
+            || !session_approval_kind_matches(pending_kind, acp_json_opt_str(doc, "requestKind") ?? acp_json_opt_str(doc, "kind") ?? pending_kind.clone())
+            || (opt_turn_id is .Some(tid) && tid != pending_turn_id)
+            || (opt_session_id is .Some(sid) && pending_session_id != .Some(sid.clone())) {
+            db.exec("ROLLBACK;")?
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let live_idx: Option<u64> = for i in 0..rt.sessions.len() {
+            let s = rt.sessions[i]
+            if s.conversation_id == .Some(cid.clone()) && s.active_turn_id == .Some(mid.clone())
+                && pending_session_id == .Some(s.session_id.clone()) && host_api_session_is_live(s) {
+                break .Some(i)
+            }
+        } else { .None }
+        let .Some(idx) = live_idx else {
+            db.exec("ROLLBACK;")?
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let gen = rt.sessions[idx].conn_gen
+        let fence = SessionApprovalReplyFence {
+            conn_gen: gen, session_id: rt.sessions[idx].session_id.clone(),
+            turn_id: mid.clone(), request_id: req_id.clone(), request_kind: pending_kind.clone(),
+        }
+        let tool = session_approval_kind_matches(pending_kind, "tool_approval")
+        let decision = domain_conv_approval_choice(ans_cur)
+        if (opt_conn_gen ?? gen) != gen || pending_conn_gen != .Some(gen)
+            || !(rt.sessions[idx].engine.check_approval_fenced(fence) is .Accepted { .. })
+            || (tool && decision.is_none()) {
+            db.exec("ROLLBACK;")?
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let form_args = if tool { "" } else { domain_conv_form_args(ask_obj, ans_cur) }
+
+        // Claim before writing to ACP. A failed transaction must never send a reply.
+        let u = db.prepare("UPDATE message SET status='working', revision=revision+1, updated_at=?2 WHERE id=?1;")?
+        defer u.finalize_quiet()
+        u.bind_text(1, mid)?
+        u.bind_i64(2, now_ms)?
+        let _ = u.step()?
+        db.exec("COMMIT;")?
+        let outcome = if tool {
+            host_api_session_answer_approval(mut rt.sessions[idx], gen, DriverApprovalReply {
+                session_id: fence.session_id.clone(), turn_id: mid.clone(),
+                request_id: req_id.clone(), decision: decision ?? "",
+            })
+        } else {
+            host_api_session_answer_input(mut rt.sessions[idx], gen, form_args)
+        }
+        if outcome == "rejected" {
+            let restore = db.prepare("UPDATE message SET status='waiting_for_input',revision=revision+1 WHERE id=?1;")?
+            defer restore.finalize_quiet()
+            restore.bind_text(1, mid)?
+            let _ = restore.step()?
+            false
+        } else {
+            let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
+            let _ = conv_clear_native_ask(db, mid, .Some(req_id.clone()), now_ms)?
+            if outcome != "answered" {
+                return .Err { message: "ACP reply delivery is unknown", problem_code: .Some("unknown_outcome") }
+            }
+            true
+        }
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !answered {
+        return .Ok { result_json: "{\"answered\":false}", events: [] }
+    }
+    .Ok {
+        result_json: "{\"answered\":true}",
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "ask:answered", data_json: "{\"messageId\":${std.json.encode<str>(mid)},\"requestId\":${std.json.encode<str>(req_id)}}", at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_retry(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.retry requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    let failed_opt = match try domain_conv_load_message(db, mid) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(failed_msg) = failed_opt else {
+        return .Err { message: "This reply cannot be retried.", problem_code: .Some("unknown_message") }
+    }
+    let task_sched_opt = match try conv_task_schedule_for(db, conv) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_task_result = domain_conv_find_substr(failed_msg.data_json, "\"event\":\"task_result\"").is_some()
+    let accepts_in = if task_sched_opt.is_some() { conv_task_accepts_input(failed_msg.data_json) } else { true }
+    let members = match try domain_conv_participants(db, conv) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if conv.kind == "captain" || conv.archived || failed_msg.conversation_id != cid
+        || failed_msg.author != "agent" || failed_msg.status != "failed"
+        || !accepts_in || is_task_result || !conv_is_solo_chat(conv, members.len()) {
+        return .Err { message: "This reply cannot be retried.", problem_code: .Some("unknown_message") }
+    }
+    let .Some(aid) = failed_msg.agent_id else {
+        return .Err { message: "This reply cannot be retried.", problem_code: .Some("unknown_message") }
+    }
+    let .Some(orig_uid) = failed_msg.reply_to_id else {
+        return .Err { message: "This reply cannot be retried.", problem_code: .Some("unknown_message") }
+    }
+    let orig_user_opt = match try domain_conv_load_message(db, orig_uid) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(orig_user) = orig_user_opt else {
+        return .Err { message: "This reply cannot be retried.", problem_code: .Some("unknown_message") }
+    }
+    if orig_user.conversation_id != cid || orig_user.author != "user" || orig_user.kind != "message" || orig_user.seq >= failed_msg.seq {
+        return .Err { message: "This reply cannot be retried.", problem_code: .Some("unknown_message") }
+    }
+
+    // M-063 idempotency: if a replacement reply already exists after `failed_msg.seq` (or task rerun),
+    // return the existing SendResult without creating a duplicate reply!
+    let already_retried = match try {
+        let s = db.prepare(
+            "SELECT 1 FROM message WHERE conversation_id = ?1 AND reply_to_id = ?2 AND seq > ?3 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, cid)?
+        s.bind_text(2, orig_uid)?
+        s.bind_i64(3, failed_msg.seq)?
+        let has_reply = s.step()? is .Row
+        if has_reply {
+            true
+        } else if task_sched_opt is .Some(ts) {
+            conv_task_reply_was_retried(db, ts.task_id, failed_msg)?
+        } else {
+            false
+        }
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if already_retried {
+        let replay_json = match try domain_conv_reconstruct_send_result(db, orig_user) {
+            .Ok(j) => j,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok { result_json: replay_json, events: [] }
+    }
+
+    let busy = match try domain_conv_is_busy(db, rt, cid) {
+        .Ok(b) => b,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if busy {
+        return .Err { message: "Only the latest failed reply can be retried.", problem_code: .Some("busy") }
+    }
+
+    // M-059: Task & bug-review conversations route retry through `TaskSchedule` (no duplicate chat reply!).
+    if task_sched_opt is .Some(tsched) {
+        if tsched.is_review_chat {
+            return .Err { message: "Retry the main task.", problem_code: .Some("task_executor_only") }
+        }
+        let open_exec = match try host_sql_exists_1(
+            db,
+            "SELECT 1 FROM task_run WHERE task_id = ?1 AND agent_id IS NULL AND status IN ('queued', 'starting', 'running') LIMIT 1;",
+            tsched.task_id,
+        ) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if open_exec {
+            return .Err { message: "Only the latest failed reply can be retried.", problem_code: .Some("busy") }
+        }
+        match try conv_task_require_executor(db, tsched.task_id, conv) {
+            .Ok(.Ok(())) => (),
+            .Ok(.Err((msg, code))) => return .Err { message: msg, problem_code: .Some(code) },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if (try {
+            db.exec("BEGIN IMMEDIATE")?
+            errdefer { db.exec("ROLLBACK") ?? () }
+            conv_task_record_input_tx(db, ConvTaskInputReq {
+                task_id: tsched.task_id.clone(),
+                conversation_id: cid.clone(),
+                user_msg_id: orig_uid.clone(),
+                delivery_mode: "steer",
+            }, now_ms)?
+            db.exec("COMMIT")?
+            ()
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let json = match try domain_conv_reconstruct_send_result(db, orig_user) {
+            .Ok(j) => j,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: json.clone(),
+            events: [
+                HostWireOutboundEvent { target: "conversations.$cid", name: "message:retried", data_json: json.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "tasks.${tsched.task_id}", name: "task:updated", data_json: json, at_ms: now_ms },
+            ],
+        }
+    }
+
+    let reply_row = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let .Some(fresh_c) = domain_conv_load_persisted(db, cid)? else {
+            fail ServerError.Assertion { detail: "conversation missing" }
+        }
+        let next_seq = fresh_c.last_seq + 1i64
+        let rid = domain_conv_insert_reply(db, cid, aid, orig_uid, next_seq, "queued", now_ms)?
+        let upd = db.prepare("UPDATE conversation SET last_seq = ?1, updated_at = ?2 WHERE id = ?3;")?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, next_seq)?
+        upd.bind_i64(2, now_ms)?
+        upd.bind_text(3, cid)?
+        let _ = upd.step()?
+        db.exec("COMMIT")?
+        DomainMessageRow {
+            id: rid,
+            conversation_id: cid.clone(),
+            seq: next_seq,
+            kind: "message",
+            author: "agent",
+            agent_id: .Some(aid.clone()),
+            text: "",
+            thinking: "",
+            status: "queued",
+            revision: 1i64,
+            mentions_json: "[]",
+            root_message_id: .Some(orig_uid.clone()),
+            reply_to_id: .Some(orig_uid.clone()),
+            data_json: "{}",
+            created_at: now_ms,
+            updated_at: now_ms,
+        }
+    } {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !host_vec_contains_str(rt.pending_replies, reply_row.id) {
+        rt.pending_replies.push(reply_row.id.clone())
+    }
+    let json = domain_conv_encode_send_result(orig_user, [reply_row], [], false)
+    .Ok {
+        result_json: json.clone(),
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "message:retried", data_json: json, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_rewind(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    let new_text_opt = acp_json_opt_str(doc, "text")
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.rewind requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    if host_api_has_pending_commit_for_conversation(rt, cid) {
+        return .Err { message: "Conversation has a pending commit", problem_code: .Some("busy") }
+    }
+    let msg_opt = match try domain_conv_load_message(db, mid) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(target_msg) = msg_opt else {
+        return .Err { message: "Message not found", problem_code: .Some("not_found") }
+    }
+    if target_msg.conversation_id != cid || target_msg.author != "user" {
+        return .Err { message: "messageId must be a user message of this conversation", problem_code: .Some("not_user_message") }
+    }
+
+    let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "rewind")
+
+    let res_json = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let del = db.prepare("DELETE FROM message WHERE conversation_id = ?1 AND seq > ?2;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, cid)?
+        del.bind_i64(2, target_msg.seq)?
+        let _ = del.step()?
+
+        if new_text_opt is .Some(nt) {
+            let ut = db.prepare(
+                "UPDATE message SET text = ?1, revision = revision + 1, text_revision = text_revision + 1, updated_at = ?2 WHERE id = ?3;",
+            )?
+            defer ut.finalize_quiet()
+            ut.bind_text(1, nt.trim())?
+            ut.bind_i64(2, now_ms)?
+            ut.bind_text(3, mid)?
+            let _ = ut.step()?
+        }
+
+        // Retire chat sessions and reset participant session bindings.
+        let ret = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE conversation_id = ?2 AND purpose = 'chat' AND retired = 0;")?
+        defer ret.finalize_quiet()
+        ret.bind_i64(1, now_ms)?
+        ret.bind_text(2, cid)?
+        let _ = ret.step()?
+
+        let rst_p = db.prepare("UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ?1;")?
+        defer rst_p.finalize_quiet()
+        rst_p.bind_text(1, cid)?
+        let _ = rst_p.step()?
+
+        // Queue fresh reply for leader/participants (M-054: enqueue into `conversation_input` + `rt.pending_replies`!).
+        let dl_leases = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE conversation_id = ?1;")?
+        defer dl_leases.finalize_quiet()
+        dl_leases.bind_text(1, cid)?
+        let _ = dl_leases.step()?
+
+        let wake_aid = domain_conv_leader_of(conv)
+        let last_seq = target_msg.seq
+        let replies: Vec<DomainMessageRow> = []
+        if wake_aid is .Some(aid) && !aid.is_empty() {
+            last_seq += 1i64
+            let rid = domain_conv_insert_reply(db, cid, aid, mid, last_seq, "queued", now_ms)?
+            replies.push(DomainMessageRow {
+                id: rid,
+                conversation_id: cid.clone(),
+                seq: last_seq,
+                kind: "message",
+                author: "agent",
+                agent_id: .Some(aid.clone()),
+                text: "",
+                thinking: "",
+                status: "queued",
+                revision: 1i64,
+                mentions_json: "[]",
+                root_message_id: .Some(mid.clone()),
+                reply_to_id: .Some(mid.clone()),
+                data_json: "{}",
+                created_at: now_ms,
+                updated_at: now_ms,
+            })
+        }
+
+        let uc = db.prepare(
+            "UPDATE conversation
+             SET last_seq = ?1, read_seq = MIN(read_seq, ?2), history_revision = history_revision + 1, updated_at = ?3
+             WHERE id = ?4;",
+        )?
+        defer uc.finalize_quiet()
+        uc.bind_i64(1, last_seq)?
+        uc.bind_i64(2, target_msg.seq)?
+        uc.bind_i64(3, now_ms)?
+        uc.bind_text(4, cid)?
+        let _ = uc.step()?
+
+        let updated_user = domain_conv_load_message(db, mid)? ?? target_msg
+        db.exec("COMMIT")?
+        for r in replies {
+            if !host_vec_contains_str(rt.pending_replies, r.id) {
+                rt.pending_replies.push(r.id.clone())
+            }
+        }
+        let nobody = replies.is_empty()
+        domain_conv_encode_send_result(updated_user, replies, [], nobody)
+    } {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: res_json.clone(),
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:rewound", data_json: res_json, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_extract_attachment_ids_from_data(data_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = host_str_bytes(data_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(doc) = doc_opt else { return out }
+    let .Some(atts) = acp_json_opt_field(doc, "attachments") else { return out }
+    if acp_json_kind_or_null(atts) != .Array { return out }
+    let it = atts
+    while acp_json_next_elem(mut it) is .Some(elem) {
+        if acp_json_opt_str(elem, "id") is .Some(id) && !id.is_empty() {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn domain_conv_handle_retract(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    let keep_message = acp_json_bool_or(doc, "keepMessage", false)
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.retract requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    let msg_opt = match try domain_conv_load_message(db, mid) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(user_msg) = msg_opt else {
+        return .Ok { result_json: "{\"retracted\":false}", events: [] }
+    }
+    if user_msg.conversation_id != cid || user_msg.author != "user" || user_msg.kind != "message"
+        || domain_conv_find_substr(user_msg.data_json, "\"channel\":").is_some() {
+        return .Ok { result_json: "{\"retracted\":false}", events: [] }
+    }
+    let has_in_flight = match try domain_conv_has_in_flight_messages(db, cid) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if has_in_flight {
+        return .Ok { result_json: "{\"retracted\":false}", events: [] }
+    }
+
+    // Check all rows after `user_msg.seq`: EVERY row after it must be an empty stopped reply to `mid`.
+    let tail_ok = match try {
+        let s = db.prepare(
+            "SELECT id, conversation_id, seq, kind, author, agent_id, text, thinking, status,
+                    revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at
+             FROM message WHERE conversation_id = ?1 AND seq > ?2 ORDER BY seq ASC;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, cid)?
+        s.bind_i64(2, user_msg.seq)?
+        let reply_count: i64 = 0
+        let ok = true
+        while s.step()? is .Row {
+            let row = DomainMessageRow {
+                id: s.column_text(0)?,
+                conversation_id: s.column_text(1)?,
+                seq: s.column_i64(2),
+                kind: s.column_text(3)?,
+                author: s.column_text(4)?,
+                agent_id: s.column_text_opt(5)?,
+                text: s.column_text(6)?,
+                thinking: s.column_text(7)?,
+                status: s.column_text(8)?,
+                revision: s.column_i64(9),
+                mentions_json: s.column_text(10)?,
+                root_message_id: s.column_text_opt(11)?,
+                reply_to_id: s.column_text_opt(12)?,
+                data_json: s.column_text(13)?,
+                created_at: s.column_i64(14),
+                updated_at: s.column_i64(15),
+            }
+            if row.reply_to_id != .Some(mid.clone()) || !conv_is_empty_stopped_reply(row) {
+                ok = false
+                break
+            }
+            reply_count += 1i64
+        }
+        ok && reply_count > 0i64
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !tail_ok {
+        return .Ok { result_json: "{\"retracted\":false}", events: [] }
+    }
+
+    if (try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let dr = db.prepare("DELETE FROM message WHERE conversation_id = ?1 AND reply_to_id = ?2;")?
+        defer dr.finalize_quiet()
+        dr.bind_text(1, cid)?
+        dr.bind_text(2, mid)?
+        let _ = dr.step()?
+
+        if !keep_message {
+            let att_ids = domain_conv_extract_attachment_ids_from_data(user_msg.data_json)
+            if !att_ids.is_empty() {
+                domain_attachments_unclaim_in_tx(db, "conversation", cid, att_ids)?
+            }
+            let du = db.prepare("DELETE FROM message WHERE id = ?1;")?
+            defer du.finalize_quiet()
+            du.bind_text(1, mid)?
+            let _ = du.step()?
+        }
+
+        let new_last = {
+            let ls = db.prepare("SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?1;")?
+            defer ls.finalize_quiet()
+            ls.bind_text(1, cid)?
+            match ls.step()? { .Row => ls.column_i64(0), .Done => 0i64 }
+        }
+        // M-061: `capSeen` pulls participant `last_seq` back to at most `new_last`!
+        let cap = db.prepare("UPDATE participant SET last_seq = MIN(last_seq, ?1) WHERE conversation_id = ?2;")?
+        defer cap.finalize_quiet()
+        cap.bind_i64(1, if new_last > 0i64 { new_last } else { 0i64 })?
+        cap.bind_text(2, cid)?
+        let _ = cap.step()?
+
+        let uc = db.prepare(
+            "UPDATE conversation SET last_seq = ?1, read_seq = MIN(read_seq, ?1), history_revision = history_revision + 1, updated_at = ?2 WHERE id = ?3;",
+        )?
+        defer uc.finalize_quiet()
+        uc.bind_i64(1, new_last)?
+        uc.bind_i64(2, now_ms)?
+        uc.bind_text(3, cid)?
+        let _ = uc.step()?
+        db.exec("COMMIT")?
+        ()
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let msg_json = domain_conv_encode_message(user_msg)
+    .Ok {
+        result_json: "{\"retracted\":true,\"message\":$msg_json}",
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "message:retracted", data_json: msg_json, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_recall(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.recall requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    let recalled = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let msg_opt = domain_conv_load_message(db, mid)?
+        let .Some(user_msg) = msg_opt else {
+            db.exec("COMMIT")?
+            return .Ok { result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"recalled\":false}", events: [] }
+        }
+        // Re-verify held status AND tail coverage INSIDE `BEGIN IMMEDIATE` (no TOCTOU, no seq gaps).
+        let held = domain_conv_is_message_held(db, cid, mid)?
+        let has_later_other = {
+            let ts = db.prepare(
+                "SELECT 1 FROM message
+                 WHERE conversation_id = ?1 AND seq > ?2
+                   AND (reply_to_id IS NULL OR reply_to_id <> ?3)
+                 LIMIT 1;",
+            )?
+            defer ts.finalize_quiet()
+            ts.bind_text(1, cid)?
+            ts.bind_i64(2, user_msg.seq)?
+            ts.bind_text(3, mid)?
+            ts.step()? is .Row
+        }
+        if user_msg.conversation_id != cid || user_msg.author != "user" || !held || has_later_other {
+            db.exec("COMMIT")?
+            return .Ok { result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"recalled\":false}", events: [] }
+        }
+        let att_ids = domain_conv_extract_attachment_ids_from_data(user_msg.data_json)
+        if !att_ids.is_empty() {
+            domain_attachments_unclaim_in_tx(db, "conversation", cid, att_ids)?
+        }
+        let dl = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE message_id = ?1;")?
+        defer dl.finalize_quiet()
+        dl.bind_text(1, mid)?
+        let _ = dl.step()?
+
+        let dqi = db.prepare("DELETE FROM conversation_input WHERE message_id = ?1;")?
+        defer dqi.finalize_quiet()
+        dqi.bind_text(1, mid)?
+        let _ = dqi.step()?
+
+        // Guard reply deletion with `AND status = 'queued'` so a started turn can never be deleted.
+        let dr = db.prepare(
+            "DELETE FROM message WHERE conversation_id = ?1 AND reply_to_id = ?2 AND status = 'queued';",
+        )?
+        defer dr.finalize_quiet()
+        dr.bind_text(1, cid)?
+        dr.bind_text(2, mid)?
+        let _ = dr.step()?
+
+        let du = db.prepare("DELETE FROM message WHERE id = ?1;")?
+        defer du.finalize_quiet()
+        du.bind_text(1, mid)?
+        let _ = du.step()?
+
+        let new_last = {
+            let ls = db.prepare("SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?1;")?
+            defer ls.finalize_quiet()
+            ls.bind_text(1, cid)?
+            match ls.step()? { .Row => ls.column_i64(0), .Done => 0i64 }
+        }
+        let uc = db.prepare(
+            "UPDATE conversation
+             SET last_seq = ?1, read_seq = MIN(read_seq, ?1), history_revision = history_revision + 1, updated_at = ?2
+             WHERE id = ?3;",
+        )?
+        defer uc.finalize_quiet()
+        uc.bind_i64(1, new_last)?
+        uc.bind_i64(2, now_ms)?
+        uc.bind_text(3, cid)?
+        let _ = uc.step()?
+        db.exec("COMMIT")?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let rec_s = if recalled { "true" } else { "false" }
+    let json = "{\"conversationId\":${std.json.encode<str>(cid)},\"recalled\":$rec_s}"
+    .Ok {
+        result_json: json.clone(),
+        events: if recalled {
+            [HostWireOutboundEvent { target: "conversations.$cid", name: "message:recalled", data_json: json, at_ms: now_ms }]
+        } else {
+            []
+        },
+    }
+}
+
+priv fn domain_conv_handle_edit_queued_lock(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.editQueuedLock requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    // Withdraw any native runtime hold for queued replies of `mid` before acquiring the 5m lease.
+    if (try {
+        let qs = db.prepare("SELECT id FROM message WHERE conversation_id = ?1 AND reply_to_id = ?2 AND status = 'queued';")?
+        defer qs.finalize_quiet()
+        qs.bind_text(1, cid)?
+        qs.bind_text(2, mid)?
+        let rids: Vec<str> = []
+        while qs.step()? is .Row { rids.push(qs.column_text(0)?) }
+        rids
+    }) is .Ok(rids) {
+        for i in 0..rids.len() {
+            let _ = conv_graceful_cancel_live_turn(mut rt, cid, rids[i], true)
+        }
+    }
+    let expires_at = now_ms + DOMAIN_CONV_QUEUED_EDIT_LEASE_MS
+    let locked = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let held = domain_conv_is_message_held(db, cid, mid)?
+        if !held {
+            db.exec("COMMIT")?
+            false
+        } else {
+            let s = db.prepare(
+                "INSERT INTO _conv_queued_edit_leases (message_id, conversation_id, started_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (message_id) DO UPDATE SET expires_at = excluded.expires_at;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, mid)?
+            s.bind_text(2, cid)?
+            s.bind_i64(3, now_ms)?
+            s.bind_i64(4, expires_at)?
+            let _ = s.step()?
+            db.exec("COMMIT")?
+            true
+        }
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !locked {
+        return .Ok {
+            result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"locked\":false}",
+            events: [],
+        }
+    }
+    let json = "{\"conversationId\":${std.json.encode<str>(cid)},\"locked\":true,\"expiresAt\":$expires_at}"
+    .Ok {
+        result_json: json.clone(),
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "queued:locked", data_json: json, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_edit_queued_unlock(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.editQueuedUnlock requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    let existed = match try {
+        let chk = db.prepare("SELECT 1 FROM _conv_queued_edit_leases WHERE message_id = ?1 AND conversation_id = ?2 LIMIT 1;")?
+        defer chk.finalize_quiet()
+        chk.bind_text(1, mid)?
+        chk.bind_text(2, cid)?
+        let found = chk.step()? is .Row
+        if found {
+            let del = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE message_id = ?1;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, mid)?
+            let _ = del.step()?
+            // M-054: Reschedule deferred queued replies back onto the lane!
+            let _ = conv_lane_reschedule_message_replies(db, mut rt, cid, mid)?
+        }
+        found
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let unlocked_s = if existed { "true" } else { "false" }
+    .Ok {
+        result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"unlocked\":$unlocked_s}",
+        events: [],
+    }
+}
+
+priv fn domain_conv_handle_edit_queued_save(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    let .Some(raw_text) = acp_json_opt_str(doc, "text") else {
+        return .Err { message: "conversations.editQueuedSave requires text", problem_code: .Some("invalid_args") }
+    }
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.editQueuedSave requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    let blocks_opt = match domain_conv_parse_blocks_json(doc) {
+        .Ok(b) => b,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let trimmed_text = raw_text.trim()
+
+    let updated_opt = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let dl = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE message_id = ?1;")?
+        defer dl.finalize_quiet()
+        dl.bind_text(1, mid)?
+        let _ = dl.step()?
+
+        let held = domain_conv_is_message_held(db, cid, mid)?
+        let cur_opt: Option<DomainMessageRow> = if held { domain_conv_load_message(db, mid)? } else { .None }
+        let .Some(cur_msg) = cur_opt else {
+            db.exec("COMMIT")?
+            return .Ok {
+                result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"saved\":false}",
+                events: [],
+            }
+        }
+        // Reject empty text when the queued message carries no attachments (`queued-messages.ts:207`).
+        let has_atts = !domain_conv_extract_attachment_ids_from_data(cur_msg.data_json).is_empty()
+        if trimmed_text.is_empty() && !has_atts {
+            db.exec("COMMIT")?
+            return .Ok {
+                result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"saved\":false}",
+                events: [],
+            }
+        }
+        match blocks_opt {
+            .Some(bj) => {
+                let u = if bj == "[]" {
+                    db.prepare(
+                        "UPDATE message
+                         SET text = ?1, data = json_remove(data, '$.blocks'),
+                             revision = revision + 1, text_revision = text_revision + 1, updated_at = ?2
+                         WHERE id = ?3 AND conversation_id = ?4;",
+                    )?
+                } else {
+                    db.prepare(
+                        "UPDATE message
+                         SET text = ?1, data = json_set(data, '$.blocks', json(?5)),
+                             revision = revision + 1, text_revision = text_revision + 1, updated_at = ?2
+                         WHERE id = ?3 AND conversation_id = ?4;",
+                    )?
+                }
+                defer u.finalize_quiet()
+                u.bind_text(1, trimmed_text)?
+                u.bind_i64(2, now_ms)?
+                u.bind_text(3, mid)?
+                u.bind_text(4, cid)?
+                if bj != "[]" {
+                    u.bind_text(5, bj)?
+                }
+                let _ = u.step()?
+            },
+            .None => {
+                let u = db.prepare(
+                    "UPDATE message SET text = ?1, revision = revision + 1, text_revision = text_revision + 1, updated_at = ?2 WHERE id = ?3 AND conversation_id = ?4;",
+                )?
+                defer u.finalize_quiet()
+                u.bind_text(1, trimmed_text)?
+                u.bind_i64(2, now_ms)?
+                u.bind_text(3, mid)?
+                u.bind_text(4, cid)?
+                let _ = u.step()?
+            },
+        }
+        let row = domain_conv_load_message(db, mid)?
+        db.exec("COMMIT")?
+        row
+    } {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(updated) = updated_opt else {
+        return .Ok {
+            result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"saved\":false}",
+            events: [],
+        }
+    }
+    if (try conv_lane_reschedule_message_replies(db, mut rt, cid, mid)) is .Err(_) {
+        ()
+    }
+    let msg_json = domain_conv_encode_message(updated)
+    let json = "{\"conversationId\":${std.json.encode<str>(cid)},\"saved\":true,\"message\":$msg_json}"
+    .Ok {
+        result_json: json.clone(),
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "queued:saved", data_json: json, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_deliver_now(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    if cid.is_empty() || mid.is_empty() {
+        return .Err { message: "conversations.deliverNow requires conversationId and messageId", problem_code: .Some("invalid_args") }
+    }
+    let steer: Option<(u64, str, str, str, i64)> = .None
+    let prompted_rids: Vec<str> = []
+    let landed = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let .Some(conv) = domain_conv_load_persisted(db, cid)? else {
+            db.exec("COMMIT")?
+            return .Ok { result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"delivered\":false,\"landed\":\"rejected\"}", events: [] }
+        }
+        let parts = domain_conv_participants(db, conv)?
+        if parts.len() > 1u64 {
+            db.exec("COMMIT")?
+            return .Ok { result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"delivered\":false,\"landed\":\"rejected\"}", events: [] }
+        }
+        // Re-verify held status INSIDE `BEGIN IMMEDIATE` (no TOCTOU).
+        if !domain_conv_is_message_held(db, cid, mid)? {
+            db.exec("COMMIT")?
+            return .Ok { result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"delivered\":false,\"landed\":\"rejected\"}", events: [] }
+        }
+        let dl = db.prepare("DELETE FROM _conv_queued_edit_leases WHERE message_id = ?1;")?
+        defer dl.finalize_quiet()
+        dl.bind_text(1, mid)?
+        let _ = dl.step()?
+
+        let aid = if !parts.is_empty() { parts[0].agent_id.clone() } else { conv.steward_id ?? "" }
+        let active_rid: Option<str> = if !aid.is_empty() { domain_conv_active_reply_for_agent(db, cid, aid)? } else { .None }
+        let out_landed = if active_rid is .Some(arid) {
+            let .Some(msg) = domain_conv_load_message(db, mid)? else { fail ServerError.InvalidArg { detail: "missing queued message" } }
+            let idx = domain_conv_steer_session(rt, cid, aid, arid)
+            if idx.is_none() || acp_json_opt_field(std.json.Cursor.new(msg.data_json), "attachments").is_some() {
+                db.exec("ROLLBACK")?
+                return .Ok { result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"delivered\":false,\"landed\":\"rejected\"}", events: [] }
+            }
+            if idx is .Some(i) { steer = .Some((i, aid.clone(), arid.clone(), msg.text, msg.seq)) }
+            let dq = db.prepare("DELETE FROM message WHERE conversation_id = ?1 AND reply_to_id = ?2 AND status = 'queued';")?
+            defer dq.finalize_quiet()
+            dq.bind_text(1, cid)?
+            dq.bind_text(2, mid)?
+            let _ = dq.step()?
+
+            conv_steer_plan_tx(db, mid, aid, arid)?
+
+            let um = db.prepare(
+                "UPDATE message
+                 SET data = json_set(json_remove(data, '$.woke'), '$.delivery', 'steer', '$.into', ?3, '$.joined', json('[]')),
+                     revision = revision + 1, updated_at = ?1
+                 WHERE id = ?2;",
+            )?
+            defer um.finalize_quiet()
+            um.bind_i64(1, now_ms)?
+            um.bind_text(2, mid)?
+            um.bind_text(3, arid)?
+            let _ = um.step()?
+
+            let new_last = {
+                let ls = db.prepare("SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?1;")?
+                defer ls.finalize_quiet()
+                ls.bind_text(1, cid)?
+                match ls.step()? { .Row => ls.column_i64(0), .Done => 0i64 }
+            }
+            let uc = db.prepare(
+                "UPDATE conversation
+                 SET last_seq = ?1, read_seq = MIN(read_seq, ?1), history_revision = history_revision + 1, updated_at = ?2
+                 WHERE id = ?3;",
+            )?
+            defer uc.finalize_quiet()
+            uc.bind_i64(1, new_last)?
+            uc.bind_i64(2, now_ms)?
+            uc.bind_text(3, cid)?
+            let _ = uc.step()?
+            "steered"
+        } else {
+            // Agent is idle: start the queued reply immediately (`prompted`) & enqueue onto lane!
+            let qs = db.prepare("SELECT id FROM message WHERE conversation_id = ?1 AND reply_to_id = ?2 AND status = 'queued' ORDER BY seq ASC;")?
+            defer qs.finalize_quiet()
+            qs.bind_text(1, cid)?
+            qs.bind_text(2, mid)?
+            while qs.step()? is .Row {
+                prompted_rids.push(qs.column_text(0)?)
+            }
+            let ur = db.prepare("UPDATE message SET status = 'working', revision = revision + 1, updated_at = ?1 WHERE conversation_id = ?2 AND reply_to_id = ?3 AND status = 'queued';")?
+            defer ur.finalize_quiet()
+            ur.bind_i64(1, now_ms)?
+            ur.bind_text(2, cid)?
+            ur.bind_text(3, mid)?
+            let _ = ur.step()?
+            "prompted"
+        }
+        db.exec("COMMIT")?
+        for i in 0..prompted_rids.len() {
+            if !host_vec_contains_str(rt.pending_replies, prompted_rids[i]) {
+                rt.pending_replies.push(prompted_rids[i].clone())
+            }
+        }
+        if steer is .Some((idx, said, rid, text, seen_seq)) {
+            let ok = domain_conv_send_steer(db, mut rt, ConvSteerSendReq {
+                session_idx: idx,
+                message_id: mid.clone(),
+                agent_id: said.clone(),
+                reply_id: rid,
+                text,
+                seen_seq,
+                at_ms: now_ms,
+            })?
+            if !ok {
+                let fb = db.with_transaction() {
+                    conv_steer_fallback_tx(db, mid, said, false, now_ms)?
+                }?
+                if fb is .Some(fb_rid) && !host_vec_contains_str(rt.pending_replies, fb_rid) {
+                    rt.pending_replies.push(fb_rid)
+                }
+            }
+        }
+        out_landed
+    } {
+        .Ok(l) => l,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let json = "{\"conversationId\":${std.json.encode<str>(cid)},\"delivered\":true,\"landed\":\"$landed\"}"
+    .Ok {
+        result_json: json.clone(),
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "queued:delivered", data_json: json, at_ms: now_ms }],
+    }
+}
+
+// ============================================================================
+// P0 Op Handlers 21-30: read, history, resetContext, commands, setModelOverride,
+//   switchProjectAgent, switchTaskAgent, attach, unattach, attachment
+// ============================================================================
+
+priv fn domain_conv_handle_read(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.read requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    let req_seq = acp_json_opt_i64(doc, "seq") ?? 0i64
+    let target_seq = if req_seq > conv.last_seq { conv.last_seq } else { req_seq }
+    // For task chats, never advance past an active streaming reply.
+    if conv.scope == "task" {
+        if (try {
+            let s = db.prepare(
+                "SELECT MIN(seq) FROM message WHERE conversation_id = ?1 AND status IN ('queued', 'working', 'waiting_for_input', 'stopping');",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            let min_seq: Option<i64> = match s.step()? {
+                .Row => s.column_i64_opt(0)?,
+                .Done => .None,
+            }
+            min_seq
+        }) is .Ok(.Some(active_min)) {
+            if target_seq >= active_min {
+                target_seq = active_min - 1i64
+            }
+        }
+    }
+    if target_seq > conv.read_seq {
+        if (try {
+            let u = db.prepare("UPDATE conversation SET read_seq = ?1 WHERE id = ?2 AND read_seq < ?1;")?
+            defer u.finalize_quiet()
+            u.bind_i64(1, target_seq)?
+            u.bind_text(2, cid)?
+            let _ = u.step()?
+            conv_sync_session_titles(db, cid, now_ms)?
+            ()
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+    let updated = match try domain_conv_load_persisted(db, cid) {
+        .Ok(.Some(c)) => c,
+        _ => conv,
+    }
+    let summary = match try domain_conv_encode_summary(db, updated) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"conversation\":$summary}",
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:read", data_json: summary, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_history(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.history requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    let before_seq = acp_json_opt_i64(doc, "beforeSeq")
+    let after_seq = acp_json_opt_i64(doc, "afterSeq")
+    let around_id = acp_json_opt_str(doc, "aroundMessageId")
+    let include_process = acp_json_bool_or(doc, "includeProcess", false)
+    let cursors: i64 = (if before_seq.is_some() { 1i64 } else { 0i64 })
+        + (if after_seq.is_some() { 1i64 } else { 0i64 })
+        + (if around_id.is_some() { 1i64 } else { 0i64 })
+    if cursors > 1i64 {
+        return .Err { message: "Choose one history cursor", problem_code: .Some("bad_args") }
+    }
+    let raw_limit = acp_json_opt_i64(doc, "limit") ?? DOMAIN_CONV_HISTORY_DEFAULT_LIMIT
+    let limit = if raw_limit < 1i64 {
+        1i64
+    } else if raw_limit > DOMAIN_CONV_HISTORY_MAX_LIMIT {
+        DOMAIN_CONV_HISTORY_MAX_LIMIT
+    } else {
+        raw_limit
+    }
+    let is_task = conv.task_id.is_some()
+    let detail_mode = include_process && around_id.is_some() && limit == 1i64
+    let fold_proc = is_task && !detail_mode
+
+    if around_id is .Some(aid) {
+        let anchor_opt = match try domain_conv_load_message(db, aid) {
+            .Ok(m) => m,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(anchor) = anchor_opt else {
+            return .Ok {
+                result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"messages\":[],\"hasMore\":false,\"hasNewer\":false}",
+                events: [],
+            }
+        }
+        if anchor.conversation_id != cid {
+            return .Ok {
+                result_json: "{\"conversationId\":${std.json.encode<str>(cid)},\"messages\":[],\"hasMore\":false,\"hasNewer\":false}",
+                events: [],
+            }
+        }
+        let half = (limit + 1i64) / 2i64
+        let (older, has_more) = match try domain_conv_load_messages_page_budgeted(
+            db, cid, .Some(anchor.seq + 1i64), .None, half, is_task, fold_proc,
+        ) {
+            .Ok(p) => p,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let rem = limit - older.len().to_i64()
+        let (newer, has_newer): (Vec<DomainMessageRow>, bool) = if rem > 0i64 {
+            match try domain_conv_load_messages_page_budgeted(
+                db, cid, .None, .Some(anchor.seq), rem, is_task, fold_proc,
+            ) {
+                .Ok(p) => p,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        } else {
+            ([], false)
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"conversationId\":")
+        out.push_str(std.json.encode<str>(cid))
+        out.push_str(",\"messages\":[")
+        let cnt: u64 = 0
+        for i in 0..older.len() {
+            if cnt > 0 { out.push_byte(',') }
+            out.push_str(domain_conv_encode_message(older[i]))
+            cnt += 1
+        }
+        for i in 0..newer.len() {
+            if cnt > 0 { out.push_byte(',') }
+            out.push_str(domain_conv_encode_message(newer[i]))
+            cnt += 1
+        }
+        out.push_str("],\"hasMore\":")
+        out.push_str(if has_more { "true" } else { "false" })
+        out.push_str(",\"hasNewer\":")
+        out.push_str(if has_newer { "true" } else { "false" })
+        out.push_byte('}')
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+
+    if after_seq is .Some(aseq) {
+        let (msgs, has_newer) = match try domain_conv_load_messages_page_budgeted(
+            db, cid, .None, .Some(aseq), limit, is_task, fold_proc,
+        ) {
+            .Ok(p) => p,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"conversationId\":")
+        out.push_str(std.json.encode<str>(cid))
+        out.push_str(",\"messages\":[")
+        for i in 0..msgs.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(domain_conv_encode_message(msgs[i]))
+        }
+        out.push_str("],\"hasMore\":")
+        out.push_str(if aseq > 0i64 { "true" } else { "false" })
+        out.push_str(",\"hasNewer\":")
+        out.push_str(if has_newer { "true" } else { "false" })
+        out.push_byte('}')
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+
+    let (msgs, has_more) = match try domain_conv_load_messages_page_budgeted(
+        db, cid, before_seq, .None, limit, is_task, fold_proc,
+    ) {
+        .Ok(p) => p,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"conversationId\":")
+    out.push_str(std.json.encode<str>(cid))
+    out.push_str(",\"messages\":[")
+    for i in 0..msgs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(domain_conv_encode_message(msgs[i]))
+    }
+    out.push_str("],\"hasMore\":")
+    out.push_str(if has_more { "true" } else { "false" })
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn domain_conv_handle_reset_context(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.resetContext requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let scope_opt = acp_json_opt_str(doc, "scope")
+    if scope_opt is .Some(sc) && sc != "project" {
+        return .Err { message: "scope is project, or left out", problem_code: .Some("bad_scope") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+
+    // Legacy shared project-context chats (`scope = 'project' AND own_context = 0`) share context
+    // across sibling project chats and require explicit `scope: "project"` confirmation.
+    let shared_project = conv.scope == "project" && !conv.own_context
+    let target_cids: Vec<str> = if shared_project {
+        match try {
+            let s = db.prepare(
+                "SELECT id FROM conversation
+                 WHERE project_id = ?1 AND scope = 'project' AND own_context = 0
+                   AND deleted_at IS NULL AND archived = 0
+                 ORDER BY created_at ASC, id ASC;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, conv.project_id)?
+            let out: Vec<str> = []
+            while s.step()? is .Row { out.push(s.column_text(0)?) }
+            out
+        } {
+            .Ok(list) => list,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    } else {
+        [cid.clone()]
+    }
+    if shared_project && !(scope_opt is .Some("project")) {
+        return .Err {
+            message: "This chat shares context with other chats in the project; confirm with scope: \"project\".",
+            problem_code: .Some("shared_context_confirm"),
+        }
+    }
+
+    for i in 0..target_cids.len() {
+        let tcid = target_cids[i]
+        let busy = match try domain_conv_is_busy(db, rt, tcid) {
+            .Ok(b) => b,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if busy {
+            return .Err { message: "Wait for the active reply to finish before resetting context.", problem_code: .Some("busy") }
+        }
+    }
+    for i in 0..target_cids.len() {
+        let _ = host_api_reap_sessions_for_conversation(mut rt, target_cids[i], "context_reset")
+    }
+
+    let cleared = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let total_cleared: i64 = 0
+        if shared_project {
+            let cnt = {
+                let cs = db.prepare("SELECT COUNT(*) FROM session WHERE project_id = ?1 AND purpose = 'chat' AND retired = 0;")?
+                defer cs.finalize_quiet()
+                cs.bind_text(1, conv.project_id)?
+                match cs.step()? { .Row => cs.column_i64(0), .Done => 0i64 }
+            }
+            total_cleared += cnt
+            let ret_p = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE project_id = ?2 AND purpose = 'chat' AND retired = 0;")?
+            defer ret_p.finalize_quiet()
+            ret_p.bind_i64(1, now_ms)?
+            ret_p.bind_text(2, conv.project_id)?
+            let _ = ret_p.step()?
+            let del_ac = db.prepare("DELETE FROM agent_context WHERE project_id = ?1;")?
+            defer del_ac.finalize_quiet()
+            del_ac.bind_text(1, conv.project_id)?
+            let _ = del_ac.step()?
+        }
+        for i in 0..target_cids.len() {
+            let tcid = target_cids[i]
+            let .Some(tc) = domain_conv_load_persisted(db, tcid)? else { continue }
+            let cnt = {
+                let cs = db.prepare(
+                    "SELECT COUNT(*) FROM session WHERE purpose = 'chat' AND retired = 0
+                     AND (conversation_id = ?1 OR id IN (SELECT session_id FROM participant WHERE conversation_id = ?1 AND session_id IS NOT NULL));",
+                )?
+                defer cs.finalize_quiet()
+                cs.bind_text(1, tcid)?
+                match cs.step()? { .Row => cs.column_i64(0), .Done => 0i64 }
+            }
+            total_cleared += cnt
+            let ret = db.prepare(
+                "UPDATE session SET retired = 1, updated_at = ?1 WHERE purpose = 'chat' AND retired = 0
+                 AND (conversation_id = ?2 OR id IN (SELECT session_id FROM participant WHERE conversation_id = ?2 AND session_id IS NOT NULL));",
+            )?
+            defer ret.finalize_quiet()
+            ret.bind_i64(1, now_ms)?
+            ret.bind_text(2, tcid)?
+            let _ = ret.step()?
+            db.exec("DELETE FROM agent_context WHERE session_id IN (SELECT id FROM session WHERE retired = 1);")?
+
+            let parts = domain_conv_participants(db, tc)?
+            let agent_ids: Vec<str> = []
+            for j in 0..parts.len() { agent_ids.push(parts[j].agent_id.clone()) }
+
+            let next_seq = tc.last_seq + 1i64
+            let sys_id = domain_conv_next_id(db, "sys", now_ms)?
+            let data_json = "{\"event\":\"context_cleared\",\"agents\":${host_json_encode_str_array(agent_ids)}}"
+            let im = db.prepare(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'system', 'system', NULL, 'Context cleared. New session.', '', 'done', 1, '[]', NULL, NULL, ?4, ?5, ?5);",
+            )?
+            defer im.finalize_quiet()
+            im.bind_text(1, sys_id)?
+            im.bind_text(2, tcid)?
+            im.bind_i64(3, next_seq)?
+            im.bind_text(4, data_json)?
+            im.bind_i64(5, now_ms)?
+            let _ = im.step()?
+
+            // M-064: Advance every participant's read mark past the divider so next fresh session starts clean.
+            let up = db.prepare("UPDATE participant SET session_id = NULL, last_seq = MAX(last_seq, ?1) WHERE conversation_id = ?2;")?
+            defer up.finalize_quiet()
+            up.bind_i64(1, next_seq)?
+            up.bind_text(2, tcid)?
+            let _ = up.step()?
+
+            let uc = db.prepare("UPDATE conversation SET last_seq = ?1, read_seq = MAX(read_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+            defer uc.finalize_quiet()
+            uc.bind_i64(1, next_seq)?
+            uc.bind_i64(2, now_ms)?
+            uc.bind_text(3, tcid)?
+            let _ = uc.step()?
+        }
+        db.exec("COMMIT")?
+        total_cleared
+    } {
+        .Ok(n) => n,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let convs_arr = host_json_encode_str_array(target_cids)
+    let json = "{\"cleared\":$cleared,\"conversations\":$convs_arr}"
+    .Ok {
+        result_json: json.clone(),
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "context:cleared", data_json: json, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_commands(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    conv_handle_commands_live(db, rt, doc)
+}
+
+priv fn domain_conv_handle_set_model_override(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let aid = acp_json_opt_str(doc, "agentId") ?? ""
+    if cid.is_empty() || aid.is_empty() {
+        return .Err { message: "conversations.setModelOverride requires conversationId and agentId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if conv.scope == "task" {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    let agent_opt = match try domain_conv_get_agent(db, aid) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(agent) = agent_opt else {
+        return .Err { message: "Agent not found", problem_code: .Some("unknown_agent") }
+    }
+    let proj_archived = match try host_sql_query_opt_i64_1(db, "SELECT archived FROM project WHERE id = ?1 LIMIT 1;", conv.project_id) {
+        .Ok(.Some(v)) => v != 0i64,
+        .Ok(.None) => false,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_swarm_worker = conv.swarm_id is .Some(sw) && !sw.is_empty()
+    let recipient: Option<str> = if conv.direct_agent_id is .Some(da) && !da.is_empty() {
+        domain_conv_leader_of(conv)
+    } else if is_swarm_worker {
+        conv.steward_id
+    } else if (try domain_conv_get_global_leader(db)) is .Ok(.Some((gl_cid, gl_aid))) && gl_cid == cid {
+        .Some(gl_aid)
+    } else {
+        domain_conv_leader_of(conv)
+    }
+    let matches = match recipient { .Some(r) => r == aid, .None => false }
+    if agent.system_role.is_some() || conv.archived || proj_archived || !matches {
+        return .Err { message: "Select the current recipient again.", problem_code: .Some("leader_changed") }
+    }
+    let busy = match try domain_conv_is_busy(db, rt, cid) {
+        .Ok(b) => b,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if busy {
+        return .Err { message: "Finish the active reply before changing the model.", problem_code: .Some("leader_busy") }
+    }
+    let model_opt: Option<str> = match acp_json_opt_str(doc, "model") {
+        .Some(m) if !m.trim().is_empty() => .Some(m.trim()),
+        _ => .None,
+    }
+    if (try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let u = db.prepare("UPDATE conversation SET model_override = ?1, updated_at = ?2 WHERE id = ?3;")?
+        defer u.finalize_quiet()
+        u.bind_opt_text(1, model_opt)?
+        u.bind_i64(2, now_ms)?
+        u.bind_text(3, cid)?
+        let _ = u.step()?
+        if is_swarm_worker {
+            if conv.swarm_id is .Some(sw_id) && !sw_id.is_empty() {
+                let us = db.prepare("UPDATE swarm SET updated_at = ?1 WHERE id = ?2;")?
+                defer us.finalize_quiet()
+                us.bind_i64(1, now_ms)?
+                us.bind_text(2, sw_id)?
+                let _ = us.step()?
+            }
+        }
+        db.exec("COMMIT")?
+        ()
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let _ = rt
+    let updated = match try domain_conv_load_persisted(db, cid) {
+        .Ok(.Some(u)) => u,
+        _ => conv,
+    }
+    let summary = match try domain_conv_encode_summary(db, updated) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"conversation\":$summary}",
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:updated", data_json: summary, at_ms: now_ms }],
+    }
+}
+

@@ -1,0 +1,1592 @@
+namespace yuki_server
+
+// ============================================================================
+// SSH Askpass (`M-020`), KnownHosts (`M-021`), & Standing ControlMaster (`M-019`)
+// (`native/server/domain_ssh_askpass.blood`)
+// ============================================================================
+
+priv const DSSH_ASKPASS_MAX_QUESTION: u64 = 4_096u64
+priv const DSSH_ASKPASS_MAX_REPLY: u64 = 8_192u64
+priv const DSSH_ASKPASS_PROMPT_TTL_MS: i64 = 120_000i64
+priv const DSSH_ASKPASS_CLI_TIMEOUT_MS: u64 = 180_000u64
+priv const DSSH_MASTER_CHECK_TIMEOUT_MS: u64 = 5_000u64
+priv const DSSH_MASTER_EXIT_TIMEOUT_MS: u64 = 5_000u64
+priv const DSSH_READY_BUDGET_MS: f64 = 60_000.0
+priv const DSSH_STABLE_MS: i64 = 60_000i64
+priv const DSSH_MASTER_CHECK_INTERVAL_MS: i64 = 1_000i64
+
+// ============================================================================
+// M-020: `yuki-server ssh-askpass` CLI (Client + `--listen <sock>` UDS Bridge)
+// ============================================================================
+
+/// Classifies OpenSSH askpass question text into `(kind, detail)` matching `askpass.ts:sortQuestion`.
+pub fn dssh_sort_question(question: str) -> (str, str) {
+    let pass_pfx = "Enter passphrase for key '"
+    if host_starts_with(question, pass_pfx) {
+        let rest_end = if host_ends_with(question, "': ") {
+            question.len() - 3u64
+        } else if host_ends_with(question, "':") {
+            question.len() - 2u64
+        } else {
+            0u64
+        }
+        if rest_end > pass_pfx.len() {
+            return ("passphrase", host_str_slice(question, pass_pfx.len(), rest_end))
+        }
+    }
+    let pw_end = if host_ends_with(question, "'s password: ") {
+        question.len() - 13u64
+    } else if host_ends_with(question, "'s password:") {
+        question.len() - 12u64
+    } else {
+        0u64
+    }
+    if pw_end > 0u64 {
+        let who = host_str_slice(question, 0u64, pw_end)
+        if !who.is_empty() && !dssh_has_ws(who) {
+            return ("password", who)
+        }
+    }
+    if question.len() >= 4u64 && question.byte(0) == '(' {
+        let close_opt: Option<u64> = .None
+        for i in 1..question.len() {
+            let b = question.byte(i)
+            if b == ')' {
+                close_opt = .Some(i)
+                break
+            }
+            if b == '(' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                break
+            }
+        }
+        if close_opt is .Some(ci) && ci > 1u64 && ci + 1u64 < question.len() && question.byte(ci + 1u64) == ' ' {
+            let account = host_str_slice(question, 1u64, ci)
+            let body = host_str_slice(question, ci + 2u64, question.len()).trim_end()
+            let lower_body = host_ascii_lower(body)
+            if lower_body.contains("password") {
+                return ("password", account)
+            }
+            return ("verification", body)
+        }
+    }
+    ("verification", question.trim())
+}
+
+priv fn dssh_net_send_all(raw_fd: i32, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    let off: u64 = 0u64
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while off < data.len {
+        if std.sys.Clock.now() >= deadline { return false }
+        let f = std.os.from_raw(raw_fd)
+        let n_res: i64 = try {
+            std.sys.Net.send_from(f, tx, off)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => -1i64,
+            std.sys.IoError { .. } => -2i64,
+        }
+        let _ = std.os.into_raw(move f)
+        if n_res == -2i64 || n_res == 0i64 { return false }
+        if n_res == -1i64 {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        off += n_res.to_u64()
+    }
+    true
+}
+
+priv fn dssh_net_read_line(
+    raw_fd: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let f = std.os.from_raw(raw_fd)
+        let step_res: i64 = try {
+            std.sys.Net.recv_upto(f, mut buf, 1024u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => -1i64,
+            std.sys.IoError { .. } => -2i64,
+        }
+        let _ = std.os.into_raw(move f)
+        if step_res == 0i64 || step_res == -2i64 || buf.len() > max_bytes {
+            break
+        }
+        let view = buf.view_of()
+        for i in 0..view.len {
+            if view[i] == '\n' {
+                let lb = std.bytes.Bytes.with_capacity(i)
+                for j in 0..i { lb.push_byte(view[j]) }
+                return .Some(lb.into_str_lossy())
+            }
+        }
+        if step_res == -1i64 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    .None
+}
+
+/// Listener mode for `yuki-server ssh-askpass --listen <ask-hex.sock>`:
+/// binds a `0600` AF_UNIX socket, verifies `peer.uid == current_euid()`, forwards each
+/// helper's `{"question":...}\n` to stdout, reads the host's in-memory `{"value":...}\n`
+/// answer from stdin, and relays it back to the helper over the Unix socket.
+priv fn dssh_askpass_listen_cli(socket_path: str) -> u8 needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    std.sys.Fs.remove(socket_path) ?? ()
+    let lfd = match try std.sys.Unix.listen_with_mode(socket_path, 8, 384u32) {
+        .Ok(f) => move f,
+        .Err(_) => return 1u8,
+    }
+    if (try std.sys.Net.set_nonblocking(lfd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move lfd)
+        std.sys.Fs.remove(socket_path) ?? ()
+        return 1u8
+    }
+    let lraw = std.os.into_raw(move lfd)
+    // Signal readiness to parent host on stdout.
+    let ready_b = host_str_bytes("READY\n")
+    if (try std.sys.Stdio.write_out(ready_b.view_of())) is .Err(_) {
+        let l = std.os.from_raw(lraw)
+        std.sys.Net.close_quiet(move l)
+        std.sys.Fs.remove(socket_path) ?? ()
+        return 1u8
+    }
+
+    let expected_uid = std.os.current_euid()
+    let deadline = std.sys.Clock.now() + 600_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let l = std.os.from_raw(lraw)
+        let acc: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(cfd) = acc else {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        let uid_ok = match expected_uid {
+            .Some(eu) => try {
+                std.sys.Unix.peer(cfd)?.uid() == eu
+            } catch {
+                std.sys.IoError { .. } => false,
+            },
+            .None => true,
+        }
+        if !uid_ok {
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+        if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(_) {
+            std.sys.Net.close_quiet(move cfd)
+            continue
+        }
+        let craw = std.os.into_raw(move cfd)
+        if dssh_net_read_line(craw, DSSH_ASKPASS_MAX_QUESTION, 5_000u64) is .Some(qline) {
+            let out_b = host_str_bytes("$qline\n")
+            if (try std.sys.Stdio.write_out(out_b.view_of())) is .Err(_) {
+                let cf = std.os.from_raw(craw)
+                std.sys.Net.close_quiet(move cf)
+                break
+            }
+            // Read one answer line from host stdin (empty/EOF => declined).
+            let stdin_r = std.io.StdinLineReader.new(.{})
+            let ans_line_opt: Option<str> = try {
+                stdin_r.next_line()?
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None,
+            }
+            if ans_line_opt is .Some(ans_line) && !ans_line.is_empty() {
+                let ans_b = host_str_bytes("$ans_line\n")
+                let _ = dssh_net_send_all(craw, ans_b.view_of())
+            }
+        }
+        {
+            let cf = std.os.from_raw(craw)
+            std.sys.Net.close_quiet(move cf)
+        }
+    }
+    {
+        let l = std.os.from_raw(lraw)
+        std.sys.Net.close_quiet(move l)
+    }
+    std.sys.Fs.remove(socket_path) ?? ()
+    0u8
+}
+
+/// CLI entrypoint for `yuki-server ssh-askpass <question>` (and `--listen <sock>`).
+pub fn domain_ssh_askpass_cli(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    if args.len() >= 3u64 && args[1] == "--listen" {
+        return dssh_askpass_listen_cli(args[2])
+    }
+    let .Some(sock_raw) = std.sys.Env.var("YUKI_SSH_ASKPASS") else { return 1u8 }
+    let socket = sock_raw.trim()
+    if socket.is_empty() || args.len() < 2u64 {
+        return 1u8
+    }
+    let question = args[1]
+    let fd = match try std.sys.Unix.connect(socket) {
+        .Ok(f) => move f,
+        .Err(_) => return 1u8,
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return 1u8
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    let w = std.json.Writer.with_capacity(question.len() + 32u64)
+    w.begin_object()
+    w.field_str("question", question)
+    w.end_object()
+    let req_bytes = host_str_bytes("${w.finish()}\n")
+    if !dssh_net_send_all(raw_fd, req_bytes.view_of()) {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        return 1u8
+    }
+    let reply_line = dssh_net_read_line(raw_fd, DSSH_ASKPASS_MAX_REPLY, DSSH_ASKPASS_CLI_TIMEOUT_MS)
+    {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+    }
+    let .Some(line) = reply_line else { return 1u8 }
+    let lb = host_str_bytes(line)
+    let cur = std.json.Cursor.new(lb.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return 1u8 }
+    let .Some(secret) = acp_json_opt_str(doc, "value") else { return 1u8 }
+    if secret.is_empty() {
+        return 1u8
+    }
+    let out = std.bytes.Bytes.with_capacity(secret.len() + 1u64)
+    out.push_str(secret)
+    out.push_byte('\n')
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(()) => 0u8,
+        .Err(_) => 1u8,
+    }
+}
+
+// ============================================================================
+// Private `<dataDir>/ssh` Directory, Askpass Wrapper & Process-Backed UDS Channel
+// ============================================================================
+
+priv fn dssh_private_ssh_dir(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return .None
+    }
+    let dir = std.path.join(places_normalize_posix_abs(data_dir), "ssh")
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) => {
+            if st.kind != .Dir { return .None }
+        },
+        .Err(_) => {
+            if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+                return .None
+            }
+        },
+    }
+    .Some(dir)
+}
+
+/// Returns a private directory for Unix sockets (`m-*` / `ask-*`) whose paths fit within
+/// `dssh_socket_path_max()`. Prefers `<dataDir>/ssh`; when `<dataDir>` is too long for
+/// POSIX `sun_path` (e.g. macOS Application Support or deep temp dirs), falls back to a
+/// per-`dataDir` `0700` directory `/tmp/ys-<12hex>`.
+priv fn dssh_socket_dir(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(priv_dir) = dssh_private_ssh_dir(data_dir) else { return .None }
+    if priv_dir.len() + 26u64 <= dssh_socket_path_max() {
+        return .Some(priv_dir)
+    }
+    let norm = places_normalize_posix_abs(data_dir)
+    let tag = host_str_slice(host_sha256_hex(host_str_bytes(norm).view_of()), 0u64, 12u64)
+    let fallback = "/tmp/ys-$tag"
+    match try std.sys.Fs.lstat(fallback) {
+        .Ok(st) if st.kind == .Dir => return .Some(fallback),
+        .Ok(_) => return .None,
+        .Err(_) => (),
+    }
+    if (try std.sys.Fs.make_dir_all(fallback)) is .Err(_) {
+        return .None
+    }
+    .Some(fallback)
+}
+
+priv fn dssh_socket_path_max() -> u64 {
+    let base: u64 = if std.os.target() is .MacOs { 104u64 } else { 108u64 }
+    base - 18u64
+}
+
+priv fn dssh_self_exe_path() -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(p) {
+            if !p.is_empty() && p.byte(0) == '/' {
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+priv fn dssh_self_is_yuki_server() -> Option<str> needs { std.sys.Fs } {
+    let .Some(p) = dssh_self_exe_path() else { return .None }
+    if places_basename(p) == "yuki-server" {
+        match try std.sys.Fs.stat(p) {
+            .Ok(st) if st.kind == .File => return .Some(p),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn dssh_resolve_askpass_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("YUKI_SSH_ASKPASS_BIN") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            match try std.sys.Fs.stat(trimmed) {
+                .Ok(st) if st.kind == .File => return .Some(trimmed),
+                _ => (),
+            }
+        }
+    }
+    dssh_self_is_yuki_server()
+}
+
+priv fn dssh_ensure_askpass_wrapper(data_dir: str, askpass_bin: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = dssh_private_ssh_dir(data_dir) else { return .None }
+    let wrapper = std.path.join(dir, "askpass")
+    let content = "#!/bin/sh\nexec ${ssh_shell_quote(askpass_bin)} ssh-askpass \"$$@\"\n"
+    let existing_opt: Option<str> = try { std.sys.Fs.read_text(wrapper)? }
+    if existing_opt is .Some(existing) && existing == content {
+        return .Some(wrapper)
+    }
+    let staging = "$wrapper.new"
+    std.sys.Fs.remove(staging) ?? ()
+    let bytes = host_str_bytes(content)
+    let wrote = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(staging), .CreateNew, 448u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.rename(staging, wrapper)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(staging) ?? ()
+            false
+        },
+    }
+    if wrote { .Some(wrapper) } else { .None }
+}
+
+/// Per-attempt UDS askpass channel managed via a dedicated `yuki-server ssh-askpass --listen`
+/// child (`ask-<16hex>.sock`, `0600`, `peer.uid == current_euid()`, in-memory stdin/stdout pipes).
+pub struct DsshAskpassChannel {
+    pub helper_path: str
+    pub socket_path: str
+    priv listener_proc: std.sys.IoChild
+    priv read_buf: std.bytes.Bytes
+    pub active_prompt_id: Option<str>
+    pub active_expires_at: i64
+    pub prompt_seq: u64
+    pub declined: bool
+    pub closed: bool
+}
+
+priv fn dssh_askpass_open(
+    data_dir: str,
+    now_ms: i64,
+) -> Option<DsshAskpassChannel> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(dir) = dssh_socket_dir(data_dir) else { return .None }
+    let .Some(ask_bin) = dssh_resolve_askpass_bin() else { return .None }
+    let .Some(helper_path) = dssh_ensure_askpass_wrapper(data_dir, ask_bin) else { return .None }
+    let rand_hex = host_str_slice(host_sha256_hex(host_str_bytes(dssh_new_id("ask", now_ms)).view_of()), 0u64, 16u64)
+    let sock_name = "ask-$rand_hex.sock"
+    let socket_path = std.path.join(dir, sock_name)
+    if socket_path.len() > dssh_socket_path_max() {
+        return .None
+    }
+    let cmd = std.sys.command(ask_bin)
+    std.sys.arg(mut cmd, "ssh-askpass")
+    std.sys.arg(mut cmd, "--listen")
+    std.sys.arg(mut cmd, socket_path)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => move c,
+        .Err(_) => return .None,
+    }
+    // Wait briefly (up to 1s) for `READY\n` confirming the AF_UNIX listener is bound.
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let scratch = std.bytes.Bytes.with_capacity(64)
+    let deadline = std.sys.Clock.now() + 1_000_000_000u64
+    let is_ready = false
+    while std.sys.Clock.now() < deadline {
+        scratch.clear()
+        let got: i64 = try {
+            child.read_stdout_within(mut scratch, 20_000_000u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } => -1i64,
+            std.sys.IoError { .. } => 0i64,
+        }
+        if got == 0i64 { break }
+        if got > 0i64 {
+            buf.push_bytes(scratch.view_of())
+            if buf.view_of().len >= 6u64 {
+                let s = buf.clone().into_str_lossy()
+                if host_starts_with(s, "READY\n") {
+                    is_ready = true
+                    break
+                }
+            }
+        }
+    }
+    if !is_ready {
+        child.abort()
+        std.sys.Fs.remove(socket_path) ?? ()
+        return .None
+    }
+    buf.consume(6u64)
+    .Some(DsshAskpassChannel {
+        helper_path,
+        socket_path,
+        listener_proc: move child,
+        read_buf: move buf,
+        active_prompt_id: .None,
+        active_expires_at: 0i64,
+        prompt_seq: 0u64,
+        declined: false,
+        closed: false,
+    })
+}
+
+priv fn dssh_askpass_close(move ch: DsshAskpassChannel) needs { std.sys.Fs, std.sys.Process } {
+    let DsshAskpassChannel { listener_proc, socket_path, .. } = move ch
+    listener_proc.abort()
+    std.sys.Fs.remove(socket_path) ?? ()
+}
+
+@derive(Copy, Eq)
+priv enum DsshAskpassStep {
+    Idle
+    PromptOpened
+    PromptExpired
+}
+
+priv fn dssh_askpass_poll(
+    db: SqliteDb,
+    host_id: str,
+    mut ch: DsshAskpassChannel,
+    mut clock: SshReadyClock,
+    now_ms: i64,
+) -> DsshAskpassStep needs { SqliteFfi, std.sys.Process } {
+    if ch.closed {
+        return .Idle
+    }
+    if ch.active_prompt_id is .Some(pid) {
+        if now_ms >= ch.active_expires_at {
+            let pid_owned = pid.clone()
+            ch.active_prompt_id = .None
+            ch.declined = true
+            match try dssh_delete_prompt_by_id_tx(db, pid_owned) {
+                .Ok(()) | .Err(_) => (),
+            }
+            ch.listener_proc.close_stdin()
+            return .PromptExpired
+        }
+        return .Idle
+    }
+    let scratch = std.bytes.Bytes.with_capacity(512)
+    let got: i64 = try {
+        ch.listener_proc.read_stdout_within(mut scratch, 0u64)?.to_i64()
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } => -1i64,
+        std.sys.IoError { .. } => 0i64,
+    }
+    if got > 0i64 {
+        if ch.read_buf.len() + scratch.len() <= DSSH_ASKPASS_MAX_QUESTION {
+            ch.read_buf.push_bytes(scratch.view_of())
+        } else {
+            ch.read_buf.clear()
+        }
+    }
+    let view = ch.read_buf.view_of()
+    let nl_opt: Option<u64> = .None
+    for i in 0..view.len {
+        if view[i] == '\n' {
+            nl_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(nl) = nl_opt else { return .Idle }
+    let line_b = std.bytes.Bytes.with_capacity(nl)
+    for i in 0..nl { line_b.push_byte(view[i]) }
+    ch.read_buf.consume(nl + 1u64)
+    let line_str = line_b.into_str_lossy()
+    let lb = host_str_bytes(line_str)
+    let cur = std.json.Cursor.new(lb.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let question_opt: Option<str> = match doc_opt {
+        .Some(doc) => acp_json_opt_str(doc, "question"),
+        .None => .None,
+    }
+    let .Some(question) = question_opt else { return .Idle }
+    let (kind, detail) = dssh_sort_question(question)
+    ch.prompt_seq += 1u64
+    let prompt_id = "pr-${host_id}-${now_ms}-${ch.prompt_seq}"
+    let expires_at = now_ms + DSSH_ASKPASS_PROMPT_TTL_MS
+    let saved = match (try {
+        let ps = db.prepare(
+            "INSERT INTO ssh_credential_prompt (id, host_id, kind, detail, expires_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, prompt_id)?
+        ps.bind_text(2, host_id)?
+        ps.bind_text(3, kind)?
+        ps.bind_text(4, detail)?
+        ps.bind_i64(5, expires_at)?
+        ps.bind_i64(6, now_ms)?
+        let _ = ps.step()?
+        true
+    }) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !saved {
+        return .Idle
+    }
+    clock.stop(now_ms.to_f64())
+    ch.active_prompt_id = .Some(prompt_id)
+    ch.active_expires_at = expires_at
+    .PromptOpened
+}
+
+priv fn dssh_askpass_deliver(
+    mut ch: DsshAskpassChannel,
+    prompt_id: str,
+    secret_opt: Option<str>,
+    mut clock: SshReadyClock,
+    now_ms: i64,
+) -> bool needs { std.sys.Process } {
+    let .Some(active_id) = ch.active_prompt_id else { return false }
+    if active_id != prompt_id {
+        return false
+    }
+    ch.active_prompt_id = .None
+    ch.active_expires_at = 0i64
+    match secret_opt {
+        .Some(secret) if !secret.is_empty() => {
+            let w = std.json.Writer.with_capacity(secret.len() + 24u64)
+            w.begin_object()
+            w.field_str("value", secret)
+            w.end_object()
+            let rb = host_str_bytes("${w.finish()}\n")
+            match try ch.listener_proc.write_all(rb.view_of()) {
+                .Ok(()) => clock.start(now_ms.to_f64()),
+                .Err(_) => {
+                    ch.listener_proc.close_stdin()
+                    ch.declined = true
+                },
+            }
+        },
+        _ => {
+            ch.listener_proc.close_stdin()
+            ch.declined = true
+        },
+    }
+    true
+}
+
+// ============================================================================
+// M-021: `KnownHosts` Strategy (`<dataDir>/ssh/known_hosts` `0600` + `ssh -G` Cache)
+// ============================================================================
+
+pub struct DsshHostKeys {
+    pub own_file: str
+    pub files: Vec<str>
+    pub strict: str
+    pub hostname: str
+    pub port: u16
+}
+
+/// Ensures `<dataDir>/ssh/known_hosts` exists with `0600` mode (never mutates `~/.ssh/known_hosts`).
+pub fn dssh_ensure_own_known_hosts(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = dssh_private_ssh_dir(data_dir) else { return .None }
+    let kh_path = std.path.join(dir, "known_hosts")
+    match try std.sys.Fs.lstat(kh_path) {
+        .Ok(st) if st.kind == .File => return .Some(kh_path),
+        .Ok(_) => return .None,
+        .Err(_) => (),
+    }
+    let ok = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(kh_path), .CreateNew, 384u32)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => match try std.sys.Fs.lstat(kh_path) {
+            .Ok(st) => st.kind == .File,
+            .Err(_) => false,
+        },
+    }
+    if ok { .Some(kh_path) } else { .None }
+}
+
+/// Maps `pinned_fp` + OpenSSH `StrictHostKeyChecking` policy to effective `StrictHostKeyChecking`.
+pub fn dssh_effective_strict_mode(
+    pinned_fp: Option<str>,
+    user_strict: SshStrictHostKeyChecking,
+) -> str {
+    if pinned_fp is .Some(fp) && !fp.trim().is_empty() {
+        return "yes"
+    }
+    match user_strict {
+        .Yes => "yes",
+        .Ask | .AcceptNew => "accept-new",
+        .No => "no",
+    }
+}
+
+/// Places Yuki's private `<dataDir>/ssh/known_hosts` FIRST, followed by deduplicated user files.
+pub fn dssh_build_known_hosts_files(own_file: str, user_files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(user_files.len() + 1u64)
+    if !own_file.is_empty() {
+        out.push(own_file.clone())
+    }
+    for i in 0..user_files.len() {
+        let f = user_files[i]
+        if !f.is_empty() && f != own_file {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv fn dssh_read_cached_kh_route(
+    db: SqliteDb,
+    host_id: str,
+    route_sig: str,
+) -> Option<(str, u16, Vec<str>, SshStrictHostKeyChecking)> needs { SqliteFfi } {
+    let raw = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+        host_id,
+    ) {
+        .Ok(.Some(s)) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(kh) = acp_json_opt_field(doc, "knownHostsCache") else { return .None }
+    if (acp_json_opt_str(kh, "routeSig") ?? "") != route_sig {
+        return .None
+    }
+    let hostname = acp_json_opt_str(kh, "hostname") ?? ""
+    let port_u = acp_json_opt_u64(kh, "port") ?? 22u64
+    let port: u16 = if port_u >= 1u64 && port_u <= 65_535u64 { port_u.to_u16() } else { 22u16 }
+    let strict_s = acp_json_opt_str(kh, "strict") ?? "ask"
+    let strict = if strict_s == "yes" {
+        SshStrictHostKeyChecking.Yes
+    } else if strict_s == "accept-new" {
+        SshStrictHostKeyChecking.AcceptNew
+    } else if strict_s == "no" {
+        SshStrictHostKeyChecking.No
+    } else {
+        SshStrictHostKeyChecking.Ask
+    }
+    let files: Vec<str> = []
+    if acp_json_opt_field(kh, "files") is .Some(arr) {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) { files.push(s) }
+            continue
+        }
+    }
+    .Some((hostname, port, files, strict))
+}
+
+priv fn dssh_cache_kh_route_best_effort(
+    db: SqliteDb,
+    host_id: str,
+    route_sig: str,
+    hostname: str,
+    port: u16,
+    files: Vec<str>,
+    strict: SshStrictHostKeyChecking,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    let strict_s = match strict {
+        .Yes => "yes",
+        .AcceptNew => "accept-new",
+        .No => "no",
+        .Ask => "ask",
+    }
+    let cw = std.json.Writer.with_capacity(256)
+    cw.begin_object()
+    cw.field_str("routeSig", route_sig)
+    cw.field_str("hostname", hostname)
+    cw.field_u64("port", port.to_u64())
+    cw.field_str("strict", strict_s)
+    cw.field_raw("files", host_json_encode_str_array(files)) ?? cw.field_raw("files", "[]") ?? ()
+    cw.end_object()
+    let cache_json = cw.finish()
+
+    let existing = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+        host_id,
+    ) {
+        .Ok(.Some(s)) if !s.is_empty() && s.byte(0) == '{' => s,
+        _ => "",
+    }
+    let mw = std.json.Writer.with_capacity(existing.len() + cache_json.len() + 64u64)
+    mw.begin_object()
+    if !existing.is_empty() {
+        let eb = host_str_bytes(existing)
+        let ecur = std.json.Cursor.new(eb.view_of())
+        if (try ecur.next_doc()) is .Ok(.Some(edoc)) {
+            if acp_json_opt_str(edoc, "programStatus") is .Some(v) { mw.field_str("programStatus", v) }
+            if acp_json_opt_field(edoc, "ok") is .Some(okf) {
+                if (try acp_cursor_raw_str(okf)) is .Ok(oks) { mw.field_raw("ok", oks) ?? () }
+            }
+            if acp_json_opt_str(edoc, "binaryPath") is .Some(v) { mw.field_str("binaryPath", v) }
+            if acp_json_opt_str(edoc, "previousTarget") is .Some(v) { mw.field_str("previousTarget", v) }
+            if acp_json_opt_str(edoc, "reason") is .Some(v) { mw.field_str("reason", v) }
+            if acp_json_opt_str(edoc, "code") is .Some(v) { mw.field_str("code", v) }
+            if acp_json_opt_str(edoc, "said") is .Some(v) { mw.field_str("said", v) }
+            if acp_json_opt_str(edoc, "failureKind") is .Some(v) { mw.field_str("failureKind", v) }
+            if acp_json_opt_str(edoc, "failureText") is .Some(v) { mw.field_str("failureText", v) }
+            if acp_json_opt_str(edoc, "failureNext") is .Some(v) { mw.field_str("failureNext", v) }
+        }
+    }
+    mw.field_raw("knownHostsCache", cache_json) ?? ()
+    mw.end_object()
+    dssh_set_deploy_meta_best_effort(db, host_id, mw.finish(), now_ms)
+}
+
+/// Resolves per-route `KnownHosts` via cached `ssh -G`, placing `<dataDir>/ssh/known_hosts` first.
+pub fn dssh_resolve_host_keys(
+    db: SqliteDb,
+    ssh_bin_opt: Option<str>,
+    rec: DsshHostRow,
+    config_dir: str,
+    cfg_opt: Option<str>,
+    data_dir: str,
+    pinned_fp: Option<str>,
+    now_ms: i64,
+) -> DsshHostKeys needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let own_file = dssh_ensure_own_known_hosts(data_dir) ?? ""
+    let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
+    let isolated_env = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    let default_user_files: Vec<str> = if isolated_env {
+        let iso_kh = std.path.join(config_dir, "known_hosts")
+        if dssh_is_confined_file_no_symlink(config_dir, iso_kh) { [iso_kh] } else { [] }
+    } else {
+        ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]
+    }
+    let route_sig = "${rec.host}|${rec.port.to_u64()}|${rec.username}|$config_dir|${cfg_opt ?? ""}"
+    if dssh_read_cached_kh_route(db, rec.id, route_sig) is .Some((chost, cport, cfiles, cstrict)) {
+        return DsshHostKeys {
+            own_file: own_file.clone(),
+            files: dssh_build_known_hosts_files(own_file, cfiles),
+            strict: dssh_effective_strict_mode(pinned_fp, cstrict),
+            hostname: chost,
+            port: cport,
+        }
+    }
+    let resolved_opt: Option<SshResolvedConfig> = match ssh_bin_opt {
+        .Some(ssh_bin) => {
+            let cmd = std.sys.command(ssh_bin)
+            if cfg_opt is .Some(cf) {
+                std.sys.arg(mut cmd, "-F")
+                std.sys.arg(mut cmd, cf)
+            }
+            std.sys.arg(mut cmd, "-G")
+            std.sys.arg(mut cmd, "--")
+            std.sys.arg(mut cmd, if by_alias { rec.config_host.clone() ?? rec.host.clone() } else { rec.host.clone() })
+            dssh_apply_ssh_env(mut cmd, .None)
+            match dssh_run_captured(cmd, DSSH_CONFIG_G_TIMEOUT_MS) {
+                .Ok((code, stdout, _, timed_out)) if !timed_out && code == 0 => {
+                    let parsed = ssh_parse_g_output(stdout, places_primary_home(data_dir))
+                    if !parsed.hostname.is_empty() { .Some(parsed) } else { .None }
+                },
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+    let (hostname, port, user_files, user_strict): (str, u16, Vec<str>, SshStrictHostKeyChecking) = match resolved_opt {
+        .Some(r) => (
+            r.hostname,
+            if by_alias { r.port } else { rec.port },
+            match r.known_hosts_files {
+                .Some(fs) => if isolated_env { default_user_files } else { fs },
+                .None => default_user_files,
+            },
+            r.strict_host_key_checking,
+        ),
+        .None => ("", rec.port, default_user_files, .Ask),
+    }
+    dssh_cache_kh_route_best_effort(db, rec.id, route_sig, hostname, port, user_files, user_strict, now_ms)
+    DsshHostKeys {
+        own_file: own_file.clone(),
+        files: dssh_build_known_hosts_files(own_file, user_files),
+        strict: dssh_effective_strict_mode(pinned_fp, user_strict),
+        hostname,
+        port,
+    }
+}
+
+priv fn dssh_join_space(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(' ') }
+        out.push_str(items[i])
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// M-019 & M-025: Env Hardening, ControlMaster Socket & Arg Builders
+// ============================================================================
+
+/// Builds sanitized SSH environment vector (`LC_ALL=C`, `LANG=C`, askpass set or scrubbed).
+pub fn dssh_build_ssh_env(askpass_opt: Option<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let env: Vec<str> = Vec.with_capacity(entries.len() + 6u64)
+    let has_display = false
+    for i in 0..entries.len() {
+        let kb = std.bytes.Bytes.with_capacity(entries[i].key.len())
+        kb.push_bytes(entries[i].key.view_of())
+        let k = kb.into_str_lossy()
+        if k == "LC_ALL"
+            || k == "LANG"
+            || k == "SSH_ASKPASS"
+            || k == "SSH_ASKPASS_REQUIRE"
+            || k == "YUKI_SSH_ASKPASS"
+        {
+            continue
+        }
+        let vb = std.bytes.Bytes.with_capacity(entries[i].value.len())
+        vb.push_bytes(entries[i].value.view_of())
+        let v = vb.into_str_lossy()
+        if k == "DISPLAY" && !v.is_empty() {
+            has_display = true
+        }
+        env.push("$k=$v")
+    }
+    env.push("LC_ALL=C")
+    env.push("LANG=C")
+    if askpass_opt is .Some((helper, socket)) {
+        env.push("SSH_ASKPASS=$helper")
+        env.push("SSH_ASKPASS_REQUIRE=force")
+        if !has_display {
+            env.push("DISPLAY=:0")
+        }
+        env.push("YUKI_SSH_ASKPASS=$socket")
+    }
+    env
+}
+
+pub fn dssh_apply_ssh_env(
+    mut cmd: std.sys.Command,
+    askpass_opt: Option<(str, str)>,
+) needs { std.sys.Env } {
+    cmd.env = .Some(dssh_build_ssh_env(askpass_opt))
+}
+
+/// Computes route-keyed Unix ControlPath `<socket_dir>/<prefix><16hex>`.
+pub fn dssh_control_socket_path(
+    rec: DsshHostRow,
+    socket_dir: str,
+    prefix: str,
+) -> Option<str> {
+    if socket_dir.is_empty() || std.os.target() is .Windows {
+        return .None
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_array()
+    w.str(host_ascii_lower(rec.host))
+    w.u64(rec.port.to_u64())
+    w.str(host_ascii_lower(rec.username))
+    w.str(rec.identity_file)
+    w.str(rec.proxy_command)
+    w.str(rec.jump_host)
+    w.end_array()
+    let raw = host_str_bytes(w.finish())
+    let hex = host_sha256_hex(raw.view_of())
+    let key = host_str_slice(hex, 0u64, 16u64)
+    let path = std.path.join(socket_dir, "$prefix$key")
+    if path.len() <= dssh_socket_path_max() { .Some(path) } else { .None }
+}
+
+priv fn dssh_append_fixed_args(
+    mut args: Vec<str>,
+    cfg_opt: Option<str>,
+    keys: DsshHostKeys,
+    has_askpass: bool,
+    interactive: bool,
+    isolated_global_null: bool,
+) {
+    if cfg_opt is .Some(cf) {
+        args.push("-F")
+        args.push(cf.clone())
+    }
+    args.push(if interactive { "-tt" } else { "-T" })
+    args.push("-o")
+    args.push("StrictHostKeyChecking=${keys.strict}")
+    args.push("-o")
+    args.push("UpdateHostKeys=no")
+    if !keys.files.is_empty() {
+        args.push("-o")
+        args.push("UserKnownHostsFile=${dssh_join_space(keys.files)}")
+    }
+    if isolated_global_null {
+        args.push("-o")
+        args.push("GlobalKnownHostsFile=/dev/null")
+    }
+    args.push("-o")
+    args.push("ConnectTimeout=10")
+    args.push("-o")
+    args.push("ServerAliveInterval=15")
+    args.push("-o")
+    args.push("ServerAliveCountMax=3")
+    args.push("-o")
+    args.push("ClearAllForwardings=yes")
+    args.push("-o")
+    args.push("ForwardAgent=no")
+    args.push("-o")
+    args.push("ForwardX11=no")
+    args.push("-o")
+    args.push("PermitLocalCommand=no")
+    args.push("-o")
+    args.push("NumberOfPasswordPrompts=1")
+    if !has_askpass && !interactive {
+        args.push("-o")
+        args.push("BatchMode=yes")
+    }
+}
+
+priv fn dssh_master_args(
+    rec: DsshHostRow,
+    cfg_opt: Option<str>,
+    keys: DsshHostKeys,
+    socket: str,
+    has_askpass: bool,
+    isolated_global_null: bool,
+) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(40)
+    dssh_append_fixed_args(mut args, cfg_opt, keys, has_askpass, false, isolated_global_null)
+    args.push("-o")
+    args.push("ControlMaster=yes")
+    args.push("-o")
+    args.push("ControlPath=$socket")
+    args.push("-o")
+    args.push("ControlPersist=no")
+    args.push("-N")
+    dssh_append_destination(mut args, rec)
+    args
+}
+
+pub fn dssh_slave_base_args(
+    rec: DsshHostRow,
+    cfg_opt: Option<str>,
+    keys: DsshHostKeys,
+    socket: str,
+    isolated_global_null: bool,
+) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(36)
+    dssh_append_fixed_args(mut args, cfg_opt, keys, false, false, isolated_global_null)
+    args.push("-o")
+    args.push("ControlMaster=no")
+    args.push("-o")
+    args.push("ControlPath=$socket")
+    dssh_append_destination(mut args, rec)
+    args
+}
+
+pub fn dssh_direct_base_args(
+    rec: DsshHostRow,
+    cfg_opt: Option<str>,
+    keys: DsshHostKeys,
+    isolated_global_null: bool,
+) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(36)
+    dssh_append_fixed_args(mut args, cfg_opt, keys, false, false, isolated_global_null)
+    args.push("-S")
+    args.push("none")
+    args.push("-o")
+    args.push("ControlMaster=no")
+    dssh_append_destination(mut args, rec)
+    args
+}
+
+pub fn dssh_check_args(rec: DsshHostRow, cfg_opt: Option<str>, socket: str) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(8)
+    if cfg_opt is .Some(cf) {
+        args.push("-F")
+        args.push(cf.clone())
+    }
+    args.push("-S")
+    args.push(socket.clone())
+    args.push("-O")
+    args.push("check")
+    args.push("--")
+    args.push(rec.config_host.clone() ?? rec.host.clone())
+    args
+}
+
+pub fn dssh_exit_args(cfg_opt: Option<str>, socket: str) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(8)
+    if cfg_opt is .Some(cf) {
+        args.push("-F")
+        args.push(cf.clone())
+    }
+    args.push("-S")
+    args.push(socket.clone())
+    args.push("-O")
+    args.push("exit")
+    args.push("--")
+    args.push("localhost")
+    args
+}
+
+priv fn dssh_check_master_alive_env(
+    ssh_bin: str,
+    rec: DsshHostRow,
+    cfg_opt: Option<str>,
+    socket: str,
+    ssh_env: Vec<str>,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(ssh_bin)
+    let args = dssh_check_args(rec, cfg_opt, socket)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    if !ssh_env.is_empty() { cmd.env = .Some(ssh_env.clone()) }
+    match dssh_run_captured(cmd, DSSH_MASTER_CHECK_TIMEOUT_MS) {
+        .Ok((code, _, _, timed_out)) => !timed_out && code == 0,
+        .Err(_) => false,
+    }
+}
+
+priv fn dssh_stop_master(
+    ssh_bin_opt: Option<str>,
+    cfg_opt: Option<str>,
+    socket: str,
+    master_pid_opt: Option<u64>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !socket.is_empty() {
+        let sock_exists = match try std.sys.Fs.lstat(socket) { .Ok(_) => true, .Err(_) => false }
+        if sock_exists {
+            if ssh_bin_opt is .Some(ssh_bin) && !ssh_bin.is_empty() {
+                let cmd = std.sys.command(ssh_bin)
+                let args = dssh_exit_args(cfg_opt, socket)
+                for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+                let _ = dssh_run_captured(cmd, DSSH_MASTER_EXIT_TIMEOUT_MS)
+            }
+            std.sys.Fs.remove(socket) ?? ()
+        }
+    }
+    if master_pid_opt is .Some(pid) && pid > 0u64 {
+        std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()
+    }
+}
+
+priv fn dssh_cleanup_orphan_sockets_in_dir(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(e) => e,
+        .Err(_) => return 0u64,
+    }
+    let removed: u64 = 0u64
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if host_starts_with(nm, "m-") || host_starts_with(nm, "ask-") {
+            let full = std.path.join(dir, nm)
+            if (try std.sys.Fs.remove(full)) is .Ok(()) {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
+/// Removes orphaned `m-*` and `ask-*` socket files under `<dataDir>/ssh/` (and short fallback dir if used).
+pub fn dssh_cleanup_orphan_sockets(data_dir: str) -> u64 needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return 0u64
+    }
+    let norm = places_normalize_posix_abs(data_dir)
+    let dir = std.path.join(norm, "ssh")
+    let removed = dssh_cleanup_orphan_sockets_in_dir(dir)
+    let tag = host_str_slice(host_sha256_hex(host_str_bytes(norm).view_of()), 0u64, 12u64)
+    let fallback = "/tmp/ys-$tag"
+    if fallback != dir {
+        removed += dssh_cleanup_orphan_sockets_in_dir(fallback)
+        std.sys.Fs.remove(fallback) ?? ()
+    }
+    removed
+}
+
+// ============================================================================
+// Standing Master Metadata, Drop Watcher, Boot Resume & Shutdown Teardown
+// ============================================================================
+
+priv fn dssh_read_standing_master_info(
+    db: SqliteDb,
+    host_id: str,
+) -> Option<(str, Option<u64>, str)> needs { SqliteFfi } {
+    let raw = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+        host_id,
+    ) {
+        .Ok(.Some(s)) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    let sock = acp_json_opt_str(doc, "controlSocket") ?? ""
+    let mpid = acp_json_opt_u64(doc, "masterPid")
+    let sbin = acp_json_opt_str(doc, "sshBin") ?? ""
+    if sock.is_empty() && mpid.is_none() { .None } else { .Some((sock, mpid, sbin)) }
+}
+
+priv fn dssh_read_active_master_socket(
+    db: SqliteDb,
+    host_id: str,
+) -> Option<str> needs { SqliteFfi, std.sys.Fs } {
+    let .Some((sock, _, _)) = dssh_read_standing_master_info(db, host_id) else { return .None }
+    if sock.is_empty() { return .None }
+    match try std.sys.Fs.lstat(sock) {
+        .Ok(_) => .Some(sock),
+        .Err(_) => .None,
+    }
+}
+
+priv fn dssh_extract_env_var(env: Vec<str>, key: str) -> str {
+    let pfx = "$key="
+    for i in 0..env.len() {
+        if host_starts_with(env[i], pfx) {
+            return host_str_slice(env[i], pfx.len(), env[i].len())
+        }
+    }
+    ""
+}
+
+priv fn dssh_build_reconnect_env(env_path: str, env_home: str, env_auth_sock: str) -> Vec<str> {
+    let out: Vec<str> = ["LC_ALL=C", "LANG=C"]
+    let p = if !env_path.is_empty() { env_path.clone() } else { "/usr/local/bin:/usr/bin:/bin" }
+    out.push("PATH=$p")
+    if !env_home.is_empty() {
+        out.push("HOME=$env_home")
+    }
+    if !env_auth_sock.is_empty() {
+        out.push("SSH_AUTH_SOCK=$env_auth_sock")
+    }
+    out
+}
+
+priv struct DsshReconnectMeta {
+    next_retry_at_ms: i64
+    delay_index: u32
+    attempts: i64
+    config_dir: str
+    ssh_bin: str
+    env_path: str
+    env_home: str
+    env_auth_sock: str
+    isolated: bool
+}
+
+priv fn dssh_persist_reconnect_wait_meta(
+    db: SqliteDb,
+    host_id: str,
+    rm: DsshReconnectMeta,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_i64("nextRetryAtMs", rm.next_retry_at_ms)
+    w.field_u64("delayIndex", rm.delay_index.to_u64())
+    w.field_i64("attempts", rm.attempts)
+    w.field_str("configDir", rm.config_dir)
+    w.field_str("sshBin", rm.ssh_bin)
+    if !rm.env_path.is_empty() { w.field_str("envPath", rm.env_path) }
+    if !rm.env_home.is_empty() { w.field_str("envHome", rm.env_home) }
+    if !rm.env_auth_sock.is_empty() { w.field_str("envAuthSock", rm.env_auth_sock) }
+    w.field_bool("isolated", rm.isolated)
+    w.field_bool("want", true)
+    w.end_object()
+    dssh_set_remote_meta_best_effort(db, host_id, w.finish(), now_ms)
+}
+
+priv fn dssh_rewrite_meta_fields(raw: str, now_ms: i64, mark_stable: bool) -> str {
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return raw.clone() }
+    let w = std.json.Writer.with_capacity(raw.len() + 64u64)
+    w.begin_object()
+    if acp_json_opt_str(doc, "socketPath") is .Some(v) { w.field_str("socketPath", v) }
+    if acp_json_opt_str(doc, "remoteRoot") is .Some(v) { w.field_str("remoteRoot", v) }
+    if acp_json_opt_str(doc, "binaryPath") is .Some(v) { w.field_str("binaryPath", v) }
+    if acp_json_opt_str(doc, "sshBin") is .Some(v) { w.field_str("sshBin", v) }
+    if acp_json_opt_str(doc, "envPath") is .Some(v) { w.field_str("envPath", v) }
+    if acp_json_opt_str(doc, "envHome") is .Some(v) { w.field_str("envHome", v) }
+    if acp_json_opt_str(doc, "envAuthSock") is .Some(v) { w.field_str("envAuthSock", v) }
+    w.field_bool("isolated", acp_json_bool_or(doc, "isolated", false))
+    if acp_json_opt_u64(doc, "daemonPid") is .Some(v) { w.field_u64("daemonPid", v) }
+    if acp_json_opt_u64(doc, "hostPid") is .Some(v) { w.field_u64("hostPid", v) }
+    if acp_json_opt_u64(doc, "remoteConnGen") is .Some(v) { w.field_u64("remoteConnGen", v) }
+    if acp_json_opt_u64(doc, "sshConnGen") is .Some(v) { w.field_u64("sshConnGen", v) }
+    w.field_bool("hasGit", acp_json_bool_or(doc, "hasGit", false))
+    w.field_bool("want", acp_json_bool_or(doc, "want", true))
+    w.field_i64("connectedAtMs", acp_json_opt_i64(doc, "connectedAtMs") ?? now_ms)
+    w.field_i64("lastCheckAtMs", now_ms)
+    let was_stable = acp_json_bool_or(doc, "stableResetDone", false)
+    w.field_bool("stableResetDone", mark_stable || was_stable)
+    let next_delay = if mark_stable { 0u64 } else { acp_json_opt_u64(doc, "delayIndex") ?? 0u64 }
+    w.field_u64("delayIndex", next_delay)
+    if acp_json_opt_str(doc, "controlSocket") is .Some(v) { w.field_str("controlSocket", v) }
+    if acp_json_opt_u64(doc, "masterPid") is .Some(v) { w.field_u64("masterPid", v) }
+    if acp_json_opt_str(doc, "configDir") is .Some(v) { w.field_str("configDir", v) }
+    if acp_json_opt_field(doc, "resources") is .Some(rc) {
+        if (try acp_cursor_raw_str(rc)) is .Ok(rs) { w.field_raw("resources", rs) ?? () }
+    }
+    if acp_json_opt_field(doc, "capabilities") is .Some(cc) {
+        if (try acp_cursor_raw_str(cc)) is .Ok(cs) { w.field_raw("capabilities", cs) ?? () }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Standing ControlMaster drop watcher + `stableMs=60s` reset + 9-rung reconnect ladder ticker.
+priv fn dssh_poll_standing_masters(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let hosts = match try dssh_list_hosts(db) {
+        .Ok(h) => h,
+        .Err(_) => return,
+    }
+    if hosts.is_empty() {
+        let orphan_masters: i64 = match try {
+            let ps = db.prepare(
+                "SELECT COUNT(*) FROM ssh_host_runtime WHERE remote_meta_json LIKE '%controlSocket%';",
+            )?
+            defer ps.finalize_quiet()
+            if ps.step()? is .Row { ps.column_i64(0) } else { 0i64 }
+        } {
+            .Ok(n) => n,
+            .Err(_) => 0i64,
+        }
+        if orphan_masters > 0i64 {
+            domain_ssh_shutdown_masters(db, mut subs, now_ms)
+        }
+        return
+    }
+    let ladder = ssh_default_ladder_ms()
+
+    for i in 0..hosts.len() {
+        let rec = hosts[i]
+        if dssh_has_active_connect(subs, rec.id) { continue }
+        let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
+            .Ok(c) => c,
+            .Err(_) => continue,
+        }
+        let status_enum = dssh_status_from_str(conn.status)
+        let meta_raw = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+            rec.id,
+        ) {
+            .Ok(.Some(s)) if !s.is_empty() => s,
+            _ => continue,
+        }
+        let mb = host_str_bytes(meta_raw)
+        let mcur = std.json.Cursor.new(mb.view_of())
+        let .Ok(.Some(mdoc)) = try mcur.next_doc() else { continue }
+        let ssh_bin = acp_json_opt_str(mdoc, "sshBin") ?? ""
+        let env_path = acp_json_opt_str(mdoc, "envPath") ?? ""
+        let env_home = acp_json_opt_str(mdoc, "envHome") ?? ""
+        let env_auth_sock = acp_json_opt_str(mdoc, "envAuthSock") ?? ""
+        let isolated = acp_json_bool_or(mdoc, "isolated", false)
+
+        if status_enum == .Connected && conn.kept {
+            let ctrl_sock = acp_json_opt_str(mdoc, "controlSocket") ?? ""
+            if ctrl_sock.is_empty() { continue }
+            let connected_at = acp_json_opt_i64(mdoc, "connectedAtMs") ?? conn.at
+            let last_chk = acp_json_opt_i64(mdoc, "lastCheckAtMs") ?? connected_at
+            let stable_done = acp_json_bool_or(mdoc, "stableResetDone", false)
+            let delay_idx = (acp_json_opt_u64(mdoc, "delayIndex") ?? 0u64).to_u32()
+
+            if !stable_done && now_ms >= connected_at + DSSH_STABLE_MS {
+                let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) { .Ok(g) => g, .Err(_) => 0u64 }
+                let _ = dssh_apply_and_emit(
+                    db, rec.id, cur_gen,
+                    DsshConnectionEvent {
+                        status: "connected", stage: .None, failure: .None, remote: conn.remote,
+                        attempts: 0i64, kept: true, machine_status: .None, machine_home: .None,
+                        machine_os: .None, pin_fingerprint: .None,
+                        log_line: "connection held stable for 60 s; reset reconnect ladder",
+                    },
+                    now_ms, mut out_events, mut out_dirty,
+                )
+                dssh_set_remote_meta_best_effort(db, rec.id, dssh_rewrite_meta_fields(meta_raw, now_ms, true), now_ms)
+                continue
+            }
+            if now_ms < last_chk + DSSH_MASTER_CHECK_INTERVAL_MS { continue }
+            let cdir = acp_json_opt_str(mdoc, "configDir") ?? ""
+            let cfg_opt: Option<str> = if !cdir.is_empty() {
+                let cf = std.path.join(cdir, "config")
+                if dssh_is_confined_regular_or_internal_symlink(cdir, cf) { .Some(cf) } else { .None }
+            } else { .None }
+            let sock_exists = match try std.sys.Fs.lstat(ctrl_sock) { .Ok(_) => true, .Err(_) => false }
+            let alive = if !sock_exists || ssh_bin.is_empty() {
+                false
+            } else {
+                dssh_check_master_alive_env(ssh_bin, rec, cfg_opt, ctrl_sock, dssh_build_reconnect_env(env_path, env_home, env_auth_sock))
+            }
+            if alive {
+                dssh_set_remote_meta_best_effort(db, rec.id, dssh_rewrite_meta_fields(meta_raw, now_ms, false), now_ms)
+                continue
+            }
+            let mpid = acp_json_opt_u64(mdoc, "masterPid")
+            let bin_opt: Option<str> = if !ssh_bin.is_empty() { .Some(ssh_bin.clone()) } else { .None }
+            dssh_stop_master(bin_opt, cfg_opt, ctrl_sock, mpid)
+            let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) { .Ok(g) => g, .Err(_) => 0u64 }
+            let fence = SshConnectionFence {
+                conn_gen: cur_gen, status: .Connected, want: true,
+                attempts: conn.attempts.to_u32(), delay_index: delay_idx, active_remote_tasks: 0u64,
+            }
+            match fence.on_disconnect(cur_gen, ladder.slice(0, ladder.len())) {
+                .Retry { next_delay_index, wait_ms, .. } => {
+                    let new_gen = match (try db.with_transaction() { dssh_bump_conn_gen_tx(db, rec.id, now_ms)? }) {
+                        .Ok(g) => g,
+                        .Err(_) => cur_gen,
+                    }
+                    let drop_fail = dssh_failure_of_drop("ControlMaster closed")
+                    dssh_persist_reconnect_wait_meta(db, rec.id, DsshReconnectMeta {
+                        next_retry_at_ms: now_ms + wait_ms.to_i64(),
+                        delay_index: next_delay_index,
+                        attempts: conn.attempts,
+                        config_dir: cdir,
+                        ssh_bin: ssh_bin.clone(),
+                        env_path: env_path.clone(),
+                        env_home: env_home.clone(),
+                        env_auth_sock: env_auth_sock.clone(),
+                        isolated,
+                    }, now_ms)
+                    let _ = dssh_apply_and_emit(
+                        db, rec.id, new_gen,
+                        DsshConnectionEvent {
+                            status: "reconnecting", stage: .None, failure: .Some(drop_fail),
+                            remote: .None, attempts: conn.attempts, kept: true,
+                            machine_status: .Some("offline"), machine_home: .None, machine_os: .None,
+                            pin_fingerprint: .None,
+                            log_line: "standing ControlMaster dropped; reconnecting in ${wait_ms / 1000u64} s",
+                        },
+                        now_ms, mut out_events, mut out_dirty,
+                    )
+                },
+                _ => (),
+            }
+            continue
+        }
+
+        if status_enum == .Reconnecting && conn.stage.is_none() && conn.kept {
+            let next_retry = acp_json_opt_i64(mdoc, "nextRetryAtMs") ?? 0i64
+            if next_retry > 0i64 && now_ms >= next_retry {
+                let delay_idx = (acp_json_opt_u64(mdoc, "delayIndex") ?? 0u64).to_u32()
+                let attempts = acp_json_opt_i64(mdoc, "attempts") ?? conn.attempts
+                let cfg_dir = acp_json_opt_str(mdoc, "configDir") ?? ""
+                let use_cfg = if !cfg_dir.is_empty() { cfg_dir } else { std.path.join(subs.data_dir, "ssh") }
+                let use_bin = if !ssh_bin.is_empty() { ssh_bin } else { "/usr/bin/ssh" }
+                let _ = dssh_start_reconnect_job_no_env(
+                    db, mut subs, rec.id,
+                    DsshReconnectMeta {
+                        next_retry_at_ms: next_retry, delay_index: delay_idx, attempts,
+                        config_dir: use_cfg, ssh_bin: use_bin, env_path, env_home, env_auth_sock, isolated,
+                    },
+                    now_ms, mut out_events, mut out_dirty,
+                )
+            }
+        }
+    }
+}
+
+/// Boot lifecycle helper (`M-019`): cleans orphaned `m-*`/`ask-*` sockets + stale prompts,
+/// clears transient `ssh_connection` rows, and auto-resumes all `kept=1` hosts.
+pub fn domain_ssh_boot_resume(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    config_dir: str,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> Vec<str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let _ = dssh_cleanup_orphan_sockets(subs.data_dir)
+    let to_resume: Vec<str> = match (try db.with_transaction() {
+        db.exec("DELETE FROM ssh_credential_prompt;")?
+        let ids: Vec<str> = []
+        {
+            let stmt = db.prepare(
+                "SELECT c.host_id
+                 FROM ssh_connection c
+                 JOIN ssh_host h ON h.id = c.host_id
+                 WHERE h.removed_at IS NULL
+                   AND c.kept = 1
+                   AND c.status NOT IN ('auth-failed', 'reconnection-failed', 'error')
+                 ORDER BY h.created_at ASC, h.id ASC;",
+            )?
+            defer stmt.finalize_quiet()
+            while stmt.step()? is .Row {
+                ids.push(stmt.column_text(0)?)
+            }
+        }
+        db.exec(
+            "DELETE FROM ssh_connection
+             WHERE status NOT IN ('auth-failed', 'reconnection-failed', 'error');",
+        )?
+        db.exec("UPDATE machine SET status = 'offline' WHERE kind = 'ssh';")?
+        ids
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return [],
+    }
+    let resumed: Vec<str> = []
+    for i in 0..to_resume.len() {
+        let hid = to_resume[i]
+        if dssh_start_connect_job(db, mut subs, hid, config_dir, now_ms, false, 0u32, 0i64, mut out_events, mut out_dirty) {
+            resumed.push(hid.clone())
+        }
+    }
+    resumed
+}
+
+/// Shutdown lifecycle helper (`M-019`): stops all in-flight jobs & standing ControlMasters,
+/// cleans `m-*`/`ask-*` sockets, and transitions active connections to `disconnected` while preserving `kept=1`.
+pub fn domain_ssh_shutdown_masters(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let active = std.mem.take(mut subs.ssh_connects)
+    for job in move active {
+        dssh_abort_connect_job(move job)
+    }
+    let masters: Vec<(str, str, Option<u64>, str)> = []
+    if (try {
+        let stmt = db.prepare(
+            "SELECT host_id, remote_meta_json FROM ssh_host_runtime WHERE remote_meta_json IS NOT NULL;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let hid = stmt.column_text(0)?
+            let raw = stmt.column_text_opt(1)? ?? ""
+            if !raw.is_empty() {
+                let b = host_str_bytes(raw)
+                let cur = std.json.Cursor.new(b.view_of())
+                if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                    let sock = acp_json_opt_str(doc, "controlSocket") ?? ""
+                    let mpid = acp_json_opt_u64(doc, "masterPid")
+                    let sbin = acp_json_opt_str(doc, "sshBin") ?? ""
+                    if !sock.is_empty() || mpid.is_some() {
+                        masters.push((hid, sock, mpid, sbin))
+                    }
+                }
+            }
+        }
+    }) is .Err(_) { () }
+    for i in 0..masters.len() {
+        let (_, sock, mpid, sbin) = masters[i]
+        let bin_opt: Option<str> = if !sbin.is_empty() { .Some(sbin.clone()) } else { .None }
+        dssh_stop_master(bin_opt, .None, sock, mpid)
+    }
+    let _ = dssh_cleanup_orphan_sockets(subs.data_dir)
+    match (try db.with_transaction() {
+        db.exec("DELETE FROM ssh_credential_prompt;")?
+        let upd = db.prepare(
+            "UPDATE ssh_connection
+             SET status = 'disconnected', stage = NULL, at = ?1,
+                 remote_version = NULL, remote_node_version = NULL,
+                 remote_platform = NULL, remote_arch = NULL, remote_libc = NULL
+             WHERE status NOT IN ('auth-failed', 'reconnection-failed', 'error');",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, now_ms)?
+        let _ = upd.step()?
+        db.exec("UPDATE machine SET status = 'offline' WHERE kind = 'ssh';")?
+    }) {
+        .Ok(()) | .Err(_) => (),
+    }
+}
+
+/// Returns `true` if any active `kept=1` host still records a dead prior `hostPid` from a previous host run.
+priv fn dssh_has_dead_prior_host_pid(db: SqliteDb) -> bool needs { SqliteFfi, std.sys.Process } {
+    let cur_pid = std.sys.Process.pid().to_u64()
+    let rows: Vec<str> = match try {
+        let out: Vec<str> = []
+        let stmt = db.prepare(
+            "SELECT r.remote_meta_json
+             FROM ssh_host_runtime r
+             JOIN ssh_connection c ON c.host_id = r.host_id
+             JOIN ssh_host h ON h.id = r.host_id
+             WHERE h.removed_at IS NULL AND c.kept = 1
+               AND r.remote_meta_json IS NOT NULL;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            if stmt.column_text_opt(0)? is .Some(s) && !s.is_empty() {
+                out.push(s)
+            }
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    for i in 0..rows.len() {
+        let b = host_str_bytes(rows[i])
+        let cur = std.json.Cursor.new(b.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(doc)) {
+            if acp_json_opt_u64(doc, "hostPid") is .Some(hpid) && hpid > 0u64 && hpid != cur_pid {
+                if pid_is_gone(hpid.to_u32()) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

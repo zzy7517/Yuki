@@ -1,0 +1,1221 @@
+namespace yuki_server
+
+// ============================================================================
+// M-081 & M-087: PR Delivery Engine (`domain_workspace_pr.blood`)
+//
+// Implements:
+// - Live `gh`/`glab` CLI inspection (local + SSH via `ssh_remote_machine_rpc`)
+//   with 60s/15s TTL cache (`_domain_workspace_pr_cache`, 64 max), `branch` &
+//   `linkedUrl` & `refresh` args, GitHub rename/transfer redirect via `gh repo view`,
+//   and offline DB fallback (`open_pull_request`/`task_pull_request`).
+// - `taskWorkspace.pullRequestDetails`: `mergeState`, `checks[]`, `comments[]`,
+//   `delivery` evidence (`porcelain=v2` worktree digest, `remoteSha`, `ciFailed`,
+//   `ciPassed`, `mergeReady`), before/after `branch_changed` guard.
+// - `delivery-observation.ts`: valid branch refs, non-SHA base, forbidden branch
+//   guard (`base`/`defaultBranch`/`main`/`master`), `merge-base --is-ancestor`,
+//   `rev-list --max-count=1`.
+// - Full `delivery-policy.ts`: `dws_delivery_available`, `dws_delivery_permitted`,
+//   `dws_delivery_advance` (3-attempt caps on `fix`/`resolve`, `merge`, `notify`),
+//   `dws_delivery_notice`, `dws_delivery_prompt`.
+// - Queue/interrupt `yuki-delivery-*` `task_run` turns on `requestDelivery` +
+//   30s `domain_workspace_poll_delivery` loop.
+// - `domain_workspace_pull_request_diff` facade (`M-087`).
+// ============================================================================
+
+priv const DWS_PR_CLI_TIMEOUT_MS: u64 = 5_000
+priv const DWS_PR_CACHE_TTL_MS: i64 = 60_000
+priv const DWS_PR_CACHE_EMPTY_TTL_MS: i64 = 15_000
+priv const DWS_PR_CACHE_MAX: i64 = 64
+pub const DWS_DELIVERY_RUN_PREFIX: str = "yuki-delivery-"
+
+priv struct DwsPrView {
+    number: i64
+    url: str
+    state: str
+    title: Option<str>
+    repo: str
+}
+
+priv struct DwsPrCheck {
+    name: str
+    state: str
+    url: Option<str>
+    started_at: Option<str>
+    completed_at: Option<str>
+}
+
+priv struct DwsPrComment {
+    author: str
+    body: str
+    created_at: Option<str>
+    url: Option<str>
+}
+
+priv struct DwsPrDetails {
+    view: DwsPrView
+    base_branch: Option<str>
+    base_sha: Option<str>
+    head_sha: Option<str>
+    merge_state: str
+    checks: Vec<DwsPrCheck>
+    comments: Vec<DwsPrComment>
+    checks_truncated: bool
+    comments_truncated: bool
+    ci_failed: bool
+    ci_passed: bool
+    merge_ready: bool
+    remote_sha: Option<str>
+    default_branch: Option<str>
+    live_provider: bool
+}
+
+priv fn dws_normalize_pr_state(raw: str) -> str {
+    let low = host_ascii_lower(raw.trim())
+    if low == "open" || low == "opened" { return "open" }
+    if low == "draft" { return "draft" }
+    if low == "merged" { return "merged" }
+    if low == "closed" { return "closed" }
+    "open"
+}
+
+priv fn dws_is_safe_http_url(url: str) -> bool {
+    if url.is_empty() || url.len() > 4096u64 { return false }
+    if !host_starts_with(url, "https://") && !host_starts_with(url, "http://") { return false }
+    let off: u64 = if host_starts_with(url, "https://") { 8u64 } else { 7u64 }
+    let slash = host_str_find_byte(url, '/', off) ?? url.len()
+    for i in off..slash {
+        if url.byte(i) == '@' || url.byte(i) <= 0x20u8 { return false }
+    }
+    true
+}
+
+priv fn dws_is_oid_hex(s: str) -> bool {
+    if s.len() != 40u64 && s.len() != 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn dws_is_sha_like_ref(s: str) -> bool {
+    if host_eq_ci(s, "HEAD") { return true }
+    if s.len() < 7u64 || s.len() > 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+/// Pins badge/details lookups to remote `host/owner/repo` without credentials (`reviewRepo` parity).
+pub fn domain_workspace_review_repo(remote_url: str) -> Option<str> {
+    let s = remote_url.trim()
+    if s.is_empty() { return .None }
+    let clean = if host_ends_with(s, ".git") && s.len() > 4u64 {
+        host_str_slice(s, 0, s.len() - 4u64)
+    } else {
+        s.clone()
+    }
+    if host_str_contains_byte(clean, '?') || host_str_contains_byte(clean, '#') {
+        return .None
+    }
+    if host_starts_with(clean, "https://") || host_starts_with(clean, "http://") || host_starts_with(clean, "ssh://") {
+        let off: u64 = if host_starts_with(clean, "https://") { 8u64 } else if host_starts_with(clean, "http://") { 7u64 } else { 6u64 }
+        let rest = host_str_slice(clean, off, clean.len())
+        let .Some(sp) = host_str_find_byte(rest, '/', 0) else { return .None }
+        let host_part = host_str_slice(rest, 0, sp)
+        if host_str_contains_byte(host_part, '@') {
+            if host_starts_with(clean, "ssh://") {
+                if host_str_find_byte(host_part, '@', 0) is .Some(atp) {
+                    host_part = host_str_slice(host_part, atp + 1, host_part.len())
+                }
+            } else {
+                return .None
+            }
+        }
+        let path = host_trim_trailing_slash(host_str_slice(rest, sp, rest.len()))
+        if path.len() < 4u64 || host_str_find_byte(path, '/', 1).is_none() { return .None }
+        return .Some("$host_part$path")
+    }
+    // SCP-style `git@host:owner/repo`
+    if host_str_find_byte(clean, '@', 0) is .Some(atp) {
+        if host_str_find_byte(clean, ':', atp + 1) is .Some(cp) {
+            let host = host_str_slice(clean, atp + 1, cp)
+            let path = host_trim_trailing_slash(host_str_slice(clean, cp + 1, clean.len()))
+            if !host.is_empty() && !path.is_empty() && host_str_find_byte(path, '/', 0).is_some() {
+                return .Some("$host/$path")
+            }
+        }
+    }
+    .None
+}
+
+pub fn domain_workspace_detect_pr_provider(remote_url: str) -> str {
+    let low = host_ascii_lower(remote_url.trim())
+    if dws_contains_substr(low, "gitlab") { "gitlab" } else { "github" }
+}
+
+priv fn dws_extract_repo_from_remote(remote_url: str) -> Option<str> {
+    let .Some(full) = domain_workspace_review_repo(remote_url) else { return .None }
+    match host_str_find_byte(full, '/', 0) {
+        .Some(sp) if sp + 1 < full.len() => .Some(host_str_slice(full, sp + 1, full.len())),
+        _ => .None,
+    }
+}
+
+priv fn dws_parse_pr_number_from_url(url: str) -> Option<i64> {
+    let marker = if dws_contains_substr(url, "/-/merge_requests/") { "/-/merge_requests/" } else { "/pull/" }
+    let .Some(mp) = dws_find_substr(url, marker, 0) else { return .None }
+    let rest = host_str_slice(url, mp + marker.len(), url.len())
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' {
+            end = i
+            break
+        }
+    }
+    if end == 0u64 { return .None }
+    dws_parse_i64(host_str_slice(rest, 0, end))
+}
+
+priv fn dws_parse_review_link(raw: str) -> Option<(str, str, i64, bool, str)> {
+    if raw.len() > 4096u64 { return .None }
+    let s = host_ascii_lower(raw.trim())
+    let cut_q = host_str_find_byte(s, '?', 0) ?? s.len()
+    let cut_h = host_str_find_byte(s, '#', 0) ?? s.len()
+    let cut = if cut_q < cut_h { cut_q } else { cut_h }
+    let clean = host_trim_trailing_slash(host_str_slice(s, 0, cut))
+    if !dws_is_safe_http_url(clean) || !host_starts_with(clean, "https://") { return .None }
+    let lab = dws_contains_substr(clean, "/-/merge_requests/")
+    let marker = if lab { "/-/merge_requests/" } else { "/pull/" }
+    let .Some(mp) = dws_find_substr(clean, marker, 8u64) else { return .None }
+    let host_repo = host_str_slice(clean, 8u64, mp)
+    let .Some(sp) = host_str_find_byte(host_repo, '/', 0) else { return .None }
+    let host = host_str_slice(host_repo, 0, sp)
+    if (lab && host == "github.com") || (!lab && host == "gitlab.com") { return .None }
+    let num_s = host_str_slice(clean, mp + marker.len(), clean.len())
+    let .Some(num) = dws_parse_i64(num_s) else { return .None }
+    if num <= 0i64 { return .None }
+    .Some((host, host_repo.clone(), num, lab, "https://$host_repo$marker$num"))
+}
+
+priv fn dws_encode_pr_view_into(mut w: std.json.Writer, pr: DwsPrView) {
+    w.begin_object()
+    w.field_i64("number", pr.number)
+    w.field_str("url", pr.url)
+    w.field_str("state", pr.state)
+    if pr.title is .Some(t) && !t.is_empty() {
+        w.field_str("title", t)
+    }
+    w.end_object()
+}
+
+priv fn dws_is_safe_git_ref_arg(s: str) -> bool {
+    if s.is_empty() || s.byte(0) == '-' { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    true
+}
+
+priv fn dws_read_git_head_branch(path: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_git_run(path, ["symbolic-ref", "--short", "-q", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let b = r.stdout.into_str_lossy().trim()
+            if b.is_empty() { .None } else { .Some(b) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_read_git_head_sha(path: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_git_run(path, ["rev-parse", "--verify", "--quiet", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let h = r.stdout.into_str_lossy().trim()
+            if h.is_empty() { .None } else { .Some(h) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_read_git_remote_url(path: str, remote_name: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !dws_is_safe_git_ref_arg(remote_name) { return .None }
+    match try ws_git_run(path, ["remote", "get-url", "--", remote_name.clone()], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let u = r.stdout.into_str_lossy().trim()
+            if u.is_empty() { .None } else { .Some(u) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_read_worktree_digest(path: str) -> (str, bool) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_git_run(
+        path,
+        [
+            "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "status", "--porcelain=v2", "-z", "--branch", "--no-renames",
+            "--no-ahead-behind", "--ignore-submodules=none", "--untracked-files=all",
+        ],
+        5_000u64,
+    ) {
+        .Ok(r) if r.ok => {
+            let raw = r.stdout.view_of()
+            let i: u64 = 0
+            let changes_buf = std.bytes.Bytes.new()
+            let has_change = false
+            while i < raw.len() {
+                let end = i
+                while end < raw.len() && raw[end] != 0u8 { end += 1 }
+                if end > i && !(end - i >= 2 && raw[i] == '#' && raw[i + 1] == ' ') {
+                    has_change = true
+                    for k in i..end { changes_buf.push_byte(raw[k]) }
+                    changes_buf.push_byte(0u8)
+                }
+                i = end + 1
+            }
+            if !has_change { ("clean", false) } else { (host_sha256_hex(changes_buf.view_of()), true) }
+        },
+        _ => ("clean", false),
+    }
+}
+
+// ============================================================================
+// Live `gh`/`glab` CLI Parsing (`hosted-review.ts` & `hosted-review-details.ts`)
+// ============================================================================
+
+priv fn dws_parse_check_state(val: str) -> Option<str> {
+    if val == "SUCCESS" || val == "success" { return .Some("passed") }
+    if val == "NEUTRAL" || val == "SKIPPED" || val == "skipped" { return .Some("skipped") }
+    if val == "FAILURE" || val == "ERROR" || val == "CANCELLED" || val == "TIMED_OUT"
+        || val == "ACTION_REQUIRED" || val == "STALE" || val == "STARTUP_FAILURE"
+        || val == "failed" || val == "canceled"
+    {
+        return .Some("failed")
+    }
+    if val == "PENDING" || val == "EXPECTED" || val == "QUEUED" || val == "REQUESTED"
+        || val == "WAITING" || val == "IN_PROGRESS" || val == "created" || val == "preparing"
+        || val == "waiting_for_resource" || val == "pending" || val == "running"
+        || val == "scheduled" || val == "manual"
+    {
+        return .Some("pending")
+    }
+    .None
+}
+
+priv fn dws_parse_merge_state(doc: std.json.Cursor, lab: bool) -> str {
+    if lab {
+        let status = acp_json_opt_str(doc, "detailed_merge_status") ?? ""
+        let has_conflicts = acp_json_opt_bool(doc, "has_conflicts") ?? false
+        if has_conflicts || status == "conflict" { return "conflicting" }
+        if status == "mergeable" || (status.is_empty() && (acp_json_opt_str(doc, "merge_status") ?? "") == "can_be_merged") {
+            return "mergeable"
+        }
+        if status == "not_approved" || status == "ci_must_pass" || status == "need_rebase" || status == "discussions_not_resolved" {
+            return "blocked"
+        }
+        return "unknown"
+    }
+    let m_status = acp_json_opt_str(doc, "mergeStateStatus") ?? ""
+    let mergeable = acp_json_opt_str(doc, "mergeable") ?? ""
+    if mergeable == "CONFLICTING" || m_status == "DIRTY" { return "conflicting" }
+    if m_status == "BLOCKED" || m_status == "BEHIND" || m_status == "DRAFT" { return "blocked" }
+    if m_status == "CLEAN" || (m_status.is_empty() && mergeable == "MERGEABLE") { return "mergeable" }
+    "unknown"
+}
+
+priv fn dws_parse_pr_row_into(
+    row: std.json.Cursor,
+    lab: bool,
+    expected_branch: Option<str>,
+    include_closed: bool,
+    repo_fallback: str,
+    mut open_best: Option<DwsPrView>,
+    mut past_best: Option<DwsPrView>,
+) {
+    if acp_json_kind_or_null(row) != .Object { return }
+    let num = if lab { acp_json_opt_i64(row, "iid") ?? 0i64 } else { acp_json_opt_i64(row, "number") ?? 0i64 }
+    let url = if lab { acp_json_opt_str(row, "web_url") ?? "" } else { acp_json_opt_str(row, "url") ?? "" }
+    if num <= 0i64 || !dws_is_safe_http_url(url) { return }
+    if expected_branch is .Some(eb) && !eb.is_empty() {
+        let src = if lab { acp_json_opt_str(row, "source_branch") } else { acp_json_opt_str(row, "headRefName") }
+        if src is .Some(sb) && sb != eb { return }
+        if !lab && acp_json_opt_bool(row, "isCrossRepository") == .Some(true) { return }
+        if lab {
+            if acp_json_opt_i64(row, "source_project_id") is .Some(spid) && acp_json_opt_i64(row, "target_project_id") is .Some(tpid) {
+                if spid != tpid { return }
+            }
+        }
+    }
+    let raw_st = host_ascii_lower(acp_json_opt_str(row, "state") ?? "")
+    let title_opt: Option<str> = match acp_json_opt_str(row, "title") {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim()),
+        _ => .None,
+    }
+    if raw_st == "open" || (lab && raw_st == "opened") {
+        let is_draft = if lab {
+            (acp_json_opt_bool(row, "draft") ?? false) || (acp_json_opt_bool(row, "work_in_progress") ?? false)
+        } else {
+            acp_json_opt_bool(row, "isDraft") ?? false
+        }
+        let st = if is_draft { "draft" } else { "open" }
+        let replace = match open_best { .Some(prev) => num > prev.number, .None => true }
+        if replace {
+            open_best = .Some(DwsPrView { number: num, url, state: st, title: title_opt, repo: repo_fallback.clone() })
+        }
+    } else if raw_st == "merged" || (raw_st == "closed" && include_closed) {
+        let replace = match past_best { .Some(prev) => num > prev.number, .None => true }
+        if replace {
+            past_best = .Some(DwsPrView { number: num, url, state: raw_st, title: title_opt, repo: repo_fallback.clone() })
+        }
+    }
+}
+
+priv fn dws_parse_pr_rows_json(
+    raw: str,
+    lab: bool,
+    expected_branch: Option<str>,
+    include_closed: bool,
+    repo_fallback: str,
+) -> Option<DwsPrView> {
+    let rb = host_str_bytes(if raw.is_empty() { "[]" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    }
+    let kind = acp_json_kind_or_null(doc)
+    let open_best: Option<DwsPrView> = .None
+    let past_best: Option<DwsPrView> = .None
+
+    if kind == .Object {
+        dws_parse_pr_row_into(doc, lab, expected_branch, include_closed, repo_fallback, mut open_best, mut past_best)
+    } else if kind == .Array {
+        let iter = doc
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            dws_parse_pr_row_into(el, lab, expected_branch, include_closed, repo_fallback, mut open_best, mut past_best)
+        }
+    }
+    match open_best {
+        .Some(v) => .Some(v),
+        .None => past_best,
+    }
+}
+
+priv fn dws_parse_pr_details_json(
+    raw: str,
+    lab: bool,
+    view: DwsPrView,
+) -> Option<DwsPrDetails> {
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let base_branch = if lab { acp_json_opt_str(doc, "target_branch") } else { acp_json_opt_str(doc, "baseRefName") }
+    let head_sha = if lab {
+        match acp_json_opt_field(doc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "head_sha"), .None => acp_json_opt_str(doc, "sha") }
+    } else {
+        acp_json_opt_str(doc, "headRefOid")
+    }
+    let base_sha: Option<str> = if lab {
+        match acp_json_opt_field(doc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "base_sha"), .None => .None }
+    } else {
+        acp_json_opt_str(doc, "baseRefOid")
+    }
+    let merge_state = dws_parse_merge_state(doc, lab)
+
+    let checks: Vec<DwsPrCheck> = []
+    let checks_trunc = false
+    let ci_failed = false
+    let all_passed = true
+    if !lab {
+        if acp_json_opt_field(doc, "statusCheckRollup") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+            let iter = arr
+            let idx: u64 = 0
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if idx >= 100u64 { checks_trunc = true; break }
+                idx += 1
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let nm = (acp_json_opt_str(el, "name") ?? (acp_json_opt_str(el, "context") ?? "")).trim()
+                if nm.is_empty() { continue }
+                let st_raw = acp_json_opt_str(el, "state") ?? (acp_json_opt_str(el, "conclusion") ?? (acp_json_opt_str(el, "status") ?? ""))
+                let .Some(st) = dws_parse_check_state(st_raw) else { continue }
+                if st == "failed" { ci_failed = true }
+                if st != "passed" { all_passed = false }
+                let raw_u: Option<str> = match acp_json_opt_str(el, "detailsUrl") {
+                    .Some(v) => .Some(v),
+                    .None => acp_json_opt_str(el, "targetUrl"),
+                }
+                let u_opt: Option<str> = match raw_u {
+                    .Some(u) if dws_is_safe_http_url(u) => .Some(u),
+                    _ => .None,
+                }
+                let comp_at: Option<str> = match acp_json_opt_str(el, "completedAt") {
+                    .Some(v) => .Some(v),
+                    .None => acp_json_opt_str(el, "createdAt"),
+                }
+                checks.push(DwsPrCheck {
+                    name: if nm.len() > 512u64 { host_str_slice(nm, 0, 512u64) } else { nm },
+                    state: st,
+                    url: u_opt,
+                    started_at: acp_json_opt_str(el, "startedAt"),
+                    completed_at: comp_at,
+                })
+            }
+        }
+    } else if acp_json_opt_field(doc, "head_pipeline") is .Some(hp) && acp_json_kind_or_null(hp) == .Object {
+        if acp_json_opt_str(hp, "status") is .Some(st_raw) {
+            if dws_parse_check_state(st_raw) is .Some(st) {
+                if st == "failed" { ci_failed = true }
+                if st != "passed" { all_passed = false }
+                let u_opt: Option<str> = match acp_json_opt_str(hp, "web_url") {
+                    .Some(u) if dws_is_safe_http_url(u) => .Some(u),
+                    _ => .None,
+                }
+                checks.push(DwsPrCheck {
+                    name: "GitLab CI",
+                    state: st,
+                    url: u_opt,
+                    started_at: acp_json_opt_str(hp, "started_at"),
+                    completed_at: acp_json_opt_str(hp, "finished_at"),
+                })
+            }
+        }
+    }
+
+    let comments: Vec<DwsPrComment> = []
+    let comments_trunc = false
+    let c_key = if lab { "notes" } else { "comments" }
+    dws_collect_pr_comments(doc, c_key, mut comments, mut comments_trunc)
+    if !lab { dws_collect_pr_comments(doc, "reviews", mut comments, mut comments_trunc) }
+
+    let ci_passed = view.state == "open" && !checks_trunc && !checks.is_empty() && all_passed && !ci_failed
+    let review_ok = (acp_json_opt_str(doc, "reviewDecision") ?? "") == "APPROVED"
+    let merge_ready = ci_passed && merge_state == "mergeable" && review_ok
+
+    .Some(DwsPrDetails {
+        view: view.clone(),
+        base_branch,
+        base_sha,
+        head_sha: head_sha.clone(),
+        merge_state,
+        checks,
+        comments,
+        checks_truncated: checks_trunc,
+        comments_truncated: comments_trunc,
+        ci_failed,
+        ci_passed,
+        merge_ready,
+        remote_sha: head_sha,
+        default_branch: .None,
+        live_provider: true,
+    })
+}
+
+priv fn dws_collect_pr_comments(
+    doc: std.json.Cursor,
+    field_name: str,
+    mut comments: Vec<DwsPrComment>,
+    mut comments_trunc: bool,
+) {
+    if acp_json_opt_field(doc, field_name) is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_kind_or_null(el) != .Object { continue }
+            if acp_json_opt_bool(el, "system") == .Some(true) { continue }
+            let body = (acp_json_opt_str(el, "body") ?? "").trim()
+            if body.is_empty() { continue }
+            if comments.len() >= 30u64 { comments_trunc = true; break }
+            let clipped = if body.len() > 2000u64 {
+                comments_trunc = true
+                "${host_str_slice(body, 0, dws_utf8_floor_str(body, 0, 1999u64))}…"
+            } else { body }
+            let author = match acp_json_opt_field(el, "author") {
+                .Some(af) => acp_json_opt_str(af, "login") ?? (acp_json_opt_str(af, "username") ?? ""),
+                .None => "",
+            }
+            let u_opt: Option<str> = match acp_json_opt_str(el, "url") {
+                .Some(u) if dws_is_safe_http_url(u) => .Some(u),
+                _ => .None,
+            }
+            let created_opt: Option<str> = match acp_json_opt_str(el, "createdAt") {
+                .Some(v) => .Some(v),
+                .None => match acp_json_opt_str(el, "submittedAt") {
+                    .Some(v) => .Some(v),
+                    .None => acp_json_opt_str(el, "created_at"),
+                },
+            }
+            comments.push(DwsPrComment {
+                author: if author.len() > 128u64 { host_str_slice(author, 0, 128u64) } else { author },
+                body: clipped,
+                created_at: created_opt,
+                url: u_opt,
+            })
+        }
+    }
+}
+
+priv fn dws_canonical_key_for_where(db: SqliteDb, where: DomainWorkspaceWhere) -> Option<str> needs { SqliteFfi } {
+    match dws_validate_git_project_checkout(db, where.project_id, where.directory_id) {
+        .Ok((_, ck)) => ck,
+        .Err(_) => .None,
+    }
+}
+
+priv struct DwsPrLookupTarget {
+    root: str
+    repo_host_path: str
+    provider: str
+    branch: str
+    include_closed: bool
+}
+
+priv fn dws_live_cli_lookup_pr(
+    t: DwsPrLookupTarget,
+) -> Option<DwsPrView> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let repo_short = match host_str_find_byte(t.repo_host_path, '/', 0) {
+        .Some(sp) => host_str_slice(t.repo_host_path, sp + 1, t.repo_host_path.len()),
+        .None => t.repo_host_path.clone(),
+    }
+    if t.provider == "gitlab" {
+        let args: Vec<str> = [
+            "mr", "list", "--source-branch=${t.branch}", "--all", "--per-page", "5",
+            "-F", "json", "--repo", "https://${t.repo_host_path}",
+        ]
+        return match try ws_cmd_run("glab", .Some(t.root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+            .Ok(r) if r.ok => dws_parse_pr_rows_json(r.stdout.into_str_lossy(), true, .Some(t.branch.clone()), t.include_closed, repo_short),
+            _ => .None,
+        }
+    }
+    let args: Vec<str> = [
+        "pr", "list", "--head=${t.branch}", "--state", "all", "--limit", "5",
+        "--json", "number,url,state,isDraft,title,isCrossRepository,headRefName",
+        "--repo", t.repo_host_path.clone(),
+    ]
+    match try ws_cmd_run("gh", .Some(t.root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+        .Ok(r) if r.ok => {
+            let raw = r.stdout.into_str_lossy()
+            let hit = dws_parse_pr_rows_json(raw, false, .Some(t.branch.clone()), t.include_closed, repo_short)
+            if hit is .Some(pr) {
+                // PM 002: Verify GitHub rename/transfer redirect canonical repo URL when candidate URL differs from remote.
+                let expected_pfx = "https://${host_ascii_lower(t.repo_host_path)}/pull/"
+                if !host_starts_with(host_ascii_lower(pr.url), expected_pfx) {
+                    if (try ws_cmd_run("gh", .Some(t.root.clone()), ["repo", "view", t.repo_host_path.clone(), "--json", "url"], [], DWS_PR_CLI_TIMEOUT_MS, 16_384u64)) is .Ok(rv) && rv.ok {
+                        let rvb = host_str_bytes(rv.stdout.into_str_lossy())
+                        let rvc = std.json.Cursor.new(rvb.view_of())
+                        if host_json_parse_object(mut rvc) is .Ok(rvd) {
+                            if acp_json_opt_str(rvd, "url") is .Some(canon_repo_url) {
+                                let norm_c = host_ascii_lower(host_trim_trailing_slash(canon_repo_url))
+                                if !host_starts_with(host_ascii_lower(pr.url), "$norm_c/pull/") {
+                                    return .None
+                                }
+                            }
+                        }
+                    }
+                }
+                return .Some(pr)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_live_cli_view_pr_details(
+    root: str,
+    repo_host_path: str,
+    provider: str,
+    pr: DwsPrView,
+) -> Option<DwsPrDetails> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if provider == "gitlab" {
+        let args: Vec<str> = [
+            "mr", "view", "${pr.number}", "--comments", "-F", "json", "--repo", "https://$repo_host_path",
+        ]
+        return match try ws_cmd_run("glab", .Some(root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+            .Ok(r) if r.ok => dws_parse_pr_details_json(r.stdout.into_str_lossy(), true, pr),
+            _ => .None,
+        }
+    }
+    let args: Vec<str> = [
+        "pr", "view", "${pr.number}", "--repo", repo_host_path.clone(),
+        "--json", "number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews",
+    ]
+    match try ws_cmd_run("gh", .Some(root.clone()), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64) {
+        .Ok(r) if r.ok => dws_parse_pr_details_json(r.stdout.into_str_lossy(), false, pr),
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Offline DB Fallback Lookups (`open_pull_request` / `task_pull_request`)
+// ============================================================================
+
+priv fn dws_lookup_open_pr_by_url(
+    db: SqliteDb,
+    url: str,
+) -> Option<DwsPrView> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT number, url, state, title, repo FROM open_pull_request WHERE lower(url) = lower(?1) LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, url)?
+    match s.step()? {
+        .Row => .Some(DwsPrView {
+            number: s.column_i64(0),
+            url: s.column_text(1)?,
+            state: dws_normalize_pr_state(s.column_text(2)?),
+            title: s.column_text_opt(3)?,
+            repo: s.column_text(4)?,
+        }),
+        .Done => .None,
+    }
+}
+
+priv fn dws_lookup_pr_for_workspace(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    repo_opt: Option<str>,
+) -> Option<DwsPrView> needs { SqliteFfi } fails { ServerError } {
+    if where.owner_kind == "task" {
+        let ls = db.prepare("SELECT url FROM task_pull_request WHERE task_id = ?1 ORDER BY id DESC LIMIT 1;")?
+        defer ls.finalize_quiet()
+        ls.bind_text(1, where.owner_id)?
+        if ls.step()? is .Row {
+            let linked = ls.column_text(0)?
+            if dws_lookup_open_pr_by_url(db, linked)? is .Some(found) {
+                return .Some(found)
+            }
+            if dws_parse_pr_number_from_url(linked) is .Some(num) {
+                return .Some(DwsPrView {
+                    number: num,
+                    url: linked,
+                    state: "open",
+                    title: .None,
+                    repo: match repo_opt { .Some(r) => r.clone(), .None => "" },
+                })
+            }
+        }
+    }
+    if repo_opt is .Some(repo) && !repo.is_empty() {
+        let rs = db.prepare(
+            "SELECT number, url, state, title, repo FROM open_pull_request
+             WHERE lower(repo) = lower(?1) AND upper(state) = 'OPEN'
+             ORDER BY checked_at DESC LIMIT 1;",
+        )?
+        defer rs.finalize_quiet()
+        rs.bind_text(1, repo)?
+        if rs.step()? is .Row {
+            return .Some(DwsPrView {
+                number: rs.column_i64(0),
+                url: rs.column_text(1)?,
+                state: dws_normalize_pr_state(rs.column_text(2)?),
+                title: rs.column_text_opt(3)?,
+                repo: rs.column_text(4)?,
+            })
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// PR TTL Cache (`_domain_workspace_pr_cache`, 60s hit / 15s miss / 64 max)
+// ============================================================================
+
+priv fn dws_pr_cache_get(db: SqliteDb, key: str, now_ms: i64) -> Option<str> needs { SqliteFfi } {
+    if !dws_has_temp_table(db, "_domain_workspace_pr_cache") { return .None }
+    match try {
+        let s = db.prepare("SELECT result_json FROM _domain_workspace_pr_cache WHERE cache_key = ?1 AND expires_at > ?2 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, key)?
+        s.bind_i64(2, now_ms)?
+        match s.step()? {
+            .Row => s.column_text_opt(0)?,
+            .Done => Option<str>.None,
+        }
+    } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dws_pr_cache_put(db: SqliteDb, key: str, result_json: str, has_pr: bool, now_ms: i64) needs { SqliteFfi } {
+    let ttl = if has_pr { DWS_PR_CACHE_TTL_MS } else { DWS_PR_CACHE_EMPTY_TTL_MS }
+    match try {
+        dws_ensure_temp_tables(db)?
+        let s = db.prepare(
+            "INSERT INTO _domain_workspace_pr_cache (cache_key, result_json, expires_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_key) DO UPDATE SET result_json = excluded.result_json, expires_at = excluded.expires_at;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, key)?
+        s.bind_text(2, result_json)?
+        s.bind_i64(3, now_ms + ttl)?
+        let _ = s.step()?
+        let trim = db.prepare(
+            "DELETE FROM _domain_workspace_pr_cache WHERE cache_key NOT IN (
+                SELECT cache_key FROM _domain_workspace_pr_cache ORDER BY expires_at DESC LIMIT ?1
+             );",
+        )?
+        defer trim.finalize_quiet()
+        trim.bind_i64(1, DWS_PR_CACHE_MAX)?
+        let _ = trim.step()?
+        ()
+    } {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+// ============================================================================
+// `taskWorkspace.pullRequest` & `taskWorkspace.pullRequestDetails` & `pullRequestDiff`
+// ============================================================================
+
+priv fn dws_handle_pull_request(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let branch_opt = acp_json_opt_str(doc, "branch")
+    let linked_url_opt = acp_json_opt_str(doc, "linkedUrl")
+    let refresh = acp_json_opt_bool(doc, "refresh") ?? false
+
+    if linked_url_opt is .Some(linked_url) {
+        if branch_opt.is_some() || where.owner_kind != "task" {
+            return .Err { message: "Expected a saved link for this task.", problem_code: .Some("bad_args") }
+        }
+        let saved_ok: Result<bool, ServerError> = try {
+            let s = db.prepare("SELECT 1 FROM task_pull_request WHERE task_id = ?1 AND url = ?2 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, where.owner_id)?
+            s.bind_text(2, linked_url)?
+            .Ok(s.step()? is .Row)
+        } catch { err => .Err(err) }
+        match saved_ok {
+            .Ok(true) => (),
+            .Ok(false) => return .Err { message: "Expected a saved link for this task.", problem_code: .Some("bad_args") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+
+    let cache_key = "${where.machine_id}\x00${where.path}\x00${branch_opt ?? ""}\x00${linked_url_opt ?? ""}"
+    if !refresh {
+        if dws_pr_cache_get(db, cache_key, now_ms) is .Some(cached_json) {
+            return .Ok { result_json: cached_json, events: [] }
+        }
+    }
+
+    if !where.local {
+        let pw = std.json.Writer.with_capacity(256)
+        pw.begin_object()
+        pw.field_str("root", where.path)
+        pw.field_str("scope", where.scope)
+        if where.remote_name is .Some(rn) && !rn.is_empty() { pw.field_str("remoteName", rn) }
+        if dws_canonical_key_for_where(db, where) is .Some(ck) && !ck.is_empty() { pw.field_str("canonicalKey", ck) }
+        if branch_opt is .Some(b) && !b.trim().is_empty() { pw.field_str("branch", b.trim()) }
+        if linked_url_opt is .Some(lu) { pw.field_str("linkedUrl", lu) }
+        pw.end_object()
+        let out_json = match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.pullRequest", pw.finish(), 15_000u64, .Some("workspace.pullRequest")) {
+            .Ok((raw, _)) => raw,
+            .Err(_) => "{\"pullRequest\":null}",
+        }
+        dws_pr_cache_put(db, cache_key, out_json, !dws_contains_substr(out_json, "\"pullRequest\":null"), now_ms)
+        return .Ok { result_json: out_json, events: [] }
+    }
+
+    if linked_url_opt is .Some(linked_url) {
+        let pr_opt: Option<DwsPrView> = .None
+        if dws_parse_review_link(linked_url) is .Some((host, hrepo, num, lab, canon_url)) {
+            if host == "github.com" || host == "gitlab.com" {
+                let cmd = if lab { "glab" } else { "gh" }
+                let args: Vec<str> = if lab {
+                    ["mr", "view", "$num", "-F", "json", "--repo", "https://$hrepo"]
+                } else {
+                    ["pr", "view", "$num", "--repo", hrepo.clone(), "--json", "number,url,state,isDraft,title"]
+                }
+                if (try ws_cmd_run(cmd, .Some(where.path), args, [], DWS_PR_CLI_TIMEOUT_MS, 262_144u64)) is .Ok(r) && r.ok {
+                    if dws_parse_pr_rows_json(r.stdout.into_str_lossy(), lab, .None, true, "") is .Some(live_pr) {
+                        if live_pr.number == num && host_ascii_lower(live_pr.url) == canon_url {
+                            pr_opt = .Some(live_pr)
+                        }
+                    }
+                }
+            }
+        }
+        if pr_opt.is_none() {
+            pr_opt = match try dws_lookup_open_pr_by_url(db, linked_url) {
+                .Ok(.Some(p)) => .Some(p),
+                .Ok(.None) => match dws_parse_pr_number_from_url(linked_url) {
+                    .Some(num) => .Some(DwsPrView { number: num, url: linked_url, state: "open", title: .None, repo: "" }),
+                    .None => .None,
+                },
+                .Err(_) => .None,
+            }
+        }
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        match pr_opt {
+            .Some(pr) => { w.key("pullRequest"); dws_encode_pr_view_into(mut w, pr) },
+            .None => w.field_null("pullRequest"),
+        }
+        w.end_object()
+        let out_json = w.finish()
+        dws_pr_cache_put(db, cache_key, out_json, pr_opt.is_some(), now_ms)
+        return .Ok { result_json: out_json, events: [] }
+    }
+
+    if !where.is_git {
+        return .Ok { result_json: "{\"pullRequest\":null}", events: [] }
+    }
+    let remote_name = where.remote_name ?? "origin"
+    let remote_url_opt = dws_read_git_remote_url(where.path, remote_name)
+    let repo_short_opt: Option<str> = match remote_url_opt { .Some(u) => dws_extract_repo_from_remote(u), .None => .None }
+    let target_branch_opt: Option<str> = match branch_opt {
+        .Some(b) if !b.trim().is_empty() => .Some(b.trim()),
+        _ => dws_read_git_head_branch(where.path),
+    }
+
+    let pr_opt: Option<DwsPrView> = .None
+    if remote_url_opt is .Some(rurl) && target_branch_opt is .Some(tb) {
+        if tb != "main" && tb != "master" && ws_is_valid_branch_ref(tb) {
+            if domain_workspace_review_repo(rurl) is .Some(hrepo) {
+                pr_opt = dws_live_cli_lookup_pr(DwsPrLookupTarget {
+                    root: where.path.clone(),
+                    repo_host_path: hrepo,
+                    provider: domain_workspace_detect_pr_provider(rurl),
+                    branch: tb,
+                    include_closed: false,
+                })
+            }
+        }
+    }
+    if pr_opt.is_none() {
+        pr_opt = match try dws_lookup_pr_for_workspace(db, where, repo_short_opt) {
+            .Ok(p) => p,
+            .Err(_) => .None,
+        }
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    match pr_opt {
+        .Some(pr) => { w.key("pullRequest"); dws_encode_pr_view_into(mut w, pr) },
+        .None => w.field_null("pullRequest"),
+    }
+    w.end_object()
+    let out_json = w.finish()
+    dws_pr_cache_put(db, cache_key, out_json, pr_opt.is_some(), now_ms)
+    .Ok { result_json: out_json, events: [] }
+}
+
+priv struct DwsPrDetailsReplyCtx {
+    head_sha: str
+    wt_digest: str
+    remote_name: str
+    repo_str: str
+    default_branch: str
+}
+
+priv fn dws_encode_pr_details_reply(
+    det: DwsPrDetails,
+    ctx: DwsPrDetailsReplyCtx,
+) -> str {
+    let head_sha = ctx.head_sha
+    let wt_digest = ctx.wt_digest
+    let remote_name = ctx.remote_name
+    let repo_str = ctx.repo_str
+    let default_branch = ctx.default_branch
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("details")
+    w.begin_object()
+    w.field_i64("number", det.view.number)
+    w.field_str("url", det.view.url)
+    w.field_str("state", det.view.state)
+    if det.view.title is .Some(t) && !t.is_empty() { w.field_str("title", t) }
+    w.field_str("baseBranch", det.base_branch ?? default_branch)
+    if det.base_sha is .Some(bs) && !bs.is_empty() { w.field_str("baseSha", bs) }
+    let eff_head = det.head_sha ?? head_sha
+    if !eff_head.is_empty() { w.field_str("headSha", eff_head) }
+    w.field_str("mergeState", det.merge_state)
+    w.key("checks")
+    w.begin_array()
+    for i in 0..det.checks.len() {
+        let c = det.checks[i]
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.field_str("state", c.state)
+        if c.url is .Some(u) { w.field_str("url", u) }
+        if c.started_at is .Some(sa) { w.field_str("startedAt", sa) }
+        if c.completed_at is .Some(ca) { w.field_str("completedAt", ca) }
+        w.end_object()
+    }
+    w.end_array()
+    if det.checks_truncated { w.field_bool("checksTruncated", true) }
+    w.key("comments")
+    w.begin_array()
+    for i in 0..det.comments.len() {
+        let cm = det.comments[i]
+        w.begin_object()
+        w.field_str("author", cm.author)
+        w.field_str("body", cm.body)
+        if cm.created_at is .Some(ca) { w.field_str("createdAt", ca) }
+        if cm.url is .Some(u) { w.field_str("url", u) }
+        w.end_object()
+    }
+    w.end_array()
+    if det.comments_truncated { w.field_bool("commentsTruncated", true) }
+    w.end_object()
+
+    if !head_sha.is_empty() {
+        w.key("delivery")
+        w.begin_object()
+        w.field_str("worktree", wt_digest)
+        w.field_str("repo", repo_str)
+        w.field_str("remoteName", remote_name)
+        w.field_str("headSha", head_sha)
+        host_json_write_opt_str(mut w, "remoteSha", det.remote_sha)
+        w.field_str("defaultBranch", det.default_branch ?? default_branch)
+        w.field_bool("mergeReady", det.merge_ready && wt_digest == "clean" && det.remote_sha == .Some(head_sha.clone()))
+        w.field_bool("ciFailed", det.ci_failed)
+        w.field_bool("ciPassed", det.ci_passed)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dws_handle_pull_request_details(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let branch = (acp_json_opt_str(doc, "branch") ?? "").trim()
+    if !dws_is_safe_git_ref_arg(branch) {
+        return .Err { message: "taskWorkspace.pullRequestDetails requires a valid branch", problem_code: .Some("bad_args") }
+    }
+    if !where.local {
+        let pw = std.json.Writer.with_capacity(256)
+        pw.begin_object()
+        pw.field_str("root", where.path)
+        pw.field_str("scope", where.scope)
+        pw.field_str("branch", branch)
+        if where.remote_name is .Some(rn) && !rn.is_empty() { pw.field_str("remoteName", rn) }
+        if dws_canonical_key_for_where(db, where) is .Some(ck) && !ck.is_empty() { pw.field_str("canonicalKey", ck) }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.pullRequestDetails", pw.finish(), 15_000u64, .Some("workspace.pullRequestDetails")) {
+            .Ok((raw, _)) => .Ok { result_json: raw, events: [] },
+            .Err(_) => .Ok { result_json: "{\"details\":null,\"error\":\"unavailable\"}", events: [] },
+        }
+    }
+    if !where.is_git {
+        return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] }
+    }
+    match dws_read_git_head_branch(where.path) {
+        .Some(cb) if cb == branch => (),
+        _ => return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] },
+    }
+
+    let remote_name = where.remote_name ?? "origin"
+    let remote_url_opt = dws_read_git_remote_url(where.path, remote_name)
+    let repo_short_opt: Option<str> = match remote_url_opt { .Some(u) => dws_extract_repo_from_remote(u), .None => .None }
+    let det_opt: Option<DwsPrDetails> = .None
+
+    if remote_url_opt is .Some(rurl) {
+        if domain_workspace_review_repo(rurl) is .Some(hrepo) {
+            let prov = domain_workspace_detect_pr_provider(rurl)
+            if dws_live_cli_lookup_pr(DwsPrLookupTarget {
+                root: where.path.clone(),
+                repo_host_path: hrepo.clone(),
+                provider: prov.clone(),
+                branch: branch.clone(),
+                include_closed: true,
+            }) is .Some(live_pr) {
+                det_opt = dws_live_cli_view_pr_details(where.path, hrepo, prov, live_pr)
+            }
+        }
+    }
+    // Re-check branch AFTER live provider call (PM 020)!
+    match dws_read_git_head_branch(where.path) {
+        .Some(cb) if cb == branch => (),
+        _ => return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] },
+    }
+
+    if det_opt.is_none() {
+        if (try dws_lookup_pr_for_workspace(db, where, repo_short_opt)) is .Ok(.Some(db_pr)) {
+            det_opt = .Some(DwsPrDetails {
+                view: db_pr,
+                base_branch: .None,
+                base_sha: .None,
+                head_sha: .None,
+                merge_state: "unknown",
+                checks: [],
+                comments: [],
+                checks_truncated: false,
+                comments_truncated: false,
+                ci_failed: false,
+                ci_passed: false,
+                merge_ready: false,
+                remote_sha: .None,
+                default_branch: .None,
+                live_provider: false,
+            })
+        }
+    }
+    let .Some(det) = det_opt else {
+        return .Ok { result_json: "{\"details\":null,\"error\":\"unavailable\"}", events: [] }
+    }
+    let head_sha = dws_read_git_head_sha(where.path) ?? ""
+    let (wt_digest, _) = dws_read_worktree_digest(where.path)
+    let default_branch = where.default_branch ?? (where.base ?? "main")
+    let repo_str = if !det.view.repo.is_empty() { det.view.repo.clone() } else { repo_short_opt ?? "" }
+    .Ok {
+        result_json: dws_encode_pr_details_reply(det, DwsPrDetailsReplyCtx {
+            head_sha,
+            wt_digest,
+            remote_name: remote_name.clone(),
+            repo_str,
+            default_branch,
+        }),
+        events: [],
+    }
+}
+
+/// M-087: `pullRequestDiff` facade — reads a linked PR/MR's patch files via `gh api` / `glab api`
+/// (local) or `workspace.pullRequestDiff` RPC (SSH), enforcing `task_pull_request` linkage!
+pub fn domain_workspace_pull_request_diff(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    task_id: str,
+    url: str,
+    directory_id_opt: Option<str>,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if task_id.is_empty() || url.is_empty() {
+        return .Ok { result_json: "{\"error\":\"unlinked\"}", events: [] }
+    }
+    let linked = match try {
+        let s = db.prepare("SELECT 1 FROM task_pull_request WHERE task_id = ?1 AND url = ?2 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.bind_text(2, url)?
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !linked {
+        return .Ok { result_json: "{\"error\":\"unlinked\"}", events: [] }
+    }
+    let aw = std.json.Writer.with_capacity(96)
+    aw.begin_object()
+    aw.field_str("taskId", task_id)
+    if directory_id_opt is .Some(d) && !d.is_empty() { aw.field_str("directoryId", d) }
+    aw.end_object()
+    let ab = host_str_bytes(aw.finish())
+    let ac = std.json.Cursor.new(ab.view_of())
+    let doc = match host_json_parse_object(mut ac) {
+        .Ok(d) => d,
+        .Err(_) => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if !where.local {
+        let pw = std.json.Writer.with_capacity(192)
+        pw.begin_object()
+        pw.field_str("root", where.path)
+        pw.field_str("url", url)
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.pullRequestDiff", pw.finish(), 60_000u64, .Some("workspace.pullRequestDiff")) {
+            .Ok((raw, _)) => .Ok { result_json: raw, events: [] },
+            .Err(_) => .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
+        }
+    }
+    let .Some((host, hrepo, num, lab, canon_url)) = dws_parse_review_link(url) else {
+        return .Ok { result_json: "{\"error\":\"unsupported\"}", events: [] }
+    }
+    if canon_url != host_ascii_lower(url) || (lab && host != "gitlab.com") || (!lab && host != "github.com") {
+        return .Ok { result_json: "{\"error\":\"unsupported\"}", events: [] }
+    }
+    let proj = host_str_slice(hrepo, host.len() + 1u64, hrepo.len())
+    let cmd = if lab { "glab" } else { "gh" }
+    let endpoint = if lab { "projects/$proj/merge_requests/$num" } else { "repos/$proj/pulls/$num" }
+    let meta_raw = match try ws_cmd_run(cmd, .Some(where.path.clone()), ["api", "--hostname", host.clone(), endpoint.clone()], [], 10_000u64, 2_097_152u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
+    }
+    let mb = host_str_bytes(meta_raw)
+    let mc = std.json.Cursor.new(mb.view_of())
+    let mdoc = match host_json_parse_object(mut mc) {
+        .Ok(d) => d,
+        .Err(_) => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
+    }
+    let head_sha = if lab {
+        match acp_json_opt_field(mdoc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "head_sha") ?? "", .None => "" }
+    } else {
+        match acp_json_opt_field(mdoc, "head") { .Some(h) => acp_json_opt_str(h, "sha") ?? "", .None => "" }
+    }
+    let base_sha = if lab {
+        match acp_json_opt_field(mdoc, "diff_refs") { .Some(dr) => acp_json_opt_str(dr, "base_sha") ?? "", .None => "" }
+    } else {
+        match acp_json_opt_field(mdoc, "base") { .Some(b) => acp_json_opt_str(b, "sha") ?? "", .None => "" }
+    }
+    if !dws_is_oid_hex(head_sha) || !dws_is_oid_hex(base_sha) {
+        return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] }
+    }
+    let files_ep = if lab { "$endpoint/diffs?per_page=100" } else { "$endpoint/files?per_page=100" }
+    let files_raw = match try ws_cmd_run(cmd, .Some(where.path), ["api", "--hostname", host, files_ep], [], 10_000u64, 4_194_304u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Ok { result_json: "{\"error\":\"unavailable\"}", events: [] },
+    }
+    let fb = host_str_bytes(files_raw)
+    let fc = std.json.Cursor.new(fb.view_of())
+    let diffs_json = std.bytes.Bytes.with_capacity(512)
+    diffs_json.push_byte('[')
+    let count: u64 = 0
+    if (try fc.next_doc()) is .Ok(.Some(farr)) && acp_json_kind_or_null(farr) == .Array {
+        let iter = farr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_kind_or_null(el) != .Object { continue }
+            let path = if lab { acp_json_opt_str(el, "new_path") ?? "" } else { acp_json_opt_str(el, "filename") ?? "" }
+            if !domain_workspace_valid_rel_path(path) { continue }
+            let patch = if lab { acp_json_opt_str(el, "diff") ?? "" } else { acp_json_opt_str(el, "patch") ?? "" }
+            let dv = dws_parse_unified_diff(path, "diff --git a/$path b/$path\n--- a/$path\n+++ b/$path\n$patch") ?? DwsDiffView {
+                path: path.clone(), from: .None, change: "modified", binary: false, truncated: patch.trim().is_empty(), hunks: [], plus: 0, minus: 0,
+            }
+            if count > 0 { diffs_json.push_byte(',') }
+            diffs_json.push_str(dws_encode_diff_view(dv))
+            count += 1
+        }
+    }
+    diffs_json.push_byte(']')
+    let out = std.bytes.Bytes.with_capacity(256 + diffs_json.len())
+    out.push_str("{\"url\":")
+    out.push_str(std.json.encode<str>(url))
+    out.push_str(",\"headSha\":")
+    out.push_str(std.json.encode<str>(head_sha))
+    out.push_str(",\"baseSha\":")
+    out.push_str(std.json.encode<str>(base_sha))
+    out.push_str(",\"diffs\":")
+    out.push_bytes(diffs_json.view_of())
+    out.push_str(",\"truncated\":false}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+

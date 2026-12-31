@@ -1,5 +1,4 @@
 import { isRecord } from "@yuki/json";
-import type { ControlOutcome, GoalSetOptions, Session } from "@botiverse/oar";
 import {
   ErrorCode,
   errorMessage,
@@ -10,8 +9,13 @@ import {
   type ReplyOf,
   type ToldOutcome,
 } from "@yuki/remote-protocol";
-import { isValidProfileId, nativeUsage } from "@yuki/runtimes";
-import type { Client, Entry } from "./daemon-state";
+import {
+  isValidProfileId,
+  nativeUsage,
+  type ControlOutcome,
+  type GoalSetOptions,
+} from "@yuki/runtimes";
+import type { Client, DaemonSession, Entry } from "./daemon-state";
 import type { McpBridges } from "./mcp-bridges";
 import { badRequest, Refused, remoteError } from "./errors";
 import { rpcGroup, text, type Handling, type Transport } from "./rpc";
@@ -78,7 +82,7 @@ const goalOptions = (raw: unknown): GoalSetOptions => {
 
 function isAnswer(
   raw: unknown,
-): raw is Parameters<NonNullable<Session["answerQuestion"]>>[1] {
+): raw is Parameters<NonNullable<DaemonSession["answerQuestion"]>>[1] {
   if (!isRecord(raw)) {
     return false;
   }

@@ -1,0 +1,1596 @@
+namespace yuki_server
+
+// ============================================================================
+// Standalone Blood Host Core Product CRUD (85-migration yuki.sqlite parity)
+// Migrations & read-only verification live in `host_db_migrations.blood`.
+// Session turn commits & `execution_dispatch` ledger live in `host_db_dispatch.blood`.
+// ============================================================================
+
+/// Live counts across core product tables exposed by `/api/n7/status`.
+pub struct HostProductCounts {
+    pub schema_migrations: i64
+    pub agents: i64
+    pub projects: i64
+    pub conversations: i64
+    pub sessions: i64
+    pub session_entries: i64
+    pub usage_rows: i64
+    pub usage_turns: i64
+    pub latest_migration_id: str
+    pub latest_migration_checksum: str
+    pub migrations_digest: str
+}
+
+/// Reads live product table counts and migration metadata from an open product SQLite DB.
+pub fn host_read_product_counts(db: SqliteDb) -> HostProductCounts needs { SqliteFfi } fails { ServerError } {
+    let schema_migrations = db.query_i64("SELECT COUNT(*) FROM schema_migration;")?
+    let agents = db.query_i64("SELECT COUNT(*) FROM agent WHERE deleted_at IS NULL;")?
+    let projects = db.query_i64("SELECT COUNT(*) FROM project WHERE deleted_at IS NULL;")?
+    let conversations = db.query_i64("SELECT COUNT(*) FROM conversation WHERE deleted_at IS NULL;")?
+    let sessions = db.query_i64("SELECT COUNT(*) FROM session;")?
+    let session_entries = db.query_i64("SELECT COUNT(*) FROM session_entry;")?
+    let usage_rows = db.query_i64("SELECT COUNT(*) FROM usage;")?
+    let usage_turns = db.query_i64("SELECT COUNT(*) FROM usage_turn;")?
+    let rows = host_read_applied_rows_rw(db)?
+    let latest_id = if rows.len() > 0 { rows[rows.len() - 1].id.clone() } else { "" }
+    let latest_sum = if rows.len() > 0 { rows[rows.len() - 1].checksum.clone() } else { "" }
+    let digest = host_compute_migrations_digest(rows)
+    HostProductCounts {
+        schema_migrations,
+        agents,
+        projects,
+        conversations,
+        sessions,
+        session_entries,
+        usage_rows,
+        usage_turns,
+        latest_migration_id: latest_id,
+        latest_migration_checksum: latest_sum,
+        migrations_digest: digest,
+    }
+}
+
+/// Parameters for creating a `project` + `conversation` pair atomically.
+pub struct HostProjectSeed {
+    pub project_id: str
+    pub project_name: str
+    pub conversation_id: str
+    pub conversation_name: str
+    pub at: i64
+}
+
+/// Inserts a real `project` (git mode) and `conversation` row atomically with exact Node Host schema compatibility.
+pub fn host_create_project_conversation(
+    db: SqliteDb,
+    seed: HostProjectSeed,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        {
+            let ps = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at) VALUES (?1, 'git', NULL, ?2, 'project', ?3, ?4);",
+            )?
+            defer ps.finalize_quiet()
+            ps.bind_text(1, seed.project_id)?
+            ps.bind_text(2, seed.project_name)?
+            ps.bind_i64(3, seed.at)?
+            ps.bind_i64(4, seed.at)?
+            let _ = ps.step()?
+        }
+        {
+            let cs = db.prepare(
+                "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES (?1, ?2, 'group', ?3, 'project', ?4, ?5);",
+            )?
+            defer cs.finalize_quiet()
+            cs.bind_text(1, seed.conversation_id)?
+            cs.bind_text(2, seed.project_id)?
+            cs.bind_text(3, seed.conversation_name)?
+            cs.bind_i64(4, seed.at)?
+            cs.bind_i64(5, seed.at)?
+            let _ = cs.step()?
+        }
+    }?
+}
+
+/// Persisted `agent` row.
+pub struct HostAgentRow {
+    pub id: str
+    pub name: str
+    pub instructions: str
+    pub persona: str
+    pub runtime: str
+    pub model: Option<str>
+    pub thinking_level: Option<str>
+    pub system_role: Option<str>
+    pub avatar_seed: Option<str>
+    pub profile_id: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Persisted `project` row.
+pub struct HostProjectRow {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub description: str
+    pub archived: bool
+    pub share_reports: bool
+    pub rust_acceleration: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Persisted `conversation` row.
+pub struct HostConversationRow {
+    pub id: str
+    pub project_id: str
+    pub name: str
+    pub goal: str
+    pub decided: str
+    pub steward_id: Option<str>
+    pub model_override: Option<str>
+    pub archived: bool
+    pub archived_at: Option<i64>
+    pub scope: str
+    pub last_seq: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Persisted `session` row.
+pub struct HostSessionRow {
+    pub id: str
+    pub retired: bool
+    pub agent_id: str
+    pub conversation_id: Option<str>
+    pub project_id: Option<str>
+    pub task_id: Option<str>
+    pub runtime: str
+    pub native_id: Option<str>
+    pub cwd: str
+    pub model: Option<str>
+    pub purpose: str
+    pub last_seq: i64
+    pub remote_seq: Option<i64>
+    pub usage_seq: Option<i64>
+    pub charged_usage: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Persisted `task` row.
+pub struct HostTaskRow {
+    pub number: i64
+    pub id: str
+    pub title: str
+    pub description: str
+    pub status: str
+    pub project_id: Option<str>
+    pub assignee_agent: Option<str>
+    pub parent_id: Option<str>
+    pub pinned: bool
+    pub archived_at: Option<i64>
+    pub model_override: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Ensures at least one default Blood agent row exists and returns its `id`.
+pub fn host_db_ensure_default_agent(
+    db: SqliteDb,
+    agent_id: str,
+    name: str,
+    runtime: str,
+    at: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    if host_sql_query_opt_text_1(
+        db,
+        "SELECT id FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+        agent_id,
+    )? is .Some(id) {
+        return id
+    }
+    let ins = db.prepare(
+        "INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO NOTHING;",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, agent_id)?
+    ins.bind_text(2, name)?
+    ins.bind_text(3, runtime)?
+    ins.bind_i64(4, at)?
+    ins.bind_i64(5, at)?
+    let _ = ins.step()?
+    agent_id.clone()
+}
+
+/// Lists active (non-deleted) agents.
+pub fn host_db_list_agents(db: SqliteDb) -> Vec<HostAgentRow> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<HostAgentRow> = []
+    let stmt = db.prepare(
+        "SELECT id, name, instructions, persona, runtime, model, thinking_level, system_role, avatar_seed, profile_id, created_at, updated_at
+         FROM agent WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        out.push(host_db_read_agent_row(stmt)?)
+    }
+    out
+}
+
+/// Reads a single `session` row by `session_id`.
+pub fn host_db_get_session(
+    db: SqliteDb,
+    session_id: str,
+) -> Option<HostSessionRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, last_seq, remote_seq, usage_seq, charged_usage, created_at, updated_at, retired FROM session WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(HostSessionRow {
+            id: stmt.column_text(0)?,
+            agent_id: stmt.column_text(1)?,
+            conversation_id: stmt.column_text_opt(2)?,
+            project_id: stmt.column_text_opt(3)?,
+            task_id: stmt.column_text_opt(4)?,
+            runtime: stmt.column_text(5)?,
+            native_id: stmt.column_text_opt(6)?,
+            cwd: stmt.column_text(7)?,
+            model: stmt.column_text_opt(8)?,
+            purpose: stmt.column_text(9)?,
+            last_seq: stmt.column_i64(10),
+            remote_seq: stmt.column_i64_opt(11)?,
+            usage_seq: stmt.column_i64_opt(12)?,
+            charged_usage: stmt.column_text_opt(13)?,
+            created_at: stmt.column_i64(14),
+            updated_at: stmt.column_i64(15),
+            retired: stmt.column_bool(16),
+        }),
+    }
+}
+
+/// Named input parameters for `host_db_ensure_session`.
+pub struct HostEnsureSessionInput {
+    pub session_id: str
+    pub agent_id: Option<str>
+    pub conversation_id: Option<str>
+    pub project_id: Option<str>
+    pub task_id: Option<str>
+    pub runtime: str
+    pub cwd: str
+    pub model: str
+    pub purpose: str
+    pub at: i64
+}
+
+/// Creates a `session` row if it does not already exist and returns the authoritative row.
+pub fn host_db_ensure_session(
+    db: SqliteDb,
+    input: HostEnsureSessionInput,
+) -> HostSessionRow needs { SqliteFfi } fails { ServerError } {
+    if input.session_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty session id" }
+    }
+    if host_db_get_session(db, input.session_id)? is .Some(existing) {
+        if existing.retired || existing.purpose != input.purpose
+            || (existing.project_id ?? "") != (input.project_id ?? "")
+            || (existing.conversation_id ?? "") != (input.conversation_id ?? "")
+            || (existing.task_id ?? "") != (input.task_id ?? "")
+            || (input.agent_id is .Some(agent) && agent != existing.agent_id) {
+            fail ServerError.InvalidArg { detail: "session '${input.session_id}' owner mismatch" }
+        }
+        return existing
+    }
+    let agent_id = input.agent_id ?? "agent-blood-default"
+    let _ = host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", input.runtime, input.at)?
+    {
+        let stmt = db.prepare(
+            "INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, input.session_id)?
+        stmt.bind_text(2, agent_id)?
+        stmt.bind_opt_text(3, host_db_nonempty_opt(input.conversation_id))?
+        stmt.bind_opt_text(4, host_db_nonempty_opt(input.project_id))?
+        stmt.bind_opt_text(5, host_db_nonempty_opt(input.task_id))?
+        stmt.bind_text(6, input.runtime)?
+        stmt.bind_text(7, input.cwd)?
+        stmt.bind_opt_text(8, if input.model.is_empty() { .None } else { .Some(input.model.clone()) })?
+        stmt.bind_text(9, input.purpose)?
+        stmt.bind_i64(10, input.at)?
+        stmt.bind_i64(11, input.at)?
+        let _ = stmt.step()?
+    }
+    match host_db_get_session(db, input.session_id)? {
+        .Some(row) => row,
+        .None => fail ServerError.Assertion { detail: "session '${input.session_id}' missing immediately after insert" },
+    }
+}
+
+/// Updates `session.native_id` and `updated_at` once the ACP driver opens or loads the session.
+pub fn host_db_update_session_native_id(
+    db: SqliteDb,
+    session_id: str,
+    native_id: str,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE session SET native_id = ?1, updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END WHERE id = ?3;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, native_id)?
+    stmt.bind_i64(2, at)?
+    stmt.bind_text(3, session_id)?
+    let _ = stmt.step()?
+}
+
+/// Reads a single `task` row by `id`.
+pub fn host_db_get_task(
+    db: SqliteDb,
+    task_id: str,
+) -> Option<HostTaskRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT number, id, title, description, status, project_id, assignee_agent, parent_id, pinned, archived_at, model_override, created_at, updated_at
+         FROM task WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_task_row(stmt)?),
+    }
+}
+
+// ============================================================================
+// Scalar Settings, Task Dependencies & Schedule CRUD
+// ============================================================================
+
+/// Persisted key/value entry from the `setting` table (migration 0001).
+pub struct HostSettingRow {
+    pub key: str
+    pub value: str
+    pub updated_at: i64
+}
+
+/// Persisted task dependency edge from `task_dependency` (migration 0002).
+pub struct HostTaskDepRow {
+    pub task_id: str
+    pub depends_on_id: str
+    pub require_done: bool
+}
+
+/// Persisted schedule row from `schedule` (migrations 0054 / 0071).
+pub struct HostScheduleRow {
+    pub id: str
+    pub name: str
+    pub prompt: str
+    pub project_id: str
+    pub directory_id: str
+    pub machine_id: str
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub model: Option<str>
+    pub cron: str
+    pub timezone: str
+    pub max_runs: Option<i64>
+    pub status: str
+    pub next_run_at: Option<i64>
+    pub last_run_at: Option<i64>
+    pub paused_at: Option<i64>
+    pub last_error: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Persisted schedule execution row from `schedule_run` (migration 0054).
+pub struct HostScheduleRunRow {
+    pub id: str
+    pub schedule_id: str
+    pub trigger: str
+    pub scheduled_for: i64
+    pub started_at: i64
+    pub finished_at: Option<i64>
+    pub status: str
+    pub conversation_id: Option<str>
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub cwd: Option<str>
+    pub output: Option<str>
+    pub error: Option<str>
+}
+
+/// Named parameters for inserting a real `schedule_run` row.
+pub struct HostCreateScheduleRunInput {
+    pub run_id: str
+    pub schedule_id: str
+    pub trigger: str
+    pub scheduled_for: i64
+    pub agent_id: Option<str>
+    pub runtime_id: Option<str>
+    pub cwd: Option<str>
+    pub at: i64
+}
+
+/// Reads a single key from the `setting` table.
+pub fn host_db_get_setting(
+    db: SqliteDb,
+    key: str,
+) -> Option<HostSettingRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT key, value, updated_at FROM setting WHERE key = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(HostSettingRow {
+            key: stmt.column_text(0)?,
+            value: stmt.column_text(1)?,
+            updated_at: stmt.column_i64(2),
+        }),
+    }
+}
+
+/// Upserts a `(key, value, updated_at)` row in the `setting` table.
+pub fn host_db_set_setting(
+    db: SqliteDb,
+    key: str,
+    value: str,
+    at: i64,
+) -> HostSettingRow needs { SqliteFfi } fails { ServerError } {
+    if key.is_empty() {
+        fail ServerError.InvalidArg { detail: "setting key must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    stmt.bind_text(2, value)?
+    stmt.bind_i64(3, at)?
+    let _ = stmt.step()?
+    HostSettingRow { key: key.clone(), value: value.clone(), updated_at: at }
+}
+
+/// Deletes a single key from the `setting` table and returns whether a row was removed.
+pub fn host_db_delete_setting(db: SqliteDb, key: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exec_1_text(db, "DELETE FROM setting WHERE key = ?1;", key)?
+    db.query_i64("SELECT changes();")? > 0
+}
+
+/// Inserts or updates a `task_dependency` edge in `yuki.sqlite`.
+pub fn host_db_add_task_dependency(
+    db: SqliteDb,
+    task_id: str,
+    depends_on_id: str,
+    require_done: bool,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if task_id.is_empty() || depends_on_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "taskId and dependsOnId must be non-empty" }
+    }
+    if task_id == depends_on_id {
+        fail ServerError.InvalidArg { detail: "task cannot depend on itself" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(task_id, depends_on_id) DO UPDATE SET require_done = excluded.require_done;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    stmt.bind_text(2, depends_on_id)?
+    stmt.bind_bool(3, require_done)?
+    stmt.bind_i64(4, at)?
+    let _ = stmt.step()?
+}
+
+/// Lists all rows from `task_dependency`.
+pub fn host_db_list_task_dependencies(db: SqliteDb) -> Vec<HostTaskDepRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT task_id, depends_on_id, require_done FROM task_dependency ORDER BY task_id ASC, depends_on_id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<HostTaskDepRow> = []
+    while stmt.step()? is .Row {
+        out.push(HostTaskDepRow {
+            task_id: stmt.column_text(0)?,
+            depends_on_id: stmt.column_text(1)?,
+            require_done: stmt.column_bool(2),
+        })
+    }
+    out
+}
+
+priv fn host_db_read_schedule_row(stmt: SqliteStmt) -> HostScheduleRow needs { SqliteFfi } fails { ServerError } {
+    HostScheduleRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        prompt: stmt.column_text(2)?,
+        project_id: stmt.column_text(3)?,
+        directory_id: stmt.column_text(4)?,
+        machine_id: stmt.column_text(5)?,
+        agent_id: stmt.column_text_opt(6)?,
+        runtime_id: stmt.column_text_opt(7)?,
+        model: stmt.column_text_opt(8)?,
+        cron: stmt.column_text(9)?,
+        timezone: stmt.column_text(10)?,
+        max_runs: stmt.column_i64_opt(11)?,
+        status: stmt.column_text(12)?,
+        next_run_at: stmt.column_i64_opt(13)?,
+        last_run_at: stmt.column_i64_opt(14)?,
+        paused_at: stmt.column_i64_opt(15)?,
+        last_error: stmt.column_text_opt(16)?,
+        created_at: stmt.column_i64(17),
+        updated_at: stmt.column_i64(18),
+    }
+}
+
+priv fn host_db_read_schedule_run_row(stmt: SqliteStmt) -> HostScheduleRunRow needs { SqliteFfi } fails { ServerError } {
+    HostScheduleRunRow {
+        id: stmt.column_text(0)?,
+        schedule_id: stmt.column_text(1)?,
+        trigger: stmt.column_text(2)?,
+        scheduled_for: stmt.column_i64(3),
+        started_at: stmt.column_i64(4),
+        finished_at: stmt.column_i64_opt(5)?,
+        status: stmt.column_text(6)?,
+        conversation_id: stmt.column_text_opt(7)?,
+        agent_id: stmt.column_text_opt(8)?,
+        runtime_id: stmt.column_text_opt(9)?,
+        cwd: stmt.column_text_opt(10)?,
+        output: stmt.column_text_opt(11)?,
+        error: stmt.column_text_opt(12)?,
+    }
+}
+
+/// Reads a single `schedule` row by `id`.
+pub fn host_db_get_schedule(
+    db: SqliteDb,
+    schedule_id: str,
+) -> Option<HostScheduleRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, model,
+                cron, timezone, max_runs, status, next_run_at, last_run_at, paused_at, last_error,
+                created_at, updated_at
+         FROM schedule WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_schedule_row(stmt)?),
+    }
+}
+
+/// Resolve a directory binding against the project and machine, never from the caller's label alone.
+pub fn host_db_schedule_directory(
+    db: SqliteDb, project: str, directory: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT d.path FROM project_directory p
+         JOIN directory d ON d.id=p.directory_id JOIN machine m ON m.id=d.machine_id
+         WHERE p.project_id=?1 AND d.id=?2 AND m.kind='primary';",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project)?
+    stmt.bind_text(2, directory)?
+    if stmt.step()? is .Row { .Some(stmt.column_text(0)?) } else { .None }
+}
+
+/// Reads a single `schedule_run` row by `run_id`.
+pub fn host_db_get_schedule_run(
+    db: SqliteDb,
+    run_id: str,
+) -> Option<HostScheduleRunRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                conversation_id, agent_id, runtime_id, cwd, output, error
+         FROM schedule_run WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, run_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_schedule_run_row(stmt)?),
+    }
+}
+
+/// Finds an existing `schedule_run` for `(schedule_id, scheduled_for)` (idempotency check).
+pub fn host_db_find_schedule_run_by_slot(
+    db: SqliteDb,
+    schedule_id: str,
+    scheduled_for: i64,
+) -> Option<HostScheduleRunRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                conversation_id, agent_id, runtime_id, cwd, output, error
+         FROM schedule_run WHERE schedule_id = ?1 AND scheduled_for = ?2 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    stmt.bind_i64(2, scheduled_for)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_schedule_run_row(stmt)?),
+    }
+}
+
+/// Returns `true` if `schedule_id` currently has an in-flight `'running'` row in `schedule_run`.
+pub fn host_db_has_running_schedule_run(
+    db: SqliteDb,
+    schedule_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exists_1(
+        db,
+        "SELECT 1 FROM schedule_run WHERE schedule_id = ?1 AND status = 'running' LIMIT 1;",
+        schedule_id,
+    )?
+}
+
+/// Counts completed `schedule_run` rows for `schedule_id`.
+pub fn host_db_count_completed_schedule_runs(
+    db: SqliteDb,
+    schedule_id: str,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    host_sql_query_opt_i64_1(
+        db,
+        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND trigger = 'schedule' AND status != 'running';",
+        schedule_id,
+    )? ?? 0i64
+}
+
+/// Lists all `schedule_run` rows for `schedule_id` newest first.
+pub fn host_db_list_schedule_runs(
+    db: SqliteDb,
+    schedule_id: str,
+) -> Vec<HostScheduleRunRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                conversation_id, agent_id, runtime_id, cwd, output, error
+         FROM schedule_run WHERE schedule_id = ?1 ORDER BY started_at DESC, id DESC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    let out: Vec<HostScheduleRunRow> = []
+    while stmt.step()? is .Row {
+        out.push(host_db_read_schedule_run_row(stmt)?)
+    }
+    out
+}
+
+/// Inserts a new `'running'` `schedule_run` row in `yuki.sqlite`.
+pub fn host_db_create_schedule_run(
+    db: SqliteDb,
+    inp: HostCreateScheduleRunInput,
+) -> HostScheduleRunRow needs { SqliteFfi } fails { ServerError } {
+    {
+        let stmt = db.prepare(
+            "INSERT INTO schedule_run (
+               id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, inp.run_id)?
+        stmt.bind_text(2, inp.schedule_id)?
+        stmt.bind_text(3, inp.trigger)?
+        stmt.bind_i64(4, inp.scheduled_for)?
+        stmt.bind_i64(5, inp.at)?
+        stmt.bind_opt_text(6, host_db_nonempty_opt(inp.agent_id))?
+        stmt.bind_opt_text(7, host_db_nonempty_opt(inp.runtime_id))?
+        stmt.bind_opt_text(8, host_db_nonempty_opt(inp.cwd))?
+        let _ = stmt.step()?
+    }
+    match host_db_get_schedule_run(db, inp.run_id)? {
+        .Some(row) => row,
+        .None => fail ServerError.Assertion { detail: "schedule_run '${inp.run_id}' missing after insert" },
+    }
+}
+
+/// Resolves the local primary machine ID via `machine.kind = 'primary'` (supporting both
+/// `"primary"` and Node-upgraded UUID primary machine IDs).
+pub fn host_db_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    host_sql_primary_machine_id(db)?
+}
+
+/// Returns `true` if `project_id` exists and is not deleted in `project`.
+pub fn host_db_project_exists(db: SqliteDb, project_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exists_1(db, "SELECT 1 FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", project_id)?
+}
+
+/// Persisted metadata row from `attachment` (migration 0014).
+pub struct HostAttachmentRow {
+    pub id: str
+    pub conversation_id: Option<str>
+    pub task_id: Option<str>
+    pub name: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+    pub sent: bool
+    pub created_at: i64
+}
+
+/// Named parameters for inserting a row into `attachment`.
+pub struct HostPutAttachmentInput {
+    pub id: str
+    pub conversation_id: Option<str>
+    pub task_id: Option<str>
+    pub name: str
+    pub content_type: str
+    pub size: i64
+    pub sha256: str
+    pub sent: bool
+    pub at: i64
+}
+
+/// Inserts a new `attachment` metadata row in `yuki.sqlite`.
+pub fn host_db_put_attachment(
+    db: SqliteDb,
+    inp: HostPutAttachmentInput,
+) -> HostAttachmentRow needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, inp.id)?
+    stmt.bind_opt_text(2, host_db_nonempty_opt(inp.conversation_id))?
+    stmt.bind_opt_text(3, host_db_nonempty_opt(inp.task_id))?
+    stmt.bind_text(4, inp.name)?
+    stmt.bind_text(5, inp.content_type)?
+    stmt.bind_i64(6, inp.size)?
+    stmt.bind_text(7, inp.sha256)?
+    stmt.bind_bool(8, inp.sent)?
+    stmt.bind_i64(9, inp.at)?
+    let _ = stmt.step()?
+    HostAttachmentRow {
+        id: inp.id.clone(),
+        conversation_id: match inp.conversation_id { .Some(v) => .Some(v.clone()), .None => .None },
+        task_id: match inp.task_id { .Some(v) => .Some(v.clone()), .None => .None },
+        name: inp.name.clone(),
+        content_type: inp.content_type.clone(),
+        size: inp.size,
+        sha256: inp.sha256.clone(),
+        sent: inp.sent,
+        created_at: inp.at,
+    }
+}
+
+/// Reads a single `attachment` metadata row by `id`.
+pub fn host_db_get_attachment(
+    db: SqliteDb,
+    id: str,
+) -> Option<HostAttachmentRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at
+         FROM attachment WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(HostAttachmentRow {
+            id: stmt.column_text(0)?,
+            conversation_id: stmt.column_text_opt(1)?,
+            task_id: stmt.column_text_opt(2)?,
+            name: stmt.column_text(3)?,
+            content_type: stmt.column_text(4)?,
+            size: stmt.column_i64(5),
+            sha256: stmt.column_text(6)?,
+            sent: stmt.column_bool(7),
+            created_at: stmt.column_i64(8),
+        }),
+    }
+}
+
+// ============================================================================
+// Client Lifecycle CRUD & Read Ops
+// ============================================================================
+
+priv fn host_db_read_agent_row(stmt: SqliteStmt) -> HostAgentRow needs { SqliteFfi } fails { ServerError } {
+    HostAgentRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        instructions: stmt.column_text(2)?,
+        persona: stmt.column_text(3)?,
+        runtime: stmt.column_text(4)?,
+        model: stmt.column_text_opt(5)?,
+        thinking_level: stmt.column_text_opt(6)?,
+        system_role: stmt.column_text_opt(7)?,
+        avatar_seed: stmt.column_text_opt(8)?,
+        profile_id: stmt.column_text_opt(9)?,
+        created_at: stmt.column_i64(10),
+        updated_at: stmt.column_i64(11),
+    }
+}
+
+priv fn host_db_read_project_row(stmt: SqliteStmt) -> HostProjectRow needs { SqliteFfi } fails { ServerError } {
+    HostProjectRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        kind: stmt.column_text(2)?,
+        description: stmt.column_text(3)?,
+        archived: stmt.column_bool(4),
+        share_reports: stmt.column_bool(5),
+        rust_acceleration: stmt.column_text(6)?,
+        created_at: stmt.column_i64(7),
+        updated_at: stmt.column_i64(8),
+    }
+}
+
+priv fn host_db_read_conversation_row(stmt: SqliteStmt) -> HostConversationRow needs { SqliteFfi } fails { ServerError } {
+    HostConversationRow {
+        id: stmt.column_text(0)?,
+        project_id: stmt.column_text(1)?,
+        name: stmt.column_text(2)?,
+        goal: stmt.column_text(3)?,
+        decided: stmt.column_text(4)?,
+        steward_id: stmt.column_text_opt(5)?,
+        model_override: stmt.column_text_opt(6)?,
+        archived: stmt.column_bool(7),
+        archived_at: stmt.column_i64_opt(8)?,
+        scope: stmt.column_text(9)?,
+        last_seq: stmt.column_i64(10),
+        created_at: stmt.column_i64(11),
+        updated_at: stmt.column_i64(12),
+    }
+}
+
+priv fn host_db_read_task_row(stmt: SqliteStmt) -> HostTaskRow needs { SqliteFfi } fails { ServerError } {
+    HostTaskRow {
+        number: stmt.column_i64(0),
+        id: stmt.column_text(1)?,
+        title: stmt.column_text(2)?,
+        description: stmt.column_text(3)?,
+        status: stmt.column_text(4)?,
+        project_id: stmt.column_text_opt(5)?,
+        assignee_agent: stmt.column_text_opt(6)?,
+        parent_id: stmt.column_text_opt(7)?,
+        pinned: stmt.column_bool(8),
+        archived_at: stmt.column_i64_opt(9)?,
+        model_override: stmt.column_text_opt(10)?,
+        created_at: stmt.column_i64(11),
+        updated_at: stmt.column_i64(12),
+    }
+}
+
+/// Reads a single active (non-deleted) `agent` row by `id`.
+pub fn host_db_get_agent(
+    db: SqliteDb,
+    agent_id: str,
+) -> Option<HostAgentRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, instructions, persona, runtime, model, thinking_level, system_role, avatar_seed, profile_id, created_at, updated_at
+         FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, agent_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_agent_row(stmt)?),
+    }
+}
+
+/// Checks case-insensitive name uniqueness among active agents excluding `exclude_id`.
+pub fn host_db_agent_name_taken(
+    db: SqliteDb,
+    name: str,
+    exclude_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT 1 FROM agent WHERE lower(name) = lower(?1) AND id <> ?2 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, name)?
+    stmt.bind_text(2, exclude_id)?
+    stmt.step()? is .Row
+}
+
+/// Reads the persisted default agent ID from `setting` (`chat.defaultAgent`), decoding JSON string or null.
+pub fn host_db_get_default_agent(db: SqliteDb) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, "chat.defaultAgent")? else { return .None }
+    let raw = row.value.trim()
+    if raw.is_empty() || raw == "null" {
+        return .None
+    }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(raw),
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    match try doc.as_str() {
+        .Ok(s) if !s.is_empty() => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Persists `chat.defaultAgent` in the `setting` table using exact Node Host JSON encoding.
+pub fn host_db_set_default_agent(
+    db: SqliteDb,
+    agent_id: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let encoded = match agent_id {
+        .Some(id) if !id.is_empty() => std.json.encode<str>(id),
+        _ => "null",
+    }
+    let _ = host_db_set_setting(db, "chat.defaultAgent", encoded, at)?
+}
+
+/// Reads a single non-deleted `project` row by `id`.
+pub fn host_db_get_project(
+    db: SqliteDb,
+    project_id: str,
+) -> Option<HostProjectRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, kind, description, archived, share_reports, rust_acceleration, created_at, updated_at
+         FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_project_row(stmt)?),
+    }
+}
+
+/// Named parameters for updating a `project` row.
+pub struct HostUpdateProjectInput {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub archived: bool
+    pub share_reports: bool
+    pub rust_acceleration: str
+    pub mark_reports_since: bool
+    pub at: i64
+}
+
+/// The standalone host cannot obtain the remote proof required by ADR-0013, even for paused plans.
+pub fn host_db_project_has_remote_schedule(db: SqliteDb, id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let primary_mid = host_db_primary_machine_id(db)?
+    let stmt = db.prepare("SELECT 1 FROM schedule WHERE project_id = ?1 AND machine_id NOT IN ('primary', ?2) LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    stmt.bind_text(2, primary_mid)?
+    stmt.step()? is .Row
+}
+
+/// Return only schedules changed by this transaction, preserving previous pauses and history.
+pub fn host_db_pause_project_schedules_tx(db: SqliteDb, id: str, at: i64) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let primary_mid = host_db_primary_machine_id(db)?
+    let stmt = db.prepare(
+        "UPDATE schedule SET status='paused', next_run_at=NULL, paused_at=?1, updated_at=?1
+         WHERE project_id=?2 AND machine_id IN ('primary', ?3) AND status='active' RETURNING id;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, at)?
+    stmt.bind_text(2, id)?
+    stmt.bind_text(3, primary_mid)?
+    let changed: Vec<str> = []
+    while stmt.step()? is .Row { changed.push(stmt.column_text(0)?) }
+    changed
+}
+
+/// Caller owns the project and schedule transaction.
+pub fn host_db_update_project_tx(
+    db: SqliteDb,
+    inp: HostUpdateProjectInput,
+) -> HostProjectRow needs { SqliteFfi } fails { ServerError } {
+    {
+        let stmt = db.prepare(
+            "UPDATE project
+             SET name = ?1, description = ?2, archived = ?3, share_reports = ?4,
+                 rust_acceleration = ?5, updated_at = ?6
+             WHERE id = ?7 AND deleted_at IS NULL;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, inp.name)?
+        stmt.bind_text(2, inp.description)?
+        stmt.bind_bool(3, inp.archived)?
+        stmt.bind_bool(4, inp.share_reports)?
+        stmt.bind_text(5, inp.rust_acceleration)?
+        stmt.bind_i64(6, inp.at)?
+        stmt.bind_text(7, inp.id)?
+        let _ = stmt.step()?
+    }
+    if inp.mark_reports_since {
+        let _ = host_db_set_setting(db, "reports.since.${inp.id}", "${inp.at}", inp.at)?
+    }
+    match host_db_get_project(db, inp.id)? {
+        .Some(row) => row,
+        .None => fail ServerError.InvalidArg { detail: "project '${inp.id}' not found" },
+    }
+}
+
+/// A paused plan may still have a running prompt.
+pub fn host_db_project_has_active_work(
+    db: SqliteDb,
+    project_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_run r JOIN task t ON t.id = r.task_id
+         WHERE t.project_id = ?1 AND r.status IN ('queued','starting','running') LIMIT 1;",
+        project_id,
+    )? {
+        return true
+    }
+    host_sql_exists_1(
+        db,
+        "SELECT 1 FROM schedule_run r JOIN schedule s ON s.id = r.schedule_id
+         WHERE s.project_id = ?1 AND r.status = 'running' LIMIT 1;",
+        project_id,
+    )?
+}
+
+/// Soft-deletes projects and safely cascades soft-deletion to their conversations and retires their sessions.
+pub fn host_db_soft_delete_projects_tx(
+    db: SqliteDb,
+    ids: Vec<str>,
+    at: i64,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let deleted: Vec<str> = []
+    for i in 0..ids.len() {
+        let pid = ids[i]
+        {
+            let up = db.prepare(
+                "UPDATE project SET deleted_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
+            )?
+            defer up.finalize_quiet()
+            up.bind_i64(1, at)?
+            up.bind_text(2, pid)?
+            let _ = up.step()?
+        }
+        if db.query_i64("SELECT changes();")? > 0 {
+            {
+                let uc = db.prepare(
+                    "UPDATE conversation SET deleted_at = ?1, archived = 1, archived_at = COALESCE(archived_at, ?1), updated_at = ?1
+                     WHERE project_id = ?2 AND deleted_at IS NULL;",
+                )?
+                defer uc.finalize_quiet()
+                uc.bind_i64(1, at)?
+                uc.bind_text(2, pid)?
+                let _ = uc.step()?
+            }
+            {
+                let us = db.prepare(
+                    "UPDATE session SET retired = 1, updated_at = ?1 WHERE project_id = ?2 AND retired = 0;",
+                )?
+                defer us.finalize_quiet()
+                us.bind_i64(1, at)?
+                us.bind_text(2, pid)?
+                let _ = us.step()?
+            }
+            deleted.push(pid.clone())
+        }
+    }
+    deleted
+}
+
+/// Reads a single non-deleted `conversation` row by `id`.
+pub fn host_db_get_conversation(
+    db: SqliteDb,
+    conversation_id: str,
+) -> Option<HostConversationRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, project_id, name, goal, decided, steward_id, model_override, archived, archived_at, scope, last_seq, created_at, updated_at
+         FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, conversation_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_conversation_row(stmt)?),
+    }
+}
+
+/// Named parameters for updating a `task` row.
+pub struct HostUpdateTaskInput {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub status: str
+    pub project_id: Option<str>
+    pub assignee_agent: Option<str>
+    pub pinned: bool
+    pub archived_at: Option<i64>
+    pub model_override: Option<str>
+    pub at: i64
+}
+
+/// Updates a `task` row and returns the updated record.
+pub fn host_db_update_task(
+    db: SqliteDb,
+    inp: HostUpdateTaskInput,
+) -> HostTaskRow needs { SqliteFfi } fails { ServerError } {
+    {
+        let stmt = db.prepare(
+            "UPDATE task
+             SET title = ?1, description = ?2, status = ?3, project_id = ?4, assignee_agent = ?5,
+                 pinned = ?6, archived_at = ?7, archived_by = CASE WHEN ?7 IS NULL THEN NULL ELSE COALESCE(archived_by, 'user') END,
+                 model_override = ?8, updated_at = ?9
+             WHERE id = ?10;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, inp.title)?
+        stmt.bind_text(2, inp.description)?
+        stmt.bind_text(3, inp.status)?
+        stmt.bind_opt_text(4, host_db_nonempty_opt(inp.project_id))?
+        stmt.bind_opt_text(5, host_db_nonempty_opt(inp.assignee_agent))?
+        stmt.bind_bool(6, inp.pinned)?
+        stmt.bind_opt_i64(7, inp.archived_at)?
+        stmt.bind_opt_text(8, host_db_nonempty_opt(inp.model_override))?
+        stmt.bind_i64(9, inp.at)?
+        stmt.bind_text(10, inp.id)?
+        let _ = stmt.step()?
+    }
+    match host_db_get_task(db, inp.id)? {
+        .Some(row) => row,
+        .None => fail ServerError.InvalidArg { detail: "task '${inp.id}' not found" },
+    }
+}
+
+/// Hard-deletes a `task` row (cascading `task_run`, `task_dependency`, `task_activity`, `session` per schema FKs).
+pub fn host_db_delete_task(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exec_1_text(db, "DELETE FROM task WHERE id = ?1;", task_id)?
+    db.query_i64("SELECT changes();")? > 0
+}
+
+/// Follow parent links through finished tasks, but only cancel unfinished descendants.
+/// UNION also bounds traversal if a legacy database contains a parent cycle.
+pub fn host_db_task_cancel_ids(db: SqliteDb, task_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "WITH RECURSIVE tree(id) AS (
+            SELECT id FROM task WHERE id = ?1 AND status <> 'cancelled'
+            UNION
+            SELECT child.id FROM task child JOIN tree ON child.parent_id = tree.id
+         )
+         SELECT t.id FROM tree JOIN task t ON tree.id = t.id
+         WHERE t.id <> ?1 AND t.status NOT IN ('done', 'cancelled');",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let ids: Vec<str> = [task_id.clone()]
+    while stmt.step()? is .Row {
+        ids.push(stmt.column_text(0)?)
+    }
+    ids
+}
+
+/// Caller holds the cancellation transaction for the entire confirmed tree.
+pub fn host_db_cancel_task(
+    db: SqliteDb,
+    task_id: str,
+    reason: str,
+    at: i64,
+    update: Option<HostUpdateTaskInput>,
+) -> (HostTaskRow, i64) needs { SqliteFfi } fails { ServerError } {
+    let row = if update is .Some(inp) {
+        host_db_update_task(db, inp)?
+    } else {
+        {
+            let tu = db.prepare("UPDATE task SET status = 'cancelled', updated_at = ?1 WHERE id = ?2;")?
+            defer tu.finalize_quiet()
+            tu.bind_i64(1, at)?
+            tu.bind_text(2, task_id)?
+            let _ = tu.step()?
+        }
+        match host_db_get_task(db, task_id)? {
+            .Some(r) => r,
+            .None => fail ServerError.InvalidArg { detail: "task '$task_id' not found" },
+        }
+    }
+    let ru = db.prepare(
+        "UPDATE task_run
+         SET status = 'interrupted', error = COALESCE(error, ?1),
+             finished_at = COALESCE(finished_at, ?2), last_event_at = ?2, reported = 1
+         WHERE task_id = ?3 AND status IN ('queued', 'starting', 'running');",
+    )?
+    defer ru.finalize_quiet()
+    ru.bind_text(1, reason)?
+    ru.bind_i64(2, at)?
+    ru.bind_text(3, task_id)?
+    let _ = ru.step()?
+    (row, db.query_i64("SELECT changes();")?)
+}
+
+/// Lightweight node metadata for full-graph cycle detection via `task_graph_check_edge`.
+pub struct HostTaskGraphNode {
+    pub id: str
+    pub parent_id: Option<str>
+    pub runs_with_children: bool
+}
+
+/// Lists ALL tasks (including archived) for exact dependency/parent cycle verification.
+pub fn host_db_list_task_graph_nodes(db: SqliteDb) -> Vec<HostTaskGraphNode> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT id, parent_id, runs_with_children FROM task ORDER BY number ASC;")?
+    defer stmt.finalize_quiet()
+    let out: Vec<HostTaskGraphNode> = []
+    while stmt.step()? is .Row {
+        out.push(HostTaskGraphNode {
+            id: stmt.column_text(0)?,
+            parent_id: stmt.column_text_opt(1)?,
+            runs_with_children: stmt.column_bool(2),
+        })
+    }
+    out
+}
+
+/// Atomic cycle-checked dependency edge insertion outcome.
+@derive(Copy, Eq)
+pub enum HostDepAddOutcome {
+    Added
+    TaskNotFound
+    DepNotFound
+    SelfDep
+    Cycle
+    Hierarchy
+    Invalid
+}
+
+/// Validates and inserts a `task_dependency` edge atomically inside a single `BEGIN IMMEDIATE` transaction.
+pub fn host_db_add_task_dependency_checked(
+    db: SqliteDb,
+    task_id: str,
+    depends_on_id: str,
+    require_done: bool,
+    at: i64,
+) -> HostDepAddOutcome needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let nodes = host_db_list_task_graph_nodes(db)?
+        let idx_by_id: Map<str, u32> = Map.new()
+        for i in 0..nodes.len() {
+            idx_by_id.insert(nodes[i].id.clone(), i.to_u32())
+        }
+        let .Some(subject_idx) = idx_by_id.lookup(task_id) else {
+            return .TaskNotFound
+        }
+        let .Some(target_idx) = idx_by_id.lookup(depends_on_id) else {
+            return .DepNotFound
+        }
+        let n = nodes.len()
+        let parents: Vec<u32> = Vec.with_capacity(n)
+        let runs_with_children: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p_idx = match nodes[i].parent_id {
+                .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+                .None => TASK_NO_PARENT,
+            }
+            parents.push(p_idx)
+            runs_with_children.push(if nodes[i].runs_with_children { 1u32 } else { 0u32 })
+        }
+        let existing_deps = host_db_list_task_dependencies(db)?
+        let graph_edges: Vec<u32> = []
+        for i in 0..existing_deps.len() {
+            if idx_by_id.lookup(existing_deps[i].task_id) is .Some(si) {
+                if idx_by_id.lookup(existing_deps[i].depends_on_id) is .Some(ti) {
+                    graph_edges.push(si)
+                    graph_edges.push(ti)
+                }
+            }
+        }
+        let out_cycle: Vec<u32> = Vec.with_capacity(n + 2)
+        for _ in 0..(n + 2) { out_cycle.push(0u32) }
+        let out_len: Vec<u32> = [0u32]
+        let mut_rc = task_graph_check_edge(
+            parents.slice(0, parents.len()),
+            runs_with_children.slice(0, runs_with_children.len()),
+            graph_edges.slice(0, graph_edges.len()),
+            subject_idx,
+            target_idx,
+            mut out_cycle.slice_mut(0, out_cycle.len()),
+            mut out_len.slice_mut(0, 1),
+        )
+        if mut_rc != TASK_MUT_OK && mut_rc != TASK_MUT_ALREADY {
+            if mut_rc == TASK_MUT_CYCLE { return .Cycle }
+            if mut_rc == TASK_MUT_SELF { return .SelfDep }
+            if mut_rc == TASK_MUT_ANCESTOR || mut_rc == TASK_MUT_DESCENDANT { return .Hierarchy }
+            return .Invalid
+        }
+        host_db_add_task_dependency(db, task_id, depends_on_id, require_done, at)?
+        .Added
+    }?
+}
+
+/// Removes a `task_dependency` edge and returns whether a row was deleted.
+pub fn host_db_remove_task_dependency(
+    db: SqliteDb,
+    task_id: str,
+    depends_on_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("DELETE FROM task_dependency WHERE task_id = ?1 AND depends_on_id = ?2;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    stmt.bind_text(2, depends_on_id)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")? > 0
+}
+
+/// Persisted `machine` row optionally enriched with `ssh_host` metadata.
+pub struct HostMachineRow {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub status: str
+    pub fingerprint: Option<str>
+    pub home: Option<str>
+    pub os: Option<str>
+    pub created_at: i64
+    pub last_seen_at: Option<i64>
+    pub ssh_host: Option<str>
+    pub ssh_port: Option<i64>
+    pub ssh_username: Option<str>
+    pub ssh_label: Option<str>
+    pub ssh_source: Option<str>
+    pub ssh_last_test_at: Option<i64>
+    pub ssh_last_test_ok: Option<bool>
+}
+
+priv fn host_db_read_machine_row(stmt: SqliteStmt) -> HostMachineRow needs { SqliteFfi } fails { ServerError } {
+    HostMachineRow {
+        id: stmt.column_text(0)?,
+        kind: stmt.column_text(1)?,
+        name: stmt.column_text(2)?,
+        status: stmt.column_text(3)?,
+        fingerprint: stmt.column_text_opt(4)?,
+        home: stmt.column_text_opt(5)?,
+        os: stmt.column_text_opt(6)?,
+        created_at: stmt.column_i64(7),
+        last_seen_at: stmt.column_i64_opt(8)?,
+        ssh_host: stmt.column_text_opt(9)?,
+        ssh_port: stmt.column_i64_opt(10)?,
+        ssh_username: stmt.column_text_opt(11)?,
+        ssh_label: stmt.column_text_opt(12)?,
+        ssh_source: stmt.column_text_opt(13)?,
+        ssh_last_test_at: stmt.column_i64_opt(14)?,
+        ssh_last_test_ok: stmt.column_bool_opt(15)?,
+    }
+}
+
+/// Ensures the primary local machine row exists in `machine` and updates `status = 'online', last_seen_at`.
+pub fn host_db_ensure_primary_machine(
+    db: SqliteDb,
+    name: str,
+    home: Option<str>,
+    os: str,
+    at: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let existing: Option<str> = {
+            let s = db.prepare("SELECT id FROM machine WHERE kind = 'primary' ORDER BY created_at ASC LIMIT 1;")?
+            defer s.finalize_quiet()
+            match s.step()? {
+                .Row => .Some(s.column_text(0)?),
+                .Done => .None,
+            }
+        }
+        if existing is .Some(pid) {
+            let upd = db.prepare("UPDATE machine SET status = 'online', last_seen_at = ?1, os = ?3 WHERE id = ?2;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, at)?
+            upd.bind_text(2, pid)?
+            upd.bind_text(3, os)?
+            let _ = upd.step()?
+            return pid
+        }
+        let ins = db.prepare(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+             VALUES ('primary', 'primary', ?1, 'online', NULL, ?2, ?3, ?4, ?4);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, if name.is_empty() { "local" } else { name })?
+        ins.bind_opt_text(2, host_db_nonempty_opt(home))?
+        ins.bind_text(3, os)?
+        ins.bind_i64(4, at)?
+        let _ = ins.step()?
+        "primary"
+    }?
+}
+
+/// Lists all persisted machines (primary first, followed by active SSH/daemon machines).
+pub fn host_db_list_machines(db: SqliteDb) -> Vec<HostMachineRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT m.id, m.kind, m.name, m.status, m.fingerprint, m.home, m.os, m.created_at, m.last_seen_at,
+                s.host, s.port, s.username, s.label, s.source, s.last_test_at, s.last_test_ok
+         FROM machine m
+         LEFT JOIN ssh_host s ON s.machine_id = m.id AND s.removed_at IS NULL
+         WHERE m.kind = 'primary' OR s.id IS NOT NULL OR m.kind = 'daemon'
+         ORDER BY CASE WHEN m.kind = 'primary' THEN 0 ELSE 1 END, m.created_at ASC, m.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<HostMachineRow> = []
+    while stmt.step()? is .Row {
+        out.push(host_db_read_machine_row(stmt)?)
+    }
+    out
+}
+
+/// Reads one machine by `id` (with optional `ssh_host` metadata).
+pub fn host_db_get_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> Option<HostMachineRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT m.id, m.kind, m.name, m.status, m.fingerprint, m.home, m.os, m.created_at, m.last_seen_at,
+                s.host, s.port, s.username, s.label, s.source, s.last_test_at, s.last_test_ok
+         FROM machine m
+         LEFT JOIN ssh_host s ON s.machine_id = m.id AND s.removed_at IS NULL
+         WHERE m.id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(host_db_read_machine_row(stmt)?),
+    }
+}
+
+/// Retires a session row in SQLite (`store.ts` `retire`).
+pub fn host_db_retire_session(db: SqliteDb, session_id: str, at: i64) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE id = ?2 AND retired = 0;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, at)?
+    stmt.bind_text(2, session_id)?
+    let _ = stmt.step()?
+}
+
+/// Updates `session.model` on an existing session (`store.ts` `saveModel`).
+pub fn host_db_save_session_model(
+    db: SqliteDb,
+    session_id: str,
+    model: Option<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE session SET model = ?1 WHERE id = ?2;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_text(1, host_db_nonempty_opt(model))?
+    stmt.bind_text(2, session_id)?
+    let _ = stmt.step()?
+}
+
+/// Persists mid-turn live reply streaming state (`text`, `thinking`, `data.activity`, `data.process`,
+/// optional `data.forkSession`/`data.forkAnchor`) for `M-053` paced `conversations.<id>` pushes.
+pub fn host_db_persist_live_reply(
+    db: SqliteDb,
+    id: str,
+    snap: HostReplySnapshot,
+    fork_session: Option<str>,
+    fork_anchor: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE message
+         SET text = ?2,
+             thinking = ?3,
+             data = json_set(
+               COALESCE(NULLIF(data, ''), '{}'),
+               '$.activity', json(?4),
+               '$.process', json(?5),
+               '$.forkSession', COALESCE(?6, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkSession')),
+               '$.forkAnchor', COALESCE(?7, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkAnchor'))
+             ),
+             revision = revision + 1,
+             text_revision = text_revision + 1,
+             updated_at = ?8
+         WHERE id = ?1 AND author = 'agent' AND status IN ('working', 'waiting_for_input', 'stopping');",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    stmt.bind_text(2, snap.text)?
+    stmt.bind_text(3, snap.thinking)?
+    stmt.bind_text(4, snap.activity_json)?
+    stmt.bind_text(5, snap.process_json)?
+    stmt.bind_opt_text(6, host_db_nonempty_opt(fork_session))?
+    stmt.bind_opt_text(7, host_db_nonempty_opt(fork_anchor))?
+    stmt.bind_i64(8, at)?
+    let _ = stmt.step()?
+}
+
+/// Settles an agent reply atomically with folded `text`, `thinking`, `data.activity`, `data.process`,
+/// `data.forkSession`/`data.forkAnchor`, `data.code`/`data.error`, clearing `$.ask`, and including `'stopping'`.
+pub fn host_db_finish_reply_full(
+    db: SqliteDb,
+    id: str,
+    status: str,
+    snap: HostReplySnapshot,
+    code: Option<str>,
+    error: Option<str>,
+    fork_session: Option<str>,
+    fork_anchor: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE message
+         SET status = ?2,
+             text = ?3,
+             thinking = ?4,
+             data = json_set(
+               json_remove(COALESCE(NULLIF(data, ''), '{}'), '$.ask'),
+               '$.activity', json(?5),
+               '$.process', json(?6),
+               '$.code', COALESCE(?7, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.code')),
+               '$.error', COALESCE(?8, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.error')),
+               '$.forkSession', COALESCE(?9, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkSession')),
+               '$.forkAnchor', COALESCE(?10, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkAnchor'))
+             ),
+             revision = revision + 1,
+             text_revision = text_revision + 1,
+             updated_at = ?11
+         WHERE id = ?1 AND author = 'agent' AND status IN ('working', 'queued', 'waiting_for_input', 'stopping');",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    stmt.bind_text(2, status)?
+    stmt.bind_text(3, snap.text)?
+    stmt.bind_text(4, snap.thinking)?
+    stmt.bind_text(5, snap.activity_json)?
+    stmt.bind_text(6, snap.process_json)?
+    stmt.bind_opt_text(7, host_db_nonempty_opt(code))?
+    stmt.bind_opt_text(8, host_db_nonempty_opt(error))?
+    stmt.bind_opt_text(9, host_db_nonempty_opt(fork_session))?
+    stmt.bind_opt_text(10, host_db_nonempty_opt(fork_anchor))?
+    stmt.bind_i64(11, at)?
+    let _ = stmt.step()?
+}
+
+/// Reconciles Codex native JSONL usage entries into `usage` (`accounting.ts` `reconcile`).
+pub fn host_db_reconcile_codex_usage(
+    db: SqliteDb,
+    row: HostSessionRow,
+    task_run_id: Option<str>,
+    requests: Vec<SessionUsageDelta>,
+    at: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let .Some(native_root) = row.native_id else { return 0u64 }
+    if row.runtime != "codex" || native_root.is_empty() || requests.is_empty() { return 0u64 }
+    let inserted: u64 = 0u64
+    db.with_transaction() {
+        for d in requests {
+            let before = db.query_i64("SELECT COUNT(*) FROM usage;")?
+            let u_stmt = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
+                   input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
+                   price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
+                   request_key, usage_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'codex', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, 0, CAST(?16 AS REAL), 'ok', NULL,
+                   ?17, ?18, ?19, ?20, ?21, 'native')
+                 ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+            )?
+            defer u_stmt.finalize_quiet()
+            u_stmt.bind_i64(1, if d.at_ms > 0 { d.at_ms } else { at })?
+            u_stmt.bind_text(2, row.id)?
+            u_stmt.bind_text(3, row.agent_id)?
+            u_stmt.bind_opt_text(4, host_db_nonempty_opt(row.conversation_id))?
+            u_stmt.bind_opt_text(5, host_db_nonempty_opt(row.task_id))?
+            u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
+            u_stmt.bind_text(7, if d.model.is_empty() { row.model.clone() ?? "codex" } else { d.model })?
+            u_stmt.bind_i64(8, d.usage.input)?
+            u_stmt.bind_i64(9, d.usage.output)?
+            u_stmt.bind_i64(10, d.usage.cache_read)?
+            u_stmt.bind_i64(11, d.usage.cache_write)?
+            u_stmt.bind_opt_i64(12, d.cache_write_1h)?
+            u_stmt.bind_opt_i64(13, d.usage.reasoning)?
+            u_stmt.bind_i64(14, d.usage.total_tokens)?
+            u_stmt.bind_bool(15, d.cache_reported)?
+            match d.provider_cost {
+                .Some(pc) => u_stmt.bind_text(16, "$pc")?,
+                .None => u_stmt.bind_null(16)?,
+            }
+            u_stmt.bind_text(17, native_root)?
+            u_stmt.bind_text(18, if d.thread.is_empty() { native_root.clone() } else { d.thread })?
+            u_stmt.bind_opt_text(19, host_db_nonempty_opt(d.parent))?
+            u_stmt.bind_opt_text(20, host_db_nonempty_opt(d.span_id))?
+            u_stmt.bind_text(21, d.idempotency_key)?
+            let _ = u_stmt.step()?
+            if db.query_i64("SELECT COUNT(*) FROM usage;")? > before {
+                inserted += 1u64
+            }
+        }
+    }?
+    inserted
+}

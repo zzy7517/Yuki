@@ -1,0 +1,1757 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 5 (`M-018`): Unified Host-Side SSH `RemoteProgram` Client
+//
+// Persistent framed RPC transport, `Mirror` (`#seqOffset` & resync),
+// `SessionReplay` (`session.gap` recovery + PM 083 ownership fencing),
+// `ThinRuntime` proxy, Host `McpBridge` forwarder (`mcp.{open,write,claim,
+// close,hostLost}` + SQLite `mcp_tool_idempotency`), and atomic `putBytes` /
+// `sendLayerPackage` remote file/LayerFS transfer.
+// Reference: `apps/host/src/ssh/{remote,runtimes,thin-runtime,session-mirror,
+// session-replay,transfer,mcp-bridge}.ts`.
+// ============================================================================
+
+pub const SSH_REMOTE_PROTOCOL: u64 = 1
+pub const SSH_REMOTE_ROOT_NAME: str = ".yuki-remote"
+pub const SSH_REMOTE_SENTINEL_READY: str = "YUKI-REMOTE v1 READY"
+pub const SSH_REMOTE_SENTINEL_REFUSED: str = "YUKI-REMOTE v1 REFUSED"
+pub const SSH_REMOTE_MAX_PREAMBLE: u64 = 65_536
+pub const SSH_REMOTE_SENTINEL_MS: u64 = 15_000
+pub const SSH_REMOTE_KEEPALIVE_MS: u64 = 5_000
+pub const SSH_REMOTE_TIMEOUT_MS: u64 = 20_000
+pub const SSH_REMOTE_REQUEST_MS: u64 = 60_000
+pub const SSH_REMOTE_ACK_FLUSH_BATCH: u32 = 32
+pub const SSH_THIN_CACHE_TTL_MS: i64 = 60_000
+pub const SSH_TRANSFER_FENCE: str = "@@yuki@@"
+pub const SSH_TRANSFER_TIMEOUT_MS: u64 = 900_000
+pub const SSH_TRANSFER_MAX_LAYER_BYTES: u64 = 2_147_483_648
+pub const SSH_MCP_IDEMPOTENCY_TTL_MS: i64 = 86_400_000
+
+// ============================================================================
+// Section 1: Sentinel Reader, SHA-256 Validation & `hello` Handshake
+// ============================================================================
+
+pub enum SshSentinelRead {
+    Waiting
+    Ready { preamble: str }
+    NoDaemon { said: str, preamble: str }
+    Refused { said: str, preamble: str }
+}
+
+pub struct SshSentinelReader {
+    pub preamble: str
+    pub done: bool
+}
+
+pub fn SshSentinelReader.new() -> SshSentinelReader { SshSentinelReader { preamble: "", done: false } }
+
+pub fn SshSentinelReader.feed(mut r: SshSentinelReader, mut buf: std.bytes.Bytes) -> SshSentinelRead {
+    if r.done { return .Ready { preamble: "" } }
+    loop {
+        let view = buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..view.len {
+            if view[i] == '\n' { nl = .Some(i); break }
+        }
+        let .Some(pos) = nl else {
+            if view.len + r.preamble.len() > SSH_REMOTE_MAX_PREAMBLE {
+                r.done = true
+                return .Refused { said: "", preamble: "${r.preamble}(no sentinel within $SSH_REMOTE_MAX_PREAMBLE bytes)\n" }
+            }
+            return .Waiting
+        }
+        let end = if pos > 0u64 && view[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+        let lb = std.bytes.Bytes.with_capacity(end)
+        for i in 0..end { lb.push_byte(view[i]) }
+        let line = lb.into_str_lossy()
+        buf.consume(pos + 1u64)
+        if line == SSH_REMOTE_SENTINEL_READY {
+            r.done = true
+            return .Ready { preamble: r.preamble.clone() }
+        }
+        if host_starts_with(line, SSH_REMOTE_SENTINEL_REFUSED) {
+            r.done = true
+            let said = host_str_slice(line, SSH_REMOTE_SENTINEL_REFUSED.len(), line.len()).trim()
+            if host_starts_with(said, "no-daemon") {
+                return .NoDaemon { said, preamble: r.preamble.clone() }
+            }
+            return .Refused { said, preamble: r.preamble.clone() }
+        }
+        r.preamble = "${r.preamble}$line\n"
+        if r.preamble.len() > SSH_REMOTE_MAX_PREAMBLE {
+            r.done = true
+            return .Refused { said: "", preamble: "${r.preamble}(no sentinel within $SSH_REMOTE_MAX_PREAMBLE bytes)\n" }
+        }
+        continue
+    }
+}
+
+pub fn ssh_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub struct SshRemoteHello {
+    pub protocol: u64
+    pub sha256: str
+    pub version: str
+    pub node: str
+    pub platform: str
+    pub arch: str
+    pub libc: Option<str>
+    pub pid: u64
+    pub conn_gen: u64
+    pub home: str
+    pub runtimes: Vec<str>
+    pub capabilities: Vec<str>
+    pub resources_json: Option<str>
+}
+
+pub fn SshRemoteHello.empty() -> SshRemoteHello {
+    SshRemoteHello {
+        protocol: SSH_REMOTE_PROTOCOL, sha256: "", version: "", node: "", platform: "", arch: "",
+        libc: .None, pid: 0u64, conn_gen: 1u64, home: "", runtimes: [], capabilities: [], resources_json: .None,
+    }
+}
+
+priv fn ssh_collect_str_array(doc: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if acp_json_opt_field(doc, key) is .Some(arr) {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) { out.push(s) }
+            continue
+        }
+    }
+    out
+}
+
+pub fn ssh_parse_and_validate_hello(raw_json: str, expected_sha256: Option<str>) -> Result<SshRemoteHello, str> {
+    let hb = host_str_bytes(if raw_json.is_empty() { "{}" } else { raw_json })
+    let cur = std.json.Cursor.new(hb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .Err("malformed remote hello response"),
+    }
+    let proto = acp_json_opt_u64(doc, "protocol") ?? 0u64
+    if proto != SSH_REMOTE_PROTOCOL {
+        return .Err("remote daemon protocol mismatch ($proto != $SSH_REMOTE_PROTOCOL)")
+    }
+    let sha256 = acp_json_opt_str(doc, "sha256") ?? ""
+    if expected_sha256 is .Some(exp) && !exp.is_empty() {
+        if !ssh_valid_sha256_hex(sha256) {
+            return .Err("something answered on the host that is not Yuki's remote program")
+        }
+        if sha256 != exp {
+            let got_p = host_str_slice(sha256, 0u64, 12u64)
+            let exp_p = host_str_slice(exp, 0u64, 12u64)
+            return .Err("a different build of the remote program answered ($got_p for $exp_p)")
+        }
+    }
+    let resources_json: Option<str> = match acp_json_opt_field(doc, "resources") {
+        .Some(rc) => match try acp_cursor_raw_str(rc) { .Ok(s) => .Some(s), .Err(_) => .None },
+        .None => .None,
+    }
+    .Ok(SshRemoteHello {
+        protocol: proto,
+        sha256,
+        version: acp_json_opt_str(doc, "version") ?? "",
+        node: acp_json_opt_str(doc, "node") ?? "",
+        platform: acp_json_opt_str(doc, "platform") ?? "",
+        arch: acp_json_opt_str(doc, "arch") ?? "",
+        libc: acp_json_opt_str(doc, "libc"),
+        pid: acp_json_opt_u64(doc, "pid") ?? 0u64,
+        conn_gen: acp_json_opt_u64(doc, "connGen") ?? 1u64,
+        home: acp_json_opt_str(doc, "home") ?? "",
+        runtimes: ssh_collect_str_array(doc, "runtimes"),
+        capabilities: ssh_collect_str_array(doc, "capabilities"),
+        resources_json,
+    })
+}
+
+// ============================================================================
+// Section 2: Persistent Framed `SshRemoteClient` (Keepalive, Ack, RPC, Notify)
+// ============================================================================
+
+pub struct SshRemoteRpcError {
+    pub code: i64
+    pub message: str
+    pub data_json: Option<str>
+}
+
+pub struct SshRemoteSessionCursor {
+    pub session_id: str
+    pub host_id: str
+    pub last_seq: i64
+    pub dead: bool
+    pub reason: Option<str>
+}
+
+/// Shared per-machine session cursor table fenced by `owner_client_id` (PM 083).
+pub struct SshRemoteSessionMap {
+    pub owner_client_id: u64
+    pub sessions: Map<str, SshRemoteSessionCursor>
+}
+
+pub fn SshRemoteSessionMap.new() -> SshRemoteSessionMap { SshRemoteSessionMap { owner_client_id: 0u64, sessions: Map.new() } }
+
+pub enum SshRemoteNotification {
+    SessionRecord { session_id: str, seq: i64, record_json: str }
+    SessionGap { session_id: str, earliest_seq: i64, last_seq: i64 }
+    SessionClosed { session_id: str, reason: str, last_seq: i64 }
+    SessionRecordLeftOut { kind: str, bytes: i64 }
+    SessionApprovalRequest { params_json: str }
+    SessionCommitBatch { batch_seq: u64, turn_id: str, to_remote_seq: i64, is_final: bool }
+    SessionControlResult { op: str, outcome: str, turn_id: str, id: str, params_json: str }
+    DaemonStopping { why: str }
+    McpOpen { bridge_id: str, name: str, url: str, session_id: str }
+    McpWrite { bridge_id: str, data: str }
+    McpClose { bridge_id: str, reason: str }
+    McpHostLost { bridge_id: str, session_id: str, reason: str }
+    MachineResources { params_json: str }
+    PlacesEvent { params_json: str }
+    ScheduleEvent { method: str, params_json: str }
+    BrowserEvent { method: str, params_json: str }
+    Generic { method: str, params_json: str }
+}
+
+pub fn ssh_decode_notification(method: str, params_json: str) -> SshRemoteNotification {
+    let pb = host_str_bytes(if params_json.is_empty() { "{}" } else { params_json })
+    let pcur = std.json.Cursor.new(pb.view_of())
+    let .Some(doc) = (try { pcur.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
+        return .Generic { method: method.clone(), params_json: params_json.clone() }
+    }
+    if method == "session.record" {
+        let rec_json = match acp_json_opt_field(doc, "record") {
+            .Some(rc) => match try acp_cursor_raw_str(rc) { .Ok(s) => s, .Err(_) => "{}" }, .None => "{}",
+        }
+        return .SessionRecord { session_id: acp_json_opt_str(doc, "sessionId") ?? "", seq: acp_json_opt_i64(doc, "seq") ?? -1i64, record_json: rec_json }
+    }
+    if method == "session.gap" { return .SessionGap { session_id: acp_json_opt_str(doc, "sessionId") ?? "", earliest_seq: acp_json_opt_i64(doc, "earliestSeq") ?? 0i64, last_seq: acp_json_opt_i64(doc, "lastSeq") ?? -1i64 } }
+    if method == "session.closed" { return .SessionClosed { session_id: acp_json_opt_str(doc, "sessionId") ?? "", reason: acp_json_opt_str(doc, "reason") ?? "closed", last_seq: acp_json_opt_i64(doc, "lastSeq") ?? -1i64 } }
+    if method == "session.record_left_out" { return .SessionRecordLeftOut { kind: acp_json_opt_str(doc, "kind") ?? "record", bytes: acp_json_opt_i64(doc, "bytes") ?? 0i64 } }
+    if method == "session.approvalRequest" { return .SessionApprovalRequest { params_json: params_json.clone() } }
+    if method == "session.commitBatch" { return .SessionCommitBatch { batch_seq: acp_json_opt_u64(doc, "batchSeq") ?? 0u64, turn_id: acp_json_opt_str(doc, "turnId") ?? "", to_remote_seq: acp_json_opt_i64(doc, "toRemoteSeq") ?? -1i64, is_final: acp_json_bool_or(doc, "final", false) } }
+    if method == "session.controlResult" { return .SessionControlResult { op: acp_json_opt_str(doc, "op") ?? "", outcome: acp_json_opt_str(doc, "outcome") ?? "", turn_id: acp_json_opt_str(doc, "turnId") ?? "", id: acp_json_opt_str(doc, "id") ?? "", params_json: params_json.clone() } }
+    if method == "daemon.stopping" { return .DaemonStopping { why: acp_json_opt_str(doc, "why") ?? "asked to" } }
+    if method == "mcp.open" { return .McpOpen { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", name: acp_json_opt_str(doc, "name") ?? "", url: acp_json_opt_str(doc, "url") ?? "", session_id: acp_json_opt_str(doc, "sessionId") ?? "" } }
+    if method == "mcp.write" { return .McpWrite { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", data: acp_json_opt_str(doc, "data") ?? "" } }
+    if method == "mcp.close" { return .McpClose { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", reason: acp_json_opt_str(doc, "reason") ?? "closed" } }
+    if method == "mcp.hostLost" { return .McpHostLost { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", session_id: acp_json_opt_str(doc, "sessionId") ?? "", reason: acp_json_opt_str(doc, "reason") ?? "host_lost" } }
+    if method == "machine.resources" { return .MachineResources { params_json: params_json.clone() } }
+    if method == "places.event" { return .PlacesEvent { params_json: params_json.clone() } }
+    if method == "schedules.runUpdated" || method == "schedules.runDiscarded" { return .ScheduleEvent { method: method.clone(), params_json: params_json.clone() } }
+    if host_starts_with(method, "browser.") { return .BrowserEvent { method: method.clone(), params_json: params_json.clone() } }
+    .Generic { method: method.clone(), params_json: params_json.clone() }
+}
+
+pub struct SshRemoteClient {
+    pub client_id: u64
+    pub machine_id: str
+    pub ssh_host_id: str
+    pub owner_host_id: str
+    pub ssh_conn_gen: u64
+    pub hello: SshRemoteHello
+    pub child_pid: u32
+    pub child: std.sys.IoChild
+    pub stdout_buf: std.bytes.Bytes
+    pub stderr_buf: AcpRedactedStderr
+    pub next_rpc_id: i64
+    pub next_frame_id: u32
+    pub ack_count: u32
+    pub last_acked_sent: u32
+    pub keepalive_ms: u64
+    pub timeout_ms: u64
+    pub request_ms: u64
+    pub last_seen_ns: u64
+    pub last_keepalive_ns: u64
+    pub seen: Map<str, i64>
+    pub attached: Map<str, i64>
+    pub pending_notifications: Vec<SshRemoteNotification>
+    pub notes: Vec<str>
+    pub ended_reason: Option<str>
+}
+
+priv fn ssh_drain_child_stderr(mut child: std.sys.IoChild, mut stderr_buf: AcpRedactedStderr) {
+    let scratch = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..16 {
+        scratch.clear()
+        let n = try { child.read_stderr_within(mut scratch, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        stderr_buf.push(scratch.view_of())
+    }
+}
+
+priv fn ssh_read_stdout_slice(mut child: std.sys.IoChild, mut scratch: std.bytes.Bytes, timeout_ns: u64) -> i64 {
+    scratch.clear()
+    try {
+        child.read_stdout_within(mut scratch, timeout_ns)?.to_i64()
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+        std.sys.IoError { .. } => 0i64,
+    }
+}
+
+pub fn SshRemoteClient.has_capability(c: SshRemoteClient, cap: str) -> bool { host_vec_contains_str(c.hello.capabilities, cap) }
+pub fn SshRemoteClient.is_ended(c: SshRemoteClient) -> bool { c.ended_reason.is_some() }
+
+pub fn SshRemoteClient.send_frame(mut c: SshRemoteClient, kind: u8, payload: [u8]) fails { ServerError } {
+    if c.ended_reason.is_some() {
+        fail ServerError.Io { context: "ssh_client.send_frame", detail: "remote client already closed" }
+    }
+    let wire = std.bytes.Bytes.with_capacity(payload.len + WIRE_HEADER_BYTES)
+    let fid = c.next_frame_id
+    c.next_frame_id += 1u32
+    let ack = c.ack_count
+    encode_wire_frame(mut wire, kind, fid, ack, payload, WIRE_MAX_PAYLOAD_BYTES)?
+    try {
+        c.child.write_all(wire.view_of())?
+    } catch {
+        err => {
+            c.ended_reason = .Some("write_failed: ${err.kind.message()}")
+            fail io_err("ssh_client.write_stdin", err)
+        },
+    }
+    c.last_acked_sent = ack
+}
+
+pub fn SshRemoteClient.notify(mut c: SshRemoteClient, method: str, params_json: str) {
+    if c.ended_reason.is_some() { return }
+    let w = std.json.Writer.with_capacity(params_json.len() + method.len() + 48u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", method)
+    w.field_raw("params", params_json) ?? w.field_raw("params", "{}") ?? ()
+    w.end_object()
+    let b = host_str_bytes(w.finish())
+    if (try c.send_frame(FRAME_TYPE_REGULAR, b.view_of())) is .Err(err) {
+        c.notes.push("notify $method failed: ${err.format()}")
+    }
+}
+
+pub fn SshRemoteClient.tick_keepalive(mut c: SshRemoteClient, now_ns: u64) -> bool {
+    if c.ended_reason.is_some() { return false }
+    let timeout_ns = c.timeout_ms * 1_000_000u64
+    if now_ns > c.last_seen_ns && (now_ns - c.last_seen_ns) > timeout_ns {
+        let secs = (now_ns - c.last_seen_ns) / 1_000_000_000u64
+        c.notes.push("nothing heard from the remote program for ${secs} s")
+        c.ended_reason = .Some("nothing was heard from the remote program in time")
+        return false
+    }
+    let ka_ns = c.keepalive_ms * 1_000_000u64
+    let ack_delta = c.ack_count - c.last_acked_sent
+    let need_ka = (now_ns >= c.last_keepalive_ns && (now_ns - c.last_keepalive_ns) >= ka_ns)
+        || ack_delta >= SSH_REMOTE_ACK_FLUSH_BATCH
+    if need_ka {
+        let empty = std.bytes.Bytes.new()
+        if (try c.send_frame(FRAME_TYPE_KEEPALIVE, empty.view_of())) is .Err(_) { return false }
+        c.last_keepalive_ns = now_ns
+    }
+    true
+}
+
+priv fn ssh_client_record_notif(mut c: SshRemoteClient, move notif: SshRemoteNotification) {
+    match move notif {
+        .SessionRecord { session_id, seq, record_json } => {
+            c.ack_count += 1u32
+            if !session_id.is_empty() && seq >= 0i64 {
+                if seq > (c.seen.get(session_id) ?? -1i64) { c.seen.insert(session_id.clone(), seq) }
+                if (try c.attached.get(session_id)) is .Ok(aprev) && seq > aprev {
+                    c.attached.insert(session_id.clone(), seq)
+                }
+            }
+            c.pending_notifications.push(.SessionRecord { session_id, seq, record_json })
+        },
+        .SessionClosed { session_id, reason, last_seq } => {
+            if !session_id.is_empty() { let _ = c.attached.remove(session_id) }
+            c.pending_notifications.push(.SessionClosed { session_id, reason, last_seq })
+        },
+        .SessionGap { session_id, earliest_seq, last_seq } => {
+            if !session_id.is_empty() { let _ = c.attached.remove(session_id) }
+            c.pending_notifications.push(.SessionGap { session_id, earliest_seq, last_seq })
+        },
+        .SessionRecordLeftOut { kind, bytes } => {
+            c.notes.push("a record ($kind) was too large ($bytes bytes) and was left out on the remote machine")
+            c.pending_notifications.push(.SessionRecordLeftOut { kind, bytes })
+        },
+        .DaemonStopping { why } => {
+            c.ended_reason = .Some("the remote program is stopping ($why)")
+            c.pending_notifications.push(.DaemonStopping { why })
+        },
+        other => c.pending_notifications.push(move other),
+    }
+}
+
+priv fn ssh_client_drain_frames(
+    mut c: SshRemoteClient,
+    target_rpc_id: Option<i64>,
+) -> Result<Option<str>, SshRemoteRpcError> needs { std.sys.Clock } {
+    loop {
+        let dec = match try decode_wire_frame(c.stdout_buf, WIRE_MAX_PAYLOAD_BYTES) {
+            .Ok(d) => move d,
+            .Err(err) => {
+                c.ended_reason = .Some("frame_decode_error: ${err.format()}")
+                return .Err(SshRemoteRpcError { code: -1i64, message: "remote frame decode error: ${err.format()}", data_json: .None })
+            },
+        }
+        match move dec {
+            .Incomplete => return .Ok(.None),
+            .Ready { frame, consumed } => {
+                c.stdout_buf.consume(consumed)
+                c.last_seen_ns = std.sys.Clock.now()
+                if frame.kind == FRAME_TYPE_KEEPALIVE {
+                    let empty = std.bytes.Bytes.new()
+                    if (try c.send_frame(FRAME_TYPE_KEEPALIVE, empty.view_of())) is .Err(err) {
+                        c.notes.push("keepalive reply failed: ${err.format()}")
+                    }
+                    continue
+                }
+                if frame.kind != FRAME_TYPE_REGULAR { continue }
+                let msg_str = frame.payload.into_str_lossy()
+                let mb = host_str_bytes(if msg_str.is_empty() { "{}" } else { msg_str })
+                let cur = std.json.Cursor.new(mb.view_of())
+                let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { continue }
+                if target_rpc_id is .Some(want_id) && acp_json_opt_i64(doc, "id") == .Some(want_id) {
+                    if acp_json_opt_field(doc, "error") is .Some(err_obj) {
+                        let edata: Option<str> = match acp_json_opt_field(err_obj, "data") {
+                            .Some(dc) => match try acp_cursor_raw_str(dc) { .Ok(s) => .Some(s), .Err(_) => .None },
+                            .None => .None,
+                        }
+                        return .Err(SshRemoteRpcError {
+                            code: acp_json_opt_i64(err_obj, "code") ?? -1i64,
+                            message: acp_json_opt_str(err_obj, "message") ?? "remote RPC error",
+                            data_json: edata,
+                        })
+                    }
+                    let raw_res = match acp_json_opt_field(doc, "result") {
+                        .Some(res_obj) => match try acp_cursor_raw_str(res_obj) { .Ok(s) => s, .Err(_) => "{}" },
+                        .None => "{}",
+                    }
+                    return .Ok(.Some(raw_res))
+                }
+                if acp_json_opt_str(doc, "method") is .Some(nmethod) {
+                    let pjson = match acp_json_opt_field(doc, "params") {
+                        .Some(pc) => match try acp_cursor_raw_str(pc) { .Ok(s) => s, .Err(_) => "{}" },
+                        .None => "{}",
+                    }
+                    ssh_client_record_notif(mut c, move ssh_decode_notification(nmethod, pjson))
+                }
+                continue
+            },
+        }
+    }
+}
+
+pub fn SshRemoteClient.rpc_call(
+    mut c: SshRemoteClient,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> Result<str, SshRemoteRpcError> needs { std.sys.Clock } {
+    if c.ended_reason is .Some(why) {
+        return .Err(SshRemoteRpcError { code: -1i64, message: "the remote program is not connected: $why", data_json: .None })
+    }
+    let req_id = c.next_rpc_id
+    c.next_rpc_id += 1i64
+    let w = std.json.Writer.with_capacity(params_json.len() + method.len() + 64u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_i64("id", req_id)
+    w.field_str("method", method)
+    w.field_raw("params", params_json) ?? w.field_raw("params", "{}") ?? ()
+    w.end_object()
+    let payload = host_str_bytes(w.finish())
+    if (try c.send_frame(FRAME_TYPE_REGULAR, payload.view_of())) is .Err(err) {
+        return .Err(SshRemoteRpcError { code: -1i64, message: err.format(), data_json: .None })
+    }
+    let limit = if timeout_ms > 0u64 { timeout_ms } else { c.request_ms }
+    let deadline = std.sys.Clock.now() + limit * 1_000_000u64
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        ssh_drain_child_stderr(mut c.child, mut c.stderr_buf)
+        match ssh_client_drain_frames(mut c, .Some(req_id)) {
+            .Ok(.Some(res)) => return .Ok(res),
+            .Err(err) => return .Err(err),
+            .Ok(.None) => (),
+        }
+        let now_ns = std.sys.Clock.now()
+        if !c.tick_keepalive(now_ns) {
+            let why_msg = match c.ended_reason { .Some(w) => w.clone(), .None => "remote client closed" }
+            return .Err(SshRemoteRpcError { code: -1i64, message: why_msg, data_json: .None })
+        }
+        if now_ns >= deadline {
+            return .Err(SshRemoteRpcError { code: -1i64, message: "$method was not answered in $limit ms", data_json: .None })
+        }
+        let rem = deadline - now_ns
+        let slice = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let got = ssh_read_stdout_slice(mut c.child, mut scratch, slice)
+        if got == 0i64 {
+            let tail = c.stderr_buf.redacted_text()
+            let detail = if tail.is_empty() { "remote SSH bridge closed while awaiting $method" } else { "remote SSH bridge closed: $tail" }
+            c.ended_reason = .Some(detail.clone())
+            return .Err(SshRemoteRpcError { code: -1i64, message: detail, data_json: .None })
+        }
+        if got > 0i64 { c.stdout_buf.push_bytes(scratch.view_of()) }
+        continue
+    }
+}
+
+pub fn SshRemoteClient.poll_notifications(mut c: SshRemoteClient, wait_ms: u64) -> Vec<SshRemoteNotification> needs { std.sys.Clock } {
+    let out = std.mem.replace(mut c.pending_notifications, [])
+    if c.ended_reason.is_some() { return out }
+    ssh_drain_child_stderr(mut c.child, mut c.stderr_buf)
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    let wait_ns = wait_ms * 1_000_000u64
+    for i in 0..8 {
+        let got = ssh_read_stdout_slice(mut c.child, mut scratch, if i == 0 { wait_ns } else { 0u64 })
+        if got > 0i64 { c.stdout_buf.push_bytes(scratch.view_of()); continue }
+        if got == 0i64 { c.ended_reason = .Some("ssh_bridge_eof") }
+        break
+    }
+    let _ = ssh_client_drain_frames(mut c, .None)
+    let _ = c.tick_keepalive(std.sys.Clock.now())
+    let drained = std.mem.replace(mut c.pending_notifications, [])
+    for n in move drained { out.push(move n) }
+    out
+}
+
+pub fn SshRemoteClient.take_session_ownership(c: SshRemoteClient, mut map: SshRemoteSessionMap) {
+    if c.ended_reason.is_none() { map.owner_client_id = c.client_id }
+}
+
+pub fn SshRemoteClient.record_session_seq(mut c: SshRemoteClient, mut map: SshRemoteSessionMap, session_id: str, seq: i64) -> bool {
+    if c.ended_reason.is_some() || map.owner_client_id != c.client_id || seq < 0i64 { return false }
+    let p1 = c.seen.get(session_id) ?? -1i64
+    let p2 = match try map.sessions.get(session_id) { .Ok(cur) => cur.last_seq, .Err(_) => -1i64 }
+    let best = if p1 > p2 { p1 } else { p2 }
+    let next_seq = if seq > best { seq } else { best }
+    c.seen.insert(session_id.clone(), next_seq)
+    if c.attached.contains(session_id) { c.attached.insert(session_id.clone(), next_seq) }
+    if map.sessions.remove(session_id) is .Some(cur) {
+        cur.last_seq = next_seq
+        map.sessions.insert(session_id.clone(), move cur)
+    }
+    true
+}
+
+pub fn SshRemoteClient.adopt_session(
+    mut c: SshRemoteClient, mut map: SshRemoteSessionMap, session_id: str, host_id: str, dead: bool, reason: Option<str>,
+) -> bool {
+    if c.ended_reason.is_some() || map.owner_client_id != c.client_id { return false }
+    let p1 = c.seen.get(session_id) ?? -1i64
+    let p2 = match try map.sessions.get(session_id) { .Ok(cur) => cur.last_seq, .Err(_) => -1i64 }
+    let last = if p1 > p2 { p1 } else { p2 }
+    c.attached.insert(session_id.clone(), last)
+    let reason_owned: Option<str> = match reason { .Some(v) => .Some(v.clone()), .None => .None }
+    map.sessions.insert(session_id.clone(), SshRemoteSessionCursor {
+        session_id: session_id.clone(), host_id: host_id.clone(), last_seq: last, dead, reason: reason_owned,
+    })
+    true
+}
+
+pub fn SshRemoteClient.forget_session(mut c: SshRemoteClient, mut map: SshRemoteSessionMap, session_id: str) {
+    let _ = c.seen.remove(session_id)
+    let _ = c.attached.remove(session_id)
+    if c.ended_reason.is_none() && map.owner_client_id == c.client_id {
+        let _ = map.sessions.remove(session_id)
+    }
+}
+
+pub fn SshRemoteClient.close(move c: SshRemoteClient) needs { std.sys.Process, std.sys.Clock } {
+    let SshRemoteClient { child, child_pid, .. } = move c
+    child.close_stdin()
+    child.abort()
+    let _ = wait_pid_gone(child_pid, 500)
+}
+
+pub fn ssh_client_open_bridge(
+    spec: HostRemoteSshSpec,
+    expected_sha256: Option<str>,
+    client_id: u64,
+    sentinel_ms: u64,
+) -> Option<SshRemoteClient> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let q_bin = ssh_shell_quote(spec.binary_path)
+    let q_sock = ssh_shell_quote(spec.socket_path)
+    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    let cmd = std.sys.command(spec.ssh_bin)
+    for i in 0..spec.base_args.len() { std.sys.arg(mut cmd, spec.base_args[i]) }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => fail ServerError.Process { detail: "failed to spawn ssh stdio-bridge: ${err.kind.message()}" },
+    }
+    let child_pid = child.pid()
+    let stdout_buf = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
+    let reader = SshSentinelReader.new()
+    let wait_ms = if sentinel_ms > 0u64 { sentinel_ms } else { SSH_REMOTE_SENTINEL_MS }
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    let scratch = std.bytes.Bytes.with_capacity(2048)
+
+    let ready_preamble: str = loop {
+        ssh_drain_child_stderr(mut child, mut stderr_buf)
+        match reader.feed(mut stdout_buf) {
+            .Ready { preamble } => break preamble,
+            .NoDaemon { .. } => { child.abort(); let _ = wait_pid_gone(child_pid, 500); return .None },
+            .Refused { said, preamble } => {
+                child.abort(); let _ = wait_pid_gone(child_pid, 500)
+                let msg = if !said.is_empty() { said } else { preamble.trim() }
+                fail ServerError.Process { detail: "remote stdio-bridge refused: $msg" }
+            },
+            .Waiting => (),
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline {
+            child.abort(); let _ = wait_pid_gone(child_pid, 500)
+            let tail = stderr_buf.redacted_text()
+            fail ServerError.Process { detail: if tail.is_empty() { "remote stdio-bridge did not emit sentinel line" } else { "remote stdio-bridge failed: $tail" } }
+        }
+        let rem = deadline - now_ns
+        let got = ssh_read_stdout_slice(mut child, mut scratch, if rem > 50_000_000u64 { 50_000_000u64 } else { rem })
+        if got == 0i64 {
+            child.abort(); let _ = wait_pid_gone(child_pid, 500)
+            let tail = stderr_buf.redacted_text()
+            fail ServerError.Process { detail: if tail.is_empty() { "remote stdio-bridge closed before sentinel" } else { "remote stdio-bridge failed: $tail" } }
+        }
+        if got > 0i64 { stdout_buf.push_bytes(scratch.view_of()) }
+        continue
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let notes: Vec<str> = []
+    if !ready_preamble.trim().is_empty() {
+        notes.push("before the remote program spoke, the host printed: ${host_str_slice(ready_preamble.trim(), 0u64, 200u64)}")
+    }
+    let client = SshRemoteClient {
+        client_id, machine_id: spec.machine_id.clone(), ssh_host_id: spec.ssh_host_id.clone(),
+        owner_host_id: spec.owner_host_id.clone(), ssh_conn_gen: spec.ssh_conn_gen,
+        hello: SshRemoteHello.empty(), child_pid, child, stdout_buf, stderr_buf,
+        next_rpc_id: 1i64, next_frame_id: 1u32, ack_count: 0u32, last_acked_sent: 0u32,
+        keepalive_ms: SSH_REMOTE_KEEPALIVE_MS, timeout_ms: SSH_REMOTE_TIMEOUT_MS, request_ms: SSH_REMOTE_REQUEST_MS,
+        last_seen_ns: now_ns, last_keepalive_ns: now_ns, seen: Map.new(), attached: Map.new(),
+        pending_notifications: [], notes, ended_reason: .None,
+    }
+    let hello_raw = match client.rpc_call("hello", "{}", 8_000u64) {
+        .Ok(r) => r,
+        .Err(err) => { client.close(); fail ServerError.Process { detail: "remote daemon hello failed: ${err.message}" } },
+    }
+    client.hello = match ssh_parse_and_validate_hello(hello_raw, expected_sha256) {
+        .Ok(h) => h,
+        .Err(msg) => { client.close(); fail ServerError.Process { detail: msg } },
+    }
+    .Some(move client)
+}
+
+// ============================================================================
+// Section 3: Host-Side `Mirror` (`#seqOffset` & Resync) & `SessionReplay`
+// ============================================================================
+
+pub struct SshMirrorRecord {
+    pub seq: i64
+    pub kind: str
+    pub id: Option<str>
+    pub request_id: Option<str>
+    pub raw_json: str
+}
+
+priv fn ssh_clone_mirror_record(r: SshMirrorRecord) -> SshMirrorRecord {
+    SshMirrorRecord {
+        seq: r.seq, kind: r.kind.clone(),
+        id: match r.id { .Some(v) => .Some(v.clone()), .None => .None },
+        request_id: match r.request_id { .Some(v) => .Some(v.clone()), .None => .None },
+        raw_json: r.raw_json.clone(),
+    }
+}
+
+pub fn ssh_is_session_record_cursor(cur: std.json.Cursor) -> bool {
+    if acp_json_kind_or_null(cur) != .Object { return false }
+    let .Some(sid) = acp_json_opt_str(cur, "sessionId") else { return false }
+    if sid.is_empty() { return false }
+    let .Some(seq) = acp_json_opt_i64(cur, "seq") else { return false }
+    if seq < 0i64 { return false }
+    let .Some(body) = acp_json_opt_field(cur, "body") else { return false }
+    if acp_json_kind_or_null(body) != .Object { return false }
+    let .Some(ap) = acp_json_opt_field(cur, "agentPath") else { return false }
+    if acp_json_kind_or_null(ap) != .Array { return false }
+    let iter = ap
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        if acp_json_kind_or_null(el) != .Str { return false }
+        continue
+    }
+    if acp_json_opt_field(cur, "spanId") is .Some(sp) {
+        if acp_json_as_str_opt(sp).is_none() { return false }
+    }
+    let .Some(ra) = acp_json_opt_field(cur, "receivedAt") else { return false }
+    if acp_json_kind_or_null(ra) != .Number { return false }
+    let kind = acp_json_opt_str(cur, "kind") ?? ""
+    if kind == "frame" {
+        return acp_json_opt_str(body, "type").is_some()
+            && (match acp_json_opt_field(body, "events") { .Some(ev) => acp_json_kind_or_null(ev) == .Array, .None => false })
+    }
+    if kind == "request" {
+        let dir = acp_json_opt_str(cur, "direction") ?? ""
+        return acp_json_opt_str(cur, "id").is_some() && acp_json_opt_str(body, "kind").is_some()
+            && (dir == "toApp" || dir == "toRuntime")
+    }
+    if kind == "response" {
+        return acp_json_opt_str(cur, "requestId").is_some() && acp_json_opt_str(body, "kind").is_some()
+    }
+    false
+}
+
+pub struct SshSessionMirror {
+    pub session_id: str
+    pub last_seq: i64
+    pub first: Option<i64>
+    pub seq_offset: i64
+    pub shifted: bool
+    pub kernel_count: i64
+    pub records: Vec<SshMirrorRecord>
+    pub closed_reason: Option<str>
+    pub gap: Option<SshGapError>
+}
+
+pub fn SshSessionMirror.new(session_id: str, first: Option<i64>) -> SshSessionMirror {
+    let off = first ?? 0i64
+    SshSessionMirror {
+        session_id: session_id.clone(), last_seq: -1i64, first, seq_offset: off, shifted: off != 0i64,
+        kernel_count: 0i64, records: [], closed_reason: .None, gap: .None,
+    }
+}
+
+pub fn SshSessionMirror.resync(mut m: SshSessionMirror, earliest_seq: i64) {
+    m.seq_offset = earliest_seq - m.kernel_count
+    if m.seq_offset != 0i64 { m.shifted = true }
+    m.first = .Some(earliest_seq)
+    m.gap = .None
+}
+
+pub fn SshSessionMirror.apply(
+    mut m: SshSessionMirror, seq: i64, kind: str, id: Option<str>, request_id: Option<str>, raw_json: str,
+) -> Result<bool, SshGapError> {
+    if m.gap is .Some(g) {
+        return .Err(SshGapError { session_id: g.session_id.clone(), after_seq: g.after_seq, earliest_seq: g.earliest_seq })
+    }
+    if m.first is .Some(f) {
+        if seq != f { return .Ok(false) }
+        m.last_seq = f - 1i64
+        m.first = .None
+    }
+    if seq <= m.last_seq { return .Ok(false) }
+    if seq != m.last_seq + 1i64 {
+        let g = SshGapError { session_id: m.session_id.clone(), after_seq: m.last_seq, earliest_seq: .Some(seq) }
+        m.gap = .Some(SshGapError { session_id: g.session_id.clone(), after_seq: g.after_seq, earliest_seq: g.earliest_seq })
+        return .Err(g)
+    }
+    let restored_seq = m.kernel_count + m.seq_offset
+    let id_owned: Option<str> = match id { .Some(v) => .Some(v.clone()), .None => .None }
+    let req_owned: Option<str> = match request_id { .Some(v) => .Some(v.clone()), .None => .None }
+    m.records.push(SshMirrorRecord { seq: restored_seq, kind: kind.clone(), id: id_owned, request_id: req_owned, raw_json: raw_json.clone() })
+    m.kernel_count += 1i64
+    m.last_seq = seq
+    .Ok(true)
+}
+
+pub fn SshSessionMirror.mark_closed(mut m: SshSessionMirror, reason: str) { m.closed_reason = .Some(reason.clone()) }
+
+pub fn SshSessionMirror.replay_after(m: SshSessionMirror, after_seq: i64) -> Vec<SshMirrorRecord> {
+    let out: Vec<SshMirrorRecord> = []
+    let cursor = after_seq
+    for i in 0..m.records.len() {
+        let r = m.records[i]
+        if r.seq <= cursor { continue }
+        cursor = r.seq
+        out.push(ssh_clone_mirror_record(r))
+    }
+    out
+}
+
+pub fn SshSessionMirror.pair(m: SshSessionMirror, request_id: str) -> Option<(SshMirrorRecord, SshMirrorRecord)> {
+    let req_opt: Option<SshMirrorRecord> = .None
+    let res_opt: Option<SshMirrorRecord> = .None
+    for i in 0..m.records.len() {
+        let r = m.records[i]
+        if req_opt.is_none() && r.kind == "request" && r.id == .Some(request_id.clone()) {
+            req_opt = .Some(ssh_clone_mirror_record(r))
+        } else if res_opt.is_none() && r.kind == "response" && r.request_id == .Some(request_id.clone()) {
+            res_opt = .Some(ssh_clone_mirror_record(r))
+        }
+    }
+    match (move req_opt, move res_opt) { (.Some(q), .Some(a)) => .Some((move q, move a)), _ => .None }
+}
+
+pub struct SshSessionReplay {
+    pub current_client_id: u64
+    pub next_attempt_gen: u64
+    pub mirrors: Map<str, SshSessionMirror>
+    pub pending_gen: Map<str, u64>
+}
+
+pub fn SshSessionReplay.new(client_id: u64) -> SshSessionReplay { SshSessionReplay { current_client_id: client_id, next_attempt_gen: 1u64, mirrors: Map.new(), pending_gen: Map.new() } }
+
+pub fn SshSessionReplay.disconnect(mut rp: SshSessionReplay) { rp.pending_gen = Map.new() }
+
+pub fn SshSessionReplay.attach_client(mut rp: SshSessionReplay, client_id: u64) {
+    rp.disconnect()
+    rp.current_client_id = client_id
+}
+
+pub fn SshSessionReplay.is_active(rp: SshSessionReplay, client_id: u64, session_id: str, attempt_gen: u64) -> bool {
+    let cur_gen: Option<u64> = match try rp.pending_gen.get(session_id) { .Ok(g) => .Some(g), .Err(_) => .None }
+    rp.current_client_id == client_id && cur_gen == .Some(attempt_gen) && rp.mirrors.contains(session_id)
+}
+
+pub fn SshSessionReplay.begin_resume(mut rp: SshSessionReplay, client_id: u64, session_id: str, restart: bool) -> Result<u64, str> {
+    if rp.current_client_id != client_id { return .Err("The session replay was superseded.") }
+    let need_reset = restart || match try rp.mirrors.get(session_id) {
+        .Ok(m) => m.closed_reason.is_some() || m.gap.is_some(),
+        .Err(_) => false,
+    }
+    if need_reset {
+        rp.mirrors.insert(session_id.clone(), SshSessionMirror.new(session_id, .Some(0i64)))
+    } else if !rp.mirrors.contains(session_id) {
+        rp.mirrors.insert(session_id.clone(), SshSessionMirror.new(session_id, .None))
+    }
+    let gen = rp.next_attempt_gen
+    rp.next_attempt_gen += 1u64
+    rp.pending_gen.insert(session_id.clone(), gen)
+    .Ok(gen)
+}
+
+pub fn SshSessionReplay.on_record(
+    mut rp: SshSessionReplay, client_id: u64, session_id: str, seq: i64, kind: str, id: Option<str>, request_id: Option<str>, raw_json: str,
+) -> bool {
+    if rp.current_client_id != client_id { return false }
+    let mirror = match rp.mirrors.remove(session_id) {
+        .Some(m) => move m,
+        .None => SshSessionMirror.new(session_id, .None),
+    }
+    let applied = match mirror.apply(seq, kind, id, request_id, raw_json) {
+        .Ok(a) => a,
+        .Err(_) => { mirror.mark_closed("a record came that the host cannot place"); false },
+    }
+    rp.mirrors.insert(session_id.clone(), move mirror)
+    applied
+}
+
+pub fn SshSessionReplay.on_gap(mut rp: SshSessionReplay, client_id: u64, session_id: str, earliest_seq: i64) -> Result<(u64, i64), str> {
+    if rp.current_client_id != client_id { return .Err("The session replay was superseded.") }
+    if earliest_seq <= 0i64 { return .Err("what the machine kept of it was lost") }
+    let .Some(mirror) = rp.mirrors.remove(session_id) else { return .Err("what the machine kept of it was lost") }
+    let min_next = mirror.last_seq + 1i64
+    let first = if min_next > earliest_seq { min_next } else { earliest_seq }
+    mirror.resync(first)
+    rp.mirrors.insert(session_id.clone(), move mirror)
+    let gen = rp.next_attempt_gen
+    rp.next_attempt_gen += 1u64
+    rp.pending_gen.insert(session_id.clone(), gen)
+    .Ok((gen, first - 1i64))
+}
+
+pub fn SshSessionReplay.complete_attach(mut rp: SshSessionReplay, client_id: u64, session_id: str, attempt_gen: u64) -> Result<i64, str> {
+    if !rp.is_active(client_id, session_id, attempt_gen) { return .Err("The session replay was superseded.") }
+    let _ = rp.pending_gen.remove(session_id)
+    .Ok(match try rp.mirrors.get(session_id) { .Ok(m) => m.last_seq, .Err(_) => -1i64 })
+}
+
+pub fn SshSessionReplay.fail_resume(mut rp: SshSessionReplay, client_id: u64, session_id: str, attempt_gen: u64) {
+    if rp.is_active(client_id, session_id, attempt_gen) {
+        let _ = rp.pending_gen.remove(session_id)
+        let _ = rp.mirrors.remove(session_id)
+    }
+}
+
+pub fn ssh_extract_gap_earliest_seq(err: SshRemoteRpcError) -> Option<i64> {
+    if err.code != BROKER_ERR_GAP { return .None }
+    let .Some(djson) = err.data_json else { return .None }
+    let db = host_str_bytes(if djson.is_empty() { "{}" } else { djson })
+    let cur = std.json.Cursor.new(db.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let .Some(es) = acp_json_opt_i64(doc, "earliestSeq") else { return .None }
+    if es > 0i64 { .Some(es) } else { .None }
+}
+
+priv fn ssh_ingest_replay_notifications(
+    mut replay: SshSessionReplay, client_id: u64, target_session_id: str, move notifs: Vec<SshRemoteNotification>,
+) -> Vec<SshRemoteNotification> {
+    let out: Vec<SshRemoteNotification> = []
+    for n in move notifs {
+        match move n {
+            .SessionRecord { session_id, seq, record_json } => {
+                if session_id == target_session_id {
+                    let rb = host_str_bytes(if record_json.is_empty() { "{}" } else { record_json })
+                    let rcur = std.json.Cursor.new(rb.view_of())
+                    if (try rcur.next_doc()) is .Ok(.Some(rdoc)) {
+                        let rkind = acp_json_opt_str(rdoc, "kind") ?? "frame"
+                        if ssh_is_session_record_cursor(rdoc) || rkind == "frame" || rkind == "response" {
+                            let _ = replay.on_record(client_id, session_id, seq, rkind, acp_json_opt_str(rdoc, "id"), acp_json_opt_str(rdoc, "requestId"), record_json)
+                        }
+                    }
+                }
+                out.push(.SessionRecord { session_id, seq, record_json })
+            },
+            other => out.push(move other),
+        }
+    }
+    out
+}
+
+priv fn ssh_build_attach_params(session_id: str, host_id: str, runtime_id: str, after_seq: i64, claim_bridges: bool) -> str {
+    let aw = std.json.Writer.with_capacity(256)
+    aw.begin_object()
+    aw.field_str("sessionId", session_id)
+    aw.field_i64("afterSeq", after_seq)
+    if !host_id.is_empty() { aw.field_str("hostId", host_id) }
+    if !runtime_id.is_empty() { aw.field_str("runtimeId", runtime_id) }
+    if claim_bridges { aw.field_bool("claimBridges", true) }
+    aw.end_object()
+    aw.finish()
+}
+
+pub struct SshReplayAttachOpts {
+    pub host_id: str
+    pub runtime_id: str
+    pub after_seq_hint: i64
+    pub claim_bridges: bool
+    pub restart: bool
+}
+
+pub fn ssh_replay_attach_session(
+    mut client: SshRemoteClient, mut replay: SshSessionReplay, session_id: str, opts: SshReplayAttachOpts,
+) -> Result<(str, Vec<SshRemoteNotification>), SshRemoteRpcError> needs { std.sys.Clock } {
+    let attempt_gen = match replay.begin_resume(client.client_id, session_id, opts.restart) {
+        .Ok(g) => g,
+        .Err(msg) => return .Err(SshRemoteRpcError { code: -1i64, message: msg, data_json: .None }),
+    }
+    if !opts.restart && opts.after_seq_hint >= 0i64 {
+        if replay.mirrors.remove(session_id) is .Some(mir) {
+            if mir.last_seq == -1i64 && mir.first.is_none() { mir.resync(opts.after_seq_hint + 1i64) }
+            replay.mirrors.insert(session_id.clone(), move mir)
+        }
+    }
+    let first_res = client.rpc_call("session.attach", ssh_build_attach_params(session_id, opts.host_id, opts.runtime_id, opts.after_seq_hint, opts.claim_bridges), 10_000u64)
+    let d1 = std.mem.replace(mut client.pending_notifications, [])
+    let all_notifs = ssh_ingest_replay_notifications(mut replay, client.client_id, session_id, move d1)
+    let final_res: Result<str, SshRemoteRpcError> = match first_res {
+        .Ok(raw) => .Ok(raw),
+        .Err(err) => {
+            if ssh_extract_gap_earliest_seq(SshRemoteRpcError {
+                code: err.code, message: err.message.clone(),
+                data_json: match err.data_json { .Some(d) => .Some(d.clone()), .None => .None },
+            }) is .Some(earliest) {
+                match replay.on_gap(client.client_id, session_id, earliest) {
+                    .Ok((gap_gen, next_after)) => {
+                        attempt_gen = gap_gen
+                        let retry = client.rpc_call("session.attach", ssh_build_attach_params(session_id, opts.host_id, opts.runtime_id, next_after, opts.claim_bridges), 10_000u64)
+                        let d2 = std.mem.replace(mut client.pending_notifications, [])
+                        let more = ssh_ingest_replay_notifications(mut replay, client.client_id, session_id, move d2)
+                        for n in move more { all_notifs.push(move n) }
+                        retry
+                    },
+                    .Err(msg) => .Err(SshRemoteRpcError { code: BROKER_ERR_GAP, message: msg, data_json: .None }),
+                }
+            } else if err.message.contains("past the end") {
+                replay.mirrors.insert(session_id.clone(), SshSessionMirror.new(session_id, .Some(0i64)))
+                let retry = client.rpc_call("session.attach", ssh_build_attach_params(session_id, opts.host_id, opts.runtime_id, -1i64, opts.claim_bridges), 10_000u64)
+                let d2 = std.mem.replace(mut client.pending_notifications, [])
+                let more = ssh_ingest_replay_notifications(mut replay, client.client_id, session_id, move d2)
+                for n in move more { all_notifs.push(move n) }
+                retry
+            } else { .Err(err) }
+        },
+    }
+    match final_res {
+        .Ok(raw) => {
+            let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+            let rcur = std.json.Cursor.new(rb.view_of())
+            let sid_ok = match try rcur.next_doc() {
+                .Ok(.Some(doc)) => match acp_json_opt_str(doc, "sessionId") {
+                    .Some(rsid) => rsid == session_id,
+                    .None => true,
+                },
+                _ => false,
+            }
+            let closed_err: Option<str> = match try replay.mirrors.get(session_id) {
+                .Ok(mir) => match mir.closed_reason { .Some(r) => .Some(r.clone()), .None => .None },
+                .Err(_) => .None,
+            }
+            if !sid_ok || closed_err.is_some() {
+                replay.fail_resume(client.client_id, session_id, attempt_gen)
+                return .Err(SshRemoteRpcError { code: -1i64, message: closed_err ?? "Unexpected session replay response", data_json: .None })
+            }
+            let _ = replay.complete_attach(client.client_id, session_id, attempt_gen)
+            .Ok((raw, move all_notifs))
+        },
+        .Err(err) => { replay.fail_resume(client.client_id, session_id, attempt_gen); .Err(err) },
+    }
+}
+
+// ============================================================================
+// Section 4: `ThinRuntime` Proxy (`runtime.*` & `already_exists` Safety)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum SshThinRuntimeOp { Inventory, Models, Commands, Skills, McpServers, Tools, AuthStatus }
+
+pub struct SshAlreadyExistsInfo {
+    pub session_id: str
+    pub restricted: Option<bool>
+    pub runtime_id: Option<str>
+    pub cwd: Option<str>
+    pub profile_id: Option<str>
+}
+
+pub struct SshThinRuntime {
+    pub machine_id: str
+    pub runtime_id: str
+    pub placement: str
+    pub daemon_caps: Vec<str>
+    pub cached_inventory_json: Option<str>
+    pub cache_expires_ms: i64
+    pub brand_name: str
+    pub execution: Option<str>
+    pub session_caps_json: str
+}
+
+pub fn SshThinRuntime.new(machine_id: str, runtime_id: str, daemon_caps: Vec<str>) -> SshThinRuntime {
+    SshThinRuntime {
+        machine_id: machine_id.clone(), runtime_id: runtime_id.clone(), placement: "auto", daemon_caps: daemon_caps.clone(),
+        cached_inventory_json: .None, cache_expires_ms: 0i64, brand_name: runtime_id.clone(),
+        execution: .None, session_caps_json: "{}",
+    }
+}
+
+pub fn SshThinRuntime.requires_profile_upgrade(t: SshThinRuntime, has_profile: bool) -> bool {
+    has_profile && !host_vec_contains_str(t.daemon_caps, "runtime.profilePrepare")
+}
+
+pub fn ssh_thin_runtime_query(
+    mut client: SshRemoteClient, mut thin: SshThinRuntime, op: SshThinRuntimeOp,
+    params_json: str, fresh: bool, now_ms: i64,
+) -> Result<str, SshRemoteRpcError> needs { std.sys.Clock } {
+    let is_catalog = match op { .Commands | .Skills | .McpServers | .Tools => true, _ => false }
+    let method = match op {
+        .Inventory => "runtime.inventory", .Models => "runtime.models", .Commands => "runtime.commands",
+        .Skills => "runtime.skills", .McpServers => "runtime.mcpServers", .Tools => "runtime.tools",
+        .AuthStatus => "runtime.authStatus",
+    }
+    if op is .Inventory && !fresh && now_ms < thin.cache_expires_ms {
+        if thin.cached_inventory_json is .Some(cached) { return .Ok(cached.clone()) }
+    }
+    let req_params = if params_json.is_empty() || params_json == "{}" {
+        let w = std.json.Writer.with_capacity(64)
+        w.begin_object(); w.field_str("runtimeId", thin.runtime_id); w.end_object(); w.finish()
+    } else { params_json.clone() }
+    match client.rpc_call(method, req_params, 120_000u64) {
+        .Ok(raw) => {
+            if op is .Inventory {
+                thin.cached_inventory_json = .Some(raw.clone())
+                thin.cache_expires_ms = now_ms + SSH_THIN_CACHE_TTL_MS
+                let ib = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let icur = std.json.Cursor.new(ib.view_of())
+                if (try icur.next_doc()) is .Ok(.Some(idoc)) {
+                    if acp_json_opt_field(idoc, "brand") is .Some(bc) {
+                        if acp_json_opt_str(bc, "name") is .Some(bn) && !bn.is_empty() { thin.brand_name = bn }
+                    }
+                    thin.execution = acp_json_opt_str(idoc, "execution")
+                    if acp_json_opt_field(idoc, "capabilities") is .Some(cc) {
+                        thin.session_caps_json = match try acp_cursor_raw_str(cc) { .Ok(s) => s, .Err(_) => "{}" }
+                    }
+                }
+            }
+            .Ok(raw)
+        },
+        .Err(err) => {
+            if is_catalog {
+                let w = std.json.Writer.with_capacity(err.message.len() + 96u64)
+                w.begin_object()
+                w.field_str("kind", "unsupported")
+                w.field_str("code", "transport_unavailable")
+                w.field_str("reason", err.message)
+                w.end_object()
+                .Ok(w.finish())
+            } else { .Err(err) }
+        },
+    }
+}
+
+pub fn ssh_parse_already_exists(err: SshRemoteRpcError) -> Option<SshAlreadyExistsInfo> {
+    if err.code != BROKER_ERR_ALREADY_EXISTS { return .None }
+    let .Some(djson) = err.data_json else { return .None }
+    let db = host_str_bytes(if djson.is_empty() { "{}" } else { djson })
+    let cur = std.json.Cursor.new(db.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let .Some(sid) = acp_json_opt_str(doc, "sessionId") else { return .None }
+    if sid.is_empty() { return .None }
+    .Some(SshAlreadyExistsInfo {
+        session_id: sid, restricted: acp_json_opt_bool(doc, "restricted"),
+        runtime_id: acp_json_opt_str(doc, "runtimeId"), cwd: acp_json_opt_str(doc, "cwd"),
+        profile_id: acp_json_opt_str(doc, "profileId"),
+    })
+}
+
+pub fn ssh_validate_already_exists_takeover(
+    info: SshAlreadyExistsInfo, is_leader: bool, expected_runtime: str, expected_cwd: str, expected_profile_id: Option<str>,
+) -> Result<(), str> {
+    if is_leader {
+        if info.restricted != .Some(true) || info.runtime_id != .Some(expected_runtime.clone()) || info.cwd != .Some(expected_cwd.clone()) {
+            return .Err("Cannot verify Leader permissions on an existing SSH process. Close that session and retry.")
+        }
+    } else if info.restricted == .Some(true) {
+        return .Err("Existing SSH process is restricted to Leader permissions. Close that session and retry.")
+    }
+    let exp_p: Option<str> = match expected_profile_id { .Some(p) if !p.is_empty() => .Some(p.clone()), _ => .None }
+    let got_p: Option<str> = match info.profile_id { .Some(p) if !p.is_empty() => .Some(p.clone()), _ => .None }
+    if exp_p != got_p {
+        return .Err("Existing SSH process belongs to a different account profile. Close that session and retry.")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Section 5: Host `McpBridge` Forwarder Hook & SQLite Idempotency Cache
+// ============================================================================
+
+pub struct SshMcpBridgeEntry {
+    pub bridge_id: str
+    pub name: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub session_id: str
+    pub mcp_session_id: Option<str>
+    pub shim_epoch: u64
+    pub host_lost: bool
+}
+
+pub struct SshMcpForwardResult {
+    pub ok: bool
+    pub lines: Vec<str>
+    pub mcp_session_id: Option<str>
+    pub warning: Option<str>
+}
+
+pub struct SshMcpBridge {
+    pub entries: Map<str, SshMcpBridgeEntry>
+    pub session_bridges: Map<str, Vec<str>>
+    pub warnings: Vec<str>
+}
+
+priv fn ssh_sort_pairs_by_key(mut pairs: Vec<(str, str)>) {
+    let n = pairs.len()
+    if n <= 1u64 { return }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && pairs[j - 1u64].0 > pairs[j].0 {
+            let tmp = (pairs[j - 1u64].0.clone(), pairs[j - 1u64].1.clone())
+            pairs[j - 1u64] = (pairs[j].0.clone(), pairs[j].1.clone())
+            pairs[j] = tmp
+            j -= 1u64
+        }
+    }
+}
+
+priv fn ssh_canonical_cursor(cur: std.json.Cursor, depth: u32) -> Result<str, str> {
+    if depth > 32u32 { return .Err("JSON nesting too deep") }
+    let kind = match try cur.kind() { .Ok(k) => k, .Err(_) => return .Err("invalid JSON value") }
+    match kind {
+        .Null => .Ok("null"),
+        .Bool => match try cur.as_bool() { .Ok(v) => .Ok(if v { "true" } else { "false" }), .Err(_) => .Err("bad bool") },
+        .Number => match try acp_cursor_raw_str(cur) { .Ok(s) => .Ok(s), .Err(_) => .Err("bad number") },
+        .Str => {
+            let s = match try cur.as_str() { .Ok(v) => v, .Err(_) => return .Err("bad string") }
+            let w = std.json.Writer.with_capacity(s.len() + 8u64); w.str(s); .Ok(w.finish())
+        },
+        .Array => {
+            let out = std.bytes.Bytes.with_capacity(64); out.push_byte('[')
+            let iter = cur; let first = true
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if !first { out.push_byte(',') }
+                first = false
+                match ssh_canonical_cursor(el, depth + 1u32) { .Ok(s) => out.push_str(s), .Err(e) => return .Err(e) }
+                continue
+            }
+            out.push_byte(']'); .Ok(out.into_str_lossy())
+        },
+        .Object => {
+            let pairs: Vec<(str, str)> = []
+            let iter = cur
+            loop {
+                let entry_opt = try { iter.next_field()? } catch { std.json.Bad { .. } => return .Err("bad object") }
+                let .Some(entry) = entry_opt else { break }
+                let v = match ssh_canonical_cursor(entry.value, depth + 1u32) { .Ok(s) => s, .Err(e) => return .Err(e) }
+                pairs.push((entry.key_str() ?? "", v))
+                continue
+            }
+            ssh_sort_pairs_by_key(mut pairs)
+            let out = std.bytes.Bytes.with_capacity(64); out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let kw = std.json.Writer.with_capacity(pairs[i].0.len() + 4u64); kw.str(pairs[i].0)
+                out.push_str(kw.finish()); out.push_byte(':'); out.push_str(pairs[i].1)
+            }
+            out.push_byte('}'); .Ok(out.into_str_lossy())
+        },
+    }
+}
+
+pub fn ssh_canonical_json(raw: str) -> Result<str, str> {
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => return .Err("invalid JSON") }) else {
+        return .Err("empty JSON")
+    }
+    ssh_canonical_cursor(doc, 0u32)
+}
+
+pub fn ssh_mcp_tool_idempotency_key(bridge_id: str, shim_epoch: u64, line: str) -> Option<str> {
+    let b = host_str_bytes(line)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .None }
+    if (acp_json_opt_str(doc, "method") ?? "") != "tools/call" { return .None }
+    let .Some(id_cur) = acp_json_opt_field(doc, "id") else { return .None }
+    let ik = acp_json_kind_or_null(id_cur)
+    let (tag, id_text) = if ik == .Number {
+        ("n", match try acp_cursor_raw_str(id_cur) { .Ok(s) => s, .Err(_) => return .None })
+    } else if ik == .Str {
+        ("s", match try id_cur.as_str() { .Ok(s) => s, .Err(_) => return .None })
+    } else { return .None }
+    let payload_raw = match acp_json_opt_field(doc, "params") {
+        .Some(pcur) if acp_json_kind_or_null(pcur) == .Object => {
+            let nr = match acp_json_opt_field(pcur, "name") { .Some(c) => match try acp_cursor_raw_str(c) { .Ok(s) => s, .Err(_) => "null" }, .None => "null" }
+            let ar = match acp_json_opt_field(pcur, "arguments") { .Some(c) => match try acp_cursor_raw_str(c) { .Ok(s) => s, .Err(_) => "null" }, .None => "null" }
+            "{\"name\":$nr,\"arguments\":$ar}"
+        },
+        _ => "null",
+    }
+    let canon = match ssh_canonical_json(payload_raw) { .Ok(c) => c, .Err(_) => "null" }
+    let digest = host_str_slice(host_sha256_str(canon), 0u64, 32u64)
+    .Some("$bridge_id:$shim_epoch:$tag:$id_text:$digest")
+}
+
+priv fn ssh_mcp_emit_err_for_obj(obj: std.json.Cursor, code: i64, message: str, mut dst: Vec<str>) {
+    if acp_json_kind_or_null(obj) != .Object { return }
+    let .Some(id_cur) = acp_json_opt_field(obj, "id") else { return }
+    let ik = acp_json_kind_or_null(id_cur)
+    if ik != .Number && ik != .Str { return }
+    let raw_id = match try acp_cursor_raw_str(id_cur) { .Ok(s) => s, .Err(_) => return }
+    let w = std.json.Writer.with_capacity(message.len() + 96u64)
+    w.begin_object(); w.field_str("jsonrpc", "2.0"); w.field_raw("id", raw_id) ?? ()
+    w.key("error"); w.begin_object(); w.field_i64("code", code); w.field_str("message", message); w.end_object(); w.end_object()
+    dst.push("${w.finish()}\n")
+}
+
+pub fn ssh_mcp_jsonrpc_error_lines(data: str, code: i64, message: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = host_str_bytes(data)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { return out }
+    let dk = acp_json_kind_or_null(doc)
+    if dk == .Object { ssh_mcp_emit_err_for_obj(doc, code, message, mut out) }
+    else if dk == .Array {
+        let iter = doc
+        loop { let .Some(el) = acp_json_next_elem(mut iter) else { break }; ssh_mcp_emit_err_for_obj(el, code, message, mut out); continue }
+    }
+    out
+}
+
+pub fn ssh_mcp_idempotency_get(db: SqliteDb, key: str, now_ms: i64, ttl_ms: i64) -> Option<str> needs { SqliteFfi } {
+    let cutoff = now_ms - (if ttl_ms > 0i64 { ttl_ms } else { 0i64 })
+    match try {
+        let stmt = db.prepare("SELECT response FROM mcp_tool_idempotency WHERE key = ?1 AND created_at >= ?2 LIMIT 1;")?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, key)?; stmt.bind_i64(2, cutoff)?
+        let res: Option<str> = match stmt.step()? { .Row => stmt.column_text_opt(0)?, .Done => .None }
+        res
+    } { .Ok(v) => v, .Err(_) => .None }
+}
+
+pub fn ssh_mcp_idempotency_set(db: SqliteDb, key: str, response: str, now_ms: i64) -> bool needs { SqliteFfi } {
+    match try {
+        let stmt = db.prepare("INSERT OR REPLACE INTO mcp_tool_idempotency (key, response, created_at) VALUES (?1, ?2, ?3);")?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, key)?; stmt.bind_text(2, response)?; stmt.bind_i64(3, now_ms)?
+        let _ = stmt.step()?
+        true
+    } { .Ok(v) => v, .Err(_) => false }
+}
+
+pub fn ssh_mcp_idempotency_sweep(db: SqliteDb, now_ms: i64, ttl_ms: i64) -> i64 needs { SqliteFfi } {
+    let cutoff = now_ms - (if ttl_ms > 0i64 { ttl_ms } else { SSH_MCP_IDEMPOTENCY_TTL_MS })
+    match try {
+        let stmt = db.prepare("DELETE FROM mcp_tool_idempotency WHERE created_at < ?1;")?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, cutoff)?
+        let _ = stmt.step()?
+        db.query_i64("SELECT changes();")?
+    } { .Ok(n) => n, .Err(_) => 0i64 }
+}
+
+priv fn ssh_parse_loopback_http_url(url: str) -> Option<(u16, str)> {
+    let rest = if host_starts_with(url, "http://127.0.0.1:") || host_starts_with(url, "http://localhost:") {
+        host_str_slice(url, 17u64, url.len())
+    } else { return .None }
+    let slash = host_str_find_byte(rest, '/', 0u64) ?? rest.len()
+    let port_opt: Option<u64> = try std.num.parse_u64(host_str_slice(rest, 0u64, slash))
+    let .Some(port_u64) = port_opt else { return .None }
+    if port_u64 == 0u64 || port_u64 > 65_535u64 { return .None }
+    .Some((port_u64.to_u16(), if slash < rest.len() { host_str_slice(rest, slash, rest.len()) } else { "/" }))
+}
+
+priv fn ssh_mcp_err_result(line: str, msg: str, sid: Option<str>, warn: str) -> SshMcpForwardResult {
+    let sid_owned: Option<str> = match sid { .Some(v) => .Some(v.clone()), .None => .None }
+    SshMcpForwardResult { ok: false, lines: ssh_mcp_jsonrpc_error_lines(line, BROKER_ERR_BRIDGE_DISCONNECTED, msg), mcp_session_id: sid_owned, warning: .Some(warn.clone()) }
+}
+
+priv fn ssh_decode_http_chunked(body: str) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let pos: u64 = 0u64
+    let n = body.len()
+    loop {
+        if pos >= n { return .Err("truncated chunked body") }
+        let cr_opt: Option<u64> = .None
+        for i in pos..n {
+            if i + 1u64 < n && body.byte(i) == '\r' && body.byte(i + 1u64) == '\n' { cr_opt = .Some(i); break }
+        }
+        let .Some(cr) = cr_opt else { return .Err("missing chunk size CRLF") }
+        let hex_end = host_str_find_byte(body, ';', pos) ?? cr
+        let sz_str = host_str_slice(body, pos, if hex_end < cr { hex_end } else { cr }).trim()
+        if sz_str.is_empty() { return .Err("empty chunk size") }
+        let sz: u64 = 0u64
+        for j in 0..sz_str.len() {
+            let b = sz_str.byte(j)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+                else { return .Err("invalid chunk size hex") }
+            if sz > WIRE_MAX_PAYLOAD_BYTES { return .Err("chunk size overflow") }
+            sz = (sz << 4) | d
+        }
+        let data_start = cr + 2u64
+        if sz == 0u64 { return .Ok(out.into_str_lossy()) }
+        if data_start + sz + 2u64 > n { return .Err("truncated chunk payload") }
+        for k in 0..sz { out.push_byte(body.byte(data_start + k)) }
+        if body.byte(data_start + sz) != '\r' || body.byte(data_start + sz + 1u64) != '\n' { return .Err("missing chunk trailer CRLF") }
+        pos = data_start + sz + 2u64
+        continue
+    }
+}
+
+pub fn ssh_mcp_forward_http_loopback(
+    url: str, headers: Vec<(str, str)>, mcp_session_id: Option<str>, line: str, timeout_sec: i64,
+) -> SshMcpForwardResult needs { std.sys.Net } {
+    let .Some((port, path)) = ssh_parse_loopback_http_url(url) else {
+        return ssh_mcp_err_result(line, "unsupported bridge URL", mcp_session_id, "unsupported loopback bridge URL: $url")
+    }
+    let timeout = std.os.Timespec { sec: if timeout_sec > 0i64 { timeout_sec } else { 15i64 }, nsec: 0i64 }
+    let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) {
+        .Ok(f) => f,
+        .Err(_) => return ssh_mcp_err_result(line, "host MCP server unreachable", mcp_session_id, "connect failed on port $port"),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let body = line.trim()
+    let req = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    req.push_str("POST $path HTTP/1.1\r\nHost: 127.0.0.1:${port.to_u64()}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\n")
+    if mcp_session_id is .Some(sid) && !sid.is_empty() { req.push_str("mcp-session-id: $sid\r\n") }
+    for i in 0..headers.len() { req.push_str("${headers[i].0}: ${headers[i].1}\r\n") }
+    req.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    if (try std.sys.Net.send(fd, req.view_of())) is .Err(_) {
+        return ssh_mcp_err_result(line, "failed sending to host MCP server", mcp_session_id, "HTTP send failed")
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let max_http = WIRE_MAX_PAYLOAD_BYTES + 16_384u64
+    let truncated = false
+    loop {
+        let got = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+        if rx.len() > max_http { truncated = true; break }
+    }
+    if truncated { return ssh_mcp_err_result(line, "host MCP response exceeded 4 MiB limit", mcp_session_id, "MCP HTTP response overflow") }
+    let raw = rx.into_str_lossy()
+    let sep_opt: Option<u64> = .None
+    for i in 0..raw.len() {
+        if i + 3u64 < raw.len() && raw.byte(i) == '\r' && raw.byte(i + 1u64) == '\n' && raw.byte(i + 2u64) == '\r' && raw.byte(i + 3u64) == '\n' {
+            sep_opt = .Some(i); break
+        }
+    }
+    let .Some(sep) = sep_opt else { return ssh_mcp_err_result(line, "malformed HTTP response from MCP server", mcp_session_id, "malformed HTTP response") }
+    let head = host_str_slice(raw, 0u64, sep)
+    let raw_body = host_str_slice(raw, sep + 4u64, raw.len())
+    let next_sid: Option<str> = match mcp_session_id { .Some(v) => .Some(v.clone()), .None => .None }
+    let is_chunked = false
+    let pos: u64 = 0u64
+    while pos < head.len() {
+        let nl = host_str_find_byte(head, '\n', pos) ?? head.len()
+        let hline = host_str_slice(head, pos, nl).trim()
+        if host_starts_with_ci(hline, "mcp-session-id:") {
+            let v = host_str_slice(hline, 15u64, hline.len()).trim()
+            if !v.is_empty() { next_sid = .Some(v) }
+        } else if host_starts_with_ci(hline, "transfer-encoding:") && host_ascii_lower(hline).contains("chunked") {
+            is_chunked = true
+        }
+        pos = nl + 1u64
+    }
+    if !(host_starts_with(head, "HTTP/1.1 2") || host_starts_with(head, "HTTP/1.0 2")) {
+        return ssh_mcp_err_result(line, "host MCP server returned error status", next_sid, "MCP HTTP non-2xx")
+    }
+    let resp_body = if is_chunked {
+        match ssh_decode_http_chunked(raw_body) {
+            .Ok(dec) => dec.trim(),
+            .Err(msg) => return ssh_mcp_err_result(line, "malformed chunked HTTP response from MCP server", next_sid, msg),
+        }
+    } else { raw_body.trim() }
+    let out_lines: Vec<str> = []
+    if !resp_body.is_empty() {
+        if resp_body.byte(0u64) == '{' || resp_body.byte(0u64) == '[' {
+            out_lines.push("$resp_body\n")
+        } else {
+            let bp: u64 = 0u64
+            while bp < resp_body.len() {
+                let bnl = host_str_find_byte(resp_body, '\n', bp) ?? resp_body.len()
+                let bline = host_str_slice(resp_body, bp, bnl).trim()
+                if host_starts_with(bline, "data:") {
+                    let payload = host_str_slice(bline, 5u64, bline.len()).trim()
+                    if !payload.is_empty() { out_lines.push("$payload\n") }
+                }
+                bp = bnl + 1u64
+            }
+        }
+    }
+    SshMcpForwardResult { ok: true, lines: out_lines, mcp_session_id: next_sid, warning: .None }
+}
+
+pub fn SshMcpBridge.new() -> SshMcpBridge { SshMcpBridge { entries: Map.new(), session_bridges: Map.new(), warnings: [] } }
+
+pub fn SshMcpBridge.register(mut mb: SshMcpBridge, bridge_id: str, name: str, url: str, headers: Vec<(str, str)>, session_id: str) {
+    mb.entries.insert(bridge_id.clone(), SshMcpBridgeEntry {
+        bridge_id: bridge_id.clone(), name: name.clone(), url: url.clone(), headers: headers.clone(),
+        session_id: session_id.clone(), mcp_session_id: .None, shim_epoch: 0u64, host_lost: false,
+    })
+    if !session_id.is_empty() {
+        let list = match mb.session_bridges.remove(session_id) { .Some(v) => move v, .None => [] }
+        if !host_vec_contains_str(list, bridge_id) { list.push(bridge_id.clone()) }
+        mb.session_bridges.insert(session_id.clone(), move list)
+    }
+}
+
+pub fn SshMcpBridge.shim_gone(mut mb: SshMcpBridge, bridge_id: str) {
+    if mb.entries.remove(bridge_id) is .Some(e) {
+        e.mcp_session_id = .None
+        e.shim_epoch += 1u64
+        mb.entries.insert(bridge_id.clone(), move e)
+    }
+}
+
+pub fn SshMcpBridge.handle_host_lost(mut mb: SshMcpBridge, bridge_id: str, reason: str) {
+    if mb.entries.remove(bridge_id) is .Some(e) {
+        e.mcp_session_id = .None; e.shim_epoch += 1u64; e.host_lost = true
+        mb.entries.insert(bridge_id.clone(), move e)
+    }
+    mb.warnings.push("mcp.hostLost bridge=$bridge_id reason=$reason")
+}
+
+pub fn SshMcpBridge.close_bridge(mut mb: SshMcpBridge, bridge_id: str, reason: str) -> Option<(str, str)> {
+    if mb.entries.remove(bridge_id).is_none() { return .None }
+    let w = std.json.Writer.with_capacity(bridge_id.len() + reason.len() + 48u64)
+    w.begin_object(); w.field_str("bridgeId", bridge_id); w.field_str("reason", reason); w.end_object()
+    .Some(("mcp.close", w.finish()))
+}
+
+pub fn SshMcpBridge.build_claim(mb: SshMcpBridge, session_id: str) -> (str, str) {
+    let w = std.json.Writer.with_capacity(session_id.len() + 32u64)
+    w.begin_object(); w.field_str("sessionId", session_id); w.end_object()
+    ("mcp.claim", w.finish())
+}
+
+pub fn SshMcpBridge.forget_session(mut mb: SshMcpBridge, session_id: str) {
+    if mb.session_bridges.remove(session_id) is .Some(ids) {
+        for i in 0..ids.len() { let _ = mb.entries.remove(ids[i]) }
+    }
+}
+
+priv fn ssh_mcp_encode_write_params(bridge_id: str, data: str) -> str {
+    let w = std.json.Writer.with_capacity(bridge_id.len() + data.len() + 48u64)
+    w.begin_object(); w.field_str("bridgeId", bridge_id); w.field_str("data", data); w.end_object(); w.finish()
+}
+
+pub fn SshMcpBridge.handle_from_remote(
+    mut mb: SshMcpBridge, db: SqliteDb, bridge_id: str, data: str, now_ms: i64,
+) -> Vec<(str, str)> needs { SqliteFfi, std.sys.Net } {
+    let out: Vec<(str, str)> = []
+    let .Some(entry) = mb.entries.remove(bridge_id) else {
+        for line in ssh_mcp_jsonrpc_error_lines(data, BROKER_ERR_UNKNOWN_BRIDGE, "no bridge $bridge_id on the host") {
+            out.push(("mcp.write", ssh_mcp_encode_write_params(bridge_id, line)))
+        }
+        return out
+    }
+    let call_key = ssh_mcp_tool_idempotency_key(bridge_id, entry.shim_epoch, data)
+    if call_key is .Some(ck) {
+        if ssh_mcp_idempotency_get(db, ck, now_ms, SSH_MCP_IDEMPOTENCY_TTL_MS) is .Some(cached) {
+            mb.entries.insert(bridge_id.clone(), move entry)
+            out.push(("mcp.write", ssh_mcp_encode_write_params(bridge_id, cached)))
+            return out
+        }
+    }
+    let fwd = ssh_mcp_forward_http_loopback(
+        entry.url, entry.headers,
+        match entry.mcp_session_id { .Some(s) => .Some(s.clone()), .None => .None },
+        data, 15i64,
+    )
+    entry.mcp_session_id = fwd.mcp_session_id
+    if fwd.warning is .Some(w) { mb.warnings.push("[ssh] bridge $bridge_id: $w") }
+    if fwd.ok && fwd.lines.len() == 1u64 {
+        if call_key is .Some(ck) {
+            let _ = ssh_mcp_idempotency_set(db, ck, fwd.lines[0], now_ms)
+        }
+    }
+    for i in 0..fwd.lines.len() { out.push(("mcp.write", ssh_mcp_encode_write_params(bridge_id, fwd.lines[i]))) }
+    mb.entries.insert(bridge_id.clone(), move entry)
+    out
+}
+
+pub fn SshMcpBridge.handle_notification(
+    mut mb: SshMcpBridge, db: SqliteDb, notif: SshRemoteNotification, now_ms: i64,
+) -> Vec<(str, str)> needs { SqliteFfi, std.sys.Net } {
+    match notif {
+        .McpOpen { bridge_id, name, url, session_id } => {
+            if !bridge_id.is_empty() && !url.is_empty() { mb.register(bridge_id, name, url, [], session_id) }
+            []
+        },
+        .McpWrite { bridge_id, data } => mb.handle_from_remote(db, bridge_id, data, now_ms),
+        .McpClose { bridge_id, .. } => { mb.shim_gone(bridge_id); [] },
+        .McpHostLost { bridge_id, reason, .. } => { mb.handle_host_lost(bridge_id, reason); [] },
+        _ => [],
+    }
+}
+
+// ============================================================================
+// Section 6: Remote File & LayerFS Transfer (`putBytes` & `sendLayerPackage`)
+// ============================================================================
+
+pub fn ssh_after_fence(stdout: str) -> Option<Vec<str>> {
+    let found = false
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos <= stdout.len() {
+        let nl = host_str_find_byte(stdout, '\n', pos) ?? stdout.len()
+        let end = if nl > pos && stdout.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        let line = host_str_slice(stdout, pos, end)
+        if !found { if line == SSH_TRANSFER_FENCE { found = true } }
+        else if !line.is_empty() { out.push(line) }
+        if nl == stdout.len() { break }
+        pos = nl + 1u64
+    }
+    if found { .Some(out) } else { .None }
+}
+
+pub fn ssh_remote_path(parts: Vec<str>) -> Result<str, str> {
+    if parts.is_empty() { return .Err("remote transfer path cannot be empty") }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("\"$$HOME/$SSH_REMOTE_ROOT_NAME")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." { return .Err("invalid remote path segment '$seg'") }
+        for j in 0..seg.len() {
+            let b = seg.byte(j)
+            let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+            if !safe { return .Err("unsafe character in remote path segment '$seg'") }
+        }
+        out.push_byte('/'); out.push_str(seg)
+    }
+    out.push_byte('"')
+    .Ok(out.into_str_lossy())
+}
+
+pub fn ssh_build_same_size_script(remote_word: str, byte_len: u64) -> str {
+    let q_fence = ssh_shell_quote(SSH_TRANSFER_FENCE)
+    "printf '%s\\n' $q_fence\nf=$remote_word\nif [ -f \"$$f\" ]; then b=\"$$(wc -c < \"$$f\" | tr -d '[:space:]')\"; if [ \"$$b\" = $byte_len ]; then printf '%s\\n' \"$$f\"; exit 0; fi; fi\nprintf 'absent\\n'"
+}
+
+pub fn ssh_build_transfer_script(remote_word: str, byte_len: u64, sha256: str, stage_id: str) -> Result<str, str> {
+    if !ssh_valid_sha256_hex(sha256) { return .Err("Invalid transfer digest") }
+    if stage_id.is_empty() || host_str_has_nul(stage_id) { return .Err("Invalid transfer stage id") }
+    let q_fence = ssh_shell_quote(SSH_TRANSFER_FENCE)
+    .Ok(
+        "printf '%s\\n' $q_fence\nf=$remote_word\nd=\"$$(dirname \"$$f\")\"\nmkdir -p \"$$d\" && chmod 700 \"$$d\" || exit 1\numask 077\nstage=\"$$d/.yuki-transfer-$stage_id\"\nmkdir -m 700 \"$$stage\" || exit 1\ntrap 'rm -rf \"$$stage\"' EXIT\ntrap 'exit 1' HUP INT TERM\ncat > \"$$stage/file\" && chmod 600 \"$$stage/file\" || exit 1\nif command -v sha256sum >/dev/null 2>&1; then\n  got=\"$$(sha256sum < \"$$stage/file\" | cut -d' ' -f1)\"\n  expected=\"$sha256\"\nelif command -v shasum >/dev/null 2>&1; then\n  got=\"$$(shasum -a 256 < \"$$stage/file\" | cut -d' ' -f1)\"\n  expected=\"$sha256\"\nelse\n  got=\"bytes=$$(wc -c < \"$$stage/file\" | tr -d '[:space:]')\"\n  expected=\"bytes=$byte_len\"\nfi\n[ \"$$got\" = \"$$expected\" ] || { printf 'wrong %s\\n' \"$$got\"; exit 1; }\n[ ! -d \"$$f\" ] && mv -f \"$$stage/file\" \"$$f\" || exit 1\nprintf '%s\\n' \"$$got\"\nprintf '%s\\n' \"$$f\"",
+    )
+}
+
+priv fn ssh_run_script_with_stdin(
+    spec: HostRemoteSshSpec, script: str, stdin_opt: Option<[u8]>, timeout_ms: u64,
+) -> Result<(i32, str, str), str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(spec.ssh_bin)
+    for i in 0..spec.base_args.len() { std.sys.arg(mut cmd, spec.base_args[i]) }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if stdin_opt.is_some() { .Pipe } else { .Null }, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err("failed to spawn ssh transfer: ${err.kind.message()}"),
+    }
+    let child_pid = child.pid()
+    let write_err: Option<str> = if stdin_opt is .Some(bytes) {
+        let werr: Option<str> = match try child.write_all(bytes) { .Ok(_) => .None, .Err(err) => .Some(err.kind.message()) }
+        child.close_stdin()
+        werr
+    } else { .None }
+    let limit = if timeout_ms > 0u64 { timeout_ms } else { SSH_TRANSFER_TIMEOUT_MS }
+    let deadline = std.sys.Clock.now() + limit * 1_000_000u64
+    let out_buf = std.bytes.Bytes.with_capacity(512)
+    let err_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
+    let scratch = std.bytes.Bytes.with_capacity(2048)
+    let exit_code: Option<i32> = .None
+    let eof_out = false
+    loop {
+        ssh_drain_child_stderr(mut child, mut err_buf)
+        if !eof_out {
+            let now_ns = std.sys.Clock.now()
+            let rem = if deadline > now_ns { deadline - now_ns } else { 0u64 }
+            let got = ssh_read_stdout_slice(mut child, mut scratch, if rem > 50_000_000u64 { 50_000_000u64 } else { rem })
+            if got > 0i64 { out_buf.push_bytes(scratch.view_of()) } else if got == 0i64 { eof_out = true }
+        }
+        if (try child.try_wait()) is .Ok(.Some(status)) {
+            exit_code = .Some(match status { .Code { code } => code.to_i32(), .Signal { number } => -(number.to_i32()), _ => -1i32 })
+            for _ in 0..8 {
+                let n = ssh_read_stdout_slice(mut child, mut scratch, 0u64)
+                if n <= 0i64 { break }
+                out_buf.push_bytes(scratch.view_of())
+            }
+            ssh_drain_child_stderr(mut child, mut err_buf)
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            child.abort(); let _ = wait_pid_gone(child_pid, 500)
+            return .Err("SSH transfer timed out after ${limit}ms")
+        }
+        continue
+    }
+    child.abort(); let _ = wait_pid_gone(child_pid, 200)
+    let code = exit_code ?? -1i32
+    let out_str = out_buf.into_str_lossy()
+    let err_str = err_buf.redacted_text()
+    if write_err is .Some(werr) && (code == 0i32 || (out_str.is_empty() && err_str.is_empty())) {
+        return .Err("failed writing transfer bytes: $werr")
+    }
+    .Ok((code, out_str, err_str))
+}
+
+priv fn ssh_upload_verified_bytes(
+    spec: HostRemoteSshSpec, remote_word: str, bytes: [u8], sha256: str, timeout_ms: u64, label: str,
+) -> Result<str, str> needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let stage_id = match try host_random_id("", 12u64) { .Ok(id) => id, .Err(e) => return .Err(e.format()) }
+    let script = match ssh_build_transfer_script(remote_word, bytes.len, sha256, stage_id) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let (code, stdout, stderr) = match ssh_run_script_with_stdin(spec, script, .Some(bytes), timeout_ms) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let lines = ssh_after_fence(stdout) ?? []
+    let said = if !lines.is_empty() { lines[0] } else { "" }
+    let final_path = if lines.len() > 1u64 { lines[lines.len() - 1u64] } else { "" }
+    let checked = said == sha256 || said == "bytes=${bytes.len}"
+    if code != 0i32 || !checked || final_path.is_empty() {
+        let detail = if !stderr.is_empty() { stderr.clone() } else if !said.is_empty() { said.clone() } else { "code=$code" }
+        return .Err("$label transfer failed: $detail")
+    }
+    .Ok(final_path.clone())
+}
+
+pub fn ssh_put_bytes(
+    spec: HostRemoteSshSpec, remote_rel_parts: Vec<str>, bytes: [u8], transfer_timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let remote_word = match ssh_remote_path(remote_rel_parts) { .Ok(w) => w, .Err(e) => return .Err(e) }
+    let look_script = ssh_build_same_size_script(remote_word, bytes.len)
+    if ssh_run_script_with_stdin(spec, look_script, .None, 30_000u64) is .Ok((code, stdout, _)) && code == 0i32 {
+        if ssh_after_fence(stdout) is .Some(lines) && !lines.is_empty() && lines[0] != "absent" {
+            return .Ok(lines[0].clone())
+        }
+    }
+    ssh_upload_verified_bytes(spec, remote_word, bytes, host_sha256_hex(bytes), transfer_timeout_ms, "remote putBytes")
+}
+
+pub fn ssh_send_layer_package(
+    spec: HostRemoteSshSpec, local_dir: str, digest: str, transfer_timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if !ssh_valid_sha256_hex(digest) { return .Err("Invalid LayerFS digest") }
+    let filename = "$digest.tar.gz"
+    let local_path = std.path.join(local_dir, filename)
+    let buf = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(local_path, mut buf)) is .Err(err) {
+        return .Err("failed reading LayerFS package '$local_path': ${err.kind.message()}")
+    }
+    if buf.len() == 0u64 || buf.len() > SSH_TRANSFER_MAX_LAYER_BYTES { return .Err("Invalid LayerFS package size (${buf.len()})") }
+    if host_sha256_hex(buf.view_of()) != digest { return .Err("LayerFS package local SHA-256 mismatch") }
+    let remote_word = match ssh_remote_path(["tools", "layerfs", filename]) { .Ok(w) => w, .Err(e) => return .Err(e) }
+    ssh_upload_verified_bytes(spec, remote_word, buf.view_of(), digest, transfer_timeout_ms, "LayerFS")
+}
+
+// ============================================================================
+// Section 7: Unified Reusable Machine RPC Entrypoint (Waves 3B/3C)
+// ============================================================================
+
+pub fn ssh_remote_open_for_machine(
+    db: SqliteDb, rt: HostRuntimeState, machine_id: str, auto_start: bool,
+) -> Result<(SshRemoteClient, HostRemoteSshSpec), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let target = match try execution_resolve_target(db, machine_id, .None, rt.writer_epoch) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let (owner_host_id, ssh_conn_gen) = match target {
+        .RemoteSsh { owner_host_id, ssh_conn_gen, .. } => (owner_host_id, ssh_conn_gen),
+        other => return .Err(api_target_unavailable_msg(other)),
+    }
+    let spec = match api_resolve_remote_ssh_spec(db, rt, machine_id, owner_host_id, ssh_conn_gen) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let expected_sha: Option<str> = match api_ssh_read_remote_meta(db, spec.ssh_host_id) {
+        .Some(raw) => {
+            let mb = host_str_bytes(raw)
+            let mc = std.json.Cursor.new(mb.view_of())
+            match try mc.next_doc() { .Ok(.Some(md)) => acp_json_opt_str(md, "expectedSha256"), _ => .None }
+        },
+        .None => .None,
+    }
+    let opened = match try ssh_client_open_bridge(spec, expected_sha, ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+        .Ok(.Some(c)) => move c,
+        .Ok(.None) => {
+            if !auto_start { return .Err(("machine_offline", "remote daemon is not running on '$machine_id'")) }
+            if api_remote_ensure_daemon_started(spec) is .Err(msg) {
+                return .Err(("machine_offline", "remote daemon unavailable on '$machine_id': $msg"))
+            }
+            match try ssh_client_open_bridge(spec, expected_sha, ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+                .Ok(.Some(c2)) => move c2,
+                .Ok(.None) => return .Err(("machine_offline", "remote daemon still unavailable after start on '$machine_id'")),
+                .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),
+            }
+        },
+        .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),
+    }
+    .Ok((move opened, spec))
+}
+
+pub fn ssh_remote_machine_rpc(
+    db: SqliteDb, rt: HostRuntimeState, machine_id: str, method: str, params_json: str, timeout_ms: u64, require_cap: Option<str>,
+) -> Result<(str, u64), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err(e) => return .Err(e),
+    }
+    let (client, spec) = move opened
+    if require_cap is .Some(cap) && !cap.is_empty() && !client.has_capability(cap) {
+        client.close()
+        return .Err(("remote_upgrade_required", "remote daemon on '$machine_id' lacks $cap capability"))
+    }
+    let res = client.rpc_call(method, params_json, timeout_ms)
+    client.close()
+    match res {
+        .Ok(raw) => .Ok((raw, spec.ssh_conn_gen)),
+        .Err(err) => .Err(("machine_offline", "remote daemon $method failed on '$machine_id': ${err.message}")),
+    }
+}

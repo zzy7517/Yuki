@@ -30,7 +30,7 @@
 
 ## 运行时管理
 
-[可选运行时](../packages/runtimes/src/offer.ts)包括 OAR 默认注册的 15 个运行时、项目维护的 Cursor CLI 和社区版 Mistral Vibe。本机共 17 个，SSH 远端构建未打包 Pi SDK，共 16 个。机器通过 OAR 注册的自定义运行时（`acp.<id>`）另计。客户端可列出和选择这些运行时，配置由运行时所在机器管理。Cursor CLI 的技能查询复用 OAR 的目录发现逻辑。
+[可选运行时](../packages/runtimes/src/offer.ts)包括 OAR 默认注册的 15 个运行时、项目维护的 Cursor CLI 和社区版 Mistral Vibe。本机共 17 个，SSH 远端构建未打包 Pi SDK，共 16 个。机器通过 OAR 注册的自定义运行时（`acp.<id>`）另计。客户端可列出和选择这些运行时，配置由运行时所在机器管理。Cursor CLI 通过[技能扫描器](../packages/runtimes/src/cursor-skills.ts)读取用户、工作区和 Git 子项目下的技能。扫描不完整时返回 `partial`。
 
 「设置」中的运行时页面按目标机器查询安装状态、版本、模型、账号、供应商授权、剩余额度和重置时间。各适配器只提供其中一部分。安装、升级、登录和退出登录均须明确确认。会话 token 用量与账号剩余额度分别统计。
 
@@ -39,6 +39,10 @@
 [运行时管理](../packages/runtimes/src/admin.ts) · [远端守护进程](../apps/remote/src/daemon/daemon.ts)
 
 ## 订阅额度
+
+[独立 Blood 主机的 Magpie 读取器](../native/server/magpie.blood)在本机通过 `/usr/bin/curl` 直连回环网关，禁用用户 curl 配置、代理和重定向。普通查询只读取现有卡片，网关不可用时尝试近期的缓存文件。主动刷新单卡前重新核对账号，只有唯一匹配才发送刷新请求。[窗口转换](../native/server/magpie_cards.blood)保留原始采样时间和零用量。默认账号可使用近期的唯一匹配卡，额外卡片走 `profileReadings`。独立账号和 SSH 主机不使用本机 Magpie 数据。独立 Blood 主机尚未接入 SSH 远端 Magpie。
+
+[独立 Blood 主机](../native/server/subscription_probe.blood)在刷新时启动执行机上的 ACP 入口，仅在协商到 `rateLimits.query` 后发送 `_lody/rate_limits/get`，无需创建会话。Codex 与 Claude 使用各自的 Lody Adapter，本机独立账号只使用对应的私有配置目录。SSH 主机需要已有连接或正在连接的记录，通过严格校验主机密钥的非交互 SSH 在远端查询。断线、超时或限流保留上次额度及采样时间。缺少查询能力的入口、非 ACP 的 Cursor 和未支持的远端独立账号会标明不可用。见 [Wire 回归](../apps/host/test/blood-n7-client-bootstrap.test.ts)。
 
 [订阅服务](../apps/host/src/subscription/index.ts)按机器汇总原生读数和 Magpie 额度。首次发现 Magpie 时自动使用，保留每台机器已有的关闭选择。关闭后只检查是否安装。隔离配置始终走自己的原生读取路径。
 

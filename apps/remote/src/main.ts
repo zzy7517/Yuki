@@ -5,18 +5,18 @@
  *   connect                       the relay: stdio and the daemon's socket, copied both ways
  *   daemon [options]              the daemon that owns the sessions (started detached by the host)
  *   mcp --bridge <id>             the stdio MCP server a coding CLI starts (`mcp-shim.ts`)
- *   inventory [--json]            what oar finds installed here (no CLI is run but `--version`)
+ *   inventory [--json]            what runtimes are installed here (no CLI is run but `--version`)
  *   env [--json]                  the login shell's environment, as the daemon captures it
  *   selftest                      start a node child and echo stdio through it
  *   licenses                      the notices of everything bundled in this file
  *
- * oar is loaded by the commands that need it and by none of the others: `connect` and `mcp`
+ * Runtimes are loaded by the commands that need them and by none of the others: `connect` and `mcp`
  * run for every connection and every session, and are to start quickly and take little room.
  * With the file bundled as CommonJS (`scripts/remote.mjs`), a dynamic import stays where it is
- * written, and nothing of oar is evaluated until the daemon asks for it.
+ * written, and nothing of the daemon or runtimes is evaluated until asked for.
  */
 import { spawn } from "node:child_process";
-import { identity, libc, oarVersion, paths, version } from "./self";
+import { identity, libc, paths, version } from "./self";
 
 /** Filled in by the build (`scripts/remote.mjs`): the notices of every package bundled. */
 declare const __LICENSES__: string | undefined;
@@ -60,8 +60,8 @@ async function selftest(): Promise<void> {
 }
 
 async function inventory(): Promise<void> {
-  // Everything this build could run, and the ones oar lists but it cannot (the offer withholds
-  // them): a report of what a machine has should not hide pi from whoever reads it.
+  // Everything this build could run, and the ones the offer withholds: a report of what a machine
+  // has should not hide withheld runtimes from whoever reads it.
   const { offered } = await import("@yuki/runtimes");
   const offer = offered({ build: "remote" });
   const lines: Record<string, unknown>[] = [];
@@ -87,7 +87,7 @@ async function inventory(): Promise<void> {
     say: one.say,
   }));
   process.stdout.write(
-    `${JSON.stringify({ node: process.version, execPath: process.execPath, libc: libc(), oar: oarVersion(), runtimes: lines, withheld }, null, 1)}\n`,
+    `${JSON.stringify({ node: process.version, execPath: process.execPath, libc: libc(), runtimes: lines, withheld }, null, 1)}\n`,
   );
 }
 
@@ -127,7 +127,7 @@ async function daemon(): Promise<void> {
   if (loginShell) {
     const { loginShellEnvironment } = await import("./login-env");
     login = await loginShellEnvironment({ timeoutMs: loginTimeoutMs });
-    // Standalone daemon CLI initializes process.env once at the entrypoint so in-process OAR
+    // Standalone daemon CLI initializes process.env once at the entrypoint so in-process
     // runtime adapters observe the user's login PATH and auth variables without makeServices
     // side-effecting callers in-process.
     for (const [name, value] of Object.entries(login.overlay)) {
@@ -242,7 +242,7 @@ async function main(): Promise<void> {
 }
 
 /** One line of what this is, for the places a person looks first. */
-const NAME_LINE = `yuki-remote ${version()} (protocol ${identity().protocol}); bundles @botiverse/oar ${oarVersion()}; their notices: licenses`;
+const NAME_LINE = `yuki-remote ${version()} (protocol ${identity().protocol}); bundles @yuki/runtimes; their notices: licenses`;
 
 main().catch((error: unknown) => {
   process.stderr.write(

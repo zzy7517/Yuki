@@ -1,0 +1,915 @@
+namespace yuki_server
+
+priv fn host_api_initial_state_json(db: SqliteDb, rt: HostRuntimeState) -> str needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let caller = CallerContext.local(0u64, 1000i64)
+    host_registry_eager_state_json(db, rt, [], caller, 1000i64)
+}
+
+priv fn host_test_migrations_dir() -> str needs { std.sys.Fs } {
+    let up = "../../apps/host/src/migrations"
+    let has_up = try {
+        std.sys.Fs.exists(up)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if has_up { up } else { "apps/host/src/migrations" }
+}
+
+test "host_sha256_str matches exact SHA-256 test vectors" {
+    assert host_sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert host_sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "host_load_migrations loads all 85 real product + library migrations and rejects malformed names" {
+    provide { std.sys.Host } {
+        let dir = host_test_migrations_dir()
+        let migs = host_load_migrations(dir)?
+        assert migs.len() >= 85
+        assert migs[0].id == "0001-init"
+        assert migs[0].checksum.len() == 64
+        // Verify shared library migrations were merged in numeric order.
+        let found_0025 = false
+        let found_0062 = false
+        let found_0085 = false
+        for i in 0..migs.len() {
+            if migs[i].id == "0025-mcp-catalog" { found_0025 = true }
+            if migs[i].id == "0062-library-sync-applied" { found_0062 = true }
+            if migs[i].id == "0085-blood-native-tables" { found_0085 = true }
+            if i > 0 {
+                assert migs[i - 1].id < migs[i].id
+            }
+        }
+        assert found_0025
+        assert found_0062
+        assert found_0085
+
+        // Malformed filename must be rejected, never silently skipped.
+        let tmp = std.r#test.TempDir.with_prefix("ys-hbad")?
+        defer tmp.close_quiet()
+        let bad_file = std.path.join(tmp.path(), "not-a-migration.sql")
+        let b = std.bytes.Bytes.new()
+        b.push_str("SELECT 1;\n")
+        std.sys.Fs.write_atomic(bad_file, b.view_of())?
+        let rejected = try {
+            let _ = host_load_migrations(tmp.path())?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+
+        // Duplicate 4-digit prefix must be rejected.
+        let dup_dir = std.r#test.TempDir.with_prefix("ys-hdup")?
+        defer dup_dir.close_quiet()
+        std.sys.Fs.write_atomic(std.path.join(dup_dir.path(), "0001-alpha.sql"), b.view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dup_dir.path(), "0001-beta.sql"), b.view_of())?
+        let dup_rejected = try {
+            let _ = host_load_migrations(dup_dir.path())?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert dup_rejected
+    }
+}
+
+test "host_acquire_exclusive_lock enforces mutual exclusion on host.lock" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-hlock")?
+        defer tmp.close_quiet()
+        let lock_path = std.path.join(tmp.path(), "host.lock")
+
+        {
+            let lock1 = host_acquire_exclusive_lock(lock_path)?
+            defer lock1.release()
+            let second_blocked = match try host_acquire_exclusive_lock(lock_path) {
+                .Ok(lock2) => {
+                    lock2.release()
+                    false
+                },
+                .Err(ServerError.Sqlite { code, .. }) => code == HOST_SQLITE_BUSY,
+                .Err(_) => false,
+            }
+            assert second_blocked
+        }
+
+        // After release, a new holder can acquire immediately.
+        let lock3 = host_acquire_exclusive_lock(lock_path)?
+        lock3.release()
+    }
+}
+
+test "host_apply_migrations, tamper/unknown refusal, product writes, and downgrade snapshot guard" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            // On hosts with system SQLite < 3.38 (e.g. EL9 without YUKI_SQLITE_LIB), verify the version guard refuses cleanly.
+            let refused = try {
+                let _ = host_require_product_sqlite()?
+                false
+            } catch {
+                ServerError.Sqlite { code, .. } => code == -9,
+                _ => ?,
+            }
+            assert refused
+            return
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-hdb")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let mig_dir = host_test_migrations_dir()
+        let migs = host_load_migrations(mig_dir)?
+
+        // 1. Fresh DB migrated across all 85 real product migrations.
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let r1 = host_apply_migrations(db, migs)?
+            assert r1.total_migrations >= 85
+            assert r1.applied_now.len() == r1.total_migrations
+            assert r1.latest_id == "0085-blood-native-tables"
+            assert r1.latest_checksum.len() == 64
+
+            // Re-applying is idempotent.
+            let r2 = host_apply_migrations(db, migs)?
+            assert r2.applied_now.len() == 0
+            assert r2.migrations_digest == r1.migrations_digest
+
+            // 2. Tampered checksum is refused WITHOUT mutating DB.
+            let tampered: Vec<HostMigration> = []
+            for i in 0..migs.len() {
+                if migs[i].id == "0025-mcp-catalog" {
+                    let sql = "${migs[i].sql}\n-- drift"
+                    tampered.push(HostMigration {
+                        id: migs[i].id.clone(),
+                        checksum: host_sha256_str(sql),
+                        sql,
+                    })
+                } else {
+                    tampered.push(HostMigration {
+                        id: migs[i].id.clone(),
+                        sql: migs[i].sql.clone(),
+                        checksum: migs[i].checksum.clone(),
+                    })
+                }
+            }
+            let tamper_refused = try {
+                let _ = host_apply_migrations(db, tampered)?
+                false
+            } catch {
+                ServerError.Assertion { .. } => true,
+                _ => ?,
+            }
+            assert tamper_refused
+
+            // 3. Real product table writes & reads: project, conversation, agent, session, session_entry, usage, usage_turn.
+            db.exec(
+                "INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a1', 'BloodAgent', 'claude', 100, 100);",
+            )?
+            host_create_project_conversation(
+                db,
+                HostProjectSeed {
+                    project_id: "p1",
+                    project_name: "N7 Project",
+                    conversation_id: "c1",
+                    conversation_name: "N7 Chat",
+                    at: 100,
+                },
+            )?
+            db.exec(
+                "INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, created_at, updated_at) VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'nat-1', '.', 100, 100);",
+            )?
+
+            let commit = HostTurnCommit {
+                session_id: "s1",
+                entry_id: "entry-1",
+                text: "hello from blood",
+                turn_id: "turn-1",
+                thread_id: "nat-1",
+                task_run_id: "run-1",
+                request_key: "req-1",
+                provider: "claude",
+                model: "model",
+                input: 12,
+                output: 3,
+                remote_seq: 2,
+                usage_seq: 2,
+                charged_input: 12,
+                charged_output: 3,
+                at: 200,
+            }
+            let cr1 = host_commit_session_turn(db, commit)?
+            assert cr1.entry_seq == 1
+            assert cr1.remote_seq == 2
+            assert cr1.usage_inserted == 1
+
+            // Replaying the exact same turn commit is idempotent (0 duplicate rows).
+            let cr2 = host_commit_session_turn(db, commit)?
+            assert cr2.entry_seq == 1
+            assert cr2.usage_inserted == 0
+
+            // Advance to turn 2, then replay stale turn 1 -> cursors & charged_usage MUST stay monotonic (never regress!).
+            let commit2 = HostTurnCommit {
+                session_id: "s1",
+                entry_id: "entry-2",
+                text: "turn 2 from blood",
+                turn_id: "turn-2",
+                thread_id: "nat-1",
+                task_run_id: "run-2",
+                request_key: "req-2",
+                provider: "claude",
+                model: "model",
+                input: 18,
+                output: 4,
+                remote_seq: 6,
+                usage_seq: 6,
+                charged_input: 30,
+                charged_output: 7,
+                at: 300,
+            }
+            let cr3 = host_commit_session_turn(db, commit2)?
+            assert cr3.entry_seq == 2
+            assert cr3.remote_seq == 6
+            assert cr3.usage_seq == 6
+            assert cr3.usage_inserted == 1
+
+            let cr_stale = host_commit_session_turn(db, commit)?
+            assert cr_stale.entry_seq == 2
+            assert cr_stale.remote_seq == 6
+            assert cr_stale.usage_seq == 6
+            assert cr_stale.usage_inserted == 0
+            assert db.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")? == 6
+            assert db.query_i64("SELECT usage_seq FROM session WHERE id = 's1';")? == 6
+            assert db.query_text("SELECT charged_usage FROM session WHERE id = 's1';")? == "{\"root\":{\"input\":30,\"output\":7}}"
+
+            let counts = host_read_product_counts(db)?
+            assert counts.schema_migrations >= 85
+            assert counts.agents == 1
+            assert counts.projects == 1
+            assert counts.conversations == 1
+            assert counts.sessions == 1
+            assert counts.session_entries == 2
+            assert counts.usage_rows == 2
+            assert counts.usage_turns == 2
+
+            host_checkpoint_wal(db)?
+        }
+
+        // 4. Downgrade compatibility check: capture snapshot -> same-schema passes -> extra DDL hard-blocks!
+        let snap_path = std.path.join(tmp.path(), "pre-upgrade.snapshot.json")
+        let chk_ok = host_verify_downgrade_compatibility(db_path, mig_dir, .None)?
+        assert chk_ok.ok && !chk_ok.snapshot_matched && !chk_ok.downgrade_safe && chk_ok.integrity_ok && chk_ok.foreign_keys_ok
+        host_write_snapshot_file(snap_path, chk_ok.snapshot)?
+
+        let chk_same = host_verify_downgrade_compatibility(db_path, mig_dir, .Some(snap_path.clone()))?
+        assert chk_same.ok && chk_same.downgrade_safe && chk_same.snapshot_matched
+
+        // Inject an extra table -> automatic downgrade MUST be blocked!
+        {
+            let db2 = SqliteDb.open(db_path, 5000)?
+            defer db2.close_quiet()
+            db2.exec("CREATE TABLE candidate_only (id INTEGER PRIMARY KEY);")?
+            host_checkpoint_wal(db2)?
+        }
+
+        let chk_blocked = host_verify_downgrade_compatibility(db_path, mig_dir, .Some(snap_path))?
+        assert !chk_blocked.ok && !chk_blocked.downgrade_safe && !chk_blocked.snapshot_matched
+
+        // An uninitialized DB with no schema_migration table must also be rejected by db-check.
+        let empty_path = std.path.join(tmp.path(), "empty.sqlite")
+        {
+            let edb = SqliteDb.open(empty_path, 5000)?
+            defer edb.close_quiet()
+            edb.exec("CREATE TABLE dummy (id INTEGER PRIMARY KEY);")?
+            host_checkpoint_wal(edb)?
+        }
+        let chk_empty = host_verify_downgrade_compatibility(empty_path, mig_dir, .None)?
+        assert !chk_empty.ok && !chk_empty.downgrade_safe && !chk_empty.migrations_valid
+    }
+}
+
+priv fn test_hex_bytes(b: std.bytes.Bytes) -> str {
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for i in 0..b.len() {
+        let v = b.byte(i)
+        out.push_byte(hex_chars.byte(((v >> 4) & 15u8).to_u64()))
+        out.push_byte(hex_chars.byte((v & 15u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn test_encode_masked_client_frame(
+    fin: bool,
+    opcode: u8,
+    payload: [u8],
+    m0: u8,
+    m1: u8,
+    m2: u8,
+    m3: u8,
+    force_64bit: bool,
+) -> std.bytes.Bytes {
+    let n = payload.len
+    let out = std.bytes.Bytes.with_capacity(n + 14)
+    let b0 = (if fin { 0x80u8 } else { 0u8 }) | (opcode & 0x0Fu8)
+    out.push_byte(b0)
+    if !force_64bit && n <= 125u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if !force_64bit && n <= 65_535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_byte(((n >> 56) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    out.push_byte(m0)
+    out.push_byte(m1)
+    out.push_byte(m2)
+    out.push_byte(m3)
+    for i in 0..n {
+        let mb = match i & 3u64 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        out.push_byte(payload[i] ^ mb)
+    }
+    out
+}
+
+test "host_wire pure Blood SHA-1, Base64, and RFC 6455 Sec-WebSocket-Accept vectors" {
+    let empty_b = std.bytes.Bytes.new()
+    assert test_hex_bytes(host_sha1(empty_b.view_of())) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+    let abc = std.bytes.Bytes.new()
+    abc.push_str("abc")
+    assert test_hex_bytes(host_sha1(abc.view_of())) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+    let long_vec = std.bytes.Bytes.new()
+    long_vec.push_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert test_hex_bytes(host_sha1(long_vec.view_of())) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+
+    // Exact RFC 6455 Section 4.2.2 handshake vector!
+    assert host_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert host_base64_encode(abc.view_of()) == "YWJj"
+}
+
+test "host loopback origin must match the listener before upgrade" {
+    let request = "GET /ws HTTP/1.1\r\nHost: localhost:8788"
+    assert host_loopback_origin_allowed(request, 8788)
+    assert host_loopback_origin_allowed("${request}\r\nOrigin: http://localhost:8788", 8788)
+    assert !host_loopback_origin_allowed("${request}\r\nOrigin: http://localhost:8788", 8000)
+    assert !host_loopback_origin_allowed("${request}\r\nOrigin: http://127.0.0.1:8788", 8788)
+    assert !host_loopback_origin_allowed("GET /wire HTTP/1.1\r\nHost: example.invalid\r\nOrigin: http://example.invalid", 80)
+}
+
+test "host_wire auth gate, WebSocket upgrade check, RFC 6455 frames, fragmentation, and caps" {
+    let hdr_ok = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nAuthorization: Bearer secret-token-123456\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13"
+    assert host_auth_check(hdr_ok, .None, "/ws")
+    assert host_auth_check(hdr_ok, .Some("secret-token-123456"), "/ws")
+    assert !host_auth_check(hdr_ok, .Some("wrong-token-123456"), "/ws")
+    assert host_auth_check("GET /up HTTP/1.1\r\nHost: 127.0.0.1", .Some("secret-token-123456"), "/up")
+    assert !host_auth_check("GET /api/v1/ops HTTP/1.1\r\nHost: 127.0.0.1", .Some("secret-token-123456"), "/api/v1/ops")
+
+    match host_ws_check_upgrade("GET", "/ws", hdr_ok) {
+        .Valid { accept_key } => assert accept_key == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        _ => assert false,
+    }
+    match host_ws_check_upgrade("GET", "/wire", hdr_ok) {
+        .Valid { accept_key } => assert accept_key == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        _ => assert false,
+    }
+    match host_ws_check_upgrade("POST", "/ws", hdr_ok) {
+        .BadRequest { .. } => (),
+        _ => assert false,
+    }
+
+    // 7-bit, 16-bit, and 64-bit masked frame decoding + fragmentation with interleaved Ping.
+    let p1 = std.bytes.Bytes.new()
+    p1.push_str("{\"op\":\"hel")
+    let p2 = std.bytes.Bytes.new()
+    p2.push_str("lo\",\"protocolVersion\":1}")
+    let ping_p = std.bytes.Bytes.new()
+    ping_p.push_str("hb")
+
+    let stream = std.bytes.Bytes.new()
+    let f1 = test_encode_masked_client_frame(false, HOST_WS_OP_TEXT, p1.view_of(), 0x11u8, 0x22u8, 0x33u8, 0x44u8, false)
+    let fp = test_encode_masked_client_frame(true, HOST_WS_OP_PING, ping_p.view_of(), 0x55u8, 0x66u8, 0x77u8, 0x88u8, false)
+    let f2 = test_encode_masked_client_frame(true, HOST_WS_OP_CONT, p2.view_of(), 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, true)
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(fp.view_of())
+    stream.push_bytes(f2.view_of())
+
+    let frag = HostWsFragmenter.new()
+    // Frame 1: first fragment
+    match host_ws_decode_frame(stream, 4096) {
+        .Frame { fin, opcode, payload, consumed } => {
+            stream.consume(consumed)
+            assert frag.feed(fin, opcode, move payload, 4096) is .NeedMore
+        },
+        _ => assert false,
+    }
+    // Frame 2: interleaved Ping
+    match host_ws_decode_frame(stream, 4096) {
+        .Frame { fin, opcode, payload, consumed } => {
+            stream.consume(consumed)
+            match frag.feed(fin, opcode, move payload, 4096) {
+                .Ping { payload: pp } => assert pp.into_str_lossy() == "hb",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // Frame 3: 64-bit length final continuation
+    match host_ws_decode_frame(stream, 4096) {
+        .Frame { fin, opcode, payload, consumed } => {
+            stream.consume(consumed)
+            match frag.feed(fin, opcode, move payload, 4096) {
+                .Text { text } => {
+                    assert text == "{\"op\":\"hello\",\"protocolVersion\":1}"
+                    let wire_frame = host_wire_decode_client_frame(text)?
+                    assert wire_frame is .Hello { protocol_version: 1 }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // 16-bit extended length (200 bytes) + oversized rejection (1009) + unmasked rejection (1002).
+    let med = std.bytes.Bytes.new()
+    for _ in 0u64..200u64 {
+        med.push_byte('a')
+    }
+    let f16 = test_encode_masked_client_frame(true, HOST_WS_OP_TEXT, med.view_of(), 1u8, 2u8, 3u8, 4u8, false)
+    match host_ws_decode_frame(f16, 4096) {
+        .Frame { payload, .. } => assert payload.len() == 200,
+        _ => assert false,
+    }
+    match host_ws_decode_frame(f16, 128) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_TOO_BIG,
+        _ => assert false,
+    }
+    let unmasked = std.bytes.Bytes.new()
+    host_ws_encode_text(mut unmasked, "hi")
+    match host_ws_decode_frame(unmasked, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+
+    // Backpressure cap rejects oversized outbox queueing for BOTH Text and Pong frames.
+    let small_out = std.bytes.Bytes.new()
+    assert !host_ws_queue_text(mut small_out, "0123456789abcdef", 16)
+    let ping_data = std.bytes.Bytes.new()
+    ping_data.push_str("0123456789abcdef")
+    assert !host_ws_queue_pong(mut small_out, ping_data.view_of(), 16)
+
+    // Strict RFC 3629 UTF-8 validation & RFC 6455 §7.4 close code/reason validation.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    assert !host_is_valid_utf8(bad_utf8.view_of())
+
+    let overlong = std.bytes.Bytes.new()
+    overlong.push_byte(0xC0u8)
+    overlong.push_byte(0xAFu8)
+    assert !host_is_valid_utf8(overlong.view_of())
+
+    let surrogate = std.bytes.Bytes.new()
+    surrogate.push_byte(0xEDu8)
+    surrogate.push_byte(0xA0u8)
+    surrogate.push_byte(0x80u8)
+    assert !host_is_valid_utf8(surrogate.view_of())
+
+    let valid_u8 = std.bytes.Bytes.new()
+    valid_u8.push_str("hello 世界 🚀")
+    assert host_is_valid_utf8(valid_u8.view_of())
+
+    let frag2 = HostWsFragmenter.new()
+    match frag2.feed(true, HOST_WS_OP_TEXT, move bad_utf8, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_INVALID_PAYLOAD,
+        _ => assert false,
+    }
+    let one_byte_close = std.bytes.Bytes.new()
+    one_byte_close.push_byte(0x03u8)
+    match frag2.feed(true, HOST_WS_OP_CLOSE, move one_byte_close, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+    let bad_close_code = std.bytes.Bytes.new()
+    bad_close_code.push_byte(0x03u8)
+    bad_close_code.push_byte(0xEEu8) // 1006 reserved
+    match frag2.feed(true, HOST_WS_OP_CLOSE, move bad_close_code, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+    let bad_close_utf8 = std.bytes.Bytes.new()
+    bad_close_utf8.push_byte(0x03u8)
+    bad_close_utf8.push_byte(0xE8u8) // 1000
+    bad_close_utf8.push_byte(0xFFu8)
+    match frag2.feed(true, HOST_WS_OP_CLOSE, move bad_close_utf8, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_INVALID_PAYLOAD,
+        _ => assert false,
+    }
+}
+
+test "host_registry canonical 325-op dispatch, eager 19-target projection, and restart persistence" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        // Pure Blood Base64 roundtrip check.
+        let b64_dec = host_base64_decode("YWJj")?
+        assert b64_dec.into_str_lossy() == "abc"
+        let b64_dec2 = host_base64_decode("SGVsbG8h")?
+        assert b64_dec2.into_str_lossy() == "Hello!"
+
+        let ops = host_registry_ops()
+        assert ops.len() == 325u64
+        for i in 0..ops.len() {
+            assert ops[i].name == "${ops[i].target}.${ops[i].action}"
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-hreg")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let migs = host_load_migrations(host_test_migrations_dir())?
+
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let _ = host_apply_migrations(db, migs)?
+
+            let rt = HostRuntimeState.new(true, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+            let now = 1_700_000_000_000i64
+
+            // Canonical ops succeed across domains; legacy ops fail closed with unknown_op.
+            assert host_registry_dispatch(db, mut rt, "auth", "status", "{}", caller, now) is .Err { problem_code: .Some("unknown_op"), .. }
+            assert host_registry_dispatch(db, mut rt, "settings", "get", "{}", caller, now) is .Err { problem_code: .Some("unknown_op"), .. }
+            assert host_registry_dispatch(db, mut rt, "relay", "status", "{}", caller, now) is .Ok { .. }
+            let ag_res = host_registry_dispatch(db, mut rt, "agents", "create", "{\"name\":\"Alpha\",\"runtime\":\"codex\"}", caller, now)
+            let .Ok { result_json: ag_json, .. } = ag_res else {
+                assert false
+                return
+            }
+            let .Some(ag_id) = da_test_extract_agent_id(ag_json) else {
+                assert false
+                return
+            }
+            assert host_registry_dispatch(db, mut rt, "agents", "resolveRuntime", "{\"runtime\":\"codex\"}", caller, now) is .Ok { .. }
+            let proj_dir = std.path.join(tmp.path(), "repo")
+            std.sys.Fs.create_dir_mode(proj_dir, 448u32)?
+            let pj_res = host_registry_dispatch(
+                db,
+                mut rt,
+                "projects",
+                "create",
+                "{\"name\":\"Standalone\",\"path\":${std.json.encode<str>(proj_dir)}}",
+                caller,
+                now,
+            )
+            let .Ok { result_json: pj_json, .. } = pj_res else {
+                assert false
+                return
+            }
+            let .Some(pj_id) = dp_test_extract_project_id(pj_json) else {
+                assert false
+                return
+            }
+            assert host_registry_dispatch(db, mut rt, "conversations", "ensureGlobalLeader", "{\"agentId\":${std.json.encode<str>(ag_id)}}", caller, now) is .Ok { .. }
+            assert host_registry_dispatch(
+                db,
+                mut rt,
+                "tasks",
+                "create",
+                "{\"projectId\":${std.json.encode<str>(pj_id)},\"tasks\":[{\"title\":\"Ship Wave 11B\",\"description\":\"Integration\",\"assignee\":${std.json.encode<str>(ag_id)}}]}",
+                caller,
+                now,
+            ) is .Ok { .. }
+            assert host_registry_dispatch(db, mut rt, "prompts", "create", "{\"name\":\"Review\",\"slug\":\"review\",\"prompt\":\"Check invariants\"}", caller, now) is .Ok { .. }
+            assert host_registry_dispatch(db, mut rt, "usage", "summary", "{}", caller, now) is .Err { problem_code: .Some("unknown_op"), .. }
+            assert host_registry_dispatch(db, mut rt, "usage", "refreshPricing", "{}", caller, now) is .Ok { .. }
+            assert host_registry_dispatch(db, mut rt, "memory", "status", "{}", caller, now) is .Err { problem_code: .Some("unknown_op"), .. }
+            assert host_registry_dispatch(db, mut rt, "memory", "overview", "{}", caller, now) is .Ok { .. }
+            assert host_registry_dispatch(db, mut rt, "artifacts", "list", "{}", caller, now) is .Ok { .. }
+            assert (try host_wire_decode_client_frame("{\"op\":\"ping\"} {\"extra\":1}")) is .Err(_)
+
+            // HTTP-only pairing invite + redeem + canonical relay.revokeDevice.
+            let out_evs: Vec<HostWireOutboundEvent> = []
+            let inv_res = host_api_try_http(
+                db,
+                mut rt,
+                "POST",
+                "/api/v1/pairing/invites",
+                "{\"label\":\"Laptop\",\"ttlMs\":60000,\"maxUses\":1,\"scopes\":[\"read\",\"artifacts.read\"]}",
+                caller,
+                mut out_evs,
+            )
+            let .Some((200u16, _, inv_json)) = inv_res else {
+                assert false
+                return
+            }
+            let inv_b = std.bytes.Bytes.with_capacity(inv_json.len())
+            inv_b.push_str(inv_json)
+            let inv_cur = std.json.Cursor.new(inv_b.view_of())
+            let inv_doc = inv_cur.next_doc()?.get()?
+            let inv_tok = acp_json_opt_str(inv_doc, "inviteToken").get()?
+            let red_res = host_api_try_http(
+                db,
+                mut rt,
+                "POST",
+                "/api/v1/pairing/redeem",
+                "{\"inviteToken\":${std.json.encode<str>(inv_tok)},\"deviceId\":\"dev-lap-1\",\"deviceName\":\"MacBook\",\"pubKey\":\"ed25519:lap1\"}",
+                caller,
+                mut out_evs,
+            )
+            let .Some((200u16, _, red_json)) = red_res else {
+                assert false
+                return
+            }
+            assert red_json.contains("\"deviceToken\":\"ydt_")
+            assert host_registry_dispatch(db, mut rt, "relay", "revokeDevice", "{\"deviceId\":\"dev-lap-1\"}", caller, now) is .Ok { .. }
+            let revoked_ids = host_subsystems_take_revoked_devices(mut rt.subs)
+            assert revoked_ids.len() == 1 && revoked_ids[0] == "dev-lap-1"
+
+            let state_json = host_api_initial_state_json(db, rt)
+            assert state_json.contains("\"agents\":")
+            assert state_json.contains("\"projects\":")
+            assert state_json.contains("\"conversations\":")
+            assert state_json.contains("\"tasks\":")
+            assert state_json.contains("\"relay\":")
+            assert state_json.contains("\"sshHosts\":")
+            assert state_json.contains("\"channels\":")
+            assert state_json.contains("\"collaboration\":")
+            assert !state_json.contains("\"runtimes\":{\"sections\"")
+            assert !state_json.contains("\"settings\":{\"sections\"")
+
+            host_checkpoint_wal(db)?
+            host_verify_integrity(db)?
+        }
+
+        {
+            let db2 = SqliteDb.open(db_path, 5000)?
+            defer db2.close_quiet()
+            let rt2 = HostRuntimeState.new(true, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db2, move rt2) }
+            let state_json = host_api_initial_state_json(db2, rt2)
+            assert state_json.contains("Standalone")
+            assert state_json.contains("Ship Wave 11B")
+            assert state_json.contains("Alpha")
+            host_verify_integrity(db2)?
+        }
+    }
+}
+
+test "migration 0085 backfills structured settings into normalized tables, guards orphan FKs and corrupt JSON, preserves scalars, and is idempotent" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-m0085")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let all_migs = host_embedded_migrations()
+        assert all_migs.len() == 85
+        assert all_migs[84].id == "0085-blood-native-tables"
+
+        let pre_migs: Vec<HostMigration> = []
+        for i in 0..84 {
+            pre_migs.push(all_migs[i].clone())
+        }
+
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let pre = host_apply_migrations(db, pre_migs)?
+        assert pre.total_migrations == 84
+        assert pre.latest_id == "0084-swarm-delivery"
+
+        // Seed parent rows for every FK-constrained normalized table.
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-primary', 'primary', 'Mac', 100);
+             INSERT INTO machine (id, kind, name, created_at) VALUES ('m-ssh', 'ssh', 'Box', 100);
+             INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a1', 'Ada', 'claude', 100, 100);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p1', 'm-primary', 'Proj', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c1', 'p1', 'group', 'Chat', 100, 100);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, created_at, updated_at)
+               VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'nat1', '/tmp', 100, 100);
+             INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at)
+               VALUES ('dev1', 'Phone', 'ed25519:abc', 100, 100);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+               VALUES ('h1', 'm-ssh', 'Devbox', '10.0.0.2', 22, 'dev', 'manual', 100, 100);
+             INSERT INTO channel (id, platform, name, conversation_id, allowed_senders, enabled, token, mirror, created_at, updated_at)
+               VALUES ('ch1', 'telegram', 'Ops', 'c1', '[]', 1, 'tok', 1, 100, 100);
+             INSERT INTO agent_request (id, kind, status, text, depth, from_agent_id, to_agent_id, created_at, updated_at)
+               VALUES ('req1', 'consult', 'queued', 'help', 0, 'a1', 'a1', 100, 100);
+             INSERT INTO mcp_server (id, name, enabled, direct, transport, args, env, url, headers, agents, disabled_tools, auth_required, created_at, updated_at)
+               VALUES ('mcp1', 'Linear', 1, 0, 'http', '[]', '{}', 'https://example.test/mcp', '{}', '[]', '[]', 0, 100, 100);",
+        )?
+
+        // Seed scalar settings that MUST remain untouched in `setting`.
+        let _ = host_db_set_setting(db, "host.writer_epoch", "7", 100)?
+        let _ = host_db_set_setting(db, "chat.defaultAgent", "\"a1\"", 100)?
+        let _ = host_db_set_setting(db, "relay.config", "{\"mode\":\"auto\"}", 100)?
+        let _ = host_db_set_setting(db, "places.recent", "[{\"path\":\"/tmp\",\"usedAt\":100}]", 100)?
+
+        // Seed valid structured settings for backfill across all domains.
+        let _ = host_db_set_setting(
+            db,
+            "execution.dispatch.dk1",
+            "{\"dispatchKey\":\"dk1\",\"runRef\":{\"sessionId\":\"s1\",\"sourceKind\":\"reply\",\"sourceId\":\"m1\",\"turnId\":\"t1\"},\"configRef\":{\"machineId\":\"m-primary\",\"agentId\":\"a1\",\"runtimeId\":\"claude\",\"profileId\":null,\"model\":\"sonnet\",\"role\":\"worker\",\"configVersion\":2},\"phase\":\"committed\",\"hostEpoch\":7,\"turnGen\":3,\"runToken\":\"rt1\",\"connGen\":1,\"nativeId\":\"nat1\",\"committedRemoteSeq\":9,\"committedEntrySeq\":4,\"ackJson\":\"{\\\"ok\\\":true}\",\"deliveryAttempts\":1,\"updatedAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "swarm.state.sw1",
+            "{\"id\":\"sw1\",\"taskId\":\"tk1\",\"taskRunId\":\"tr1\",\"title\":\"Refactor\",\"projectCwd\":\"/p\",\"taskCwd\":\"/t\",\"paused\":false,\"retired\":false,\"doneSeq\":null,\"nextSeq\":2,\"stopEpoch\":1,\"stopBoardTail\":1,\"members\":[{\"name\":\"coord\",\"role\":\"coordinator\",\"conversationId\":\"c1\",\"sessionId\":\"s1\",\"agentId\":\"a1\",\"cwd\":\"/t\",\"killed\":false,\"done\":false,\"running\":true,\"lastReadSeq\":1,\"wokeAt\":100,\"nudgedAt\":0,\"hasIntro\":true,\"introThrough\":1}],\"posts\":[{\"seq\":1,\"agent\":\"coord\",\"text\":\"go\",\"to\":[\"all\"],\"kind\":\"post\"}]}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "swarm.fence.sw1",
+            "{\"swarmId\":\"sw1\",\"taskId\":\"tk1\",\"stopEpoch\":3,\"boardTail\":5,\"paused\":true,\"retired\":false,\"updatedAt\":250}",
+            250,
+        )?
+        let _ = host_db_set_setting(db, "swarm.task.tk1", "sw1", 250)?
+        let _ = host_db_set_setting(
+            db,
+            "paired_device.meta.dev1",
+            "{\"scopes\":[\"read\"],\"transport\":\"bearer\",\"tokenHash\":\"th1\",\"expiresAt\":999,\"inviteId\":\"inv1\"}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "pairing.invite.inv1",
+            "{\"inviteId\":\"inv1\",\"inviteHash\":\"ih1\",\"label\":\"Phone\",\"scopes\":[\"*\"],\"maxUses\":1,\"usesLeft\":0,\"expiresAt\":999,\"redeemedAt\":200,\"redeemedDeviceId\":\"dev1\",\"createdAt\":150}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "relay.live_state",
+            "{\"connected\":true,\"url\":\"wss://relay.test\",\"relayEpoch\":4,\"relayHostId\":\"rh1\",\"connectedDeviceIds\":[\"dev1\"],\"updatedAt\":210}",
+            210,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "relay.pending_invite.rq1",
+            "{\"reqId\":\"rq1\",\"inviteHash\":\"ih1\",\"pairNonce\":\"pn1\",\"expiresAt\":999,\"maxUses\":2,\"scopes\":[\"read\"],\"registered\":true}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "relay.pending_revoke.dev1",
+            "{\"reqId\":\"rv1\",\"deviceId\":\"dev1\",\"revokedAt\":220}",
+            220,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "devbox.autosetup.h1",
+            "{\"hostId\":\"h1\",\"machineId\":\"m-ssh\",\"sshHostUpdatedAt\":100,\"relayUrl\":\"wss://relay.test\",\"relayEpoch\":4,\"devboxDataDir\":\"/var/dbx\",\"socketPath\":\"/var/dbx/host.sock\",\"launchArgs\":[\"host\",\"--devbox\"],\"macOwnerHostId\":\"mac1\",\"preserveMacSshRuns\":true,\"preservedMacRunIds\":[\"r1\"],\"plannedAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "devbox.ticket.tkh1",
+            "{\"hostId\":\"h1\",\"pairedHostId\":\"ph1\",\"fallback\":true,\"createdAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "ssh.gen.h1", "5", 200)?
+        let _ = host_db_set_setting(db, "ssh.log.h1", "100 connected", 210)?
+        let _ = host_db_set_setting(db, "ssh.remote.h1", "{\"version\":\"1\"}", 220)?
+        let _ = host_db_set_setting(
+            db,
+            "ssh.prompt",
+            "{\"id\":\"pr1\",\"hostId\":\"h1\",\"kind\":\"password\",\"detail\":\"pw\",\"expiresAt\":999}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "managedCli.config.m-primary.claude",
+            "{\"explicitCliPath\":\"/usr/bin/claude\",\"reuseLocalCli\":true,\"autoInstall\":false,\"customAcpArgs\":[\"--stdio\"]}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "runtimeProfile.selected.m-primary.claude", "prof-work", 220)?
+        let _ = host_db_set_setting(
+            db,
+            "managedCli.job.fk1",
+            "{\"jobId\":\"job1\",\"flightKey\":\"fk1\",\"machineId\":\"m-primary\",\"runtime\":\"claude\",\"platform\":\"linux\",\"arch\":\"x64\",\"version\":\"1.0\",\"binaryName\":\"claude\",\"url\":\"https://x/c\",\"expectedSha256\":\"aa\",\"state\":\"done\",\"phase\":\"done\",\"waiters\":[\"w1\"],\"startedAt\":100,\"updatedAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "managedCli.jobId.job1", "fk1", 200)?
+        let _ = host_db_set_setting(db, "managedCli.activeJob.m-primary.claude", "job1", 200)?
+        let _ = host_db_set_setting(
+            db,
+            "runtimeProfile.probe.m-primary.claude.default",
+            "{\"state\":\"ready\",\"checkedAt\":200,\"accountHint\":\"ada\"}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "channel.outbound.ch1.deadbeef",
+            "{\"channelId\":\"ch1\",\"conversationId\":\"c1\",\"replyMessageId\":\"rm1\",\"deliveredAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "collab.inbound.h123", "req1", 200)?
+        let _ = host_db_set_setting(
+            db,
+            "mcp.oauth.pending.mcp1",
+            "{\"pendingId\":\"pnd1\",\"serverId\":\"mcp1\",\"state\":\"st1\",\"verifier\":\"v1\",\"challenge\":\"c1\",\"resource\":\"https://example.test/mcp\",\"tokenEndpoint\":\"https://example.test/tok\",\"redirectUri\":\"http://127.0.0.1/cb\",\"clientId\":\"yuki\",\"createdAt\":100,\"expiresAt\":999}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "session.goal.s1",
+            "{\"objective\":\"Ship 0085\",\"status\":\"active\",\"tokenBudget\":5000}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "subscription.cache.m-primary",
+            "{\"magpieDetected\":true,\"magpieUnread\":false,\"readings\":[{\"provider\":\"claude\"}],\"magpieAccounts\":[]}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "places.clones",
+            "[{\"id\":\"cl1\",\"machineId\":\"m-primary\",\"repo\":\"org/repo\",\"target\":{\"path\":\"/tmp/r\",\"display\":\"~/r\"},\"status\":\"running\",\"startedAt\":100}]",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "places.clone_pids",
+            "[{\"cloneId\":\"cl1\",\"pid\":4242,\"targetPath\":\"/tmp/r\"}]",
+            200,
+        )?
+
+        // Seed orphan FK & corrupt JSON rows that MUST NOT abort migration 0085.
+        let _ = host_db_set_setting(db, "paired_device.meta.ghost-dev", "{\"scopes\":[\"*\"],\"transport\":\"relay\"}", 200)?
+        let _ = host_db_set_setting(db, "session.goal.ghost-session", "{\"objective\":\"Orphan\"}", 200)?
+        let _ = host_db_set_setting(db, "collab.inbound.ghost-hash", "ghost-req", 200)?
+        let _ = host_db_set_setting(db, "swarm.state.corrupt", "{not valid json", 200)?
+        let _ = host_db_set_setting(db, "execution.dispatch.scalar", "123", 200)?
+        let _ = host_db_set_setting(db, "devbox.autosetup.ghost-host", "{\"hostId\":\"ghost-host\"}", 200)?
+        let _ = host_db_set_setting(db, "ssh.gen.ghost-host", "9", 200)?
+
+        // Apply migration 0085 and verify integrity + FKs + exact backfill counts.
+        let post = host_apply_migrations(db, all_migs)?
+        assert post.applied_now.len() == 1
+        assert post.applied_now[0] == "0085-blood-native-tables"
+        host_verify_integrity(db)?
+
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE dispatch_key = 'dk1' AND phase = 'committed' AND committed_entry_seq = 4;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM swarm WHERE id = 'sw1' AND stop_epoch = 3 AND stop_board_tail = 5 AND paused = 1 AND is_current_for_task = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM swarm_member WHERE swarm_id = 'sw1' AND name = 'coord' AND role = 'coordinator';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM swarm_post WHERE swarm_id = 'sw1' AND seq = 1 AND to_json = '[\"all\"]';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM paired_device_meta WHERE device_id = 'dev1' AND token_hash = 'th1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM paired_device_meta;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM pairing_invite WHERE invite_id = 'inv1' AND redeemed_device_id = 'dev1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM relay_live_state WHERE id = 1 AND connected = 1 AND relay_epoch = 4;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM relay_pending_invite WHERE req_id = 'rq1' AND registered = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM relay_pending_revoke WHERE device_id = 'dev1' AND req_id = 'rv1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_autosetup WHERE host_id = 'h1' AND preserve_mac_ssh_runs = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket WHERE token_hash = 'tkh1' AND fallback = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_host_runtime WHERE host_id = 'h1' AND conn_gen = 5 AND log_text = '100 connected';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_host_runtime;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_credential_prompt WHERE id = 'pr1' AND host_id = 'h1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_config WHERE machine_id = 'm-primary' AND runtime = 'claude' AND auto_install = 0 AND selected_profile_id = 'prof-work';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_job WHERE flight_key = 'fk1' AND job_id = 'job1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM runtime_profile_probe WHERE machine_id = 'm-primary' AND runtime = 'claude' AND profile_key = 'default' AND state = 'ready';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup WHERE channel_id = 'ch1' AND reply_message_id = 'rm1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM collab_inbound_dedup WHERE dedup_hash = 'h123' AND request_id = 'req1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM mcp_oauth_pending WHERE server_id = 'mcp1' AND pending_id = 'pnd1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 's1' AND token_budget = 5000;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM subscription_machine_cache WHERE machine_id = 'm-primary' AND magpie_detected = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM places_clone WHERE id = 'cl1' AND pid = 4242;")? == 1
+
+        // Scalar settings MUST survive; migrated structured prefixes MUST be deleted.
+        assert db.query_text("SELECT value FROM setting WHERE key = 'host.writer_epoch';")? == "7"
+        assert db.query_text("SELECT value FROM setting WHERE key = 'chat.defaultAgent';")? == "\"a1\""
+        assert db.query_text("SELECT value FROM setting WHERE key = 'relay.config';")? == "{\"mode\":\"auto\"}"
+        assert db.query_text("SELECT value FROM setting WHERE key = 'places.recent';")? == "[{\"path\":\"/tmp\",\"usedAt\":100}]"
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key NOT IN ('host.writer_epoch', 'chat.defaultAgent', 'relay.config', 'places.recent');")? == 0
+
+        // Re-running migration 0085 SQL directly must be strictly idempotent.
+        db.exec(all_migs[84].sql)?
+        host_verify_integrity(db)?
+        assert db.query_i64("SELECT COUNT(*) FROM swarm;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM places_clone WHERE id = 'cl1' AND pid = 4242;")? == 1
+    }
+}

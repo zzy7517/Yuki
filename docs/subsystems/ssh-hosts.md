@@ -34,6 +34,8 @@
 
 [会话启动](../../apps/remote/src/daemon/session-start.ts)在首次异步等待前预留主机会话标识。[启动配置](../../apps/remote/src/daemon/session-options.ts)解析账号、工具桥接和环境变量，账号隔离失败时不允许改用默认账号。打开的进程由启动方持有，初始记录与订阅就绪后才交给[会话生命周期](../../apps/remote/src/daemon/session-lifecycle.ts)。每个会话的磁盘日志目录独立分配。见[复盘 095](../../postmortem/095-daemon-session-publication.md)。
 
+仅部署两个 CJS 文件时，[CLI 会话](../../apps/remote/src/daemon/cli-session.ts)在远端托管 Claude 和受限 Codex。启动沿用已经隔离的账号环境和筛选后的 MCP 配置。连接断开不销毁 CLI。恢复 Claude 的排队输入时，按命令标识区分后台通知与真正的输入开始。见[复盘 197](../../postmortem/197-ssh-cli-session.md)。
+
 [远端打包脚本](../../scripts/remote.mjs)用 esbuild 分别解析 Node 的 `import.meta.dirname` 和 Bun 的 `import.meta.dir`，两者都指向部署后程序所在的目录。[构建回归](../../scripts/mac-desktop-host.test.mjs)实际执行临时构建入口，[守护进程测试](../../apps/remote/test/daemon.test.ts)再从独立目录启动正式产物。更换打包脚本会使源码检出的构建缓存失效，不改变运行中的旧守护进程的能力协商。
 
 ## 主要运行路径
@@ -64,11 +66,30 @@ Git 项目的 `worktree.create`、`workspace.status`、`workspace.diff` 和 `wor
 
 [McpBridges](../../apps/remote/src/daemon/mcp-bridges.ts) 按会话管理每条 MCP 桥接的主机连接、CLI 侧的 stdio 进程和待答调用。守护进程在启动 CLI 前注册桥接，启动失败或会话结束时释放。主机断线后，未收到答复的调用和新到的调用共享从断线时刻算起的等待窗口（默认 25 秒，上限为 `unattendedMs`），超时返回 `ErrorCode.bridge_disconnected`（`-32009`）。
 
-[会话处理器](../../apps/remote/src/daemon/session-rpc.ts) 在 `session.attach` 时转移桥接归属，并通过 `pendingRequests` 返回尚未应答的 `toApp` 交互请求。声明 `claimBridges: true` 的主机注册好本地工具后发送 `mcp.claim`，桥接先转发积压通知，再重放挂起调用。旧主机省略该字段，守护进程安排好接管回复后即开始转发。主机侧 [SqliteMcpIdempotency](../../apps/host/src/mcp/idempotency.ts)（[迁移 0060](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)）按 `(bridgeId, jsonRpcId)` 对 `tools/call` 去重，防止重放导致重复写入。验证见 [daemon.test.ts](../../apps/remote/test/daemon.test.ts)、[resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
+[会话处理器](../../apps/remote/src/daemon/session-rpc.ts) 在 `session.attach` 时转移桥接归属，并通过 `pendingRequests` 返回尚未应答的 `toApp` 交互请求。声明 `claimBridges: true` 的主机注册好本地工具后发送 `mcp.claim`，桥接先转发积压通知，再重放挂起调用。旧主机省略该字段，守护进程安排好接管回复后即开始转发。
+
+[主机工具桥](../../apps/host/src/ssh/mcp-bridge.ts)调用 [Blood](../../native/core/mcp_bridge.blood) 识别带数字或字符串 ID 的 `tools/call`，生成包含桥接 ID、shim 代次和带类型请求 ID 的键前缀。主机按 [N0 契约](../blood-n0-contracts.md)对工具名和参数做规范化 JSON 编码，追加摘要。shim 退出后代次递增，参数或 ID 类型变化时也不会重用旧结果。
+
+Blood 优先选择 [SQLite](../../apps/host/src/mcp/idempotency.ts) 中 24 小时内的答复，其次复用同键的在途调用。只有 HTTP 转发成功的单行答复写入[原表](../../apps/host/src/migrations/0060-mcp-tool-idempotency.sql)。并发等待者在调用完成后再查一次缓存，未命中就转发本次返回的所有行，没有答复则返回 `bridge_disconnected`。验证见 [ssh-bridge.test.ts](../../apps/host/test/ssh-bridge.test.ts)、[daemon.test.ts](../../apps/remote/test/daemon.test.ts)、[resilience.test.ts](../../apps/remote/test/resilience.test.ts) 与 [ssh-agents-restart.test.ts](../../apps/host/test/ssh-agents-restart.test.ts)。
+
+## Blood 远端通道
+
+[SSH 部署入口](../../apps/host/src/ssh/deploy.ts)按[目标机器](../../apps/host/src/ssh/blood-remote.ts)选择通道。Linux x64、glibc ≥ 2.34 且有 `sha256sum`、`flock` 和 `setsid` 的执行机可用原生程序。Linux x64 Host 默认查找本地构建的 `yuki-server`，其他系统可通过 `YUKI_SSH_BLOOD_BIN` 指定供远端运行的 Linux x64 产物。未验证的平台或缺少产物时继续使用两份 JS 文件。
+
+- 默认模式保留完整的 Node 守护进程和两文件部署。原生程序用 `remote-daemon --stdio-bridge` 接入该守护进程的 socket。原生桥不可用时，原 JS 中继重新校验同一个守护进程。设置 `YUKI_SSH_BACKEND=node` 可直接使用原通道。
+- `YUKI_SSH_BACKEND=blood` 用于原生会话和 PTY 验证。执行机没有已有 Node 守护进程或其 socket 时，启动[原生守护进程](../../native/server/remote_daemon.blood)，使用独立的 `~/.yuki-remote/blood/agent.sock`。原生守护进程支持 ACP、PTY 和资源采样，尚未接管 Node 端 Git、运行时清单和定时计划。重连先找持有日志的进程，已有进程仍服务时保留旧版本，待其退出后再升级。
+
+[原生部署器](../../apps/host/src/ssh/blood-remote-deploy.ts)在独占临时目录核对摘要、版本及端到端 `hello`，随后在远端文件锁内复查当前版本并切换符号链接。失败只清理自己的临时目录。清理过期版本时再次持锁核对活动指针和排空标记。见[连接和接回测试](../../apps/host/test/blood-ssh-deploy.test.ts)与[并发及失败回归](../../apps/host/test/blood-n5-remote-ssh.test.ts)。
+
+独立 [Blood Host](../../native/server/domain_ssh.blood) 的手动连接只尝试一次。失败后显示错误并允许重试。手动输入别名时，默认端口 22 交给 OpenSSH 配置解析，其他端口用 `-p` 指定。连接探测、批处理和 PTY 使用相同的目标参数。
+
+SSH 握手通过后，无需安装守护进程即可[浏览远端目录](../../native/server/ssh_places.blood)和打开已有项目。读取目录前在同一条 SSH 命令里复核机器指纹和主目录，失败时禁止回落到本机同名路径。远端暂不支持嵌套仓库扫描，客户端直接打开选中的目录。缺少远端资源采样时，机器仍可在线。见[目录与项目回归](../../apps/host/test/blood-w13-07-ssh.test.ts)。
 
 ## 交互式终端
 
-[主机 PTY](../../apps/host/src/terminal/pty.ts) 通过 [Blood](../../native/core/pty.blood) 管理输入、尺寸和退出状态。主机安装对应架构的 @lydell/node-pty，加载失败时不声明终端能力。SSH 终端由主机在本机 PTY 内启动 ssh -tt。远端 MCP、扫描和监控共用的 Wasm 随 [yuki-remote.cjs](../../scripts/remote.mjs) 分发，无需另传程序。
+[主机 PTY](../../apps/host/src/terminal/pty.ts) 在 Linux x64 上默认优先用 [`yuki-server pty-serve`](../../native/server/pty_serve.blood)。启动请求被拒绝时，主机关闭控制管道。主进程退出后，后台输出不能延长收尾期限。见[终端回归测试](../../apps/host/test/blood-terminal-n5.test.ts)。
+
+自动选择时找不到原生程序，主机使用对应架构的 `@lydell/node-pty`，由 [Blood Wasm](../../native/core/pty.blood) 管理输入、尺寸和退出状态。没有可用后端时不声明终端能力。SSH 终端由主机在本机 PTY 内启动 ssh -tt。远端 MCP、扫描和监控共用的 Wasm 随 [yuki-remote.cjs](../../scripts/remote.mjs) 分发，无需另传程序。
 
 从[工作区](../workspace/README.md)标题栏的「＋」打开或重连 SSH 终端，终端显示在[中央标签](../../apps/client/src/pages/chat/center-terminal-tab.tsx)。主机在本机 PTY 里运行 `ssh -tt`，远端无需为终端安装守护进程。路由、身份文件、主机密钥校验和可复用的 control socket 来自 [`SshHosts.terminal`](../../apps/host/src/ssh/hosts.ts) 给出的种子，参数由 [`terminalArgs`](../../apps/host/src/ssh/run.ts) 拼（`-tt` 代替 `-T`，不开 BatchMode，口令在终端里直接回答，不经页面的 askpass）；远端命令先 `cd` 到绑定目录再 exec 那边的登录 shell，逐字引号，带空格的路径也对。SSH 一侧起不来就拒绝（`no_terminal`），**绝不退回本机 shell**。这条会话不保证断线后常驻：连接或远端 shell 结束，中央标签显示「已退出」并可重新打开。
 
@@ -147,14 +168,16 @@ Antigravity Leader 启动或恢复时，如果 yuki 工具连接在仍有请求�
 
 ## 机器与会话轻量资源监控
 
-本机与 SSH 远端守护程序共用 [资源采集模块](../../apps/remote/src/monitor/index.ts)，提供两层低开销监控：
+TypeScript 本机与 SSH 远端守护程序共用 [资源采集模块](../../apps/remote/src/monitor/index.ts)，提供两层低开销监控：
 
 - **机器级低频快照**：[MachinePresenceResourceSampler](../../apps/remote/src/monitor/machine-resources.ts) 在不阻塞事件循环的前提下，通过 `os.cpus()` 差值计算 CPU 占用，并按防抖缓存（默认内存 30 秒、磁盘 60 秒；失败时保留上次有效读数）异步采集可回收内存（Linux 读取 `/proc/meminfo` 的 `MemAvailable` 并叠加 cgroup v2 `memory.max`/`memory.current`/`memory.stat`/`memory.pressure`；macOS 读取 `vm_stat` 与 `kern.memorystatus_vm_pressure_level`）及数据目录磁盘剩余空间（`fs.statfs`）。远端守护程序随 `hello.resources` 返回初始快照，并在有主机连接时按 15 秒低频推送有变化的 `machine.resources` 通知（不增加额外轮询请求，背压时跳过）；[SshHosts](../../apps/host/src/ssh/hosts.ts) [校验快照](../../apps/host/src/ssh/machine-resources.ts)后将其附带到在线机器的 `SshHostView.resources` / `MachineView.resources`，断连或移除时清除。
 - **按需会话进程树监控**：仅当客户端查看机器详情并发起 `machines.resources` 时，[MachineResourceService](../../apps/host/src/machine-resources.ts) 对本机（优先经 `LocalDaemon` 的 `machine.resources` RPC，并合并直连进程会话）或支持 `machine.resources` 能力的在线 SSH 守护程序发起按需采样。[SessionResourceMonitor](../../apps/remote/src/monitor/session-monitor.ts) 经 MCP shim 溯源各活跃会话的根进程：Linux 优先读取独立 cgroup v2 精确计数（`memory.current`/`cpu.stat`/`pids.current`），否则走进程树聚合（`ps` + macOS `top -l 1` physical footprint，失败降级 RSS），无 PID 时退回 OAR `session.resources()`；按运行态与内存降序排列并截断上限（默认 50 条），主机补齐智能体、任务与会话标题。旧版未声明 `machine.resources` 的远端守护程序与离线机器均静默返回 `sessionsSupported: false`，不发未知 RPC 也不报错。
 
+选择 [Linux Blood Broker](../../native/server/broker_resources.blood) 时，按需查询沿用同一个 `machine.resources` RPC。每次读取一次进程表，以 PID 和启动时间识别 ACP 根进程，返回进程树 RSS 估计值和进程数。首次 CPU 采样为空，后续由 Broker 用相邻计数差计算。机器内存考虑 cgroup v2 上限、可回收缓存和压力。共享 OAR 不向各会话重复归账，标记 `shared` 和 `unavailable`。其他系统上的 Blood Broker 不声明此能力。Host 遇到升级期间缺少机器快照的旧回复时，本机回到直接采样，远端按不支持会话统计处理。
+
 [进程表](../../apps/remote/src/monitor/process-table.ts) 在 Windows 上按需通过限时 PowerShell CIM 探针读取 PID、父 PID、启动时间、CPU 时间和工作集。[Blood](../../native/core/sysmon.blood) 批量解析各会话的根进程，按根 PID、进程组、父链的顺序归属进程。父进程启动时间晚于子进程时停止追溯，同一进程只计一次。独立 cgroup 仍优先。
 
-验证：`apps/remote/test/native-sysmon.test.ts`、`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。
+验证：`apps/remote/test/native-sysmon.test.ts`、`apps/remote/test/monitor.test.ts`、`apps/host/test/machine-resources.test.ts`、`apps/host/test/blood-resources.test.ts` 与 `apps/client/test/ssh-hosts.test.tsx`。
 
 ## 连接独立 Devbox
 

@@ -1,0 +1,16 @@
+Package {
+    name: "yuki_server"
+    entry: "yuki_server.main"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["yuki_sqlite_*", "yuki_pty_*", "yuki_tls_*"]
+        common: Link {
+            c_sources: ["c/sqlite_shim.c", "c/pty_shim.c", "c/tls_shim.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra", "-Werror"]
+        }
+        linux: Link {
+            libs: ["dl"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

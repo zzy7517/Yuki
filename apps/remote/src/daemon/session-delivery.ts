@@ -1,6 +1,10 @@
-import type { RawEvent } from "@botiverse/oar";
 import { encodeJson, ErrorCode } from "@yuki/remote-protocol";
-import type { Client, Entry, DaemonLog } from "./daemon-state";
+import type {
+  Client,
+  DaemonLog,
+  DaemonRawEvent as RawEvent,
+  Entry,
+} from "./daemon-state";
 import type { RefusalShape } from "./errors";
 import { leftOut } from "./records";
 import type { Transport } from "./rpc";

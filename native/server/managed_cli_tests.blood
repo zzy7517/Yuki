@@ -1,0 +1,810 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-01 Unit & Loopback Integration Tests (`managed_cli_tests.blood`)
+//
+// Uses strictly isolated `std.r#test.TempDir` directories and a pure-Blood
+// loopback TCP HTTP fixture server (`127.0.0.1:0`). NEVER touches `~/.yuki`
+// and NEVER accesses external network hosts.
+// ============================================================================
+
+priv fn mcli_test_open_db(dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(dir, "yuki.sqlite"), 5000)?
+    try {
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    move db
+}
+
+priv fn mcli_test_write_script(path: str, content: str) needs { std.sys.Fs } fails { ServerError } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        err => fail io_err("mcli_test.open", err),
+    }
+    let b = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    let wr = try {
+        std.sys.Fs.write_all(fd, b.view_of())?
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if wr is .Err(err) {
+        fail io_err("mcli_test.write", err)
+    }
+}
+
+priv fn mcli_test_parse_field_str(json: str, key: str) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(json.len())
+    b.push_str(json)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    acp_json_opt_str(doc, key)
+}
+
+priv fn mcli_test_parse_field_bool(json: str, key: str) -> Option<bool> {
+    let b = std.bytes.Bytes.with_capacity(json.len())
+    b.push_str(json)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    acp_json_opt_bool(doc, key)
+}
+
+priv fn mcli_test_parse_field_i64(json: str, key: str) -> Option<i64> {
+    let b = std.bytes.Bytes.with_capacity(json.len())
+    b.push_str(json)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    acp_json_opt_i64(doc, key)
+}
+
+/// Minimal loopback HTTP server handle for single-request & chunked/interrupted download tests.
+@derive(Copy)
+priv struct McliTestServer {
+    listener_fd: i32
+    port: u16
+}
+
+priv fn mcli_test_server_start() -> McliTestServer needs { std.sys.Net } fails { ServerError } {
+    let l = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    } catch {
+        err => fail io_err("mcli_test.listen", err),
+    }
+    let port = try {
+        std.sys.Net.local_port(l)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move l)
+            fail io_err("mcli_test.local_port", err)
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(l, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move l)
+        fail io_err("mcli_test.nonblocking", err)
+    }
+    McliTestServer { listener_fd: std.os.into_raw(move l), port }
+}
+
+priv fn mcli_test_server_accept(srv: McliTestServer) -> Option<i32> needs { std.sys.Net } {
+    let l = std.os.from_raw(srv.listener_fd)
+    let accepted: Option<std.os.Fd> = match try std.sys.Net.accept_nonblocking(l) {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+    let _ = std.os.into_raw(move l)
+    match move accepted {
+        .Some(c) => {
+            // Drain request headers cleanly before returning connected client socket.
+            let rx = std.bytes.Bytes.with_capacity(512)
+            let _ = try { std.sys.Net.recv_upto(c, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            .Some(std.os.into_raw(move c))
+        },
+        .None => .None,
+    }
+}
+
+priv fn mcli_test_server_send_raw(client_fd: i32, payload: str) needs { std.sys.Net } {
+    let c = std.os.from_raw(client_fd)
+    let b = std.bytes.Bytes.with_capacity(payload.len())
+    b.push_str(payload)
+    match try std.sys.Net.send(c, b.view_of()) { .Ok(_) | .Err(_) => () }
+    let _ = std.os.into_raw(move c)
+}
+
+priv fn mcli_test_server_close_client(client_fd: i32) needs { std.sys.Net } {
+    let c = std.os.from_raw(client_fd)
+    std.sys.Net.close_quiet(move c)
+}
+
+priv fn mcli_test_server_close(srv: McliTestServer) needs { std.sys.Net } {
+    let l = std.os.from_raw(srv.listener_fd)
+    std.sys.Net.close_quiet(move l)
+}
+
+test "W13-01 official source selection matrix enforces platform, arch, version, HTTPS/loopback, and SHA-256" {
+    let catalog = mcli_official_catalog()
+    assert catalog.len() == 8u64
+
+    let base_cfg = McliRuntimeConfig {
+        machine_id: "primary",
+        runtime: "codex",
+        explicit_cli_path: .None,
+        reuse_local_cli: false,
+        auto_install: true,
+        pinned_version: .None,
+        custom_acp_command: .None,
+        custom_acp_args: [],
+        registry_base_url: .None,
+        source_override: .None,
+    }
+
+    // Platform + arch matrix selection for darwin/linux x arm64/x64.
+    // Official catalog carries real HTTPS URLs and empty (unpinned) sha256 — NEVER fake placeholder digests!
+    let .Ok(mac_arm) = mcli_select_artifact(base_cfg, .Some("darwin"), .Some("arm64"), .None) else { assert false; return }
+    assert mac_arm.platform == "darwin" && mac_arm.arch == "arm64" && mac_arm.version == "0.2.0"
+    assert mac_arm.url.starts_with("https://") && mac_arm.sha256.is_empty()
+    for i in 0..catalog.len() {
+        assert catalog[i].sha256.is_empty()
+    }
+
+    let .Ok(lin_x64) = mcli_select_artifact(base_cfg, .Some("linux"), .Some("x86_64"), .None) else { assert false; return }
+    assert lin_x64.platform == "linux" && lin_x64.arch == "x64"
+
+    // Unsupported platform/arch/version must fail closed.
+    assert mcli_select_artifact(base_cfg, .Some("win32"), .Some("x64"), .None) is .Err(("unsupported_platform", _))
+    assert mcli_select_artifact(base_cfg, .Some("linux"), .Some("mips"), .None) is .Err(("unsupported_arch", _))
+    assert mcli_select_artifact(base_cfg, .Some("linux"), .Some("x64"), .Some("9.9.9")) is .Err(("unsupported_source", _))
+
+    // Non-loopback plaintext http:// mirror must be rejected fail-closed!
+    let insecure_cfg = McliRuntimeConfig {
+        machine_id: "primary",
+        runtime: "codex",
+        explicit_cli_path: .None,
+        reuse_local_cli: false,
+        auto_install: true,
+        pinned_version: .None,
+        custom_acp_command: .None,
+        custom_acp_args: [],
+        registry_base_url: .Some("http://downloads.example.com/mirror"),
+        source_override: .None,
+    }
+    assert mcli_select_artifact(insecure_cfg, .Some("linux"), .Some("x64"), .None) is .Err(("insecure_source_url", _))
+
+    // Loopback http://127.0.0.1 mirror is permitted for local test fixtures.
+    let local_cfg = McliRuntimeConfig {
+        machine_id: "primary",
+        runtime: "codex",
+        explicit_cli_path: .None,
+        reuse_local_cli: false,
+        auto_install: true,
+        pinned_version: .None,
+        custom_acp_command: .None,
+        custom_acp_args: [],
+        registry_base_url: .Some("http://127.0.0.1:45555/releases"),
+        source_override: .None,
+    }
+    let .Ok(local_spec) = mcli_select_artifact(local_cfg, .Some("linux"), .Some("x64"), .None) else { assert false; return }
+    assert local_spec.url == "http://127.0.0.1:45555/releases/codex/0.2.0/linux-x64/codex"
+}
+
+test "W13-01 resolution order: explicit fail-closed > verified managed > opt-in local > matching custom ACP" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1301-ord")?
+        defer tmp.close_quiet()
+        let db = mcli_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. Explicit user CLI path: invalid path MUST fail closed (never falls back!).
+        let bad_path = std.path.join(tmp.path(), "does-not-exist-codex")
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"explicitCliPath\":\"$bad_path\",\"reuseLocalCli\":true,\"autoInstall\":false}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: r_bad, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "resolveRuntimeCli",
+            "{\"runtime\":\"codex\",\"autoInstall\":false}",
+            caller, 1002i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(r_bad, "ok") == .Some(false)
+        assert mcli_test_parse_field_str(r_bad, "errorCode") == .Some("invalid_cli_path")
+        assert mcli_test_parse_field_str(r_bad, "source") == .Some("explicit_path")
+
+        // 2. Explicit user CLI path WITH SPACES succeeds and wins over everything.
+        let space_dir = std.path.join(tmp.path(), "dir with spaces")
+        std.sys.Fs.create_dir_mode(space_dir, 448u32)?
+        let space_bin = std.path.join(space_dir, "my codex cli")
+        mcli_test_write_script(space_bin, "#!/bin/sh\necho '{\"status\":\"ready\",\"account\":\"explicit-space\"}'\n")?
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"explicitCliPath\":\"$space_bin\"}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: r_good, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "resolveRuntimeCli",
+            "{\"runtime\":\"codex\",\"autoInstall\":false}",
+            caller, 1004i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(r_good, "ok") == .Some(true)
+        assert mcli_test_parse_field_str(r_good, "source") == .Some("explicit_path")
+        assert mcli_test_parse_field_str(r_good, "binaryPath") == .Some(space_bin)
+
+        // 3. Custom ACP command applies ONLY to matching `acp.<slug>` runtime, NEVER to `codex` or `acp.other`!
+        let custom_bin = std.path.join(tmp.path(), "custom-acp-agent")
+        mcli_test_write_script(custom_bin, "#!/bin/sh\necho ok\n")?
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"explicitCliPath\":null,\"customAcpCommand\":\"$custom_bin\",\"autoInstall\":false,\"reuseLocalCli\":false}",
+            caller, 1005i64,
+        )
+        let .Some(.Ok { result_json: r_codex_no_custom, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "resolveRuntimeCli",
+            "{\"runtime\":\"codex\",\"autoInstall\":false}",
+            caller, 1006i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(r_codex_no_custom, "ok") == .Some(false)
+        assert mcli_test_parse_field_str(r_codex_no_custom, "errorCode") == .Some("offline_missing")
+
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"acp.myagent\",\"customAcpCommand\":\"$custom_bin\",\"customAcpArgs\":[\"--stdio\"]}",
+            caller, 1007i64,
+        )
+        let .Some(.Ok { result_json: r_acp_match, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "resolveRuntimeCli",
+            "{\"runtime\":\"acp.myagent\",\"autoInstall\":false}",
+            caller, 1008i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(r_acp_match, "ok") == .Some(true)
+        assert mcli_test_parse_field_str(r_acp_match, "source") == .Some("custom_acp")
+        assert mcli_test_parse_field_str(r_acp_match, "binaryPath") == .Some(custom_bin)
+
+        // Non-matching custom runtime `acp.other` must NOT inherit `acp.myagent`'s command!
+        let .Some(.Ok { result_json: r_acp_other, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "resolveRuntimeCli",
+            "{\"runtime\":\"acp.other\",\"autoInstall\":false}",
+            caller, 1009i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(r_acp_other, "ok") == .Some(false)
+    }
+}
+
+test "W13-01 single-flight dedup, single-waiter cancel, interrupted download, digest mismatch, LKG & leases" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1301-sf")?
+        defer tmp.close_quiet()
+        let db = mcli_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+        let plat = server_platform()
+        let arch = broker_arch_str()
+
+        let srv = mcli_test_server_start()?
+        defer mcli_test_server_close(srv)
+
+        let body_v1 = "#!/bin/sh\necho '{\"status\":\"ready\",\"account\":\"v1\"}'\n"
+        let sha_v1 = host_sha256_str(body_v1)
+        let url_v1 = "http://127.0.0.1:${srv.port}/codex/1.0.0/codex"
+
+        // Configure v1.0.0 artifact override pointing at loopback server.
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"pinnedVersion\":\"1.0.0\",\"sourceOverride\":{\"url\":\"$url_v1\",\"sha256\":\"$sha_v1\",\"version\":\"1.0.0\",\"platform\":\"$plat\",\"arch\":\"$arch\",\"binaryName\":\"codex\"}}",
+            caller, 2001i64,
+        )
+
+        // Start waiter 1 -> opens 1 TCP connection; server sends headers + first half of body.
+        let .Some(.Ok { result_json: start1, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallStart",
+            "{\"runtime\":\"codex\",\"waiterId\":\"waiter-a\"}",
+            caller, 2002i64,
+        ) else { assert false; return }
+        let .Some(job_id) = mcli_test_parse_field_str(start1, "jobId") else { assert false; return }
+        assert mcli_test_parse_field_bool(start1, "joined") == .Some(false)
+        assert mcli_test_parse_field_str(start1, "state") == .Some("downloading")
+
+        let .Some(conn1) = mcli_test_server_accept(srv) else { assert false; return }
+        let split_at = body_v1.len() / 2u64
+        let part1 = host_str_slice(body_v1, 0, split_at)
+        let part2 = host_str_slice(body_v1, split_at, body_v1.len())
+        mcli_test_server_send_raw(conn1, "HTTP/1.1 200 OK\r\nContent-Length: ${body_v1.len()}\r\nConnection: close\r\n\r\n$part1")
+
+        // Settings status MUST report `state: "installing"` while download is active!
+        let .Some(.Ok { result_json: st_inst, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "runtimeStatus",
+            "{\"runtime\":\"codex\"}",
+            caller, 2003i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(st_inst, "state") == .Some("installing")
+        assert mcli_test_parse_field_str(st_inst, "machine") == .Some("primary")
+        assert mcli_test_parse_field_str(st_inst, "source") == .Some("managed")
+        assert mcli_test_parse_field_str(st_inst, "version") == .Some("1.0.0")
+
+        // Concurrent waiter 2 joins the SAME single-flight job (NO second TCP connection!).
+        let .Some(.Ok { result_json: start2, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallStart",
+            "{\"runtime\":\"codex\",\"waiterId\":\"waiter-b\"}",
+            caller, 2004i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(start2, "jobId") == .Some(job_id.clone())
+        assert mcli_test_parse_field_bool(start2, "joined") == .Some(true)
+        assert mcli_test_parse_field_i64(start2, "remainingWaiters") == .Some(2i64)
+        assert mcli_test_server_accept(srv).is_none()
+
+        // Omitting `waiterId` without `cancelAll: true` MUST fail closed (`invalid_args`) and NOT cancel other waiters!
+        let .Some(can_missing_wid) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallCancel",
+            "{\"jobId\":\"$job_id\"}",
+            caller, 2004i64,
+        ) else { assert false; return }
+        assert can_missing_wid is .Err { problem_code: .Some("invalid_args"), .. }
+
+        // Cancelling waiter-a MUST NOT cancel waiter-b or the underlying download!
+        let .Some(.Ok { result_json: can1, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallCancel",
+            "{\"jobId\":\"$job_id\",\"waiterId\":\"waiter-a\"}",
+            caller, 2005i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(can1, "waiterCancelled") == .Some(true)
+        assert mcli_test_parse_field_bool(can1, "jobCancelled") == .Some(false)
+        assert mcli_test_parse_field_i64(can1, "remainingWaiters") == .Some(1i64)
+
+        // Deliver remaining bytes and close connection -> waiter-b polls to completion!
+        mcli_test_server_send_raw(conn1, part2)
+        mcli_test_server_close_client(conn1)
+        let .Some(.Ok { result_json: poll_done, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallPoll",
+            "{\"jobId\":\"$job_id\",\"waiterId\":\"waiter-b\"}",
+            caller, 2006i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(poll_done, "state") == .Some("ready")
+        assert mcli_test_parse_field_str(poll_done, "sha256") == .Some(sha_v1.clone())
+        let .Some(bin_v1) = mcli_test_parse_field_str(poll_done, "binaryPath") else { assert false; return }
+        // Verify 0085 normalized tables hold config & job state and `setting` holds zero structured keys.
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_config WHERE machine_id = 'primary' AND runtime = 'codex';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_job WHERE machine_id = 'primary' AND runtime = 'codex' AND state = 'ready';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'managedCli.%' OR key LIKE 'runtimeProfile.%';")? == 0
+
+        // Acquire running-session lease on v1.0.0 so upgrades cannot delete it.
+        let .Some(.Ok { result_json: lease_json, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliSessionLease",
+            "{\"op\":\"acquire\",\"runtime\":\"codex\",\"sessionId\":\"sess-1\",\"version\":\"1.0.0\"}",
+            caller, 2007i64,
+        ) else { assert false; return }
+        let .Some(lease_id) = mcli_test_parse_field_str(lease_json, "leaseId") else { assert false; return }
+
+        // Failed upgrade #1: interrupted download (Content-Length mismatch) MUST retain v1.0.0!
+        let url_v2 = "http://127.0.0.1:${srv.port}/codex/2.0.0/codex"
+        let body_v2 = "#!/bin/sh\necho '{\"status\":\"ready\",\"account\":\"v2\"}'\n"
+        let sha_v2 = host_sha256_str(body_v2)
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"pinnedVersion\":\"2.0.0\",\"sourceOverride\":{\"url\":\"$url_v2\",\"sha256\":\"$sha_v2\",\"version\":\"2.0.0\",\"platform\":\"$plat\",\"arch\":\"$arch\",\"binaryName\":\"codex\"}}",
+            caller, 2008i64,
+        )
+        let .Some(.Ok { result_json: up_int, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallStart",
+            "{\"runtime\":\"codex\",\"waiterId\":\"w-int\"}",
+            caller, 2009i64,
+        ) else { assert false; return }
+        let .Some(job_int) = mcli_test_parse_field_str(up_int, "jobId") else { assert false; return }
+        let .Some(conn_int) = mcli_test_server_accept(srv) else { assert false; return }
+        mcli_test_server_send_raw(conn_int, "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nshort")
+        mcli_test_server_close_client(conn_int)
+        let .Some(.Ok { result_json: poll_int, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallPoll",
+            "{\"jobId\":\"$job_int\",\"waiterId\":\"w-int\"}",
+            caller, 2010i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(poll_int, "state") == .Some("failed")
+        assert mcli_test_parse_field_str(poll_int, "errorCode") == .Some("interrupted_download")
+        assert mcli_test_parse_field_str(poll_int, "lastKnownGoodVersion") == .Some("1.0.0")
+
+        // Failed upgrade #2: digest mismatch MUST retain v1.0.0!
+        let .Some(.Ok { result_json: up_bad, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallRetry",
+            "{\"runtime\":\"codex\",\"waiterId\":\"w-bad\"}",
+            caller, 2011i64,
+        ) else { assert false; return }
+        let .Some(job_bad) = mcli_test_parse_field_str(up_bad, "jobId") else { assert false; return }
+        let .Some(conn_bad) = mcli_test_server_accept(srv) else { assert false; return }
+        let corrupt = "#!/bin/sh\necho tampered\n"
+        mcli_test_server_send_raw(conn_bad, "HTTP/1.1 200 OK\r\nContent-Length: ${corrupt.len()}\r\nConnection: close\r\n\r\n$corrupt")
+        mcli_test_server_close_client(conn_bad)
+        let .Some(.Ok { result_json: poll_bad, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallPoll",
+            "{\"jobId\":\"$job_bad\",\"waiterId\":\"w-bad\"}",
+            caller, 2012i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(poll_bad, "state") == .Some("failed")
+        assert mcli_test_parse_field_str(poll_bad, "errorCode") == .Some("digest_mismatch")
+
+        // Active version MUST still be v1.0.0 and runnable offline!
+        let .Some(active_after_fail) = mcli_read_active(tmp.path(), "codex") else { assert false; return }
+        assert active_after_fail.current_version == "1.0.0"
+        assert mcli_verify_managed_version(tmp.path(), "codex", "1.0.0", .Some(sha_v1.clone())) is .Ok(_)
+
+        // Retry with valid v2.0.0 -> swaps active to 2.0.0 while retaining v1.0.0 for running session!
+        let .Some(.Ok { result_json: up_ok, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallRetry",
+            "{\"runtime\":\"codex\",\"waiterId\":\"w-ok\"}",
+            caller, 2013i64,
+        ) else { assert false; return }
+        let .Some(job_ok) = mcli_test_parse_field_str(up_ok, "jobId") else { assert false; return }
+        assert domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallCancel",
+            "{\"jobId\":\"$job_bad\",\"cancelAll\":true}", caller, 2014i64,
+        ) is .Some(.Err { .. })
+        let .Some(conn_ok) = mcli_test_server_accept(srv) else { assert false; return }
+        mcli_test_server_send_raw(conn_ok, "HTTP/1.1 200 OK\r\nContent-Length: ${body_v2.len()}\r\nConnection: close\r\n\r\n$body_v2")
+        mcli_test_server_close_client(conn_ok)
+        let .Some(.Ok { result_json: poll_ok, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallPoll",
+            "{\"jobId\":\"$job_ok\",\"waiterId\":\"w-ok\"}",
+            caller, 2014i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(poll_ok, "state") == .Some("ready")
+        assert mcli_test_parse_field_str(poll_ok, "lastKnownGoodVersion") == .Some("1.0.0")
+        assert std.sys.Fs.exists(bin_v1)?
+
+        // GC MUST retain v1.0.0 while leased; releasing lease succeeds.
+        let .Some(.Ok { result_json: gc_res, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliSessionLease",
+            "{\"op\":\"gc\",\"runtime\":\"codex\"}",
+            caller, 2015i64,
+        ) else { assert false; return }
+        assert gc_res.contains("\"1.0.0\"")
+        assert gc_res.contains("\"2.0.0\"")
+        let .Some(.Ok { result_json: rel_res, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliSessionLease",
+            "{\"op\":\"release\",\"runtime\":\"codex\",\"leaseId\":\"$lease_id\"}",
+            caller, 2016i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(rel_res, "released") == .Some(true)
+        let root = std.path.join(tmp.path(), "managed-clis/codex")
+        let unrelated = std.path.join(root, "versions/user-files")
+        std.sys.Fs.make_dir_all(unrelated)?
+        assert mcli_gc_unreferenced(tmp.path(), "codex") is .Ok(_)
+        assert std.sys.Fs.exists(unrelated)?
+        std.sys.Fs.write(std.path.join(root, "leases.json"), std.bytes.of_str("{"))?
+        assert mcli_gc_unreferenced(tmp.path(), "codex") is .Err(_)
+        assert mcli_gc_unreferenced(tmp.path(), "../other") is .Err(_)
+    }
+}
+
+test "W13-01 dual-account switch isolates credentials & caches for testConnection and queryQuota" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1301-acct")?
+        defer tmp.close_quiet()
+        let db = mcli_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 3000i64)
+
+        // Create fake codex CLI reading CODEX_HOME/auth.json and writing into XDG_CACHE_HOME/probe.tag.
+        let cli_path = std.path.join(tmp.path(), "mock-codex")
+        let script = r#"#!/bin/sh
+if [ ! -f "$CODEX_HOME/auth.json" ]; then
+  echo '{"status":"needs_login","detail":"missing auth.json"}'
+  exit 2
+fi
+acct=$(cat "$CODEX_HOME/auth.json")
+printf '%s' "$acct" > "$XDG_CACHE_HOME/probe.tag"
+if [ "$1" = "auth" ]; then
+  echo "{\"status\":\"ready\",\"account\":\"$acct\"}"
+  exit 0
+fi
+if [ "$1" = "quota" ]; then
+  echo "{\"status\":\"ok\",\"plan\":\"pro\",\"account\":\"$acct\",\"pools\":[{\"id\":\"$acct\"}]}"
+  exit 0
+fi
+exit 1
+"#
+        mcli_test_write_script(cli_path, script)?
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"explicitCliPath\":\"$cli_path\"}",
+            caller, 3001i64,
+        )
+
+        // Create Account Alpha and Account Beta.
+        let .Some(.Ok { result_json: c1, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"codex\",\"label\":\"Alpha\"}",
+            caller, 3002i64,
+        ) else { assert false; return }
+        let .Some(.Ok { result_json: c2, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"codex\",\"label\":\"Beta\"}",
+            caller, 3003i64,
+        ) else { assert false; return }
+        let c1_b = std.bytes.Bytes.with_capacity(c1.len())
+        c1_b.push_str(c1)
+        let c1_cur = std.json.Cursor.new(c1_b.view_of())
+        let .Some(c1_doc) = c1_cur.next_doc()? else { assert false; return }
+        let .Some(p1_obj) = acp_json_opt_field(c1_doc, "profile") else { assert false; return }
+        let .Some(p1_id) = acp_json_opt_str(p1_obj, "id") else { assert false; return }
+
+        let c2_b = std.bytes.Bytes.with_capacity(c2.len())
+        c2_b.push_str(c2)
+        let c2_cur = std.json.Cursor.new(c2_b.view_of())
+        let .Some(c2_doc) = c2_cur.next_doc()? else { assert false; return }
+        let .Some(p2_obj) = acp_json_opt_field(c2_doc, "profile") else { assert false; return }
+        let .Some(p2_id) = acp_json_opt_str(p2_obj, "id") else { assert false; return }
+
+        // Select Alpha before login -> runtimeStatus & testConnection report `needs_login`.
+        let .Some(.Ok { result_json: sel1, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "selectAccount",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\"}",
+            caller, 3004i64,
+        ) else { assert false; return }
+        let .Some(p1_home) = mcli_test_parse_field_str(sel1, "homeDir") else { assert false; return }
+        let .Some(p1_cache) = mcli_test_parse_field_str(sel1, "cacheDir") else { assert false; return }
+
+        let .Some(.Ok { result_json: st_need, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "runtimeStatus",
+            "{\"runtime\":\"codex\"}",
+            caller, 3005i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(st_need, "state") == .Some("needs_login")
+        assert mcli_test_parse_field_str(st_need, "profileId") == .Some(p1_id.clone())
+
+        // Seed Alpha credentials only -> testConnection & queryQuota use Alpha.
+        let a_bytes = std.bytes.Bytes.with_capacity(16)
+        a_bytes.push_str("acct-alpha")
+        std.sys.Fs.write_atomic(std.path.join(p1_home, "auth.json"), a_bytes.view_of())?
+
+        let .Some(.Ok { result_json: tc_a, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "testConnection",
+            "{\"runtime\":\"codex\"}",
+            caller, 3006i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(tc_a, "state") == .Some("ready")
+        assert mcli_test_parse_field_str(tc_a, "accountHint") == .Some("acct-alpha")
+        let .Some(.Ok { result_json: qq_a, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "queryQuota",
+            "{\"runtime\":\"codex\"}",
+            caller, 3007i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(qq_a, "accountHint") == .Some("acct-alpha")
+        assert std.sys.Fs.read_text(std.path.join(p1_cache, "probe.tag"))? == "acct-alpha"
+
+        // Switch to Beta -> before Beta login, status is `needs_login` (Alpha credentials NEVER leak!).
+        let .Some(.Ok { result_json: sel2, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "selectAccount",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p2_id\"}",
+            caller, 3008i64,
+        ) else { assert false; return }
+        let .Some(p2_home) = mcli_test_parse_field_str(sel2, "homeDir") else { assert false; return }
+        let .Some(p2_cache) = mcli_test_parse_field_str(sel2, "cacheDir") else { assert false; return }
+
+        let .Some(.Ok { result_json: tc_b0, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "testConnection",
+            "{\"runtime\":\"codex\"}",
+            caller, 3009i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(tc_b0, "state") == .Some("needs_login")
+
+        // Seed Beta credentials -> testConnection & queryQuota use Beta; caches remain completely isolated!
+        let b_bytes = std.bytes.Bytes.with_capacity(16)
+        b_bytes.push_str("acct-beta")
+        std.sys.Fs.write_atomic(std.path.join(p2_home, "auth.json"), b_bytes.view_of())?
+
+        let .Some(.Ok { result_json: tc_b1, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "testConnection",
+            "{\"runtime\":\"codex\"}",
+            caller, 3010i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(tc_b1, "state") == .Some("ready")
+        assert mcli_test_parse_field_str(tc_b1, "accountHint") == .Some("acct-beta")
+
+        let .Some(.Ok { result_json: qq_b, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "queryQuota",
+            "{\"runtime\":\"codex\"}",
+            caller, 3011i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_str(qq_b, "accountHint") == .Some("acct-beta")
+        assert std.sys.Fs.read_text(std.path.join(p2_cache, "probe.tag"))? == "acct-beta"
+        assert std.sys.Fs.read_text(std.path.join(p1_cache, "probe.tag"))? == "acct-alpha"
+        // Verify 0085 normalized tables hold selected profile + probe rows and `setting` has zero legacy keys.
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_config WHERE machine_id = 'primary' AND runtime = 'codex' AND selected_profile_id = '${p2_id}';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM runtime_profile_probe WHERE machine_id = 'primary' AND runtime = 'codex' AND state = 'ready';")? == 2
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'managedCli.%' OR key LIKE 'runtimeProfile.%';")? == 0
+    }
+}
+
+test "W13-01 D-05 primary machine UUID lookup and D-01 honest delete cleanupStatus" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1301-d01d05")?
+        defer tmp.close_quiet()
+        let db = mcli_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 4000i64)
+
+        // D-05: Seed a Node-style UUID primary machine (`kind = 'primary'`).
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-primary-uuid', 'primary', 'MacBook', 'online', 4000);")?
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-ssh-1', 'ssh', 'Devbox', 'offline', 4000);")?
+
+        // Create profile targeting explicit primary UUID -> MUST succeed (reverts to machine_offline without D-05 fix!).
+        let .Some(.Ok { result_json: c_uuid, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"machineId\":\"mach-primary-uuid\",\"runtime\":\"claude\",\"label\":\"NodeDB Primary\"}",
+            caller, 4001i64,
+        ) else { assert false; return }
+        assert c_uuid.contains("\"machineId\":\"mach-primary-uuid\"")
+        let cb = std.bytes.Bytes.with_capacity(c_uuid.len())
+        cb.push_str(c_uuid)
+        let ccur = std.json.Cursor.new(cb.view_of())
+        let .Some(cdoc) = ccur.next_doc()? else { assert false; return }
+        let .Some(pobj) = acp_json_opt_field(cdoc, "profile") else { assert false; return }
+        let .Some(pid) = acp_json_opt_str(pobj, "id") else { assert false; return }
+
+        // SSH machine MUST still be rejected as offline.
+        let .Some(c_ssh) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"machineId\":\"mach-ssh-1\",\"runtime\":\"claude\",\"label\":\"Remote\"}",
+            caller, 4002i64,
+        ) else { assert false; return }
+        assert c_ssh is .Err { problem_code: .Some("machine_offline"), .. }
+
+        // D-01: Delete without logout verifier and without `force: true` MUST honestly report
+        // `credentialsCleared: false, cleanupStatus: "unverified"` and keep local dir for retry.
+        let pdir = domain_runtime_profiles_dir(tmp.path(), "claude", pid)
+        let .Some(.Ok { result_json: del_unver, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$pid\"}",
+            caller, 4003i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(del_unver, "credentialsCleared") == .Some(false)
+        assert mcli_test_parse_field_str(del_unver, "cleanupStatus") == .Some("unverified")
+        assert std.sys.Fs.exists(pdir)?
+
+        // Force-delete without logout verifier wipes local dir & soft-deletes row while STILL honestly
+        // reporting `credentialsCleared: false, cleanupStatus: "unverified"`.
+        let .Some(.Ok { result_json: del_force, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$pid\",\"force\":true}",
+            caller, 4004i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(del_force, "credentialsCleared") == .Some(false)
+        assert mcli_test_parse_field_str(del_force, "cleanupStatus") == .Some("unverified")
+        assert !(std.sys.Fs.exists(pdir) ?? false)
+
+        // When a real native logout verifier is configured and exits 0, non-forced delete reports `cleared`!
+        let logout_cli = std.path.join(tmp.path(), "mock-claude-logout")
+        let logout_script = r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "logout" ]; then exit 0; fi
+exit 1
+"#
+        mcli_test_write_script(logout_cli, logout_script)?
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"machineId\":\"mach-primary-uuid\",\"runtime\":\"claude\",\"explicitCliPath\":\"$logout_cli\"}",
+            caller, 4005i64,
+        )
+        let .Some(.Ok { result_json: c2, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"machineId\":\"mach-primary-uuid\",\"runtime\":\"claude\",\"label\":\"Verified Logout\"}",
+            caller, 4006i64,
+        ) else { assert false; return }
+        let c2b = std.bytes.Bytes.with_capacity(c2.len())
+        c2b.push_str(c2)
+        let c2cur = std.json.Cursor.new(c2b.view_of())
+        let .Some(c2doc) = c2cur.next_doc()? else { assert false; return }
+        let .Some(p2obj) = acp_json_opt_field(c2doc, "profile") else { assert false; return }
+        let .Some(p2id) = acp_json_opt_str(p2obj, "id") else { assert false; return }
+        let p2dir = domain_runtime_profiles_dir(tmp.path(), "claude", p2id)
+        let .Some(.Ok { result_json: del_ok, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$p2id\"}",
+            caller, 4007i64,
+        ) else { assert false; return }
+        assert mcli_test_parse_field_bool(del_ok, "credentialsCleared") == .Some(true)
+        assert mcli_test_parse_field_str(del_ok, "cleanupStatus") == .Some("cleared")
+        assert !(std.sys.Fs.exists(p2dir) ?? false)
+
+        // macOS / symlinked parent above `dataDir` (e.g. `/tmp -> /private/tmp`) MUST allow isolated
+        // profile env, while a symlink inside `agent-profiles/<rt>/<id>/home` MUST fail closed!
+        let real_parent = std.path.join(tmp.path(), "real-parent")
+        let real_data = std.path.join(real_parent, "data")
+        std.sys.Fs.create_dir_mode(real_parent, 448u32)?
+        std.sys.Fs.create_dir_mode(real_data, 448u32)?
+        let sym_parent = std.path.join(tmp.path(), "sym-parent")
+        std.sys.Fs.symlink(real_parent, sym_parent)?
+        let data_via_sym = std.path.join(sym_parent, "data")
+        let rt_sym = HostRuntimeState.new(false, .None, [], data_via_sym, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_sym) }
+        let .Some(.Ok { result_json: c_sym, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt_sym, "runtimeProfiles", "create",
+            "{\"machineId\":\"mach-primary-uuid\",\"runtime\":\"codex\",\"label\":\"SymParent\"}",
+            caller, 4008i64,
+        ) else { assert false; return }
+        let csb = std.bytes.Bytes.with_capacity(c_sym.len())
+        csb.push_str(c_sym)
+        let cscur = std.json.Cursor.new(csb.view_of())
+        let .Some(csdoc) = cscur.next_doc()? else { assert false; return }
+        let .Some(psobj) = acp_json_opt_field(csdoc, "profile") else { assert false; return }
+        let .Some(psid) = acp_json_opt_str(psobj, "id") else { assert false; return }
+        assert rp_adapter_env(data_via_sym, "codex", psid).is_some()
+        assert domain_runtime_profiles_exec_env(data_via_sym, "codex", .Some(psid.clone()), .None).is_some()
+
+        // Symlink replacing profile `home` MUST fail closed.
+        let p_home = std.path.join(domain_runtime_profiles_dir(data_via_sym, "codex", psid), "home")
+        let decoy = std.path.join(tmp.path(), "decoy-home")
+        std.sys.Fs.create_dir_mode(decoy, 448u32)?
+        std.sys.Fs.remove_tree(p_home)?
+        std.sys.Fs.symlink(decoy, p_home)?
+        assert rp_adapter_env(data_via_sym, "codex", psid).is_none()
+        assert domain_runtime_profiles_exec_env(data_via_sym, "codex", .Some(psid.clone()), .None).is_none()
+
+        // Security regression (#798 item 1): non-owner scoped caller MUST be refused on
+        // `resolveRuntimeCli`, `testConnection`, and `queryQuota` (`insufficient_scope`), while
+        // read-only `runtimeStatus` remains allowed.
+        let non_owner = CallerContext.paired(2u64, "dev-ro", .ScopedBearer, .Some(["read"]), .None, 4009i64)
+        let .Some(ro_resolve) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "resolveRuntimeCli",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4010i64,
+        ) else { assert false; return }
+        assert ro_resolve is .Err { problem_code: .Some("insufficient_scope"), .. }
+        let .Some(ro_tc) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "testConnection",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4011i64,
+        ) else { assert false; return }
+        assert ro_tc is .Err { problem_code: .Some("insufficient_scope"), .. }
+        let .Some(ro_qq) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "queryQuota",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4012i64,
+        ) else { assert false; return }
+        assert ro_qq is .Err { problem_code: .Some("insufficient_scope"), .. }
+        let .Some(ro_status) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "runtimeStatus",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4013i64,
+        ) else { assert false; return }
+        assert ro_status is .Ok { .. }
+
+        // Security regression (#798 item 3): official catalog entry with no pinned SHA-256
+        // MUST fail closed BEFORE connecting (`unpinned_digest`) — never download unverified bytes!
+        let .Some(unpinned_res) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallStart",
+            "{\"runtime\":\"codex\",\"waiterId\":\"w-unpinned\"}",
+            caller, 4014i64,
+        ) else { assert false; return }
+        assert unpinned_res is .Err { problem_code: .Some("unpinned_digest"), .. }
+
+        // Boundary regression (#798 item 4): sibling PATH dir `<dataDir>/managed-clis-user` MUST NOT
+        // be falsely skipped by the `<dataDir>/managed-clis` exclusion prefix!
+        let sibling_dir = std.path.join(tmp.path(), "managed-clis-user")
+        std.sys.Fs.create_dir_mode(sibling_dir, 448u32)?
+        let sibling_bin = std.path.join(sibling_dir, "codex")
+        mcli_test_write_script(sibling_bin, "#!/bin/sh\necho sibling\n")?
+        // Oversized-file cap regression (#798 item 3): reject before reading into memory.
+        assert mcli_read_file_bytes_capped(sibling_bin, 4u64) is .Err(("download_too_large", _))
+        assert mcli_read_file_bytes_capped(sibling_bin, 1024u64) is .Ok(_)
+        let norm_managed = host_trim_trailing_slash(mcli_root_dir(tmp.path()))
+        let managed_slash = "$norm_managed/"
+        let norm_sib = host_trim_trailing_slash(sibling_dir)
+        assert !(norm_sib == norm_managed || norm_sib.starts_with(managed_slash))
+        let norm_inside = host_trim_trailing_slash(std.path.join(mcli_root_dir(tmp.path()), "codex"))
+        assert norm_inside == norm_managed || norm_inside.starts_with(managed_slash)
+    }
+}

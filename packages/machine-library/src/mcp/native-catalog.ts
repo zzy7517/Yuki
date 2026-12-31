@@ -6,6 +6,12 @@ import type {
   McpUnreadFile,
 } from "@yuki/client-contracts";
 import { primaryMcpFile, type RuntimeEnv } from "@yuki/runtimes";
+import {
+  mcpCompareDefs,
+  mcpMatchCatalog,
+  mcpResolveTargets,
+  type NativeMcpMatchRef,
+} from "@yuki/native";
 import type { AgentRecord } from "../targets";
 import { Refusal } from "@yuki/host-core/wire";
 import {
@@ -24,7 +30,6 @@ import {
   nativeFingerprint,
   mergeSameNameFound,
   sameDefinition,
-  sameLaunch,
 } from "./found";
 import { sanitize } from "./names";
 import {
@@ -72,60 +77,44 @@ const toRuntimeDiff = (other: FoundOther): McpRuntimeDiff => ({
   headerNames: other.transport === "stdio" ? [] : Object.keys(other.headers),
 });
 
-const placeKey = (name: string, runtime: string): string =>
-  `${name}\u0000${runtime}`;
-
-/**
- * Match native discovered servers against a catalog row by name or equivalent launch,
- * partitioning into matching native origins vs differing same-name runtime definitions.
- *
- * When matched by launch under a *different* name, only the launch-matching runtime places
- * are consumed; differing `one.others` under the old name remain unconsumed so they stay
- * visible as their own native entry instead of being swallowed or misreported as diffs.
- */
-const matchNativeForRow = (
-  row: McpRow,
+function projectRowMatches(
   nativeOwn: readonly Found[],
+  match: {
+    readonly nativeOrigins: readonly NativeMcpMatchRef[];
+    readonly diffOrigins: readonly NativeMcpMatchRef[];
+  },
 ): {
-  consumedPlaces: string[];
   nativeRuntimes: McpNativeOrigin[];
   diffRuntimes: McpRuntimeDiff[];
-} => {
-  const consumedPlaces: string[] = [];
+} {
   const nativeRuntimes: McpNativeOrigin[] = [];
+  for (const ref of match.nativeOrigins) {
+    const one = nativeOwn[ref.foundIndex];
+    if (one === undefined) {
+      continue;
+    }
+    const source = ref.isOther
+      ? one.others[ref.localIndex]
+      : one.from[ref.localIndex];
+    if (source !== undefined) {
+      nativeRuntimes.push({
+        runtime: source.runtime,
+        file: source.file,
+        name: source.name,
+      });
+    }
+  }
   const diffRuntimes: McpRuntimeDiff[] = [];
-  const seenNative = new Set<string>();
-  const seenDiff = new Set<string>();
-
-  const addNative = (origin: McpNativeOrigin): void => {
-    if (seenNative.has(origin.runtime)) {
-      return;
+  for (const ref of match.diffOrigins) {
+    const one = nativeOwn[ref.foundIndex];
+    if (one === undefined) {
+      continue;
     }
-    seenNative.add(origin.runtime);
-    nativeRuntimes.push(origin);
-  };
-  const addDiff = (other: FoundOther): void => {
-    if (seenNative.has(other.runtime) || seenDiff.has(other.runtime)) {
-      return;
-    }
-    seenDiff.add(other.runtime);
-    diffRuntimes.push(toRuntimeDiff(other));
-  };
-
-  for (const one of nativeOwn) {
-    const nameMatched = one.name === row.name;
-    if (nameMatched) {
-      const primaryMatches = sameDefinition(row, one);
-      for (const place of one.from) {
-        consumedPlaces.push(placeKey(one.name, place.runtime));
-        if (primaryMatches) {
-          addNative({
-            runtime: place.runtime,
-            file: place.file,
-            name: place.name,
-          });
-        } else {
-          addDiff({
+    if (!ref.isOther) {
+      const place = one.from[ref.localIndex];
+      if (place !== undefined) {
+        diffRuntimes.push(
+          toRuntimeDiff({
             runtime: place.runtime,
             file: place.file,
             name: place.name,
@@ -135,70 +124,62 @@ const matchNativeForRow = (
             url: one.url,
             env: one.env,
             headers: one.headers,
-          });
-        }
+          }),
+        );
       }
-      for (const other of one.others) {
-        consumedPlaces.push(placeKey(one.name, other.runtime));
-        if (sameDefinition(row, other)) {
-          addNative({
-            runtime: other.runtime,
-            file: other.file,
-            name: other.name,
-          });
-        } else {
-          addDiff(other);
-        }
-      }
-      continue;
-    }
-
-    // Different name: only consume places with an identical definition (`sameDefinition`),
-    // so two distinct servers sharing a runner command with different env/headers never collide.
-    if (sameDefinition(row, one)) {
-      for (const place of one.from) {
-        consumedPlaces.push(placeKey(one.name, place.runtime));
-        addNative({
-          runtime: place.runtime,
-          file: place.file,
-          name: place.name,
-        });
-      }
-    }
-    for (const other of one.others) {
-      if (sameDefinition(row, other)) {
-        consumedPlaces.push(placeKey(one.name, other.runtime));
-        addNative({
-          runtime: other.runtime,
-          file: other.file,
-          name: other.name,
-        });
+    } else {
+      const other = one.others[ref.localIndex];
+      if (other !== undefined) {
+        diffRuntimes.push(toRuntimeDiff(other));
       }
     }
   }
-  return { consumedPlaces, nativeRuntimes, diffRuntimes };
-};
+  return { nativeRuntimes, diffRuntimes };
+}
 
-/** Compute remaining native-only entries not consumed by any catalog row. */
-const remainingNative = (
+/** Batch-match catalog rows against discovered native servers via Blood (`yuki_mcp_match_catalog`). */
+function matchCatalogBatch(
+  rows: readonly McpRow[],
   nativeOwn: readonly Found[],
-  consumedPlaces: ReadonlySet<string>,
-): Found[] => {
-  const out: Found[] = [];
-  for (const one of nativeOwn) {
-    const remainingFrom = one.from.filter(
-      (place) => !consumedPlaces.has(`${one.name}\u0000${place.runtime}`),
-    );
-    const remainingOthers = one.others.filter(
-      (other) => !consumedPlaces.has(`${one.name}\u0000${other.runtime}`),
-    );
+): {
+  matched: {
+    nativeRuntimes: McpNativeOrigin[];
+    diffRuntimes: McpRuntimeDiff[];
+  }[];
+  remaining: Found[];
+} {
+  const batch = mcpMatchCatalog(
+    rows.map((row) => ({ name: row.name, def: row })),
+    nativeOwn.map((one) => ({
+      name: one.name,
+      def: one,
+      from: one.from,
+      others: one.others.map((other) => ({
+        runtime: other.runtime,
+        def: other,
+      })),
+    })),
+  );
+  const matched = batch.rowMatches.map((entry) =>
+    projectRowMatches(nativeOwn, entry),
+  );
+  const remaining: Found[] = [];
+  for (let f = 0; f < nativeOwn.length; f += 1) {
+    const one = nativeOwn[f];
+    const cf = batch.consumedFrom[f];
+    const co = batch.consumedOthers[f];
+    if (one === undefined || cf === undefined || co === undefined) {
+      continue;
+    }
+    const remainingFrom = one.from.filter((_, idx) => cf[idx] !== true);
+    const remainingOthers = one.others.filter((_, idx) => co[idx] !== true);
     if (remainingFrom.length === 0 && remainingOthers.length === 0) {
       continue;
     }
     if (remainingFrom.length > 0) {
-      out.push({ ...one, from: remainingFrom, others: remainingOthers });
+      remaining.push({ ...one, from: remainingFrom, others: remainingOthers });
     } else {
-      out.push(
+      remaining.push(
         mergeSameNameFound(
           one.name,
           remainingOthers.map((other) => ({
@@ -218,8 +199,8 @@ const remainingNative = (
       );
     }
   }
-  return out;
-};
+  return { matched, remaining };
+}
 
 /** Own the native projection, sync failures, and the scan cache they invalidate. */
 export class NativeCatalog {
@@ -293,24 +274,27 @@ export class NativeCatalog {
 
   /** Resolve a list of `runtime:<id>` and legacy agent ids to the primary machine's runtimes. */
   #runtimesFromTargets(targets: readonly string[]): Set<string> {
-    const out = new Set<string>();
-    for (const id of targets) {
-      if (id.startsWith("runtime:")) {
-        const rt = id.slice(8);
-        if (rt !== "") {
-          out.add(rt);
-        }
-        continue;
-      }
-      const agent = this.deps.agents?.get?.(id);
-      if (
-        agent !== undefined &&
-        (agent.machineId ?? this.deps.primary) === this.deps.primary
-      ) {
-        out.add(agent.runtime);
-      }
-    }
-    return out;
+    return new Set(
+      mcpResolveTargets(
+        targets.map((id) => {
+          if (id.startsWith("runtime:")) {
+            return {
+              isRuntimePrefix: true,
+              onPrimaryMachine: true,
+              runtime: id.slice(8),
+            };
+          }
+          const agent = this.deps.agents?.get?.(id);
+          return {
+            isRuntimePrefix: false,
+            onPrimaryMachine:
+              agent !== undefined &&
+              (agent.machineId ?? this.deps.primary) === this.deps.primary,
+            runtime: agent?.runtime,
+          };
+        }),
+      ),
+    );
   }
 
   /**
@@ -337,10 +321,10 @@ export class NativeCatalog {
 
   syncRow(row: McpRow): void {
     this.invalidate();
-    const { nativeRuntimes, diffRuntimes } = matchNativeForRow(
-      row,
+    const { nativeRuntimes, diffRuntimes } = matchCatalogBatch(
+      [row],
       this.#scanNativeOwn().servers,
-    );
+    ).matched[0] ?? { nativeRuntimes: [], diffRuntimes: [] };
     // Strip targets whose runtime holds a differing same-name native config (not Yuki-applied)
     // so editing/renaming a catalog server never traps the user in a permanent conflict error
     // while `syncServerNative` keeps its own conflict guard as defense-in-depth.
@@ -473,15 +457,15 @@ export class NativeCatalog {
       list.push(rec);
       appliedByServer.set(rec.serverId, list);
     }
-    const consumedPlaces = new Set<string>();
-    const out: McpServerView[] = rows.map((row) => {
-      const matched = matchNativeForRow(row, nativeOwn);
-      for (const key of matched.consumedPlaces) {
-        consumedPlaces.add(key);
-      }
-      return this.#catalogView(row, matched, appliedByServer.get(row.id) ?? []);
-    });
-    for (const one of remainingNative(nativeOwn, consumedPlaces)) {
+    const { matched, remaining } = matchCatalogBatch(rows, nativeOwn);
+    const out: McpServerView[] = rows.map((row, idx) =>
+      this.#catalogView(
+        row,
+        matched[idx] ?? { nativeRuntimes: [], diffRuntimes: [] },
+        appliedByServer.get(row.id) ?? [],
+      ),
+    );
+    for (const one of remaining) {
       out.push(this.#nativeView(one));
     }
     return out;
@@ -493,7 +477,10 @@ export class NativeCatalog {
 
   viewForRow(row: McpRow): McpServerView {
     const { servers: nativeOwn } = this.#scanNativeOwn();
-    const matched = matchNativeForRow(row, nativeOwn);
+    const matched = matchCatalogBatch([row], nativeOwn).matched[0] ?? {
+      nativeRuntimes: [],
+      diffRuntimes: [],
+    };
     return this.#catalogView(
       row,
       matched,
@@ -509,16 +496,10 @@ export class NativeCatalog {
     this.invalidate();
     const rows = this.deps.catalog.rows();
     const { servers: nativeOwn } = this.#scanNativeOwn();
-    const consumedPlaces = new Set<string>();
-    for (const row of rows) {
-      for (const place of matchNativeForRow(row, nativeOwn).consumedPlaces) {
-        consumedPlaces.add(place);
-      }
-    }
+    const { remaining } = matchCatalogBatch(rows, nativeOwn);
     const one =
-      remainingNative(nativeOwn, consumedPlaces).find(
-        (item) => item.key === key,
-      ) ?? nativeOwn.find((item) => item.key === key);
+      remaining.find((item) => item.key === key) ??
+      nativeOwn.find((item) => item.key === key);
     if (one === undefined) {
       throw new Refusal(
         "notFound",
@@ -528,7 +509,15 @@ export class NativeCatalog {
     }
     // Match an already-promoted catalog row ONLY when its full definition matches `one`,
     // so a stale native promotion never clobbers a different catalog server with the same name.
-    const existing = rows.find((row) => sameDefinition(row, one));
+    const rowComparisons =
+      rows.length > 0
+        ? mcpCompareDefs(
+            [one, ...rows],
+            rows.map((_, idx) => [0, idx + 1] as const),
+          )
+        : [];
+    const existingIdx = rowComparisons.findIndex((cmp) => cmp.sameDefinition);
+    const existing = existingIdx !== -1 ? rows[existingIdx] : undefined;
     if (existing !== undefined) {
       this.deps.catalog.update(existing.id, draft);
       return this.deps.catalog.require(existing.id);
@@ -616,9 +605,28 @@ export class NativeCatalog {
   allKnownLaunches(): KnownLaunch[] {
     const rows = this.deps.catalog.rows();
     const { servers: nativeOwn } = this.#scanNativeOwn();
+    if (rows.length === 0 || nativeOwn.length === 0) {
+      return [...rows, ...nativeOwn];
+    }
+    const defs = [...rows, ...nativeOwn];
+    const pairs: [number, number][] = [];
+    for (let n = 0; n < nativeOwn.length; n += 1) {
+      for (let r = 0; r < rows.length; r += 1) {
+        pairs.push([r, rows.length + n]);
+      }
+    }
+    const results = mcpCompareDefs(defs, pairs);
     const merged: KnownLaunch[] = [...rows];
-    for (const one of nativeOwn) {
-      if (!rows.some((row) => sameLaunch(row, one))) {
+    for (let n = 0; n < nativeOwn.length; n += 1) {
+      let known = false;
+      for (let r = 0; r < rows.length; r += 1) {
+        if (results[n * rows.length + r]?.sameLaunch === true) {
+          known = true;
+          break;
+        }
+      }
+      const one = nativeOwn[n];
+      if (!known && one !== undefined) {
         merged.push(one);
       }
     }

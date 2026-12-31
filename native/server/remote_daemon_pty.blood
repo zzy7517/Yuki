@@ -1,0 +1,1708 @@
+namespace yuki_server
+
+// ============================================================================
+// Remote Daemon Dispatch Tracking, Stale-Owner Fencing, Hello/Status & PTY RPC
+// (`native/server/remote_daemon_pty.blood`)
+// ============================================================================
+
+priv struct RemotePtyChunk {
+    seq: i64
+    b64: str
+    bytes: u64
+}
+
+priv struct RemotePtyEntry {
+    pty_id: str
+    pty: PtySession
+    owner_conn_gen: u64
+    cols: u16
+    rows: u16
+    next_seq: i64
+    chunks: Vec<RemotePtyChunk>
+    retained_bytes: u64
+    exited: bool
+    exit_code: Option<i32>
+    exit_notified: bool
+}
+
+/// Canonical W13-00 / W13-07 remote dispatch query status.
+/// Never assume `NotAccepted` when ownership cannot be verified or an older remote lacks the capability.
+@derive(Copy, Eq)
+pub enum RemoteDispatchQueryStatus {
+    NotAccepted
+    Running
+    Finished
+    Unknown
+}
+
+/// Verified result of `session.queryDispatch` (direct or passthrough).
+pub struct RemoteDispatchQueryResult {
+    pub status: RemoteDispatchQueryStatus
+    pub reason: str
+    pub session_id: Option<str>
+    pub host_id: Option<str>
+    pub first_seq: Option<i64>
+    pub last_seq: Option<i64>
+    pub sealed: bool
+    pub verified: bool
+}
+
+priv struct RemoteDispatchRecord {
+    dispatch_key: str
+    run_token: str
+    host_owner: str
+    session_id: str
+    host_id: str
+    owner_conn_gen: u64
+    input_delivered: bool
+    delivery_uncertain: bool
+    is_active_turn: bool
+    finished_outcome: Option<str>
+    finished_error: Option<str>
+    finished_last_seq: Option<i64>
+}
+
+priv struct RemoteMagpieJob {
+    client_fd: i32
+    client_id: u64
+    req_id: i64
+    file: str
+    has_saved: bool
+    port: u64
+    refresh_id: Option<str>
+    post: bool
+    child: std.sys.IoChild
+    output: std.bytes.Bytes
+    deadline: u64
+}
+
+priv struct RemoteQuotaJob {
+    client_fd: i32
+    client_id: u64
+    req_id: i64
+    reading: DsubReading
+    initialized: bool
+    child: std.sys.IoChild
+    output: std.bytes.Bytes
+    deadline: u64
+}
+
+priv struct RemotePendingStartMeta {
+    host_id: str
+    owner_conn_gen: u64
+    started_at_ms: i64
+    dispatch_key: Option<str>
+    run_token: Option<str>
+    host_owner: Option<str>
+}
+
+priv struct RemoteDaemonExt {
+    draining: bool
+    stop_when_idle: bool
+    next_pty_seq: u64
+    ptys: Vec<RemotePtyEntry>
+    session_owner_gens: Map<str, u64>
+    pending_starts: Map<str, RemotePendingStartMeta>
+    dispatches: Vec<RemoteDispatchRecord>
+    sealed_tokens: Map<str, i64>
+    pending_magpie: Vec<RemoteMagpieJob>
+    pending_quota: Vec<RemoteQuotaJob>
+    login_env: LoginShellCapture
+    log_file: str
+    resource_push_ms: i64
+    mcp_hold_ms: u64
+    browser_idle_ms: u64
+    browser_unattended_ms: u64
+    client_wire_kinds: Map<u64, str>
+}
+
+priv fn remote_new_ext() -> RemoteDaemonExt {
+    RemoteDaemonExt {
+        draining: false,
+        stop_when_idle: false,
+        next_pty_seq: 1,
+        ptys: [],
+        session_owner_gens: Map.new(),
+        pending_starts: Map.new(),
+        dispatches: [],
+        sealed_tokens: Map.new(),
+        pending_magpie: [],
+        pending_quota: [],
+        login_env: login_env_skipped(),
+        log_file: "",
+        resource_push_ms: BROKER_RESOURCE_PUSH_INTERVAL_MS,
+        mcp_hold_ms: 25_000,
+        browser_idle_ms: 600_000,
+        browser_unattended_ms: 600_000,
+        client_wire_kinds: Map.new(),
+    }
+}
+
+/// Reconciles any async ACP `session.start` opens that have completed in `state.sessions`
+/// (or failed/cancelled and left `state.starting_host_ids`), populating `session_owner_gens`
+/// and pre-input `remote.dispatches(input_delivered: false)` (M-004 / G36).
+priv fn remote_reconcile_pending_starts(mut remote: RemoteDaemonExt, state: BrokerState) {
+    if remote.pending_starts.is_empty() {
+        return
+    }
+    let pending_hids = remote.pending_starts.keys()
+    for i in 0..pending_hids.len() {
+        let hid = pending_hids[i]
+        let meta_started_at_ms = match remote.pending_starts.get_view(hid) {
+            .Some(m) => m.started_at_ms,
+            .None => 0i64,
+        }
+        let published_sid: Option<str> = .None
+        state.sessions.for_each { sid, s =>
+            if published_sid is .None && s.host_id == hid && !s.dead {
+                published_sid = .Some(sid.clone())
+            }
+        }
+        if published_sid is .None {
+            state.sessions.for_each { sid, s =>
+                if published_sid is .None
+                    && s.host_id == hid
+                    && s.dead
+                    && s.started_at_ms >= meta_started_at_ms
+                    && remote.session_owner_gens.lookup(sid).is_none()
+                {
+                    published_sid = .Some(sid.clone())
+                }
+            }
+        }
+        if published_sid is .Some(sid) {
+            if remote.pending_starts.remove(hid) is .Some(meta) {
+                remote.session_owner_gens.insert(sid.clone(), meta.owner_conn_gen)
+                if meta.dispatch_key is .Some(dk) && meta.run_token is .Some(rtok) && !dk.is_empty() && !rtok.is_empty() {
+                    remote_record_dispatch(
+                        mut remote,
+                        RemoteDispatchInput {
+                            dispatch_key: dk,
+                            run_token: rtok,
+                            host_owner: meta.host_owner ?? "",
+                            session_id: sid,
+                            host_id: meta.host_id,
+                            owner_conn_gen: meta.owner_conn_gen,
+                            input_delivered: false,
+                            delivery_uncertain: false,
+                            is_active_turn: false,
+                        },
+                    )
+                }
+            }
+        } else if !state.starting_host_ids.contains(hid) {
+            let _ = remote.pending_starts.remove(hid)
+        }
+    }
+}
+
+/// Prunes `remote.session_owner_gens` entries whose sessions have been forgotten (M-006 / G53).
+priv fn remote_prune_forgotten_sessions(mut remote: RemoteDaemonExt, state: BrokerState) {
+    let keys = remote.session_owner_gens.keys()
+    for i in 0..keys.len() {
+        let sid = keys[i]
+        if state.sessions.get_view(sid).is_none() {
+            let _ = remote.session_owner_gens.remove(sid)
+        }
+    }
+}
+
+priv fn remote_client_has_pending_rpc(remote: RemoteDaemonExt, client_id: u64) -> bool {
+    for job in remote.pending_magpie {
+        if job.client_id == client_id { return true }
+    }
+    for job in remote.pending_quota {
+        if job.client_id == client_id { return true }
+    }
+    false
+}
+
+priv fn remote_has_pending_rpcs(remote: RemoteDaemonExt) -> bool {
+    !remote.pending_magpie.is_empty() || !remote.pending_quota.is_empty()
+}
+
+/// Checks whether a remote daemon's `hello.capabilities` list advertises `cap`.
+pub fn remote_has_capability(caps: Vec<str>, cap: str) -> bool {
+    host_vec_contains_str(caps, cap)
+}
+
+/// Checks whether a remote daemon's `hello.capabilities` advertises `session.queryDispatch`
+/// (accepting both `"session.queryDispatch"` and W13-00's `"session.queryDispatchV1"`).
+pub fn remote_supports_query_dispatch(caps: Vec<str>) -> bool {
+    remote_has_capability(caps, "session.queryDispatch")
+        || remote_has_capability(caps, "session.queryDispatchV1")
+}
+
+priv fn remote_dispatch_unknown(reason: str) -> RemoteDispatchQueryResult {
+    RemoteDispatchQueryResult {
+        status: .Unknown, reason: reason.clone(), session_id: .None, host_id: .None,
+        first_seq: .None, last_seq: .None, sealed: false, verified: false,
+    }
+}
+
+/// Only a verified answer for this exact dispatch and run can authorize recovery.
+pub fn remote_parse_query_dispatch_response(
+    caps: Vec<str>,
+    rpc_ok: bool,
+    result_json: str,
+    err_code: Option<i64>,
+    dispatch_key: str,
+    run_token: str,
+) -> RemoteDispatchQueryResult {
+    if !remote_supports_query_dispatch(caps) {
+        return remote_dispatch_unknown("remote_lacks_query_dispatch_capability")
+    }
+    if !rpc_ok {
+        return remote_dispatch_unknown(match err_code {
+            .Some(c) => "remote_rpc_error_$c",
+            .None => "remote_rpc_failed",
+        })
+    }
+    let buf = std.bytes.Bytes.with_capacity(result_json.len())
+    buf.push_str(result_json)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return remote_dispatch_unknown("malformed_query_dispatch_response") }
+    if dispatch_key.is_empty() || run_token.is_empty()
+        || acp_json_opt_str(doc, "dispatchKey") != .Some(dispatch_key.clone())
+        || acp_json_opt_str(doc, "runToken") != .Some(run_token.clone()) {
+        return remote_dispatch_unknown("dispatch_identity_mismatch")
+    }
+    let reason = acp_json_opt_str(doc, "reason") ?? ""
+    if !acp_json_bool_or(doc, "verified", false) {
+        return remote_dispatch_unknown(if reason.is_empty() { "unverified_or_unknown_status" } else { reason })
+    }
+    let sealed = acp_json_bool_or(doc, "sealed", false)
+    let status = match dispatch_query_result_from_json(doc) {
+        .NotAccepted { sealed_token } if sealed && sealed_token == run_token => RemoteDispatchQueryStatus.NotAccepted,
+        .Running { .. } => RemoteDispatchQueryStatus.Running,
+        .Finished { .. } => RemoteDispatchQueryStatus.Finished,
+        _ => return remote_dispatch_unknown("unverified_or_unknown_status"),
+    }
+    RemoteDispatchQueryResult {
+        status, reason, session_id: acp_json_opt_str(doc, "sessionId"), host_id: acp_json_opt_str(doc, "hostId"),
+        first_seq: acp_json_opt_i64(doc, "firstSeq"), last_seq: acp_json_opt_i64(doc, "lastSeq"),
+        sealed, verified: true,
+    }
+}
+
+priv fn remote_is_input_control_op(op: str) -> bool {
+    op == "prompt" || op == "steer" || op == "queue" || op == "send" || op == "turn" || op == "message"
+}
+
+priv fn remote_extract_session_outcome(s: BrokerSession) -> (str, Option<str>) {
+    if s.pending_final_end is .Some(end) {
+        let st = match end.status {
+            .Completed => "completed",
+            .Aborted => "aborted",
+            .Failed => "failed",
+        }
+        return (st, end.error.clone())
+    }
+    if s.reason is .Some(r) && !r.is_empty() {
+        return (r.clone(), .None)
+    }
+    ("completed", .None)
+}
+
+priv fn remote_snapshot_session_dispatches_finished(
+    mut remote: RemoteDaemonExt,
+    state: BrokerState,
+    session_id: str,
+    forced_outcome: Option<str>,
+) {
+    let (outcome, err_opt, last_seq): (str, Option<str>, i64) = match state.sessions.get_view(session_id) {
+        .Some(s) => {
+            let (base_out, base_err) = remote_extract_session_outcome(s)
+            let eff_out = match forced_outcome {
+                .Some(fo) => fo.clone(),
+                .None => base_out,
+            }
+            (eff_out, base_err, s.ring.last_seq)
+        },
+        .None => {
+            let fallback_out = match forced_outcome {
+                .Some(fo) => fo.clone(),
+                .None => "completed",
+            }
+            (fallback_out, .None, -1i64)
+        },
+    }
+    for i in 0..remote.dispatches.len() {
+        if remote.dispatches[i].session_id == session_id
+            && remote.dispatches[i].input_delivered
+            && remote.dispatches[i].finished_outcome.is_none()
+        {
+            remote.dispatches[i].finished_outcome = .Some(outcome.clone())
+            remote.dispatches[i].finished_error = err_opt.clone()
+            if last_seq >= 0i64 {
+                remote.dispatches[i].finished_last_seq = .Some(last_seq)
+            }
+            remote.dispatches[i].is_active_turn = false
+        }
+    }
+}
+
+priv fn remote_sync_finished_dispatches(mut remote: RemoteDaemonExt, state: BrokerState) {
+    for i in 0..remote.dispatches.len() {
+        if remote.dispatches[i].input_delivered
+            && remote.dispatches[i].is_active_turn
+            && remote.dispatches[i].finished_outcome.is_none()
+        {
+            let sid = remote.dispatches[i].session_id.clone()
+            if state.sessions.get_view(sid) is .Some(s) {
+                if s.pending_final_end.is_some() || s.dead || !s.running {
+                    let (outcome, err_opt) = remote_extract_session_outcome(s)
+                    remote.dispatches[i].finished_outcome = .Some(outcome)
+                    remote.dispatches[i].finished_error = err_opt
+                    remote.dispatches[i].finished_last_seq = .Some(s.ring.last_seq)
+                    remote.dispatches[i].is_active_turn = false
+                }
+            }
+        }
+    }
+}
+
+priv fn remote_extract_dispatch_meta(params: std.json.Cursor) -> (Option<str>, Option<str>, Option<str>) {
+    let dk = acp_json_opt_str(params, "dispatchKey")
+    let rt = acp_json_opt_str(params, "runToken")
+    let ho = acp_json_opt_str(params, "hostOwner")
+    if acp_json_opt_field(params, "args") is .Some(args_c) {
+        if dk.is_none() { dk = acp_json_opt_str(args_c, "dispatchKey") }
+        if rt.is_none() { rt = acp_json_opt_str(args_c, "runToken") }
+        if ho.is_none() { ho = acp_json_opt_str(args_c, "hostOwner") }
+    }
+    (dk, rt, ho)
+}
+
+priv struct RemoteDispatchInput {
+    dispatch_key: str
+    run_token: str
+    host_owner: str
+    session_id: str
+    host_id: str
+    owner_conn_gen: u64
+    input_delivered: bool
+    delivery_uncertain: bool
+    is_active_turn: bool
+}
+
+priv fn remote_record_dispatch(mut remote: RemoteDaemonExt, inp: RemoteDispatchInput) {
+    for i in 0..remote.dispatches.len() {
+        if remote.dispatches[i].dispatch_key == inp.dispatch_key && remote.dispatches[i].run_token == inp.run_token {
+            if !inp.host_owner.is_empty() && remote.dispatches[i].host_owner.is_empty() {
+                remote.dispatches[i].host_owner = inp.host_owner.clone()
+            }
+            if !inp.session_id.is_empty() {
+                remote.dispatches[i].session_id = inp.session_id.clone()
+            }
+            if !inp.host_id.is_empty() {
+                remote.dispatches[i].host_id = inp.host_id.clone()
+            }
+            if inp.owner_conn_gen > remote.dispatches[i].owner_conn_gen {
+                remote.dispatches[i].owner_conn_gen = inp.owner_conn_gen
+            }
+            if inp.input_delivered {
+                remote.dispatches[i].input_delivered = true
+                remote.dispatches[i].delivery_uncertain = false
+                remote.dispatches[i].is_active_turn = inp.is_active_turn
+            } else if inp.delivery_uncertain && !remote.dispatches[i].input_delivered {
+                remote.dispatches[i].delivery_uncertain = true
+            }
+            return
+        }
+    }
+    if remote.dispatches.len() >= 512u64 {
+        let next: Vec<RemoteDispatchRecord> = Vec.with_capacity(512u64)
+        for i in 1..remote.dispatches.len() {
+            let r = remote.dispatches[i]
+            next.push(RemoteDispatchRecord {
+                dispatch_key: r.dispatch_key.clone(),
+                run_token: r.run_token.clone(),
+                host_owner: r.host_owner.clone(),
+                session_id: r.session_id.clone(),
+                host_id: r.host_id.clone(),
+                owner_conn_gen: r.owner_conn_gen,
+                input_delivered: r.input_delivered,
+                delivery_uncertain: r.delivery_uncertain,
+                is_active_turn: r.is_active_turn,
+                finished_outcome: r.finished_outcome.clone(),
+                finished_error: r.finished_error.clone(),
+                finished_last_seq: r.finished_last_seq,
+            })
+        }
+        remote.dispatches = next
+    }
+    remote.dispatches.push(RemoteDispatchRecord {
+        dispatch_key: inp.dispatch_key.clone(),
+        run_token: inp.run_token.clone(),
+        host_owner: inp.host_owner.clone(),
+        session_id: inp.session_id.clone(),
+        host_id: inp.host_id.clone(),
+        owner_conn_gen: inp.owner_conn_gen,
+        input_delivered: inp.input_delivered,
+        delivery_uncertain: inp.delivery_uncertain,
+        is_active_turn: inp.is_active_turn,
+        finished_outcome: .None,
+        finished_error: .None,
+        finished_last_seq: .None,
+    })
+}
+
+priv fn remote_encode_query_dispatch_unknown(
+    dispatch_key: str,
+    run_token: str,
+    reason: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("status", "unknown")
+    w.field_str("dispatchKey", dispatch_key)
+    w.field_str("runToken", run_token)
+    w.field_str("reason", reason)
+    w.field_bool("sealed", false)
+    w.field_bool("verified", false)
+    w.end_object()
+    w.finish()
+}
+
+priv fn remote_handle_query_dispatch(
+    mut state: BrokerState,
+    mut remote: RemoteDaemonExt,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+    now_ms: i64,
+) {
+    let dispatch_key = acp_json_opt_str(params, "dispatchKey") ?? ""
+    let run_token = acp_json_opt_str(params, "runToken") ?? ""
+    if dispatch_key.is_empty() || run_token.is_empty() {
+        remote_send_error(
+            mut state,
+            mut client,
+            req_id,
+            BROKER_ERR_BAD_REQUEST,
+            "session.queryDispatch requires non-empty dispatchKey and runToken",
+            .None,
+        )
+        return
+    }
+    // Passthrough capability gate: if caller provides `remoteCapabilities` of an older remote
+    // lacking `"session.queryDispatch"`, fail closed to `Unknown` (NEVER assume `NotAccepted`!).
+    if acp_json_opt_field(params, "remoteCapabilities").is_some() {
+        let caps = remote_parse_str_array(params, "remoteCapabilities")
+        if !remote_supports_query_dispatch(caps) {
+            remote_send_result(
+                mut state,
+                mut client,
+                req_id,
+                remote_encode_query_dispatch_unknown(
+                    dispatch_key,
+                    run_token,
+                    "remote_lacks_query_dispatch_capability",
+                ),
+            )
+            return
+        }
+    }
+    // Connection generation fencing (PM 083): reject unhandshaked or stale callers.
+    let explicit_gen = remote_explicit_conn_gen(params)
+    let min_gen = if state.conn_gen > 0u64 { state.conn_gen } else { 1u64 }
+    if remote_check_stale_min_gen(client.conn_gen, explicit_gen, min_gen) is .Some((cg, og)) {
+        remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
+        return
+    }
+
+    let req_host_owner = acp_json_opt_str(params, "hostOwner") ?? ""
+    let req_session_id = acp_json_opt_str(params, "sessionId") ?? ""
+    let req_host_id = acp_json_opt_str(params, "hostId") ?? ""
+
+    // Reconcile any recently finished async ACP opens before looking up dispatches (M-004).
+    remote_reconcile_pending_starts(mut remote, state)
+
+    // Look up tracked dispatch record matching (dispatchKey, runToken).
+    let found_idx: Option<u64> = .None
+    for i in 0..remote.dispatches.len() {
+        if remote.dispatches[i].dispatch_key == dispatch_key && remote.dispatches[i].run_token == run_token {
+            found_idx = .Some(i)
+            break
+        }
+    }
+
+    // If an async ACP `session.start` is still in-flight for this (dispatchKey, runToken),
+    // input has NOT been delivered yet -> seal runToken and return NotAccepted (M-004).
+    if found_idx.is_none() && !remote.pending_starts.is_empty() {
+        let pkeys = remote.pending_starts.keys()
+        for pi in 0..pkeys.len() {
+            if remote.pending_starts.get_view(pkeys[pi]) is .Some(pm) {
+                if pm.dispatch_key == .Some(dispatch_key.clone()) && pm.run_token == .Some(run_token.clone()) {
+                    let p_owner = pm.host_owner.clone() ?? ""
+                    if p_owner.is_empty() || p_owner != req_host_owner {
+                        remote_send_result(
+                            mut state,
+                            mut client,
+                            req_id,
+                            remote_encode_query_dispatch_unknown(dispatch_key, run_token, "ownership_mismatch"),
+                        )
+                        return
+                    }
+                    if !req_host_id.is_empty() && pm.host_id != req_host_id {
+                        remote_send_result(
+                            mut state,
+                            mut client,
+                            req_id,
+                            remote_encode_query_dispatch_unknown(dispatch_key, run_token, "identity_mismatch"),
+                        )
+                        return
+                    }
+                    remote.sealed_tokens.insert(run_token.clone(), now_ms)
+                    let pw = std.json.Writer.with_capacity(224)
+                    pw.begin_object()
+                    pw.field_str("status", "not_accepted")
+                    pw.field_str("sealedToken", run_token)
+                    pw.field_str("dispatchKey", dispatch_key)
+                    pw.field_str("runToken", run_token)
+                    pw.field_bool("sealed", true)
+                    pw.field_bool("verified", true)
+                    pw.end_object()
+                    remote_send_result(mut state, mut client, req_id, pw.finish())
+                    return
+                }
+            }
+        }
+    }
+
+    if found_idx is .Some(idx) {
+        let rec = remote.dispatches[idx]
+        if rec.host_owner.is_empty() || rec.host_owner != req_host_owner {
+            remote_send_result(
+                mut state,
+                mut client,
+                req_id,
+                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "ownership_mismatch"),
+            )
+            return
+        }
+        if !req_session_id.is_empty() && !rec.session_id.is_empty() && rec.session_id != req_session_id {
+            remote_send_result(
+                mut state,
+                mut client,
+                req_id,
+                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "identity_mismatch"),
+            )
+            return
+        }
+        if !req_host_id.is_empty() && !rec.host_id.is_empty() && rec.host_id != req_host_id {
+            remote_send_result(
+                mut state,
+                mut client,
+                req_id,
+                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "identity_mismatch"),
+            )
+            return
+        }
+        if rec.delivery_uncertain {
+            remote_send_result(
+                mut state,
+                mut client,
+                req_id,
+                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "delivery_uncertain"),
+            )
+            return
+        }
+        // W13-00 invariant: opening a session alone (`!input_delivered`) MUST NOT return `running`.
+        if !rec.input_delivered {
+            remote.sealed_tokens.insert(run_token.clone(), now_ms)
+            let w = std.json.Writer.with_capacity(224)
+            w.begin_object()
+            w.field_str("status", "not_accepted")
+            w.field_str("sealedToken", run_token)
+            w.field_str("dispatchKey", dispatch_key)
+            w.field_str("runToken", run_token)
+            if !rec.session_id.is_empty() {
+                w.field_str("sessionId", rec.session_id)
+            }
+            w.field_bool("sealed", true)
+            w.field_bool("verified", true)
+            w.end_object()
+            remote_send_result(mut state, mut client, req_id, w.finish())
+            return
+        }
+        // If this dispatch ALREADY finished (including before a subsequent Turn 2 started or
+        // before commitAck/dispose cleared `pending_final_end`), preserve its exact outcome & seq!
+        let sid = rec.session_id.clone()
+        if rec.finished_outcome is .Some(fout) {
+            let owner_gen = remote_session_owner_gen(state, remote, sid)
+            let (first_seq, fallback_last_seq, host_id_val) = match state.sessions.get_view(sid) {
+                .Some(s) => (s.ring.first_seq, s.ring.last_seq, s.host_id.clone()),
+                .None => (0i64, -1i64, rec.host_id.clone()),
+            }
+            let last_seq = rec.finished_last_seq ?? fallback_last_seq
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("status", "finished")
+            w.field_str("runStatus", fout)
+            match rec.finished_error {
+                .Some(ferr) => w.field_str("error", ferr),
+                .None => w.field_null("error"),
+            }
+            w.field_str("dispatchKey", dispatch_key)
+            w.field_str("runToken", run_token)
+            w.field_str("sessionId", sid)
+            w.field_str("hostId", host_id_val)
+            w.field_u64("ownerConnGen", owner_gen)
+            w.field_i64("firstSeq", first_seq)
+            w.field_i64("lastSeq", last_seq)
+            w.field_bool("sealed", false)
+            w.field_bool("verified", true)
+            w.end_object()
+            remote_send_result(mut state, mut client, req_id, w.finish())
+            return
+        }
+        // Input was delivered and not yet finalized: inspect authoritative session state in BrokerState.
+        match state.sessions.get_view(sid) {
+            .None => {
+                // State lost on remote -> MUST return unknown, NEVER not_accepted!
+                remote_send_result(
+                    mut state,
+                    mut client,
+                    req_id,
+                    remote_encode_query_dispatch_unknown(dispatch_key, run_token, "session_state_lost"),
+                )
+            },
+            .Some(s) => {
+                let owner_gen = remote_session_owner_gen(state, remote, s.session_id)
+                let still_running = !s.dead && s.running && s.pending_final_end.is_none() && rec.is_active_turn
+                let w = std.json.Writer.with_capacity(320)
+                w.begin_object()
+                if still_running {
+                    let inst_id = match s.engine {
+                        .Some(eng) => eng.identity.instance_id,
+                        .None => 0u64,
+                    }
+                    w.field_str("status", "running")
+                    w.field_str("nativeId", s.session_id)
+                    w.field_str("runtime", s.runtime_id)
+                    w.field_u64("connGen", owner_gen)
+                    w.field_u64("instanceId", inst_id)
+                    w.field_i64("replayFromSeq", s.ring.first_seq)
+                } else {
+                    let (outcome, err_opt) = remote_extract_session_outcome(s)
+                    remote.dispatches[idx].finished_outcome = .Some(outcome.clone())
+                    remote.dispatches[idx].finished_error = err_opt.clone()
+                    remote.dispatches[idx].finished_last_seq = .Some(s.ring.last_seq)
+                    remote.dispatches[idx].is_active_turn = false
+                    w.field_str("status", "finished")
+                    w.field_str("runStatus", outcome)
+                    match err_opt {
+                        .Some(e) => w.field_str("error", e),
+                        .None => w.field_null("error"),
+                    }
+                }
+                w.field_str("dispatchKey", dispatch_key)
+                w.field_str("runToken", run_token)
+                w.field_str("sessionId", s.session_id)
+                w.field_str("hostId", s.host_id)
+                w.field_u64("ownerConnGen", owner_gen)
+                w.field_i64("firstSeq", s.ring.first_seq)
+                w.field_i64("lastSeq", s.ring.last_seq)
+                if s.engine is .Some(eng) {
+                    if eng.cursors.committed_seq is .Some(cs) {
+                        w.field_i64("committedSeq", cs)
+                    }
+                }
+                w.field_bool("sealed", false)
+                w.field_bool("verified", true)
+                w.end_object()
+                remote_send_result(mut state, mut client, req_id, w.finish())
+            },
+        }
+        return
+    }
+
+    // The in-memory history is bounded and does not survive daemon restarts.
+    // Sealing stops a late request here, but cannot prove it never ran elsewhere.
+    let reason = if req_host_owner.trim().is_empty() {
+        "missing_host_owner"
+    } else {
+        remote.sealed_tokens.insert(run_token.clone(), now_ms)
+        "dispatch_record_missing"
+    }
+    remote_send_result(mut state, mut client, req_id, remote_encode_query_dispatch_unknown(dispatch_key, run_token, reason))
+
+}
+
+
+priv fn remote_send_result(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    result_json: str,
+) {
+    let w = std.json.Writer.with_capacity(result_json.len() + 48)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_i64("id", req_id)
+    w.field_raw("result", result_json) ?? w.field_null("result")
+    w.end_object()
+    let _ = broker_queue_json_frame(mut state, mut client, w.finish())
+}
+
+priv fn remote_send_error(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    code: i64,
+    message: str,
+    data_json: Option<str>,
+) {
+    let w = std.json.Writer.with_capacity(message.len() + 128)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_i64("id", req_id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    if data_json is .Some(dj) {
+        w.field_raw("data", dj) ?? ()
+    }
+    w.end_object()
+    w.end_object()
+    let _ = broker_queue_json_frame(mut state, mut client, w.finish())
+}
+
+priv fn remote_stale_owner_json(caller_gen: u64, owner_gen: u64) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("kind", "rejected")
+    w.field_str("code", "stale_owner")
+    w.field_str("reason", "stale connection generation $caller_gen != owner $owner_gen")
+    w.field_u64("connGen", caller_gen)
+    w.field_u64("ownerConnGen", owner_gen)
+    w.end_object()
+    w.finish()
+}
+
+/// Pure connection-generation ownership check (Postmortem 083).
+/// Rejects unhandshaked callers (`client_conn_gen == 0`), stale connections, AND explicit
+/// stale `connGen` params (a stale connection can NEVER spoof a newer `connGen` param).
+pub fn remote_check_stale_owner(
+    client_conn_gen: u64,
+    explicit_conn_gen: Option<u64>,
+    owner_conn_gen: u64,
+) -> Option<(u64, u64)> {
+    if owner_conn_gen == 0 {
+        return .None
+    }
+    if client_conn_gen != owner_conn_gen {
+        return .Some((client_conn_gen, owner_conn_gen))
+    }
+    if explicit_conn_gen is .Some(g) && g != owner_conn_gen {
+        return .Some((g, owner_conn_gen))
+    }
+    .None
+}
+
+/// Pure connection-generation monotonic check for attach/rebind/daemon-level ops.
+/// Rejects unhandshaked callers (`client_conn_gen == 0`), any connection strictly older
+/// than `min_gen`, AND any explicit `connGen` param strictly older than `min_gen`.
+pub fn remote_check_stale_min_gen(
+    client_conn_gen: u64,
+    explicit_conn_gen: Option<u64>,
+    min_gen: u64,
+) -> Option<(u64, u64)> {
+    if min_gen == 0 {
+        return .None
+    }
+    if client_conn_gen < min_gen {
+        return .Some((client_conn_gen, min_gen))
+    }
+    if explicit_conn_gen is .Some(g) && g < min_gen {
+        return .Some((g, min_gen))
+    }
+    .None
+}
+
+priv fn remote_explicit_conn_gen(params: std.json.Cursor) -> Option<u64> {
+    if acp_json_opt_u64(params, "connGen") is .Some(g) {
+        return .Some(g)
+    }
+    if acp_json_opt_field(params, "args") is .Some(args_c) {
+        if acp_json_opt_u64(args_c, "connGen") is .Some(g) {
+            return .Some(g)
+        }
+    }
+    .None
+}
+
+priv fn remote_session_owner_gen(state: BrokerState, remote: RemoteDaemonExt, session_id: str) -> u64 {
+    let eng_gen = match state.sessions.get_view(session_id) {
+        .Some(s) => match s.engine {
+            .Some(eng) => eng.identity.conn_gen,
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    let tracked = match remote.session_owner_gens.lookup(session_id) {
+        .Some(g) => g,
+        .None => 0u64,
+    }
+    if eng_gen > tracked { eng_gen } else { tracked }
+}
+
+priv fn remote_libc_str() -> Option<str> needs { std.sys.Fs } {
+    broker_detect_libc()
+}
+
+priv fn remote_hello_result_json(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    conn_gen: u64,
+    now_ms: i64,
+    now_ns: u64,
+) -> str needs { PtyFfi, std.sys.Fs } {
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("name", REMOTE_DAEMON_NAME)
+    w.field_str("version", SERVER_VERSION)
+    w.field_i64("protocol", BROKER_PROTOCOL)
+    w.field_str("node", "blood-0.0.25")
+    w.field_str("execPath", state.config.exec_path)
+    w.field_str("bundle", "")
+    w.field_str("sha256", state.config.fingerprint)
+    w.field_str("platform", server_platform())
+    w.field_str("arch", broker_arch_str())
+    host_json_write_opt_str(mut w, "libc", remote_libc_str())
+    w.field_u64("pid", state.pid.to_u64())
+    w.field_u64("connGen", conn_gen)
+    w.field_bool("draining", remote.draining)
+    w.key("capabilities")
+    w.begin_array()
+    w.str("hello")
+    w.str("ping")
+    w.str("status")
+    w.str("drain")
+    w.str("shutdown")
+    w.str("daemon.status")
+    w.str("daemon.stop")
+    w.str("session.start")
+    w.str("session.attach")
+    w.str("session.control")
+    w.str("session.members")
+    w.str("session.contextBreakdown")
+    w.str("session.nativeUsage")
+    w.str("session.records")
+    w.str("session.engineV1")
+    w.str("session.driverConfigV1")
+    w.str("session.acpEnvV1")
+    w.str("session.taskMcpV1")
+    w.str("session.acpTaskMcpV1")
+    w.str("session.commitBatchV1")
+    w.str("session.commitAck")
+    w.str("session.planRecovery")
+    w.str("session.commands")
+    w.str("session.queryDispatch")
+    w.str("session.queryDispatchV1")
+    w.str("runtime.magpieCards")
+    w.str("runtime.accountUsage")
+    w.str("runtime.profilePrepare")
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
+        w.str("machine.resources")
+        w.str("pty.spawn")
+        w.str("pty.write")
+        w.str("pty.resize")
+        w.str("pty.attach")
+        w.str("pty.list")
+        w.str("pty.close")
+    }
+    w.end_array()
+    w.key("runtimes")
+    w.begin_array()
+    w.str("blood-echo")
+    w.str("blood-script")
+    w.str("acp")
+    w.end_array()
+    w.key("loginShell")
+    login_env_write_json(mut w, remote.login_env, false)
+    w.field_u64("idleMs", state.config.idle_ms)
+    w.field_u64("unattendedMs", state.config.unattended_ms)
+    w.field_u64("retainBytes", state.config.retain_bytes)
+    w.field_str("home", state.config.home)
+    w.key("own")
+    broker_write_own_process_json(mut w, broker_own_process(state.pid))
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
+        if (try broker_sample_machine_view(mut state.resources, state.paths.root, now_ms, now_ns)) is .Ok(snap) {
+            w.key("resources")
+            broker_write_machine_view(mut w, snap)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn remote_active_pty_count(remote: RemoteDaemonExt) -> u64 {
+    let count: u64 = 0
+    for i in 0..remote.ptys.len() {
+        if !remote.ptys[i].exited {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn remote_has_live_ptys(remote: RemoteDaemonExt) -> bool {
+    remote_active_pty_count(remote) > 0
+}
+
+priv fn remote_write_status_client(mut w: std.json.Writer, c: BrokerClient, now_ms: i64) {
+    w.begin_object()
+    w.field_u64("id", c.id)
+    w.field_str("kind", c.kind)
+    w.field_u64("connGen", c.conn_gen)
+    let age = if now_ms > c.connected_at_ms { (now_ms - c.connected_at_ms).to_u64() } else { 0u64 }
+    w.field_u64("ageMs", age)
+    w.key("attached")
+    w.begin_array()
+    c.attached.for_each { sid, seq =>
+        w.begin_array()
+        w.str(sid)
+        w.i64(seq)
+        w.end_array()
+    }
+    w.end_array()
+    w.field_u64("sentRecords", c.sent_records)
+    w.field_u64("acked", c.acked)
+    w.field_u64("framesIn", c.frames_in)
+    w.field_u64("bytesIn", c.bytes_in)
+    w.field_u64("framesOut", c.frames_out)
+    w.field_u64("bytesOut", c.bytes_out)
+    w.field_u64("deferred", c.deferred.len())
+    w.end_object()
+}
+
+priv fn remote_status_result_json(
+    state: BrokerState,
+    remote: RemoteDaemonExt,
+    active_client: BrokerClient,
+    now_ms: i64,
+) -> str needs { PtyFfi, std.sys.Fs } {
+    let uptime = if now_ms > state.started_at_ms { (now_ms - state.started_at_ms).to_u64() } else { 0u64 }
+    let (live_sessions, unread_sessions, _) = broker_work_counts(state)
+    let active_ptys = remote_active_pty_count(remote)
+    let w = std.json.Writer.with_capacity(1536)
+    w.begin_object()
+    w.field_str("mode", "remote-daemon")
+    w.field_str("name", REMOTE_DAEMON_NAME)
+    w.field_str("version", SERVER_VERSION)
+    w.field_i64("protocol", BROKER_PROTOCOL)
+    w.field_str("sha256", state.config.fingerprint)
+    w.field_str("platform", server_platform())
+    w.field_str("arch", broker_arch_str())
+    host_json_write_opt_str(mut w, "libc", remote_libc_str())
+    w.field_u64("pid", state.pid.to_u64())
+    w.key("own")
+    broker_write_own_process_json(mut w, broker_own_process(state.pid))
+    w.field_u64("connGen", state.conn_gen)
+    w.field_u64("clientConnGen", active_client.conn_gen)
+    w.field_bool("draining", remote.draining)
+    w.field_str("socketPath", state.paths.socket_path)
+    w.field_u64("uptimeMs", uptime)
+    w.field_u64("idleMs", state.config.idle_ms)
+    match state.idle_since_ms {
+        .Some(since) => {
+            let idle_for = if now_ms > since { (now_ms - since).to_u64() } else { 0u64 }
+            w.field_u64("idleForMs", idle_for)
+        },
+        .None => w.field_null("idleForMs"),
+    }
+    w.field_u64("unattendedMs", state.config.unattended_ms)
+    w.key("loginShell")
+    login_env_write_json(mut w, remote.login_env, true)
+    w.field_u64("liveSessions", live_sessions)
+    w.field_u64("unreadSessions", unread_sessions)
+    w.field_u64("activePtys", active_ptys)
+    w.key("sessions")
+    w.begin_array()
+    state.sessions.for_each { _, s =>
+        w.begin_object()
+        w.field_str("sessionId", s.session_id)
+        w.field_str("hostId", s.host_id)
+        w.field_str("runtimeId", s.runtime_id)
+        w.field_str("driverKind", s.driver_kind.as_str())
+        host_json_write_opt_str(mut w, "cwd", s.cwd)
+        w.field_bool("restricted", s.restricted)
+        w.field_bool("live", !s.dead)
+        w.field_bool("running", !s.dead && s.running)
+        if !s.dead && s.pending_requests.len() > 0 {
+            w.field_u64("pendingRequests", s.pending_requests.len())
+        }
+        w.field_bool("unread", s.read_to < s.ring.last_seq || broker_session_has_uncommitted_engine(s))
+        host_json_write_opt_str(mut w, "reason", s.reason)
+        w.field_i64("startedAt", s.started_at_ms)
+        w.field_u64("records", s.ring.len())
+        w.field_u64("bytes", s.ring.mem_bytes)
+        w.field_u64("diskBytes", s.ring.disk_bytes)
+        if s.acp_child is .Some(cpid) {
+            w.field_u64("childPid", cpid.pid.to_u64())
+        }
+        let owner_gen = remote_session_owner_gen(state, remote, s.session_id)
+        w.field_u64("ownerConnGen", owner_gen)
+        w.field_i64("firstSeq", s.ring.first_seq)
+        w.field_i64("lastSeq", s.ring.last_seq)
+        let sage = if now_ms > s.started_at_ms { (now_ms - s.started_at_ms).to_u64() } else { 0u64 }
+        w.field_u64("ageMs", sage)
+        w.field_u64("operations", s.ops.len())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("ptys")
+    w.begin_array()
+    for i in 0..remote.ptys.len() {
+        let pe = remote.ptys[i]
+        let pid_info = pe.pty.proc_id()
+        w.begin_object()
+        w.field_str("ptyId", pe.pty_id)
+        w.field_u64("pid", pid_info.pid.to_u64())
+        w.field_u64("starttime", pid_info.starttime_ticks)
+        w.field_bool("alive", !pe.exited)
+        match pe.exit_code {
+            .Some(c) => w.field_i64("exitCode", c.to_i64()),
+            .None => w.field_null("exitCode"),
+        }
+        w.field_u64("ownerConnGen", pe.owner_conn_gen)
+        w.field_i64("lastSeq", pe.next_seq - 1)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("bridges")
+    w.begin_array()
+    w.end_array()
+    w.key("clients")
+    w.begin_array()
+    remote_write_status_client(mut w, active_client, now_ms)
+    state.clients.for_each { _, c =>
+        remote_write_status_client(mut w, c, now_ms)
+    }
+    w.end_array()
+    w.key("runtimes")
+    w.begin_array()
+    w.str("blood-echo")
+    w.str("blood-script")
+    w.str("acp")
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------- PTY management
+
+priv fn remote_pty_take(mut remote: RemoteDaemonExt, pty_id: str) -> Option<RemotePtyEntry> {
+    let old = std.mem.replace(mut remote.ptys, [])
+    let found: Option<RemotePtyEntry> = .None
+    for entry in move old {
+        if found.is_none() && entry.pty_id == pty_id {
+            let prev = std.mem.replace(mut found, .Some(move entry))
+            match move prev {
+                .None => (),
+                .Some(dup) => remote.ptys.push(move dup),
+            }
+        } else {
+            remote.ptys.push(move entry)
+        }
+    }
+    move found
+}
+
+priv fn remote_pty_push_chunk(mut entry: RemotePtyEntry, chunk: [u8]) -> (i64, str) {
+    let seq = entry.next_seq
+    entry.next_seq += 1
+    let b64 = pty_serve_b64_encode(chunk)
+    let sz = b64.len()
+    entry.chunks.push(RemotePtyChunk { seq, b64: b64.clone(), bytes: sz })
+    entry.retained_bytes += sz
+    while entry.retained_bytes > REMOTE_PTY_RETAIN_BYTES && entry.chunks.len() > 1 {
+        let drop_bytes = entry.chunks[0].bytes
+        let next_chunks: Vec<RemotePtyChunk> = []
+        for i in 1..entry.chunks.len() {
+            next_chunks.push(RemotePtyChunk {
+                seq: entry.chunks[i].seq,
+                b64: entry.chunks[i].b64.clone(),
+                bytes: entry.chunks[i].bytes,
+            })
+        }
+        entry.chunks = next_chunks
+        if entry.retained_bytes >= drop_bytes {
+            entry.retained_bytes -= drop_bytes
+        } else {
+            entry.retained_bytes = 0
+        }
+    }
+    (seq, b64)
+}
+
+priv fn remote_broadcast_pty_event(
+    mut state: BrokerState,
+    owner_conn_gen: u64,
+    method: str,
+    params_json: str,
+) {
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if cli.conn_gen >= owner_conn_gen || owner_conn_gen == 0 {
+                broker_send_notify(mut state, mut cli, method, params_json)
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
+priv fn remote_poll_ptys(
+    mut state: BrokerState,
+    mut remote: RemoteDaemonExt,
+) needs { PtyFfi, std.sys.Fs } {
+    if remote.ptys.is_empty() {
+        return
+    }
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    let notifications: Vec<(u64, str, str)> = []
+    let old = std.mem.replace(mut remote.ptys, [])
+    for entry in move old {
+        if !entry.exited {
+            for _ in 0..16 {
+                scratch.clear()
+                let step: PtyReadOutcome = try {
+                    entry.pty.read_within(mut scratch, 0)?
+                } catch {
+                    ServerError.Io { .. }
+                    | ServerError.Process { .. }
+                    | ServerError.Framing { .. }
+                    | ServerError.Sqlite { .. }
+                    | ServerError.Timeout { .. }
+                    | ServerError.Cancelled { .. }
+                    | ServerError.InvalidArg { .. }
+                    | ServerError.Assertion { .. } => .Eof,
+                }
+                match step {
+                    .Data { n } if n > 0 => {
+                        let (seq, b64) = remote_pty_push_chunk(mut entry, scratch.view_of())
+                        let nw = std.json.Writer.with_capacity(b64.len() + 64)
+                        nw.begin_object()
+                        nw.field_str("ptyId", entry.pty_id)
+                        nw.field_i64("seq", seq)
+                        nw.field_str("b64", b64)
+                        nw.end_object()
+                        notifications.push((entry.owner_conn_gen, "pty.data", nw.finish()))
+                        continue
+                    },
+                    _ => break,
+                }
+            }
+            if entry.pty.try_exit() is .Some(code) {
+                entry.exited = true
+                entry.exit_code = .Some(code)
+                // Best-effort final drain before notifying exit.
+                for _ in 0..16 {
+                    scratch.clear()
+                    let step: PtyReadOutcome = try {
+                        entry.pty.read_within(mut scratch, 0)?
+                    } catch {
+                        ServerError.Io { .. }
+                        | ServerError.Process { .. }
+                        | ServerError.Framing { .. }
+                        | ServerError.Sqlite { .. }
+                        | ServerError.Timeout { .. }
+                        | ServerError.Cancelled { .. }
+                        | ServerError.InvalidArg { .. }
+                        | ServerError.Assertion { .. } => .Eof,
+                    }
+                    match step {
+                        .Data { n } if n > 0 => {
+                            let (seq, b64) = remote_pty_push_chunk(mut entry, scratch.view_of())
+                            let nw = std.json.Writer.with_capacity(b64.len() + 64)
+                            nw.begin_object()
+                            nw.field_str("ptyId", entry.pty_id)
+                            nw.field_i64("seq", seq)
+                            nw.field_str("b64", b64)
+                            nw.end_object()
+                            notifications.push((entry.owner_conn_gen, "pty.data", nw.finish()))
+                            continue
+                        },
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if entry.exited && !entry.exit_notified {
+            entry.exit_notified = true
+            let ew = std.json.Writer.with_capacity(96)
+            ew.begin_object()
+            ew.field_str("ptyId", entry.pty_id)
+            match entry.exit_code {
+                .Some(c) => ew.field_i64("code", c.to_i64()),
+                .None => ew.field_null("code"),
+            }
+            ew.end_object()
+            notifications.push((entry.owner_conn_gen, "pty.exit", ew.finish()))
+        }
+        remote.ptys.push(move entry)
+    }
+    for i in 0..notifications.len() {
+        let (owner_gen, method, params_json) = notifications[i]
+        remote_broadcast_pty_event(mut state, owner_gen, method, params_json)
+    }
+}
+
+priv fn remote_shutdown_all_ptys(
+    move remote: RemoteDaemonExt,
+) needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let RemoteDaemonExt {
+        draining: _,
+        stop_when_idle: _,
+        next_pty_seq: _,
+        ptys,
+        session_owner_gens: _,
+        pending_starts: _,
+        dispatches: _,
+        sealed_tokens: _,
+        pending_magpie,
+        pending_quota,
+        login_env: _,
+        log_file: _,
+        resource_push_ms: _,
+        mcp_hold_ms: _,
+        browser_idle_ms: _,
+        browser_unattended_ms: _,
+        client_wire_kinds: _,
+    } = move remote
+    for job in move pending_magpie { job.child.abort() }
+    for job in move pending_quota { job.child.abort() }
+    for entry in move ptys {
+        let RemotePtyEntry {
+            pty_id: _,
+            pty,
+            owner_conn_gen: _,
+            cols: _,
+            rows: _,
+            next_seq: _,
+            chunks: _,
+            retained_bytes: _,
+            exited: _,
+            exit_code: _,
+            exit_notified: _,
+        } = move entry
+        let _ = pty.cancel_and_close()
+    }
+}
+
+// ---------------------------------------------------------------- Remote Quota & Magpie RPCs
+
+
+priv fn remote_parse_dim_or(params: std.json.Cursor, key: str, fallback: u16) -> Option<u16> {
+    match acp_json_opt_u64(params, key) {
+        .None => .Some(fallback),
+        .Some(raw) => {
+            if raw > 65_535u64 {
+                .None
+            } else {
+                pty_validate_cell(raw.to_u32(), 1u32, 65_535u32)
+            }
+        },
+    }
+}
+
+priv fn remote_parse_dim_required(params: std.json.Cursor, key: str) -> Option<u16> {
+    match acp_json_opt_u64(params, key) {
+        .None => .None,
+        .Some(raw) => {
+            if raw > 65_535u64 {
+                .None
+            } else {
+                pty_validate_cell(raw.to_u32(), 1u32, 65_535u32)
+            }
+        },
+    }
+}
+
+priv fn remote_parse_str_array(params: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if acp_json_opt_field(params, key) is .Some(arr) {
+        let iter = arr
+        loop {
+            let .Some(elem) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_as_str_opt(elem) is .Some(s) {
+                out.push(s)
+            }
+            continue
+        }
+    }
+    out
+}
+
+priv fn remote_handle_pty_rpc(
+    mut state: BrokerState,
+    mut remote: RemoteDaemonExt,
+    mut client: BrokerClient,
+    req_id: i64,
+    method: str,
+    params: std.json.Cursor,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if method == "pty.spawn" {
+        let explicit_gen = remote_explicit_conn_gen(params)
+        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
+            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
+            return
+        }
+        if remote.draining {
+            remote_send_error(
+                mut state,
+                mut client,
+                req_id,
+                BROKER_ERR_BUSY,
+                "remote daemon is draining; refusing new PTY",
+                .None,
+            )
+            return
+        }
+        let .Some(file) = acp_json_opt_str(params, "file") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "pty.spawn requires 'file'", .None)
+            return
+        }
+        if file.is_empty() {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "pty.spawn 'file' must be non-empty", .None)
+            return
+        }
+        let .Some(cols) = remote_parse_dim_or(params, "cols", 80u16) else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid cols", .None)
+            return
+        }
+        let .Some(rows) = remote_parse_dim_or(params, "rows", 24u16) else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid rows", .None)
+            return
+        }
+        let cwd = acp_json_opt_str(params, "cwd") ?? ""
+        let args = remote_parse_str_array(params, "args")
+        let explicit_env = remote_parse_str_array(params, "envPairs")
+        if acp_json_opt_field(params, "env") is .Some(env_obj) {
+            let e_iter = env_obj
+            loop {
+                let f_opt = try { e_iter.next_field()? } catch { std.json.Bad { .. } => .None }
+                let .Some(f) = f_opt else { break }
+                let ek = f.key_str() ?? ""
+                if !ek.is_empty() && acp_json_as_str_opt(f.value) is .Some(ev) {
+                    explicit_env.push("$ek=$ev")
+                }
+            }
+        }
+        let pty_env_opt: Option<Vec<str>> = if !remote.login_env.overlay.is_empty() || !explicit_env.is_empty() {
+            .Some(login_env_build_child_env_pairs(login_env_current_map(), remote.login_env, explicit_env, false))
+        } else {
+            .None
+        }
+        let pty_id = match acp_json_opt_str(params, "ptyId") {
+            .Some(id) if !id.is_empty() => id,
+            _ => {
+                let n = remote.next_pty_seq
+                remote.next_pty_seq += 1
+                "pty-$n"
+            },
+        }
+        // Reject duplicate live pty_id.
+        for i in 0..remote.ptys.len() {
+            if remote.ptys[i].pty_id == pty_id {
+                remote_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BROKER_ERR_ALREADY_EXISTS,
+                    "pty $pty_id already exists",
+                    .None,
+                )
+                return
+            }
+        }
+        let pty = try {
+            PtySession.spawn_with_env(file, args, cwd, pty_env_opt, cols, rows)?
+        } catch {
+            err => {
+                let msg = err.format()
+                remote_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BROKER_ERR_RUNTIME_ERROR,
+                    msg,
+                    .Some(broker_runtime_error_data_json("Error", msg)),
+                )
+                return
+            },
+        }
+        let id_info = pty.proc_id()
+        let owner_gen = if client.conn_gen > 0 { client.conn_gen } else { state.conn_gen }
+        remote.ptys.push(RemotePtyEntry {
+            pty_id: pty_id.clone(),
+            pty,
+            owner_conn_gen: owner_gen,
+            cols,
+            rows,
+            next_seq: 0,
+            chunks: [],
+            retained_bytes: 0,
+            exited: false,
+            exit_code: .None,
+            exit_notified: false,
+        })
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("ptyId", pty_id)
+        w.field_u64("pid", id_info.pid.to_u64())
+        w.field_u64("starttime", id_info.starttime_ticks)
+        w.field_u64("cols", cols.to_u64())
+        w.field_u64("rows", rows.to_u64())
+        w.field_u64("connGen", owner_gen)
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return
+    }
+
+    if method == "pty.list" {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.key("ptys")
+        w.begin_array()
+        for i in 0..remote.ptys.len() {
+            let pe = remote.ptys[i]
+            let pid_info = pe.pty.proc_id()
+            w.begin_object()
+            w.field_str("ptyId", pe.pty_id)
+            w.field_u64("pid", pid_info.pid.to_u64())
+            w.field_u64("starttime", pid_info.starttime_ticks)
+            w.field_u64("cols", pe.cols.to_u64())
+            w.field_u64("rows", pe.rows.to_u64())
+            w.field_bool("alive", !pe.exited)
+            match pe.exit_code {
+                .Some(c) => w.field_i64("exitCode", c.to_i64()),
+                .None => w.field_null("exitCode"),
+            }
+            w.field_u64("ownerConnGen", pe.owner_conn_gen)
+            w.field_i64("lastSeq", pe.next_seq - 1)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return
+    }
+
+    let .Some(pty_id) = acp_json_opt_str(params, "ptyId") else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "$method requires 'ptyId'", .None)
+        return
+    }
+    let explicit_gen = remote_explicit_conn_gen(params)
+
+    if method == "pty.attach" {
+        let after_seq = acp_json_opt_i64(params, "afterSeq") ?? -1i64
+        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
+            return
+        }
+        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
+            remote.ptys.push(move entry)
+            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
+            return
+        }
+        if client.conn_gen > entry.owner_conn_gen {
+            entry.owner_conn_gen = client.conn_gen
+        }
+        let pid_info = entry.pty.proc_id()
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_str("ptyId", entry.pty_id)
+        w.field_u64("pid", pid_info.pid.to_u64())
+        w.field_u64("starttime", pid_info.starttime_ticks)
+        w.field_u64("cols", entry.cols.to_u64())
+        w.field_u64("rows", entry.rows.to_u64())
+        w.field_bool("alive", !entry.exited)
+        match entry.exit_code {
+            .Some(c) => w.field_i64("exitCode", c.to_i64()),
+            .None => w.field_null("exitCode"),
+        }
+        w.field_u64("ownerConnGen", entry.owner_conn_gen)
+        w.field_i64("fromSeq", after_seq)
+        w.field_i64("toSeq", entry.next_seq - 1)
+        w.key("chunks")
+        w.begin_array()
+        for i in 0..entry.chunks.len() {
+            if entry.chunks[i].seq > after_seq {
+                w.begin_object()
+                w.field_i64("seq", entry.chunks[i].seq)
+                w.field_str("b64", entry.chunks[i].b64)
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        let reply = w.finish()
+        remote.ptys.push(move entry)
+        remote_send_result(mut state, mut client, req_id, reply)
+        return
+    }
+
+    if method == "pty.write" {
+        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
+            return
+        }
+        // Fence strictly against per-PTY owner_conn_gen (M-003).
+        if remote_check_stale_owner(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
+            remote.ptys.push(move entry)
+            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
+            return
+        }
+        let payload_bytes: Result<std.bytes.Bytes, ServerError> = if acp_json_opt_str(params, "b64") is .Some(b64) {
+            try { .Ok(pty_serve_b64_decode(b64)?) } catch { err => .Err(err) }
+        } else if acp_json_opt_str(params, "data") is .Some(data) {
+            let b = std.bytes.Bytes.with_capacity(data.len())
+            b.push_str(data)
+            .Ok(b)
+        } else {
+            .Err(ServerError.InvalidArg { detail: "pty.write requires 'b64' or 'data'" })
+        }
+        match move payload_bytes {
+            .Err(err) => {
+                remote.ptys.push(move entry)
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, err.format(), .None)
+            },
+            .Ok(raw) => {
+                let n = raw.len()
+                let write_err: Option<ServerError> = try {
+                    entry.pty.write_bytes(raw.view_of())?
+                    .None
+                } catch {
+                    err => .Some(err),
+                }
+                remote.ptys.push(move entry)
+                match write_err {
+                    .None => {
+                        let w = std.json.Writer.with_capacity(64)
+                        w.begin_object()
+                        w.field_bool("ok", true)
+                        w.field_u64("bytesWritten", n)
+                        w.end_object()
+                        remote_send_result(mut state, mut client, req_id, w.finish())
+                    },
+                    .Some(err) => {
+                        let msg = err.format()
+                        remote_send_error(
+                            mut state,
+                            mut client,
+                            req_id,
+                            BROKER_ERR_RUNTIME_ERROR,
+                            msg,
+                            .Some(broker_runtime_error_data_json("Error", msg)),
+                        )
+                    },
+                }
+            },
+        }
+        return
+    }
+
+    if method == "pty.resize" {
+        let .Some(cols) = remote_parse_dim_required(params, "cols") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid cols", .None)
+            return
+        }
+        let .Some(rows) = remote_parse_dim_required(params, "rows") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid rows", .None)
+            return
+        }
+        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
+            return
+        }
+        // Fence strictly against per-PTY owner_conn_gen (M-003).
+        if remote_check_stale_owner(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
+            remote.ptys.push(move entry)
+            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
+            return
+        }
+        let rz_err: Option<ServerError> = try {
+            entry.pty.resize(cols, rows)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if rz_err.is_none() {
+            entry.cols = cols
+            entry.rows = rows
+        }
+        remote.ptys.push(move entry)
+        match rz_err {
+            .None => {
+                let w = std.json.Writer.with_capacity(64)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_u64("cols", cols.to_u64())
+                w.field_u64("rows", rows.to_u64())
+                w.end_object()
+                remote_send_result(mut state, mut client, req_id, w.finish())
+            },
+            .Some(err) => {
+                let msg = err.format()
+                remote_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BROKER_ERR_RUNTIME_ERROR,
+                    msg,
+                    .Some(broker_runtime_error_data_json("Error", msg)),
+                )
+            },
+        }
+        return
+    }
+
+    if method == "pty.close" {
+        let .Some(entry) = remote_pty_take(mut remote, pty_id) else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_SESSION, "unknown pty $pty_id", .None)
+            return
+        }
+        // Fence strictly against per-PTY owner_conn_gen (M-003).
+        if remote_check_stale_owner(client.conn_gen, explicit_gen, entry.owner_conn_gen) is .Some((cg, og)) {
+            remote.ptys.push(move entry)
+            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
+            return
+        }
+        let RemotePtyEntry {
+            pty_id: closed_id,
+            pty,
+            owner_conn_gen: _,
+            cols: _,
+            rows: _,
+            next_seq: _,
+            chunks: _,
+            retained_bytes: _,
+            exited: _,
+            exit_code: _,
+            exit_notified: _,
+        } = move entry
+        let report = pty.cancel_and_close()
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("ptyId", closed_id)
+        w.field_bool("reaped", report.reaped)
+        w.field_u64("membersSignaled", report.members_signaled)
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return
+    }
+
+    remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "no method $method", .None)
+}
+
+// ---------------------------------------------------------------- JSON-RPC dispatch
+

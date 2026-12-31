@@ -1,5 +1,8 @@
-import type { Runtime, Session } from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import type { Registry } from "@yuki/runtimes";
+import { scriptedRuntime } from "../../host/test/fixtures/oar-free-testing";
+
+type Runtime = ReturnType<Registry["list"]>[number];
+type Session = Awaited<ReturnType<Runtime["session"]>>;
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

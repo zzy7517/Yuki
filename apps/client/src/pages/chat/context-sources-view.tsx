@@ -15,11 +15,6 @@ import {
   Segmented,
 } from "../../ui";
 import type {
-  ContextBreakdown,
-  ContextCategory,
-  ContextItem,
-} from "@botiverse/oar";
-import type {
   HostContextSourceDetail,
   HostContextSourceItem,
   HostContextSourceKind,
@@ -28,6 +23,24 @@ import type {
   SessionRuntimeBreakdownMeta,
 } from "@yuki/client-contracts";
 import { computed, Scroll, signal, View, type JSX } from "nsh";
+
+export interface ContextItem {
+  readonly name: string;
+  readonly tokens: number;
+}
+
+export interface ContextCategory {
+  readonly name: string;
+  readonly tokens: number;
+  readonly kind: "used" | "deferred" | "reserved" | "free" | "unknown";
+  readonly items?: readonly ContextItem[];
+}
+
+export interface ContextBreakdown {
+  readonly tokens: number;
+  readonly contextWindow: number;
+  readonly categories: readonly ContextCategory[];
+}
 
 import { touchScreen } from "../../ui/pointer";
 

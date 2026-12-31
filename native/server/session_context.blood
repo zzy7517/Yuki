@@ -1,0 +1,1001 @@
+namespace yuki_server
+
+/// Maximum command cache entries per host (`connections.ts` 128-entry bounded LRU).
+pub const SESSION_COMMAND_CACHE_MAX: u64 = 128
+/// Maximum slash commands accepted from a single runtime frame (`commands.ts`).
+pub const SESSION_MAX_COMMANDS_PER_FRAME: u64 = 512
+
+/// Context scope of a session (`contexts.ts`).
+@derive(Copy, Eq)
+pub enum SessionContextScope {
+    Solo
+    ProjectShared
+    Task
+    Naming
+}
+
+/// Reason a context window reading is unavailable or invalidated (`context.ts`).
+@derive(Copy, Eq)
+pub enum SessionContextReason {
+    Valid
+    Missing
+    Compacted
+    ModelChanged
+    Inconsistent
+    NativeSession
+}
+
+/// Persisted context window reading saved on the session row (`context.ts` `ContextSaved`).
+@derive(Eq)
+pub struct SessionContextSaved {
+    pub model: str
+    pub used: Option<i64>
+    pub window: Option<i64>
+    pub observed_at_ms: i64
+    pub compacted_at_ms: Option<i64>
+    pub reason: SessionContextReason
+}
+
+/// Executable slash command advertised by a runtime (`commands.ts` `CommandEntry`).
+@derive(Eq)
+pub struct SessionCommandEntry {
+    pub name: str
+    pub description: Option<str>
+    pub argument_hint: Option<str>
+    pub source: Option<str>
+}
+
+/// Observation time belongs to the list, including an explicitly empty list.
+pub struct SessionCommands {
+    pub entries: Vec<SessionCommandEntry>
+    pub observed_at_ms: i64
+}
+
+/// Filters display labels (containing whitespace) so only valid CLI model IDs are passed to `--model`
+/// (`model-id.ts` `modelAskedFor`).
+pub fn session_model_asked_for(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+/// Extracts `<modelId>` from `"<runtime>:<modelId>"` (`model-id.ts` `modelIdOf`).
+pub fn session_model_id_of(model: Option<str>) -> Option<str> {
+    let .Some(m) = model else { return .None }
+    let found: Option<u64> = try {
+        .Some(m.find(":")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match found {
+        .Some(cut) if cut > 0 => .Some(m[(cut + 1)..m.len()].clone()),
+        _ => .Some(m.clone()),
+    }
+}
+
+/// Chooses the CLI model ID for launch: prefers valid stored ID, falling back to agent's configured ID
+/// (`model-id.ts` `modelForLaunch`).
+pub fn session_model_for_launch(stored: Option<str>, agent_model: Option<str>) -> Option<str> {
+    match session_model_asked_for(stored) {
+        .Some(id) => .Some(id),
+        .None => session_model_asked_for(session_model_id_of(agent_model)),
+    }
+}
+
+/// Cleans a slash command name: trims, rejects embedded CR/LF, strips leading `/` (`commands.ts`).
+pub fn session_clean_command_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\r' || b == '\n' {
+            return .None
+        }
+    }
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '/' {
+        start += 1
+    }
+    if start >= trimmed.len() {
+        return .None
+    }
+    .Some(trimmed[start..trimmed.len()].clone())
+}
+
+/// Structured frame input for root-session native title extraction (`title.ts`).
+@derive(Eq)
+pub struct SessionTitleFrame {
+    pub runtime: str
+    pub root_session_id: str
+    pub frame_session_id: str
+    pub frame_type: str
+    pub title: Option<str>
+    pub is_root_path: bool
+}
+
+/// Extracts root-session native title only; ignores subagent paths and foreign Codex child threads (`title.ts`).
+pub fn session_extract_title(frame: SessionTitleFrame) -> Option<str> {
+    if !frame.is_root_path || frame.frame_session_id != frame.root_session_id {
+        return .None
+    }
+    let .Some(raw_title) = frame.title else { return .None }
+    let trimmed = raw_title.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let valid_frame = if frame.runtime == "claude" {
+        frame.frame_type == "session_title_changed"
+    } else if frame.runtime == "codex" {
+        frame.frame_type == "thread/name/updated"
+            || frame.frame_type == "thread/resume"
+            || frame.frame_type == "thread/start"
+            || frame.frame_type == "thread/started"
+    } else {
+        frame.frame_type == "session_info_update"
+    }
+    if !valid_frame {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+/// Structured scope/role policy input for host tool mounting (`contexts.ts`).
+@derive(Copy, Eq)
+pub struct SessionToolPolicyInput {
+    pub scope: SessionContextScope
+    pub is_leader: bool
+    pub is_bug_review: bool
+}
+
+/// Determines whether host tools may be mounted for the given session scope & role (`contexts.ts`).
+/// Naming/memory-consolidation sessions never mount host tools.
+pub fn session_context_allows_host_tools(policy: SessionToolPolicyInput) -> bool {
+    match policy.scope {
+        .Naming => false,
+        .Task => !policy.is_bug_review,
+        .Solo | .ProjectShared => !policy.is_leader && !policy.is_bug_review,
+    }
+}
+
+priv fn same_dir_set(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for dir in a {
+        let found = for other in b {
+            if dir == other {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Structured inputs deciding whether an open session must be released & reopened (`turns.ts` `open`).
+@derive(Eq)
+pub struct SessionReopenCheck {
+    pub open_model_override: Option<str>
+    pub asked_model_override: Option<str>
+    pub open_leader: bool
+    pub asked_leader: bool
+    pub open_profile_id: Option<str>
+    pub asked_profile_id: Option<str>
+    pub open_dirs: Vec<str>
+    pub asked_dirs: Vec<str>
+    pub open_rust_sig: str
+    pub asked_rust_sig: str
+    pub open_draining: bool
+    pub is_idle: bool
+}
+
+/// Determines whether an already-open session must be released & reopened (`turns.ts` `open`).
+pub fn session_context_needs_reopen(check: SessionReopenCheck) -> bool {
+    if check.open_model_override != check.asked_model_override {
+        return true
+    }
+    if check.open_leader != check.asked_leader {
+        return true
+    }
+    if check.open_profile_id != check.asked_profile_id {
+        return true
+    }
+    if !same_dir_set(check.open_dirs.view_of(), check.asked_dirs.view_of()) {
+        return true
+    }
+    if check.open_rust_sig != check.asked_rust_sig {
+        return true
+    }
+    check.open_draining && check.is_idle
+}
+
+/// Restores a persisted context window reading for `model`, invalidating with `.ModelChanged`
+/// when the model changed while preserving `compacted_at_ms` (`context.ts` `restored`).
+pub fn session_context_restore(
+    saved: Option<SessionContextSaved>,
+    model: str,
+    now_ms: i64,
+) -> SessionContextSaved {
+    let .Some(prev) = saved else {
+        return SessionContextSaved {
+            model: model.clone(),
+            used: .None,
+            window: .None,
+            observed_at_ms: now_ms,
+            compacted_at_ms: .None,
+            reason: .Missing,
+        }
+    }
+    if prev.model != model {
+        return SessionContextSaved {
+            model: model.clone(),
+            used: .None,
+            window: .None,
+            observed_at_ms: now_ms,
+            compacted_at_ms: prev.compacted_at_ms,
+            reason: .ModelChanged,
+        }
+    }
+    prev.clone()
+}
+
+priv fn round_percent_i64(used: i64, window: i64) -> i64 {
+    if window <= 0 {
+        return 0
+    }
+    (used * 100 + window / 2) / window
+}
+
+/// Per-session context reading, invalidation, commands, and title state machine.
+pub struct SessionContextState {
+    pub session_id: str
+    pub runtime: str
+    pub scope: SessionContextScope
+    pub reading: SessionContextSaved
+    pub active_run_id: Option<str>
+    pub live_observation: bool
+    pub latest_report_at_ms: i64
+    pub run_model: Option<str>
+    pub title: Option<str>
+    pub commands: Option<SessionCommands>
+    pub dirty_for_save: bool
+    pub claude_turn_model: Option<str>
+    pub claude_turn_crossed_boundary: bool
+}
+
+pub fn SessionContextState.new(
+    session_id: str,
+    runtime: str,
+    scope: SessionContextScope,
+    model: str,
+    saved: Option<SessionContextSaved>,
+    now_ms: i64,
+) -> SessionContextState {
+    let restored = session_context_restore(saved, model, now_ms)
+    let latest = if restored.reason == .Missing { 0 } else { restored.observed_at_ms }
+    SessionContextState {
+        session_id: session_id.clone(),
+        runtime: runtime.clone(),
+        scope,
+        reading: move restored,
+        active_run_id: .None,
+        live_observation: false,
+        latest_report_at_ms: latest,
+        run_model: .None,
+        title: .None,
+        commands: .None,
+        dirty_for_save: false,
+        claude_turn_model: .None,
+        claude_turn_crossed_boundary: false,
+    }
+}
+
+pub fn SessionContextState.start_run(mut ctx: SessionContextState, run_id: str) {
+    ctx.active_run_id = .Some(run_id.clone())
+    ctx.run_model = .None
+    ctx.live_observation = false
+    ctx.claude_turn_model = .None
+    ctx.claude_turn_crossed_boundary = false
+}
+
+/// Marks that the active Claude turn crossed a tool call, compaction, or model boundary
+/// (`context.ts` `TurnResult.#crossedBoundary`), disabling the single-turn `result` fallback.
+pub fn SessionContextState.see_claude_boundary(mut ctx: SessionContextState) {
+    if ctx.runtime == "claude" {
+        ctx.claude_turn_crossed_boundary = true
+    }
+}
+
+/// Records the model named by a Claude root assistant message during the active turn.
+pub fn SessionContextState.see_claude_assistant_model(mut ctx: SessionContextState, model: str) {
+    if ctx.runtime != "claude" || model.is_empty() || model == "<synthetic>" {
+        return
+    }
+    if ctx.claude_turn_model is .Some(prev) && prev != model {
+        ctx.claude_turn_crossed_boundary = true
+    }
+    ctx.claude_turn_model = .Some(model.clone())
+}
+
+/// Claude `TurnResult` single-turn usage fallback (`context.ts` `resultReading`):
+/// when Claude omitted streaming context usage (or reported 0 tokens), uses the single-turn
+/// `result` frame's `input + cache_read + cache_write` against `modelUsage[model].contextWindow`
+/// iff `subtype == "success"`, `num_turns == 1`, and no tool/compaction/model boundary was crossed.
+pub fn SessionContextState.apply_claude_result_fallback(
+    mut ctx: SessionContextState,
+    subtype: str,
+    num_turns: i64,
+    input_tokens: i64,
+    cache_read: i64,
+    cache_write: i64,
+    context_window: i64,
+    at_ms: i64,
+) -> bool {
+    if ctx.runtime != "claude" || ctx.active_run_id.is_none() || ctx.live_observation {
+        return false
+    }
+    if ctx.claude_turn_crossed_boundary || subtype != "success" || num_turns != 1 {
+        return false
+    }
+    if input_tokens < 0 || cache_read < 0 || cache_write < 0 || context_window <= 0 {
+        return false
+    }
+    let used = input_tokens + cache_read + cache_write
+    if used <= 0 || used > context_window {
+        return false
+    }
+    ctx.sample(
+        .Some(SessionContextSample {
+            tokens: .Some(used),
+            context_window: .Some(context_window),
+            percent: .None,
+        }),
+        at_ms,
+    )
+    ctx.live_observation
+}
+
+pub fn SessionContextState.end_run(mut ctx: SessionContextState) -> Option<SessionContextSaved> {
+    if ctx.active_run_id is .None {
+        return .None
+    }
+    ctx.active_run_id = .None
+    ctx.live_observation = false
+    if ctx.dirty_for_save {
+        ctx.dirty_for_save = false
+        return .Some(ctx.reading.clone())
+    }
+    .None
+}
+
+/// Records a context sample during an active run (`context.ts` `sample`).
+/// Validates bounds (`used >= 0`, `window > 0`, `used <= window`) and preserves existing
+/// `.Valid` / `.Compacted` / `.ModelChanged` / `.NativeSession` readings against partial/empty samples.
+pub fn SessionContextState.sample(mut ctx: SessionContextState, sample_opt: Option<SessionContextSample>, at_ms: i64) {
+    if ctx.active_run_id is .None || at_ms < ctx.latest_report_at_ms {
+        return
+    }
+    let .Some(s) = sample_opt else { return }
+    if ctx.runtime == "claude" {
+        let toks = s.tokens ?? 0
+        if toks == 0 {
+            return
+        }
+    }
+    let used: Option<i64> = if ctx.runtime == "codex" && s.context_window is .None {
+        .None
+    } else {
+        s.tokens
+    }
+    let window = s.context_window
+    let out_of_bounds = match (used, window) {
+        (.Some(u), _) if u < 0 => true,
+        (_, .Some(w)) if w <= 0 => true,
+        (.Some(u), .Some(w)) if u > w => true,
+        _ => false,
+    }
+    let pct_mismatch = match (s.percent, used, window) {
+        (.Some(pct), .Some(u), .Some(w)) if w > 0 => pct != round_percent_i64(u, w),
+        _ => false,
+    }
+    let inconsistent = out_of_bounds || pct_mismatch
+    let model = ctx.reading.model.clone()
+    if ctx.run_model is .Some(rm) && rm != model {
+        return
+    }
+    ctx.latest_report_at_ms = at_ms
+    ctx.run_model = .Some(model.clone())
+
+    // An empty/partial report carries no replacement for a compatible valid observation (`context.ts:448`).
+    if !inconsistent
+        && ctx.reading.reason == .Valid
+        && ctx.reading.model == model
+        && (used is .None || window is .None)
+        && (used is .None || used == ctx.reading.used)
+        && (window is .None || window == ctx.reading.window)
+    {
+        return
+    }
+
+    let reason: SessionContextReason = if inconsistent {
+        .Inconsistent
+    } else if used is .None || window is .None {
+        .Missing
+    } else {
+        .Valid
+    }
+
+    // Do not overwrite boundary invalidations (`.Compacted`, `.ModelChanged`, `.NativeSession`) with `.Missing`.
+    if reason == .Missing
+        && (ctx.reading.reason == .Compacted
+            || ctx.reading.reason == .ModelChanged
+            || ctx.reading.reason == .NativeSession)
+    {
+        return
+    }
+
+    ctx.reading = SessionContextSaved {
+        model,
+        used: if reason == .Valid { used } else { .None },
+        window: if reason == .Valid { window } else { .None },
+        observed_at_ms: at_ms,
+        compacted_at_ms: ctx.reading.compacted_at_ms,
+        reason,
+    }
+    ctx.live_observation = true
+    ctx.dirty_for_save = true
+}
+
+/// Immediately invalidates context reading on compaction (`context.ts` `compacted`).
+pub fn SessionContextState.compacted(mut ctx: SessionContextState, at_ms: i64, completed: bool) -> Option<SessionContextSaved> {
+    if ctx.active_run_id is .None || at_ms < ctx.latest_report_at_ms {
+        return .None
+    }
+    ctx.latest_report_at_ms = at_ms
+    let compacted_at: Option<i64> = if completed { .Some(at_ms) } else { ctx.reading.compacted_at_ms }
+    ctx.reading = SessionContextSaved {
+        model: ctx.reading.model.clone(),
+        used: .None,
+        window: .None,
+        observed_at_ms: at_ms,
+        compacted_at_ms: compacted_at,
+        reason: .Compacted,
+    }
+    ctx.dirty_for_save = false
+    .Some(ctx.reading.clone())
+}
+
+/// Immediately invalidates context reading on model switch (`context.ts` `remodel`).
+pub fn SessionContextState.remodel(mut ctx: SessionContextState, new_model: str, at_ms: i64) -> SessionContextSaved {
+    ctx.latest_report_at_ms = if at_ms > ctx.latest_report_at_ms { at_ms } else { ctx.latest_report_at_ms }
+    ctx.run_model = .Some(new_model.clone())
+    ctx.reading = SessionContextSaved {
+        model: new_model.clone(),
+        used: .None,
+        window: .None,
+        observed_at_ms: at_ms,
+        compacted_at_ms: ctx.reading.compacted_at_ms,
+        reason: .ModelChanged,
+    }
+    ctx.dirty_for_save = false
+    ctx.reading.clone()
+}
+
+/// Immediately invalidates context reading on explicit compaction control (`compact`).
+pub fn SessionContextState.compact_now(mut ctx: SessionContextState, at_ms: i64) -> SessionContextSaved {
+    let eff = if at_ms > ctx.latest_report_at_ms { at_ms } else { ctx.latest_report_at_ms + 1 }
+    ctx.latest_report_at_ms = eff
+    ctx.reading = SessionContextSaved {
+        model: ctx.reading.model.clone(),
+        used: .None,
+        window: .None,
+        observed_at_ms: eff,
+        compacted_at_ms: .Some(eff),
+        reason: .Compacted,
+    }
+    ctx.dirty_for_save = false
+    ctx.reading.clone()
+}
+
+/// Maps `SessionContextReason` to Host `ContextSaved["reason"]` JSON value (`null` when valid).
+pub fn SessionContextReason.host_str(r: SessionContextReason) -> Option<str> {
+    match r {
+        .Valid => .None,
+        .Missing => .Some("missing"),
+        .Compacted => .Some("compacted"),
+        .ModelChanged => .Some("model"),
+        .Inconsistent => .Some("inconsistent"),
+        .NativeSession => .Some("unverified"),
+    }
+}
+
+/// Encodes `SessionContextSaved` as Host `ContextSaved` JSON (`apps/host/src/sessions/context.ts`).
+pub fn SessionContextSaved.to_json(s: SessionContextSaved, runtime: str) -> str {
+    let qualified_model = if s.model.contains(":") {
+        s.model.clone()
+    } else if s.model.is_empty() {
+        "$runtime:default"
+    } else {
+        "$runtime:${s.model}"
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("model", qualified_model)
+    match s.used {
+        .Some(u) => w.field_i64("used", u),
+        .None => w.field_null("used"),
+    }
+    match s.window {
+        .Some(win) => w.field_i64("window", win),
+        .None => w.field_null("window"),
+    }
+    w.field_i64("observedAt", s.observed_at_ms)
+    match s.compacted_at_ms {
+        .Some(c) => w.field_i64("compactedAt", c),
+        .None => w.field_null("compactedAt"),
+    }
+    match s.reason.host_str() {
+        .Some(rsn) => w.field_str("reason", rsn),
+        .None => w.field_null("reason"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a command slice into JSON array matching Host `CommandEntry[]`.
+pub fn session_commands_to_json(cmds: [SessionCommandEntry]) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for c in cmds {
+        w.begin_object()
+        w.field_str("name", c.name)
+        if c.description is .Some(d) {
+            w.field_str("description", d)
+        }
+        if c.argument_hint is .Some(h) {
+            w.field_str("argumentHint", h)
+        }
+        if c.source is .Some(src) {
+            w.field_str("source", src)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Updates live session executable commands (distinguishing explicit `[]` from unknown `.None`).
+pub fn SessionContextState.set_commands(mut ctx: SessionContextState, raw_names: [str], observed_at_ms: i64) {
+    let cleaned: Vec<SessionCommandEntry> = []
+    for raw in raw_names {
+        if cleaned.len() >= SESSION_MAX_COMMANDS_PER_FRAME {
+            break
+        }
+        if session_clean_command_name(raw) is .Some(name) {
+            cleaned.push(SessionCommandEntry {
+                name,
+                description: .None,
+                argument_hint: .None,
+                source: .Some("command"),
+            })
+        }
+    }
+    if !raw_names.is_empty() && cleaned.is_empty() {
+        // Non-empty array with zero parseable entries is unknown, not explicit empty.
+        return
+    }
+    ctx.commands = .Some(SessionCommands { entries: move cleaned, observed_at_ms })
+}
+
+/// Bounded 128-entry LRU command cache isolated by `(machine_id, runtime, cwd)` (`connections.ts`).
+pub struct SessionCommandCache {
+    pub max_entries: u64
+    priv order: Vec<str>
+    priv entries: Map<str, SessionCommands>
+}
+
+pub fn SessionCommandCache.new() -> SessionCommandCache {
+    SessionCommandCache {
+        max_entries: SESSION_COMMAND_CACHE_MAX,
+        order: [],
+        entries: Map.new(),
+    }
+}
+
+priv fn command_cache_key(machine_id: str, runtime: str, cwd: str) -> str {
+    "$machine_id\0$runtime\0$cwd"
+}
+
+pub fn SessionCommandCache.put(
+    mut cache: SessionCommandCache,
+    machine_id: str,
+    runtime: str,
+    cwd: str,
+    commands: SessionCommands,
+) {
+    let key = command_cache_key(machine_id, runtime, cwd)
+    let next_order: Vec<str> = []
+    for k in cache.order {
+        if k != key {
+            next_order.push(k.clone())
+        }
+    }
+    next_order.push(key.clone())
+    cache.order = move next_order
+    cache.entries.insert(key, commands.clone())
+    while cache.order.len() > cache.max_entries {
+        let oldest = cache.order[0].clone()
+        let trimmed: Vec<str> = []
+        for i in 1..cache.order.len() {
+            trimmed.push(cache.order[i].clone())
+        }
+        cache.order = move trimmed
+        let _ = cache.entries.remove(oldest)
+    }
+}
+
+pub fn SessionCommandCache.get(
+    cache: SessionCommandCache,
+    machine_id: str,
+    runtime: str,
+    cwd: str,
+) -> Option<SessionCommands> {
+    let key = command_cache_key(machine_id, runtime, cwd)
+    cache.entries.lookup(key)
+}
+
+/// Restores `SessionContextReason` from the persisted `session.context_reason` column.
+pub fn session_context_reason_from_db(raw: Option<str>) -> SessionContextReason {
+    match raw {
+        .None => .Valid,
+        .Some(r) => if r == "missing" {
+            .Missing
+        } else if r == "compacted" {
+            .Compacted
+        } else if r == "model" {
+            .ModelChanged
+        } else if r == "inconsistent" {
+            .Inconsistent
+        } else {
+            .NativeSession
+        },
+    }
+}
+
+// ============================================================================
+// Failure Classification (`apps/host/src/sessions/failure.ts`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum SessionFailureClass {
+    Auth
+    Quota
+    RateLimited
+    Billing
+    ModelUnavailable
+    InputTooLarge
+    ModelRefused
+    InvalidRequest
+    Overloaded
+    Provider
+    RuntimeExited
+    LimitReached
+    OutputSchema
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum SessionCredentialProblem {
+    Missing
+    Rejected
+}
+
+/// Validates whether a machine label reads naturally in a sentence (`failure.ts` `machineInSentence`):
+/// starts with a letter, contains only letters/digits/spaces/`.`/`'`/`_`/`-`, and has no run of 3+ digits.
+pub fn session_machine_in_sentence(label: str) -> str {
+    let trimmed = label.trim()
+    if trimmed.is_empty() {
+        return "that machine"
+    }
+    let first = trimmed.byte(0)
+    let first_alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first >= 128u8
+    if !first_alpha {
+        return "that machine"
+    }
+    let digit_run: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            digit_run += 1
+            if digit_run >= 3 {
+                return "that machine"
+            }
+        } else {
+            digit_run = 0
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || b == ' '
+                || b == '.'
+                || b == '\''
+                || b == '_'
+                || b == '-'
+                || b >= 128u8
+            if !ok {
+                return "that machine"
+            }
+        }
+    }
+    trimmed
+}
+
+/// Classifies raw runtime failure text into `(SessionFailureClass, Option<SessionCredentialProblem>)`.
+pub fn session_classify_error_text(raw: str) -> (SessionFailureClass, Option<SessionCredentialProblem>) {
+    let lower = host_ascii_lower(raw)
+    if lower.contains("not signed in") || lower.contains("no api key") || lower.contains("missing api key") || lower.contains("credentials not found") {
+        return (.Auth, .Some(.Missing))
+    }
+    if lower.contains("unauthorized") || lower.contains("invalid api key") || lower.contains("authentication failed") || lower.contains("401") || lower.contains("auth_failed") {
+        return (.Auth, .Some(.Rejected))
+    }
+    if lower.contains("insufficient_quota") || lower.contains("out of credit") || lower.contains("billing") || lower.contains("402") {
+        return (.Billing, .None)
+    }
+    if lower.contains("quota") || lower.contains("usage limit") {
+        return (.Quota, .None)
+    }
+    if lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("429") {
+        return (.RateLimited, .None)
+    }
+    if lower.contains("model_not_found") || lower.contains("model not found") || lower.contains("unknown model") || lower.contains("no such model") {
+        return (.ModelUnavailable, .None)
+    }
+    if lower.contains("context length") || lower.contains("context window") || lower.contains("too many tokens") || lower.contains("input_too_large") || lower.contains("prompt is too long") {
+        return (.InputTooLarge, .None)
+    }
+    if lower.contains("model_refused") || lower.contains("refusal") || lower.contains("content_policy") {
+        return (.ModelRefused, .None)
+    }
+    if lower.contains("overloaded") || lower.contains("529") || lower.contains("503") {
+        return (.Overloaded, .None)
+    }
+    if lower.contains("invalid_request") || lower.contains("bad request") || lower.contains("400") {
+        return (.InvalidRequest, .None)
+    }
+    if lower.contains("output_schema") || lower.contains("schema mismatch") {
+        return (.OutputSchema, .None)
+    }
+    if lower.contains("limit_reached") || lower.contains("max_turns") || lower.contains("token budget") {
+        return (.LimitReached, .None)
+    }
+    if lower.contains("exited") || lower.contains("closed stdout") || lower.contains("broken pipe") || lower.contains("eof") {
+        return (.RuntimeExited, .None)
+    }
+    if lower.contains("500") || lower.contains("502") || lower.contains("504") || lower.contains("internal server error") {
+        return (.Provider, .None)
+    }
+    (.Unknown, .None)
+}
+
+/// Human-readable one-line explanation for a failed run (`failure.ts` `explain`).
+pub fn session_explain_failure(
+    failure: SessionFailureClass,
+    credential: Option<SessionCredentialProblem>,
+    runtime: str,
+    elsewhere: Option<str>,
+) -> str {
+    let rt_name = if runtime.is_empty() { "The runtime" } else { runtime }
+    match failure {
+        .Auth => match credential {
+            .Some(.Missing) => match elsewhere {
+                .Some(label) => {
+                    let place = session_machine_in_sentence(label)
+                    "$rt_name has no sign-in on $place. Sign in to it in a terminal on that machine (or set its key there), then retry."
+                },
+                .None => "$rt_name has no sign-in on this machine. Sign in to it (or set its key) in a terminal, then retry.",
+            },
+            .Some(.Rejected) => "The model service refused ${rt_name}'s sign-in or key. Check it, then retry.",
+            .None => "$rt_name could not sign in to its model service. Check its sign-in or key, then retry.",
+        },
+        .Quota => "$rt_name used up a limit on its model service. Retry when the limit has reset.",
+        .RateLimited => "$rt_name was rate limited by its model service. Wait a little, then retry.",
+        .Billing => "The model service says the account behind $rt_name is out of credit. Top it up, then retry.",
+        .ModelUnavailable => "The model service has no such model for $rt_name. Choose another model for this agent.",
+        .InputTooLarge => "This conversation no longer fits the model's context window. Reset the context, then retry.",
+        .ModelRefused => "The model declined to answer this message.",
+        .InvalidRequest => "The model service rejected what $rt_name sent. Retry, and if it repeats, the request itself is what it refuses.",
+        .Overloaded => "The model service was too busy. Wait a little, then retry.",
+        .Provider => "The model service failed on its own side. Wait a little, then retry.",
+        .RuntimeExited => "$rt_name closed before this reply finished. Retry.",
+        .LimitReached => "$rt_name stopped at a limit set for this reply.",
+        .OutputSchema => "$rt_name could not produce the output this reply asked for.",
+        .Unknown => "$rt_name stopped before this reply finished. Its own words are in the host's log.",
+    }
+}
+
+// ============================================================================
+// `/goal` Command Parser (`apps/host/src/sessions/commands.ts`)
+// ============================================================================
+
+@derive(Eq)
+pub enum SessionGoalAction {
+    Clear
+    Show
+    SetStatus { status: str }
+    SetObjective { objective: str, token_budget: Option<i64> }
+    Invalid { message: str }
+}
+
+/// Parses a `/goal ...` prompt prefix (`commands.ts` `executeGoalCommand` + `parseGoalObjective`).
+/// Returns `.None` if `raw_prompt` is not a `/goal` slash command.
+pub fn session_parse_goal_command(raw_prompt: str) -> Option<SessionGoalAction> {
+    let trimmed = raw_prompt.trim()
+    if !trimmed.starts_with("/goal") {
+        return .None
+    }
+    if trimmed.len() > 5 {
+        let next_b = trimmed.byte(5)
+        if next_b != ' ' && next_b != '\t' && next_b != '\n' && next_b != '\r' {
+            return .None
+        }
+    }
+    let arg = if trimmed.len() <= 5 { "" } else { trimmed[5..trimmed.len()].trim() }
+    let lower = host_ascii_lower(arg)
+    if lower.is_empty() {
+        return .Some(.Show)
+    }
+    if lower == "clear" {
+        return .Some(.Clear)
+    }
+    if lower == "pause" {
+        return .Some(.SetStatus { status: "paused" })
+    }
+    if lower == "resume" {
+        return .Some(.SetStatus { status: "active" })
+    }
+    if lower == "--tokens" || lower.starts_with("--tokens ") || lower.starts_with("--tokens\t") {
+        let rest = if arg.len() <= 8 { "" } else { arg[8..arg.len()].trim() }
+        let sp: u64 = 0
+        while sp < rest.len() && rest.byte(sp) != ' ' && rest.byte(sp) != '\t' {
+            sp += 1
+        }
+        if sp == 0 || sp >= rest.len() {
+            return .Some(.Invalid { message: "Use /goal --tokens <positive integer> <objective>" })
+        }
+        let num_str = rest[0..sp]
+        let obj = rest[sp..rest.len()].trim()
+        let parsed_opt: Option<i64> = try std.num.parse_i64(num_str)
+        let parsed = parsed_opt ?? -1i64
+        if parsed < 1i64 || obj.is_empty() {
+            return .Some(.Invalid { message: "Use /goal --tokens <positive integer> <objective>" })
+        }
+        return .Some(.SetObjective { objective: obj, token_budget: .Some(parsed) })
+    }
+    .Some(.SetObjective { objective: arg, token_budget: .None })
+}
+
+// ============================================================================
+// Launch Option & Title Helpers (`launch.ts`, `opening.ts`, `session-state.ts`)
+// ============================================================================
+
+/// Maps requested thinking level to supported runtime effort (`launch.ts` `effortsFor`).
+pub fn session_efforts_for(runtime: str, requested: Option<str>) -> Option<str> {
+    let .Some(raw) = requested else { return .None }
+    let level = host_ascii_lower(raw.trim())
+    if level.is_empty() || level == "off" || level == "none" || level == "default" {
+        return .None
+    }
+    if runtime == "claude" {
+        if level == "low" || level == "medium" || level == "high" || level == "max" {
+            return .Some(level)
+        }
+        if level == "xhigh" || level == "minimal" {
+            return .Some(if level == "xhigh" { "max" } else { "low" })
+        }
+        return .None
+    }
+    if runtime == "codex" {
+        if level == "minimal" || level == "low" || level == "medium" || level == "high" || level == "xhigh" {
+            return .Some(level)
+        }
+        if level == "max" {
+            return .Some("xhigh")
+        }
+        return .None
+    }
+    .Some(level)
+}
+
+/// Policy flags for `session_disallowed_tools_for`.
+@derive(Copy, Eq)
+pub struct SessionToolPolicy {
+    pub is_leader: bool
+    pub is_bug_review: bool
+}
+
+/// Returns disallowed CLI tools for Leader or bug-review sessions (`launch.ts` `disallowedToolsFor`).
+pub fn session_disallowed_tools_for(policy: SessionToolPolicy, runtime: str) -> Vec<str> {
+    if policy.is_leader {
+        if runtime == "claude" {
+            return ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]
+        }
+        return ["shell", "write_file", "edit_file"]
+    }
+    if policy.is_bug_review {
+        if runtime == "claude" {
+            return ["Edit", "Write", "NotebookEdit"]
+        }
+        return ["write_file", "edit_file"]
+    }
+    []
+}
+
+/// True iff the runtime keeps prior system prompt/options across native resume (`launch.ts` `keptOnResume`).
+pub fn session_kept_on_resume(runtime: str) -> bool {
+    runtime == "codex" || runtime == "claude"
+}
+
+/// Detects expired/unlisted native session resume errors warranting session replacement (`opening.ts` `isUnlistedResume`).
+pub fn session_is_unlisted_resume_error(err_msg: str) -> bool {
+    let lower = host_ascii_lower(err_msg)
+    lower.contains("no conversation found")
+        || lower.contains("session not found")
+        || lower.contains("unknown session")
+        || lower.contains("unlisted")
+        || lower.contains("could not find session")
+        || lower.contains("cannot resume session")
+}
+
+/// Detects transient gone/exited process errors warranting a single automatic reopen retry (`turns.ts`).
+pub fn session_is_gone_error(err_msg: str) -> bool {
+    let lower = host_ascii_lower(err_msg)
+    lower.contains("gone")
+        || lower.contains("closed stdout")
+        || lower.contains("broken pipe")
+        || lower.contains("backend closed")
+        || lower.contains("already exited")
+}
+
+/// Inline instructions fallback when a driver refuses `appendSystemPrompt` (`turns.ts` `withInstructions`).
+pub fn session_with_instructions_inline(instructions: Option<str>, prompt: str) -> str {
+    let .Some(inst) = instructions else { return prompt.clone() }
+    let trimmed = inst.trim()
+    if trimmed.is_empty() {
+        return prompt.clone()
+    }
+    "<instructions>\n$trimmed\n</instructions>\n\n$prompt"
+}
+
+/// Filters echoed `#` / markdown heading artifacts from native runtime title updates (`session-state.ts`).
+pub fn session_filter_echo_title(raw_title: str) -> Option<str> {
+    let trimmed = raw_title.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+/// Canonical Global Leader system prompt (`conversations/turn-context.ts` `GLOBAL_LEADER_ROLE`).
+pub const SESSION_GLOBAL_LEADER_ROLE: str = "You are the Global Leader for Yuki. Coordinate work across projects, agents, tasks, and schedules using only the provided Yuki tools. Never edit files or run shell commands directly; delegate implementation work to agents or tasks."
+
+/// Builds the full Leader `appendSystemPrompt` combining `SESSION_GLOBAL_LEADER_ROLE` and optional `leader.instructions`.
+pub fn session_global_leader_role_prompt(extra_instructions: Option<str>) -> str {
+    match extra_instructions {
+        .Some(extra) if !extra.trim().is_empty() => "${SESSION_GLOBAL_LEADER_ROLE}\n\n${extra.trim()}",
+        _ => SESSION_GLOBAL_LEADER_ROLE,
+    }
+}

@@ -1,0 +1,1325 @@
+namespace yuki_server
+
+// ============================================================================
+// SSH Host P1 Op Handlers & Remote Terminal Launch
+// (`native/server/domain_ssh_ops.blood`)
+// ============================================================================
+
+// ============================================================================
+// P1 Op Handlers (`sshHosts.*` — 11/11)
+// ============================================================================
+
+priv fn dssh_handle_add(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let label = match host_json_opt_str_checked(doc, "name") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let raw_host = match host_json_opt_str_checked(doc, "host") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let port_opt = match host_json_opt_i64_checked(doc, "port") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let username = match host_json_opt_str_checked(doc, "username") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let identity_file = match host_json_opt_str_checked(doc, "identityFile") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let proxy_command = match host_json_opt_str_checked(doc, "proxyCommand") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let jump_host = match host_json_opt_str_checked(doc, "jumpHost") {
+        .Ok(v) => v ?? "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let fields = match dssh_validate_fields(DsshFieldInput {
+        raw_host,
+        port_opt,
+        raw_username: username,
+        raw_identity: identity_file,
+        raw_proxy_cmd: proxy_command,
+        raw_jump_host: jump_host,
+        home: home.clone(),
+        look_for_identity: true,
+        enforce_one_way_in: true,
+    }) {
+        .Ok(f) => f,
+        .Err(e) => return e,
+    }
+    let (cfg_hosts, _) = dssh_load_config_hosts(config_dir, home)
+    let config_host_opt: Option<str> = if dssh_alias_in_config(fields.host, cfg_hosts) {
+        .Some(fields.host.clone())
+    } else {
+        .None
+    }
+    let (rec, existed) = match (try db.with_transaction() {
+        dssh_add_host_tx(db, label, fields, config_host_opt, "manual", now_ms)?
+    }) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view = match try dssh_encode_host_view(db, rec) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let existed_s = if existed { "true" } else { "false" }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "sshHosts", name: "sshHost:added", data_json: view.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+        HostWireOutboundEvent { target: "projects", name: "project:updated", data_json: "{}", at_ms: now_ms },
+        HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"host\":$view,\"existed\":$existed_s}", events: move evs }
+}
+
+priv fn dssh_handle_update(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = match host_json_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.update requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let current = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let label_opt = match host_json_opt_str_checked(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let host_opt = match host_json_opt_str_checked(doc, "host") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let port_field = match host_json_opt_nullable_i64(doc, "port") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let user_field = match host_json_opt_nullable_str(doc, "username") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let id_field = match host_json_opt_nullable_str(doc, "identityFile") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let proxy_field = match host_json_opt_nullable_str(doc, "proxyCommand") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let jump_field = match host_json_opt_nullable_str(doc, "jumpHost") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let parsed_host: Option<DsshParsedInput> = match host_opt {
+        .Some(ref_h) => dssh_parse_host_input(ref_h),
+        .None => .None,
+    }
+    let next_host_raw = host_opt ?? current.host.clone()
+    // `port: null` is treated identically to omitted `port` (keep parsed/current port, M-026 / G49).
+    let next_port_opt: Option<i64> = match port_field {
+        .Some(.Some(value)) => .Some(value),
+        .Some(.None) | .None => match parsed_host {
+            .Some(ph) if ph.port.is_some() => .Some((ph.port ?? DSSH_DEFAULT_PORT).to_i64()),
+            _ => .Some(current.port.to_i64()),
+        },
+    }
+    let next_username = match user_field {
+        .Some(.Some(value)) => value,
+        .Some(.None) => "",
+        .None => match parsed_host {
+            .Some(ph) if ph.username.is_some() => ph.username ?? "",
+            _ => current.username.clone(),
+        },
+    }
+    let (next_identity, check_identity): (str, bool) = match id_field {
+        .Some(.Some(value)) => (value.clone(), value.trim() != current.identity_file),
+        .Some(.None) => ("", false),
+        .None => (current.identity_file.clone(), false),
+    }
+    let next_proxy = match proxy_field {
+        .Some(.Some(value)) => value,
+        .Some(.None) => "",
+        .None => current.proxy_command.clone(),
+    }
+    let next_jump = match jump_field {
+        .Some(.Some(value)) => value,
+        .Some(.None) => "",
+        .None => current.jump_host.clone(),
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let fields = match dssh_validate_fields(DsshFieldInput {
+        raw_host: next_host_raw,
+        port_opt: next_port_opt,
+        raw_username: next_username,
+        raw_identity: next_identity,
+        raw_proxy_cmd: next_proxy,
+        raw_jump_host: next_jump,
+        home: home.clone(),
+        look_for_identity: check_identity,
+        enforce_one_way_in: false,
+    }) {
+        .Ok(f) => f,
+        .Err(e) => return e,
+    }
+    let moved = !dssh_same_route(current, fields)
+    if (moved || current.source != "ssh-config") && !fields.proxy_command.is_empty() && !fields.jump_host.is_empty() {
+        return .Err {
+            message: "a host is reached through a jump host or through a proxy command, not both",
+            problem_code: .Some("host_invalid"),
+        }
+    }
+    let next_label = match label_opt {
+        .Some(l) => dssh_truncate_utf8(l.trim(), DSSH_MAX_LABEL_BYTES),
+        .None => current.label.clone(),
+    }
+    let (cfg_hosts, _) = dssh_load_config_hosts(config_dir, home)
+    let next_config_host: Option<str> = if moved {
+        if dssh_alias_in_config(fields.host, cfg_hosts) { .Some(fields.host.clone()) } else { .None }
+    } else {
+        current.config_host.clone()
+    }
+    let next_source = if moved && current.source == "ssh-config" { "manual" } else { current.source.clone() }
+    let changed = moved || next_label != current.label
+    let next_updated = if changed { now_ms } else { current.updated_at }
+    let standing_master_info: Option<(str, Option<u64>, str)> = if moved { dssh_read_standing_master_info(db, host_id) } else { .None }
+
+    let res = match (try db.with_transaction() {
+        if dssh_find_endpoint(db, fields.host, fields.port, fields.username, false)? is .Some(other) {
+            if other.id != host_id {
+                return HostApiCallResult.Err {
+                    message: "another SSH host reaches that computer, port and user already",
+                    problem_code: .Some("host_exists"),
+                }
+            }
+        }
+        let sql = if moved {
+            "UPDATE ssh_host
+             SET label = ?1, host = ?2, port = ?3, username = ?4, identity_file = ?5,
+                 proxy_command = ?6, jump_host = ?7, config_host = ?8, source = ?9,
+                 updated_at = ?10, last_test_at = NULL, last_test_ok = NULL,
+                 last_test_kind = NULL, last_test_text = NULL, last_test_next = NULL
+             WHERE id = ?11;"
+        } else {
+            "UPDATE ssh_host
+             SET label = ?1, host = ?2, port = ?3, username = ?4, identity_file = ?5,
+                 proxy_command = ?6, jump_host = ?7, config_host = ?8, source = ?9,
+                 updated_at = ?10
+             WHERE id = ?11;"
+        }
+        {
+            let upd = db.prepare(sql)?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, next_label)?
+            upd.bind_text(2, fields.host)?
+            upd.bind_i64(3, fields.port.to_i64())?
+            upd.bind_text(4, fields.username)?
+            upd.bind_text(5, fields.identity_file)?
+            upd.bind_text(6, fields.proxy_command)?
+            upd.bind_text(7, fields.jump_host)?
+            match next_config_host {
+                .Some(ch) => upd.bind_text(8, ch)?,
+                .None => upd.bind_null(8)?,
+            }
+            upd.bind_text(9, next_source)?
+            upd.bind_i64(10, next_updated)?
+            upd.bind_text(11, host_id)?
+            let _ = upd.step()?
+        }
+        let display = dssh_display_name(next_label, fields.username, fields.host)
+        if moved {
+            let _ = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
+            dssh_clear_prompt_for_host_tx(db, host_id)?
+            dssh_clear_runtime_state_tx(db, host_id, now_ms)?
+            let del_c = db.prepare("DELETE FROM ssh_connection WHERE host_id = ?1;")?
+            defer del_c.finalize_quiet()
+            del_c.bind_text(1, host_id)?
+            let _ = del_c.step()?
+            // Clear `machine.fingerprint` on route move so reconnecting to a new server
+            // never triggers a permanent false `IdentityMismatch` (`M-024` / G23).
+            let upd_m = db.prepare("UPDATE machine SET name = ?1, status = 'offline', home = NULL, os = NULL, fingerprint = NULL WHERE id = ?2;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, display)?
+            upd_m.bind_text(2, current.machine_id)?
+            let _ = upd_m.step()?
+        } else {
+            let upd_m = db.prepare("UPDATE machine SET name = ?1 WHERE id = ?2;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, display)?
+            upd_m.bind_text(2, current.machine_id)?
+            let _ = upd_m.step()?
+        }
+        let .Some(updated) = dssh_get_host(db, host_id)? else {
+            fail ServerError.Assertion { detail: "updated ssh_host '$host_id' missing" }
+        }
+        let view = dssh_encode_host_view(db, updated)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+            HostWireOutboundEvent { target: "projects", name: "project:updated", data_json: "{}", at_ms: now_ms },
+            HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
+    }) {
+        .Ok(r) => {
+            if moved && r is .Ok { .. } {
+                if standing_master_info is .Some((sock, mpid, sbin)) {
+                    let bin_opt: Option<str> = if !sbin.is_empty() { .Some(sbin) } else { places_find_in_path("ssh") }
+                    dssh_stop_master(bin_opt, .None, sock, mpid)
+                }
+                dssh_cancel_host_connect(mut rt.subs, host_id)
+            }
+            r
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    res
+}
+
+
+priv fn dssh_handle_remove(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = match host_json_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.remove requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let standing_master_info = dssh_read_standing_master_info(db, host_id)
+    match (try db.with_transaction() {
+        let .Some(rec) = dssh_get_host(db, host_id)? else {
+            return HostApiCallResult.Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
+        }
+        // D05 delete-refusal guard: refuse if referenced by any active project, agent, or remote schedule!
+        let (proj_refs, agent_refs, sched_refs) = dssh_count_refs_tx(db, rec.machine_id)?
+        if proj_refs > 0i64 || agent_refs > 0i64 || sched_refs > 0i64 {
+            return HostApiCallResult.Err {
+                message: "Cannot remove SSH host while referenced by $proj_refs active project(s), $agent_refs active agent(s), and $sched_refs remote schedule(s).",
+                problem_code: .Some("host_in_use"),
+            }
+        }
+        let _ = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
+        {
+            let upd = db.prepare("UPDATE ssh_host SET removed_at = ?1, updated_at = ?1 WHERE id = ?2;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, host_id)?
+            let _ = upd.step()?
+        }
+        {
+            let del_c = db.prepare("DELETE FROM ssh_connection WHERE host_id = ?1;")?
+            defer del_c.finalize_quiet()
+            del_c.bind_text(1, host_id)?
+            let _ = del_c.step()?
+        }
+        {
+            let upd_m = db.prepare("UPDATE machine SET status = 'offline' WHERE id = ?1;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, rec.machine_id)?
+            let _ = upd_m.step()?
+        }
+        dssh_clear_prompt_for_host_tx(db, host_id)?
+        dssh_clear_runtime_state_tx(db, host_id, now_ms)?
+        dssh_clear_log_tx(db, host_id, now_ms)?
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("hostId", host_id)
+        w.field_str("machineId", rec.machine_id)
+        w.field_i64("projects", 0i64)
+        w.end_object()
+        let body = w.finish()
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:removed", data_json: body.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+            HostWireOutboundEvent { target: "projects", name: "project:updated", data_json: "{}", at_ms: now_ms },
+            HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: body, events: move evs }
+    }) {
+        .Ok(r) => {
+            if r is .Ok { .. } {
+                if standing_master_info is .Some((sock, mpid, sbin)) {
+                    let bin_opt: Option<str> = if !sbin.is_empty() { .Some(sbin) } else { places_find_in_path("ssh") }
+                    dssh_stop_master(bin_opt, .None, sock, mpid)
+                }
+                dssh_cancel_host_connect(mut subs, host_id)
+            }
+            r
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+
+priv fn dssh_handle_connect(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let host_id = match host_json_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.connect requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    // Idempotent when a connection attempt is already in flight OR the host is already connected
+    // (preserving live SSH terminals by NEVER bumping `ssh_conn_gen`, M-024 / G24).
+    let already_connected = !dssh_has_dead_prior_host_pid(db) && match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => match try dssh_get_connection(db, host_id, h.created_at) {
+            .Ok(c) => c.status == "connected",
+            .Err(_) => false,
+        },
+        _ => false,
+    }
+    if dssh_has_active_connect(subs, host_id) || already_connected {
+        let rec = match try dssh_get_host(db, host_id) {
+            .Ok(.Some(h)) => h,
+            .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let view = match try dssh_encode_host_view(db, rec) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: "{\"host\":$view}",
+            events: [
+                HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+            ],
+        }
+    }
+
+    let evs: Vec<HostWireOutboundEvent> = []
+    let dirty: Vec<str> = []
+    if !dssh_start_connect_job(db, mut subs, host_id, config_dir, now_ms, false, 0u32, 0i64, mut evs, mut dirty) {
+        if (try dssh_get_host(db, host_id)) is .Ok(.None) {
+            return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
+        }
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view = match try dssh_encode_host_view(db, rec) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out_evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"host\":$view}", events: move out_evs }
+}
+
+priv fn dssh_terminal_remote_command(remote_cwd: str) -> str {
+    let has_dquote_meta = for i in 0..remote_cwd.len() {
+        let b = remote_cwd.byte(i)
+        if b == '"' || b == '$' || b == '`' || b == '\\' || b == '\'' {
+            break true
+        }
+    } else { false }
+    if !has_dquote_meta {
+        // Wraps in `sh -c` for non-POSIX login shells (fish/csh/nu) while preserving readable `cd '...' && exec`.
+        "sh -c \"cd '${remote_cwd}' && exec \\\"\\$${SHELL:-/bin/sh}\\\" -l\""
+    } else {
+        let inner = "cd ${ssh_shell_quote(remote_cwd)} && exec \"$${SHELL:-/bin/sh}\" -l"
+        "sh -c ${ssh_shell_quote(inner)}"
+    }
+}
+
+/// Builds a hardened `ssh -tt` launch command for opening a remote interactive PTY terminal
+/// on `machine_id` at `remote_cwd` (`domain_terminal.blood`).
+/// Fails closed with `("no_terminal", ...)` when the host is unknown, offline, auth/host-key failed,
+/// or `ssh` is absent — NEVER falls back to a local shell!
+pub fn domain_ssh_terminal_launch(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    remote_cwd: str,
+) -> Result<(str, Vec<str>, str, u64), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rec = match try dssh_find_host_by_machine(db, machine_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err(("no_terminal", "No registered SSH host for this workspace machine")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if conn.status != "connected" {
+        return .Err(("no_terminal", "SSH host '${rec.host}' is not connected (status: ${conn.status})"))
+    }
+    let .Some(ssh_bin) = places_find_in_path("ssh") else {
+        return .Err(("no_terminal", "The ssh binary is not available on this host"))
+    }
+    let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) {
+        .Ok(g) => g,
+        .Err(_) => 0u64,
+    }
+    let config_dir = dssh_config_dir(rt)
+    let cfg_file = std.path.join(config_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(config_dir, cfg_file) {
+        .Some(cfg_file)
+    } else {
+        .None
+    }
+    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) {
+        .Ok(fp) => fp,
+        .Err(_) => Option.None,
+    }
+    let isolated = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    let keys = dssh_resolve_host_keys(db, .Some(ssh_bin.clone()), rec, config_dir, cfg_opt, rt.subs.data_dir, pinned_fp, host_now_ms())
+    let args: Vec<str> = Vec.with_capacity(36)
+    dssh_append_fixed_args(mut args, cfg_opt, keys, false, true, isolated)
+    if dssh_read_active_master_socket(db, rec.id) is .Some(sock) {
+        args.push("-o")
+        args.push("ControlMaster=no")
+        args.push("-o")
+        args.push("ControlPath=$sock")
+    } else {
+        args.push("-S")
+        args.push("none")
+        args.push("-o")
+        args.push("ControlMaster=no")
+    }
+    dssh_append_destination(mut args, rec)
+    args.push(dssh_terminal_remote_command(remote_cwd))
+    .Ok((ssh_bin, args, rec.id, cur_gen))
+}
+
+priv fn dssh_try_idle_daemon_stop(
+    db: SqliteDb,
+    rec: DsshHostRow,
+    data_dir: str,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+        rec.id,
+    ) {
+        .Ok(.Some(s)) if !s.is_empty() => s,
+        _ => return,
+    }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return }
+    let sock = acp_json_opt_str(doc, "socketPath") ?? ""
+    let bin = acp_json_opt_str(doc, "binaryPath") ?? ""
+    let dpid = acp_json_opt_u64(doc, "daemonPid") ?? 0u64
+    let ctrl_sock = acp_json_opt_str(doc, "controlSocket") ?? ""
+    let saved_ssh_bin = acp_json_opt_str(doc, "sshBin") ?? ""
+    let saved_cfg_dir = acp_json_opt_str(doc, "configDir") ?? ""
+    let isolated = acp_json_bool_or(doc, "isolated", false)
+    if sock.is_empty() || bin.is_empty() || dpid == 0u64 || ctrl_sock.is_empty() {
+        return
+    }
+    let ssh_bin = if !saved_ssh_bin.is_empty() {
+        saved_ssh_bin
+    } else {
+        let .Some(found) = places_find_in_path("ssh") else { return }
+        found
+    }
+    let cfg_dir = if !saved_cfg_dir.is_empty() { saved_cfg_dir } else { data_dir.clone() }
+    let cfg_file = std.path.join(cfg_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(cfg_dir, cfg_file) {
+        .Some(cfg_file)
+    } else {
+        .None
+    }
+    let keys = dssh_resolve_host_keys(db, .Some(ssh_bin.clone()), rec, cfg_dir, cfg_opt, data_dir, .Some("pinned"), host_now_ms())
+    let base = dssh_slave_base_args(rec, cfg_opt, keys, ctrl_sock, isolated)
+    let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
+    let stop_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}"
+    if dssh_encode_bridge_requests([hello_req, stop_req]) is .Ok(wire_in) {
+        let cmd = dssh_build_bridge_cmd(ssh_bin, base, bin, sock)
+        dssh_apply_ssh_env(mut cmd, .None)
+        if dssh_spawn_async_proc_stdin(cmd, wire_in.view_of(), 2_000u64, 16_384u64) is .Ok(proc) {
+            let p = move proc
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                if dssh_proc_step(mut p) is .Done { .. } { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            let DsshAsyncProc { child, .. } = move p
+            child.abort()
+        }
+    }
+}
+
+priv fn dssh_handle_disconnect(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = match host_json_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.disconnect requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if (try dssh_get_host(db, host_id)) is .Ok(.Some(pre_rec)) {
+        dssh_try_idle_daemon_stop(db, pre_rec, subs.data_dir)
+    }
+    let standing_master_info = dssh_read_standing_master_info(db, host_id)
+    match (try db.with_transaction() {
+        let .Some(rec) = dssh_get_host(db, host_id)? else {
+            return HostApiCallResult.Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
+        }
+        // Postmortem 083: bump ssh_conn_gen so stale callbacks cannot re-mark connected,
+        // and NEVER stop active remote tasks/sessions/PTYs.
+        let next_gen = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
+        dssh_upsert_connection_tx(db, host_id, "disconnected", .None, .None, 0i64, now_ms, false)?
+        dssh_clear_runtime_state_tx(db, host_id, now_ms)?
+        {
+            let upd_m = db.prepare("UPDATE machine SET status = 'offline' WHERE id = ?1;")?
+            defer upd_m.finalize_quiet()
+            upd_m.bind_text(1, rec.machine_id)?
+            let _ = upd_m.step()?
+        }
+        dssh_clear_prompt_for_host_tx(db, host_id)?
+        dssh_append_log(db, host_id, "disconnected (gen=$next_gen; remote tasks left untouched)", now_ms)?
+        let view = dssh_encode_host_view(db, rec)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
+    }) {
+        .Ok(r) => {
+            if r is .Ok { .. } {
+                if standing_master_info is .Some((sock, mpid, sbin)) {
+                    let bin_opt: Option<str> = if !sbin.is_empty() { .Some(sbin) } else { places_find_in_path("ssh") }
+                    dssh_stop_master(bin_opt, .None, sock, mpid)
+                }
+                dssh_cancel_host_connect(mut subs, host_id)
+            }
+            r
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dssh_handle_submit_db(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let prompt_id = match host_json_opt_str_checked(doc, "promptId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.submit requires promptId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let val_field = match host_json_opt_nullable_str(doc, "value") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let declined = match val_field {
+        .Some(.Some(value)) => value.is_empty(),
+        .Some(.None) | .None => true,
+    }
+    match (try db.with_transaction() {
+        let .Some(prompt) = dssh_load_prompt(db, now_ms)? else {
+            return HostApiCallResult.Err {
+                message: "that word is not being waited for: it was answered, or its time ran out",
+                problem_code: .Some("unknown_prompt"),
+            }
+        }
+        if prompt.id != prompt_id {
+            return HostApiCallResult.Err {
+                message: "that word is not being waited for: it was answered, or its time ran out",
+                problem_code: .Some("unknown_prompt"),
+            }
+        }
+        dssh_delete_prompt_by_id_tx(db, prompt.id)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:prompt_settled", data_json: "{}", at_ms: now_ms },
+        ]
+        if declined {
+            let fail_info = dssh_declined_failure()
+            let ladder = ssh_default_ladder_ms()
+            let outcome = ssh_attempt_failure(0u32, 0u32, false, .Auth, ladder.slice(0, ladder.len()))
+            let next_status = match outcome {
+                .Stop { next_status, .. } => dssh_status_str(next_status),
+                .Exhausted { next_status, .. } => dssh_status_str(next_status),
+                .Retry { next_status, .. } => dssh_status_str(next_status),
+            }
+            if dssh_get_host(db, prompt.host_id)? is .Some(rec) {
+                let _ = dssh_bump_conn_gen_tx(db, prompt.host_id, now_ms)?
+                dssh_upsert_connection_tx(db, prompt.host_id, next_status, .None, .Some(fail_info), 1i64, now_ms, false)?
+                {
+                    let upd_m = db.prepare("UPDATE machine SET status = 'offline' WHERE id = ?1;")?
+                    defer upd_m.finalize_quiet()
+                    upd_m.bind_text(1, rec.machine_id)?
+                    let _ = upd_m.step()?
+                }
+                dssh_append_log(db, prompt.host_id, "credential prompt declined", now_ms)?
+                let view = dssh_encode_host_view(db, rec)?
+                evs.push(HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view, at_ms: now_ms })
+                evs.push(HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms })
+            }
+        } else {
+            if dssh_get_host(db, prompt.host_id)?.is_some() {
+                dssh_append_log(db, prompt.host_id, "credential prompt answered", now_ms)?
+            }
+        }
+        HostApiCallResult.Ok { result_json: "{}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+/// Live `sshHosts.submit` handler (`M-020`): delivers the secret in memory to the waiting
+/// UDS askpass helper (never logging or persisting it) or declines & kills the SSH attempt.
+priv fn dssh_handle_submit(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process } {
+    let prompt_id = match host_json_opt_str_checked(doc, "promptId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.submit requires promptId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let val_field = match host_json_opt_nullable_str(doc, "value") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let secret_opt: Option<str> = match val_field {
+        .Some(.Some(v)) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let declined = secret_opt.is_none()
+    let db_res = dssh_handle_submit_db(db, doc, now_ms)
+    if db_res is .Ok { .. } {
+        let host_to_kill = dssh_deliver_prompt_to_jobs(mut subs, prompt_id, secret_opt, now_ms)
+        if declined {
+            if host_to_kill is .Some(hid) {
+                dssh_cancel_host_connect(mut subs, hid)
+            }
+        }
+    }
+    db_res
+}
+
+priv fn dssh_handle_details(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let host_id = match host_json_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.details requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view = match try dssh_encode_host_view(db, rec) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let log_str = match try dssh_read_log(db, host_id) {
+        .Ok(l) => l,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"host\":$view,\"log\":${std.json.encode<str>(log_str)}}",
+        events: [],
+    }
+}
+
+
+priv fn dssh_same_host_route(a: DsshHostRow, b: DsshHostRow) -> bool {
+    a.host == b.host
+        && a.port == b.port
+        && a.username == b.username
+        && a.identity_file == b.identity_file
+        && a.proxy_command == b.proxy_command
+        && a.jump_host == b.jump_host
+}
+
+/// Returns `true` if a recent negative test failure within `DSSH_FAILED_CACHE_MS` (5s) is cached
+/// for this host (`M-026` / G51).
+pub fn dssh_recent_failure_cached(rec: DsshHostRow, now_ms: i64) -> bool {
+    match rec.last_test {
+        .Some(lt) if !lt.ok && now_ms >= lt.at && (now_ms - lt.at) < DSSH_FAILED_CACHE_MS => true,
+        _ => false,
+    }
+}
+
+priv fn dssh_handle_test(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    config_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = match host_json_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "sshHosts.test requires hostId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let started_ms = now_ms
+    let pinned_fp: Option<str> = match try dssh_get_machine_fingerprint(db, rec.machine_id) {
+        .Ok(fp) => fp,
+        .Err(_) => .None,
+    }
+    let isolated = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    let key_log_lines: Vec<str> = []
+
+    let (probe_ok, failure_opt, probed_home, probed_os): (bool, Option<DsshFailure>, Option<str>, Option<str>) =
+        match places_find_in_path("ssh") {
+            .None => (false, Option.Some(dssh_no_ssh_failure()), Option.None, Option.None),
+            .Some(ssh_bin) => {
+                let cfg_file = std.path.join(config_dir, "config")
+                let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(config_dir, cfg_file) {
+                    .Some(cfg_file)
+                } else {
+                    .None
+                }
+                let keys = dssh_resolve_host_keys(db, .Some(ssh_bin.clone()), rec, config_dir, cfg_opt, rt.subs.data_dir, pinned_fp, now_ms)
+                let own_opt: Option<str> = if keys.own_file.is_empty() { .None } else { .Some(keys.own_file.clone()) }
+                let target_host = if !keys.hostname.is_empty() { keys.hostname.clone() } else { rec.host.clone() }
+                let target_port = keys.port
+                let args = if keys.own_file.is_empty() {
+                    dssh_build_test_args(rec, cfg_opt)
+                } else {
+                    dssh_direct_base_args(rec, cfg_opt, keys, isolated)
+                }
+                let cmd = std.sys.command(ssh_bin)
+                for i in 0..args.len() {
+                    std.sys.arg(mut cmd, args[i])
+                }
+                std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(dssh_test_probe_script())}")
+                dssh_apply_ssh_env(mut cmd, .None)
+                match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
+                    .Err(err) => {
+                        if host_starts_with(err, "output_overflow") {
+                            (false, Option.Some(dssh_too_much_failure()), Option.None, Option.None)
+                        } else {
+                            (false, Option.Some(dssh_no_ssh_failure()), Option.None, Option.None)
+                        }
+                    },
+                    .Ok((code, stdout, stderr, timed_out)) => {
+                        if timed_out {
+                            (false, Option.Some(dssh_failure_for_kind(.Timeout)), Option.None, Option.None)
+                        } else if code == 0 {
+                            match dssh_parse_test_probe_stdout(stdout) {
+                                .Some((h, os_opt)) => (true, Option.None, Option.Some(h), os_opt),
+                                // Fail closed with `UNREADABLE` when stdout lacks valid `YUKI_OK` home (`M-024` / G30).
+                                .None => (false, Option.Some(dssh_unreadable_failure()), Option.None, Option.None),
+                            }
+                        } else {
+                            let (kind, fail_info, off_files) = dssh_classify_failure_with_own(stderr, own_opt)
+                            if kind == .HostKey && !off_files.is_empty() {
+                                let tgt = ssh_known_hosts_target(target_host, target_port)
+                                key_log_lines.push("the host's key changed; to forget the old key, run")
+                                for fi in 0..off_files.len() {
+                                    key_log_lines.push("  ${ssh_forget_key_command(tgt, off_files[fi])}")
+                                }
+                            }
+                            (false, Option.Some(fail_info), Option.None, Option.None)
+                        }
+                    },
+                }
+            },
+        }
+
+    match (try db.with_transaction() {
+        let .Some(now_rec) = dssh_get_host(db, host_id)? else {
+            return HostApiCallResult.Err {
+                message: "that SSH host was forgotten while it was being tested",
+                problem_code: .Some("unknown_host"),
+            }
+        }
+        // Race guards (`M-024` / G30): only persist if route is unchanged AND monotonic (`last_test.at <= started_ms`).
+        let route_unchanged = dssh_same_host_route(now_rec, rec)
+        let is_monotonic = match now_rec.last_test {
+            .Some(prev) => prev.at <= started_ms,
+            .None => true,
+        }
+        if route_unchanged && is_monotonic {
+            {
+                let upd = db.prepare(
+                    "UPDATE ssh_host
+                     SET last_test_at = ?1, last_test_ok = ?2,
+                         last_test_kind = ?3, last_test_text = ?4, last_test_next = ?5,
+                         updated_at = ?1
+                     WHERE id = ?6;",
+                )?
+                defer upd.finalize_quiet()
+                upd.bind_i64(1, started_ms)?
+                upd.bind_i64(2, if probe_ok { 1i64 } else { 0i64 })?
+                match failure_opt {
+                    .Some(f) => {
+                        upd.bind_text(3, f.kind)?
+                        upd.bind_text(4, f.text)?
+                        upd.bind_text(5, f.next)?
+                    },
+                    .None => {
+                        upd.bind_null(3)?
+                        upd.bind_null(4)?
+                        upd.bind_null(5)?
+                    },
+                }
+                upd.bind_text(6, host_id)?
+                let _ = upd.step()?
+            }
+            if probe_ok {
+                if probed_home is .Some(ph) {
+                    let upd_m = db.prepare("UPDATE machine SET home = ?1, os = COALESCE(?2, os), last_seen_at = ?3 WHERE id = ?4;")?
+                    defer upd_m.finalize_quiet()
+                    upd_m.bind_text(1, ph)?
+                    match probed_os {
+                        .Some(osv) => upd_m.bind_text(2, osv)?,
+                        .None => upd_m.bind_null(2)?,
+                    }
+                    upd_m.bind_i64(3, started_ms)?
+                    upd_m.bind_text(4, now_rec.machine_id)?
+                    let _ = upd_m.step()?
+                }
+                dssh_append_log(db, host_id, "connection test succeeded", started_ms)?
+            } else {
+                for li in 0..key_log_lines.len() {
+                    dssh_append_log(db, host_id, key_log_lines[li], started_ms)?
+                }
+                let k = match failure_opt { .Some(f) => f.kind, .None => "other" }
+                dssh_append_log(db, host_id, "connection test failed ($k)", started_ms)?
+            }
+        }
+        let .Some(refreshed) = dssh_get_host(db, host_id)? else {
+            fail ServerError.Assertion { detail: "tested ssh_host '$host_id' missing" }
+        }
+        let view = dssh_encode_host_view(db, refreshed)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:tested", data_json: view.clone(), at_ms: started_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"host\":$view}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+// ============================================================================
+// Framed Stdio-Bridge Reply & Remote Hello / QueryDispatch Parsers (`M-023`)
+// ============================================================================
+
+/// Parses framed stdio-bridge replies, scanning past any MOTD/login-banner preamble lines (`M-023`).
+pub fn dssh_parse_bridge_replies(
+    mut stdout_b: std.bytes.Bytes,
+    stderr: str,
+    timed_out: bool,
+) -> Result<Vec<str>, str> {
+    if timed_out { return .Err("remote stdio-bridge RPC timed out") }
+    let raw_view = stdout_b.view_of()
+    let pos: u64 = 0u64
+    let found_ready_end: Option<u64> = .None
+    let refused_line: Option<str> = .None
+    while pos < raw_view.len {
+        let nl_opt: Option<u64> = .None
+        for i in pos..raw_view.len {
+            if raw_view[i] == '\n' { nl_opt = .Some(i); break }
+        }
+        let .Some(nl) = nl_opt else { break }
+        let line_end = if nl > pos && raw_view[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let lb = std.bytes.Bytes.with_capacity(line_end - pos)
+        for i in pos..line_end { lb.push_byte(raw_view[i]) }
+        let line = lb.into_str_lossy()
+        if host_starts_with(line, "YUKI-REMOTE v1 READY") {
+            found_ready_end = .Some(nl + 1u64)
+            break
+        }
+        if host_starts_with(line, "YUKI-REMOTE v1 REFUSED") {
+            refused_line = .Some(line)
+            break
+        }
+        pos = nl + 1u64
+    }
+    if refused_line is .Some(rline) { return .Err("remote bridge refused: $rline") }
+    let .Some(consume_n) = found_ready_end else {
+        return .Err(if !stderr.is_empty() { stderr.clone() } else { "missing remote sentinel line" })
+    }
+    stdout_b.consume(consume_n)
+
+    let replies: Vec<str> = []
+    loop {
+        let dec_res: Result<WireDecode, ServerError> = try { decode_wire_frame(stdout_b, WIRE_MAX_PAYLOAD_BYTES)? }
+        let dec = match move dec_res {
+            .Ok(d) => move d,
+            .Err(err) => return .Err("remote frame decode failed: ${err.format()}"),
+        }
+        match move dec {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                stdout_b.consume(consumed)
+                if frame.kind == FRAME_TYPE_REGULAR { replies.push(frame.payload.into_str_lossy()) }
+                continue
+            },
+        }
+    }
+    .Ok(replies)
+}
+
+priv fn dssh_parse_remote_hello_reply(reply_json: str) -> Option<DsshRemoteHello> {
+    let b = host_str_bytes(reply_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(res) = acp_json_opt_field(doc, "result") else { return .None }
+    let ver = acp_json_opt_str(res, "version") ?? ""
+    if ver.is_empty() { return .None }
+    let resources_json: Option<str> = match acp_json_opt_field(res, "resources") {
+        .Some(rc) if acp_json_kind_or_null(rc) == .Object => match try acp_cursor_raw_str(rc) {
+            .Ok(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    let caps: Vec<str> = []
+    if acp_json_opt_field(res, "capabilities") is .Some(arr) {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) { caps.push(s) }
+            continue
+        }
+    }
+    .Some(DsshRemoteHello {
+        info: DsshRemoteInfo {
+            version: ver,
+            node_version: acp_json_opt_str(res, "node") ?? "",
+            platform: acp_json_opt_str(res, "platform") ?? "",
+            arch: acp_json_opt_str(res, "arch") ?? "",
+            libc: acp_json_opt_str(res, "libc"),
+        },
+        pid: acp_json_opt_u64(res, "pid") ?? 0u64,
+        conn_gen: acp_json_opt_u64(res, "connGen") ?? 0u64,
+        sha256: acp_json_opt_str(res, "sha256") ?? "",
+        capabilities: caps,
+        home: acp_json_opt_str(res, "home") ?? "",
+        resources_json,
+    })
+}
+
+priv fn dssh_clone_remote_hello(rh: DsshRemoteHello) -> DsshRemoteHello {
+    DsshRemoteHello {
+        info: DsshRemoteInfo {
+            version: rh.info.version.clone(),
+            node_version: rh.info.node_version.clone(),
+            platform: rh.info.platform.clone(),
+            arch: rh.info.arch.clone(),
+            libc: rh.info.libc.clone(),
+        },
+        pid: rh.pid, conn_gen: rh.conn_gen, sha256: rh.sha256.clone(),
+        capabilities: rh.capabilities.clone(), home: rh.home.clone(),
+        resources_json: rh.resources_json.clone(),
+    }
+}
+
+priv fn dssh_persist_dispatch_state(
+    db: SqliteDb,
+    host_id: str,
+    qres: RemoteDispatchQueryResult,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    let st_name = match qres.status {
+        .NotAccepted => "not_accepted", .Running => "running", .Finished => "finished", .Unknown => "unknown",
+    }
+    let sw = std.json.Writer.with_capacity(192)
+    sw.begin_object()
+    sw.field_str("status", st_name)
+    sw.field_str("reason", qres.reason)
+    sw.field_bool("sealed", qres.sealed)
+    sw.field_bool("verified", qres.verified)
+    if qres.session_id is .Some(qsid) { sw.field_str("sessionId", qsid) }
+    sw.end_object()
+    dssh_set_dispatch_state_best_effort(db, host_id, sw.finish(), now_ms)
+}
+
+priv fn dssh_parse_query_dispatch_replies(
+    replies: Vec<str>,
+    remote_caps: Vec<str>,
+    dispatch_key: str,
+    run_token: str,
+) -> RemoteDispatchQueryResult {
+    let last_rec_seq: i64 = 0i64
+    for i in 0..replies.len() {
+        let rb = host_str_bytes(replies[i])
+        let cur = std.json.Cursor.new(rb.view_of())
+        let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+        let .Some(doc) = doc_opt else { continue }
+        if acp_json_opt_str(doc, "method") == .Some("session.record") {
+            if acp_json_opt_field(doc, "params") is .Some(p_obj) {
+                if acp_json_opt_field(p_obj, "record") is .Some(rec_obj) {
+                    let rec_raw = match try acp_cursor_raw_str(rec_obj) { .Ok(s) => s, .Err(_) => "" }
+                    if ssh_is_session_record(rec_raw) {
+                        let seq = acp_json_opt_i64(rec_obj, "seq") ?? 0i64
+                        if last_rec_seq > 0i64 && seq > last_rec_seq + 1i64 {
+                            let gap = SshGapError {
+                                session_id: acp_json_opt_str(p_obj, "sessionId") ?? "",
+                                after_seq: last_rec_seq,
+                                earliest_seq: .Some(seq),
+                            }
+                            let _ = gap.message()
+                        }
+                        last_rec_seq = seq
+                    }
+                }
+            }
+            continue
+        }
+        if acp_json_opt_i64(doc, "id") != .Some(2i64) { continue }
+        if acp_json_opt_field(doc, "error") is .Some(err_obj) {
+            return remote_parse_query_dispatch_response(remote_caps, false, "", acp_json_opt_i64(err_obj, "code"), dispatch_key, run_token)
+        }
+        if acp_json_opt_field(doc, "result") is .Some(res_obj) {
+            let raw_res = match try acp_cursor_raw_str(res_obj) { .Ok(s) => s, .Err(_) => "" }
+            return remote_parse_query_dispatch_response(remote_caps, true, raw_res, .None, dispatch_key, run_token)
+        }
+    }
+    remote_parse_query_dispatch_response(remote_caps, false, "", .None, dispatch_key, run_token)
+}
+
+// ============================================================================
+// Remote Daemon Session Listing & Disposal (`sshHosts.sessions` / `sshHosts.stopSession`)
+// ============================================================================
+
+priv struct DsshSessionOwner {
+    id: str
+    agent_id: str
+    task_id: Option<str>
+    conversation_id: Option<str>
+}
+
+priv fn dssh_lookup_session_owner(
+    db: SqliteDb,
+    host_id_opt: Option<str>,
+    native_id: str,
+) -> Option<DsshSessionOwner> needs { SqliteFfi } {
+    if host_id_opt is .Some(hid) && !hid.is_empty() {
+        let found: Option<DsshSessionOwner> = match try {
+            let s = db.prepare(
+                "SELECT id, agent_id, task_id, conversation_id FROM session WHERE id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, hid)?
+            let row: Option<DsshSessionOwner> = if s.step()? is .Row {
+                .Some(DsshSessionOwner {
+                    id: s.column_text(0)?,
+                    agent_id: s.column_text(1)?,
+                    task_id: s.column_text_opt(2)?,
+                    conversation_id: s.column_text_opt(3)?,
+                })
+            } else {
+                .None
+            }
+            row
+        } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        if found.is_some() { return found }
+    }
+    if native_id.is_empty() { return .None }
+    match try {
+        let s = db.prepare(
+            "SELECT id, agent_id, task_id, conversation_id FROM session WHERE native_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, native_id)?
+        let row: Option<DsshSessionOwner> = if s.step()? is .Row {
+            .Some(DsshSessionOwner {
+                id: s.column_text(0)?,
+                agent_id: s.column_text(1)?,
+                task_id: s.column_text_opt(2)?,
+                conversation_id: s.column_text_opt(3)?,
+            })
+        } else {
+            .None
+        }
+        row
+    } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dssh_handle_sessions(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = acp_json_opt_str(doc, "hostId") ?? ""
+    if host_id.is_empty() {
+        return .Err { message: "sshHosts.sessions requires hostId", problem_code: .Some("invalid_args") }
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(r)) if r.removed_at.is_none() => r,
+        .Ok(_) => return .Err { message: "SSH host '$host_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let raw = match ssh_remote_machine_rpc(db, rt, rec.machine_id, "daemon.status", "{}", 15_000u64, .None) {
+        .Ok((r, _)) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("sessions")
+    w.begin_array()
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(sdoc)) {
+        if acp_json_opt_field(sdoc, "sessions") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+            let iter = arr
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let sid = acp_json_opt_str(el, "sessionId") ?? ""
+                if sid.is_empty() { continue }
+                let remote_hid = acp_json_opt_str(el, "hostId")
+                let runtime_id = acp_json_opt_str(el, "runtimeId") ?? ""
+                let cwd = acp_json_opt_str(el, "cwd") ?? ""
+                let live = acp_json_opt_bool(el, "live") ?? false
+                let age_ms = acp_json_opt_i64(el, "ageMs") ?? 0i64
+                let started_at = acp_json_opt_i64(el, "startedAt") ?? (now_ms - age_ms)
+                let own_opt = dssh_lookup_session_owner(db, remote_hid, sid)
+                w.begin_object()
+                w.field_str("sessionId", sid)
+                match own_opt {
+                    .Some(own) => {
+                        w.field_str("hostId", own.id)
+                        w.field_str("agentId", own.agent_id)
+                        match own.task_id {
+                            .Some(tid) if !tid.is_empty() => {
+                                w.field_str("taskId", tid)
+                                w.field_null("conversationId")
+                            },
+                            _ => {
+                                w.field_null("taskId")
+                                match own.conversation_id {
+                                    .Some(cid) if !cid.is_empty() => w.field_str("conversationId", cid),
+                                    _ => w.field_null("conversationId"),
+                                }
+                            },
+                        }
+                    },
+                    .None => w.field_null("hostId"),
+                }
+                w.field_str("runtimeId", runtime_id)
+                w.field_str("cwd", cwd)
+                w.field_bool("live", live)
+                w.field_i64("startedAt", started_at)
+                w.end_object()
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dssh_handle_stop_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = acp_json_opt_str(doc, "hostId") ?? ""
+    let session_id = acp_json_opt_str(doc, "sessionId") ?? ""
+    if host_id.is_empty() || session_id.is_empty() {
+        return .Err { message: "sshHosts.stopSession requires hostId and sessionId", problem_code: .Some("invalid_args") }
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(r)) if r.removed_at.is_none() => r,
+        .Ok(_) => return .Err { message: "SSH host '$host_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let raw = match ssh_remote_machine_rpc(db, rt, rec.machine_id, "daemon.status", "{}", 15_000u64, .None) {
+        .Ok((r, _)) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let found_session = false
+    let is_live = false
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(sdoc)) {
+        if acp_json_opt_field(sdoc, "sessions") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+            let iter = arr
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                if acp_json_opt_str(el, "sessionId") is .Some(found_sid) && found_sid == session_id {
+                    found_session = true
+                    is_live = acp_json_opt_bool(el, "live") ?? false
+                    break
+                }
+            }
+        }
+    }
+    if !found_session {
+        return .Err {
+            message: "no session of that id is on the machine",
+            problem_code: .Some("unknown_session"),
+        }
+    }
+    if !is_live {
+        return .Ok { result_json: "{}", events: [] }
+    }
+    let pw = std.json.Writer.with_capacity(128)
+    pw.begin_object()
+    pw.field_str("sessionId", session_id)
+    pw.field_str("op", "dispose")
+    pw.key("args")
+    pw.begin_object()
+    pw.end_object()
+    pw.end_object()
+    if ssh_remote_machine_rpc(db, rt, rec.machine_id, "session.control", pw.finish(), 30_000u64, .None) is .Err((code, msg)) {
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+    let short_id = if session_id.len() > 8u64 { host_str_slice(session_id, 0u64, 8u64) } else { session_id.clone() }
+    dssh_append_log_best_effort(db, rec.id, "the session $short_id on the machine was ended from here", now_ms)
+    let _ = rt.auth_required
+    .Ok { result_json: "{}", events: [] }
+}
+

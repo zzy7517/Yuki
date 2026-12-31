@@ -1,0 +1,1494 @@
+namespace yuki_server
+
+// ============================================================================
+// Standalone Blood Host Boot Event Loop & CLI Entrypoints
+// HTTP helpers live in `host_boot_http.blood`.
+// WebSocket wire & fan-out live in `host_boot_ws.blood`.
+// ============================================================================
+
+priv const HOST_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_820
+priv const HOST_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_821
+
+/// Configuration for the standalone N7 Blood Host (`yuki-server host`).
+pub struct HostBootConfig {
+    pub data_dir: str
+    pub migrations_dir: str
+    pub port: u16
+    pub ready_file: Option<str>
+    pub host: str = "127.0.0.1"
+    pub web_dir: Option<str> = .None
+    pub token_file: Option<str> = .None
+    pub allow_origins: Vec<str> = []
+    pub worktrees_dir: Option<str> = .None
+    pub http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
+    pub ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
+    pub ws_handshake_timeout_ms: u64 = HOST_WS_HANDSHAKE_TIMEOUT_MS
+    pub ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+    pub ws_max_outbox_bytes: u64 = WIRE_OUTBOX_HARD_CAP_BYTES
+    pub auth_token: Option<str> = .None
+    pub acp_cmd: Option<str> = .None
+    pub acp_args: Vec<str> = []
+    pub plugin_cmd: Option<str> = .None
+    pub plugin_args: Vec<str> = []
+    pub relay_url: Option<str> = .None
+    pub relay_join_secret: Option<str> = .None
+    pub devbox: bool = false
+    pub checkout_dir: Option<str> = .None
+    pub dev_mode: bool = false
+}
+
+/// Resolves the effective auth token and token file path (`M-014`):
+/// defaults `token_file = <dataDir>/access-token` (`0600` auto-created) whenever
+/// `--devbox` or non-loopback `--host` is set without `--auth-token` / `--token-file`.
+priv fn host_boot_resolve_auth_token(
+    data_dir: str,
+    is_loopback: bool,
+    devbox: bool,
+    auth_token: Option<str>,
+    token_file: Option<str>,
+) -> (Option<str>, Option<str>) needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    if auth_token is .Some(tok) {
+        return (.Some(tok.clone()), .None)
+    }
+    let effective_file: Option<str> = match token_file {
+        .Some(tf) => .Some(tf.clone()),
+        .None => if devbox || !is_loopback {
+            .Some(std.path.join(data_dir, "access-token"))
+        } else {
+            .None
+        },
+    }
+    match effective_file {
+        .Some(tf) => {
+            let tok = host_load_or_create_token_file(tf)?
+            (.Some(tok), .Some(tf))
+        },
+        .None => (.None, .None),
+    }
+}
+
+priv fn host_write_ready_file(
+    path: str,
+    meta: HostHttpMeta,
+    data_dir: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ready", true)
+    w.field_str("engine", "blood")
+    w.field_u64("pid", meta.pid.to_u64())
+    w.field_str("host", meta.bind_host)
+    w.field_u64("port", meta.port.to_u64())
+    w.field_str("url", "http://${meta.display_host}:${meta.port}")
+    w.field_str("wsUrl", "ws://${meta.display_host}:${meta.port}/ws")
+    w.field_str("dataDir", data_dir)
+    w.field_bool("webDirEnabled", meta.web_dir.is_some())
+    w.field_str("worktreesDir", meta.worktrees_dir)
+    w.field_bool("authRequired", meta.auth_token.is_some())
+    w.field_i64("protocolVersion", HOST_WIRE_PROTOCOL_VERSION)
+    w.field_u64("lockOwnerPid", meta.pid.to_u64())
+    w.field_str("lockPath", meta.lock_path)
+    w.field_u64("schemaMigrations", meta.schema_migrations)
+    w.field_str("latestMigrationId", meta.latest_migration_id)
+    w.field_str("latestMigrationSha256", meta.latest_migration_sha256)
+    w.field_str("sqliteVersion", meta.sqlite_version)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    host_publish_new(path, bytes.view_of())?
+}
+
+/// Boots the standalone N7 Blood Host:
+/// 1. Ensures private `0700` data directory and enforces SQLite >= 3.38.0.
+/// 2. Acquires exclusive `host.lock` (`BEGIN EXCLUSIVE` — blocks concurrent Node or Blood writers).
+/// 3. Opens & validates/migrates real product `yuki.sqlite` FIRST (any checksum drift, unknown
+///    migration, SQL failure, or integrity/FK error exits non-zero WITHOUT binding HTTP or ready-file!).
+/// 4. Binds loopback TCP HTTP + RFC 6455 WebSocket Wire server (`127.0.0.1:<port>`, supporting `--port 0`).
+/// 5. Writes optional `--ready-file` atomically and prints startup line.
+/// 6. Serves HTTP + ADR-0012 WebSocket Wire + in-process Blood `SessionEngine`/`AcpClient` until
+///    `SIGTERM`/`SIGINT`, then cancels/reaps all live ACP child groups, checkpoints WAL, closes DB,
+///    releases `host.lock`, and exits `0` cleanly.
+pub fn host_boot_server(
+    config: HostBootConfig,
+) -> u8 needs {
+    SqliteFfi,
+    PtyFfi,
+    TlsFfi,
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { ServerError } {
+    if config.relay_url is .Some(raw_relay_url) {
+        let parsed_relay = host_relay_parse_url(raw_relay_url, true)?
+        host_relay_require_tls_if_needed(parsed_relay)?
+    }
+    let (bind_addr, is_loopback, bind_host, display_host) = host_parse_bind_addr(config.host, config.port)?
+    for i in 0..config.allow_origins.len() {
+        let ao = config.allow_origins[i]
+        if ao.is_empty() || host_has_header_crlf_or_nul(ao) {
+            fail ServerError.InvalidArg { detail: "invalid --allow-origin value" }
+        }
+    }
+    let resolved_web_dir: Option<str> = match config.web_dir {
+        .Some(raw_wd) => {
+            if raw_wd.is_empty() || host_has_header_crlf_or_nul(raw_wd) {
+                fail ServerError.InvalidArg { detail: "invalid --web-dir path" }
+            }
+            let canon_wd = try {
+                std.sys.Fs.resolve(raw_wd)?
+            } catch {
+                err => fail io_err("host.web_dir", err),
+            }
+            let wd_st = try {
+                std.sys.Fs.stat(canon_wd)?
+            } catch {
+                err => fail io_err("host.web_dir.stat", err),
+            }
+            if wd_st.kind != .Dir {
+                fail ServerError.InvalidArg { detail: "--web-dir is not a directory: $raw_wd" }
+            }
+            .Some(host_trim_trailing_slash(canon_wd))
+        },
+        .None => .None,
+    }
+    let resolved_worktrees_dir = match config.worktrees_dir {
+        .Some(raw_wt) => {
+            if raw_wt.is_empty() || host_has_header_crlf_or_nul(raw_wt) {
+                fail ServerError.InvalidArg { detail: "invalid --worktrees-dir path" }
+            }
+            match try std.sys.Fs.lstat(raw_wt) {
+                .Ok(wt_st) => {
+                    if wt_st.kind != .Dir {
+                        fail ServerError.InvalidArg { detail: "--worktrees-dir exists and is not a directory: $raw_wt" }
+                    }
+                },
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+                .Err(err) => fail io_err("host.worktrees_dir", err),
+            }
+            std.path.normalize(raw_wt)
+        },
+        .None => std.path.join(config.data_dir, "worktrees"),
+    }
+
+    // Capture supervisor env ONCE at startup and build sanitized child env (stripping
+    // `YUKI_SUPERVISOR` & `YUKI_SUPERVISOR_TOKEN` so child ACP/git/plugin procs never inherit them).
+    let supervisor_cfg = domain_upgrade_capture_supervisor_env()
+    let child_env_sanitized: Vec<str> = if supervisor_cfg.is_some() {
+        domain_upgrade_strip_supervisor_env(domain_upgrade_sanitized_child_env())
+    } else {
+        []
+    }
+    let resolved_checkout_dir = match config.checkout_dir {
+        .Some(raw_co) => {
+            if raw_co.is_empty() || host_has_header_crlf_or_nul(raw_co) {
+                fail ServerError.InvalidArg { detail: "invalid --checkout path" }
+            }
+            let co_st = try {
+                std.sys.Fs.stat(raw_co)?
+            } catch {
+                err => fail io_err("host.checkout_dir", err),
+            }
+            if co_st.kind != .Dir {
+                fail ServerError.InvalidArg { detail: "--checkout is not a directory: $raw_co" }
+            }
+            std.path.normalize(raw_co)
+        },
+        .None => "",
+    }
+    let running_commit: Option<str> = if !resolved_checkout_dir.is_empty() {
+        domain_upgrade_checkout_head(resolved_checkout_dir)
+    } else {
+        .None
+    }
+
+    let sqlite_ver = host_require_product_sqlite()?
+    // Load & validate migrations directory BEFORE touching data_dir or yuki.sqlite on disk!
+    let migrations = host_load_migrations(config.migrations_dir)?
+    host_ensure_private_dir(config.data_dir)?
+    let st = try {
+        std.sys.Fs.lstat(config.data_dir)?
+    } catch {
+        err => fail io_err("host.data_dir", err),
+    }
+    if st.kind != .Dir || (st.mode & 63u16) != 0 {
+        fail ServerError.InvalidArg { detail: "host data directory must be private (0700)" }
+    }
+
+    // A linked database could be opened under two independent host.lock leases.
+    let lock_path = std.path.join(config.data_dir, "host.lock")
+    let db_path = std.path.join(config.data_dir, "yuki.sqlite")
+    let paths = [lock_path.clone(), db_path.clone()]
+    for i in 0..paths.len() {
+        let path = paths[i]
+        match try std.sys.Fs.lstat(path) {
+            .Ok(info) => {
+                if info.kind != .File || info.nlink != 1 {
+                    fail ServerError.InvalidArg { detail: "expected a regular file with one link at $path" }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(err) => fail io_err("host.stat_db", err),
+        }
+    }
+    let lock = host_acquire_exclusive_lock(lock_path)?
+
+    // Resolve effective auth token after acquiring host.lock (`M-014`).
+    let (effective_auth_token, effective_token_file) = match try host_boot_resolve_auth_token(
+        config.data_dir,
+        is_loopback,
+        config.devbox,
+        config.auth_token,
+        config.token_file,
+    ) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            lock.release()
+            fail err
+        },
+    }
+
+    // Pre-validate an existing DB strictly READ-ONLY before opening RW (zero disk mutation on refusal!).
+    let db_exists = match try std.sys.Fs.exists(db_path) {
+        .Ok(v) => v,
+        .Err(err) => {
+            lock.release()
+            fail io_err("host.exists_db", err)
+        },
+    }
+    if db_exists {
+        if (try host_prevalidate_existing_db_ro(db_path, migrations)) is .Err(err) {
+            lock.release()
+            fail err
+        }
+    }
+
+    let db = match try SqliteDb.open(db_path, 5000) {
+        .Ok(d) => d,
+        .Err(err) => {
+            lock.release()
+            fail err
+        },
+    }
+
+    let mig_report = match try host_apply_migrations(db, migrations) {
+        .Ok(r) => r,
+        .Err(err) => {
+            db.close_quiet()
+            lock.release()
+            fail err
+        },
+    }
+
+    // Advance monotonic single-writer epoch (`S1`) and consolidate any legacy sidecar
+    // paired-device DBs into `yuki.sqlite` (`F5`, fail closed on corrupt legacy DB!).
+    let boot_now_ms = host_now_ms()
+    let writer_epoch = match try host_tx_advance_writer_epoch(db, boot_now_ms) {
+        .Ok(ep) => ep,
+        .Err(err) => {
+            db.close_quiet()
+            lock.release()
+            fail err
+        },
+    }
+    if (try consolidate_legacy_device_dbs(db, config.data_dir, boot_now_ms)) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
+    // Sweep any orphaned `'running'` schedule/task runs left behind by a prior SIGKILL/crash
+    // now that we exclusively own `host.lock`, so schedules/tasks never stay permanently wedged.
+    if (try host_db_sweep_orphaned_runs(db, "host_restarted", boot_now_ms)) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
+    // Reconcile any surviving remote `Delivered` dispatches (PM 208 / W13-00 §二):
+    // without a verified `session.queryDispatchV1` response, retain them as `HoldUnknown`
+    // (ZERO auto-resend, ZERO premature local failure).
+    if (try host_api_reconcile_delivered_dispatches(db, [], Map.new())) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
+    let queued_replies = match try domain_conv_restore_queue(db) {
+        .Ok(ids) => ids,
+        .Err(err) => {
+            db.close_quiet()
+            lock.release()
+            fail err
+        },
+    }
+
+    // Persist `--checkout`, startup HEAD commit, `--web-dir`, `--dev`, and supervisor state
+    // so `upgrade.check` / `upgrade.start` / `/upgrade/verification` know the running checkout.
+    if (try domain_upgrade_configure_checkout(
+        db,
+        UpgradeCheckoutConfig {
+            checkout_dir: resolved_checkout_dir.clone(),
+            running_commit: match running_commit {
+                .Some(c) => .Some(c.clone()),
+                .None => .None,
+            },
+            web_dir: match resolved_web_dir {
+                .Some(w) => .Some(w.clone()),
+                .None => .None,
+            },
+            dev_mode: config.dev_mode,
+            supervised: supervisor_cfg.is_some(),
+        },
+        boot_now_ms,
+    )) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
+    // Bind TCP ONLY AFTER lock, auth token, migration, and integrity checks all passed!
+    let listener = match try std.sys.Net.listen(
+        bind_addr,
+        std.sys.ListenOptions {},
+    ) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            db.close_quiet()
+            lock.release()
+            fail io_err("host.listen", err)
+        },
+    }
+    let bound_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            db.close_quiet()
+            lock.release()
+            fail io_err("host.local_port", err)
+        },
+    }
+    let nb_err: Option<ServerError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(io_err("host.set_nonblocking", err)),
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    if nb_err is .Some(err) {
+        host_fd_close(listener_raw)
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(err) => {
+            host_fd_close(listener_raw)
+            db.close_quiet()
+            lock.release()
+            fail io_err("host.poll_open", err)
+        },
+    }
+    if !host_watch_token(mut poll, listener_raw, HOST_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        host_fd_close(listener_raw)
+        db.close_quiet()
+        lock.release()
+        fail ServerError.Io { context: "host.poll_register", detail: "failed to watch HTTP listener" }
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
+        let sw = std.sys.Signals.open(sigs)?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            let _ = host_watch_token(mut poll, sfd.raw_fd(), HOST_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+        }
+        .Some(move sw)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let pid = std.os.current_pid()
+    if supervisor_cfg is .Some(sup) {
+        let _ = domain_upgrade_supervisor_ping(sup)
+        let _ = domain_upgrade_supervisor_hello(sup, pid.to_u64())
+    }
+    let allow_origins_copy: Vec<str> = Vec.with_capacity(config.allow_origins.len())
+    for i in 0..config.allow_origins.len() {
+        allow_origins_copy.push(config.allow_origins[i].clone())
+    }
+    let meta = HostHttpMeta {
+        pid,
+        port: bound_port,
+        is_loopback,
+        is_devbox: config.devbox,
+        bind_host,
+        display_host,
+        web_dir: resolved_web_dir,
+        worktrees_dir: resolved_worktrees_dir,
+        allow_origins: allow_origins_copy,
+        lock_path: lock_path.clone(),
+        sqlite_version: sqlite_ver,
+        schema_migrations: mig_report.total_migrations,
+        latest_migration_id: mig_report.latest_id,
+        latest_migration_sha256: mig_report.latest_checksum,
+        probe_token: std.sys.Env.var("YUKI_N7_TEST_TOKEN") ?? "",
+        auth_token: effective_auth_token,
+        token_file: effective_token_file,
+        checkout_dir: resolved_checkout_dir.clone(),
+        running_commit: match running_commit {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        ws_max_frame_bytes: config.ws_max_frame_bytes,
+        ws_max_outbox_bytes: config.ws_max_outbox_bytes,
+    }
+
+    let runtime = HostRuntimeState.new(
+        meta.auth_token.is_some(),
+        config.acp_cmd,
+        config.acp_args,
+        config.data_dir,
+        config.plugin_cmd,
+        config.plugin_args,
+    )
+    runtime.writer_epoch = writer_epoch
+    runtime.worktrees_dir = meta.worktrees_dir.clone()
+    runtime.child_env = child_env_sanitized
+    runtime.pending_replies = queued_replies
+    if (try host_api_reattach_remote_dispatches(db, mut runtime, boot_now_ms)) is .Err(err) {
+        std.sys.Stdio.eprintln("remote dispatch reattach: ${err.format()}")
+    }
+    let boot_hook_events: Vec<HostWireOutboundEvent> = []
+    let boot_hook_dirty: Vec<str> = []
+    let _ = host_boot_run_startup_hooks(db, mut runtime, boot_now_ms, mut boot_hook_events, mut boot_hook_dirty)
+    for bev in move boot_hook_events {
+        let _ = runtime.wire.event_ring.push(bev.target, bev.name, bev.data_json, bev.at_ms, true)
+    }
+    let local_ws_url = "ws://${meta.display_host}:${meta.port}/ws"
+
+    // Resolve effective relay config: CLI `--relay` wins, otherwise load persisted `relay.config` (`M-027`/`M-017`).
+    let (eff_relay_url, eff_relay_join_secret) = host_boot_resolve_relay_config(
+        db,
+        config.relay_url,
+        config.relay_join_secret,
+    )
+
+    // Optional in-process Relay & Devbox worker synchronization primitives.
+    let relay_enabled = eff_relay_url.is_some()
+    let relay_stop = std.sync.Shared.new_atomic<bool>(false)
+    let relay_snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(eff_relay_url ?? ""))
+    let devbox_stop = std.sync.Shared.new_atomic<bool>(false)
+    let relay_wake_r: i32 = -1
+    let relay_wake_w: i32 = -1
+    let relay_cfg_opt: Option<HostRelayBridgeConfig> = .None
+
+    // Pre-initialize relay-keypair.json ONCE before forking in-process relay & devbox workers
+    // so neither worker races on keypair creation (and any corrupt keypair fails closed at boot).
+    if eff_relay_url.is_some() || config.devbox {
+        if (try host_relay_load_or_create_identity(config.data_dir)) is .Err(err) {
+            std.sync.Shared.release_atomic(move relay_stop)
+            std.sync.Shared.release_mutex(move relay_snap)
+            std.sync.Shared.release_atomic(move devbox_stop)
+            match move sig_watcher_opt {
+                .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                .None => (),
+            }
+            std.sys.Poll.close(mut poll) ?? ()
+            host_fd_close(listener_raw)
+            let _ = host_api_shutdown_all(db, move runtime)
+            db.close_quiet()
+            lock.release()
+            fail err
+        }
+    }
+
+    if eff_relay_url is .Some(r_url) {
+        let (wr, ww) = try {
+            std.sys.Unix.pair_nonblocking()?
+        } catch {
+            err => {
+                std.sync.Shared.release_atomic(move relay_stop)
+                std.sync.Shared.release_mutex(move relay_snap)
+                std.sync.Shared.release_atomic(move devbox_stop)
+                match move sig_watcher_opt {
+                    .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                    .None => (),
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+                host_fd_close(listener_raw)
+                let _ = host_api_shutdown_all(db, move runtime)
+                db.close_quiet()
+                lock.release()
+                fail io_err("host.relay_wake_pair", err)
+            },
+        }
+        relay_wake_r = std.os.into_raw(move wr)
+        relay_wake_w = std.os.into_raw(move ww)
+        relay_cfg_opt = .Some(HostRelayBridgeConfig {
+            relay_url: r_url.clone(),
+            join_secret: match eff_relay_join_secret {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+            data_dir: config.data_dir.clone(),
+            host_ws_url: local_ws_url.clone(),
+            host_auth_token: match meta.auth_token {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            },
+        })
+    }
+
+    let devbox_wake_r: i32 = -1
+    let devbox_wake_w: i32 = -1
+    let devbox_cfg_opt: Option<HostDevboxConfig> = .None
+
+    if config.devbox {
+        let (dr, dw) = try {
+            std.sys.Unix.pair_nonblocking()?
+        } catch {
+            err => {
+                host_fd_close(relay_wake_r)
+                host_fd_close(relay_wake_w)
+                std.sync.Shared.release_atomic(move relay_stop)
+                std.sync.Shared.release_mutex(move relay_snap)
+                std.sync.Shared.release_atomic(move devbox_stop)
+                match move sig_watcher_opt {
+                    .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                    .None => (),
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+                host_fd_close(listener_raw)
+                let _ = host_api_shutdown_all(db, move runtime)
+                db.close_quiet()
+                lock.release()
+                fail io_err("host.devbox_wake_pair", err)
+            },
+        }
+        devbox_wake_r = std.os.into_raw(move dr)
+        devbox_wake_w = std.os.into_raw(move dw)
+        devbox_cfg_opt = .Some(HostDevboxConfig {
+            data_dir: config.data_dir.clone(),
+            host_ws_url: local_ws_url.clone(),
+            host_auth_token: match meta.auth_token {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            },
+            auth_token: match meta.auth_token {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            },
+        })
+    }
+
+    let next_schedule_poll = 0u64
+    let schedules_starting = true
+    let conns: Map<i32, HostHttpConn> = Map.new()
+    let devbox_tunnels: Vec<HostDevboxTunnel> = []
+    let next_conn_id: u64 = 1
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stopping = false
+    let http_timeout_ns = config.http_timeout_ms * 1_000_000u64
+    let ws_timeout_ns = config.ws_idle_timeout_ms * 1_000_000u64
+    let ws_handshake_timeout_ns = config.ws_handshake_timeout_ms * 1_000_000u64
+    let has_pending_ordered = false
+    let timers = HostBootTimers.new(std.sys.Clock.now())
+    domain_plugins_restore(db, mut runtime, boot_now_ms)
+    let rf_boot_err: Option<ServerError> = .None
+
+    scope {
+        let relay_wr_fd = relay_wake_r
+        let relay_task = fork {
+            if relay_cfg_opt is .Some(rcfg) {
+                match try host_relay_run_bridge(
+                    rcfg,
+                    move .Some(relay_stop.share()),
+                    .Some(relay_wr_fd),
+                    move .Some(relay_snap.share()),
+                ) {
+                    .Ok(code) => code,
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("yuki-server host relay worker: ${err.format()}")
+                        1u8
+                    },
+                }
+            } else {
+                0u8
+            }
+        }
+
+        let devbox_dr_fd = devbox_wake_r
+        let devbox_task = fork {
+            if devbox_cfg_opt is .Some(dcfg) {
+                match try host_devbox_serve(dcfg, move .Some(devbox_stop.share()), .Some(devbox_dr_fd)) {
+                    .Ok(code) => code,
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("yuki-server host devbox worker: ${err.format()}")
+                        1u8
+                    },
+                }
+            } else {
+                0u8
+            }
+        }
+
+        // Wait briefly for in-process devbox socket creation before publishing `--ready-file`.
+        if config.devbox {
+            let sock_path = std.path.join(config.data_dir, "host.sock")
+            let sock_deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while std.sys.Clock.now() < sock_deadline {
+                let exists = match try std.sys.Fs.lstat(sock_path) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if exists {
+                    break
+                }
+                std.tasks.sleep(std.time.millis(10)) ?? ()
+            }
+        }
+
+        if config.ready_file is .Some(rf) {
+            rf_boot_err = try {
+                host_write_ready_file(rf, meta, config.data_dir)?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if rf_boot_err.is_some() {
+                stopping = true
+            }
+        }
+
+        if !stopping {
+            if supervisor_cfg is .Some(sup) {
+                let _ = domain_upgrade_supervisor_ready(sup, running_commit, meta.port)
+            }
+            host_stdio_write_line(
+                "yuki-server host listening on http://${meta.display_host}:${meta.port} (bind=${meta.bind_host} ws=/ws web=${meta.web_dir.is_some()} auth=${meta.auth_token.is_some()} relay=$relay_enabled devbox=${config.devbox} pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
+            )
+            if !config.devbox {
+                let banner_lines = host_format_startup_banner(meta, config.data_dir, host_collect_lan_ipv4s())
+                for bi in 0..banner_lines.len() {
+                    host_stdio_write_line(banner_lines[bi])
+                }
+            }
+        }
+
+        let last_relay_connected = false
+        let last_relay_legs = 0u64
+        let last_relay_epoch = 0i64
+
+        loop {
+            if stopping {
+                break
+            }
+            let poll_wait_ns: u64 = if has_pending_ordered
+                || !devbox_tunnels.is_empty()
+                || runtime.has_active_sessions()
+                || !runtime.subs.ssh_connects.is_empty()
+            {
+                10_000_000u64
+            } else {
+                100_000_000u64
+            }
+            if runtime.wire.next_paced_wait_ns(std.sys.Clock.now()) is .Some(pw) {
+                if pw < poll_wait_ns { poll_wait_ns = pw }
+            }
+            let waited = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
+                true
+            } catch {
+                err => err.is_interrupted(),
+            }
+            if !waited {
+                break
+            }
+            let now_ns = std.sys.Clock.now()
+            let tick_wall_ms = host_now_ms()
+            let pending_events: Vec<HostWireOutboundEvent> = []
+            let pending_dirty: Vec<str> = []
+
+            if relay_enabled {
+                let live_copy = relay_snap.with_mutex({ s =>
+                    RelayLiveSnapshot {
+                        connected: s.connected,
+                        relay_url: s.relay_url.clone(),
+                        relay_host_id: s.relay_host_id.clone(),
+                        host_x25519_pub_b64: s.host_x25519_pub_b64.clone(),
+                        host_ed25519_pub_b64: s.host_ed25519_pub_b64.clone(),
+                        relay_epoch: s.relay_epoch,
+                        generation: s.generation,
+                        reconnect_count: s.reconnect_count,
+                        active_legs: s.active_legs,
+                        active_devices: s.active_devices,
+                        connected_since_ms: s.connected_since_ms,
+                        last_close_code: s.last_close_code,
+                        updated_at_ms: s.updated_at_ms,
+                    }
+                })
+                if live_copy.connected != last_relay_connected
+                    || live_copy.active_legs != last_relay_legs
+                    || live_copy.relay_epoch != last_relay_epoch
+                {
+                    last_relay_connected = live_copy.connected
+                    last_relay_legs = live_copy.active_legs
+                    last_relay_epoch = live_copy.relay_epoch
+                    pending_dirty.push("relay")
+                }
+                runtime.relay_live = .Some(live_copy)
+            }
+
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == HOST_TOKEN_SIGNAL {
+                    if sig_watcher_opt is .Some(sw) {
+                        loop {
+                            let got = try {
+                                std.sys.Signals.try_recv(sw)?
+                            } catch {
+                                std.sys.IoError { .. } => .None,
+                            }
+                            match got {
+                                .None => break,
+                                .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
+                                    stopping = true
+                                    break
+                                },
+                                .Some(_) => continue,
+                            }
+                        }
+                    }
+                } else if ev.token.raw == HOST_TOKEN_LISTENER {
+                    loop {
+                        if stopping {
+                            break
+                        }
+                        let l = std.os.from_raw(listener_raw)
+                        let accepted: Option<std.os.Fd> = try {
+                            .Some(std.sys.Net.accept_nonblocking(l)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let _ = std.os.into_raw(move l)
+                        match accepted {
+                            .None => break,
+                            .Some(client_fd) => {
+                                if conns.len() >= HOST_HTTP_MAX_CONNS {
+                                    std.sys.Net.close_quiet(move client_fd)
+                                    continue
+                                }
+                                let nb_ok = try {
+                                    std.sys.Net.set_nonblocking(client_fd, true)?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
+                                let cfd = std.os.into_raw(move client_fd)
+                                if nb_ok && host_watch_client(mut poll, cfd, false, true) {
+                                    let cid = next_conn_id
+                                    next_conn_id += 1
+                                    conns.insert(cfd, host_http_conn_new(cid, now_ns))
+                                } else {
+                                    host_fd_close(cfd)
+                                }
+                                continue
+                            },
+                        }
+                    }
+                } else {
+                    let cfd = (ev.token.raw - 1).to_i32()
+                    if host_devbox_tunnels_has_fd(devbox_tunnels, cfd) {
+                        host_devbox_tunnel_on_event(mut poll, mut devbox_tunnels, cfd, ev, now_ns)
+                    } else if conns.remove(cfd) is .Some(conn) {
+                        let keep = !ev.error || ev.readable
+                        let adopted_devbox = false
+                        let can_read = if conn.mode == .Http { !conn.handled } else { !conn.ws_closing }
+                        if keep && can_read && (ev.readable || (ev.hangup && !conn.peer_eof)) {
+                            loop {
+                                match host_fd_read(cfd, mut conn.inbox) {
+                                    .Done { n } => {
+                                        if n > 0 {
+                                            conn.last_activity_ns = now_ns
+                                        }
+                                        match host_try_handle_http(db, mut runtime, meta, cfd, now_ns, mut poll, mut devbox_tunnels, mut conn, mut pending_events, mut pending_dirty) {
+                                            .Keep => (),
+                                            .Close => {
+                                                keep = false
+                                                break
+                                            },
+                                            .AdoptedDevbox => {
+                                                adopted_devbox = true
+                                                break
+                                            },
+                                        }
+                                        if conn.mode == .Http && conn.handled {
+                                            break
+                                        }
+                                        if conn.mode == .WebSocket && conn.ws_closing {
+                                            break
+                                        }
+                                        continue
+                                    },
+                                    .WouldBlock => break,
+                                    .Eof => {
+                                        conn.peer_eof = true
+                                        break
+                                    },
+                                    .Err { .. } => {
+                                        keep = false
+                                        break
+                                    },
+                                }
+                            }
+                        }
+                        if adopted_devbox {
+                            continue
+                        }
+                        if keep && conn.outbox.len() > 0 {
+                            let before_out = conn.outbox.len()
+                            keep = host_flush_conn(db, mut runtime, now_ns, tick_wall_ms, meta.ws_max_outbox_bytes, mut poll, cfd, mut conn)
+                            if conn.outbox.len() < before_out {
+                                conn.last_activity_ns = now_ns
+                            }
+                        } else if keep && (conn.peer_eof || ev.hangup || ev.error) {
+                            keep = false
+                        } else if keep {
+                            let also_read = if conn.mode == .WebSocket { !conn.ws_closing } else { true }
+                            keep = host_watch_client(mut poll, cfd, false, also_read)
+                        }
+                        if keep {
+                            conns.insert(cfd, move conn)
+                        } else {
+                            host_close_conn(db, mut poll, mut runtime, cfd, conn.conn_id, tick_wall_ms, mut pending_events)
+                        }
+                    }
+                }
+            }
+
+            // Immediately evict any live WebSocket connections whose device was just revoked,
+            // BEFORE fanning out Wire events or state updates!
+            if !stopping {
+                host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns, tick_wall_ms, mut pending_events)
+            }
+
+            let tick_jobs = now_ns >= next_schedule_poll
+            if !stopping && tick_jobs {
+                let at = if schedules_starting { boot_now_ms } else { tick_wall_ms }
+                if (try host_api_tick_schedules(db, mut runtime, at, schedules_starting)) is .Err(err) {
+                    std.sys.Stdio.eprintln("schedule tick: ${err.format()}")
+                }
+                schedules_starting = false
+                next_schedule_poll = now_ns + 1_000_000_000u64
+            }
+
+            let scan_tasks = tick_jobs || (for ev in pending_events {
+                if ev.target == "tasks" { break true }
+            } else { false })
+            if !stopping && (pending_events.len() > 0 || pending_dirty.len() > 0) {
+                let pre_evs = std.mem.take(mut pending_events)
+                let pre_dirty = std.mem.take(mut pending_dirty)
+                host_fanout_events(db, mut poll, mut runtime, mut conns, pre_evs, pre_dirty, false, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
+            }
+            if !stopping && (scan_tasks || !runtime.pending_schedules.is_empty() || !runtime.pending_replies.is_empty() || !runtime.cancelled_turns.is_empty()) {
+                if (try host_api_dispatch_ready(db, mut runtime, tick_wall_ms, scan_tasks)) is .Err(err) {
+                    std.sys.Stdio.eprintln("dispatch: ${err.format()}")
+                }
+            }
+            // Poll all live in-process Blood ACP sessions and canonical PTY terminals.
+            if !stopping && runtime.has_active_sessions() {
+                let acp_evs = host_api_poll_live_sessions(db, mut runtime)
+                for ev in move acp_evs {
+                    pending_events.push(move ev)
+                }
+                if runtime.subs.has_active_ptys() {
+                    let term_evs = domain_terminal_poll(db, mut runtime, tick_wall_ms)
+                    for ev in move term_evs {
+                        if ev.name == "exit" && !host_vec_contains_str(pending_dirty, ev.target) {
+                            pending_dirty.push(ev.target.clone())
+                        }
+                        pending_events.push(move ev)
+                    }
+                }
+            }
+
+            if !stopping && (!runtime.subs.quota_probes.is_empty() || !runtime.subs.magpie_probes.is_empty()) {
+                dsub_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut pending_dirty)
+            }
+            if !stopping && !runtime.subs.ssh_connects.is_empty() {
+                domain_ssh_poll(db, mut runtime.subs, tick_wall_ms, mut pending_events, mut pending_dirty)
+            }
+
+            let models_ready = !stopping && !runtime.subs.model_probes.is_empty() && model_poll(mut runtime.subs)
+            let ops_changed = false
+            if !stopping {
+                let tick_rep = host_boot_timers_tick(
+                    db,
+                    mut runtime,
+                    mut timers,
+                    now_ns,
+                    tick_wall_ms,
+                    mut pending_events,
+                    mut pending_dirty,
+                )
+                ops_changed = tick_rep.ops_changed
+                if !tick_rep.browser_settled.is_empty() {
+                    host_boot_deliver_browser_settled(
+                        db,
+                        mut poll,
+                        mut runtime,
+                        mut conns,
+                        tick_rep.browser_settled,
+                        meta.ws_max_outbox_bytes,
+                        now_ns,
+                        tick_wall_ms,
+                    )
+                }
+                if tick_rep.exit_for_upgrade {
+                    stopping = true
+                }
+            }
+
+            // Pump active `/devbox/*` SSH tunnels and queued ordered WS frames.
+            if !stopping && !devbox_tunnels.is_empty() {
+                host_devbox_tunnels_pump(mut poll, mut devbox_tunnels, now_ns)
+            }
+            if !stopping && conns.len() > 0 {
+                has_pending_ordered = host_pump_ordered_ws(db, mut poll, mut runtime, meta, mut conns, now_ns, tick_wall_ms, mut pending_events, mut pending_dirty)
+            } else {
+                has_pending_ordered = false
+            }
+
+            // Fan out all outbound Wire events and reactive state updates to subscribed WebSocket connections.
+            if !stopping && (models_ready || pending_events.len() > 0 || pending_dirty.len() > 0) {
+                let fanout_wall_ms = host_now_ms()
+                host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, pending_dirty, ops_changed, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
+            }
+
+            // Flush any `FramePacer`-deferred targets whose quiet window expired (`M-011`).
+            if !stopping && conns.len() > 0 {
+                host_flush_due_paced_targets(db, mut poll, mut runtime, mut conns, meta.ws_max_outbox_bytes, std.sys.Clock.now(), tick_wall_ms)
+            }
+
+            // Evict unnegotiated WS connections past 15s (`1002 protocol_mismatch`) and idle/slowloris connections.
+            if !stopping && conns.len() > 0 {
+                let sweep_now = std.sys.Clock.now()
+                host_sweep_conns(db, mut poll, mut runtime, mut conns, http_timeout_ns, ws_timeout_ns, ws_handshake_timeout_ns, meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
+            }
+            continue
+        }
+
+        // Signal and join in-process Relay & Devbox worker tasks cleanly before closing DB/lock!
+        host_devbox_tunnels_shutdown(mut poll, move devbox_tunnels)
+        relay_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+        host_signal_wake_fd(relay_wake_w)
+        devbox_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+        host_signal_wake_fd(devbox_wake_w)
+
+        let fds = conns.keys()
+        for i in 0..fds.len() {
+            let fd = fds[i]
+            if conns.remove(fd) is .Some(c) {
+                if c.mode == .WebSocket && !c.ws_closing {
+                    host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
+                    let _ = host_fd_write(fd, c.outbox, 0u64)
+                }
+            }
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            host_fd_close(fd)
+        }
+
+        let _ = std.tasks.Task.join_ok(move relay_task)
+        let _ = std.tasks.Task.join_ok(move devbox_task)
+    }
+
+    host_fd_close(relay_wake_r)
+    host_fd_close(relay_wake_w)
+    host_fd_close(devbox_wake_r)
+    host_fd_close(devbox_wake_w)
+    std.sync.Shared.release_atomic(move relay_stop)
+    std.sync.Shared.release_mutex(move relay_snap)
+    std.sync.Shared.release_atomic(move devbox_stop)
+
+    let shutdown_now_ms = host_now_ms()
+    host_boot_graceful_shutdown(db, mut runtime, move timers, shutdown_now_ms)
+
+    let commit_err = host_api_shutdown_all(db, move runtime)
+
+    // Settle any in-flight schedule/task runs whose ACP children were just reaped on shutdown.
+    let stop_now_ms = host_now_ms()
+    if (try host_db_sweep_orphaned_runs(db, "host_shutdown", stop_now_ms)) is .Err(err) {
+        if commit_err.is_none() { commit_err = .Some(err) }
+    }
+    if commit_err.is_none() && (try host_tx_mark_clean_handoff(db, writer_epoch, stop_now_ms)) is .Err(err) {
+        commit_err = .Some(err)
+    }
+
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    host_fd_close(listener_raw)
+
+    let ck_err: Option<ServerError> = try {
+        host_checkpoint_wal(db)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let close_err: Option<ServerError> = try {
+        db.close()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    lock.release()
+
+    if rf_boot_err is .Some(err) { fail err }
+    if commit_err is .Some(err) { fail err }
+    if ck_err is .Some(err) {
+        fail err
+    }
+    if close_err is .Some(err) {
+        fail err
+    }
+    0u8
+}
+
+/// CLI entrypoint for `yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>] [--auth-token <tok>] [--relay <url>] [--relay-join-secret <secret>] [--devbox] [--acp-cmd <prog> --acp-arg <arg>...] [--plugin-cmd <prog> --plugin-arg <arg>...]`.
+pub fn host_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    PtyFfi,
+    TlsFfi,
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let data_dir = ""
+    let migrations_dir = ""
+    let port: u16 = 0u16
+    let has_port = false
+    let host_addr = "127.0.0.1"
+    let web_dir: Option<str> = .None
+    let token_file: Option<str> = .None
+    let allow_origins: Vec<str> = []
+    let worktrees_dir: Option<str> = .None
+    let ready_file: Option<str> = .None
+    let http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
+    let ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
+    let ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+    let ws_max_outbox_bytes: u64 = WIRE_OUTBOX_HARD_CAP_BYTES
+    let auth_token: Option<str> = .None
+    let acp_cmd: Option<str> = .None
+    let acp_args: Vec<str> = []
+    let plugin_cmd: Option<str> = .None
+    let plugin_args: Vec<str> = []
+    let relay_url: Option<str> = .None
+    let relay_join_secret: Option<str> = .None
+    let devbox = false
+    let checkout_dir: Option<str> = .None
+    let dev_mode = false
+
+    let parse_err: Option<ServerError> = try {
+        let idx: u64 = 1
+        while idx < args.len() {
+            let a = args[idx]
+            if a == "--data-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--data-dir requires a path" }
+                }
+                data_dir = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--migrations-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--migrations-dir requires a path" }
+                }
+                migrations_dir = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--host" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--host requires an address" }
+                }
+                let raw_h = args[idx + 1].trim()
+                if raw_h.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--host must be non-empty" }
+                }
+                host_addr = raw_h
+                idx += 2
+            } else if a == "--web-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--web-dir requires a directory path" }
+                }
+                let raw_w = args[idx + 1].clone()
+                if raw_w.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--web-dir must be non-empty" }
+                }
+                web_dir = .Some(raw_w)
+                idx += 2
+            } else if a == "--token-file" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--token-file requires a file path" }
+                }
+                let raw_tf = args[idx + 1].clone()
+                if raw_tf.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--token-file must be non-empty" }
+                }
+                token_file = .Some(raw_tf)
+                idx += 2
+            } else if a == "--allow-origin" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--allow-origin requires an origin URL" }
+                }
+                let raw_ao = args[idx + 1].trim()
+                if raw_ao.is_empty() || host_has_header_crlf_or_nul(raw_ao) {
+                    fail ServerError.InvalidArg { detail: "--allow-origin must be a valid non-empty origin" }
+                }
+                allow_origins.push(raw_ao)
+                idx += 2
+            } else if a == "--worktrees-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--worktrees-dir requires a directory path" }
+                }
+                let raw_wt = args[idx + 1].clone()
+                if raw_wt.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--worktrees-dir must be non-empty" }
+                }
+                worktrees_dir = .Some(raw_wt)
+                idx += 2
+            } else if a == "--port" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--port requires a port number (0..65535)" }
+                }
+                let raw_port = args[idx + 1]
+                let n = try {
+                    std.num.parse_u64(raw_port)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --port '$raw_port'",
+                    },
+                }
+                if n > 65535u64 {
+                    fail ServerError.InvalidArg { detail: "--port out of range: $raw_port" }
+                }
+                port = n.to_u16()
+                has_port = true
+                idx += 2
+            } else if a == "--ready-file" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ready-file requires a path" }
+                }
+                ready_file = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--http-timeout-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--http-timeout-ms requires milliseconds" }
+                }
+                let raw_t = args[idx + 1]
+                let ms = try {
+                    std.num.parse_u64(raw_t)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --http-timeout-ms '$raw_t'",
+                    },
+                }
+                if ms == 0 || ms > HOST_HTTP_MAX_TIMEOUT_MS {
+                    fail ServerError.InvalidArg { detail: "--http-timeout-ms must be in 1..=$HOST_HTTP_MAX_TIMEOUT_MS" }
+                }
+                http_timeout_ms = ms
+                idx += 2
+            } else if a == "--ws-idle-timeout-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ws-idle-timeout-ms requires milliseconds" }
+                }
+                let raw_t = args[idx + 1]
+                let ms = try {
+                    std.num.parse_u64(raw_t)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --ws-idle-timeout-ms '$raw_t'",
+                    },
+                }
+                if ms == 0 || ms > HOST_WS_MAX_IDLE_TIMEOUT_MS {
+                    fail ServerError.InvalidArg { detail: "--ws-idle-timeout-ms must be in 1..=$HOST_WS_MAX_IDLE_TIMEOUT_MS" }
+                }
+                ws_idle_timeout_ms = ms
+                idx += 2
+            } else if a == "--ws-max-frame-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ws-max-frame-bytes requires byte count" }
+                }
+                let raw_b = args[idx + 1]
+                let cap = try {
+                    std.num.parse_u64(raw_b)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --ws-max-frame-bytes '$raw_b'",
+                    },
+                }
+                if cap < 64 {
+                    fail ServerError.InvalidArg { detail: "--ws-max-frame-bytes must be >= 64" }
+                }
+                ws_max_frame_bytes = cap
+                idx += 2
+            } else if a == "--ws-max-outbox-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ws-max-outbox-bytes requires byte count" }
+                }
+                let raw_o = args[idx + 1]
+                let ocap = try {
+                    std.num.parse_u64(raw_o)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --ws-max-outbox-bytes '$raw_o'",
+                    },
+                }
+                if ocap < 128 {
+                    fail ServerError.InvalidArg { detail: "--ws-max-outbox-bytes must be >= 128" }
+                }
+                ws_max_outbox_bytes = ocap
+                idx += 2
+            } else if a == "--auth-token" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--auth-token requires a token" }
+                }
+                let tok = args[idx + 1].clone()
+                if tok.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--auth-token must be non-empty" }
+                }
+                auth_token = .Some(tok)
+                idx += 2
+            } else if a == "--acp-cmd" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--acp-cmd requires a program path" }
+                }
+                acp_cmd = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--acp-arg" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--acp-arg requires a value" }
+                }
+                acp_args.push(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--plugin-cmd" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--plugin-cmd requires a program path" }
+                }
+                plugin_cmd = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--plugin-arg" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--plugin-arg requires a value" }
+                }
+                plugin_args.push(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--relay" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--relay requires a WebSocket URL" }
+                }
+                let raw_r = args[idx + 1].trim()
+                if raw_r.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--relay must be non-empty" }
+                }
+                relay_url = .Some(raw_r)
+                idx += 2
+            } else if a == "--relay-join-secret" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--relay-join-secret requires a value" }
+                }
+                let raw_s = args[idx + 1].clone()
+                if raw_s.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--relay-join-secret must be non-empty" }
+                }
+                relay_join_secret = .Some(raw_s)
+                idx += 2
+            } else if a == "--devbox" {
+                devbox = true
+                idx += 1
+            } else if a == "--checkout" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--checkout requires a directory path" }
+                }
+                let raw_co = args[idx + 1].clone()
+                if raw_co.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--checkout must be non-empty" }
+                }
+                checkout_dir = .Some(raw_co)
+                idx += 2
+            } else if a == "--dev" {
+                dev_mode = true
+                idx += 1
+            } else {
+                fail ServerError.InvalidArg { detail: "unknown host argument '$a'" }
+            }
+        }
+        if data_dir.is_empty() {
+            fail ServerError.InvalidArg { detail: "requires --data-dir <dir>" }
+        }
+        if !has_port {
+            fail ServerError.InvalidArg { detail: "requires --port <0|port>" }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if parse_err is .Some(err) {
+        std.sys.Stdio.eprintln("yuki-server host: ${err.format()}")
+        return 2u8
+    }
+
+    let cfg = HostBootConfig {
+        data_dir,
+        migrations_dir,
+        port,
+        ready_file,
+        host: host_addr,
+        web_dir,
+        token_file,
+        allow_origins,
+        worktrees_dir,
+        http_timeout_ms,
+        ws_idle_timeout_ms,
+        ws_max_frame_bytes,
+        ws_max_outbox_bytes,
+        auth_token,
+        acp_cmd,
+        acp_args,
+        plugin_cmd,
+        plugin_args,
+        relay_url,
+        relay_join_secret,
+        devbox,
+        checkout_dir,
+        dev_mode,
+    }
+    try {
+        host_boot_server(cfg)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server host: ${err.format()}")
+            1u8
+        },
+    }
+}
+
+/// CLI entrypoint for `yuki-server db-check --db <path> --migrations-dir <dir> [--snapshot <path>] [--write-snapshot <path>]`.
+pub fn host_db_check_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let db_path = ""
+    let migrations_dir = ""
+    let snapshot_path: Option<str> = .None
+    let write_snapshot_path: Option<str> = .None
+
+    let parse_err: Option<ServerError> = try {
+        let idx: u64 = 1
+        while idx < args.len() {
+            let a = args[idx]
+            if a == "--db" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--db requires a path" }
+                }
+                db_path = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--migrations-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--migrations-dir requires a path" }
+                }
+                migrations_dir = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--snapshot" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--snapshot requires a path" }
+                }
+                snapshot_path = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--write-snapshot" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--write-snapshot requires a path" }
+                }
+                write_snapshot_path = .Some(args[idx + 1].clone())
+                idx += 2
+            } else {
+                fail ServerError.InvalidArg { detail: "unknown db-check argument '$a'" }
+            }
+        }
+        if db_path.is_empty() {
+            fail ServerError.InvalidArg { detail: "requires --db <path>" }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if parse_err is .Some(err) {
+        std.sys.Stdio.eprintln("yuki-server db-check: ${err.format()}")
+        return 2u8
+    }
+
+    let report = match try host_verify_downgrade_compatibility(db_path, migrations_dir, snapshot_path) {
+        .Ok(r) => r,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("yuki-server db-check: ${err.format()}")
+            return 1u8
+        },
+    }
+
+    if report.ok && write_snapshot_path is .Some(out_path) {
+        if (try host_write_snapshot_file(out_path, report.snapshot)) is .Err(err) {
+            std.sys.Stdio.eprintln("yuki-server db-check: ${err.format()}")
+            return 1u8
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ok", report.ok)
+    w.field_bool("downgradeSafe", report.downgrade_safe)
+    w.field_bool("integrityOk", report.integrity_ok)
+    w.field_bool("foreignKeysOk", report.foreign_keys_ok)
+    w.field_bool("migrationsValid", report.migrations_valid)
+    w.field_bool("snapshotMatched", report.snapshot_matched)
+    w.field_u64("migrations", report.snapshot.migration_count)
+    w.field_str("latestMigrationId", report.snapshot.latest_migration_id)
+    w.field_str("latestMigrationSha256", report.snapshot.latest_migration_checksum)
+    w.field_str("migrationsDigest", report.snapshot.migrations_digest)
+    w.field_str("schemaDigest", report.snapshot.schema_digest)
+    w.field_u64("definitionCount", report.snapshot.definition_count)
+    w.field_str("reason", report.reason)
+    w.end_object()
+    host_stdio_write_line(w.finish())
+
+    if report.ok {
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("yuki-server db-check: ${report.reason}")
+        1u8
+    }
+}

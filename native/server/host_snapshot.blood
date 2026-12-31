@@ -1,0 +1,38 @@
+namespace yuki_server
+
+/// Projects any canonical static or dynamic state target via `host_registry_project_state`.
+/// The same projection supplies `hello`, first `subscribe`, and reactive patches.
+pub fn host_api_target_snapshot(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    host_registry_project_state(db, rt, target, compact, now_ms)
+}
+
+/// Builds eager `hello.state` snapshots filtered by `?defer=` and `caller` scopes.
+pub fn host_eager_snapshots(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    caller: CallerContext,
+    deferred: Vec<str>,
+    now_ms: i64,
+) -> Vec<(str, WireTargetSnapshot)> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    host_registry_eager_snapshots(db, rt, caller, deferred, now_ms)
+}

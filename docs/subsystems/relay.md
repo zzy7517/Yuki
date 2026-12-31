@@ -8,6 +8,8 @@
 
 Node 和 Workers 中继用同一 Blood 模块判断邀请是否过期、已耗尽或仍在冷却期。[账本](../../packages/relay-core/src/ledger.ts)只在允许使用时扣减次数，过期时删除记录。注册密钥不会进入二维码。
 
+独立 Blood Host、Relay 和 Devbox 在同一数据目录复用[设备库](../../native/server/device_store.blood)。独立桥接服务先启动也要执行正式迁移。`pairing.*` 在主库中原子兑换邀请、登记设备及权限，重启后保留剩余次数。旧库归档包含已提交的 WAL；迁移失败保留源库。见[启动顺序与重启测试](../../apps/host/test/blood-n7-relay-devbox.test.ts)。
+
 ## 一次连接
 
 1. 主机向 /v1/host/control 发起 WebSocket 请求。[控制握手](../../packages/relay-core/src/control.ts)校验注册密钥、从公钥推导的主机 ID 和签名挑战。Worker 要求查询参数 hostId，Node 同时兼容省略该参数的旧主机。提供的 ID 必须与认证结果一致。
@@ -36,3 +38,13 @@ wrangler dev --local --ip 127.0.0.1 --port 8787 --var JOIN_SECRET:lan-secret
 ```
 
 另开终端在仓库根目录运行 `YUKI_TEST_WORKER_PORT=8787 pnpm exec vitest run apps/relay/test/relay.test.ts -t 'Workerd relay'`。测试复用 Node 握手、加密数据和撤销用例，仅连接 127.0.0.1。没有设置测试端口时，常规套件不会启动 Worker。
+
+### 原生中继的在线判定
+
+[Blood 配对引擎](../../native/server/relay_pairing.blood)将主机身份和代次持久化，在线记录只在当前 SQLite 连接内有效。新连接接管必须提高代次。只有在线且处于当前代次的连接可以签发或兑换邀请、授权、验证或撤销设备。迟到的断开通知不会清掉新连接。重开数据库后须重新注册。见[双连接测试](../../native/server/surface_tests.blood)。本约定只覆盖原生引擎，现行 Node 和 Cloudflare 中继的部署方式不变。
+
+### 独立 Blood Host 的 Devbox 配对
+
+[设置页请求](../../native/server/domain_relay_devbox.blood)通过已连接的 SSH 目标，以严格主机密钥检查执行远端 `curl`，访问独立 Host 的 [Unix 套接字](../../native/server/host_devbox.blood)。桌面连接用 `/pair`，手机扫码用 `/phone`。手机邀请由已连接中继的 Devbox 签发。更换 SSH 目标后须重新打开配对页。
+
+启用中继时写入的 `devbox.autosetup.*` 是启动计划。远端仍需启动独立 Host，并具备支持 Unix 套接字的 `curl`。计划本身不会发放配对凭据。[离线测试](../../apps/host/test/blood-w13-08-devbox-relay.test.ts)用本地脚本替代 SSH 传输，验证设置页返回的码能在本地 Relay 兑换。

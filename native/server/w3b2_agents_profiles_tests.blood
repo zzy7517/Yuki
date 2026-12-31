@@ -1,0 +1,1088 @@
+namespace yuki_server
+
+// ============================================================================
+// Mega-Wave Track 3 (`w3b-2-agents-prof`) Revert-Fails Unit Test Suite
+//
+// Covers all 5 Gap IDs end-to-end with zero `~/.yuki` or `~/.ssh` touches:
+//   - M-038: Agents remote forwarding (`da_check_machine_online`, remote agent
+//            home creation via `places.serve`, forwarding `agents.{runtimes,
+//            library,runtimeAccount,runtimeAdmin}` over `host_ssh_client.blood`)
+//   - M-039: Interactive PTY/CLI `agents.runtimeAdmin` (`login`/`poll`/`answer`/
+//            `cancel`/`logout`/`providers`/`install`), real CLI `runtimeAccount`
+//            probing respecting `profileId`, and post-auth `releaseProfile` +
+//            `subscription_machine_cache` invalidation + `"subscription"` event
+//   - M-040: `agents.delete` (`leader.globalChat` -> `conversation.steward_id`,
+//            UUID-primary `machine.kind = 'ssh'` fix, auto-pause idle schedules,
+//            skills cleanup) & `agents.{create,update,runtimes}` parity (reject
+//            `persona`/`plugins`/uninstalled runtimes, clear `thinking_level` on
+//            runtime switch, `waiting_for_input` > `working`, `acp.<slug>` filter,
+//            `DA_MAX_AVATAR_SEEDS = 8`)
+//   - M-041: Runtime Profiles remote forwarding (`create`/`update`/`delete` +
+//            7 management ops), `sharedHostAssets` materialization & reconciliation
+//            (allowlist, local-edit preservation, toggle removal), delete guards
+//            (`leader.globalChat`, `naming`/`memory`, unbound `agent_id IS NULL`
+//            remote schedule guard, login ticket cancellation, per-runtime logout)
+//   - M-042: `machines.resources` stateful CPU delta baseline, real disk, non-
+//            discarded `proc_table` process-tree attribution, remote SSH
+//            forwarding + enrichment, and SSH `MachineView` metadata projection
+// ============================================================================
+
+priv fn w3b2_open_migrated_db(dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(dir, "yuki.sqlite"), 5000)?
+    match try host_apply_migrations(db, host_embedded_migrations()) {
+        .Ok(_) => move db,
+        .Err(err) => {
+            db.close_quiet()
+            fail err
+        },
+    }
+}
+
+priv fn w3b2_write_exec(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let p = std.path.join(dir, name)
+    let b = host_str_bytes(body)
+    try {
+        std.sys.Fs.write_atomic(p, b.view_of())?
+    } catch {
+        err => fail ServerError.Io { context: "w3b2_write_exec", detail: err.kind.message() },
+    }
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "755")
+    std.sys.arg(mut cmd, p)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => fail ServerError.Process { detail: err.kind.message() },
+    }
+    try { let _ = child.wait()? } catch { err => fail ServerError.Process { detail: err.kind.message() } }
+    p
+}
+
+/// Builds a mock `ssh` executable speaking the exact Yuki remote-daemon v1 framed protocol
+/// over stdin/stdout, recording every RPC call into `<log_file>` for strict assertions.
+priv fn w3b2_make_mock_ssh(
+    bin_dir: str,
+    remote_home: str,
+    log_file: str,
+    caps_py_list: str,
+    guard_busy: bool,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let guard_flag = if guard_busy { "True" } else { "False" }
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import json, struct, sys\n")
+    b.push_str("REMOTE_HOME = ${std.json.encode<str>(remote_home)}\n")
+    b.push_str("LOG_FILE = ${std.json.encode<str>(log_file)}\n")
+    b.push_str("CAPS = $caps_py_list\n")
+    b.push_str("GUARD_BUSY = $guard_flag\n")
+    b.push_str("SHA = 'b' * 64\n")
+    b.push_str("sys.stdout.buffer.write(b'YUKI-REMOTE v1 READY\\n')\n")
+    b.push_str("sys.stdout.buffer.flush()\n")
+    b.push_str("fid = 1\n")
+    b.push_str("def send_frame(kind, payload_bytes, ack=0):\n")
+    b.push_str("    global fid\n")
+    b.push_str("    hdr = struct.pack('>BIII', kind, fid, ack, len(payload_bytes))\n")
+    b.push_str("    fid += 1\n")
+    b.push_str("    sys.stdout.buffer.write(hdr + payload_bytes)\n")
+    b.push_str("    sys.stdout.buffer.flush()\n")
+    b.push_str("def send_json(obj):\n")
+    b.push_str("    send_frame(1, json.dumps(obj, separators=(',', ':')).encode('utf-8'))\n")
+    b.push_str("def read_exact(n):\n")
+    b.push_str("    buf = bytearray()\n")
+    b.push_str("    while len(buf) < n:\n")
+    b.push_str("        chunk = sys.stdin.buffer.read(n - len(buf))\n")
+    b.push_str("        if not chunk: return None\n")
+    b.push_str("        buf.extend(chunk)\n")
+    b.push_str("    return bytes(buf)\n")
+    b.push_str("while True:\n")
+    b.push_str("    hdr = read_exact(13)\n")
+    b.push_str("    if hdr is None: break\n")
+    b.push_str("    kind, in_id, in_ack, length = struct.unpack('>BIII', hdr)\n")
+    b.push_str("    body = read_exact(length) if length > 0 else b''\n")
+    b.push_str("    if body is None: break\n")
+    b.push_str("    if kind == 9:\n")
+    b.push_str("        send_frame(9, b'', in_ack)\n")
+    b.push_str("        continue\n")
+    b.push_str("    msg = json.loads(body.decode('utf-8'))\n")
+    b.push_str("    mid = msg.get('id')\n")
+    b.push_str("    method = msg.get('method', '')\n")
+    b.push_str("    params = msg.get('params', {})\n")
+    b.push_str("    with open(LOG_FILE, 'a', encoding='utf-8') as lf:\n")
+    b.push_str("        lf.write(json.dumps({'method': method, 'params': params}) + '\\n')\n")
+    b.push_str("    if mid is None: continue\n")
+    b.push_str("    if method == 'hello':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'0.9.0','node':'blood-0.0.25',\n")
+    b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':9001,'connGen':3,\n")
+    b.push_str("            'home':REMOTE_HOME,'runtimes':['claude','codex'],'capabilities':CAPS\n")
+    b.push_str("        }})\n")
+    b.push_str("    elif method == 'places.serve':\n")
+    b.push_str("        cid = params.get('callId')\n")
+    b.push_str("        op = params.get('op')\n")
+    b.push_str("        if not isinstance(cid, str) or not cid or not isinstance(op, dict) or op.get('op') != 'mkdir':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: places.serve requires {callId, op}'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        parent = op.get('parent', '')\n")
+    b.push_str("        name = op.get('name', '')\n")
+    b.push_str("        full = parent.rstrip('/') + '/' + name\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':full,'display':full}}})\n")
+    b.push_str("    elif method == 'runtime.inventory':\n")
+    b.push_str("        rt_id = params.get('runtimeId')\n")
+    b.push_str("        if not isinstance(rt_id, str) or not rt_id:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: runtime.inventory requires runtimeId'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'id':rt_id,'label':'Remote '+rt_id,'status':'available','version':'2.3.4','canLead':True,'models':[]}})\n")
+    b.push_str("    elif method == 'runtime.library':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'sequence':9,'remoteMachine':params.get('machineId'),'action':params.get('action'),'sections':{'list':[{'id':'rem-1','name':'remote-mcp'}]}}})\n")
+    b.push_str("    elif method == 'runtime.admin':\n")
+    b.push_str("        req = params.get('request', {})\n")
+    b.push_str("        act = req.get('action', '')\n")
+    b.push_str("        prof = params.get('profile')\n")
+    b.push_str("        if prof is not None and (not isinstance(prof, dict) or not isinstance(prof.get('id'), str) or not isinstance(prof.get('sharedHostAssets'), bool)):\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: invalid profile object'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        if act == 'account':\n")
+    b.push_str("            em = ('profile-' + prof['id'] + '@devbox.test') if prof else 'remote@devbox.test'\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'account','account':{'auth':{'kind':'logged_in','email':em,'plan':'max'},'usage':{'kind':'unsupported','reason':'remote'}}}})\n")
+    b.push_str("        elif act == 'logout':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'done','status':'logged_out'}})\n")
+    b.push_str("        elif act == 'install':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'done','status':'installed'}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'done','status':'logged_in'}})\n")
+    b.push_str("    elif method == 'runtime.profilePrepare':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'profileId':params.get('profileId'),'sharedHostAssets':params.get('sharedHostAssets', False)}})\n")
+    b.push_str("    elif method == 'runtime.profileRemove':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'removed':True,'credentialsCleared':True,'cleanupStatus':'cleared'}})\n")
+    b.push_str("    elif method == 'runtime.authStatus':\n")
+    b.push_str("        if 'profileId' in params or 'profile' in params:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: runtime.authStatus has no profile parameter'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'logged_in','email':'ssh-user@devbox.test'}})\n")
+    b.push_str("    elif method == 'runtime.accountUsage':\n")
+    b.push_str("        if 'profileId' in params:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: runtime.accountUsage expects profile object, not flat profileId'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        prof = params.get('profile')\n")
+    b.push_str("        if prof is not None and (not isinstance(prof, dict) or not isinstance(prof.get('id'), str) or not isinstance(prof.get('sharedHostAssets'), bool)):\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: invalid profile object'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        em = ('quota-' + prof['id'] + '@devbox.test') if prof else 'ssh-user@devbox.test'\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'available','plan':'pro','email':em,'pools':[{'id':'rem-5h','usedPercent':33}]}})\n")
+    b.push_str("    elif method == 'schedules.guard':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'allowed':(not GUARD_BUSY),'busy':GUARD_BUSY}})\n")
+    b.push_str("    elif method == 'schedules.sync':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True}})\n")
+    b.push_str("    elif method == 'machine.resources':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'sampledAt':1767000555000,'platform':'linux',\n")
+    b.push_str("            'machine':{'sampledAt':1767000555000,'cpu':{'logicalCores':8,'usedCores':1.5,'percent':19},'memory':{'usedBytes':4000000000,'totalBytes':16000000000,'availableBytes':12000000000,'usedPercent':25,'pressure':'normal'},'disk':{'freeBytes':50000000000,'totalBytes':100000000000,'usedPercent':50}},\n")
+    b.push_str("            'sessions':[{'sessionId':'sess-rem-1','hostId':'sess-rem-1','runtimeId':'claude','cwd':'/srv/app','running':True,'startedAt':1767000000000,'memoryBytes':134217728,'cpuCores':0.42,'processCount':3,'memoryKind':'rss-sum','quality':'estimated-tree'}],\n")
+    b.push_str("            'sessionsTruncated':False,'totalLiveSessions':1,'warnings':[]\n")
+    b.push_str("        }})\n")
+    b.push_str("    else:\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True}})\n")
+    w3b2_write_exec(bin_dir, "ssh", b.into_str_lossy())?
+}
+
+priv fn w3b2_seed_connected_ssh_machine(
+    db: SqliteDb,
+    machine_id: str,
+    host_id: str,
+    remote_home: str,
+    remote_meta_json: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+             VALUES ('$machine_id', 'ssh', 'DevBox-SSH', 'online', 'fp-$machine_id', '$remote_home', 'linux', $now_ms, $now_ms);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+             VALUES ('$host_id', '$machine_id', 'DevBox', 'devbox.test', 22, 'dev', 'manual', $now_ms, $now_ms);
+             INSERT INTO ssh_connection (host_id, status, attempts, at, kept, remote_version, remote_platform, remote_arch, remote_libc)
+             VALUES ('$host_id', 'connected', 0, $now_ms, 1, '0.9.0', 'linux', 'x64', 'glibc');",
+        )?
+        let ins = db.prepare(
+            "INSERT INTO ssh_host_runtime (host_id, conn_gen, remote_meta_json, updated_at)
+             VALUES (?1, 3, ?2, ?3);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, host_id)?
+        ins.bind_text(2, remote_meta_json)?
+        ins.bind_i64(3, now_ms)?
+        let _ = ins.step()?
+    }?
+}
+
+// ============================================================================
+// Test 1: M-038 Agents Remote Machine Forwarding
+// ============================================================================
+
+test "M-038: agents remote forwarding (create home, runtimes, library, runtimeAccount, runtimeAdmin)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-m038")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_000_000_000i64)
+        let now = 1_767_000_000_000i64
+
+        let bin_dir = std.path.join(tmp.path(), "mock-bin")
+        std.sys.Fs.create_dir_mode(bin_dir, HOST_DIR_MODE)?
+        let log_file = std.path.join(tmp.path(), "rpc.log")
+        let remote_home = "/home/devbox-user"
+        let _ = w3b2_make_mock_ssh(
+            bin_dir,
+            remote_home,
+            log_file,
+            "['hello','places.serve','runtime.inventory','runtime.library','runtime.admin','runtime.profilePrepare','runtime.profileRemove','schedules.guard']",
+            false,
+        )?
+        w3b2_seed_connected_ssh_machine(
+            db,
+            "mach-ssh-m038",
+            "host-m038",
+            remote_home,
+            "{\"protocol\":1,\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"runtimes\":[\"claude\",\"codex\"],\"capabilities\":[\"hello\",\"places.serve\",\"runtime.inventory\",\"runtime.library\",\"runtime.admin\",\"runtime.profilePrepare\"]}",
+            now,
+        )?
+        // Also seed an offline SSH machine to verify offline refusal.
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-ssh-off', 'ssh', 'Offline', 'offline', 1000);")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+
+            // 1. Offline SSH machine refused with `machine_offline`.
+            let .Some(off_res) = domain_agents_dispatch(
+                db, mut rt, "agents", "create",
+                "{\"name\":\"OffBot\",\"runtime\":\"claude\",\"machineId\":\"mach-ssh-off\"}",
+                caller, now,
+            ) else { assert false; return }
+            assert off_res is .Err { problem_code: .Some("machine_offline"), .. }
+
+            // 2. Online SSH machine creates remote agent home via `places.serve` without touching local disk!
+            let .Some(.Ok { result_json: cr_json, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "create",
+                "{\"name\":\"RemoteBot\",\"runtime\":\"claude\",\"machineId\":\"mach-ssh-m038\"}",
+                caller, now + 1i64,
+            ) else { assert false; return }
+            let .Some(ag_id) = da_test_extract_agent_id(cr_json) else { assert false; return }
+            assert cr_json.contains("\"machineId\":\"mach-ssh-m038\"")
+            assert cr_json.contains("\"$remote_home/.yuki-remote/agents/$ag_id\"")
+            let local_home = std.path.join(std.path.join(tmp.path(), "agents"), ag_id)
+            assert !(std.sys.Fs.exists(local_home) ?? false)
+
+            // 3. Remote runtime not offered by remote `hello.runtimes` is rejected (`unknown_runtime`)
+            //    on BOTH `agents.create` and `agents.update`!
+            let .Some(bad_rt) = domain_agents_dispatch(
+                db, mut rt, "agents", "create",
+                "{\"name\":\"BadRemoteRt\",\"runtime\":\"pi\",\"machineId\":\"mach-ssh-m038\"}",
+                caller, now + 2i64,
+            ) else { assert false; return }
+            assert bad_rt is .Err { problem_code: .Some("unknown_runtime"), .. }
+
+            let .Some(bad_upd_rt) = domain_agents_dispatch(
+                db, mut rt, "agents", "update",
+                "{\"agentId\":\"$ag_id\",\"runtime\":\"pi\"}",
+                caller, now + 2i64,
+            ) else { assert false; return }
+            assert bad_upd_rt is .Err { problem_code: .Some("unknown_runtime"), .. }
+
+            // 4. `agents.runtimes` forwards to remote `runtime.inventory` (`ids: true`, unfiltered
+            //    per-runtime enumeration with explicit `runtimeId`, and single-runtime filtered).
+            let .Some(.Ok { result_json: rt_ids, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-ssh-m038\",\"ids\":true}",
+                caller, now + 3i64,
+            ) else { assert false; return }
+            assert rt_ids.contains("\"claude\"") && rt_ids.contains("\"codex\"") && !rt_ids.contains("\"qoder\"")
+
+            let .Some(.Ok { result_json: rt_all, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-ssh-m038\"}",
+                caller, now + 3i64,
+            ) else { assert false; return }
+            assert rt_all.contains("\"label\":\"Remote claude\"")
+            assert rt_all.contains("\"label\":\"Remote codex\"")
+
+            let .Some(.Ok { result_json: rt_one, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-ssh-m038\",\"runtime\":\"claude\",\"fresh\":true}",
+                caller, now + 4i64,
+            ) else { assert false; return }
+            assert rt_one.contains("\"label\":\"Remote claude\"")
+            assert rt_one.contains("\"version\":\"2.3.4\"")
+
+            // 5. `agents.library` forwards `machineId`, `target`, `action`, `input` to `runtime.library`.
+            let .Some(.Ok { result_json: lib_res, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "library",
+                "{\"machineId\":\"mach-ssh-m038\",\"target\":\"mcp\",\"action\":\"sync\",\"input\":{\"force\":true}}",
+                caller, now + 5i64,
+            ) else { assert false; return }
+            assert lib_res.contains("\"remoteMachine\":\"mach-ssh-m038\"")
+            assert lib_res.contains("\"action\":\"sync\"")
+            assert lib_res.contains("\"remote-mcp\"")
+
+            // 6. `agents.runtimeAccount` and `agents.runtimeAdmin` forward to remote `runtime.admin`.
+            let .Some(.Ok { result_json: acc_res, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimeAccount",
+                "{\"runtime\":\"claude\",\"machineId\":\"mach-ssh-m038\"}",
+                caller, now + 6i64,
+            ) else { assert false; return }
+            assert acc_res.contains("\"remote@devbox.test\"")
+
+            // Seed subscription cache for remote machine and verify remote logout invalidates it!
+            db.exec(
+                "INSERT INTO subscription_machine_cache (machine_id, magpie_detected, magpie_unread, readings_json, magpie_accounts_json, updated_at)
+                 VALUES ('mach-ssh-m038', 0, 0, '[{\"source\":\"claude\",\"status\":\"ok\",\"pools\":[],\"rateLimited\":false}]', '[]', 1000);",
+            )?
+            let .Some(.Ok { result_json: adm_res, events: adm_evs }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimeAdmin",
+                "{\"runtime\":\"claude\",\"machineId\":\"mach-ssh-m038\",\"request\":{\"action\":\"logout\"}}",
+                caller, now + 7i64,
+            ) else { assert false; return }
+            assert adm_res.contains("\"status\":\"logged_out\"")
+            let saw_sub_ev = false
+            for i in 0..adm_evs.len() {
+                if adm_evs[i].target == "subscription" { saw_sub_ev = true }
+            }
+            assert saw_sub_ev
+            let cached_after = host_sql_query_opt_text_1(db, "SELECT readings_json FROM subscription_machine_cache WHERE machine_id = ?1;", "mach-ssh-m038")? ?? ""
+            assert cached_after == "[]"
+
+            // Verify RPC log recorded places.serve, runtime.inventory, runtime.library, runtime.admin.
+            let log_text = std.sys.Fs.read_text(log_file)?
+            assert log_text.contains("\"places.serve\"")
+            assert log_text.contains("\"runtime.inventory\"")
+            assert log_text.contains("\"runtime.library\"")
+            assert log_text.contains("\"runtime.admin\"")
+        }
+    }
+}
+
+// ============================================================================
+// Test 2: M-039 Interactive `runtimeAdmin` & Real `runtimeAccount`
+// ============================================================================
+
+test "M-039: interactive PTY runtimeAdmin (login/poll/answer/cancel/logout/providers), real runtimeAccount, and subscription invalidation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-m039")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_000_000_000i64)
+        let now = 1_767_000_000_000i64
+
+        // Create two isolated codex profiles to verify per-profile CLI auth/usage isolation.
+        let .Some(.Ok { result_json: c1, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"codex\",\"label\":\"ProfA\"}",
+            caller, now,
+        ) else { assert false; return }
+        let p1_id = std.json.Value.parse(c1)?.get("profile")?.get("id")?.as_str() ?? ""
+        assert !p1_id.is_empty()
+
+        let .Some(.Ok { result_json: c2, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"codex\",\"label\":\"ProfB\"}",
+            caller, now + 1i64,
+        ) else { assert false; return }
+        let p2_id = std.json.Value.parse(c2)?.get("profile")?.get("id")?.as_str() ?? ""
+        assert !p2_id.is_empty()
+
+        // Write a mock codex CLI supporting `auth status`, `quota --json`, `providers --json`,
+        // interactive PTY `login` (prints URL + code + prompt, reads answer, writes `$CODEX_HOME/session.txt`),
+        // and `logout` (removes `$CODEX_HOME/session.txt`).
+        let cli_b = std.bytes.Bytes.with_capacity(2048)
+        cli_b.push_str("#!/bin/sh\n")
+        cli_b.push_str("HOME_DIR=\"$${CODEX_HOME:-/tmp}\"\n")
+        cli_b.push_str("if [ \"$$1\" = \"providers\" ]; then\n")
+        cli_b.push_str("  echo '[{\"id\":\"openai\",\"name\":\"OpenAI\",\"configured\":true,\"methods\":[\"oauth\",\"api_key\"],\"canLogout\":true}]'\n")
+        cli_b.push_str("  exit 0\n")
+        cli_b.push_str("fi\n")
+        cli_b.push_str("if [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"status\" ]; then\n")
+        cli_b.push_str("  if [ -f \"$$HOME_DIR/session.txt\" ]; then\n")
+        cli_b.push_str("    ACCT=$$(cat \"$$HOME_DIR/session.txt\")\n")
+        cli_b.push_str("    echo \"{\\\"loggedIn\\\":true,\\\"email\\\":\\\"$$ACCT\\\",\\\"plan\\\":\\\"pro\\\",\\\"method\\\":\\\"oauth\\\"}\"\n")
+        cli_b.push_str("    exit 0\n")
+        cli_b.push_str("  fi\n")
+        cli_b.push_str("  echo '{\"loggedIn\":false,\"detail\":\"not logged in\"}'\n")
+        cli_b.push_str("  exit 2\n")
+        cli_b.push_str("fi\n")
+        cli_b.push_str("if [ \"$$1\" = \"quota\" ]; then\n")
+        cli_b.push_str("  if [ -f \"$$HOME_DIR/session.txt\" ]; then\n")
+        cli_b.push_str("    ACCT=$$(cat \"$$HOME_DIR/session.txt\")\n")
+        cli_b.push_str("    echo \"{\\\"status\\\":\\\"ok\\\",\\\"plan\\\":\\\"pro\\\",\\\"account\\\":\\\"$$ACCT\\\",\\\"windows\\\":[{\\\"label\\\":\\\"5h\\\",\\\"usedRatio\\\":0.25}]}\"\n")
+        cli_b.push_str("    exit 0\n")
+        cli_b.push_str("  fi\n")
+        cli_b.push_str("  echo '{\"status\":\"needs_login\"}'\n")
+        cli_b.push_str("  exit 2\n")
+        cli_b.push_str("fi\n")
+        cli_b.push_str("if [ \"$$1\" = \"login\" ]; then\n")
+        cli_b.push_str("  echo 'Open https://auth.example.test/device to sign in'\n")
+        cli_b.push_str("  echo 'One-time code: W3B2-9942'\n")
+        cli_b.push_str("  printf 'Enter verification code: '\n")
+        cli_b.push_str("  read -r CODE\n")
+        cli_b.push_str("  if [ \"$$CODE\" = \"OK-ALPHA\" ]; then\n")
+        cli_b.push_str("    printf 'alpha@isolated.test' > \"$$HOME_DIR/session.txt\"\n")
+        cli_b.push_str("    exit 0\n")
+        cli_b.push_str("  fi\n")
+        cli_b.push_str("  exit 1\n")
+        cli_b.push_str("fi\n")
+        cli_b.push_str("if [ \"$$1\" = \"logout\" ]; then\n")
+        cli_b.push_str("  rm -f \"$$HOME_DIR/session.txt\"\n")
+        cli_b.push_str("  exit 0\n")
+        cli_b.push_str("fi\n")
+        cli_b.push_str("exit 1\n")
+        let mock_cli = w3b2_write_exec(tmp.path(), "mock-codex-admin", cli_b.into_str_lossy())?
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"explicitCliPath\":${std.json.encode<str>(mock_cli)}}",
+            caller, now + 2i64,
+        )
+
+        // 1. `providers` returns real provider list from CLI.
+        let .Some(.Ok { result_json: prov_res, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"request\":{\"action\":\"providers\"}}",
+            caller, now + 3i64,
+        ) else { assert false; return }
+        assert prov_res.contains("\"kind\":\"providers\"")
+        assert prov_res.contains("\"id\":\"openai\"")
+        assert prov_res.contains("\"canLogout\":true")
+
+        // 2. Before login, `runtimeAccount` for ProfA reports `logged_out` and `reauth_required`.
+        let .Some(.Ok { result_json: acct_before, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAccount",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\"}",
+            caller, now + 4i64,
+        ) else { assert false; return }
+        assert acct_before.contains("\"kind\":\"logged_out\"")
+        assert acct_before.contains("\"kind\":\"reauth_required\"")
+
+        // Seed subscription cache for ProfA so we can prove post-login invalidates it.
+        db.exec(
+            "INSERT INTO subscription_machine_cache (machine_id, magpie_detected, magpie_unread, readings_json, magpie_accounts_json, updated_at)
+             VALUES ('primary', 0, 0, '[{\"source\":\"codex\",\"profileId\":\"$p1_id\",\"status\":\"ok\",\"pools\":[],\"rateLimited\":false},{\"source\":\"codex\",\"profileId\":\"$p2_id\",\"status\":\"ok\",\"pools\":[],\"rateLimited\":false}]', '[]', 1000);",
+        )?
+
+        // 3. Interactive PTY `login` -> returns pending ticket with URL, device code, and prompt!
+        let .Some(.Ok { result_json: login_start, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\",\"request\":{\"action\":\"login\"}}",
+            caller, now + 5i64,
+        ) else { assert false; return }
+        let ldoc = std.json.Value.parse(login_start)?
+        assert ldoc.get("kind")?.as_str() == .Some("pending")
+        let ticket = ldoc.get("ticket")?.as_str() ?? ""
+        assert !ticket.is_empty()
+        assert ldoc.get("url")?.as_str() == .Some("https://auth.example.test/device")
+        assert ldoc.get("code")?.as_str() == .Some("W3B2-9942")
+        let prompt_id = ldoc.get("prompt")?.get("id")?.as_str() ?? ""
+        assert !prompt_id.is_empty()
+
+        // Ticket file must be created with private 0600 permissions!
+        let ticket_file = std.path.join(std.path.join(std.path.join(tmp.path(), "runtime-admin"), "tickets"), "$ticket.json")
+        let tst = std.sys.Fs.lstat(ticket_file)?
+        assert (tst.mode & 511u16) == 384u16
+
+        // Cross-runtime `poll` / `cancel` with another runtime's ticket MUST NOT kill or delete the owner's ticket!
+        let .Some(.Ok { result_json: x_poll, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"claude\",\"request\":{\"action\":\"poll\",\"ticket\":\"$ticket\"}}",
+            caller, now + 5i64,
+        ) else { assert false; return }
+        assert x_poll.contains("\"reason\":\"expired\"")
+        let .Some(.Ok { result_json: x_cancel, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"claude\",\"request\":{\"action\":\"cancel\",\"ticket\":\"$ticket\"}}",
+            caller, now + 5i64,
+        ) else { assert false; return }
+        assert x_cancel.contains("\"status\":\"cancelled\"")
+        assert (std.sys.Fs.exists(ticket_file) ?? false)
+
+        // Stale promptId is rejected without killing the ticket.
+        let .Some(.Ok { result_json: stale_ans, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\",\"request\":{\"action\":\"answer\",\"ticket\":\"$ticket\",\"promptId\":\"wrong-id\",\"answer\":\"NO\"}}",
+            caller, now + 6i64,
+        ) else { assert false; return }
+        assert stale_ans.contains("\"reason\":\"stale_prompt\"")
+
+        // Real answer writes to PTY, completes login (`done`/`logged_in`), and invalidates ONLY ProfA's subscription cache!
+        let .Some(.Ok { result_json: login_done, events: login_evs }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\",\"request\":{\"action\":\"answer\",\"ticket\":\"$ticket\",\"promptId\":\"$prompt_id\",\"answer\":\"OK-ALPHA\"}}",
+            caller, now + 7i64,
+        ) else { assert false; return }
+        assert login_done.contains("\"kind\":\"done\"")
+        assert login_done.contains("\"status\":\"logged_in\"")
+        let saw_sub_dirty = false
+        for i in 0..login_evs.len() {
+            if login_evs[i].target == "subscription" { saw_sub_dirty = true }
+        }
+        assert saw_sub_dirty
+        let readings_after = host_sql_query_opt_text_1(db, "SELECT readings_json FROM subscription_machine_cache WHERE machine_id = ?1;", "primary")? ?? ""
+        assert !readings_after.contains(p1_id)
+        assert readings_after.contains(p2_id)
+
+        // 4. `runtimeAccount` for ProfA now reports `logged_in` (`alpha@isolated.test`) + usage `available`,
+        //    while ProfB remains `logged_out` (strict profile isolation)!
+        let .Some(.Ok { result_json: acct_p1, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAccount",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\"}",
+            caller, now + 8i64,
+        ) else { assert false; return }
+        assert acct_p1.contains("\"kind\":\"logged_in\"")
+        assert acct_p1.contains("\"email\":\"alpha@isolated.test\"")
+        assert acct_p1.contains("\"kind\":\"available\"")
+        assert acct_p1.contains("\"label\":\"5h\"")
+
+        let .Some(.Ok { result_json: acct_p2, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAccount",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p2_id\"}",
+            caller, now + 9i64,
+        ) else { assert false; return }
+        assert acct_p2.contains("\"kind\":\"logged_out\"")
+        assert !acct_p2.contains("alpha@isolated.test")
+
+        // 5. `cancel` aborts an in-flight login PTY ticket cleanly; subsequent `poll` returns `expired`.
+        let .Some(.Ok { result_json: login_p2, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p2_id\",\"request\":{\"action\":\"login\"}}",
+            caller, now + 10i64,
+        ) else { assert false; return }
+        let t2 = std.json.Value.parse(login_p2)?.get("ticket")?.as_str() ?? ""
+        assert !t2.is_empty()
+        let .Some(.Ok { result_json: cancel_res, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p2_id\",\"request\":{\"action\":\"cancel\",\"ticket\":\"$t2\"}}",
+            caller, now + 11i64,
+        ) else { assert false; return }
+        assert cancel_res.contains("\"status\":\"cancelled\"")
+        let .Some(.Ok { result_json: poll_exp, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p2_id\",\"request\":{\"action\":\"poll\",\"ticket\":\"$t2\"}}",
+            caller, now + 12i64,
+        ) else { assert false; return }
+        assert poll_exp.contains("\"reason\":\"expired\"")
+
+        // 6. `logout` clears ProfA session and emits subscription invalidation.
+        let .Some(.Ok { result_json: logout_res, events: logout_evs }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\",\"request\":{\"action\":\"logout\"}}",
+            caller, now + 13i64,
+        ) else { assert false; return }
+        assert logout_res.contains("\"status\":\"logged_out\"")
+        assert !logout_evs.is_empty()
+        let .Some(.Ok { result_json: acct_after_out, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAccount",
+            "{\"runtime\":\"codex\",\"profileId\":\"$p1_id\"}",
+            caller, now + 14i64,
+        ) else { assert false; return }
+        assert acct_after_out.contains("\"kind\":\"logged_out\"")
+    }
+}
+
+// ============================================================================
+// Test 3: M-040 `agents.delete` Key/UUID Bugs & `create`/`update`/`runtimes` Parity
+// ============================================================================
+
+test "M-040: leader.globalChat guard, UUID-primary delete + auto-pause schedule + skills cleanup, update parity, status priority, acp.<slug> & 8 avatar seeds" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-m040")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_000_000_000i64)
+        let now = 1_767_000_000_000i64
+
+        // Seed a Node-style UUID primary machine (`kind = 'primary'`)!
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-uuid-prim', 'primary', 'MacBook', 'online', 1000);")?
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-ssh-m040', 'ssh', 'Remote', 'offline', 1000);")?
+
+        // 1. Reject `persona`, `plugins`, and uninstalled runtime (`qoder`) on create!
+        let .Some(r_pers) = domain_agents_dispatch(
+            db, mut rt, "agents", "create",
+            "{\"name\":\"P1\",\"runtime\":\"claude\",\"persona\":\"Pirate\"}",
+            caller, now,
+        ) else { assert false; return }
+        assert r_pers is .Err { problem_code: .Some("no_persona"), .. }
+
+        let .Some(r_plug) = domain_agents_dispatch(
+            db, mut rt, "agents", "create",
+            "{\"name\":\"P2\",\"runtime\":\"claude\",\"plugins\":[\"my-plugin\"]}",
+            caller, now,
+        ) else { assert false; return }
+        assert r_plug is .Err { problem_code: .Some("no_plugins"), .. }
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", tmp.path())
+            let .Some(r_uninst) = domain_agents_dispatch(
+                db, mut rt, "agents", "create",
+                "{\"name\":\"P3\",\"runtime\":\"qoder\"}",
+                caller, now,
+            ) else { assert false; return }
+            assert r_uninst is .Err { problem_code: .Some("unknown_runtime"), .. }
+        }
+
+        // 2. Create agent on UUID primary machine with thinkingLevel="high".
+        let .Some(.Ok { result_json: cr_json, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "create",
+            "{\"name\":\"LeadBot\",\"runtime\":\"claude\",\"model\":\"claude:sonnet\",\"thinkingLevel\":\"high\"}",
+            caller, now + 1i64,
+        ) else { assert false; return }
+        let .Some(ag_id) = da_test_extract_agent_id(cr_json) else { assert false; return }
+        assert cr_json.contains("\"machineId\":\"mach-uuid-prim\"")
+
+        // 3. `agents.update`: switching runtime clears `thinking_level` & `model`; `persona`/`plugins` rejected;
+        //    `avatarSeeds` capped strictly at `DA_MAX_AVATAR_SEEDS = 8`!
+        let .Some(u_pers) = domain_agents_dispatch(
+            db, mut rt, "agents", "update",
+            "{\"agentId\":\"$ag_id\",\"persona\":\"Nope\"}",
+            caller, now + 2i64,
+        ) else { assert false; return }
+        assert u_pers is .Err { problem_code: .Some("no_persona"), .. }
+
+        // Seed a cold SQLite session (`retired = 0`) and prove runtime switch retires it (`retired = 1`)!
+        db.exec(
+            "INSERT INTO session (id, agent_id, runtime, cwd, retired, created_at, updated_at)
+             VALUES ('sess-m040-old', '$ag_id', 'claude', '/tmp', 0, 1000, 1000);",
+        )?
+        let .Some(.Ok { result_json: u_sw, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "update",
+            "{\"agentId\":\"$ag_id\",\"runtime\":\"codex\"}",
+            caller, now + 3i64,
+        ) else { assert false; return }
+        assert u_sw.contains("\"runtime\":\"codex\"")
+        assert u_sw.contains("\"thinkingLevel\":null")
+        assert u_sw.contains("\"model\":null")
+        assert (host_sql_query_opt_i64_1(db, "SELECT retired FROM session WHERE id = ?1;", "sess-m040-old")? ?? 0i64) == 1i64
+
+        for i in 0..10 {
+            let .Some(.Ok { .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "update",
+                "{\"agentId\":\"$ag_id\",\"avatarSeed\":\"seed-$i\"}",
+                caller, now + 10i64 + i.to_i64(),
+            ) else { assert false; return }
+        }
+        let .Some(.Ok { result_json: u_seeds, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "update",
+            "{\"agentId\":\"$ag_id\",\"name\":\"LeadBot2\"}",
+            caller, now + 25i64,
+        ) else { assert false; return }
+        let seeds_val = std.json.Value.parse(u_seeds)?.get("agent")?.get("avatarSeeds")?
+        assert seeds_val.len() == 8u64
+        assert seeds_val.at(0)?.as_str() == .Some("seed-9")
+        assert seeds_val.at(7)?.as_str() == .Some("seed-2")
+
+        // 4. `da_agent_status` prioritizes `waiting_for_input` over `working` even when `working` row appears first!
+        let _ = host_db_create_project(db, "proj-m040", "M040Proj", "", now)?
+        let _ = host_db_create_conversation(db, "conv-m040", "proj-m040", "Door", now)?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at) VALUES
+             ('m-work', 'conv-m040', 1, 'message', 'agent', '$ag_id', 'w', 'working', 1000, 1000),
+             ('m-wait', 'conv-m040', 2, 'message', 'agent', '$ag_id', 'q', 'waiting_for_input', 1001, 1001);",
+        )?
+        let .Some(snap_wait) = domain_agents_project_state(db, rt, "agents", false, now + 30i64) else { assert false; return }
+        assert snap_wait.sections[0].json.contains("\"status\":\"waiting_for_input\"")
+        db.exec("UPDATE message SET status = 'done' WHERE conversation_id = 'conv-m040';")?
+
+        // 5. `agents.runtimes` supports `acp.<slug>` filter!
+        let .Some(.Ok { result_json: acp_rt, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimes",
+            "{\"runtime\":\"acp.my-custom\"}",
+            caller, now + 31i64,
+        ) else { assert false; return }
+        assert acp_rt.contains("\"id\":\"acp.my-custom\"")
+
+        // 6. `agents.delete` checks `leader.globalChat` -> `conversation.steward_id` (NEVER `leader.globalAgent`)!
+        db.exec("UPDATE conversation SET scope = 'free', steward_id = '$ag_id' WHERE id = 'conv-m040';")?
+        let _ = host_db_set_setting(db, "leader.globalChat", "\"conv-m040\"", now + 32i64)?
+        let .Some(del_leader) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete",
+            "{\"agentId\":\"$ag_id\"}",
+            caller, now + 33i64,
+        ) else { assert false; return }
+        assert del_leader is .Err { problem_code: .Some("global_leader_chat"), .. }
+        // Clear `leader.globalChat`, and set bogus legacy `leader.globalAgent` to prove it is IGNORED!
+        let _ = host_db_set_setting(db, "leader.globalChat", "null", now + 34i64)?
+        let _ = host_db_set_setting(db, "leader.globalAgent", "\"$ag_id\"", now + 34i64)?
+
+        // 7. Seed an active schedule on offline SSH machine -> refused with `machine_offline`!
+        db.exec(
+            "INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('dir-ssh-m040', 'mach-ssh-m040', '/srv/m040', 1000, 1000);
+             INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, cron, timezone, status, created_at, updated_at)
+             VALUES ('sched-ssh-1', 'RemSched', 'hi', 'proj-m040', 'dir-ssh-m040', 'mach-ssh-m040', '$ag_id', '0 * * * *', 'UTC', 'active', 1000, 1000);",
+        )?
+        let .Some(del_ssh_sched) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete",
+            "{\"agentId\":\"$ag_id\"}",
+            caller, now + 35i64,
+        ) else { assert false; return }
+        assert del_ssh_sched is .Err { problem_code: .Some("machine_offline"), .. }
+        db.exec("DELETE FROM schedule WHERE id = 'sched-ssh-1';")?
+
+        // 8. Seed an active idle schedule on UUID primary machine (`mach-uuid-prim`, NOT `'primary'`)
+        //    AND a skill referencing `$ag_id` -> `agents.delete` SUCCEEDS, auto-pauses the schedule,
+        //    and strips `$ag_id` from `skill.agents`!
+        db.exec(
+            "INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('dir-prim-m040', 'mach-uuid-prim', '/tmp/m040', 1000, 1000);
+             INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, cron, timezone, status, created_at, updated_at)
+             VALUES ('sched-prim-1', 'LocalSched', 'hi', 'proj-m040', 'dir-prim-m040', 'mach-uuid-prim', '$ag_id', '0 * * * *', 'UTC', 'active', 1000, 1000);
+             INSERT INTO skill (id, name, description, source_kind, source, hash, frontmatter, agents, created_at, updated_at)
+             VALUES ('sk-m040', 'my-skill', 'desc', 'folder', '/tmp/sk', 'abc', 'ok', '[\"$ag_id\",\"other-ag\"]', 1000, 1000);",
+        )?
+        let .Some(.Ok { result_json: del_ok, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete",
+            "{\"agentId\":\"$ag_id\"}",
+            caller, now + 36i64,
+        ) else { assert false; return }
+        assert del_ok == "{\"agentId\":\"$ag_id\"}"
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM schedule WHERE id = ?1;", "sched-prim-1")? ?? "") == "paused"
+        let sk_agents = host_sql_query_opt_text_1(db, "SELECT agents FROM skill WHERE id = ?1;", "sk-m040")? ?? ""
+        assert !sk_agents.contains(ag_id)
+        assert sk_agents.contains("other-ag")
+    }
+}
+
+// ============================================================================
+// Test 4: M-041 Runtime Profiles Remote Forwarding, `sharedHostAssets` & Delete Guards
+// ============================================================================
+
+test "M-041: sharedHostAssets materialization & reconciliation, delete guards, per-runtime logout, and remote profile forwarding" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-m041")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_000_000_000i64)
+        let now = 1_767_000_000_000i64
+
+        // 1. Materialize & reconcile `sharedHostAssets` using an isolated fake HOME (NEVER touches real `$HOME`!).
+        let fake_home = std.path.join(tmp.path(), "fake-home")
+        let codex_host = std.path.join(fake_home, ".codex")
+        let skill_ok_dir = std.path.join(std.path.join(codex_host, "skills"), "my-skill")
+        let skill_sys_dir = std.path.join(std.path.join(codex_host, "skills"), ".system")
+        std.sys.Fs.make_dir_all(skill_ok_dir)?
+        std.sys.Fs.make_dir_all(skill_sys_dir)?
+        std.sys.Fs.write_atomic(std.path.join(codex_host, "AGENTS.md"), host_str_bytes("Host Rules v1").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(codex_host, "auth.json"), host_str_bytes("SECRET_NEVER_COPY").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(skill_ok_dir, "SKILL.md"), host_str_bytes("Skill Content").view_of())?
+        std.sys.Fs.write_atomic(std.path.join(skill_sys_dir, "SYS.md"), host_str_bytes("System Skip").view_of())?
+
+        let prof_id = ""
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            let .Some(.Ok { result_json: cr, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "create",
+                "{\"runtime\":\"codex\",\"label\":\"SharedProf\",\"sharedHostAssets\":true}",
+                caller, now,
+            ) else { assert false; return }
+            prof_id = std.json.Value.parse(cr)?.get("profile")?.get("id")?.as_str() ?? ""
+            assert !prof_id.is_empty()
+
+            let prof_home = std.path.join(domain_runtime_profiles_dir(tmp.path(), "codex", prof_id), "home")
+            // Allowlisted AGENTS.md + non-dot skills copied; credentials (`auth.json`) and `.system` NEVER copied!
+            assert std.sys.Fs.read_text(std.path.join(prof_home, "AGENTS.md"))? == "Host Rules v1"
+            assert std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(prof_home, "skills"), "my-skill"), "SKILL.md"))? == "Skill Content"
+            assert !(std.sys.Fs.exists(std.path.join(prof_home, "auth.json")) ?? false)
+            assert !(std.sys.Fs.exists(std.path.join(std.path.join(prof_home, "skills"), ".system")) ?? false)
+
+            // User-modified copy inside profileHome MUST be preserved when toggling `sharedHostAssets: false`,
+            // while unmodified managed copies (`SKILL.md`) MUST be removed!
+            std.sys.Fs.write_atomic(std.path.join(prof_home, "AGENTS.md"), host_str_bytes("Local Profile Override").view_of())?
+            let .Some(.Ok { .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "update",
+                "{\"profileId\":\"$prof_id\",\"sharedHostAssets\":false}",
+                caller, now + 1i64,
+            ) else { assert false; return }
+            assert std.sys.Fs.read_text(std.path.join(prof_home, "AGENTS.md"))? == "Local Profile Override"
+            assert !(std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(prof_home, "skills"), "my-skill"), "SKILL.md")) ?? false)
+        }
+
+        // 2. Delete guards: runtime-only agent referenced in `conversation.naming` or `leader.memory` or `leader.globalChat` refuses delete!
+        let .Some(.Ok { result_json: rr_json, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "resolveRuntime",
+            "{\"runtime\":\"codex\",\"profileId\":\"$prof_id\"}",
+            caller, now + 2i64,
+        ) else { assert false; return }
+        let .Some(rt_ag_id) = da_test_extract_agent_id(rr_json) else { assert false; return }
+
+        let _ = host_db_set_setting(db, "conversation.naming", "{\"mode\":\"refined\",\"agentId\":\"$rt_ag_id\"}", now + 3i64)?
+        let .Some(del_nam) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof_id\"}",
+            caller, now + 4i64,
+        ) else { assert false; return }
+        assert del_nam is .Err { problem_code: .Some("profile_in_use"), .. }
+        let _ = host_db_set_setting(db, "conversation.naming", "{\"mode\":\"session\",\"agentId\":null}", now + 5i64)?
+
+        let _ = host_db_set_setting(db, "leader.memory", "{\"enabled\":true,\"agentId\":\"$rt_ag_id\"}", now + 6i64)?
+        let .Some(del_mem) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof_id\"}",
+            caller, now + 7i64,
+        ) else { assert false; return }
+        assert del_mem is .Err { problem_code: .Some("profile_in_use"), .. }
+        let _ = host_db_set_setting(db, "leader.memory", "{\"enabled\":false,\"agentId\":null}", now + 8i64)?
+
+        // 3. Per-runtime native logout (`codex` invokes `logout`, NOT `auth logout`) + active login cancellation!
+        let codex_logout_log = std.path.join(tmp.path(), "codex-logout.args")
+        let codex_cli = w3b2_write_exec(
+            tmp.path(),
+            "mock-codex-logout",
+            "#!/bin/sh\nprintf '%s' \"$$*\" > ${ssh_shell_quote(codex_logout_log)}\nif [ \"$$1\" = \"login\" ]; then echo 'Enter code: '; read -r X; exit 0; fi\nif [ \"$$1\" = \"logout\" ] && [ -z \"$$2\" ]; then exit 0; fi\nexit 1\n",
+        )?
+        let _ = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"explicitCliPath\":${std.json.encode<str>(codex_cli)}}",
+            caller, now + 9i64,
+        )
+        // Start an active interactive login on `$prof_id`, then delete `$prof_id` -> must cancel login ticket & succeed!
+        let .Some(.Ok { result_json: login_open, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"profileId\":\"$prof_id\",\"request\":{\"action\":\"login\"}}",
+            caller, now + 10i64,
+        ) else { assert false; return }
+        let active_ticket = std.json.Value.parse(login_open)?.get("ticket")?.as_str() ?? ""
+        assert !active_ticket.is_empty()
+
+        let .Some(.Ok { result_json: del_codex_ok, events: del_evs }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof_id\"}",
+            caller, now + 11i64,
+        ) else { assert false; return }
+        assert del_codex_ok.contains("\"credentialsCleared\":true")
+        assert del_codex_ok.contains("\"cleanupStatus\":\"cleared\"")
+        assert std.sys.Fs.read_text(codex_logout_log)? == "logout"
+        let saw_sub = false
+        for i in 0..del_evs.len() { if del_evs[i].target == "subscription" { saw_sub = true } }
+        assert saw_sub
+        // Ticket file was cancelled & cleaned up!
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(tmp.path(), "runtime-admin"), "tickets"), "$active_ticket.json")) ?? false)
+
+        // 4. Remote profile CRUD, unbound `agent_id IS NULL` remote schedule guard, and remote management ops!
+        let bin_dir = std.path.join(tmp.path(), "mock-ssh-m041")
+        std.sys.Fs.create_dir_mode(bin_dir, HOST_DIR_MODE)?
+        let rpc_log = std.path.join(tmp.path(), "m041-rpc.log")
+        let _ = w3b2_make_mock_ssh(
+            bin_dir,
+            "/home/rem41",
+            rpc_log,
+            "['hello','runtime.profilePrepare','runtime.profileRemove','runtime.authStatus','runtime.accountUsage','runtime.inventory','runtime.admin','schedules.guard','schedules.sync']",
+            false,
+        )?
+        w3b2_seed_connected_ssh_machine(
+            db,
+            "mach-ssh-m041",
+            "host-m041",
+            "/home/rem41",
+            "{\"protocol\":1,\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"runtimes\":[\"claude\",\"codex\"],\"capabilities\":[\"hello\",\"runtime.profilePrepare\",\"runtime.profileRemove\"]}",
+            now + 20i64,
+        )?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+
+            // Remote create forwards `runtime.profilePrepare`.
+            let .Some(.Ok { result_json: rcr, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "create",
+                "{\"machineId\":\"mach-ssh-m041\",\"runtime\":\"claude\",\"label\":\"RemProf\",\"sharedHostAssets\":true}",
+                caller, now + 21i64,
+            ) else { assert false; return }
+            let rpid = std.json.Value.parse(rcr)?.get("profile")?.get("id")?.as_str() ?? ""
+            assert !rpid.is_empty()
+
+            // Remote management ops (`selectAccount`, `testConnection`, `queryQuota`, `runtimeStatus`, `configureRuntime`)
+            // succeed over SSH instead of refusing `remote_runtime_unavailable`!
+            let .Some(.Ok { result_json: rsel, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "selectAccount",
+                "{\"machineId\":\"mach-ssh-m041\",\"runtime\":\"claude\",\"profileId\":\"$rpid\"}",
+                caller, now + 22i64,
+            ) else { assert false; return }
+            assert rsel.contains("\"machine\":\"mach-ssh-m041\"")
+
+            let .Some(.Ok { result_json: rtc, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "testConnection",
+                "{\"machineId\":\"mach-ssh-m041\",\"runtime\":\"claude\",\"profileId\":\"$rpid\"}",
+                caller, now + 23i64,
+            ) else { assert false; return }
+            assert rtc.contains("\"state\":\"ready\"")
+            assert rtc.contains("\"profile-$rpid@devbox.test\"")
+
+            let .Some(.Ok { result_json: rqq, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "queryQuota",
+                "{\"machineId\":\"mach-ssh-m041\",\"runtime\":\"claude\",\"profileId\":\"$rpid\"}",
+                caller, now + 24i64,
+            ) else { assert false; return }
+            assert rqq.contains("\"status\":\"ok\"")
+            assert rqq.contains("\"rem-5h\"")
+            assert rqq.contains("\"quota-$rpid@devbox.test\"")
+
+            // Remote delete with unbound (`agent_id IS NULL`) schedule on `mach-ssh-m041`:
+            // invokes `schedules.guard`, then `runtime.profileRemove`!
+            let _ = host_db_create_project(db, "proj-m041", "RemProj", "", now)?
+            db.exec(
+                "INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('dir-m041', 'mach-ssh-m041', '/srv/m041', 1000, 1000);
+                 INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, cron, timezone, status, created_at, updated_at)
+                 VALUES ('sched-unbound', 'Unbound', 'run', 'proj-m041', 'dir-m041', 'mach-ssh-m041', NULL, 'claude', '0 * * * *', 'UTC', 'active', 1000, 1000);",
+            )?
+            let .Some(.Ok { result_json: rdel, .. }) = domain_runtime_profiles_dispatch(
+                db, mut rt, "runtimeProfiles", "delete",
+                "{\"profileId\":\"$rpid\"}",
+                caller, now + 25i64,
+            ) else { assert false; return }
+            assert rdel.contains("\"credentialsCleared\":true")
+            assert rdel.contains("\"cleanupStatus\":\"cleared\"")
+
+            let log_txt = std.sys.Fs.read_text(rpc_log)?
+            assert log_txt.contains("\"runtime.profilePrepare\"")
+            assert log_txt.contains("\"runtime.admin\"")
+            assert log_txt.contains("\"runtime.accountUsage\"")
+            assert log_txt.contains("\"schedules.guard\"")
+            assert log_txt.contains("\"runtime.profileRemove\"")
+        }
+    }
+}
+
+// ============================================================================
+// Test 5: M-042 `machines.resources` & SSH `MachineView` Metadata
+// ============================================================================
+
+test "M-042: primary stateful CPU delta + disk + process-tree metrics, remote SSH resources forwarding, and SSH MachineView metadata" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-m042")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_000_000_000i64)
+        let now = 1_767_000_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "local-dev", .Some(tmp.path()), server_platform(), now)?
+
+        // 1. Primary `machines.resources`: real disk + live child process tree attribution (not discarding `proc_table`!)
+        //    + stateful CPU delta baseline across calls!
+        let sess_cwd = std.path.join(tmp.path(), "live-sess-cwd")
+        std.sys.Fs.create_dir_mode(sess_cwd, HOST_DIR_MODE)?
+        let real_sess_cwd = std.sys.Fs.resolve(sess_cwd)?
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('ag-m042', 'TreeAgent', 'claude', 'primary', 1000, 1000);
+             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at) VALUES ('sess-m042-live', 'ag-m042', 'claude', '$real_sess_cwd', 1000, 1000);",
+        )?
+        // Spawn a real child process with cwd == `real_sess_cwd` and synchronize on its stdout READY line
+        // so `cd` has deterministically completed before `/proc` scan (no sleep).
+        let sleep_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut sleep_cmd, "-c")
+        std.sys.arg(mut sleep_cmd, "cd ${ssh_shell_quote(real_sess_cwd)} && echo READY && exec sleep 10")
+        let child = std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        defer { child.abort() }
+        let ready_buf = std.bytes.Bytes.with_capacity(16)
+        let _ = child.read_stdout_within(mut ready_buf, 2_000_000_000u64)?
+
+        let .Some(.Ok { result_json: r1, .. }) = domain_machines_dispatch(
+            db, mut rt, "machines", "resources", "{\"machineId\":\"primary\"}", caller, now,
+        ) else { assert false; return }
+        let d1 = std.json.Value.parse(r1)?
+        // Disk snapshot must be non-null with positive `totalBytes`!
+        assert (d1.get("machine")?.get("disk")?.get("totalBytes")?.as_u64() ?? 0u64) > 0u64
+        // Live session attributed from `proc_table` on Linux!
+        if std.os.target() is .Linux {
+            let s0 = d1.get("sessions")?.at(0)?
+            assert s0.get("sessionId")?.as_str() == .Some("sess-m042-live")
+            assert (s0.get("processCount")?.as_u64() ?? 0u64) >= 1u64
+            assert (s0.get("memoryBytes")?.as_i64() ?? 0i64) > 0i64
+            assert s0.get("quality")?.as_str() == .Some("estimated-tree")
+        }
+
+        // Backdate baseline by >1s with slightly lower cpuBusy/cpuTotal to deterministically verify
+        // real stateful CPU delta computation on the 2nd sample without sleeping 1 second!
+        let base_path = std.path.join(std.path.join(tmp.path(), "runtime-admin"), "machine-resources-baseline.json")
+        let base_raw = std.sys.Fs.read_text(base_path)?
+        let bdoc = std.json.Value.parse(base_raw)?
+        let b_ns = bdoc.get("atNs")?.as_u64() ?? 2_000_000_000u64
+        let b_busy = bdoc.get("cpuBusy")?.as_u64() ?? 100u64
+        let b_tot = bdoc.get("cpuTotal")?.as_u64() ?? 200u64
+        let back_ns = if b_ns > 2_000_000_000u64 { b_ns - 2_000_000_000u64 } else { 0u64 }
+        let back_busy = if b_busy > 10u64 { b_busy - 10u64 } else { 0u64 }
+        let back_tot = if b_tot > 40u64 { b_tot - 40u64 } else { 0u64 }
+        let cur_pid = std.os.current_pid().to_i64()
+        std.sys.Fs.write_atomic(
+            base_path,
+            host_str_bytes("{\"ownerPid\":$cur_pid,\"atNs\":$back_ns,\"hasCpu\":true,\"cpuBusy\":$back_busy,\"cpuTotal\":$back_tot,\"lastCpuCores\":-1.0,\"trees\":[]}").view_of(),
+        )?
+        let .Some(.Ok { result_json: r2, .. }) = domain_machines_dispatch(
+            db, mut rt, "machines", "resources", "{\"machineId\":\"primary\"}", caller, now + 2000i64,
+        ) else { assert false; return }
+        let d2 = std.json.Value.parse(r2)?
+        assert d2.get("machine")?.get("cpu")?.get("percent")?.as_u64().is_some()
+        let r2_cores = d2.get("machine")?.get("cpu")?.get("usedCores")?.as_f64()
+        assert r2_cores.is_some()
+        // Baseline `atNs` must use the exact same Unix-epoch ns domain as `dmach_encode_machine_list`
+        // so calling `machines` state projection 500ms later respects the 1s window without clock skew!
+        let bdoc2 = std.json.Value.parse(std.sys.Fs.read_text(base_path)?)?
+        assert bdoc2.get("atNs")?.as_u64() == .Some((now + 2000i64).to_u64() * 1_000_000u64)
+        let .Some(snap_sub1s) = domain_machines_project_state(db, rt, "machines", false, now + 2500i64) else { assert false; return }
+        let p_sub1s = std.json.Value.parse(snap_sub1s.sections[0].json)?.at(0)?
+        assert p_sub1s.get("resources")?.get("cpu")?.get("usedCores")?.as_f64() == r2_cores
+
+        // 2. Remote SSH `machines.resources` forwarding + SQLite enrichment + SSH `MachineView` metadata!
+        let bin_dir = std.path.join(tmp.path(), "mock-ssh-m042")
+        std.sys.Fs.create_dir_mode(bin_dir, HOST_DIR_MODE)?
+        let rpc_log = std.path.join(tmp.path(), "m042-rpc.log")
+        let _ = w3b2_make_mock_ssh(bin_dir, "/home/rem42", rpc_log, "['hello','machine.resources']", false)?
+        w3b2_seed_connected_ssh_machine(
+            db,
+            "mach-ssh-m042",
+            "host-m042",
+            "/home/rem42",
+            "{\"protocol\":1,\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"platform\":\"linux\",\"arch\":\"x64\",\"install\":\"service\",\"programStatus\":\"update-pending\",\"capabilities\":[\"hello\",\"machine.resources\"]}",
+            now,
+        )?
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('ag-rem-42', 'GpuWorker', 'claude', 'mach-ssh-m042', 1000, 1000);
+             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at) VALUES ('sess-rem-1', 'ag-rem-42', 'claude', '/srv/app', 1000, 1000);",
+        )?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+
+            let .Some(.Ok { result_json: rem_res, .. }) = domain_machines_dispatch(
+                db, mut rt, "machines", "resources", "{\"machineId\":\"mach-ssh-m042\"}", caller, now + 3000i64,
+            ) else { assert false; return }
+            let rd = std.json.Value.parse(rem_res)?
+            assert rd.get("sessionsSupported")?.as_bool() == .Some(true)
+            assert rd.get("machine")?.get("cpu")?.get("logicalCores")?.as_u64() == .Some(8u64)
+            assert rd.get("machine")?.get("disk")?.get("usedPercent")?.as_u64() == .Some(50u64)
+            let rs0 = rd.get("sessions")?.at(0)?
+            assert rs0.get("sessionId")?.as_str() == .Some("sess-rem-1")
+            assert rs0.get("agentName")?.as_str() == .Some("GpuWorker")
+            assert rs0.get("memoryBytes")?.as_i64() == .Some(134217728i64)
+        }
+
+        // 3. SSH `MachineView` projection exposes real `version`, `platform`, `install`, `protocol`, `build`, and cached `resources`!
+        let .Some(snap) = domain_machines_project_state(db, rt, "machines", false, now + 4000i64) else { assert false; return }
+        let list_val = std.json.Value.parse(snap.sections[0].json)?
+        let ssh_v = list_val.at(1)?
+        assert ssh_v.get("id")?.as_str() == .Some("mach-ssh-m042")
+        assert ssh_v.get("status")?.as_str() == .Some("online")
+        assert ssh_v.get("version")?.as_str() == .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        assert ssh_v.get("platform")?.as_str() == .Some("linux-x64")
+        assert ssh_v.get("install")?.as_str() == .Some("service")
+        assert ssh_v.get("protocol")?.as_i64() == .Some(1i64)
+        assert ssh_v.get("build")?.as_str() == .Some("outdated")
+        assert ssh_v.get("resources")?.get("cpu")?.get("logicalCores")?.as_u64() == .Some(8u64)
+    }
+}

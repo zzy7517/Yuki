@@ -12,8 +12,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Runtime, SessionOptions } from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   accountUsageOf,
@@ -23,9 +21,13 @@ import {
   canonicalizeProfileHomePath,
   ProfileRemovedError,
   ProfileStorageError,
+  type Registry,
   RuntimeAdmin,
   syncAgentProfileSharedAssets,
 } from "../src";
+
+type Runtime = ReturnType<Registry["list"]>[number];
+type SessionOptions = Parameters<Runtime["session"]>[1];
 
 const dirs: string[] = [];
 async function scratchDir(prefix: string): Promise<string> {
@@ -40,20 +42,46 @@ afterEach(async () => {
   }
 });
 
-function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
-  const base = scriptedRuntime({
+interface StubRuntimeOverrides {
+  readonly installation?: Runtime["installation"];
+  readonly credentials?: Runtime["credentials"];
+  readonly login?: Runtime["login"];
+  readonly logout?: Runtime["logout"];
+  readonly accountUsage?: Runtime["accountUsage"];
+}
+
+const unsupportedInventory = async (): Promise<{
+  readonly kind: "unsupported";
+  readonly code: "native_query_unavailable";
+  readonly reason: string;
+}> => ({
+  kind: "unsupported",
+  code: "native_query_unavailable",
+  reason: "stub",
+});
+
+function stubRuntime(overrides: StubRuntimeOverrides = {}): Runtime {
+  const runtime: Runtime = {
     id: "claude",
     brand: { name: "Claude Code", icon: null },
-    turn: async () => undefined,
-  });
-  return {
-    ...base,
-    installation: async () => ({
-      kind: "available",
-      via: "executable",
-      command: "claude",
-    }),
-    credentials: {
+    execution: "in_process",
+    placement: "auto",
+    withPlacement: () => runtime,
+    skills: unsupportedInventory,
+    commands: unsupportedInventory,
+    mcpServers: unsupportedInventory,
+    tools: unsupportedInventory,
+    session: async () => {
+      throw new Error("stubRuntime.session is not expected in profile tests");
+    },
+    installation:
+      overrides.installation ??
+      (async () => ({
+        kind: "available",
+        via: "executable",
+        command: "claude",
+      })),
+    credentials: overrides.credentials ?? {
       scope: "single_account",
       management: "native",
       signInPaste: "code",
@@ -61,8 +89,13 @@ function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
       env: [],
       stores: [],
     },
-    ...overrides,
+    ...(overrides.login !== undefined ? { login: overrides.login } : {}),
+    ...(overrides.logout !== undefined ? { logout: overrides.logout } : {}),
+    ...(overrides.accountUsage !== undefined
+      ? { accountUsage: overrides.accountUsage }
+      : {}),
   };
+  return runtime;
 }
 
 describe("AgentProfileStore & environment isolation", () => {
@@ -206,7 +239,7 @@ describe("AgentProfileStore & environment isolation", () => {
   });
 
   it("preserves target config-dir env var on Windows when inherited env has mixed-case variants", () => {
-    // Mirrors @botiverse/oar's win32 case-insensitive sequential overlay merger.
+    // Mirrors win32 case-insensitive sequential environment overlay merging.
     const mergeWin32 = (
       overlay: Record<string, string | null>,
       inherited: Record<string, string>,

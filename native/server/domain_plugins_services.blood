@@ -1,0 +1,1694 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3C Track 17 (`M-102` & `M-103`): Plugin Host Services, MCP Tool Bridge,
+// `yuki.memory-log` Entry, and Domain Event Dispatch (`domain_plugins_services.blood`)
+// ============================================================================
+
+pub const DPLUG_ID_MEMORY_LOG: str = "yuki.memory-log"
+priv const DPLUG_MAX_PROJECT_DOC_CHARS: u64 = 12_000
+priv const DPLUG_PR_DIFF_MAX_BYTES: u64 = 2_097_152
+priv const DPLUG_PR_DIFF_TIMEOUT_MS: u64 = 25_000
+priv const DPLUG_REVIEW_ONESHOT_DEFAULT_MS: u64 = 60_000
+priv const DPLUG_PR_PATCH_MAX_LINES: u64 = 1500
+priv const DPLUG_PR_LINE_MAX_BYTES: u64 = 4096
+
+/// Declarative MCP session tool exported by an enabled plugin (`inputSchema` + `description`).
+pub struct PluginToolEntry {
+    pub name: str
+    pub plugin_id: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+/// Canonical `yuki.memory-log` built-in entry (`toggleable: false, managedBy: "memory"`).
+pub fn domain_plugins_memory_log_entry() -> PluginManifestEntry {
+    PluginManifestEntry {
+        id: DPLUG_ID_MEMORY_LOG,
+        name: "SQLite Memory Log",
+        version: "1.0.0",
+        description: "Lossless SQLite event log with FTS5 search, L1 session directory pointers, L0 hot cache, and scope-isolated MCP tools.",
+        capabilities: ["history:read", "storage:own", "mcp:tools", "prompt:note", "wire:ops"],
+        allowed_wire_targets: [],
+        toggleable: false,
+        managed_by: .Some("memory"),
+        default_enabled: false,
+        builtin: true,
+        module_path: "",
+    }
+}
+
+/// Resolves whether `yuki.memory-log` is enabled from `setting('memory.logIndexEnabled')`
+/// or Node-compat `setting('memory.config')` (`logIndexEnabled` boolean OR legacy
+/// `{ provider: "sqlite", enabled: true }`, matching `apps/host/src/memory/index.ts:189-196`).
+pub fn dplug_memory_log_is_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
+    if (try host_db_get_setting(db, "memory.logIndexEnabled")) is .Ok(.Some(row)) {
+        let v = host_ascii_lower(row.value.trim())
+        return v == "true" || v == "1"
+    }
+    if (try host_db_get_setting(db, "memory.config")) is .Ok(.Some(row)) {
+        let bytes = host_str_bytes(if row.value.is_empty() { "{}" } else { row.value })
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if host_json_parse_object(mut cur) is .Ok(doc) {
+            if acp_json_opt_bool(doc, "logIndexEnabled") is .Some(flag) { return flag }
+            let provider = acp_json_opt_str(doc, "provider") ?? ""
+            if provider == "sqlite" && acp_json_opt_bool(doc, "enabled") == .Some(true) { return true }
+        }
+    }
+    false
+}
+
+priv fn dplug_opt_nonempty_param(params_opt: Option<std.json.Cursor>, key: str) -> Option<str> {
+    let .Some(p) = params_opt else { return .None }
+    match acp_json_opt_str(p, key) {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+}
+
+/// Parses `tools` metadata emitted by `plugin.activate` (retaining `name`, `description`, `inputSchema`).
+pub fn dplug_parse_tools_json(plugin_id: str, raw: str) -> Vec<PluginToolEntry> {
+    let out: Vec<PluginToolEntry> = []
+    if raw.is_empty() || raw == "[]" { return out }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let arr_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = arr_opt else { return out }
+    if acp_json_kind_or_null(arr) != .Array { return out }
+    let seen: Set<str> = Set.new()
+    loop {
+        let .Ok(.Some(item)) = (try arr.next_elem()) else { break }
+        if acp_json_kind_or_null(item) != .Object { continue }
+        let name = (acp_json_opt_str(item, "name") ?? "").trim()
+        if name.is_empty() || seen.contains(name) { continue }
+        seen.insert(name.clone())
+        let description = acp_json_opt_str(item, "description") ?? ""
+        let schema_raw = dplug_raw_field(item, "inputSchema", "{\"type\":\"object\",\"properties\":{}}")
+        let safe_schema = match ext_serve_validate_compact_json_object(schema_raw) {
+            .Ok(s) => s,
+            .Err(_) => "{\"type\":\"object\",\"properties\":{}}",
+        }
+        out.push(PluginToolEntry { name, plugin_id: plugin_id.clone(), description, input_schema_json: safe_schema })
+    }
+    out
+}
+
+// ============================================================================
+// M-102: Real `host.workspace.read` Helpers (Local + Remote SSH)
+// ============================================================================
+
+priv struct DplugWsTarget {
+    task_id: str
+    directory_id: str
+    machine_id: str
+    is_local: bool
+    root_path: str
+    base_ref: Option<str>
+}
+
+priv fn dplug_svc_temp_table_exists(db: SqliteDb, name: str) -> bool needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, name)?
+        s.step()? is .Row
+    } { .Ok(v) => v, .Err(_) => false }
+}
+
+priv fn dplug_svc_resolve_task_id(db: SqliteDb, params_opt: Option<std.json.Cursor>) -> str needs { SqliteFfi } {
+    if dplug_opt_nonempty_param(params_opt, "taskId") is .Some(tid) {
+        return "{\"taskId\":${std.json.encode<str>(tid)}}"
+    }
+    if dplug_opt_nonempty_param(params_opt, "conversationId") is .Some(cid) {
+        let found: Option<str> = match try {
+            let s = db.prepare("SELECT task_id, workspace_task_id FROM conversation WHERE id = ?1 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            let out: Option<str> = if s.step()? is .Row {
+                let t1 = s.column_text_opt(0)?
+                let t2 = s.column_text_opt(1)?
+                if t1 is .Some(v) && !v.trim().is_empty() { .Some(v.trim()) }
+                else if t2 is .Some(v) && !v.trim().is_empty() { .Some(v.trim()) }
+                else { .None }
+            } else { .None }
+            out
+        } { .Ok(v) => v, .Err(_) => .None }
+        if found is .Some(ftid) { return "{\"taskId\":${std.json.encode<str>(ftid)}}" }
+        if dplug_svc_temp_table_exists(db, "_domain_workspace_drafts") {
+            let draft_tid: Option<str> = match try {
+                let ds = db.prepare("SELECT task_id FROM _domain_workspace_drafts WHERE conversation_id = ?1 LIMIT 1;")?
+                defer ds.finalize_quiet()
+                ds.bind_text(1, cid)?
+                let out: Option<str> = if ds.step()? is .Row { ds.column_text_opt(0)? } else { .None }
+                out
+            } { .Ok(v) => v, .Err(_) => .None }
+            if draft_tid is .Some(dtid) && !dtid.trim().is_empty() {
+                return "{\"taskId\":${std.json.encode<str>(dtid.trim())}}"
+            }
+        }
+    }
+    "{\"taskId\":null}"
+}
+
+priv fn dplug_svc_find_section(snap: WireTargetSnapshot, name: str) -> Option<str> {
+    for i in 0..snap.sections.len() {
+        if snap.sections[i].name == name { return .Some(snap.sections[i].json.clone()) }
+    }
+    .None
+}
+
+/// DB-only workspace reads (`resolveTaskId`, `getTask`, `listTasks`, `listWorkspaces`)
+/// usable without `HostRuntimeState`.
+pub fn dplug_svc_workspace_read_db_only(
+    db: SqliteDb,
+    sub_method: str,
+    params_opt: Option<std.json.Cursor>,
+) -> Option<Result<str, ExtServeHostCallError>> needs { SqliteFfi } {
+    if sub_method == "resolveTaskId" {
+        return .Some(.Ok(dplug_svc_resolve_task_id(db, params_opt)))
+    }
+    if sub_method == "getTask" {
+        let .Some(task_id) = dplug_opt_nonempty_param(params_opt, "taskId") else {
+            return .Some(.Ok("{\"task\":null}"))
+        }
+        return match try domain_tasks_encode_detail(db, task_id) {
+            .Ok(.Some(detail_json)) => .Some(.Ok("{\"task\":$detail_json}")),
+            .Ok(.None) => .Some(.Ok("{\"task\":null}")),
+            .Err(err) => .Some(dplug_cb_err(-32_000, "db_error", err.format())),
+        }
+    }
+    if sub_method == "listTasks" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte('[')
+        let first = true
+        match try {
+            let s = db.prepare("SELECT id FROM task WHERE archived_at IS NULL ORDER BY updated_at DESC LIMIT 200;")?
+            defer s.finalize_quiet()
+            while s.step()? is .Row {
+                if domain_tasks_encode_detail(db, s.column_text(0)?)? is .Some(det) {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str(det)
+                }
+            }
+            ()
+        } { .Ok(_) => (), .Err(_) => () }
+        out.push_byte(']')
+        return .Some(.Ok("{\"tasks\":${out.into_str_lossy()}}"))
+    }
+    if sub_method == "listWorkspaces" {
+        return .Some(.Ok("{\"workspaces\":[]}"))
+    }
+    .None
+}
+
+priv fn dplug_svc_resolve_task_target(
+    db: SqliteDb,
+    task_id: str,
+    req_dir_id: Option<str>,
+) -> Result<DplugWsTarget, (str, str)> needs { SqliteFfi } {
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
+    let task_info: Option<(Option<str>, str, Option<str>, Option<str>)> = match try {
+        let s = db.prepare("SELECT project_id, workspace_mode, base_branch, worktree_path FROM task WHERE id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        let out: Option<(Option<str>, str, Option<str>, Option<str>)> = if s.step()? is .Row {
+            .Some((s.column_text_opt(0)?, s.column_text(1)?, s.column_text_opt(2)?, s.column_text_opt(3)?))
+        } else { .None }
+        out
+    } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
+    let .Some((proj_opt, ws_mode, base_branch, task_wt_path)) = task_info else {
+        return .Err(("unknown_task", "Unknown task: $task_id"))
+    }
+    let project_id = proj_opt ?? ""
+    if project_id.is_empty() {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let proj_ok = match try {
+        let ps = db.prepare("SELECT 1 FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, project_id)?
+        ps.step()? is .Row
+    } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
+    if !proj_ok {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let has_tw_rows = match try {
+        let hs = db.prepare("SELECT 1 FROM task_workspace WHERE task_id = ?1 LIMIT 1;")?
+        defer hs.finalize_quiet()
+        hs.bind_text(1, task_id)?
+        hs.step()? is .Row
+    } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
+    let bound_dir_id: Option<str> = match req_dir_id {
+        .Some(d) if !d.trim().is_empty() => .Some(d.trim()),
+        _ => {
+            let tw_first: Option<str> = match try host_sql_query_opt_text_1(
+                db, "SELECT directory_id FROM task_workspace WHERE task_id = ?1 ORDER BY position ASC LIMIT 1;", task_id,
+            ) { .Ok(v) => v, .Err(_) => .None }
+            if tw_first.is_some() { tw_first }
+            else {
+                let pd_first: Option<str> = match try host_sql_query_opt_text_1(
+                    db, "SELECT directory_id FROM project_directory WHERE project_id = ?1 ORDER BY position ASC LIMIT 1;", project_id,
+                ) { .Ok(v) => v, .Err(_) => .None }
+                if pd_first.is_some() { pd_first }
+                else {
+                    match try host_sql_query_opt_text_1(
+                        db,
+                        "SELECT prc.directory_id FROM project_repo_checkout prc
+                         LEFT JOIN project_repo pr ON pr.id = prc.repo_id
+                         WHERE prc.project_id = ?1
+                         ORDER BY pr.position ASC, prc.created_at ASC, prc.directory_id ASC LIMIT 1;",
+                        project_id,
+                    ) { .Ok(v) => v, .Err(_) => .None }
+                }
+            }
+        },
+    }
+    let .Some(dir_id) = bound_dir_id else {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let tw_row: Option<(Option<str>, Option<str>)> = match try {
+        let s = db.prepare("SELECT path, base_ref FROM task_workspace WHERE task_id = ?1 AND directory_id = ?2 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.bind_text(2, dir_id)?
+        let out: Option<(Option<str>, Option<str>)> = if s.step()? is .Row {
+            .Some((s.column_text_opt(0)?, s.column_text_opt(1)?))
+        } else { .None }
+        out
+    } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
+    if has_tw_rows && tw_row.is_none() {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let pdir_row: Option<(str, str)> = match try {
+        let s = db.prepare(
+            "SELECT d.machine_id, d.path FROM project_directory pd
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE pd.project_id = ?1 AND pd.directory_id = ?2 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        s.bind_text(2, dir_id)?
+        let out: Option<(str, str)> = if s.step()? is .Row {
+            .Some((s.column_text(0)?, s.column_text(1)?))
+        } else { .None }
+        out
+    } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
+    let resolved_dir: Option<(str, str)> = if pdir_row.is_some() {
+        pdir_row
+    } else {
+        match try {
+            let s = db.prepare(
+                "SELECT d.machine_id, d.path FROM project_repo_checkout prc
+                 JOIN directory d ON d.id = prc.directory_id
+                 WHERE prc.project_id = ?1 AND prc.directory_id = ?2 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, project_id)?
+            s.bind_text(2, dir_id)?
+            let out: Option<(str, str)> = if s.step()? is .Row {
+                .Some((s.column_text(0)?, s.column_text(1)?))
+            } else { .None }
+            out
+        } { .Ok(v) => v, .Err(err) => return .Err(("db_error", err.format())) }
+    }
+    let .Some((machine_id, dir_path)) = resolved_dir else {
+        return .Err(("no_workspace", "This workspace is unavailable"))
+    }
+    let mach_kind: str = match try host_sql_query_opt_text_1(db, "SELECT kind FROM machine WHERE id = ?1 LIMIT 1;", machine_id) {
+        .Ok(.Some(k)) => k,
+        _ => "primary",
+    }
+    let is_local = machine_id == primary_id || machine_id == "primary" || mach_kind == "primary"
+    let root_path = if ws_mode == "local" {
+        dir_path.clone()
+    } else {
+        match tw_row {
+            .Some((.Some(tp), _)) if !tp.is_empty() => tp.clone(),
+            _ => match task_wt_path {
+                .Some(wp) if !wp.is_empty() && !has_tw_rows => wp.clone(),
+                _ => return .Err(("no_workspace", "This workspace is unavailable")),
+            },
+        }
+    }
+    let base_ref: Option<str> = match base_branch {
+        .Some(bb) if !bb.is_empty() => .Some(bb.clone()),
+        _ => match tw_row { .Some((_, .Some(br))) if !br.is_empty() => .Some(br.clone()), _ => .None },
+    }
+    .Ok(DplugWsTarget { task_id: task_id.clone(), directory_id: dir_id, machine_id, is_local, root_path, base_ref })
+}
+
+priv fn dplug_is_hex_oid(s: str) -> bool {
+    let n = s.len()
+    if n < 7u64 || n > 64u64 { return false }
+    for i in 0..n {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+/// Parses `parseComparisonSnapshot` (`<target>:<oid>:<base>:<head>`).
+pub fn dplug_parse_comparison_snapshot(snap: str) -> Option<(str, str, str, str)> {
+    if snap.is_empty() { return .None }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..(snap.len() + 1u64) {
+        if i == snap.len() || snap.byte(i) == ':' {
+            parts.push(host_str_slice(snap, start, i))
+            start = i + 1u64
+        }
+    }
+    if parts.len() != 4u64 { return .None }
+    let target = parts[0].clone()
+    let oid = parts[1].clone()
+    let base = parts[2].clone()
+    let head = parts[3].clone()
+    if target.is_empty() || !dplug_is_hex_oid(oid) || !dplug_is_hex_oid(base) || !dplug_is_hex_oid(head) {
+        return .None
+    }
+    .Some((target, oid, base, head))
+}
+
+/// Computes the exact 10-hex SHA-256 fingerprint matching `services.ts` `fingerprintWorkingChanges`.
+pub fn dplug_fingerprint_working_changes(changes_arr_json: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let raw_bytes = host_str_bytes(changes_arr_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(arr)) && acp_json_kind_or_null(arr) == .Array {
+        let it = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if acp_json_kind_or_null(el) != .Object { continue }
+            buf.push_str(acp_json_opt_str(el, "path") ?? "")
+            buf.push_byte(0u8)
+            buf.push_str(acp_json_opt_str(el, "from") ?? "")
+            buf.push_byte(0u8)
+            buf.push_str(acp_json_opt_str(el, "change") ?? "")
+            buf.push_byte(0u8)
+            buf.push_i64(acp_json_opt_i64(el, "plus") ?? 0i64)
+            buf.push_byte(0u8)
+            buf.push_i64(acp_json_opt_i64(el, "minus") ?? 0i64)
+            buf.push_byte(0u8)
+            buf.push_str(if acp_json_bool_or(el, "staged", false) { "1" } else { "0" })
+            buf.push_byte(0u8)
+            buf.push_str(if acp_json_bool_or(el, "unstaged", false) { "1" } else { "0" })
+            buf.push_byte('\n')
+        }
+    }
+    let hex = host_sha256_str(buf.into_str_lossy())
+    if hex.len() >= 10u64 { host_str_slice(hex, 0u64, 10u64) } else { hex }
+}
+
+priv fn dplug_executor_of_detail(detail_doc: std.json.Cursor) -> Option<str> {
+    if acp_json_opt_str(detail_doc, "assignee") is .Some(a) && !a.is_empty() { return .Some(a) }
+    if acp_json_opt_field(detail_doc, "runs") is .Some(runs_arr) && acp_json_kind_or_null(runs_arr) == .Array {
+        let last_exec: Option<str> = .None
+        let it = runs_arr
+        loop {
+            let .Some(r) = acp_json_next_elem(mut it) else { break }
+            if acp_json_kind_or_null(r) == .Object && (acp_json_opt_str(r, "role") ?? "") == "executor" {
+                if acp_json_opt_str(r, "agentId") is .Some(aid) && !aid.is_empty() { last_exec = .Some(aid) }
+            }
+        }
+        return last_exec
+    }
+    .None
+}
+
+priv fn dplug_first_dir_id_of_detail(detail_doc: std.json.Cursor) -> Option<str> {
+    if acp_json_opt_field(detail_doc, "directoryIds") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+        let it = arr
+        if acp_json_next_elem(mut it) is .Some(el) {
+            if (try el.as_str()) is .Ok(s) && !s.is_empty() { return .Some(s) }
+        }
+    }
+    .None
+}
+
+priv fn dplug_ws_call_status(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: DplugWsTarget,
+    req_dir_id: Option<str>,
+    now_ms: i64,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    if !target.is_local {
+        if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
+        let pw = std.json.Writer.with_capacity(256)
+        pw.begin_object()
+        pw.field_str("root", target.root_path)
+        pw.field_bool("refreshRemote", false)
+        if target.base_ref is .Some(b) { pw.field_str("base", b) }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.status", pw.finish(), 20_000u64, .None) {
+            .Ok((raw, _)) => .Ok(raw),
+            .Err((code, msg)) => dplug_cb_err(-32_000, code, msg),
+        }
+    }
+    let aw = std.json.Writer.with_capacity(128)
+    aw.begin_object()
+    aw.field_str("taskId", target.task_id)
+    if req_dir_id is .Some(d) && !d.is_empty() { aw.field_str("directoryId", d) }
+    aw.end_object()
+    match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "status", aw.finish(), CallerContext.local(0u64, now_ms), now_ms) {
+        .Some(.Ok { result_json, .. }) => .Ok(result_json),
+        .Some(.Err { message, problem_code }) => dplug_cb_err(-32_000, problem_code ?? "workspace_error", message),
+        .None => dplug_cb_err(-32_000, "workspace_unavailable", "taskWorkspace.status unavailable"),
+    }
+}
+
+priv fn dplug_ws_call_diff(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: DplugWsTarget,
+    req_dir_id: Option<str>,
+    path: str,
+    from_opt: Option<str>,
+    committed_opt: Option<str>,
+    now_ms: i64,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    if !target.is_local {
+        if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
+        let pw = std.json.Writer.with_capacity(256)
+        pw.begin_object()
+        pw.field_str("root", target.root_path)
+        pw.field_str("path", path)
+        if from_opt is .Some(f) && !f.is_empty() { pw.field_str("from", f) }
+        if committed_opt is .Some(c) && !c.is_empty() { pw.field_str("committed", c) }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diff", pw.finish(), 20_000u64, .None) {
+            .Ok((raw, _)) => {
+                let rb = host_str_bytes(raw)
+                let rc = std.json.Cursor.new(rb.view_of())
+                if host_json_parse_object(mut rc) is .Ok(rdoc) {
+                    if acp_json_opt_str(rdoc, "error") is .Some(ec) && !ec.is_empty() {
+                        return dplug_cb_err(-32_000, ec, "remote workspace diff failed: $ec")
+                    }
+                    if acp_json_opt_field(rdoc, "diff").is_some() { return .Ok(dplug_raw_field(rdoc, "diff", raw)) }
+                }
+                .Ok(raw)
+            },
+            .Err((code, msg)) => dplug_cb_err(-32_000, code, msg),
+        }
+    }
+    let aw = std.json.Writer.with_capacity(256)
+    aw.begin_object()
+    aw.field_str("taskId", target.task_id)
+    aw.field_str("path", path)
+    if req_dir_id is .Some(d) && !d.is_empty() { aw.field_str("directoryId", d) }
+    if from_opt is .Some(f) && !f.is_empty() { aw.field_str("from", f) }
+    if committed_opt is .Some(c) && !c.is_empty() { aw.field_str("committed", c) }
+    aw.end_object()
+    match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diff", aw.finish(), CallerContext.local(0u64, now_ms), now_ms) {
+        .Some(.Ok { result_json, .. }) => .Ok(result_json),
+        .Some(.Err { message, problem_code }) => dplug_cb_err(-32_000, problem_code ?? "workspace_error", message),
+        .None => dplug_cb_err(-32_000, "workspace_unavailable", "taskWorkspace.diff unavailable"),
+    }
+}
+
+priv fn dplug_ws_handle_read_snapshot(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    params_opt: Option<std.json.Cursor>,
+    now_ms: i64,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let .Some(task_id) = dplug_opt_nonempty_param(params_opt, "taskId") else {
+        return dplug_cb_err(-32_602, "bad_args", "readSnapshot requires taskId")
+    }
+    let req_dir_id = dplug_opt_nonempty_param(params_opt, "directoryId")
+    let req_committed = dplug_opt_nonempty_param(params_opt, "committed")
+    let detail_json = match try domain_tasks_encode_detail(db, task_id) {
+        .Ok(.Some(dj)) => dj,
+        .Ok(.None) => return dplug_cb_err(-32_000, "unknown_task", "Unknown task: $task_id"),
+        .Err(err) => return dplug_cb_err(-32_000, "db_error", err.format()),
+    }
+    let det_bytes = host_str_bytes(detail_json)
+    let det_cur = std.json.Cursor.new(det_bytes.view_of())
+    let det_doc = match host_json_parse_object(mut det_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return dplug_cb_err(-32_000, "db_error", msg),
+    }
+
+    let task_number = acp_json_opt_i64(det_doc, "number") ?? 1i64
+    let task_title = acp_json_opt_str(det_doc, "title") ?? ""
+    let task_status = acp_json_opt_str(det_doc, "status") ?? "todo"
+    let project_id = acp_json_opt_str(det_doc, "projectId")
+    let executor_agent = dplug_executor_of_detail(det_doc)
+    let directory_id = match req_dir_id {
+        .Some(d) => d.clone(),
+        .None => match dplug_first_dir_id_of_detail(det_doc) {
+            .Some(d) => d,
+            .None => match project_id { .Some(pid) if !pid.is_empty() => pid.clone(), _ => "default" },
+        },
+    }
+    let ws_base: Option<str> = match acp_json_opt_field(det_doc, "workspace") {
+        .Some(ws_obj) if acp_json_kind_or_null(ws_obj) == .Object => acp_json_opt_str(ws_obj, "base"),
+        _ => .None,
+    }
+    let target = match dplug_svc_resolve_task_target(db, task_id, req_dir_id) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return dplug_cb_err(-32_000, code, msg),
+    }
+    let status_json = dplug_ws_call_status(db, mut rt, target, req_dir_id, now_ms)?
+    let st_bytes = host_str_bytes(status_json)
+    let st_cur = std.json.Cursor.new(st_bytes.view_of())
+    let st_doc = match host_json_parse_object(mut st_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return dplug_cb_err(-32_000, "workspace_error", msg),
+    }
+
+    let repo_path = acp_json_opt_str(st_doc, "path") ?? ""
+    let branch_opt = acp_json_opt_str(st_doc, "branch")
+    let working_changes_json = dplug_raw_field(st_doc, "changes", "[]")
+    let cmp_target: Option<str> = .None
+    let committed_snap: Option<str> = .None
+    let committed_changes_json = "[]"
+    if acp_json_opt_field(st_doc, "comparison") is .Some(cmp_obj) && acp_json_kind_or_null(cmp_obj) == .Object {
+        cmp_target = acp_json_opt_str(cmp_obj, "target")
+        if acp_json_opt_field(cmp_obj, "committed") is .Some(cm_obj) && acp_json_kind_or_null(cm_obj) == .Object {
+            committed_snap = acp_json_opt_str(cm_obj, "snapshot")
+            committed_changes_json = dplug_raw_field(cm_obj, "changes", "[]")
+        }
+    }
+    if req_committed is .Some(rc) {
+        let ok = match committed_snap { .Some(cs) => cs == rc, .None => false }
+        if !ok { return dplug_cb_err(-32_000, "stale_comparison", "Refresh the comparison") }
+    }
+    let use_committed = req_committed.is_some() || (working_changes_json == "[]" && committed_changes_json != "[]")
+    let effective_committed: Option<str> = if use_committed { committed_snap.clone() } else { .None }
+    let changes_json = if use_committed { committed_changes_json } else { working_changes_json }
+    let parsed_snap: Option<(str, str, str, str)> = match effective_committed {
+        .Some(ec) => dplug_parse_comparison_snapshot(ec),
+        .None => match committed_snap { .Some(cs) => dplug_parse_comparison_snapshot(cs), .None => .None },
+    }
+    let base_ref = match parsed_snap {
+        .Some((pt, _, _, _)) => pt.clone(),
+        .None => match cmp_target {
+            .Some(ct) if !ct.is_empty() => ct,
+            _ => match ws_base { .Some(wb) if !wb.is_empty() => wb, _ => "HEAD" },
+        },
+    }
+    let raw_head = match parsed_snap {
+        .Some((_, _, _, ph)) => ph.clone(),
+        .None => match branch_opt { .Some(br) if !br.is_empty() => br.clone(), _ => "HEAD" },
+    }
+    let head_sha = if !use_committed && changes_json != "[]" {
+        "${raw_head}+wt:${dplug_fingerprint_working_changes(changes_json)}"
+    } else { raw_head }
+
+    let out = std.bytes.Bytes.with_capacity(status_json.len() + changes_json.len() + 384)
+    out.push_str("{\"snapshot\":{\"taskId\":${std.json.encode<str>(task_id)},\"taskNumber\":$task_number,\"taskTitle\":${std.json.encode<str>(task_title)},\"taskStatus\":${std.json.encode<str>(task_status)},\"executorAgentId\":")
+    match executor_agent { .Some(ea) => out.push_str(std.json.encode<str>(ea)), .None => out.push_str("null") }
+    out.push_str(",\"projectId\":")
+    match project_id { .Some(pid) => out.push_str(std.json.encode<str>(pid)), .None => out.push_str("null") }
+    out.push_str(",\"directoryId\":${std.json.encode<str>(directory_id)},\"repoPath\":${std.json.encode<str>(repo_path)},\"branch\":")
+    match branch_opt { .Some(br) => out.push_str(std.json.encode<str>(br)), .None => out.push_str("null") }
+    out.push_str(",\"baseRef\":${std.json.encode<str>(base_ref)},\"headSha\":${std.json.encode<str>(head_sha)}")
+    if effective_committed is .Some(ec) && !ec.is_empty() {
+        out.push_str(",\"committedSnapshot\":${std.json.encode<str>(ec)}")
+    }
+    out.push_str(",\"changes\":$changes_json,\"status\":$status_json}}")
+    .Ok(out.into_str_lossy())
+}
+
+priv fn dplug_batch_key(path: str, from_opt: Option<str>) -> str {
+    match from_opt {
+        .Some(f) => "[${std.json.encode<str>(path)},${std.json.encode<str>(f)}]",
+        .None => "[${std.json.encode<str>(path)},null]",
+    }
+}
+
+priv fn dplug_ws_handle_read_diffs(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    params_opt: Option<std.json.Cursor>,
+    now_ms: i64,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let .Some(task_id) = dplug_opt_nonempty_param(params_opt, "taskId") else {
+        return dplug_cb_err(-32_602, "bad_args", "readDiffs requires taskId")
+    }
+    let req_dir_id = dplug_opt_nonempty_param(params_opt, "directoryId")
+    let committed_opt = dplug_opt_nonempty_param(params_opt, "committed")
+    let req_items: Vec<(str, Option<str>)> = []
+    if params_opt is .Some(p) {
+        if acp_json_opt_field(p, "changes") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+            let it = arr
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                if acp_json_opt_str(el, "path") is .Some(path) && !path.is_empty() {
+                    let from_opt: Option<str> = match acp_json_opt_str(el, "from") {
+                        .Some(f) if !f.is_empty() => .Some(f),
+                        _ => .None,
+                    }
+                    req_items.push((path, from_opt))
+                }
+            }
+        }
+    }
+    if req_items.is_empty() { return .Ok("{\"diffs\":[]}") }
+    let target = match dplug_svc_resolve_task_target(db, task_id, req_dir_id) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return dplug_cb_err(-32_000, code, msg),
+    }
+    let items_buf = std.bytes.Bytes.with_capacity(256)
+    items_buf.push_byte('[')
+    for i in 0..req_items.len() {
+        if i > 0 { items_buf.push_byte(',') }
+        let (path, from_opt) = req_items[i]
+        items_buf.push_str("{\"path\":${std.json.encode<str>(path)}")
+        if from_opt is .Some(f) { items_buf.push_str(",\"from\":${std.json.encode<str>(f)}") }
+        items_buf.push_byte('}')
+    }
+    items_buf.push_byte(']')
+    let items_json = items_buf.into_str_lossy()
+
+    let batch_raw = if !target.is_local {
+        if target.root_path.is_empty() { return dplug_cb_err(-32_000, "no_workspace", "This workspace is unavailable") }
+        let c_part = match committed_opt { .Some(c) => ",\"committed\":${std.json.encode<str>(c)}", .None => "" }
+        let req_p = "{\"root\":${std.json.encode<str>(target.root_path)},\"items\":$items_json$c_part}"
+        match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.diffBatch", req_p, 20_000u64, .None) {
+            .Ok((raw, _)) => raw,
+            .Err((code, msg)) => return dplug_cb_err(-32_000, code, msg),
+        }
+    } else {
+        let d_part = match req_dir_id { .Some(d) => ",\"directoryId\":${std.json.encode<str>(d)}", .None => "" }
+        let c_part = match committed_opt { .Some(c) => ",\"committed\":${std.json.encode<str>(c)}", .None => "" }
+        let req_a = "{\"taskId\":${std.json.encode<str>(task_id)}$d_part$c_part,\"items\":$items_json}"
+        match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diffBatch", req_a, CallerContext.local(0u64, now_ms), now_ms) {
+            .Some(.Ok { result_json, .. }) => result_json,
+            .Some(.Err { message, problem_code }) => return dplug_cb_err(-32_000, problem_code ?? "workspace_error", message),
+            .None => return dplug_cb_err(-32_000, "workspace_unavailable", "taskWorkspace.diffBatch unavailable"),
+        }
+    }
+    let bbytes = host_str_bytes(batch_raw)
+    let bcur = std.json.Cursor.new(bbytes.view_of())
+    let results_opt: Option<std.json.Cursor> = match host_json_parse_object(mut bcur) {
+        .Ok(bdoc) => acp_json_opt_field(bdoc, "results"),
+        .Err(_) => .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(batch_raw.len() + 128)
+    out.push_str("{\"diffs\":[")
+    for i in 0..req_items.len() {
+        if i > 0 { out.push_byte(',') }
+        let (path, from_opt) = req_items[i]
+        let entry_opt: Option<std.json.Cursor> = match results_opt {
+            .Some(robj) if acp_json_kind_or_null(robj) == .Object => acp_json_opt_field(robj, dplug_batch_key(path, from_opt)),
+            _ => .None,
+        }
+        let diff_json = match entry_opt {
+            .Some(entry) if acp_json_kind_or_null(entry) == .Object => {
+                if !acp_json_bool_or(entry, "ok", true) {
+                    return dplug_cb_err(-32_000, acp_json_opt_str(entry, "code") ?? "workspace_error", acp_json_opt_str(entry, "message") ?? "diff failed")
+                }
+                if acp_json_opt_field(entry, "diff").is_some() { dplug_raw_field(entry, "diff", "{}") }
+                else { dplug_ws_call_diff(db, mut rt, target, req_dir_id, path, from_opt, committed_opt, now_ms)? }
+            },
+            _ => dplug_ws_call_diff(db, mut rt, target, req_dir_id, path, from_opt, committed_opt, now_ms)?,
+        }
+        out.push_str(diff_json)
+    }
+    out.push_str("]}")
+    .Ok(out.into_str_lossy())
+}
+
+priv fn dplug_truncate_utf8_chars(text: str, max_chars: u64) -> str {
+    let chars: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    let n = text.len()
+    while byte_pos < n && chars < max_chars {
+        let lead = text.byte(byte_pos)
+        let step: u64 = if lead < 0x80u8 { 1u64 } else if (lead & 0xE0u8) == 0xC0u8 { 2u64 } else if (lead & 0xF0u8) == 0xE0u8 { 3u64 } else if (lead & 0xF8u8) == 0xF0u8 { 4u64 } else { 1u64 }
+        if byte_pos + step > n { break }
+        byte_pos += step
+        chars += 1u64
+    }
+    if byte_pos >= n { return text.clone() }
+    "${host_str_slice(text, 0u64, byte_pos)}\n…(truncated)"
+}
+
+priv fn dplug_ws_handle_read_project_docs(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    params_opt: Option<std.json.Cursor>,
+    now_ms: i64,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let .Some(task_id) = dplug_opt_nonempty_param(params_opt, "taskId") else { return .Ok("{\"docs\":[]}") }
+    let req_dir_id = dplug_opt_nonempty_param(params_opt, "directoryId")
+    let target = match dplug_svc_resolve_task_target(db, task_id, req_dir_id) { .Ok(t) => t, .Err(_) => return .Ok("{\"docs\":[]}") }
+    let doc_paths: Vec<str> = ["AGENTS.md", "docs/code-standards.md", "LESSONS.md"]
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"docs\":[")
+    let written: u64 = 0u64
+    let caller = CallerContext.local(0u64, now_ms)
+    for i in 0..doc_paths.len() {
+        let doc_path = doc_paths[i]
+        let content_opt: Option<str> = if target.is_local {
+            let d_part = match req_dir_id { .Some(d) => ",\"directoryId\":${std.json.encode<str>(d)}", .None => "" }
+            let args = "{\"taskId\":${std.json.encode<str>(task_id)},\"path\":${std.json.encode<str>(doc_path)}$d_part}"
+            match domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", args, caller, now_ms) {
+                .Some(.Ok { result_json, .. }) => {
+                    let fb = host_str_bytes(result_json)
+                    let fc = std.json.Cursor.new(fb.view_of())
+                    match host_json_parse_object(mut fc) {
+                        .Ok(fdoc) if (acp_json_opt_str(fdoc, "kind") ?? "") == "text" => {
+                            if acp_json_opt_field(fdoc, "lines") is .Some(larr) && acp_json_kind_or_null(larr) == .Array {
+                                let joined = std.bytes.Bytes.with_capacity(1024)
+                                let it = larr
+                                let lc: u64 = 0u64
+                                loop {
+                                    let .Some(el) = acp_json_next_elem(mut it) else { break }
+                                    if (try el.as_str()) is .Ok(line) {
+                                        if lc > 0 { joined.push_byte('\n') }
+                                        joined.push_str(line)
+                                        lc += 1u64
+                                    }
+                                }
+                                let txt = joined.into_str_lossy()
+                                if txt.trim().is_empty() { .None } else { .Some(txt) }
+                            } else { .None }
+                        },
+                        _ => .None,
+                    }
+                },
+                _ => .None,
+            }
+        } else if !target.root_path.is_empty() {
+            let rp = "{\"root\":${std.json.encode<str>(target.root_path)},\"args\":[\"show\",${std.json.encode<str>("HEAD:$doc_path")}]}"
+            match ssh_remote_machine_rpc(db, rt, target.machine_id, "git.run", rp, 10_000u64, .None) {
+                .Ok((raw, _)) => {
+                    let rb = host_str_bytes(raw)
+                    let rc = std.json.Cursor.new(rb.view_of())
+                    match host_json_parse_object(mut rc) {
+                        .Ok(rdoc) if acp_json_bool_or(rdoc, "ok", false) => {
+                            let txt = acp_json_opt_str(rdoc, "stdout") ?? ""
+                            if txt.trim().is_empty() { .None } else { .Some(txt) }
+                        },
+                        _ => .None,
+                    }
+                },
+                .Err(_) => .None,
+            }
+        } else { .None }
+        if content_opt is .Some(raw_content) {
+            let capped = dplug_truncate_utf8_chars(raw_content, DPLUG_MAX_PROJECT_DOC_CHARS)
+            if written > 0 { out.push_byte(',') }
+            written += 1u64
+            out.push_str("{\"path\":${std.json.encode<str>(doc_path)},\"content\":${std.json.encode<str>(capped)}}")
+        }
+    }
+    out.push_str("]}")
+    .Ok(out.into_str_lossy())
+}
+
+// ============================================================================
+// M-102: `readPullRequestDiff` (Local `gh`/`glab` + Remote SSH `workspace.pullRequestDiff`)
+// ============================================================================
+
+pub struct DplugPrLink {
+    pub url: str
+    pub host: str
+    pub project: str
+    pub number: i64
+    pub is_lab: bool
+}
+
+priv fn dplug_parse_nonneg_i64_digits(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 12u64 { return .None }
+    let acc: i64 = 0i64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10i64 + (c - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn dplug_parse_i64_digits(s: str) -> Option<i64> {
+    match dplug_parse_nonneg_i64_digits(s) {
+        .Some(v) if v > 0i64 => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn dplug_parse_nonneg_count(doc: std.json.Cursor, key: str) -> Option<i64> {
+    if acp_json_opt_i64(doc, key) is .Some(v) && v >= 0i64 { return .Some(v) }
+    if acp_json_opt_str(doc, key) is .Some(s) { return dplug_parse_nonneg_i64_digits(s) }
+    .None
+}
+
+priv fn dplug_find_substr(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() { return .None }
+    for i in 0..(hay.len() - needle.len() + 1u64) {
+        if host_str_slice(hay, i, i + needle.len()) == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn dplug_parse_linked_pr_url(raw_url: str) -> Option<DplugPrLink> {
+    let url = raw_url.trim()
+    if !host_starts_with(url, "https://") { return .None }
+    let rest = host_str_slice(url, 8u64, url.len())
+    let .Some(slash) = host_str_find_byte(rest, '/', 0u64) else { return .None }
+    let host = host_ascii_lower(host_str_slice(rest, 0u64, slash))
+    let path = host_str_slice(rest, slash + 1u64, rest.len())
+    let (marker, is_lab) = if host == "github.com" { ("/pull/", false) } else if host == "gitlab.com" { ("/-/merge_requests/", true) } else { return .None }
+    let .Some(idx) = dplug_find_substr(path, marker) else { return .None }
+    let project = host_str_slice(path, 0u64, idx)
+    let num_str = host_str_slice(path, idx + marker.len(), path.len())
+    if project.is_empty() || host_str_find_byte(project, '/', 0u64).is_none() { return .None }
+    let .Some(num) = dplug_parse_i64_digits(num_str) else { return .None }
+    let canon = "https://$host/$project$marker$num"
+    if canon != url { return .None }
+    .Some(DplugPrLink { url: canon, host, project, number: num, is_lab })
+}
+
+priv fn dplug_url_encode_path(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' { out.push_str("%2F") } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn dplug_run_cli_capture(
+    bin: str,
+    args: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+    max_bytes: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+    }
+    let child = match try std.sys.spawn_io(cmd, opts) { .Ok(c) => move c, .Err(_) => return .None }
+    let stdout = std.bytes.Bytes.with_capacity(4096)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let ok = true
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { ok = false; break }
+        let rem = deadline - now
+        let step = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        match try child.read_stdout_within(mut stdout, step) {
+            .Ok(0u64) => break,
+            .Ok(_) => if stdout.len() > max_bytes { ok = false; break },
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => continue,
+            .Err(_) => { ok = false; break },
+        }
+    }
+    if !ok { child.abort(); return .None }
+    let code: i32 = match try child.wait() {
+        .Ok(.Code { code }) => code.to_i32(),
+        _ => -1i32,
+    }
+    if code != 0i32 { return .None }
+    .Some(stdout.into_str_lossy())
+}
+
+priv fn dplug_parse_hunk_hdr_simple(line: str) -> Option<(i64, i64, i64, i64, str)> {
+    if !host_starts_with(line, "@@ -") { return .None }
+    let rest = host_str_slice(line, 4u64, line.len())
+    let .Some(sp1) = host_str_find_byte(rest, ' ', 0u64) else { return .None }
+    let old_part = host_str_slice(rest, 0u64, sp1)
+    let after_old = host_str_slice(rest, sp1 + 1u64, rest.len())
+    if !host_starts_with(after_old, "+") { return .None }
+    let new_and_rest = host_str_slice(after_old, 1u64, after_old.len())
+    let .Some(sp2) = host_str_find_byte(new_and_rest, ' ', 0u64) else { return .None }
+    let new_part = host_str_slice(new_and_rest, 0u64, sp2)
+    let tail = host_str_slice(new_and_rest, sp2 + 1u64, new_and_rest.len())
+    if !host_starts_with(tail, "@@") { return .None }
+    let heading = host_str_slice(tail, 2u64, tail.len()).trim()
+    let (os, ol) = match host_str_find_byte(old_part, ',', 0u64) {
+        .Some(c) => (dplug_parse_i64_digits(host_str_slice(old_part, 0u64, c)) ?? 0i64, dplug_parse_i64_digits(host_str_slice(old_part, c + 1u64, old_part.len())) ?? 0i64),
+        .None => (dplug_parse_i64_digits(old_part) ?? 0i64, 1i64),
+    }
+    let (ns, nl) = match host_str_find_byte(new_part, ',', 0u64) {
+        .Some(c) => (dplug_parse_i64_digits(host_str_slice(new_part, 0u64, c)) ?? 0i64, dplug_parse_i64_digits(host_str_slice(new_part, c + 1u64, new_part.len())) ?? 0i64),
+        .None => (dplug_parse_i64_digits(new_part) ?? 0i64, 1i64),
+    }
+    .Some((os, ol, ns, nl, heading))
+}
+
+pub fn dplug_encode_pr_file_diff(row: std.json.Cursor, is_lab: bool) -> Option<(str, str, bool)> {
+    let path = if is_lab { acp_json_opt_str(row, "new_path") ?? "" } else { acp_json_opt_str(row, "filename") ?? "" }
+    if path.is_empty() || !domain_workspace_valid_rel_path(path) { return .None }
+    let prev_opt = if is_lab { acp_json_opt_str(row, "old_path") } else { acp_json_opt_str(row, "previous_filename") }
+    let status = acp_json_opt_str(row, "status") ?? ""
+    let change = if status == "renamed" || acp_json_bool_or(row, "renamed_file", false) { "renamed" }
+        else if status == "removed" || acp_json_bool_or(row, "deleted_file", false) { "deleted" }
+        else if status == "added" || acp_json_bool_or(row, "new_file", false) { "added" }
+        else { "modified" }
+    let from_opt: Option<str> = if change == "renamed" {
+        match prev_opt { .Some(p) if domain_workspace_valid_rel_path(p) => .Some(p), _ => return .None }
+    } else { .None }
+    let patch = (if is_lab { acp_json_opt_str(row, "diff") } else { acp_json_opt_str(row, "patch") }) ?? ""
+    let missing_patch = patch.trim().is_empty()
+    let lines = patch.lines()
+    let hunks_buf = std.bytes.Bytes.with_capacity(patch.len() + 128)
+    hunks_buf.push_byte('[')
+    let hunk_count: u64 = 0u64
+    let in_hunk = false
+    let line_in_hunk: u64 = 0u64
+    let cur_ol: i64 = 0i64
+    let cur_nl: i64 = 0i64
+    let seen_ol: i64 = 0i64
+    let seen_nl: i64 = 0i64
+    let shown: u64 = 0u64
+    let plus: i64 = 0i64
+    let minus: i64 = 0i64
+    let truncated = acp_json_bool_or(row, "too_large", false) || acp_json_bool_or(row, "collapsed", false)
+    for i in 0..lines.len() {
+        let raw_l = lines[i]
+        let line = if !raw_l.is_empty() && raw_l.byte(raw_l.len() - 1u64) == '\r' { host_str_slice(raw_l, 0u64, raw_l.len() - 1u64) } else { raw_l }
+        if dplug_parse_hunk_hdr_simple(line) is .Some((os, ol, ns, nl, heading)) {
+            if in_hunk {
+                if seen_ol != cur_ol || seen_nl != cur_nl { truncated = true }
+                hunks_buf.push_str("]}")
+            }
+            if shown >= DPLUG_PR_PATCH_MAX_LINES { truncated = true; in_hunk = false; continue }
+            if hunk_count > 0 { hunks_buf.push_byte(',') }
+            hunk_count += 1u64
+            in_hunk = true
+            line_in_hunk = 0u64
+            cur_ol = ol
+            cur_nl = nl
+            seen_ol = 0i64
+            seen_nl = 0i64
+            hunks_buf.push_str("{\"oldStart\":$os,\"oldLines\":$ol,\"newStart\":$ns,\"newLines\":$nl")
+            if !heading.is_empty() { hunks_buf.push_str(",\"heading\":${std.json.encode<str>(heading)}") }
+            hunks_buf.push_str(",\"lines\":[")
+            continue
+        }
+        if in_hunk && !line.is_empty() {
+            let pfx = line.byte(0)
+            if pfx == '+' || pfx == '-' || pfx == ' ' {
+                if shown >= DPLUG_PR_PATCH_MAX_LINES { truncated = true; continue }
+                let kind = if pfx == '+' { plus += 1i64; seen_nl += 1i64; "add" }
+                    else if pfx == '-' { minus += 1i64; seen_ol += 1i64; "del" }
+                    else { seen_ol += 1i64; seen_nl += 1i64; "context" }
+                let body = host_str_slice(line, 1u64, line.len())
+                let capped = if body.len() > DPLUG_PR_LINE_MAX_BYTES { truncated = true; dplug_truncate_utf8_chars(body, 1024u64) } else { body }
+                if line_in_hunk > 0 { hunks_buf.push_byte(',') }
+                line_in_hunk += 1u64
+                shown += 1u64
+                hunks_buf.push_str("{\"kind\":${std.json.encode<str>(kind)},\"text\":${std.json.encode<str>(capped)}}")
+            }
+        }
+    }
+    if in_hunk {
+        if seen_ol != cur_ol || seen_nl != cur_nl { truncated = true }
+        hunks_buf.push_str("]}")
+    }
+    hunks_buf.push_byte(']')
+    let meta_only = change == "renamed" && (acp_json_opt_i64(row, "additions") ?? 0i64) == 0i64 && (acp_json_opt_i64(row, "deletions") ?? 0i64) == 0i64
+    if (missing_patch && !meta_only) || (!missing_patch && hunk_count == 0u64) { truncated = true }
+    if !is_lab && (acp_json_opt_i64(row, "additions") != .Some(plus) || acp_json_opt_i64(row, "deletions") != .Some(minus)) {
+        truncated = true
+    }
+    let from_json = match from_opt { .Some(f) => std.json.encode<str>(f), .None => "null" }
+    let trunc_s = if truncated { "true" } else { "false" }
+    let diff_json = "{\"path\":${std.json.encode<str>(path)},\"from\":$from_json,\"change\":${std.json.encode<str>(change)},\"binary\":false,\"truncated\":$trunc_s,\"plus\":$plus,\"minus\":$minus,\"hunks\":${hunks_buf.into_str_lossy()}}"
+    .Some((path, diff_json, truncated))
+}
+
+pub fn dplug_extract_pr_revision(raw_json: str, link: DplugPrLink) -> Option<(str, str, Option<i64>)> {
+    let bytes = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) { .Ok(d) => d, .Err(_) => return .None }
+    let num = if link.is_lab { acp_json_opt_i64(doc, "iid") } else { acp_json_opt_i64(doc, "number") }
+    if num != .Some(link.number) { return .None }
+    let canonical_raw = if link.is_lab { acp_json_opt_str(doc, "web_url") ?? "" } else { acp_json_opt_str(doc, "html_url") ?? "" }
+    let .Some(canon_link) = dplug_parse_linked_pr_url(canonical_raw) else { return .None }
+    if canon_link.url != link.url { return .None }
+    let (head_sha, base_sha) = if link.is_lab {
+        match acp_json_opt_field(doc, "diff_refs") {
+            .Some(dr) if acp_json_kind_or_null(dr) == .Object => (acp_json_opt_str(dr, "head_sha") ?? "", acp_json_opt_str(dr, "base_sha") ?? ""),
+            _ => ("", ""),
+        }
+    } else {
+        let h = match acp_json_opt_field(doc, "head") { .Some(ho) if acp_json_kind_or_null(ho) == .Object => acp_json_opt_str(ho, "sha") ?? "", _ => "" }
+        let b = match acp_json_opt_field(doc, "base") { .Some(bo) if acp_json_kind_or_null(bo) == .Object => acp_json_opt_str(bo, "sha") ?? "", _ => "" }
+        (h, b)
+    }
+    if !dplug_is_hex_oid(head_sha) || !dplug_is_hex_oid(base_sha) { return .None }
+    let count = if link.is_lab { dplug_parse_nonneg_count(doc, "changes_count") } else { dplug_parse_nonneg_count(doc, "changed_files") }
+    .Some((head_sha, base_sha, count))
+}
+
+priv fn dplug_ws_handle_read_pr_diff(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    params_opt: Option<std.json.Cursor>,
+) -> Result<str, ExtServeHostCallError> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let task_id = dplug_opt_nonempty_param(params_opt, "taskId") ?? ""
+    let url = dplug_opt_nonempty_param(params_opt, "url") ?? ""
+    let req_dir_id = dplug_opt_nonempty_param(params_opt, "directoryId")
+    let .Some(link) = dplug_parse_linked_pr_url(url) else { return .Ok("{\"diff\":{\"error\":\"unsupported\"}}") }
+    let target = match dplug_svc_resolve_task_target(db, task_id, req_dir_id) { .Ok(t) => t, .Err(_) => return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+    if !target.is_local {
+        if target.root_path.is_empty() { return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+        let rp = "{\"root\":${std.json.encode<str>(target.root_path)},\"url\":${std.json.encode<str>(link.url)}}"
+        return match ssh_remote_machine_rpc(db, rt, target.machine_id, "workspace.pullRequestDiff", rp, DPLUG_PR_DIFF_TIMEOUT_MS, .None) {
+            .Ok((raw, _)) => .Ok("{\"diff\":$raw}"),
+            .Err(_) => .Ok("{\"diff\":{\"error\":\"unavailable\"}}"),
+        }
+    }
+    let cli_bin = if link.is_lab { "glab" } else { "gh" }
+    let endpoint = if link.is_lab { "projects/${dplug_url_encode_path(link.project)}/merge_requests/${link.number}" } else { "repos/${link.project}/pulls/${link.number}" }
+    let .Some(meta_before) = dplug_run_cli_capture(cli_bin, ["api", "--hostname", link.host.clone(), endpoint.clone()], target.root_path, 10_000u64, 1_048_576u64) else {
+        return .Ok("{\"diff\":{\"error\":\"unavailable\"}}")
+    }
+    let .Some((head_sha, base_sha, count_opt)) = dplug_extract_pr_revision(meta_before, link) else { return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+    let files_base = if link.is_lab { "$endpoint/diffs?per_page=100" } else { "$endpoint/files?per_page=100" }
+    let diffs_buf = std.bytes.Bytes.with_capacity(4096)
+    diffs_buf.push_byte('[')
+    let diff_count: u64 = 0u64
+    let used_bytes: u64 = 0u64
+    let truncated = false
+    let seen: Set<str> = Set.new()
+    let page: u64 = 1u64
+    while page <= 5u64 {
+        let page_ep = if page == 1u64 { files_base.clone() } else { "$files_base&page=$page" }
+        let .Some(files_raw) = dplug_run_cli_capture(cli_bin, ["api", "--hostname", link.host.clone(), page_ep], target.root_path, 10_000u64, 8_388_608u64) else {
+            return .Ok("{\"diff\":{\"error\":\"unavailable\"}}")
+        }
+        let fbytes = host_str_bytes(files_raw)
+        let fcur = std.json.Cursor.new(fbytes.view_of())
+        let farr = match try fcur.next_doc() { .Ok(.Some(v)) if acp_json_kind_or_null(v) == .Array => v, _ => return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+        let page_len: u64 = 0u64
+        let over_cap = false
+        let it = farr
+        loop {
+            let .Some(item) = acp_json_next_elem(mut it) else { break }
+            page_len += 1u64
+            if page_len > 100u64 { return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+            if over_cap { continue }
+            if acp_json_kind_or_null(item) != .Object { truncated = true; continue }
+            let .Some((fpath, djson, dtrunc)) = dplug_encode_pr_file_diff(item, link.is_lab) else { truncated = true; continue }
+            if seen.contains(fpath) { truncated = true; continue }
+            if used_bytes + djson.len() + 2u64 > DPLUG_PR_DIFF_MAX_BYTES { truncated = true; over_cap = true; continue }
+            seen.insert(fpath)
+            if diff_count > 0 { diffs_buf.push_byte(',') }
+            diffs_buf.push_str(djson)
+            diff_count += 1u64
+            used_bytes += djson.len() + 2u64
+            if dtrunc { truncated = true }
+        }
+        if page_len < 100u64 || over_cap { break }
+        if count_opt is .Some(c) && (page * 100u64).to_i64() >= c { break }
+        page += 1u64
+    }
+    diffs_buf.push_byte(']')
+    let .Some(meta_after) = dplug_run_cli_capture(cli_bin, ["api", "--hostname", link.host.clone(), endpoint], target.root_path, 10_000u64, 1_048_576u64) else {
+        return .Ok("{\"diff\":{\"error\":\"unavailable\"}}")
+    }
+    let .Some((after_head, after_base, after_count)) = dplug_extract_pr_revision(meta_after, link) else { return .Ok("{\"diff\":{\"error\":\"unavailable\"}}") }
+    if head_sha != after_head || base_sha != after_base || count_opt != after_count { return .Ok("{\"diff\":{\"error\":\"changed\"}}") }
+    if count_opt is .Some(c) && c.to_u64() != diff_count { truncated = true }
+    if diff_count == 0u64 && truncated {
+        let ek = if used_bytes >= DPLUG_PR_DIFF_MAX_BYTES { "too_large" } else { "unavailable" }
+        return .Ok("{\"diff\":{\"error\":\"$ek\"}}")
+    }
+    let trunc_s = if truncated { "true" } else { "false" }
+    .Ok("{\"diff\":{\"url\":${std.json.encode<str>(link.url)},\"headSha\":${std.json.encode<str>(head_sha)},\"baseSha\":${std.json.encode<str>(base_sha)},\"diffs\":${diffs_buf.into_str_lossy()},\"truncated\":$trunc_s}}")
+}
+
+/// Full `host.workspace.read` dispatcher backed by real `domain_workspace`, `domain_tasks`,
+/// `domain_workspace_project_state`, and remote SSH `ssh_remote_machine_rpc`.
+pub fn dplug_svc_handle_workspace_read(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let sub_method = acp_json_opt_str(doc, "method") ?? ""
+    let params_opt = acp_json_opt_field(doc, "params")
+    if sub_method == "listTasks" {
+        let list_json = match domain_tasks_project_state(db, rt, "tasks", false, now_ms) {
+            .Some(snap) => dplug_svc_find_section(snap, "list") ?? "[]",
+            .None => "[]",
+        }
+        return .Ok("{\"tasks\":$list_json}")
+    }
+    if sub_method == "listWorkspaces" {
+        let ws_json = match domain_workspace_project_state(db, rt, "workspaces", false, now_ms) {
+            .Some(snap) => dplug_svc_find_section(snap, "list") ?? "[]",
+            .None => "[]",
+        }
+        return .Ok("{\"workspaces\":$ws_json}")
+    }
+    if dplug_svc_workspace_read_db_only(db, sub_method, params_opt) is .Some(res) { return res }
+    if sub_method == "readSnapshot" { return dplug_ws_handle_read_snapshot(db, mut rt, params_opt, now_ms) }
+    if sub_method == "readDiff" {
+        let .Some(task_id) = dplug_opt_nonempty_param(params_opt, "taskId") else {
+            return dplug_cb_err(-32_602, "bad_args", "readDiff requires taskId and path")
+        }
+        let path = match params_opt { .Some(p) => acp_json_opt_str(p, "path") ?? "", .None => "" }
+        if path.is_empty() { return dplug_cb_err(-32_602, "bad_args", "readDiff requires taskId and path") }
+        let req_dir_id = dplug_opt_nonempty_param(params_opt, "directoryId")
+        let from_opt = dplug_opt_nonempty_param(params_opt, "from")
+        let committed_opt = dplug_opt_nonempty_param(params_opt, "committed")
+        let target = match dplug_svc_resolve_task_target(db, task_id, req_dir_id) {
+            .Ok(t) => t,
+            .Err((code, msg)) => return dplug_cb_err(-32_000, code, msg),
+        }
+        let diff_json = dplug_ws_call_diff(db, mut rt, target, req_dir_id, path, from_opt, committed_opt, now_ms)?
+        return .Ok("{\"diff\":$diff_json}")
+    }
+    if sub_method == "readDiffs" { return dplug_ws_handle_read_diffs(db, mut rt, params_opt, now_ms) }
+    if sub_method == "readProjectDocs" { return dplug_ws_handle_read_project_docs(db, mut rt, params_opt, now_ms) }
+    if sub_method == "readPullRequestDiff" { return dplug_ws_handle_read_pr_diff(db, rt, params_opt) }
+    dplug_cb_err(-32_601, "method_not_found", "unsupported host.workspace.read method: $sub_method")
+}
+
+// ============================================================================
+// M-102: Real `host.reviewSession.runReadOnly` (Heterogeneous Read-Only Oneshot ACP)
+// ============================================================================
+
+priv struct DplugReviewerCand {
+    id: str
+    name: str
+    runtime: str
+    model: Option<str>
+    machine_id: Option<str>
+}
+
+priv fn dplug_clone_cand(c: DplugReviewerCand) -> DplugReviewerCand {
+    DplugReviewerCand {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        runtime: c.runtime.clone(),
+        model: match c.model { .Some(m) => .Some(m.clone()), .None => .None },
+        machine_id: match c.machine_id { .Some(m) => .Some(m.clone()), .None => .None },
+    }
+}
+
+priv fn dplug_reviewer_model_key(c: DplugReviewerCand) -> str {
+    match c.model { .Some(m) if !m.is_empty() => m.clone(), _ => c.runtime.clone() }
+}
+
+priv fn dplug_choose_independent_reviewer(
+    candidates: Vec<DplugReviewerCand>,
+    preferred_id: Option<str>,
+    excluded: Option<DplugReviewerCand>,
+) -> Option<DplugReviewerCand> {
+    if candidates.is_empty() { return .None }
+    if preferred_id is .Some(pid) && !pid.is_empty() {
+        for i in 0..candidates.len() {
+            if candidates[i].id == pid { return .Some(dplug_clone_cand(candidates[i])) }
+        }
+    }
+    if excluded is .Some(ex) {
+        for i in 0..candidates.len() {
+            let c = candidates[i]
+            if c.id != ex.id && c.runtime != ex.runtime { return .Some(dplug_clone_cand(c)) }
+        }
+        let ex_model = dplug_reviewer_model_key(ex)
+        for i in 0..candidates.len() {
+            let c = candidates[i]
+            if c.id != ex.id && dplug_reviewer_model_key(c) != ex_model { return .Some(dplug_clone_cand(c)) }
+        }
+        for i in 0..candidates.len() {
+            let c = candidates[i]
+            if c.id != ex.id { return .Some(dplug_clone_cand(c)) }
+        }
+    }
+    .Some(dplug_clone_cand(candidates[0]))
+}
+
+priv fn dplug_is_primary_machine(primary_id: str, machine_id_opt: Option<str>) -> bool {
+    let .Some(mid) = machine_id_opt else { return true }
+    mid.is_empty() || mid == primary_id || mid == "primary"
+}
+
+priv fn dplug_encode_review_unavailable(label: str, model: Option<str>, reason: str) -> str {
+    let w = std.json.Writer.with_capacity(192 + reason.len())
+    w.begin_object()
+    w.key("review")
+    w.begin_object()
+    w.field_bool("available", false)
+    w.field_str("reviewerLabel", label)
+    host_json_write_opt_str(mut w, "reviewerModel", model)
+    w.field_str("reason", reason)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Executes an independent read-only second-perspective review oneshot session (`conversationId: null`,
+/// heterogeneous reviewer selection, immediate ephemeral session retirement).
+pub fn dplug_svc_handle_review_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let input_opt = acp_json_opt_field(doc, "input")
+    let prompt = match input_opt { .Some(inp) => acp_json_opt_str(inp, "prompt") ?? "", .None => "" }
+    if prompt.trim().is_empty() {
+        return .Ok(dplug_encode_review_unavailable("Static analyzer", .None, "Review prompt is empty."))
+    }
+    let preferred_id = dplug_opt_nonempty_param(input_opt, "preferredAgentId")
+    let exclude_id = dplug_opt_nonempty_param(input_opt, "excludeAgentId")
+    let raw_timeout = match input_opt { .Some(inp) => acp_json_opt_u64(inp, "timeoutMs") ?? DPLUG_REVIEW_ONESHOT_DEFAULT_MS, .None => DPLUG_REVIEW_ONESHOT_DEFAULT_MS }
+    let timeout_ms = if raw_timeout < 500u64 { 500u64 } else if raw_timeout > 120_000u64 { 120_000u64 } else { raw_timeout }
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) if !id.is_empty() => id, _ => "primary" }
+
+    let candidates: Vec<DplugReviewerCand> = []
+    let excluded: Option<DplugReviewerCand> = .None
+    let has_mid = match try host_table_has_col(db, "agent", "machine_id") { .Ok(v) => v, .Err(_) => false }
+    // Look up `excludeAgentId` directly by ID (even if soft-deleted!) so older tasks still
+    // trigger heterogeneous runtime/model reviewer selection (`services.ts:316`).
+    if exclude_id is .Some(eid) {
+        let ex_sql = if has_mid {
+            "SELECT id, name, runtime, model, machine_id FROM agent WHERE id = ?1 LIMIT 1;"
+        } else {
+            "SELECT id, name, runtime, model, NULL FROM agent WHERE id = ?1 LIMIT 1;"
+        }
+        match try {
+            let es = db.prepare(ex_sql)?
+            defer es.finalize_quiet()
+            es.bind_text(1, eid)?
+            if es.step()? is .Row {
+                excluded = .Some(DplugReviewerCand {
+                    id: es.column_text(0)?,
+                    name: es.column_text(1)?,
+                    runtime: es.column_text(2)?,
+                    model: es.column_text_opt(3)?,
+                    machine_id: es.column_text_opt(4)?,
+                })
+            }
+            ()
+        } { .Ok(_) => (), .Err(_) => () }
+    }
+    match try {
+        let sql = if has_mid {
+            "SELECT id, name, runtime, model, machine_id FROM agent WHERE deleted_at IS NULL AND system_role IS NULL ORDER BY created_at ASC, id ASC;"
+        } else {
+            "SELECT id, name, runtime, model, NULL FROM agent WHERE deleted_at IS NULL AND system_role IS NULL ORDER BY created_at ASC, id ASC;"
+        }
+        let s = db.prepare(sql)?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let cand = DplugReviewerCand {
+                id: s.column_text(0)?,
+                name: s.column_text(1)?,
+                runtime: s.column_text(2)?,
+                model: s.column_text_opt(3)?,
+                machine_id: s.column_text_opt(4)?,
+            }
+            // `host_api_oneshot` runs local/broker ACP sessions, so restrict reviewer
+            // candidates to primary-machine agents (never silently pick a remote SSH agent).
+            if dplug_is_primary_machine(primary_id, cand.machine_id) {
+                candidates.push(cand)
+            }
+        }
+        ()
+    } { .Ok(_) => (), .Err(_) => () }
+
+    let .Some(reviewer) = dplug_choose_independent_reviewer(candidates, preferred_id, excluded) else {
+        return .Ok(dplug_encode_review_unavailable("Static analyzer", .None, "No online reviewer agent available."))
+    }
+    let reviewer_model = dplug_reviewer_model_key(reviewer)
+    let home_cwd: Option<str> = match try {
+        let s = db.prepare(
+            "SELECT d.path FROM project p
+             JOIN project_directory pd ON pd.project_id = p.id
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE p.kind = 'agent_home' AND p.owner_agent_id = ?1 AND p.deleted_at IS NULL
+             ORDER BY pd.position ASC LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, reviewer.id)?
+        let out: Option<str> = if s.step()? is .Row { s.column_text_opt(0)? } else { .None }
+        out
+    } { .Ok(v) => v, .Err(_) => .None }
+    let cwd = match home_cwd {
+        .Some(p) if !p.is_empty() => p,
+        _ => if !rt.subs.default_cwd.is_empty() { rt.subs.default_cwd.clone() } else { rt.subs.data_dir.clone() },
+    }
+    match try host_api_oneshot(db, mut rt, reviewer.id, .None, cwd, prompt, timeout_ms, now_ms) {
+        .Ok((text, status, timed_out)) => {
+            if timed_out || status != "completed" || text.trim().is_empty() {
+                let reason = if timed_out { "Review session timed out." } else { "Review session returned empty output." }
+                return .Ok(dplug_encode_review_unavailable(reviewer.name, .Some(reviewer_model), reason))
+            }
+            let w = std.json.Writer.with_capacity(text.len() + 192)
+            w.begin_object()
+            w.key("review")
+            w.begin_object()
+            w.field_bool("available", true)
+            w.field_str("reviewerLabel", reviewer.name)
+            w.field_str("reviewerModel", reviewer_model)
+            w.field_str("text", text)
+            w.end_object()
+            w.end_object()
+            .Ok(w.finish())
+        },
+        .Err(err) => .Ok(dplug_encode_review_unavailable(reviewer.name, .Some(reviewer_model), err.format())),
+    }
+}
+
+// ============================================================================
+// M-103: MCP Tool Bridge (`domain_plugins_register_mcp_tools` + `plugin.callTool`)
+// ============================================================================
+
+/// Mounts all session MCP tools (`render_ui`, `show_widget`, `read_widget_guide`, etc.)
+/// contributed by currently active plugins with `mcp:tools` capability into `HostMcpServer`.
+pub fn domain_plugins_register_mcp_tools(
+    mgr: DomainPluginsManager,
+    mut srv: HostMcpServer,
+) -> u64 fails { ServerError } {
+    srv.allow_role(.Plugins)
+    let wanted: Vec<PluginToolEntry> = []
+    let wanted_names: Set<str> = Set.new()
+    for i in 0..mgr.active.len() {
+        let act = mgr.active[i]
+        let has_cap = match dplug_find_entry(mgr.entries, act.token.plugin_id) {
+            .Some(entry) => host_vec_contains_str(entry.capabilities, "mcp:tools"),
+            .None => false,
+        }
+        if !has_cap { continue }
+        for j in 0..act.tools.len() {
+            let t = act.tools[j]
+            if host_mcp_valid_tool_name(t.name) && !wanted_names.contains(t.name) {
+                wanted_names.insert(t.name.clone())
+                wanted.push(PluginToolEntry {
+                    name: t.name.clone(),
+                    plugin_id: t.plugin_id.clone(),
+                    description: t.description.clone(),
+                    input_schema_json: t.input_schema_json.clone(),
+                })
+            }
+        }
+    }
+    let prev_names = srv.visible_tool_names()
+    for i in 0..prev_names.len() {
+        let pname = prev_names[i]
+        if !wanted_names.contains(pname) && srv.role == .Plugins {
+            let _ = srv.unregister_tool(pname)
+        }
+    }
+    let registered: u64 = 0u64
+    for t in move wanted {
+        srv.register_tool(HostMcpTool {
+            name: t.name,
+            role: .Plugins,
+            description: if t.description.is_empty() { .None } else { .Some(t.description) },
+            input_schema_json: t.input_schema_json,
+            annotations_json: .None,
+            mutating: false,
+            static_response: .None,
+        })?
+        registered += 1u64
+    }
+    registered
+}
+
+priv fn dplug_parse_tool_call_result(result_json: str) -> HostMcpToolCallResult {
+    let bytes = host_str_bytes(if result_json.is_empty() { "{}" } else { result_json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if host_json_parse_object(mut cur) is .Ok(doc) {
+        let is_err = acp_json_bool_or(doc, "isError", false)
+        if acp_json_opt_field(doc, "content") is .Some(c) && acp_json_kind_or_null(c) == .Array {
+            return HostMcpToolCallResult { content_json: dplug_raw_field(doc, "content", "[]"), is_error: is_err }
+        }
+    }
+    HostMcpToolCallResult.ok_text(result_json)
+}
+
+/// Dispatches a `plugin.callTool` RPC to the active plugin owning `tool_name` in the isolated worker.
+pub fn domain_plugins_call_mcp_tool(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    tool_name: str,
+    args_json: str,
+    context_json: str,
+    now_ms: i64,
+) -> Option<HostMcpToolCallResult> needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return .None }
+    let owner_token: Option<ExtActivationToken> = .None
+    for i in 0..mgr.active.len() {
+        let act = mgr.active[i]
+        let has_cap = match dplug_find_entry(mgr.entries, act.token.plugin_id) {
+            .Some(entry) => host_vec_contains_str(entry.capabilities, "mcp:tools"),
+            .None => false,
+        }
+        if !has_cap { continue }
+        for j in 0..act.tools.len() {
+            if act.tools[j].name == tool_name {
+                owner_token = .Some(ExtActivationToken { plugin_id: act.token.plugin_id.clone(), generation: act.token.generation })
+                break
+            }
+        }
+        if owner_token.is_some() { break }
+    }
+    let .Some(token) = owner_token else { dplug_return_manager(mut rt, move mgr); return .None }
+    let safe_args = match ext_serve_validate_compact_json_object(args_json) {
+        .Ok(v) => v,
+        .Err(err) => { dplug_return_manager(mut rt, move mgr); return .Some(HostMcpToolCallResult.err_text(err.format())) },
+    }
+    let safe_ctx = match ext_serve_validate_compact_json_object(context_json) {
+        .Ok(v) => v,
+        .Err(err) => { dplug_return_manager(mut rt, move mgr); return .Some(HostMcpToolCallResult.err_text(err.format())) },
+    }
+    let ext_db = match try domain_plugins_open_ext_db(mgr.data_dir) {
+        .Ok(d) => d,
+        .Err(err) => { dplug_return_manager(mut rt, move mgr); return .Some(HostMcpToolCallResult.err_text(err.format())) },
+    }
+    defer ext_db.close_quiet()
+
+    let peer_events: Vec<HostWireOutboundEvent> = []
+    let entries_snapshot = dplug_clone_entries(mgr.entries)
+    let rid = mgr.host.next_req_id
+    mgr.host.next_req_id += 1
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.callTool\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"toolName\":${std.json.encode<str>(tool_name)},\"arguments\":$safe_args,\"context\":$safe_ctx}}"
+    let outcome = dplug_raw_worker_rpc(db, ext_db, mut rt, mut mgr, entries_snapshot, token, req_json, rid, now_ms, 15_000u64, mut peer_events)
+    let res = match outcome {
+        .Ok { result_json, .. } => dplug_parse_tool_call_result(result_json),
+        .RejectedStale => HostMcpToolCallResult.err_text("This plugin is disabled for the current session."),
+        .Faulted { error, crashed, .. } => {
+            if crashed { mgr.teardown_after_crash(ext_db, mut rt, now_ms) }
+            HostMcpToolCallResult.err_text(error)
+        },
+    }
+    dplug_return_manager(mut rt, move mgr)
+    .Some(res)
+}
+
+/// Routes a full MCP JSON-RPC 2.0 request (`initialize`, `tools/list`, `tools/call`) against
+/// all currently mounted plugin tools, bridging `tools/call` to `plugin.callTool` with `context_json`.
+pub fn domain_plugins_route_mcp_jsonrpc(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    bridge_id: str,
+    shim_epoch: i64,
+    raw_json: str,
+    context_json: str,
+    now_ms: i64,
+) -> HostMcpRouteOutcome needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let srv = match try HostMcpServer.new("plugins", .Plugins, .None, "") {
+        .Ok(s) => s,
+        .Err(_) => return HostMcpRouteOutcome { status_code: 500u16, body: "", is_batch: false, replies: [], initialized: false },
+    }
+    if rt.subs.plugins is .Some(mgr) {
+        match try domain_plugins_register_mcp_tools(mgr, mut srv) { .Ok(_) => (), .Err(_) => () }
+    }
+    let no_db: Option<SqliteDb> = .None
+    let outcome = srv.route_jsonrpc_with(no_db, bridge_id, shim_epoch, raw_json, now_ms, { tname, targs =>
+        domain_plugins_call_mcp_tool(db, mut rt, tname, targs, context_json, now_ms)
+    })
+    match move no_db { .Some(d) => d.close_quiet(), .None => () }
+    outcome
+}
+
+// ============================================================================
+// M-103: Domain Event Dispatch (`domain_plugins_dispatch_event`)
+// ============================================================================
+
+/// Returns true iff `kind` is one of the 4 canonical `HostPluginDomainEvent` kinds.
+pub fn dplug_is_domain_event_kind(kind: str) -> bool {
+    kind == "task:status_changed"
+        || kind == "task:updated"
+        || kind == "workspace:changed"
+        || kind == "conversation:message"
+}
+
+/// Low-level worker JSON-RPC invocation helper shared by `plugin.callTool` and `plugin.dispatchEvent`.
+pub fn dplug_raw_worker_rpc(
+    db: SqliteDb,
+    ext_db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut mgr: DomainPluginsManager,
+    entries_snapshot: Vec<PluginManifestEntry>,
+    token: ExtActivationToken,
+    req_json: str,
+    rid: u64,
+    now_ms: i64,
+    timeout_ms: u64,
+    mut peer_events: Vec<HostWireOutboundEvent>,
+) -> ExtServeRpcOutcome needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let valid_tok = match try ext_verify_token(ext_db, token) { .Ok(v) => v, .Err(_) => false }
+    if !valid_tok { return .RejectedStale }
+    if (try ext_serve_ensure_started(ext_db, mut mgr.host)) is .Err(err) {
+        return .Faulted { plugin_id: token.plugin_id.clone(), error: err.format(), code: .Some("plugin_worker_start_failed"), crashed: true }
+    }
+    let preflight = std.bytes.Bytes.with_capacity(req_json.len() + 1)
+    if (try encode_line_frame(mut preflight, req_json, EXT_SERVE_MAX_LINE_BYTES)) is .Err(err) {
+        return .Faulted { plugin_id: token.plugin_id.clone(), error: err.format(), code: .Some("bad_args"), crashed: false }
+    }
+    let line_res: Result<str, ServerError> = try {
+        .Ok(ext_serve_rpc_roundtrip_cb(mut mgr.host, rid, req_json, timeout_ms, |rev_method: str, rev_params: str| -> Result<str, ExtServeHostCallError> {
+            domain_plugins_handle_host_callback_rt(db, ext_db, mut rt, entries_snapshot, rev_method, rev_params, now_ms, mut peer_events)
+        })?)
+    } catch { err => .Err(err) }
+    match line_res {
+        .Err(ServerError.InvalidArg { detail }) => .Faulted { plugin_id: token.plugin_id.clone(), error: detail, code: .Some("bad_args"), crashed: false },
+        .Err(err) => {
+            let msg = err.format()
+            ext_serve_teardown_dead_child(mut mgr.host, msg)
+            .Faulted { plugin_id: token.plugin_id.clone(), error: msg, code: .Some("plugin_worker_crashed"), crashed: true }
+        },
+        .Ok(line) => {
+            let still_ok = match try ext_verify_token(ext_db, token) { .Ok(v) => v, .Err(_) => false }
+            if !still_ok { return .RejectedStale }
+            let lb = host_str_bytes(line)
+            let lc = std.json.Cursor.new(lb.view_of())
+            if acp_json_opt_field(lc, "error") is .Some(err_obj) {
+                let err_msg = acp_json_opt_str(err_obj, "message") ?? "plugin host error"
+                let code_opt: Option<str> = match acp_json_opt_field(err_obj, "data") { .Some(d) => acp_json_opt_str(d, "code"), .None => .None }
+                if code_opt is .Some(code) && code == "stale_generation" { return .RejectedStale }
+                return .Faulted { plugin_id: token.plugin_id.clone(), error: err_msg, code: code_opt, crashed: false }
+            }
+            let result_json = match acp_json_opt_field(lc, "result") { .Some(res_obj) => dplug_raw_field(res_obj, "result", "null"), .None => "null" }
+            .Ok { result_json, generation: token.generation }
+        },
+    }
+}
+
+/// Forwards a read-only domain event (`task:status_changed`, `task:updated`,
+/// `workspace:changed`, `conversation:message`) to all active plugins that declare
+/// `events:read` and subscribed via `onDomainEvent`. Returns total listeners notified.
+pub fn domain_plugins_dispatch_event(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    event_json: str,
+    now_ms: i64,
+) -> u64 needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let safe_event = match ext_serve_validate_compact_json_object(event_json) { .Ok(v) => v, .Err(_) => return 0u64 }
+    let eb = host_str_bytes(safe_event)
+    let ec = std.json.Cursor.new(eb.view_of())
+    let kind = match host_json_parse_object(mut ec) { .Ok(doc) => acp_json_opt_str(doc, "kind") ?? "", .Err(_) => "" }
+    if !dplug_is_domain_event_kind(kind) { return 0u64 }
+    let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return 0u64 }
+    let targets: Vec<ExtActivationToken> = []
+    for i in 0..mgr.active.len() {
+        let act = mgr.active[i]
+        if act.events_json.is_empty() || act.events_json == "[]" { continue }
+        let has_cap = match dplug_find_entry(mgr.entries, act.token.plugin_id) {
+            .Some(entry) => host_vec_contains_str(entry.capabilities, "events:read"),
+            .None => false,
+        }
+        if has_cap {
+            targets.push(ExtActivationToken { plugin_id: act.token.plugin_id.clone(), generation: act.token.generation })
+        }
+    }
+    if targets.is_empty() { dplug_return_manager(mut rt, move mgr); return 0u64 }
+    let ext_db = match try domain_plugins_open_ext_db(mgr.data_dir) {
+        .Ok(d) => d,
+        .Err(_) => { dplug_return_manager(mut rt, move mgr); return 0u64 },
+    }
+    defer ext_db.close_quiet()
+
+    let entries_snapshot = dplug_clone_entries(mgr.entries)
+    let peer_events: Vec<HostWireOutboundEvent> = []
+    let total_delivered: u64 = 0u64
+    for i in 0..targets.len() {
+        let token = targets[i]
+        let rid = mgr.host.next_req_id
+        mgr.host.next_req_id += 1
+        let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.dispatchEvent\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"event\":$safe_event}}"
+        let outcome = dplug_raw_worker_rpc(db, ext_db, mut rt, mut mgr, entries_snapshot, token, req_json, rid, now_ms, 5_000u64, mut peer_events)
+        match outcome {
+            .Ok { result_json, .. } => {
+                let rb = host_str_bytes(result_json)
+                let rc = std.json.Cursor.new(rb.view_of())
+                if host_json_parse_object(mut rc) is .Ok(rdoc) {
+                    total_delivered += acp_json_opt_u64(rdoc, "delivered") ?? 1u64
+                } else {
+                    total_delivered += 1u64
+                }
+            },
+            .Faulted { crashed: true, .. } => { mgr.teardown_after_crash(ext_db, mut rt, now_ms); break },
+            _ => (),
+        }
+    }
+    dplug_return_manager(mut rt, move mgr)
+    total_delivered
+}
+
+/// Converts outbound Wire events carrying canonical domain event names into
+/// `HostPluginDomainEvent` JSON objects and forwards them to subscribed plugins.
+pub fn dplug_forward_wire_events(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    events: Vec<HostWireOutboundEvent>,
+    now_ms: i64,
+) -> u64 needs {
+    SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let forwarded: u64 = 0u64
+    for i in 0..events.len() {
+        let ev = events[i]
+        if !dplug_is_domain_event_kind(ev.name) { continue }
+        let dbuf = host_str_bytes(if ev.data_json.is_empty() { "{}" } else { ev.data_json })
+        let dcur = std.json.Cursor.new(dbuf.view_of())
+        let event_json = match host_json_parse_object(mut dcur) {
+            .Ok(doc) => {
+                if acp_json_opt_str(doc, "kind") is .Some(k) && k == ev.name { ev.data_json.clone() }
+                else {
+                    let trimmed = ev.data_json.trim()
+                    if trimmed.len() >= 2u64 && trimmed.byte(0) == '{' && trimmed.byte(trimmed.len() - 1u64) == '}' {
+                        let inner = host_str_slice(trimmed, 1u64, trimmed.len() - 1u64).trim()
+                        if inner.is_empty() { "{\"kind\":${std.json.encode<str>(ev.name)},\"at\":${ev.at_ms}}" }
+                        else { "{\"kind\":${std.json.encode<str>(ev.name)},\"at\":${ev.at_ms},$inner}" }
+                    } else { "{\"kind\":${std.json.encode<str>(ev.name)},\"at\":${ev.at_ms}}" }
+                }
+            },
+            .Err(_) => "{\"kind\":${std.json.encode<str>(ev.name)},\"at\":${ev.at_ms}}",
+        }
+        forwarded += domain_plugins_dispatch_event(db, mut rt, event_json, now_ms)
+    }
+    forwarded
+}

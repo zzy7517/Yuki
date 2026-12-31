@@ -172,7 +172,7 @@ function appImports(file: string, contents: string): string[] {
 
 const apps = new Set(readdirSync("apps"));
 const publicEntries = new Set(
-  ["remote", "relay"].flatMap((dir) => {
+  ["remote"].flatMap((dir) => {
     const { name, exports }: { name: string; exports: Record<string, string> } =
       JSON.parse(readFileSync(`apps/${dir}/package.json`, "utf8"));
     return Object.keys(exports).map((key) => name + key.slice(1));
@@ -254,34 +254,36 @@ test("applications respect private sources and navigation stays independent of p
   expect(violations).toEqual([]);
 });
 
-test.each(["sessions/index", "ssh/hosts"])(
-  "host modules below %s do not import it back, even for types",
-  (entry) => {
-    const root = path.resolve("apps/host/src", `${entry}.ts`);
-    const visited = new Set<string>();
-    function visit(file: string): void {
-      if (visited.has(file)) {
-        return;
-      }
-      visited.add(file);
-      const imports = ts.preProcessFile(
-        readFileSync(file, "utf8"),
-      ).importedFiles;
-      for (const { fileName } of imports) {
-        if (!fileName.startsWith(".")) {
-          continue;
-        }
-        const base = path.resolve(path.dirname(file), fileName);
-        const target = [`${base}.ts`, path.join(base, "index.ts")].find(
-          (candidate) => existsSync(candidate),
-        );
-        if (target === undefined) {
-          continue;
-        }
-        expect(target, `${file} imports ${fileName}`).not.toBe(root);
-        visit(target);
-      }
+test.each([
+  "main",
+  "blood-host-launcher",
+  "plugins/blood-plugin-host",
+  "plugins/code-review/index",
+  "plugins/generative-ui/index",
+  "plugins/market-watch/index",
+])("host modules below %s do not import it back, even for types", (entry) => {
+  const root = path.resolve("apps/host/src", `${entry}.ts`);
+  const visited = new Set<string>();
+  function visit(file: string): void {
+    if (visited.has(file)) {
+      return;
     }
-    visit(root);
-  },
-);
+    visited.add(file);
+    const imports = ts.preProcessFile(readFileSync(file, "utf8")).importedFiles;
+    for (const { fileName } of imports) {
+      if (!fileName.startsWith(".")) {
+        continue;
+      }
+      const base = path.resolve(path.dirname(file), fileName);
+      const target = [`${base}.ts`, path.join(base, "index.ts")].find(
+        (candidate) => existsSync(candidate),
+      );
+      if (target === undefined) {
+        continue;
+      }
+      expect(target, `${file} imports ${fileName}`).not.toBe(root);
+      visit(target);
+    }
+  }
+  visit(root);
+});

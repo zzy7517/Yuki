@@ -3,10 +3,12 @@
   "type": "module",
   "version": "0.1.0",
   "private": true,
-  "description": "The runtimes a process offers: oar's, less the ones this build cannot run, plus Cursor CLI and oar's community Mistral Vibe.",
+  "description": "The runtimes a process offers: Yuki's built-in runtime registry, native Cursor CLI, and Mistral Vibe usage.",
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/index.ts",
+    "./contracts": "./src/contracts.ts",
+    "./delivery": "./src/delivery.ts",
     "./process": "./src/process.ts"
   },
   "main": "./src/index.ts",
@@ -16,9 +18,9 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@botiverse/oar": "0.159.1",
     "@yuki/client-contracts": "*",
-    "@yuki/json": "*"
+    "@yuki/json": "*",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@types/node": "22.19.19",

@@ -1,0 +1,958 @@
+namespace yuki_server
+
+// ============================================================================
+// D10: Subscription (`subscription.*` — 2/2 P1 Canonical Ops + `subscription` State Target)
+//
+// Implements ALL 2 P1 canonical ops:
+//   `subscription.refresh`, `subscription.setMagpie`
+// Projects exact `subscription` state target (`sections: { list: SubscriptionMachine[] }`).
+// Backed by scalar `setting('subscription.magpie.<machineId>')` and cached probe state in
+// `subscription_machine_cache` (migration 0085).
+// Strictly aligned with `packages/client-contracts/src/subscription-usage.ts`,
+// `operations.ts`, and `state-targets.ts`.
+// ============================================================================
+
+priv const DSUB_STANDS_MS: i64 = 600_000i64
+priv const DSUB_FLOOR_MS: i64 = 30_000i64
+
+/// Returns the 2 canonical P1 `subscription.*` Wire operation descriptors.
+pub fn domain_subscription_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(2)
+    ops.push(HostWireOpDesc {
+        name: "subscription.refresh",
+        target: "subscription",
+        action: "refresh",
+        description: "Probe or return cached subscription plan allowances for one machine and optional source/profile",
+    })
+    ops.push(HostWireOpDesc {
+        name: "subscription.setMagpie",
+        target: "subscription",
+        action: "setMagpie",
+        description: "Enable or disable reading Magpie saved subscription cards for a machine",
+    })
+    ops
+}
+
+// ============================================================================
+// Internal Types & Native Source Catalog
+// ============================================================================
+
+priv fn dsub_native_sources() -> Vec<str> {
+    ["antigravity", "cursor", "codex", "claude", "vibe"]
+}
+
+priv fn dsub_is_native_source(src: str) -> bool {
+    src == "antigravity"
+        || src == "cursor"
+        || src == "codex"
+        || src == "claude"
+        || src == "vibe"
+}
+
+priv fn dsub_binary_for_source(src: str) -> str {
+    if src == "antigravity" { return "agy" }
+    if src == "cursor" { return "cursor-agent" }
+    if src == "codex" { return "codex" }
+    if src == "claude" { return "claude" }
+    if src == "vibe" { return "vibe" }
+    ""
+}
+
+priv struct DsubReading {
+    source: str
+    profile_id: Option<str>
+    profile_label: Option<str>
+    brand_id: Option<str>
+    via_magpie: bool
+    status: str
+    pools_json: str
+    sampled_at: Option<i64>
+    read_at: Option<i64>
+    asked_at: Option<i64>
+    plan: Option<str>
+    rate_limited: bool
+    reason: Option<str>
+}
+
+priv struct DsubMachineCache {
+    magpie_detected: bool
+    magpie_unread: bool
+    readings: Vec<DsubReading>
+    magpie_accounts: Vec<DsubReading>
+}
+
+priv struct DsubProfileMeta {
+    id: str
+    source: str
+    label: str
+}
+
+priv fn dsub_idle_reading(source: str, profile_id: Option<str>, profile_label: Option<str>) -> DsubReading {
+    DsubReading {
+        source: source.clone(),
+        profile_id: profile_id.clone(),
+        profile_label: profile_label.clone(),
+        brand_id: .None,
+        via_magpie: false,
+        status: "idle",
+        pools_json: "[]",
+        sampled_at: .None,
+        read_at: .None,
+        asked_at: .None,
+        plan: .None,
+        rate_limited: false,
+        reason: .None,
+    }
+}
+
+priv fn dsub_clone_reading(r: DsubReading) -> DsubReading {
+    DsubReading {
+        source: r.source.clone(),
+        profile_id: r.profile_id.clone(),
+        profile_label: r.profile_label.clone(),
+        brand_id: r.brand_id.clone(),
+        via_magpie: r.via_magpie,
+        status: r.status.clone(),
+        pools_json: r.pools_json.clone(),
+        sampled_at: r.sampled_at,
+        read_at: r.read_at,
+        asked_at: r.asked_at,
+        plan: r.plan.clone(),
+        rate_limited: r.rate_limited,
+        reason: r.reason.clone(),
+    }
+}
+
+// ============================================================================
+// JSON Parsing & Persistence Helpers
+// ============================================================================
+
+priv fn dsub_magpie_setting_key(machine_id: str) -> str {
+    "subscription.magpie.$machine_id"
+}
+
+priv fn dsub_magpie_enabled(db: SqliteDb, machine_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    match host_db_get_setting(db, dsub_magpie_setting_key(machine_id))? {
+        .None => true,
+        .Some(row) => row.value.trim() != "false" && row.value.trim() != "0",
+    }
+}
+
+priv fn dsub_set_magpie_enabled(
+    db: SqliteDb,
+    machine_id: str,
+    enabled: bool,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let val = if enabled { "true" } else { "false" }
+    let _ = host_db_set_setting(db, dsub_magpie_setting_key(machine_id), val, now_ms)?
+}
+
+priv fn dsub_parse_reading(c: std.json.Cursor) -> Option<DsubReading> {
+    let .Some(source) = acp_json_opt_str(c, "source") else { return .None }
+    let status = acp_json_opt_str(c, "status") ?? "idle"
+    let pools_raw = match acp_json_opt_field(c, "pools") {
+        .Some(pf) => {
+            let s = acp_cursor_raw_str(pf) ?? "[]"
+            if s.is_empty() { "[]" } else { s }
+        },
+        .None => "[]",
+    }
+    .Some(DsubReading {
+        source,
+        profile_id: acp_json_opt_str(c, "profileId"),
+        profile_label: acp_json_opt_str(c, "profileLabel"),
+        brand_id: acp_json_opt_str(c, "brandId"),
+        via_magpie: acp_json_opt_bool(c, "viaMagpie") ?? false,
+        status,
+        pools_json: pools_raw,
+        sampled_at: acp_json_opt_i64(c, "sampledAt"),
+        read_at: acp_json_opt_i64(c, "readAt"),
+        asked_at: acp_json_opt_i64(c, "askedAt"),
+        plan: acp_json_opt_str(c, "plan"),
+        rate_limited: acp_json_opt_bool(c, "rateLimited") ?? false,
+        reason: acp_json_opt_str(c, "reason"),
+    })
+}
+
+priv fn dsub_parse_readings_array(raw: str) -> Vec<DsubReading> {
+    let out: Vec<DsubReading> = []
+    if raw.is_empty() {
+        return out
+    }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = doc_opt else { return out }
+    let iter = arr
+    loop {
+        let .Some(elem) = acp_json_next_elem(mut iter) else { break }
+        if dsub_parse_reading(elem) is .Some(r) {
+            out.push(r)
+        }
+        continue
+    }
+    out
+}
+
+priv fn dsub_encode_readings_array(items: Vec<DsubReading>) -> str {
+    let w = std.json.Writer.with_capacity(64u64 + items.len() * 192u64)
+    w.begin_array()
+    for i in 0..items.len() {
+        dsub_write_reading(mut w, items[i], true)
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn dsub_load_cache(db: SqliteDb, machine_id: str) -> DsubMachineCache needs { SqliteFfi } fails { ServerError } {
+    let empty = DsubMachineCache {
+        magpie_detected: false,
+        magpie_unread: false,
+        readings: [],
+        magpie_accounts: [],
+    }
+    let stmt = db.prepare(
+        "SELECT magpie_detected, magpie_unread, readings_json, magpie_accounts_json
+         FROM subscription_machine_cache
+         WHERE machine_id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    match stmt.step()? {
+        .Row => DsubMachineCache {
+            magpie_detected: stmt.column_bool(0),
+            magpie_unread: stmt.column_bool(1),
+            readings: dsub_parse_readings_array(stmt.column_text(2)?),
+            magpie_accounts: dsub_parse_readings_array(stmt.column_text(3)?),
+        },
+        .Done => empty,
+    }
+}
+
+priv fn dsub_write_reading(mut w: std.json.Writer, r: DsubReading, include_asked_at: bool) {
+    w.begin_object()
+    w.field_str("source", r.source)
+    if r.profile_id is .Some(pid) {
+        w.field_str("profileId", pid)
+    }
+    if r.profile_label is .Some(lbl) {
+        w.field_str("profileLabel", lbl)
+    }
+    if r.brand_id is .Some(bid) {
+        w.field_str("brandId", bid)
+    }
+    if r.via_magpie {
+        w.field_bool("viaMagpie", true)
+    }
+    w.field_str("status", r.status)
+    w.field_raw("pools", if r.pools_json.is_empty() { "[]" } else { r.pools_json }) ?? {
+        w.key("pools")
+        w.begin_array()
+        w.end_array()
+    }
+    if r.sampled_at is .Some(ts) {
+        w.field_i64("sampledAt", ts)
+    }
+    if r.read_at is .Some(ts) {
+        w.field_i64("readAt", ts)
+    }
+    if include_asked_at {
+        if r.asked_at is .Some(ts) {
+            w.field_i64("askedAt", ts)
+        }
+    }
+    if r.plan is .Some(p) {
+        w.field_str("plan", p)
+    }
+    w.field_bool("rateLimited", r.rate_limited)
+    if r.reason is .Some(rsn) {
+        w.field_str("reason", rsn)
+    }
+    w.end_object()
+}
+
+priv fn dsub_save_cache(
+    db: SqliteDb,
+    machine_id: str,
+    cache: DsubMachineCache,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let readings_json = dsub_encode_readings_array(cache.readings)
+    let magpie_accounts_json = dsub_encode_readings_array(cache.magpie_accounts)
+    let stmt = db.prepare(
+        "INSERT INTO subscription_machine_cache (
+            machine_id, magpie_detected, magpie_unread, readings_json, magpie_accounts_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(machine_id) DO UPDATE SET
+            magpie_detected = excluded.magpie_detected,
+            magpie_unread = excluded.magpie_unread,
+            readings_json = excluded.readings_json,
+            magpie_accounts_json = excluded.magpie_accounts_json,
+            updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    stmt.bind_bool(2, cache.magpie_detected)?
+    stmt.bind_bool(3, cache.magpie_unread)?
+    stmt.bind_text(4, readings_json)?
+    stmt.bind_text(5, magpie_accounts_json)?
+    stmt.bind_i64(6, now_ms)?
+    let _ = stmt.step()?
+}
+
+// ============================================================================
+// Machine & Profile Enumeration + Reading Assembly
+// ============================================================================
+
+priv fn dsub_known_machines(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let primary_id = host_sql_primary_machine_id(db)?
+    let out: Vec<str> = [primary_id.clone()]
+    let stmt = db.prepare(
+        "SELECT machine_id FROM ssh_host WHERE removed_at IS NULL ORDER BY created_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        let mid = stmt.column_text(0)?
+        if mid != primary_id && mid != "primary" && !mid.is_empty() {
+            out.push(mid)
+        }
+    }
+    out
+}
+
+priv fn dsub_profiles_for_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<DsubProfileMeta> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DsubProfileMeta> = []
+    let stmt = db.prepare(
+        "SELECT id, runtime, label FROM runtime_profile
+         WHERE machine_id = ?1 AND deleted_at IS NULL AND deleting_at IS NULL
+         ORDER BY created_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    while stmt.step()? is .Row {
+        let rt_name = stmt.column_text(1)?
+        if dsub_is_native_source(rt_name) {
+            out.push(DsubProfileMeta {
+                id: stmt.column_text(0)?,
+                source: rt_name,
+                label: stmt.column_text(2)?,
+            })
+        }
+    }
+    out
+}
+
+priv fn dsub_find_cached(
+    cache: DsubMachineCache,
+    source: str,
+    profile_id: Option<str>,
+) -> Option<DsubReading> {
+    for i in 0..cache.readings.len() {
+        let r = cache.readings[i]
+        if r.source == source && r.profile_id == profile_id {
+            return .Some(dsub_clone_reading(r))
+        }
+    }
+    .None
+}
+
+priv fn dsub_upsert_cached(mut cache: DsubMachineCache, reading: DsubReading) {
+    let next: Vec<DsubReading> = Vec.with_capacity(cache.readings.len() + 1)
+    for i in 0..cache.readings.len() {
+        let r = cache.readings[i]
+        if !(r.source == reading.source && r.profile_id == reading.profile_id) {
+            next.push(dsub_clone_reading(r))
+        }
+    }
+    next.push(dsub_clone_reading(reading))
+    cache.readings = next
+}
+
+priv fn dsub_encode_machine(
+    db: SqliteDb,
+    machine_id: str,
+    cache: DsubMachineCache,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let profiles = dsub_profiles_for_machine(db, machine_id)?
+    let enabled = dsub_magpie_enabled(db, machine_id)?
+    let use_magpie = cache.magpie_detected && enabled
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("machineId", machine_id)
+    w.field_bool("magpieDetected", cache.magpie_detected)
+    if cache.magpie_unread {
+        w.field_bool("magpieUnread", true)
+    }
+    w.field_bool("useMagpie", use_magpie)
+
+    w.key("readings")
+    w.begin_array()
+    let sources = dsub_native_sources()
+    for i in 0..sources.len() {
+        let src = sources[i]
+        let reading = dsub_find_cached(cache, src, .None) ?? dsub_idle_reading(src, .None, .None)
+        if !use_magpie && reading.via_magpie {
+            reading = dsub_idle_reading(src, .None, .None)
+        }
+        if use_magpie && magpie_default(cache, src) is .Some(card) { reading = move card }
+        dsub_write_reading(mut w, reading, false)
+    }
+    w.end_array()
+
+    let prof_readings: Vec<DsubReading> = []
+    for i in 0..profiles.len() {
+        let p = profiles[i]
+        let base = match dsub_find_cached(cache, p.source, .Some(p.id.clone())) {
+            .Some(r) => r,
+            .None => dsub_idle_reading(p.source, .Some(p.id.clone()), .Some(p.label.clone())),
+        }
+        prof_readings.push(DsubReading {
+            source: base.source,
+            profile_id: .Some(p.id.clone()),
+            profile_label: .Some(p.label.clone()),
+            brand_id: base.brand_id,
+            via_magpie: base.via_magpie,
+            status: base.status,
+            pools_json: base.pools_json,
+            sampled_at: base.sampled_at,
+            read_at: base.read_at,
+            asked_at: base.asked_at,
+            plan: base.plan,
+            rate_limited: base.rate_limited,
+            reason: base.reason,
+        })
+    }
+    for card in cache.magpie_accounts {
+        if use_magpie && card.source == "magpie" { prof_readings.push(dsub_clone_reading(card)) }
+    }
+    if !prof_readings.is_empty() {
+        w.key("profileReadings")
+        w.begin_array()
+        for i in 0..prof_readings.len() {
+            dsub_write_reading(mut w, prof_readings[i], false)
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Probe Execution (Respecting Floor, Lifetime & Non-Leakage Rules)
+// ============================================================================
+
+priv fn dsub_should_reuse(prev: Option<DsubReading>, force: bool, now_ms: i64) -> bool {
+    let .Some(r) = prev else { return false }
+    if r.status == "idle" {
+        return false
+    }
+    let asked = r.asked_at ?? (r.read_at ?? 0i64)
+    if asked <= 0i64 || now_ms < asked {
+        return false
+    }
+    let age = now_ms - asked
+    let threshold = if force { DSUB_FLOOR_MS } else { DSUB_STANDS_MS }
+    age < threshold
+}
+
+// ============================================================================
+// P1 Op Handlers (`subscription.refresh`, `subscription.setMagpie`)
+// ============================================================================
+
+priv fn dsub_handle_refresh(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
+        .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
+        .Ok(_) => return .Err { message: "subscription.refresh requires machineId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let wanted_source = match host_json_opt_str_checked(doc, "source") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let profile_id = match host_json_opt_str_checked(doc, "profileId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let force = match host_json_opt_bool_checked(doc, "force") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if wanted_source is .Some(ws) {
+        if ws != "magpie" && !dsub_is_native_source(ws) {
+            return .Err {
+                message: "No such subscription source",
+                problem_code: .Some("unknown_source"),
+            }
+        }
+    }
+
+    let machines = match try dsub_known_machines(db) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !host_vec_contains_str(machines, machine_id) {
+        return .Err { message: "No such machine", problem_code: .Some("unknown_machine") }
+    }
+
+    let cache = match try dsub_load_cache(db, machine_id) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let selected = wanted_source is .Some("magpie")
+    if selected && !magpie_known(cache, profile_id) {
+        return .Err { message: "No such Magpie account", problem_code: .Some("unknown_source") }
+    }
+
+    let profiles = match try dsub_profiles_for_machine(db, machine_id) {
+        .Ok(p) => p,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let targets: Vec<DsubReading> = []
+    if profile_id.is_none() {
+        for src in dsub_native_sources() {
+            if wanted_source.is_none() || wanted_source == .Some(src.clone()) {
+                targets.push(dsub_idle_reading(src, .None, .None))
+            }
+        }
+    }
+    if !selected && (profile_id.is_some() || wanted_source.is_none()) {
+        for p in profiles {
+            if profile_id.is_some() && profile_id != .Some(p.id.clone()) { continue }
+            if wanted_source.is_some() && wanted_source != .Some(p.source.clone()) { continue }
+            targets.push(dsub_idle_reading(p.source, .Some(p.id.clone()), .Some(p.label.clone())))
+        }
+    }
+    if !selected && targets.is_empty() {
+        return .Err { message: "No such account profile", problem_code: .Some("unknown_profile") }
+    }
+    let changed = false
+    let is_primary = machine_id == machines[0]
+    if selected || profile_id.is_none() {
+        let enabled = match try dsub_magpie_enabled(db, machine_id) {
+            .Ok(on) => on,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        changed = match magpie_begin(db, mut rt, machine_id, is_primary, mut cache, enabled, wanted_source, profile_id, mut targets, force, now_ms) {
+            .Pending => return dsub_response(db, machine_id, cache, now_ms),
+            .Busy => return .Err { message: "Another Magpie refresh is in progress", problem_code: .Some("busy") },
+            .Changed => true,
+            .Unchanged => false,
+        }
+    }
+    dsub_ask(db, mut rt, machine_id, mut cache, move targets, force, now_ms, changed)
+}
+
+priv fn dsub_ask(
+    db: SqliteDb, mut rt: HostRuntimeState, machine_id: str, mut cache: DsubMachineCache,
+    move targets: Vec<DsubReading>, force: bool, now_ms: i64, changed: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let mutated = changed
+    let use_magpie = cache.magpie_detected && match try dsub_magpie_enabled(db, machine_id) {
+        .Ok(on) => on,
+        .Err(_) => false,
+    }
+    for next in move targets {
+        if use_magpie && next.profile_id.is_none() && magpie_default(cache, next.source).is_some() { continue }
+        let prev = dsub_find_cached(cache, next.source, next.profile_id)
+        if dsub_should_reuse(prev, force, now_ms) { continue }
+        let busy = for job in rt.subs.quota_probes {
+            if job.kind != .UpgradeChild && job.machine_id == machine_id && job.reading.source == next.source &&
+                job.reading.profile_id == next.profile_id { break true }
+        } else { false }
+        if busy { continue }
+        let sub_probe_count: u64 = 0
+        for job in rt.subs.quota_probes {
+            if job.kind != .UpgradeChild { sub_probe_count += 1 }
+        }
+        if sub_probe_count >= 32 {
+            return .Err { message: "Quota probes busy", problem_code: .Some("busy") }
+        }
+        next.asked_at = .Some(now_ms)
+        let reason = match try dsub_probe_source(db, mut rt, machine_id, next) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if !reason.is_empty() {
+            let reading = prev ?? next
+            reading.asked_at = .Some(now_ms)
+            reading.read_at = .Some(now_ms)
+            dsub_failure(mut reading, reason)
+            dsub_upsert_cached(mut cache, reading)
+            mutated = true
+        }
+    }
+    if mutated {
+        if (try dsub_save_cache(db, machine_id, cache, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+    dsub_response(db, machine_id, cache, now_ms)
+}
+
+priv fn dsub_response(db: SqliteDb, machine_id: str, cache: DsubMachineCache, now_ms: i64) -> HostApiCallResult needs { SqliteFfi } {
+    let body = match try dsub_encode_machine(db, machine_id, cache) {
+        .Ok(j) => j,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "subscription", name: "subscription:updated", data_json: body.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: body, events: move evs }
+}
+
+priv fn dsub_handle_set_magpie(
+    db: SqliteDb, mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
+        .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
+        .Ok(_) => return .Err { message: "subscription.setMagpie requires machineId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let enabled = match host_json_opt_bool_checked(doc, "enabled") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => return .Err { message: "Magpie unavailable", problem_code: .Some("unavailable") },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let machines = match try dsub_known_machines(db) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !host_vec_contains_str(machines, machine_id) {
+        return .Err { message: "Magpie unavailable", problem_code: .Some("unavailable") }
+    }
+    let cache = match try dsub_load_cache(db, machine_id) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if enabled && !cache.magpie_detected {
+        return .Err { message: "Magpie unavailable", problem_code: .Some("unavailable") }
+    }
+    let save_res = try {
+        db.with_transaction() {
+            dsub_set_magpie_enabled(db, machine_id, enabled, now_ms)?
+        }?
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    for job in move std.mem.take(mut rt.subs.magpie_probes) {
+        if job.mid == machine_id {
+            job.child.abort()
+        } else {
+            rt.subs.magpie_probes.push(move job)
+        }
+    }
+    if !enabled {
+        // Purge stale Magpie cards across ALL cached slots (extra accounts AND native/profile slots).
+        dsub_purge_magpie_slots(mut cache)
+        if (try dsub_save_cache(db, machine_id, cache, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+    }
+    let request = "{\"machineId\":${std.json.encode<str>(machine_id)}}"
+    dsub_handle_refresh(db, mut rt, std.json.Cursor.new(request), now_ms)
+}
+
+/// Purges all Magpie-sourced cards and unread flags across every cached slot on one machine
+/// (`magpie_accounts` plus any `via_magpie` / `source == "magpie"` entries in `readings`).
+priv fn dsub_purge_magpie_slots(mut cache: DsubMachineCache) {
+    cache.magpie_accounts = []
+    cache.magpie_unread = false
+    let kept: Vec<DsubReading> = Vec.with_capacity(cache.readings.len())
+    for i in 0..cache.readings.len() {
+        let r = cache.readings[i]
+        if !r.via_magpie && r.source != "magpie" {
+            kept.push(dsub_clone_reading(r))
+        }
+    }
+    cache.readings = kept
+}
+
+/// Invalidates all cached subscription readings and in-flight probes for `machine_id`,
+/// then marks the `"subscription"` state target dirty immediately (`M-109`).
+/// Called on profile CRUD (`runtimeProfiles.{create,update,delete}`), auth changes
+/// (`agents.runtimeAdmin` login/logout), or when a probed machine disappears.
+pub fn dsub_invalidate_machine(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    machine_id: str,
+) needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    for job in move std.mem.take(mut rt.subs.quota_probes) {
+        if job.kind != .UpgradeChild && job.machine_id == machine_id {
+            job.child.abort()
+        } else {
+            rt.subs.quota_probes.push(move job)
+        }
+    }
+    for job in move std.mem.take(mut rt.subs.magpie_probes) {
+        if job.mid == machine_id {
+            job.child.abort()
+        } else {
+            rt.subs.magpie_probes.push(move job)
+        }
+    }
+    let now_ms = host_now_ms()
+    let known = match try dsub_known_machines(db) {
+        .Ok(ms) => host_vec_contains_str(ms, machine_id),
+        .Err(_) => true,
+    }
+    if !known {
+        match try host_sql_exec_1_text(
+            db,
+            "DELETE FROM subscription_machine_cache WHERE machine_id = ?1;",
+            machine_id,
+        ) {
+            .Ok(()) | .Err(_) => (),
+        }
+    } else if (try dsub_load_cache(db, machine_id)) is .Ok(cache) {
+        cache.readings = []
+        cache.magpie_accounts = []
+        cache.magpie_unread = false
+        match try dsub_save_cache(db, machine_id, cache, now_ms) {
+            .Ok(()) | .Err(_) => (),
+        }
+    }
+    let snap = domain_subscription_project_state(db, rt, "subscription", false, now_ms)
+    let _ = rt.wire.on_target_dirty("subscription", snap, true, std.sys.Clock.now())
+}
+
+// ============================================================================
+// Standard Module Exports (`dispatch`, `project_state`)
+// ============================================================================
+
+/// Standard Wave 12 domain dispatch entrypoint for `subscription.*` (2 P1 canonical ops).
+pub fn domain_subscription_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    if target != "subscription" {
+        return .None
+    }
+    let _ = rt.auth_required
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+    }
+    if action == "refresh" {
+        return .Some(dsub_handle_refresh(db, mut rt, doc, now_ms))
+    }
+    if action == "setMagpie" {
+        return .Some(dsub_handle_set_magpie(db, mut rt, doc, now_ms))
+    }
+    .None
+}
+
+/// Standard Wave 12 state target projector for `subscription` (`sections: { list }`).
+pub fn domain_subscription_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "subscription" {
+        return .None
+    }
+    let _ = rt.auth_required
+    let _ = compact
+    let machines = match try dsub_known_machines(db) {
+        .Ok(m) => m,
+        .Err(_) => return .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('[')
+    for i in 0..machines.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let mid = machines[i]
+        let cache = match try dsub_load_cache(db, mid) {
+            .Ok(c) => c,
+            .Err(_) => return .None,
+        }
+        let encoded = match try dsub_encode_machine(db, mid, cache) {
+            .Ok(j) => j,
+            .Err(_) => return .None,
+        }
+        out.push_str(encoded)
+    }
+    out.push_byte(']')
+    .Some(WireTargetSnapshot.from_pairs([("list", out.into_str_lossy())]))
+}
+
+// ============================================================================
+// Unit Tests (`D10 Subscription` — 2 P1 ops + `subscription` State Target)
+// ============================================================================
+
+test "D10 domain_subscription_ops exports exact 2 canonical P1 ops" {
+    let ops = domain_subscription_ops()
+    assert ops.len() == 2u64
+    assert ops[0].name == "subscription.refresh"
+    assert ops[1].name == "subscription.setMagpie"
+}
+
+test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, profiles, and subscription state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d10-sub")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        // Empty DB state projection: exact section `list` with primary machine and 5 idle native sources.
+        let .Some(empty_snap) = domain_subscription_project_state(db, rt, "subscription", false, now) else {
+            assert false
+            return
+        }
+        assert empty_snap.sections.len() == 1u64
+        assert empty_snap.sections[0].name == "list"
+        assert empty_snap.sections[0].revision.len() == 16u64
+        assert empty_snap.sections[0].json.contains("\"machineId\":\"primary\"")
+        assert empty_snap.sections[0].json.contains("\"source\":\"antigravity\"")
+        assert empty_snap.sections[0].json.contains("\"source\":\"cursor\"")
+        assert empty_snap.sections[0].json.contains("\"source\":\"codex\"")
+        assert empty_snap.sections[0].json.contains("\"source\":\"claude\"")
+        assert empty_snap.sections[0].json.contains("\"source\":\"vibe\"")
+        assert empty_snap.sections[0].json.contains("\"status\":\"idle\"")
+
+        // Unknown machine and unknown source rejected.
+        let bad_m = domain_subscription_dispatch(db, mut rt, "subscription", "refresh", "{\"machineId\":\"missing\"}", caller, now)
+        assert bad_m is .Some(.Err { problem_code: .Some("unknown_machine"), .. })
+        let bad_s = domain_subscription_dispatch(db, mut rt, "subscription", "refresh", "{\"machineId\":\"primary\",\"source\":\"grok\"}", caller, now)
+        assert bad_s is .Some(.Err { problem_code: .Some("unknown_source"), .. })
+
+        // Use a disconnected machine even if real adapters happen to be on PATH.
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"quota.invalid\"}", caller, now)
+        let machines = dsub_known_machines(db)?
+        assert machines.len() == 2
+        let mid = machines[1]
+        let r1 = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "refresh",
+            "{\"machineId\":\"$mid\",\"source\":\"claude\"}",
+            caller,
+            now,
+        )
+        let .Some(.Ok { result_json: r1_json, .. }) = r1 else { assert false; return }
+        assert r1_json.contains("\"machineId\":\"$mid\"")
+        assert r1_json.contains("\"readAt\":1700000000000")
+
+        // Forced refresh inside SUBSCRIPTION_FLOOR_MS (30s) returns cached timestamp without re-probing!
+        let r2 = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "refresh",
+            "{\"machineId\":\"$mid\",\"source\":\"claude\",\"force\":true}",
+            caller,
+            now + 10_000i64,
+        )
+        let .Some(.Ok { result_json: r2_json, .. }) = r2 else { assert false; return }
+        assert r2_json.contains("\"readAt\":1700000000000")
+        assert !r2_json.contains("1700000010000")
+
+        // Forced refresh past SUBSCRIPTION_FLOOR_MS (31s) re-probes and updates readAt.
+        let r3 = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "refresh",
+            "{\"machineId\":\"$mid\",\"source\":\"claude\",\"force\":true}",
+            caller,
+            now + 31_000i64,
+        )
+        let .Some(.Ok { result_json: r3_json, .. }) = r3 else { assert false; return }
+        assert r3_json.contains("\"readAt\":1700000031000")
+
+        // Keep toggles on the disconnected fixture so a refresh cannot read the developer’s local cards.
+        // setMagpie(true) refused when Magpie is not detected on machine; setMagpie(false) succeeds.
+        let mp_unavail = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "setMagpie",
+            "{\"machineId\":\"$mid\",\"enabled\":true}",
+            caller,
+            now + 40_000i64,
+        )
+        assert mp_unavail is .Some(.Err { problem_code: .Some("unavailable"), .. })
+        let mp_off = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "setMagpie",
+            "{\"machineId\":\"$mid\",\"enabled\":false}",
+            caller,
+            now + 41_000i64,
+        )
+        let .Some(.Ok { result_json: mp_off_json, .. }) = mp_off else { assert false; return }
+        assert mp_off_json.contains("\"useMagpie\":false")
+
+        // When Magpie is detected in cache, setMagpie(true) enables useMagpie cleanly.
+        dsub_save_cache(
+            db,
+            mid,
+            DsubMachineCache {
+                magpie_detected: true,
+                magpie_unread: false,
+                readings: [],
+                magpie_accounts: [],
+            },
+            now + 42_000i64,
+        )?
+        let mp_on = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "setMagpie",
+            "{\"machineId\":\"$mid\",\"enabled\":true}",
+            caller,
+            now + 43_000i64,
+        )
+        let .Some(.Ok { result_json: mp_on_json, .. }) = mp_on else { assert false; return }
+        assert mp_on_json.contains("\"magpieDetected\":true")
+        assert mp_on_json.contains("\"useMagpie\":true")
+        assert db.query_i64("SELECT COUNT(*) FROM subscription_machine_cache WHERE machine_id = '$mid';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'subscription.cache.%';")? == 0i64
+
+        // State projection includes primary + any registered SSH machine and preserves cached readings.
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"sub-remote.local\"}", caller, now + 45_000i64)
+        let .Some(pop_snap) = domain_subscription_project_state(db, rt, "subscription", false, now + 46_000i64) else {
+            assert false
+            return
+        }
+        assert pop_snap.sections[0].json.contains("\"machineId\":\"primary\"")
+        assert pop_snap.sections[0].json.contains("\"machineId\":\"mach-ssh-")
+    }
+}

@@ -1,0 +1,1341 @@
+namespace yuki_server
+
+@derive(Copy, Eq)
+priv enum DsubProbeKind {
+    Acp
+    DaemonRpc
+    CursorHttp
+    CursorUnified
+    UpgradeChild
+}
+
+// A quota query needs initialize, never session/new or a prompt. Poll the child
+// from the host loop so a slow vendor cannot block unrelated Wire connections.
+priv struct DsubProbe {
+    machine_id: str
+    is_primary: bool
+    connection_at: Option<i64>
+    reading: DsubReading
+    deadline: u64
+    initialized: bool
+    kind: DsubProbeKind
+    bridge_ready: bool
+    child: std.sys.IoChild
+    output: std.bytes.Bytes
+}
+
+priv struct DsubRemoteMeta {
+    socket_path: str
+    binary_path: str
+    has_magpie_rpc: bool
+    has_usage_rpc: bool
+    has_profile_prepare: bool
+}
+
+priv enum DsubBridgeStep {
+    Pending
+    Result { raw: str }
+    Error { code: Option<i64>, data: Option<str> }
+    Offline
+}
+
+priv fn dsub_pending(subs: HostSubsystemsState, mid: str) -> bool {
+    for job in subs.magpie_probes { if job.mid == mid { return true } }
+    for job in subs.quota_probes {
+        if job.kind != .UpgradeChild && job.machine_id == mid { return true }
+    }
+    false
+}
+
+priv fn dsub_failure(mut r: DsubReading, reason: str) {
+    r.reason = .Some(reason.clone())
+    if reason == "machine_offline" || reason == "timeout" || reason == "provider_error"
+        || reason == "rate_limited" || reason == "unreadable" || reason == "unknown" {
+        r.status = "error"
+        return
+    }
+    r.status = "unavailable"
+    r.sampled_at = .None
+    r.pools_json = "[]"
+    r.plan = .None
+    r.rate_limited = false
+}
+
+priv fn dsub_rpc_reason(code: Option<i64>, data: Option<str>) -> str {
+    let reason = ext_str(std.json.Cursor.new(data ?? "{}"), "reason")
+    for key in ["not_installed","not_signed_in","credentials_missing","credentials_expired","credentials_rejected",
+        "scope_missing","no_subscription","usage_unsupported","machine_offline","provider_error",
+        "rate_limited","timeout","unreadable","unknown"] {
+        if reason == key { return key.clone() }
+    }
+    if reason == "unsupported_auth_mode" { return "no_subscription" }
+    if reason == "capability_unavailable" { return "usage_unsupported" }
+    if code == .Some(-32601) { return "usage_unsupported" }
+    if reason == "not_authenticated" { return "not_signed_in" }
+    if code == .Some(429) { return "rate_limited" }
+    "provider_error"
+}
+
+// Allow only quota metadata across the daemon/client boundary. Account IDs,
+// vendor text, arbitrary plan names and the adapter error message stay private.
+priv fn dsub_display(raw: str, fallback: str) -> str {
+    if raw.is_empty() || raw.len() > 96 { return fallback.clone() }
+    let lower = host_ascii_lower(raw)
+    for bad in ["token","secret","bearer","sk-"] {
+        if lower.contains(bad) { return fallback.clone() }
+    }
+    let run = 0u64
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+            run += 1
+            if run >= 32 { return fallback.clone() }
+        } else if b == ' ' || b == '.' || b == '(' || b == ')' || b == '/' || b == '+' || b == '&' {
+            run = 0
+        } else {
+            return fallback.clone()
+        }
+    }
+    raw.clone()
+}
+
+priv fn dsub_ms(c: std.json.Cursor, key: str) -> Option<i64> {
+    if acp_json_opt_i64(c, key) is .Some(sec) {
+        if sec <= 0 || sec > 9_007_199_254_740 { return .None }
+        return .Some(sec * 1000)
+    }
+    let .Some(f) = acp_json_opt_field(c, key) else { return .None }
+    match try f.as_f64() {
+        .Ok(v) if v.is_finite() && v > 0.0 && v <= 9_007_199_254_740.0 => {
+            let ms = (v * 1000.0 + 0.5).to_i64()
+            if ms <= 0 || ms > 9_007_199_254_740_000i64 { .None } else { .Some(ms) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dsub_snapshot(mut r: DsubReading, doc: std.json.Cursor) -> str {
+    if !ext_limits(doc) { return "unreadable" }
+    let .Some(limits) = acp_json_opt_field(doc, "rateLimits") else { return "unreadable" }
+    let pools = std.json.Writer.with_capacity(512)
+    pools.begin_array()
+    let plan: Option<str> = .None
+    let count = 0u64
+    loop {
+        let .Some(row) = acp_json_next_elem(mut limits) else { break }
+        let .Some(scope) = acp_json_opt_field(row, "scope") else { return "unreadable" }
+        let .Some(wins) = acp_json_opt_field(row, "windows") else { return "unreadable" }
+        let windows: Vec<(i64, str)> = []
+        loop {
+            let .Some(win) = acp_json_next_elem(mut wins) else { break }
+            let .Some(pct) = acp_json_opt_field(win, "usedPercent") else { return "unreadable" }
+            let used = pct.as_f64() ?? -1.0
+            if !(used >= 0.0 && used <= 100.0) || windows.len() >= 128 { return "unreadable" }
+            let duration = dsub_ms(win, "windowDurationSeconds")
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            let id = "window:${windows.len()}"
+            w.field_str("id", id)
+            w.field_str("label", dsub_display(ext_str(win, "label"), id))
+            w.field_f64("usedRatio", used / 100.0)
+            if duration is .Some(ms) { w.field_i64("durationMs", ms) }
+            if dsub_ms(win, "resetsAtEpochSeconds") is .Some(ms) { w.field_i64("resetsAt", ms) }
+            w.end_object()
+            let sort_key = duration ?? 9_007_199_254_740_991i64
+            let idx = windows.len()
+            windows.push((sort_key, w.finish()))
+            while idx > 0 && windows[idx - 1].0 > sort_key {
+                let tmp = windows[idx - 1].1.clone()
+                let old_key = windows[idx - 1].0
+                windows[idx - 1] = (sort_key, windows[idx].1.clone())
+                windows[idx] = (old_key, tmp)
+                idx -= 1
+            }
+        }
+        if windows.is_empty() { continue }
+        if count >= 64 { return "unreadable" }
+        let p = host_ascii_lower(ext_str(row, "planName"))
+        for key in ["free","pro","plus","business","enterprise","team","max","ultra","go","edu"] {
+            if p == key { plan = .Some(p.clone()) }
+        }
+        let model = dsub_display(ext_str(scope, "modelId"), "")
+        let name = dsub_display(ext_str(row, "limitName"), "")
+        pools.begin_object()
+        if !model.is_empty() {
+            pools.field_str("scope", "model")
+            pools.field_str("name", model)
+            pools.field_str("id", "model:$model:$count")
+        } else if !name.is_empty() {
+            pools.field_str("scope", "models")
+            pools.field_str("name", name)
+            pools.field_str("id", "models:$name:$count")
+        } else {
+            pools.field_str("scope", "account")
+            pools.field_str("id", if count == 0 { "account" } else { "account:$count" })
+        }
+        pools.key("windows")
+        pools.begin_array()
+        for (_, json) in windows { pools.raw(json) ?? () }
+        pools.end_array()
+        pools.end_object()
+        count += 1
+    }
+    if count == 0 { return "usage_unsupported" }
+    pools.end_array()
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.sampled_at = dsub_ms(doc, "fetchedAtEpochSeconds")
+    r.rate_limited = acp_json_bool_or(doc, "rateLimited", false)
+    r.plan = plan
+    ""
+}
+
+// ============================================================================
+// Cursor Primary Native Quota Probe (`packages/runtimes/src/cursor-account-usage.ts`)
+// ============================================================================
+
+priv const DSUB_CURSOR_USAGE_URL: str = "https://cursor.com/api/usage-summary"
+priv const DSUB_CURSOR_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const DSUB_CURSOR_MAX_BODY_BYTES: u64 = 1_048_576u64
+priv const DSUB_CURSOR_SETTING_URL: str = "subscription.cursorUsageUrl"
+priv const DSUB_CURSOR_SETTING_AUTH: str = "subscription.cursorAuthFile"
+priv const DSUB_CURSOR_SETTING_CLI: str = "subscription.cursorCliBin"
+
+priv fn dsub_cursor_num(c: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(f) = acp_json_opt_field(c, key) else { return .None }
+    match try f.as_f64() {
+        .Ok(v) if v.is_finite() => return .Some(v),
+        _ => (),
+    }
+    match try f.as_str() {
+        .Ok(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { return .None }
+            match try std.num.parse_f64(trimmed) {
+                .Ok(v) if v.is_finite() => .Some(v),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dsub_cursor_percent_ratio(pct: Option<f64>) -> Option<f64> {
+    let .Some(p) = pct else { return .None }
+    if !p.is_finite() || p < 0.0 { return .None }
+    let r = p / 100.0
+    if r > 1.0 { .Some(1.0) } else { .Some(r) }
+}
+
+priv fn dsub_cursor_counts_ratio(used_opt: Option<f64>, limit_opt: Option<f64>) -> Option<f64> {
+    let .Some(used) = used_opt else { return .None }
+    let .Some(limit) = limit_opt else { return .None }
+    if !used.is_finite() || !limit.is_finite() || used < 0.0 || limit <= 0.0 { return .None }
+    let r = used / limit
+    if r > 1.0 { .Some(1.0) } else { .Some(r) }
+}
+
+priv fn dsub_cursor_instant_ms(c: std.json.Cursor, key: str) -> Option<i64> {
+    if dsub_cursor_num(c, key) is .Some(v) && v > 0.0 {
+        let ms_f = if v > 1_000_000_000_000.0 { v } else { v * 1000.0 }
+        let ms = (ms_f + 0.5).to_i64()
+        if ms > 0i64 { return .Some(ms) }
+        return .None
+    }
+    if acp_json_opt_str(c, key) is .Some(s) {
+        return native_usage_parse_iso_ms(s.trim())
+    }
+    .None
+}
+
+priv fn dsub_cursor_plan_name(raw_opt: Option<str>) -> Option<str> {
+    let .Some(raw) = raw_opt else { return .None }
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let lower = host_ascii_lower(t)
+    for key in ["free", "pro", "plus", "business", "enterprise", "team", "max", "ultra", "go", "edu"] {
+        if lower == key { return .Some(lower) }
+    }
+    let safe = dsub_display(t, "")
+    if safe.is_empty() { .None } else { .Some(safe) }
+}
+
+priv fn dsub_cursor_jwt_payload(token: str) -> Option<str> {
+    let dot1 = host_str_find_byte(token, '.', 0u64)
+    let .Some(i1) = dot1 else { return .None }
+    let dot2 = host_str_find_byte(token, '.', i1 + 1u64)
+    let .Some(i2) = dot2 else { return .None }
+    if host_str_find_byte(token, '.', i2 + 1u64).is_some() { return .None }
+    if i2 <= i1 + 1u64 { return .None }
+    let mid = host_str_slice(token, i1 + 1u64, i2)
+    let decoded = match try host_relay_b64url_decode(mid) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let s = decoded.into_str_lossy()
+    if acp_is_valid_json_doc(s) { .Some(s) } else { .None }
+}
+
+priv fn dsub_cursor_token_expired(token: str, now_ms: i64) -> bool {
+    let .Some(payload) = dsub_cursor_jwt_payload(token) else { return false }
+    let bytes = host_str_bytes(payload)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return false }
+    let .Some(exp) = dsub_cursor_num(doc, "exp") else { return false }
+    exp * 1000.0 <= now_ms.to_f64()
+}
+
+priv fn dsub_cursor_subject(token: str) -> Option<str> {
+    let .Some(payload) = dsub_cursor_jwt_payload(token) else { return .None }
+    let bytes = host_str_bytes(payload)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    let .Some(sub) = acp_json_opt_str(doc, "sub") else { return .None }
+    let trimmed = sub.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+priv fn dsub_cursor_sign_in_files(
+    home_opt: Option<str>,
+    xdg_opt: Option<str>,
+    appdata_opt: Option<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if appdata_opt is .Some(ad) && !ad.trim().is_empty() {
+        let p = std.path.join(std.path.join(ad.trim(), "Cursor"), "auth.json")
+        if !host_vec_contains_str(out, p) { out.push(p) }
+    }
+    let home = match home_opt {
+        .Some(h) if !h.trim().is_empty() => h.trim().clone(),
+        _ => "",
+    }
+    let xdg = match xdg_opt {
+        .Some(x) if !x.trim().is_empty() => x.trim().clone(),
+        _ => if !home.is_empty() { std.path.join(home, ".config") } else { "" },
+    }
+    if !xdg.is_empty() {
+        let p = std.path.join(std.path.join(xdg, "cursor"), "auth.json")
+        if !host_vec_contains_str(out, p) { out.push(p) }
+    }
+    if !home.is_empty() {
+        let p = std.path.join(std.path.join(home, ".cursor"), "auth.json")
+        if !host_vec_contains_str(out, p) { out.push(p) }
+    }
+    out
+}
+
+priv fn dsub_cursor_read_token_from_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = ab_read_file_bounded(path, 65_536u64) else { return .None }
+    let raw = bytes.into_str_lossy()
+    let cur = std.json.Cursor.new(raw)
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    let tok = match acp_json_opt_str(doc, "accessToken") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()),
+        _ => match acp_json_opt_str(doc, "access_token") {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()),
+            _ => .None,
+        },
+    }
+    tok
+}
+
+priv fn dsub_cursor_enabled_pool(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let .Some(pool) = acp_json_opt_field(c, key) else { return .None }
+    if acp_json_kind_or_null(pool) != .Object { return .None }
+    if acp_json_opt_bool(pool, "enabled") == .Some(false) { return .None }
+    .Some(pool)
+}
+
+/// Projects `https://cursor.com/api/usage-summary` JSON into `DsubReading`,
+/// matching `projectCursorUsage` in `packages/runtimes/src/cursor-account-usage.ts`.
+priv fn dsub_cursor_project_usage(mut r: DsubReading, raw: str) -> str {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "unreadable" }
+    let .Some(root) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(root) != .Object { return "unreadable" }
+    let .Some(usage) = acp_json_opt_field(root, "individualUsage") else { return "usage_unsupported" }
+    if acp_json_kind_or_null(usage) != .Object { return "usage_unsupported" }
+    let plan_obj = match dsub_cursor_enabled_pool(usage, "plan") {
+        .Some(p) => p,
+        .None => match dsub_cursor_enabled_pool(usage, "overall") {
+            .Some(o) => o,
+            .None => return "usage_unsupported",
+        },
+    }
+
+    let start_ms = dsub_cursor_instant_ms(root, "billingCycleStart")
+    let end_ms = dsub_cursor_instant_ms(root, "billingCycleEnd")
+    let duration_ms: Option<i64> = match (start_ms, end_ms) {
+        (.Some(s), .Some(e)) if e > s => .Some(e - s),
+        _ => .None,
+    }
+
+    let pools = std.json.Writer.with_capacity(512)
+    pools.begin_array()
+    let count: u64 = 0
+    let all_full = true
+
+    let specs: Vec<(str, str, str)> = [
+        ("cursor-models", "Cursor Models", "autoPercentUsed"),
+        ("other-models", "Other Models", "apiPercentUsed"),
+    ]
+    for i in 0..specs.len() {
+        let (wid, wname, field) = specs[i]
+        let .Some(ratio) = dsub_cursor_percent_ratio(dsub_cursor_num(plan_obj, field)) else { continue }
+        if ratio < 1.0 { all_full = false }
+        pools.begin_object()
+        pools.field_str("scope", "models")
+        pools.field_str("name", wname)
+        pools.field_str("id", "models:$wname:$count")
+        pools.key("windows")
+        pools.begin_array()
+        pools.begin_object()
+        pools.field_str("id", wid)
+        pools.field_str("label", wname)
+        pools.field_f64("usedRatio", ratio)
+        if duration_ms is .Some(d) { pools.field_i64("durationMs", d) }
+        if end_ms is .Some(e) { pools.field_i64("resetsAt", e) }
+        pools.end_object()
+        pools.end_array()
+        pools.end_object()
+        count += 1
+    }
+
+    if count == 0 {
+        let fallback_ratio: Option<f64> = match dsub_cursor_percent_ratio(dsub_cursor_num(plan_obj, "totalPercentUsed")) {
+            .Some(v) => .Some(v),
+            .None => dsub_cursor_counts_ratio(dsub_cursor_num(plan_obj, "used"), dsub_cursor_num(plan_obj, "limit")),
+        }
+        let .Some(ratio) = fallback_ratio else { return "usage_unsupported" }
+        if ratio < 1.0 { all_full = false }
+        pools.begin_object()
+        pools.field_str("scope", "account")
+        pools.field_str("id", "account")
+        pools.key("windows")
+        pools.begin_array()
+        pools.begin_object()
+        pools.field_str("id", "plan")
+        pools.field_str("label", "Plan")
+        pools.field_f64("usedRatio", ratio)
+        if duration_ms is .Some(d) { pools.field_i64("durationMs", d) }
+        if end_ms is .Some(e) { pools.field_i64("resetsAt", e) }
+        pools.end_object()
+        pools.end_array()
+        pools.end_object()
+        count = 1
+    }
+
+    pools.end_array()
+    let unlimited = acp_json_opt_bool(root, "isUnlimited") == .Some(true)
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.rate_limited = !unlimited && count > 0 && all_full
+    r.plan = dsub_cursor_plan_name(acp_json_opt_str(root, "membershipType"))
+    ""
+}
+
+/// Parses unified `cursor-agent usage --json` output into `DsubReading`.
+priv fn dsub_cursor_parse_unified(mut r: DsubReading, raw: str) -> str {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "unreadable" }
+    let .Some(doc) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(doc) != .Object { return "unreadable" }
+    if acp_json_opt_str(doc, "status") != .Some("ok") { return "unreadable" }
+    let .Some(ratio) = dsub_cursor_percent_ratio(dsub_cursor_num(doc, "usedPercent")) else { return "unreadable" }
+    let resets_at: Option<i64> = match acp_json_opt_str(doc, "resetsAt") {
+        .Some(ts) => native_usage_parse_iso_ms(ts.trim()),
+        .None => .None,
+    }
+    let duration_ms: Option<i64> = if acp_json_opt_str(doc, "period") == .Some("weekly") {
+        .Some(7i64 * 86_400_000i64)
+    } else {
+        .None
+    }
+    let pools = std.json.Writer.with_capacity(256)
+    pools.begin_array()
+    pools.begin_object()
+    pools.field_str("scope", "account")
+    pools.field_str("id", "account")
+    pools.key("windows")
+    pools.begin_array()
+    pools.begin_object()
+    pools.field_str("id", "plan")
+    pools.field_str("label", "Plan")
+    pools.field_f64("usedRatio", ratio)
+    if duration_ms is .Some(d) { pools.field_i64("durationMs", d) }
+    if resets_at is .Some(e) { pools.field_i64("resetsAt", e) }
+    pools.end_object()
+    pools.end_array()
+    pools.end_object()
+    pools.end_array()
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.rate_limited = ratio >= 1.0
+    r.plan = dsub_cursor_plan_name(acp_json_opt_str(doc, "plan"))
+    ""
+}
+
+priv fn dsub_cursor_is_unified_version(ver: str) -> bool {
+    let lower = host_ascii_lower(ver.trim())
+    lower.starts_with("grok ") && lower.contains("[unified]")
+}
+
+priv fn dsub_cursor_safe_header_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 8192u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 || b == '"' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dsub_cursor_is_loopback_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+priv fn dsub_probe_cursor_primary(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mid: str,
+    r: DsubReading,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if r.profile_id.is_some() {
+        return "usage_unsupported"
+    }
+    let url_override: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_URL)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => match std.sys.Env.var("YUKI_CURSOR_USAGE_URL") {
+            .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+            _ => .None,
+        },
+    }
+    let auth_override: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_AUTH)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => .None,
+    }
+    let cli_bin: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_CLI)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => places_find_in_path("cursor-agent"),
+    }
+    if cli_bin.is_none() && url_override.is_none() && auth_override.is_none() {
+        return "not_installed"
+    }
+
+    // Unified cursor-agent (`grok ... [unified]`): query `usage --json` asynchronously.
+    if url_override.is_none() && auth_override.is_none() {
+        if cli_bin is .Some(bin) {
+            let vcmd = std.sys.command(bin)
+            std.sys.arg(mut vcmd, "--version")
+            vcmd.env = .Some(domain_upgrade_sanitized_child_env())
+            std.sys.timeout(mut vcmd, 2_000_000_000u64)
+            let is_unified = match try std.sys.Process.run_status(vcmd) {
+                .Ok(out) => dsub_cursor_is_unified_version(out.stdout),
+                .Err(_) => false,
+            }
+            if is_unified {
+                let ucmd = std.sys.command(bin)
+                std.sys.arg(mut ucmd, "usage")
+                std.sys.arg(mut ucmd, "--json")
+                ucmd.env = .Some(domain_upgrade_sanitized_child_env())
+                let child = try {
+                    std.sys.spawn_io(ucmd, std.sys.SpawnOptions {
+                        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+                    })?
+                } catch {
+                    std.sys.IoError { .. } => return "provider_error",
+                }
+                rt.subs.quota_probes.push(DsubProbe {
+                    machine_id: mid.clone(),
+                    is_primary: true,
+                    connection_at: .None,
+                    reading: dsub_clone_reading(r),
+                    deadline: std.sys.Clock.now() + DSUB_CURSOR_TIMEOUT_NS,
+                    initialized: false,
+                    kind: .CursorUnified,
+                    bridge_ready: false,
+                    child: move child,
+                    output: std.bytes.Bytes.with_capacity(4096),
+                })
+                return ""
+            }
+        }
+    }
+
+    // Legacy Cursor sign-in file lookup + dashboard usage-summary API.
+    let files: Vec<str> = match auth_override {
+        .Some(p) => [p],
+        .None => dsub_cursor_sign_in_files(
+            std.sys.Env.var("HOME"),
+            std.sys.Env.var("XDG_CONFIG_HOME"),
+            std.sys.Env.var("APPDATA"),
+        ),
+    }
+    let token_opt: Option<str> = .None
+    for i in 0..files.len() {
+        if dsub_cursor_read_token_from_file(files[i]) is .Some(t) {
+            token_opt = .Some(t)
+            break
+        }
+    }
+    let .Some(token) = token_opt else {
+        return "credentials_missing"
+    }
+    let now_ms = host_now_ms()
+    if dsub_cursor_token_expired(token, now_ms) {
+        return "credentials_expired"
+    }
+    if !dsub_cursor_safe_header_token(token) {
+        return "credentials_rejected"
+    }
+    let target_url = url_override ?? DSUB_CURSOR_USAGE_URL
+    let is_loopback = dsub_cursor_is_loopback_url(target_url)
+    if !is_loopback && !target_url.starts_with("https://") {
+        return "provider_error"
+    }
+    if !dsub_cursor_safe_header_token(target_url) {
+        return "provider_error"
+    }
+    let cookie = match dsub_cursor_subject(token) {
+        .Some(sub) => "WorkosCursorSessionToken=${lib_dom_url_encode_component(sub)}%3A%3A$token",
+        .None => "WorkosCursorSessionToken=${lib_dom_url_encode_component(token)}",
+    }
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return "provider_error"
+    }
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--silent")
+    if is_loopback {
+        std.sys.arg(mut cmd, "--noproxy")
+        std.sys.arg(mut cmd, "*")
+    } else {
+        std.sys.arg(mut cmd, "--proto")
+        std.sys.arg(mut cmd, "=https")
+        std.sys.arg(mut cmd, "--tlsv1.2")
+    }
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "1048576")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return "provider_error",
+    }
+    // Pass URL and session cookie exclusively over stdin (`-K -`) so tokens never appear in `ps`.
+    let cfg = "url = \"$target_url\"\nheader = \"Accept: application/json\"\nheader = \"Origin: https://cursor.com\"\nheader = \"Referer: https://cursor.com/dashboard\"\nheader = \"Cookie: $cookie\"\n"
+    let cfg_bytes = host_str_bytes(cfg)
+    if (try child.write_all(cfg_bytes.view_of())) is .Err(_) {
+        child.abort()
+        return "provider_error"
+    }
+    child.close_stdin()
+    rt.subs.quota_probes.push(DsubProbe {
+        machine_id: mid.clone(),
+        is_primary: true,
+        connection_at: .None,
+        reading: dsub_clone_reading(r),
+        deadline: std.sys.Clock.now() + DSUB_CURSOR_TIMEOUT_NS,
+        initialized: false,
+        kind: .CursorHttp,
+        bridge_ready: false,
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(4096),
+    })
+    ""
+}
+
+priv fn dsub_step_cursor(mut job: DsubProbe) -> Option<str> {
+    if job.kind == .CursorUnified && job.initialized {
+        return match try job.child.try_wait() {
+            .Ok(.Some(.Code { code: 0u8 })) => {
+                let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+                .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
+            },
+            .Ok(.Some(_)) => .Some("provider_error"),
+            .Ok(.None) => .None,
+            .Err(_) => .Some("provider_error"),
+        }
+    }
+    for _ in 0..32 {
+        let got = try {
+            job.child.read_stdout_within(mut job.output, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => return .Some("provider_error"),
+        }
+        if job.output.len() > DSUB_CURSOR_MAX_BODY_BYTES + 64u64 {
+            return .Some("unreadable")
+        }
+        if got == 0 {
+            if job.kind == .CursorUnified {
+                job.initialized = true
+                return match try job.child.try_wait() {
+                    .Ok(.Some(.Code { code: 0u8 })) => {
+                        let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+                        .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
+                    },
+                    .Ok(.Some(_)) => .Some("provider_error"),
+                    .Ok(.None) => .None,
+                    .Err(_) => .Some("provider_error"),
+                }
+            }
+            let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+            let full = full_b.into_str_lossy()
+            // Split trailing `\n<http_code>` appended by `--write-out "\n%{http_code}"`.
+            let last_nl: Option<u64> = .None
+            for i in 0..full.len() {
+                if full.byte(i) == '\n' { last_nl = .Some(i) }
+            }
+            let .Some(nl) = last_nl else { return .Some("provider_error") }
+            let body = host_str_slice(full, 0u64, nl)
+            let code_str = host_str_slice(full, nl + 1u64, full.len()).trim()
+            let code = std.num.parse_i64(code_str) ?? 0i64
+            if code == 401i64 || code == 403i64 { return .Some("credentials_rejected") }
+            if code == 429i64 { return .Some("rate_limited") }
+            if code < 200i64 || code >= 300i64 { return .Some("provider_error") }
+            return .Some(dsub_cursor_project_usage(mut job.reading, body))
+        }
+    }
+    .None
+}
+
+priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= job.deadline { return .Some("timeout") }
+    if job.kind == .CursorHttp || job.kind == .CursorUnified {
+        return dsub_step_cursor(mut job)
+    }
+    if job.kind == .DaemonRpc {
+        return match dsub_bridge_step(mut job.child, mut job.output, mut job.bridge_ready) {
+            .Pending => .None,
+            .Offline => .Some("machine_offline"),
+            .Error { code, data } => .Some(dsub_rpc_reason(code, data)),
+            .Result { raw } => .Some(dsub_apply_account_read(mut job.reading, raw)),
+        }
+    }
+    for _ in 0..32 {
+        let frame = match try decode_line_frame(job.output, 262_144) {
+            .Err(_) => return .Some("unreadable"),
+            .Ok(.Ready { line, consumed }) => {
+                job.output.consume(consumed)
+                line
+            },
+            .Ok(.Incomplete) => {
+                let got = try {
+                    job.child.read_stdout_within(mut job.output, 0)?
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .None,
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if got == 0 {
+                    return .Some(if !job.is_primary && !job.initialized { "machine_offline" } else { "provider_error" })
+                }
+                continue
+            },
+        }
+        match try acp_parse_frame(frame) {
+            .Err(_) => return .Some("unreadable"),
+            .Ok(.Notification { .. }) => continue,
+            .Ok(.Request { .. }) => return .Some("provider_error"),
+            .Ok(.Response { id_raw, result_raw, error_code, error_data_raw, .. }) => {
+                if id_raw != (if job.initialized { "2" } else { "1" }) { return .Some("unreadable") }
+                if error_code.is_some() { return .Some(dsub_rpc_reason(error_code, error_data_raw)) }
+                let .Some(raw) = result_raw else { return .Some("unreadable") }
+                if job.initialized { return .Some(dsub_snapshot(mut job.reading, std.json.Cursor.new(raw))) }
+                let caps = acp_parse_initialize_result(raw) ?? { return .Some("unreadable") }
+                if !caps.features.contains("queryLimits") { return .Some("usage_unsupported") }
+                let query = acp_rpc(2, "_lody/rate_limits/get", "{}")
+                if !acp_try_write_line(mut job.child, query) { return .Some("provider_error") }
+                job.initialized = true
+            },
+        }
+    }
+    .None
+}
+
+priv fn dsub_remote(db: SqliteDb, mid: str) -> Option<(DsshHostRow, i64)> needs { SqliteFfi } fails { ServerError } {
+    let hosts = dssh_list_hosts(db)?
+    for h in move hosts {
+        if h.machine_id != mid { continue }
+        let link = dssh_get_connection(db, h.id, h.created_at)?
+        // connect records intent before SSH answers. Require a successful ACP
+        // handshake over strict, noninteractive SSH before accepting any data.
+        if link.status == "connected" || (link.kept && (link.status == "connecting" || link.status == "reconnecting")) {
+            return .Some((move h, link.at))
+        }
+    }
+    .None
+}
+
+priv fn dsub_remote_meta(db: SqliteDb, host_id: str) -> Option<DsubRemoteMeta> needs { SqliteFfi } fails { ServerError } {
+    let raw_opt: Option<str> = match host_sql_query_opt_text_1(
+        db,
+        "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+        host_id,
+    )? {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let bytes = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let socket_path = acp_json_opt_str(doc, "socketPath") ?? ""
+    let binary_path = acp_json_opt_str(doc, "binaryPath") ?? ""
+    let caps = remote_parse_str_array(doc, "capabilities")
+    let has_magpie_rpc = remote_has_capability(caps, "runtime.magpieCards")
+    let has_usage_rpc = remote_has_capability(caps, "runtime.accountUsage")
+    let has_profile_prepare = remote_has_capability(caps, "runtime.profilePrepare")
+    .Some(DsubRemoteMeta {
+        socket_path,
+        binary_path,
+        has_magpie_rpc,
+        has_usage_rpc,
+        has_profile_prepare,
+    })
+}
+
+priv fn dsub_ssh_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["SSH_ASKPASS_REQUIRE=never"]
+    for key in ["PATH", "HOME", "USER", "SSH_AUTH_SOCK", "LANG"] {
+        if std.sys.Env.var(key) is .Some(v) { env.push("$key=$v") }
+    }
+    env
+}
+
+priv fn dsub_ssh_batch_cmd(
+    rt: HostRuntimeState,
+    h: DsshHostRow,
+) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(ssh) = places_find_in_path("ssh") else { return .None }
+    let dir = dssh_config_dir(rt)
+    let config = std.path.join(dir, "config")
+    let cfg: Option<str> = if dssh_is_confined_file_no_symlink(dir, config) { .Some(config) } else { .None }
+    .Some((ssh, dssh_batch_args(h, cfg, true)))
+}
+
+priv struct DsubBridgeRpcRequest {
+    ssh_bin: str
+    batch_args: Vec<str>
+    binary_path: str
+    socket_path: str
+    method: str
+    params_json: str
+}
+
+priv fn dsub_spawn_bridge_rpc(
+    req: DsubBridgeRpcRequest,
+) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    let wire_in = std.bytes.Bytes.with_capacity(req.params_json.len() + 256)
+    let hello_req = host_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+    let rpc_w = std.json.Writer.with_capacity(req.params_json.len() + 96)
+    rpc_w.begin_object()
+    rpc_w.field_str("jsonrpc", "2.0")
+    rpc_w.field_i64("id", 2i64)
+    rpc_w.field_str("method", req.method)
+    rpc_w.field_raw("params", req.params_json) ?? {
+        rpc_w.key("params")
+        rpc_w.begin_object()
+        rpc_w.end_object()
+    }
+    rpc_w.end_object()
+    let rpc_req = host_str_bytes(rpc_w.finish())
+    let enc_res: Result<(), ServerError> = try {
+        encode_wire_frame(mut wire_in, FRAME_TYPE_REGULAR, 1u32, 0u32, hello_req.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        encode_wire_frame(mut wire_in, FRAME_TYPE_REGULAR, 2u32, 0u32, rpc_req.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+    }
+    if enc_res is .Err(_) { return .None }
+
+    let q_bin = ssh_shell_quote(req.binary_path)
+    let q_sock = ssh_shell_quote(req.socket_path)
+    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    let cmd = std.sys.command(req.ssh_bin)
+    for arg in req.batch_args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
+    cmd.env = .Some(dsub_ssh_env())
+
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        child.write_all(wire_in.view_of())?
+    }
+    if write_res is .Err(_) {
+        child.abort()
+        return .None
+    }
+    .Some(move child)
+}
+
+priv fn dsub_bridge_step(
+    mut child: std.sys.IoChild,
+    mut output: std.bytes.Bytes,
+    mut bridge_ready: bool,
+) -> DsubBridgeStep {
+    for _ in 0..32 {
+        if !bridge_ready {
+            let view = output.view_of()
+            let nl_opt: Option<u64> = .None
+            for i in 0..view.len {
+                if view[i] == '\n' {
+                    nl_opt = .Some(i)
+                    break
+                }
+            }
+            if nl_opt is .Some(nl) {
+                if nl > 4096 { return .Offline }
+                let line_b = std.bytes.Bytes.with_capacity(nl)
+                for i in 0..nl { line_b.push_byte(view[i]) }
+                let sentinel = line_b.into_str_lossy()
+                if !host_starts_with(sentinel, "YUKI-REMOTE v1 READY") { return .Offline }
+                output.consume(nl + 1u64)
+                bridge_ready = true
+                continue
+            }
+            if output.len() > 4096 { return .Offline }
+            let got = try {
+                child.read_stdout_within(mut output, 0)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => return .Pending,
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0 { return .Offline }
+            continue
+        }
+
+        let dec = match try decode_wire_frame(output, WIRE_MAX_PAYLOAD_BYTES) {
+            .Err(_) => return .Offline,
+            .Ok(d) => move d,
+        }
+        match move dec {
+            .Incomplete => {
+                let got = try {
+                    child.read_stdout_within(mut output, 0)?
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .Pending,
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if got == 0 { return .Offline }
+                continue
+            },
+            .Ready { frame, consumed } => {
+                output.consume(consumed)
+                if frame.kind != FRAME_TYPE_REGULAR { continue }
+                let payload = frame.payload.into_str_lossy()
+                let cur = std.json.Cursor.new(payload)
+                let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+                let .Some(doc) = doc_opt else { return .Offline }
+                let id_opt = acp_json_opt_i64(doc, "id")
+                if id_opt == .Some(1i64) { continue }
+                if id_opt != .Some(2i64) { continue }
+                if acp_json_opt_field(doc, "error") is .Some(err_c) {
+                    let code = acp_json_opt_i64(err_c, "code")
+                    let data: Option<str> = match acp_json_opt_field(err_c, "data") {
+                        .Some(dc) => .Some(ext_raw(dc)),
+                        .None => .None,
+                    }
+                    return .Error { code, data }
+                }
+                let .Some(res_c) = acp_json_opt_field(doc, "result") else { return .Offline }
+                return .Result { raw: ext_raw(res_c) }
+            },
+        }
+    }
+    .Pending
+}
+
+/// Encodes a completed quota probe `(reading, reason)` into the canonical `@yuki/runtimes` `AccountRead` JSON.
+priv fn dsub_encode_account_read(r: DsubReading, reason: str) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    if reason.is_empty() {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "available")
+        w.key("windows")
+        magpie_write_account_windows(mut w, r.pools_json)
+        w.field_bool("rateLimited", r.rate_limited)
+        if r.plan is .Some(p) && !p.is_empty() { w.field_str("plan", p) }
+        if r.sampled_at is .Some(ts) && ts > 0 { w.field_i64("sampledAt", ts) }
+        w.end_object()
+    } else if reason == "not_installed" {
+        w.field_str("kind", "not_installed")
+    } else if reason == "usage_unsupported" {
+        w.field_str("kind", "no_reader")
+    } else if reason == "no_subscription" {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "unsupported")
+        w.field_str("reason", "unsupported_auth_mode")
+        w.end_object()
+    } else if reason == "credentials_expired" {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "unavailable")
+        w.field_str("reason", "access_token_expired")
+        w.end_object()
+    } else if reason == "not_signed_in" || reason == "credentials_missing"
+        || reason == "scope_missing" || reason == "credentials_rejected"
+    {
+        w.field_str("kind", "snapshot")
+        w.key("snapshot")
+        w.begin_object()
+        w.field_str("kind", "reauth_required")
+        w.field_str("reason", if reason == "not_signed_in" { "not_authenticated" } else { reason })
+        w.end_object()
+    } else {
+        let fail_reason = match reason {
+            "rate_limited" | "provider_error" | "unreadable" | "timeout" => reason.clone(),
+            _ => "provider_error",
+        }
+        w.field_str("kind", "failed")
+        w.field_str("reason", fail_reason)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Applies a remote `runtime.accountUsage` (`AccountRead`) JSON response onto `r`.
+/// Returns `""` on success (`status == "ok"`), or the canonical `SubscriptionReason` otherwise.
+priv fn dsub_apply_account_read(mut r: DsubReading, raw: str) -> str {
+    let cur = std.json.Cursor.new(raw)
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(doc) != .Object { return "unreadable" }
+    let kind = ext_str(doc, "kind")
+    if kind == "not_installed" { return "not_installed" }
+    if kind == "no_reader" { return "usage_unsupported" }
+    if kind == "failed" {
+        let reason = ext_str(doc, "reason")
+        for key in ["rate_limited", "provider_error", "unreadable", "timeout", "machine_offline", "unknown"] {
+            if reason == key { return key.clone() }
+        }
+        return "provider_error"
+    }
+    if kind != "snapshot" { return "unreadable" }
+    let .Some(snap) = acp_json_opt_field(doc, "snapshot") else { return "unreadable" }
+    if acp_json_kind_or_null(snap) != .Object { return "unreadable" }
+    let skind = ext_str(snap, "kind")
+    if skind == "unavailable" { return "credentials_expired" }
+    if skind == "reauth_required" {
+        return match ext_str(snap, "reason") {
+            "credentials_missing" => "credentials_missing",
+            "scope_missing" => "scope_missing",
+            "credentials_rejected" => "credentials_rejected",
+            _ => "not_signed_in",
+        }
+    }
+    if skind == "unsupported" {
+        return if ext_str(snap, "reason") == "unsupported_auth_mode" { "no_subscription" } else { "usage_unsupported" }
+    }
+    if skind != "available" { return "unreadable" }
+    let .Some(wins) = acp_json_opt_field(snap, "windows") else { return "unreadable" }
+    let .Some(pools) = magpie_pools_from_account_windows(wins) else { return "unreadable" }
+    let plan: Option<str> = .None
+    let p = host_ascii_lower(ext_str(snap, "plan"))
+    for key in ["free", "pro", "plus", "business", "enterprise", "team", "max", "ultra", "go", "edu"] {
+        if p == key { plan = .Some(p.clone()) }
+    }
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools
+    r.rate_limited = acp_json_bool_or(snap, "rateLimited", false)
+    r.plan = plan
+    r.sampled_at = acp_json_opt_i64(snap, "sampledAt")
+    ""
+}
+
+priv fn dsub_verify_profile_dir_step(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Err("credentials_missing"),
+        .Err(_) => .Err("unreadable"),
+        .Ok(st) => {
+            // `lstat` returns `.Symlink` for symlinks; require a real directory with 0700 privacy
+            // (no group/other bits) and owner read+traverse bits (`0500`) so an unreadable
+            // directory (e.g. `chmod 000`) fails explicitly instead of risking CLI `$HOME` fallback.
+            if st.kind != .Dir || (st.mode & 63u16) != 0u16 {
+                return .Err("credentials_missing")
+            }
+            if (st.mode & 0o500u16) != 0o500u16 {
+                return .Err("unreadable")
+            }
+            .Ok(())
+        },
+    }
+}
+
+/// Verifies the 4 profile-relative directories below `data_dir` (`agent-profiles`,
+/// `agent-profiles/<src>`, `agent-profiles/<src>/<id>`, `agent-profiles/<src>/<id>/home`)
+/// with `lstat` (no symlink, real Dir, 0700 privacy, owner readable) — intentionally NOT walking
+/// parents above `data_dir` so macOS (`/var -> /private/var`, `/tmp -> /private/tmp`) and
+/// symlinked `$HOME`/`dataDir` remain valid — and builds the isolated adapter environment.
+priv fn dsub_verify_isolated_profile(
+    data_dir: str,
+    src: str,
+    id: str,
+) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(id) || data_dir.is_empty() {
+        return .Err("usage_unsupported")
+    }
+    let base = std.path.join(data_dir, "agent-profiles")
+    let rt_dir = std.path.join(base, src)
+    let prof_dir = domain_runtime_profiles_dir(data_dir, src, id)
+    let home = std.path.join(prof_dir, "home")
+    if dsub_verify_profile_dir_step(base) is .Err(r) { return .Err(r) }
+    if dsub_verify_profile_dir_step(rt_dir) is .Err(r) { return .Err(r) }
+    if dsub_verify_profile_dir_step(prof_dir) is .Err(r) { return .Err(r) }
+    if dsub_verify_profile_dir_step(home) is .Err(r) { return .Err(r) }
+    if (try std.sys.Fs.list(home)) is .Err(_) {
+        return .Err("unreadable")
+    }
+    let key = if src == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
+    let env: Vec<str> = ["$key=$home"]
+    for name in ["HOME","PATH","LANG","TMPDIR","CODEX_PATH","CLAUDE_CODE_EXECUTABLE"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
+    }
+    .Ok(move env)
+}
+
+priv fn dsub_probe_source(
+    db: SqliteDb, mut rt: HostRuntimeState, mid: str, r: DsubReading,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } fails { ServerError } {
+    let src = r.source
+    let adapter = match src {
+        "codex" => "acp-extension-codex",
+        "claude" => "acp-extension-claude",
+        "antigravity" => "agy",
+        "vibe" => "vibe-acp",
+        _ => "",
+    }
+    let args: Vec<str> = []
+    let bin = ""
+    let env = domain_upgrade_sanitized_child_env()
+    let generation: Option<i64> = .None
+    let is_primary = host_sql_is_primary_machine(db, mid)?
+    if is_primary {
+        if src == "cursor" {
+            return dsub_probe_cursor_primary(db, mut rt, mid, r)?
+        }
+        if r.profile_id is .Some(id) {
+            match dsub_verify_isolated_profile(rt.subs.data_dir, src, id) {
+                .Ok(profile_env) => { env = move profile_env },
+                .Err(reason) => return reason,
+            }
+        }
+        if mcli_is_managed_vendor_runtime(src) {
+            let cfg = mcli_load_config(db, mid, src)?
+            let cli = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0)
+            if cli.ok && cli.source != "custom_acp" && cli.binary_path is .Some(path) {
+                let req = adapter_launch_request(src, "primary", r.profile_id, rt.subs.data_dir, "subscription", rt.subs.data_dir)
+                req.vendor_cli_path = .Some(path.clone())
+                match adapter_build_launch_config(move req) {
+                    .Ok(launch) => {
+                        let cmd = std.sys.command(launch.executable)
+                        for arg in launch.argv { std.sys.arg(mut cmd, arg) }
+                        cmd.env = .Some(launch.env_pairs.clone())
+                        return dsub_spawn(mut rt.subs, mid, r, .None, cmd)
+                    },
+                    // Older standalone installs may provide the adapter on PATH.
+                    .Err(.MissingBundle { .. }) => {
+                        let .Some(pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, src, r.profile_id, .Some(path.clone())) else { return "unreadable" }
+                        env = move pairs
+                    },
+                    .Err(_) => return "unreadable",
+                }
+            } else if cfg.explicit_cli_path.is_some() {
+                return "not_installed"
+            }
+        }
+        let .Some(path) = places_find_in_path(adapter) else {
+            return if places_find_in_path(dsub_binary_for_source(src)).is_some() { "usage_unsupported" } else { "not_installed" }
+        }
+        bin = path
+        if src == "antigravity" { args.push("acp") }
+    } else {
+        let .Some((h, at)) = dsub_remote(db, mid)? else { return "machine_offline" }
+        generation = .Some(at)
+        let .Some((ssh, batch_args)) = dsub_ssh_batch_cmd(rt, h) else { return "machine_offline" }
+        if r.profile_id is .Some(pid) {
+            if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(pid) {
+                return "usage_unsupported"
+            }
+        }
+        let meta_opt = dsub_remote_meta(db, h.id)?
+        if meta_opt is .Some(meta) && !meta.socket_path.is_empty() && meta.has_usage_rpc {
+            if r.profile_id.is_some() && !meta.has_profile_prepare {
+                return "usage_unsupported"
+            }
+            let pw = std.json.Writer.with_capacity(160)
+            pw.begin_object()
+            pw.field_str("runtimeId", src)
+            pw.field_i64("timeoutMs", 30_000i64)
+            if r.profile_id is .Some(pid) {
+                pw.key("profile")
+                pw.begin_object()
+                pw.field_str("id", pid)
+                pw.end_object()
+            }
+            pw.end_object()
+            let .Some(child) = dsub_spawn_bridge_rpc(DsubBridgeRpcRequest {
+                ssh_bin: ssh,
+                batch_args,
+                binary_path: meta.binary_path.clone(),
+                socket_path: meta.socket_path.clone(),
+                method: "runtime.accountUsage",
+                params_json: pw.finish(),
+            }) else { return "machine_offline" }
+            rt.subs.quota_probes.push(DsubProbe {
+                machine_id: mid.clone(),
+                is_primary: false,
+                connection_at: generation,
+                reading: dsub_clone_reading(r),
+                deadline: std.sys.Clock.now() + 35_000_000_000u64,
+                initialized: false,
+                kind: .DaemonRpc,
+                bridge_ready: false,
+                child: move child,
+                output: std.bytes.Bytes.with_capacity(4096),
+            })
+            return ""
+        }
+        // Without a remote-daemon advertising `runtime.profilePrepare`, isolated remote
+        // profiles fail closed as `usage_unsupported` (matching Node Host `route.ts`).
+        if adapter.is_empty() || r.profile_id.is_some() { return "usage_unsupported" }
+        bin = ssh
+        args = move batch_args
+        // Only allowlisted constants go to the remote shell. No local account,
+        // profile directory, adapter path or caller-supplied argument is sent.
+        let command = if src == "antigravity" { "agy acp" } else { adapter.clone() }
+        let absent = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"data":{"reason":"not_installed"}}}"#
+        args.push("if command -v $adapter >/dev/null; then exec $command; else printf '%s\\n' '$absent'; fi")
+        env = dsub_ssh_env()
+    }
+    let cmd = std.sys.command(bin)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(env)
+    dsub_spawn(mut rt.subs, mid, r, generation, cmd)
+}
+
+priv fn dsub_spawn(
+    mut subs: HostSubsystemsState, mid: str, r: DsubReading, generation: Option<i64>, cmd: std.sys.Command,
+) -> str needs { std.sys.Process, std.sys.Clock } {
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return "provider_error",
+    }
+    if !acp_try_write_line(mut child, acp_encode_initialize(1, ACP_CLIENT_PROTOCOL_VERSION)) {
+        child.abort()
+        return "provider_error"
+    }
+    subs.quota_probes.push(DsubProbe {
+        machine_id: mid.clone(), is_primary: generation.is_none(), connection_at: generation, reading: dsub_clone_reading(r),
+        deadline: std.sys.Clock.now() + 30_000_000_000u64, initialized: false,
+        kind: .Acp, bridge_ready: false,
+        child: move child, output: std.bytes.Bytes.with_capacity(4096),
+    })
+    ""
+}
+
+priv fn dsub_reply(db: SqliteDb, mid: str, rid: str) -> str needs { SqliteFfi } {
+    let result = try {
+        let cache = dsub_load_cache(db, mid)?
+        dsub_encode_machine(db, mid, cache)?
+    }
+    match result {
+        .Ok(body) => host_wire_encode_reply_ok(rid, body),
+        .Err(_) => host_wire_encode_reply_err(rid, "Cannot read quota cache", .Some("db_error")),
+    }
+}
+
+priv fn dsub_poll(
+    db: SqliteDb, mut rt: HostRuntimeState, now: i64,
+    mut events: Vec<HostWireOutboundEvent>, mut dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let completed: Vec<str> = []
+    let has_upgrade_child = false
+    magpie_poll(db, mut rt, now, mut completed)
+    for job in move std.mem.take(mut rt.subs.quota_probes) {
+        if job.kind == .UpgradeChild {
+            has_upgrade_child = true
+            rt.subs.quota_probes.push(move job)
+            continue
+        }
+        let .Some(result) = dsub_step(mut job) else {
+            rt.subs.quota_probes.push(move job)
+            continue
+        }
+        let DsubProbe { machine_id, child, connection_at, reading, .. } = move job
+        child.abort()
+        let known = match try dsub_known_machines(db) {
+            .Ok(ms) => host_vec_contains_str(ms, machine_id),
+            .Err(_) => true,
+        }
+        if !known {
+            dsub_invalidate_machine(db, mut rt, machine_id)
+            dirty.push("subscription")
+            continue
+        }
+        let reason = result
+        let saved = try {
+            let cache = dsub_load_cache(db, machine_id)?
+            if connection_at is .Some(at) {
+                if !(dsub_remote(db, machine_id)? is .Some((_, ts)) && ts == at) { reason = "machine_offline" }
+            }
+            reading.read_at = .Some(now)
+            if !reason.is_empty() {
+                // A disconnected route may already have sent its reply. Only
+                // the cache from before this ask can supply fallback values.
+                let prior = dsub_find_cached(cache, reading.source, reading.profile_id) ??
+                    dsub_idle_reading(reading.source, reading.profile_id, reading.profile_label)
+                prior.asked_at = reading.asked_at
+                prior.read_at = .Some(now)
+                dsub_failure(mut prior, reason)
+                reading = prior
+            } else if reading.sampled_at.is_none() {
+                reading.sampled_at = .Some(now)
+            }
+            dsub_upsert_cached(mut cache, reading)
+            dsub_save_cache(db, machine_id, cache, now)?
+        }
+        if saved is .Err(_) { dirty.push("subscription") }
+        reg_push_unique(mut completed, machine_id)
+    }
+    if has_upgrade_child || upg_runner_exists(rt.subs.data_dir) {
+        let _ = domain_upgrade_poll(db, mut rt, now, mut events, mut dirty)
+    }
+    for mid in completed {
+        if dsub_pending(rt.subs, mid) { continue }
+        dirty.push("subscription")
+        let cache = dsub_load_cache(db, mid) ?? { continue }
+        let body = dsub_encode_machine(db, mid, cache) ?? { continue }
+        events.push(HostWireOutboundEvent { target: "subscription", name: "subscription:updated", data_json: body, at_ms: now })
+    }
+}

@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
-import { type McpServer, type SessionOptions } from "@botiverse/oar";
+import type { McpServer, SessionEnvOverlay } from "./contracts";
 import { cursorEnvironment } from "./cursor-account-usage";
 
 import { homedir, tmpdir } from "node:os";
@@ -20,7 +20,10 @@ import { homedir, tmpdir } from "node:os";
 const MARKER = ".yuki-cursor-owner";
 const NAME = /^yuki-cursor-([1-9]\d*)-[A-Za-z0-9]{6}$/u;
 
-export function createCursorHome(options: SessionOptions): {
+export function createCursorHome(options: {
+  readonly mcpServers?: readonly McpServer[];
+  readonly env?: SessionEnvOverlay;
+}): {
   home: string;
   env: NodeJS.ProcessEnv;
 } {

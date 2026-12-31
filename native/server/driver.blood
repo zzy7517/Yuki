@@ -1,0 +1,1236 @@
+namespace yuki_server
+
+/// Normalized backend protocol identifier for Contract B drivers.
+@derive(Copy, Eq)
+pub enum DriverProtocol {
+    Acp
+    Oar
+}
+
+pub fn DriverProtocol.as_str(p: DriverProtocol) -> str {
+    match p {
+        .Acp => "acp",
+        .Oar => "oar",
+    }
+}
+
+/// Strict tri-state image capability (`null` = unknown before open, `true`, `false`).
+@derive(Copy, Eq)
+pub enum DriverImageSupport {
+    Unknown
+    Supported
+    Unsupported
+}
+
+pub fn DriverImageSupport.to_json(img: DriverImageSupport) -> str {
+    match img {
+        .Unknown => "null",
+        .Supported => "true",
+        .Unsupported => "false",
+    }
+}
+
+/// Subagent terminal event semantics (`no_terminal_event` for Antigravity / Mistral Vibe).
+@derive(Copy, Eq)
+pub enum DriverSubagentSemantics {
+    Explicit
+    NoTerminalEvent
+}
+
+pub fn DriverSubagentSemantics.as_str(s: DriverSubagentSemantics) -> str {
+    match s {
+        .Explicit => "explicit",
+        .NoTerminalEvent => "no_terminal_event",
+    }
+}
+
+/// Priority tier for per-capability ACP transport negotiation:
+/// negotiated standard stable method > explicitly enabled standard experimental method > declared Lody extension.
+@derive(Copy, Eq)
+pub enum AcpTransportTier {
+    StandardStable
+    StandardExperimental
+    LodyExtension
+}
+
+pub fn AcpTransportTier.as_str(t: AcpTransportTier) -> str {
+    match t {
+        .StandardStable => "standard_stable",
+        .StandardExperimental => "standard_experimental",
+        .LodyExtension => "lody_extension",
+    }
+}
+
+pub fn AcpTransportTier.rank(t: AcpTransportTier) -> u8 {
+    match t {
+        .StandardStable => 3u8,
+        .StandardExperimental => 2u8,
+        .LodyExtension => 1u8,
+    }
+}
+
+/// Single winning transport selected for one negotiated ACP capability.
+@derive(Eq)
+pub struct AcpSelectedTransport {
+    pub capability: str
+    pub tier: AcpTransportTier
+    pub method: str
+}
+
+/// Policy options controlling ACP initialize capability & transport negotiation.
+pub struct AcpNegotiationOptions {
+    pub client_meta: str
+    pub enable_standard_experimental: bool
+}
+
+/// Contract B normalized capability declaration (pre-open + post-handshake).
+pub struct DriverCapabilities {
+    pub protocol: DriverProtocol
+    pub acp_protocol_version: Option<str>
+    pub images: DriverImageSupport
+    pub features: Map<str, str>
+    pub selected_transports: Map<str, AcpSelectedTransport>
+    pub steer: bool
+    pub withdraw: bool
+    pub stop_task: bool
+    pub compact: bool
+    pub answer_question: bool
+    pub goal: bool
+    pub resources: bool
+    pub context_breakdown: bool
+    pub native_session_file: bool
+    pub resume: bool
+    pub fork: bool
+    pub output_schema: bool
+    pub mcp_transports: Vec<str>
+    pub refused_session_options: Map<str, str>
+    pub subagent_terminal_semantics: DriverSubagentSemantics
+}
+
+pub fn DriverCapabilities.select_transport(
+    mut c: DriverCapabilities,
+    capability: str,
+    tier: AcpTransportTier,
+    method: str,
+) -> bool {
+    if c.selected_transports.lookup(capability) is .Some(existing) {
+        if tier.rank() <= existing.tier.rank() {
+            return false
+        }
+    }
+    c.selected_transports.insert(
+        capability.clone(),
+        AcpSelectedTransport {
+            capability: capability.clone(),
+            tier,
+            method: method.clone(),
+        },
+    )
+    true
+}
+
+pub fn DriverCapabilities.selected_transport(
+    c: DriverCapabilities,
+    capability: str,
+) -> Option<AcpSelectedTransport> {
+    c.selected_transports.lookup(capability)
+}
+
+pub fn DriverCapabilities.default_acp(
+    version: str,
+    load_session: bool,
+    images: DriverImageSupport,
+    move mcp_transports: Vec<str>,
+    subagent_semantics: DriverSubagentSemantics,
+) -> DriverCapabilities {
+    let refused: Map<str, str> = Map.new()
+    refused.insert("steer", "ACP does not define session/steer")
+    DriverCapabilities {
+        protocol: .Acp,
+        acp_protocol_version: .Some(version.clone()),
+        images,
+        features: Map.new(),
+        selected_transports: Map.new(),
+        steer: false,
+        withdraw: false,
+        stop_task: false,
+        compact: false,
+        answer_question: true,
+        goal: false,
+        resources: false,
+        context_breakdown: false,
+        native_session_file: false,
+        resume: load_session,
+        fork: false,
+        output_schema: false,
+        mcp_transports,
+        refused_session_options: refused,
+        subagent_terminal_semantics: subagent_semantics,
+    }
+}
+
+pub fn DriverCapabilities.to_json(c: DriverCapabilities) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"protocol\":")
+    out.push_str(std.json.encode<str>(c.protocol.as_str()))
+    out.push_str(",\"acpProtocolVersion\":")
+    match c.acp_protocol_version {
+        .Some(v) => out.push_str(std.json.encode<str>(v)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"images\":")
+    out.push_str(c.images.to_json())
+    out.push_str(",\"features\":{")
+    let names = c.features.keys_view()
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(names[i]))
+        out.push_byte(':')
+        out.push_str(c.features.lookup(names[i]) ?? "null")
+    }
+    out.push_str("},\"transports\":{")
+    let tnames = c.selected_transports.keys_view()
+    let wrote_t: u64 = 0
+    for i in 0..tnames.len() {
+        let tk = tnames[i]
+        if c.selected_transports.lookup(tk) is .Some(st) {
+            if wrote_t > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<str>(tk))
+            out.push_str(":{\"tier\":")
+            out.push_str(std.json.encode<str>(st.tier.as_str()))
+            out.push_str(",\"method\":")
+            out.push_str(std.json.encode<str>(st.method))
+            out.push_byte('}')
+            wrote_t += 1
+        }
+    }
+    out.push_str("},\"steer\":")
+    out.push_str(if c.steer { "true" } else { "false" })
+    out.push_str(",\"withdraw\":")
+    out.push_str(if c.withdraw { "true" } else { "false" })
+    out.push_str(",\"stopTask\":")
+    out.push_str(if c.stop_task { "true" } else { "false" })
+    out.push_str(",\"compact\":")
+    out.push_str(if c.compact { "true" } else { "false" })
+    out.push_str(",\"answerQuestion\":")
+    out.push_str(if c.answer_question { "true" } else { "false" })
+    out.push_str(",\"goal\":")
+    out.push_str(if c.goal { "true" } else { "false" })
+    out.push_str(",\"resources\":")
+    out.push_str(if c.resources { "true" } else { "false" })
+    out.push_str(",\"contextBreakdown\":")
+    out.push_str(if c.context_breakdown { "true" } else { "false" })
+    out.push_str(",\"nativeSessionFile\":")
+    out.push_str(if c.native_session_file { "true" } else { "false" })
+    out.push_str(",\"resume\":")
+    out.push_str(if c.resume { "true" } else { "false" })
+    out.push_str(",\"fork\":")
+    out.push_str(if c.fork { "true" } else { "false" })
+    out.push_str(",\"outputSchema\":")
+    out.push_str(if c.output_schema { "true" } else { "false" })
+    out.push_str(",\"mcpTransports\":[")
+    for i in 0..c.mcp_transports.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(std.json.encode<str>(c.mcp_transports[i]))
+    }
+    out.push_str("],\"refusedSessionOptions\":{")
+    let keys = c.refused_session_options.keys_view()
+    let wrote_ref: u64 = 0
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if c.refused_session_options.lookup(k) is .Some(v) {
+            if wrote_ref > 0 {
+                out.push_byte(',')
+            }
+            out.push_str(std.json.encode<str>(k))
+            out.push_byte(':')
+            out.push_str(std.json.encode<str>(v))
+            wrote_ref += 1
+        }
+    }
+    out.push_str("},\"subagentTerminalSemantics\":")
+    out.push_str(std.json.encode<str>(c.subagent_terminal_semantics.as_str()))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Contract B session open request.
+pub struct DriverOpenRequest {
+    pub host_id: str
+    pub runtime_id: str
+    pub cwd: str
+    pub additional_directories: Vec<str>
+    pub model: Option<str>
+    pub effort: Option<str>
+    pub open_options: str
+    pub resume_native_id: Option<str>
+    pub append_system_prompt: Option<str>
+    pub user_questions: bool
+    pub goals: bool
+    pub end_turn_processes_on_abort: bool
+    pub has_profile_env: bool
+    pub has_injected_env: bool
+    pub has_given_env: bool
+    pub restricted: bool
+    pub env_pairs: Vec<str>
+}
+
+pub fn DriverOpenRequest.clone_req(r: DriverOpenRequest) -> DriverOpenRequest {
+    let dirs: Vec<str> = Vec.with_capacity(r.additional_directories.len())
+    for i in 0..r.additional_directories.len() {
+        dirs.push(r.additional_directories[i].clone())
+    }
+    let envs: Vec<str> = Vec.with_capacity(r.env_pairs.len())
+    for i in 0..r.env_pairs.len() {
+        envs.push(r.env_pairs[i].clone())
+    }
+    DriverOpenRequest {
+        host_id: r.host_id.clone(),
+        runtime_id: r.runtime_id.clone(),
+        cwd: r.cwd.clone(),
+        additional_directories: dirs,
+        model: match r.model {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        effort: match r.effort {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        open_options: r.open_options.clone(),
+        resume_native_id: match r.resume_native_id {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        append_system_prompt: match r.append_system_prompt {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        user_questions: r.user_questions,
+        goals: r.goals,
+        end_turn_processes_on_abort: r.end_turn_processes_on_abort,
+        has_profile_env: r.has_profile_env,
+        has_injected_env: r.has_injected_env,
+        has_given_env: r.has_given_env,
+        restricted: r.restricted,
+        env_pairs: envs,
+    }
+}
+
+/// Outcome of the deterministic option-refusal retry planner (Contract B.2.2).
+pub enum DriverRetryDecision {
+    Retry { next: DriverOpenRequest, dropped: str }
+    Refuse { reason: str }
+}
+
+/// Deterministic option-refusal retry planner.
+/// Drops degradable optional fields on explicit driver refusal, while NEVER downgrading `profileEnv`.
+pub fn DriverOpenRequest.plan_refusal_retry(req: DriverOpenRequest, refused_opt: str) -> DriverRetryDecision {
+    if refused_opt == "profileEnv" {
+        return .Refuse { reason: "profileEnv cannot be downgraded" }
+    }
+    if refused_opt == "env" {
+        if req.has_profile_env {
+            return .Refuse { reason: "env refusal cannot downgrade isolated profileEnv" }
+        }
+        if !req.has_injected_env || req.has_given_env {
+            return .Refuse { reason: "env cannot be stripped without retryable injected-only overlay" }
+        }
+        let next = req.clone_req()
+        next.has_injected_env = false
+        next.env_pairs.clear()
+        return .Retry { next, dropped: "env" }
+    }
+    if refused_opt == "effort" {
+        if req.effort.is_none() {
+            return .Refuse { reason: "effort was already omitted" }
+        }
+        let next = req.clone_req()
+        next.effort = .None
+        return .Retry { next, dropped: "effort" }
+    }
+    if refused_opt == "appendSystemPrompt" {
+        if req.append_system_prompt.is_none() {
+            return .Refuse { reason: "appendSystemPrompt was already omitted" }
+        }
+        let next = req.clone_req()
+        next.append_system_prompt = .None
+        return .Retry { next, dropped: "appendSystemPrompt" }
+    }
+    if refused_opt == "userQuestions" {
+        if !req.user_questions {
+            return .Refuse { reason: "userQuestions was already disabled" }
+        }
+        let next = req.clone_req()
+        next.user_questions = false
+        return .Retry { next, dropped: "userQuestions" }
+    }
+    if refused_opt == "goals" {
+        if !req.goals {
+            return .Refuse { reason: "goals was already disabled" }
+        }
+        let next = req.clone_req()
+        next.goals = false
+        return .Retry { next, dropped: "goals" }
+    }
+    if refused_opt == "endTurnProcessesOnAbort" {
+        if !req.end_turn_processes_on_abort {
+            return .Refuse { reason: "endTurnProcessesOnAbort was already disabled" }
+        }
+        let next = req.clone_req()
+        next.end_turn_processes_on_abort = false
+        return .Retry { next, dropped: "endTurnProcessesOnAbort" }
+    }
+    if refused_opt == "additionalDirectories" {
+        if req.additional_directories.is_empty() {
+            return .Refuse { reason: "additionalDirectories was already empty" }
+        }
+        let next = req.clone_req()
+        next.additional_directories.clear()
+        return .Retry { next, dropped: "additionalDirectories" }
+    }
+    .Refuse { reason: "option '$refused_opt' is not degradable" }
+}
+
+/// Entry in the single-driver reservation table for a `hostId`.
+pub struct DriverReservation {
+    pub protocol: DriverProtocol
+    pub session_id: Option<str>
+}
+
+pub enum DriverReserveResult {
+    Reserved
+    AlreadyReserved { protocol: DriverProtocol, session_id: Option<str> }
+}
+
+/// Single-driver reservation table strictly rejecting dual-driver spawn for the same `hostId`.
+pub struct DriverRegistry {
+    priv entries: Map<str, DriverReservation>
+}
+
+pub fn DriverRegistry.new() -> DriverRegistry {
+    DriverRegistry { entries: Map.new() }
+}
+
+pub fn DriverRegistry.reserve(
+    mut reg: DriverRegistry,
+    host_id: str,
+    protocol: DriverProtocol,
+) -> DriverReserveResult {
+    if reg.entries.lookup(host_id) is .Some(existing) {
+        return .AlreadyReserved {
+            protocol: existing.protocol,
+            session_id: match existing.session_id {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+        }
+    }
+    reg.entries.insert(
+        host_id.clone(),
+        DriverReservation {
+            protocol,
+            session_id: .None,
+        },
+    )
+    .Reserved
+}
+
+pub fn DriverRegistry.activate(
+    mut reg: DriverRegistry,
+    host_id: str,
+    session_id: str,
+) -> bool {
+    if reg.entries.lookup(host_id) is .Some(existing) {
+        reg.entries.insert(
+            host_id.clone(),
+            DriverReservation {
+                protocol: existing.protocol,
+                session_id: .Some(session_id.clone()),
+            },
+        )
+        return true
+    }
+    false
+}
+
+pub fn DriverRegistry.release(mut reg: DriverRegistry, host_id: str) -> bool {
+    reg.entries.remove(host_id).is_some()
+}
+
+pub fn DriverRegistry.reserved_host_ids(reg: DriverRegistry) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let keys = reg.entries.keys_view()
+    for i in 0..keys.len() {
+        out.push(keys[i].clone())
+    }
+    out
+}
+
+/// Pending approval tracked strictly within `(conn_gen, sessionId, turnId, requestId)`.
+pub struct DriverPendingApproval {
+    pub request_id: str
+    pub rpc_id_raw: str
+    pub call_id: str
+    pub allow_option_id: Option<str>
+    pub reject_option_id: Option<str>
+    pub all_option_ids: Vec<str>
+    pub deadline_ms: u64
+}
+
+/// Typed approval reply scoped strictly to `(conn_gen, sessionId, turnId, requestId)`.
+pub struct DriverApprovalReply {
+    pub session_id: str
+    pub turn_id: str
+    pub request_id: str
+    pub decision: str
+}
+
+pub enum DriverApprovalOutcome {
+    Accepted {
+        request_id: str
+        rpc_id_raw: str
+        cancelled: bool
+        selected_option_id: Option<str>
+    }
+    Unknown {
+        request_id: str
+        reason: str
+    }
+    Rejected {
+        code: str
+        reason: str
+    }
+}
+
+/// Scopes interactive tool/permission approvals to `(conn_gen, sessionId, turnId, requestId)`,
+/// strictly rejecting stale connection, cross-turn, cross-session, and duplicate approvals.
+/// Physically separated from `DriverFormGate` (PM 180) so form replies never touch approvals.
+pub struct DriverApprovalGate {
+    pub session_id: str
+    pub conn_gen: u64
+    pub active_turn_id: Option<str>
+    priv pending: Map<str, DriverPendingApproval>
+    priv resolved: Set<str>
+    priv outcomes: Map<str, str>
+}
+
+pub fn DriverApprovalGate.new(session_id: str) -> DriverApprovalGate {
+    DriverApprovalGate {
+        session_id: session_id.clone(),
+        conn_gen: 0u64,
+        active_turn_id: .None,
+        pending: Map.new(),
+        resolved: Set.new(),
+        outcomes: Map.new(),
+    }
+}
+
+pub fn DriverApprovalGate.set_conn_gen(mut gate: DriverApprovalGate, conn_gen: u64) {
+    gate.conn_gen = conn_gen
+}
+
+pub fn DriverApprovalGate.begin_turn(mut gate: DriverApprovalGate, turn_id: str) -> Vec<str> {
+    let cancelled = gate.end_turn()
+    gate.active_turn_id = .Some(turn_id.clone())
+    cancelled
+}
+
+pub fn DriverApprovalGate.end_turn(mut gate: DriverApprovalGate) -> Vec<str> {
+    let cancelled: Vec<str> = Vec.new()
+    let keys = gate.pending.keys_view()
+    for i in 0..keys.len() {
+        let req_id = keys[i].clone()
+        cancelled.push(req_id.clone())
+        gate.resolved.insert(req_id.clone())
+        gate.outcomes.insert(req_id, "cancelled")
+    }
+    gate.pending = Map.new()
+    gate.active_turn_id = .None
+    cancelled
+}
+
+pub fn DriverApprovalGate.register_with_deadline(
+    mut gate: DriverApprovalGate,
+    request_id: str,
+    rpc_id_raw: str,
+    call_id: str,
+    move allow_option_id: Option<str>,
+    move reject_option_id: Option<str>,
+    move all_option_ids: Vec<str>,
+    deadline_ms: u64,
+) -> bool {
+    if gate.active_turn_id.is_none() || gate.pending.contains(request_id) {
+        return false
+    }
+    gate.pending.insert(
+        request_id.clone(),
+        DriverPendingApproval {
+            request_id: request_id.clone(),
+            rpc_id_raw: rpc_id_raw.clone(),
+            call_id: call_id.clone(),
+            allow_option_id,
+            reject_option_id,
+            all_option_ids,
+            deadline_ms,
+        },
+    )
+    true
+}
+
+pub fn DriverApprovalGate.register(
+    mut gate: DriverApprovalGate,
+    request_id: str,
+    rpc_id_raw: str,
+    call_id: str,
+    move allow_option_id: Option<str>,
+    move reject_option_id: Option<str>,
+    move all_option_ids: Vec<str>,
+) -> bool {
+    gate.register_with_deadline(
+        request_id,
+        rpc_id_raw,
+        call_id,
+        move allow_option_id,
+        move reject_option_id,
+        move all_option_ids,
+        0u64,
+    )
+}
+
+pub fn DriverApprovalGate.has_seen(gate: DriverApprovalGate, request_id: str) -> bool {
+    gate.pending.contains(request_id) || gate.resolved.contains(request_id)
+}
+
+pub fn DriverApprovalGate.pending_count(gate: DriverApprovalGate) -> u64 {
+    gate.pending.len()
+}
+
+pub fn DriverApprovalGate.outcome_of(gate: DriverApprovalGate, request_id: str) -> Option<str> {
+    gate.outcomes.lookup(request_id)
+}
+
+pub fn DriverApprovalGate.mark_unknown_outcome(mut gate: DriverApprovalGate, request_id: str) {
+    let _ = gate.pending.remove(request_id)
+    gate.resolved.insert(request_id.clone())
+    gate.outcomes.insert(request_id.clone(), "unknown")
+}
+
+pub fn DriverApprovalGate.withdraw_by_rpc_id(mut gate: DriverApprovalGate, rpc_id_raw: str) -> Option<str> {
+    let found: Option<str> = .None
+    let keys = gate.pending.keys_view()
+    for i in 0..keys.len() {
+        let req_id = keys[i]
+        if gate.pending.lookup(req_id) is .Some(entry) {
+            let unquoted = if entry.rpc_id_raw.len() >= 2
+                && entry.rpc_id_raw.byte(0) == '"'
+                && entry.rpc_id_raw.byte(entry.rpc_id_raw.len() - 1) == '"'
+            {
+                entry.rpc_id_raw[1..entry.rpc_id_raw.len() - 1].clone()
+            } else {
+                entry.rpc_id_raw.clone()
+            }
+            if entry.rpc_id_raw == rpc_id_raw || unquoted == rpc_id_raw || entry.request_id == rpc_id_raw {
+                found = .Some(req_id.clone())
+                break
+            }
+        }
+    }
+    if found is .Some(req_id) {
+        let _ = gate.pending.remove(req_id)
+        gate.resolved.insert(req_id.clone())
+        gate.outcomes.insert(req_id.clone(), "withdrawn")
+        return .Some(req_id)
+    }
+    .None
+}
+
+pub fn DriverApprovalGate.expire(mut gate: DriverApprovalGate, now_ms: u64) -> Vec<(str, str)> {
+    let expired: Vec<(str, str)> = Vec.new()
+    let keys = gate.pending.keys_view()
+    for i in 0..keys.len() {
+        let req_id = keys[i]
+        if gate.pending.lookup(req_id) is .Some(entry) {
+            if entry.deadline_ms > 0u64 && now_ms >= entry.deadline_ms {
+                expired.push((req_id.clone(), entry.rpc_id_raw.clone()))
+            }
+        }
+    }
+    for i in 0..expired.len() {
+        let (req_id, _) = expired[i]
+        let _ = gate.pending.remove(req_id)
+        gate.resolved.insert(req_id.clone())
+        gate.outcomes.insert(req_id.clone(), "timeout")
+    }
+    expired
+}
+
+pub fn DriverApprovalGate.resolve_fenced(
+    mut gate: DriverApprovalGate,
+    conn_gen: u64,
+    reply: DriverApprovalReply,
+) -> DriverApprovalOutcome {
+    if gate.conn_gen > 0u64 && conn_gen != gate.conn_gen {
+        return .Rejected {
+            code: "stale_connection",
+            reason: "connGen $conn_gen does not match active owner ${gate.conn_gen}",
+        }
+    }
+    let session_id = reply.session_id
+    let turn_id = reply.turn_id
+    let request_id = reply.request_id
+    let decision = reply.decision
+    if session_id != gate.session_id {
+        return .Rejected {
+            code: "stale_approval",
+            reason: "sessionId '$session_id' does not match active session '${gate.session_id}'",
+        }
+    }
+    match gate.active_turn_id {
+        .None => {
+            return .Rejected {
+                code: "stale_approval",
+                reason: "no active turn for approval '$request_id'",
+            }
+        },
+        .Some(active_turn) => {
+            if turn_id != active_turn {
+                return .Rejected {
+                    code: "stale_approval",
+                    reason: "turnId '$turn_id' does not match active turn '$active_turn'",
+                }
+            }
+        },
+    }
+    if gate.resolved.contains(request_id) && !gate.pending.contains(request_id) {
+        let prev = gate.outcome_of(request_id) ?? "resolved"
+        return .Rejected {
+            code: "stale_approval",
+            reason: "approval '$request_id' was already resolved ($prev)",
+        }
+    }
+    let Some(entry) = gate.pending.lookup(request_id) else {
+        return .Rejected {
+            code: "stale_approval",
+            reason: "approval '$request_id' is not pending",
+        }
+    }
+    let cancelled = decision == "cancel"
+    let selected: Option<str> = if cancelled {
+        .None
+    } else if decision == "allow_once" || decision == "allow" || decision == "approve" {
+        match entry.allow_option_id {
+            .Some(opt) => .Some(opt.clone()),
+            .None => {
+                return .Rejected {
+                    code: "unsupported",
+                    reason: "allow_once option not advertised by agent",
+                }
+            },
+        }
+    } else if decision == "reject_once" || decision == "reject" || decision == "deny" {
+        match entry.reject_option_id {
+            .Some(opt) => .Some(opt.clone()),
+            .None => {
+                return .Rejected {
+                    code: "unsupported",
+                    reason: "reject_once option not advertised by agent",
+                }
+            },
+        }
+    } else {
+        let matched = false
+        for i in 0..entry.all_option_ids.len() {
+            if entry.all_option_ids[i] == decision {
+                matched = true
+            }
+        }
+        if !matched {
+            return .Rejected {
+                code: "unsupported",
+                reason: "unknown approval option '$decision'",
+            }
+        }
+        .Some(decision.clone())
+    }
+    let rpc_id_raw = entry.rpc_id_raw.clone()
+    let outcome_label = if cancelled {
+        "cancelled"
+    } else {
+        match selected {
+            .Some(opt) => opt.clone(),
+            .None => "cancelled",
+        }
+    }
+    let _ = gate.pending.remove(request_id)
+    gate.resolved.insert(request_id.clone())
+    gate.outcomes.insert(request_id.clone(), outcome_label)
+    .Accepted {
+        request_id: request_id.clone(),
+        rpc_id_raw,
+        cancelled,
+        selected_option_id: selected,
+    }
+}
+
+pub fn DriverApprovalGate.resolve(
+    mut gate: DriverApprovalGate,
+    reply: DriverApprovalReply,
+) -> DriverApprovalOutcome {
+    gate.resolve_fenced(gate.conn_gen, reply)
+}
+
+/// Pending user input form tracked strictly in `DriverFormGate` (physically separate from
+/// `DriverApprovalGate`, PM 180) and scoped to `(conn_gen, sessionId, turnId, requestId)`.
+pub struct DriverPendingForm {
+    pub request_id: str
+    pub rpc_id_raw: str
+    pub call_id: str
+    pub schema_json: str
+    pub deadline_ms: u64
+}
+
+/// Dedicated gate for ACP `elicitation/create` user input forms (`answerInput`).
+/// Enforces `(conn_gen, sessionId, turnId, requestId)` matching and NEVER shares storage
+/// with `DriverApprovalGate` (Postmortem 180).
+pub struct DriverFormGate {
+    pub session_id: str
+    pub conn_gen: u64
+    pub active_turn_id: Option<str>
+    priv pending: Map<str, DriverPendingForm>
+    priv resolved: Set<str>
+    priv outcomes: Map<str, str>
+}
+
+pub fn DriverFormGate.new(session_id: str) -> DriverFormGate {
+    DriverFormGate {
+        session_id: session_id.clone(),
+        conn_gen: 0u64,
+        active_turn_id: .None,
+        pending: Map.new(),
+        resolved: Set.new(),
+        outcomes: Map.new(),
+    }
+}
+
+pub fn DriverFormGate.set_conn_gen(mut gate: DriverFormGate, conn_gen: u64) {
+    gate.conn_gen = conn_gen
+}
+
+pub fn DriverFormGate.begin_turn(mut gate: DriverFormGate, turn_id: str) -> Vec<str> {
+    let cancelled = gate.end_turn()
+    gate.active_turn_id = .Some(turn_id.clone())
+    cancelled
+}
+
+pub fn DriverFormGate.end_turn(mut gate: DriverFormGate) -> Vec<str> {
+    let cancelled: Vec<str> = Vec.new()
+    let keys = gate.pending.keys_view()
+    for i in 0..keys.len() {
+        let req_id = keys[i].clone()
+        cancelled.push(req_id.clone())
+        gate.resolved.insert(req_id.clone())
+        gate.outcomes.insert(req_id, "cancelled")
+    }
+    gate.pending = Map.new()
+    gate.active_turn_id = .None
+    cancelled
+}
+
+/// Input record for registering a pending user input form on `DriverFormGate`.
+pub struct DriverFormRegistration {
+    pub request_id: str
+    pub rpc_id_raw: str
+    pub call_id: str
+    pub schema_json: str
+    pub deadline_ms: u64
+}
+
+pub fn DriverFormGate.register(
+    mut gate: DriverFormGate,
+    reg: DriverFormRegistration,
+) -> bool {
+    if gate.active_turn_id.is_none() || gate.pending.contains(reg.request_id) {
+        return false
+    }
+    gate.pending.insert(
+        reg.request_id.clone(),
+        DriverPendingForm {
+            request_id: reg.request_id.clone(),
+            rpc_id_raw: reg.rpc_id_raw.clone(),
+            call_id: reg.call_id.clone(),
+            schema_json: reg.schema_json.clone(),
+            deadline_ms: reg.deadline_ms,
+        },
+    )
+    true
+}
+
+pub fn DriverFormGate.contains_pending(gate: DriverFormGate, request_id: str) -> bool {
+    gate.pending.contains(request_id)
+}
+
+pub fn DriverFormGate.pending_count(gate: DriverFormGate) -> u64 {
+    gate.pending.len()
+}
+
+pub fn DriverFormGate.outcome_of(gate: DriverFormGate, request_id: str) -> Option<str> {
+    gate.outcomes.lookup(request_id)
+}
+
+pub fn DriverFormGate.mark_unknown_outcome(mut gate: DriverFormGate, request_id: str) {
+    let _ = gate.pending.remove(request_id)
+    gate.resolved.insert(request_id.clone())
+    gate.outcomes.insert(request_id.clone(), "unknown")
+}
+
+/// Validates `(conn_gen, session_id, turn_id, request_id)` strictly WITHOUT consuming the pending form.
+pub fn DriverFormGate.validate_scope(
+    gate: DriverFormGate,
+    conn_gen: u64,
+    session_id: str,
+    turn_id: str,
+    request_id: str,
+) -> Result<str, str> {
+    if gate.conn_gen > 0u64 && conn_gen != gate.conn_gen {
+        return .Err("stale_connection: connGen $conn_gen does not match active owner ${gate.conn_gen}")
+    }
+    if session_id != gate.session_id {
+        return .Err("stale input reply: sessionId '$session_id' does not match active session '${gate.session_id}'")
+    }
+    match gate.active_turn_id {
+        .None => return .Err("stale input reply: no active turn"),
+        .Some(active_turn) => {
+            if turn_id != active_turn {
+                return .Err("stale input reply: turnId '$turn_id' does not match active turn '$active_turn'")
+            }
+        },
+    }
+    if gate.resolved.contains(request_id) && !gate.pending.contains(request_id) {
+        let prev = gate.outcome_of(request_id) ?? "resolved"
+        return .Err("stale input reply: form '$request_id' was already resolved ($prev)")
+    }
+    let .Some(entry) = gate.pending.lookup(request_id) else {
+        return .Err("unknown input request")
+    }
+    .Ok(entry.schema_json.clone())
+}
+
+/// Consumes a validated pending form and returns its JSON-RPC `rpc_id_raw`.
+pub fn DriverFormGate.consume(mut gate: DriverFormGate, request_id: str, outcome: str) -> Option<str> {
+    let .Some(entry) = gate.pending.remove(request_id) else { return .None }
+    gate.resolved.insert(request_id.clone())
+    gate.outcomes.insert(request_id.clone(), outcome.clone())
+    .Some(entry.rpc_id_raw)
+}
+
+pub fn DriverFormGate.withdraw_by_rpc_id(mut gate: DriverFormGate, rpc_id_raw: str) -> Option<str> {
+    let found: Option<str> = .None
+    let keys = gate.pending.keys_view()
+    for i in 0..keys.len() {
+        let req_id = keys[i]
+        if gate.pending.lookup(req_id) is .Some(entry) {
+            let unquoted = if entry.rpc_id_raw.len() >= 2
+                && entry.rpc_id_raw.byte(0) == '"'
+                && entry.rpc_id_raw.byte(entry.rpc_id_raw.len() - 1) == '"'
+            {
+                entry.rpc_id_raw[1..entry.rpc_id_raw.len() - 1].clone()
+            } else {
+                entry.rpc_id_raw.clone()
+            }
+            if entry.rpc_id_raw == rpc_id_raw || unquoted == rpc_id_raw || entry.request_id == rpc_id_raw {
+                found = .Some(req_id.clone())
+                break
+            }
+        }
+    }
+    if found is .Some(req_id) {
+        let _ = gate.pending.remove(req_id)
+        gate.resolved.insert(req_id.clone())
+        gate.outcomes.insert(req_id.clone(), "withdrawn")
+        return .Some(req_id)
+    }
+    .None
+}
+
+pub fn DriverFormGate.expire(mut gate: DriverFormGate, now_ms: u64) -> Vec<(str, str)> {
+    let expired: Vec<(str, str)> = Vec.new()
+    let keys = gate.pending.keys_view()
+    for i in 0..keys.len() {
+        let req_id = keys[i]
+        if gate.pending.lookup(req_id) is .Some(entry) {
+            if entry.deadline_ms > 0u64 && now_ms >= entry.deadline_ms {
+                expired.push((req_id.clone(), entry.rpc_id_raw.clone()))
+            }
+        }
+    }
+    for i in 0..expired.len() {
+        let (req_id, _) = expired[i]
+        let _ = gate.pending.remove(req_id)
+        gate.resolved.insert(req_id.clone())
+        gate.outcomes.insert(req_id.clone(), "timeout")
+    }
+    expired
+}
+
+/// Normalized Contract B event payloads.
+pub enum DriverEventPayload {
+    SteerApplied { turn_id: str, steer_id: str, text: str }
+    Signal { name: str, data: str }
+    Metered { totals: SessionTokenTotals, meter: SessionMeter, delta: str }
+    TurnStarted { turn_id: str }
+    TextDelta { text: str }
+    ThinkingDelta { text: str }
+    ModelChanged { model: str }
+    ContextUsage { used: u64, size: u64 }
+    UsageReported {
+        input: i64
+        output: i64
+        cache_read: Option<i64>
+        cache_write: Option<i64>
+    }
+    ToolCallStarted { call_id: str, name: str, raw_input: str }
+    ToolCallInput { call_id: str, delta: str }
+    ToolCallFinished { call_id: str, result: str, is_error: bool }
+    CommandsUpdated { commands: Vec<str> }
+    TitleUpdated { title: str }
+    AppRequest { turn_id: str, request_id: str, kind: str, call_id: str, title: str, raw_payload: str }
+    AppRequestCancelled { request_id: str }
+    AppAnswered { request_id: str, outcome: str }
+    TurnEnded { turn_id: str, status: str, error: Option<str> }
+    ProtocolError { detail: str }
+    Exited { code: Option<u8>, signal: Option<i32>, reason: str }
+}
+
+/// Contract B normalized event envelope.
+pub struct DriverEvent {
+    pub session_id: str
+    pub native_id: str
+    pub seq: u64
+    pub received_at_ms: u64
+    pub payload: DriverEventPayload
+}
+
+pub fn DriverEvent.to_json(ev: DriverEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"sessionId\":")
+    out.push_str(std.json.encode<str>(ev.session_id))
+    out.push_str(",\"nativeId\":")
+    out.push_str(std.json.encode<str>(ev.native_id))
+    out.push_str(",\"seq\":")
+    out.push_u64(ev.seq)
+    out.push_str(",\"receivedAtMs\":")
+    out.push_u64(ev.received_at_ms)
+    out.push_str(",\"payload\":")
+    match ev.payload {
+        .SteerApplied { turn_id, steer_id, .. } => {
+            let turn = std.json.encode<str>(turn_id)
+            let id = std.json.encode<str>(steer_id)
+            out.push_str("{\"kind\":\"steer_receipt\",\"data\":{\"turnId\":$turn,\"steerId\":$id,\"outcome\":\"applied\"}}")
+        },
+        .Signal { name, data } => {
+            out.push_str("{\"kind\":")
+            out.push_str(std.json.encode<str>(name))
+            out.push_str(",\"data\":$data}")
+        },
+        .Metered { delta, .. } => out.push_str("{\"kind\":\"usage_delta\",\"data\":$delta}"),
+        .TurnStarted { turn_id } => {
+            out.push_str("{\"kind\":\"turn_started\",\"turnId\":")
+            out.push_str(std.json.encode<str>(turn_id))
+            out.push_byte('}')
+        },
+        .TextDelta { text } => {
+            out.push_str("{\"kind\":\"text_delta\",\"text\":")
+            out.push_str(std.json.encode<str>(text))
+            out.push_byte('}')
+        },
+        .ThinkingDelta { text } => {
+            out.push_str("{\"kind\":\"thinking_delta\",\"text\":")
+            out.push_str(std.json.encode<str>(text))
+            out.push_byte('}')
+        },
+        .ModelChanged { model } => {
+            out.push_str("{\"kind\":\"model_changed\",\"model\":")
+            out.push_str(std.json.encode<str>(model))
+            out.push_byte('}')
+        },
+        .ContextUsage { used, size } => {
+            out.push_str("{\"kind\":\"context_usage\",\"used\":")
+            out.push_u64(used)
+            out.push_str(",\"size\":")
+            out.push_u64(size)
+            out.push_byte('}')
+        },
+        .UsageReported { input, output, cache_read, cache_write } => {
+            out.push_str("{\"kind\":\"usage_reported\",\"input\":")
+            out.push_i64(input)
+            out.push_str(",\"output\":")
+            out.push_i64(output)
+            out.push_str(",\"cacheRead\":")
+            match cache_read {
+                .Some(v) => out.push_i64(v),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"cacheWrite\":")
+            match cache_write {
+                .Some(v) => out.push_i64(v),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+        },
+        .ToolCallStarted { call_id, name, raw_input } => {
+            out.push_str("{\"kind\":\"tool_call_started\",\"callId\":")
+            out.push_str(std.json.encode<str>(call_id))
+            out.push_str(",\"name\":")
+            out.push_str(std.json.encode<str>(name))
+            out.push_str(",\"rawInput\":")
+            out.push_str(std.json.encode<str>(raw_input))
+            out.push_byte('}')
+        },
+        .ToolCallInput { call_id, delta } => {
+            out.push_str("{\"kind\":\"tool_call_input\",\"callId\":")
+            out.push_str(std.json.encode<str>(call_id))
+            out.push_str(",\"delta\":")
+            out.push_str(std.json.encode<str>(delta))
+            out.push_byte('}')
+        },
+        .ToolCallFinished { call_id, result, is_error } => {
+            out.push_str("{\"kind\":\"tool_call_finished\",\"callId\":")
+            out.push_str(std.json.encode<str>(call_id))
+            out.push_str(",\"result\":")
+            out.push_str(std.json.encode<str>(result))
+            out.push_str(",\"isError\":")
+            out.push_str(if is_error { "true" } else { "false" })
+            out.push_byte('}')
+        },
+        .CommandsUpdated { commands } => {
+            out.push_str("{\"kind\":\"commands_updated\",\"commands\":[")
+            for i in 0..commands.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                out.push_str(std.json.encode<str>(commands[i]))
+            }
+            out.push_str("]}")
+        },
+        .TitleUpdated { title } => {
+            out.push_str("{\"kind\":\"title_updated\",\"title\":")
+            out.push_str(std.json.encode<str>(title))
+            out.push_byte('}')
+        },
+        .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload } => {
+            out.push_str("{\"kind\":\"app_request\",\"turnId\":")
+            out.push_str(std.json.encode<str>(turn_id))
+            out.push_str(",\"requestId\":")
+            out.push_str(std.json.encode<str>(request_id))
+            out.push_str(",\"requestKind\":")
+            out.push_str(std.json.encode<str>(kind))
+            out.push_str(",\"callId\":")
+            out.push_str(std.json.encode<str>(call_id))
+            out.push_str(",\"title\":")
+            out.push_str(std.json.encode<str>(title))
+            out.push_str(",\"rawPayload\":")
+            out.push_str(std.json.encode<str>(raw_payload))
+            out.push_byte('}')
+        },
+        .AppRequestCancelled { request_id } => {
+            out.push_str("{\"kind\":\"app_request_cancelled\",\"requestId\":")
+            out.push_str(std.json.encode<str>(request_id))
+            out.push_byte('}')
+        },
+        .AppAnswered { request_id, outcome } => {
+            out.push_str("{\"kind\":\"app_answered\",\"requestId\":")
+            out.push_str(std.json.encode<str>(request_id))
+            out.push_str(",\"outcome\":")
+            out.push_str(std.json.encode<str>(outcome))
+            out.push_byte('}')
+        },
+        .TurnEnded { turn_id, status, error } => {
+            out.push_str("{\"kind\":\"turn_ended\",\"turnId\":")
+            out.push_str(std.json.encode<str>(turn_id))
+            out.push_str(",\"status\":")
+            out.push_str(std.json.encode<str>(status))
+            out.push_str(",\"error\":")
+            match error {
+                .Some(e) => out.push_str(std.json.encode<str>(e)),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+        },
+        .ProtocolError { detail } => {
+            out.push_str("{\"kind\":\"protocol_error\",\"detail\":")
+            out.push_str(std.json.encode<str>(detail))
+            out.push_byte('}')
+        },
+        .Exited { code, signal, reason } => {
+            out.push_str("{\"kind\":\"exited\",\"code\":")
+            match code {
+                .Some(c) => out.push_u64(c.to_u64()),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"signal\":")
+            match signal {
+                .Some(s) => out.push_i64(s.to_i64()),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"reason\":")
+            out.push_str(std.json.encode<str>(reason))
+            out.push_byte('}')
+        },
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Contract B control commands.
+pub enum DriverControl {
+    Prompt { session_id: str, turn_id: str, text: str }
+    Cancel { session_id: str, turn_id: Option<str>, abort: bool, grace_ms: u64 }
+    AnswerApproval { session_id: str, turn_id: str, request_id: str, decision: str }
+    Dispose { session_id: str, grace_ms: u64 }
+}
+
+/// Contract B process-group cancellation & reaping receipt.
+pub struct DriverCancelReceipt {
+    pub session_id: str
+    pub turn_id: Option<str>
+    pub status: str
+    pub exit_code: Option<u8>
+    pub signal: Option<i32>
+    pub reaped_pids_count: u64
+    pub orphan_risk: bool
+    pub pending_approvals_cleared: u64
+}
+
+pub fn DriverCancelReceipt.to_json(r: DriverCancelReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"sessionId\":")
+    out.push_str(std.json.encode<str>(r.session_id))
+    out.push_str(",\"turnId\":")
+    match r.turn_id {
+        .Some(t) => out.push_str(std.json.encode<str>(t)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(r.status))
+    out.push_str(",\"exitCode\":")
+    match r.exit_code {
+        .Some(c) => out.push_u64(c.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"signal\":")
+    match r.signal {
+        .Some(s) => out.push_i64(s.to_i64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"reapedPidsCount\":")
+    out.push_u64(r.reaped_pids_count)
+    out.push_str(",\"orphanRisk\":")
+    out.push_str(if r.orphan_risk { "true" } else { "false" })
+    out.push_str(",\"pendingApprovalsCleared\":")
+    out.push_u64(r.pending_approvals_cleared)
+    out.push_byte('}')
+    out.into_str_lossy()
+}

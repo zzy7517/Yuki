@@ -2,6 +2,8 @@
 
 启用[长期记忆](memory.md)后，任务的新一轮可以读取所在项目的约定。恢复正在运行的轮次不会再次注入。
 
+独立 Blood Host 的 [`tasks.update` 取消与 `tasks.cancel`](../../native/server/host_client_ops.blood)共享一次事务。客户端提供 `expectedCancelledIds` 时，先对照仍未完成的后代集合。名单变化或结算待提交时拒绝整次取消，写入成功后再回收对应执行进程。见[取消回归](../../apps/host/test/blood-n7-client-parity.test.ts)。
+
 ## 临时 Worker
 
 新建任务和确认草稿时都能[选择 Worker](../../apps/client/src/pages/settings/agents/runtime.tsx)。Leader 的 [`draft_task`](../../apps/host/src/tasks/conversation-tools.ts) 和 Worker 的 [`draft_task`、`create_subtask`](../../apps/host/src/tasks/tools.ts) 共用[解析器](../../apps/host/src/tasks/worker-runtime.ts)。
@@ -39,6 +41,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 ## 职责与边界
 
 [任务运行时](../../apps/host/src/tasks/task-runtime.ts)把[记录与看板](../../apps/host/src/tasks/task-records.ts)、[工作区](../../apps/host/src/tasks/task-workspaces.ts)和[执行](../../apps/host/src/tasks/task-execution.ts)连在一起。工作区和执行器通过延迟调用取得对方提供的操作，构造期间不开始执行。
+
+[Host 装配](../../apps/host/src/product.ts)按[后端配置](../../apps/host/src/tasks/blood-services.ts)启动并回收两个策略进程。可用的 Blood 二进制默认启用它们，`YUKI_TASKS_BACKEND` 与 `YUKI_WORKSPACE_BACKEND` 可分别设为 `ts`、`auto` 或 `blood`。任务启动前有依赖时，`tasks-serve` 判断直接与继承依赖。等回包时依赖输入若变化，主机按最新任务图同步重判。清理时该进程负责锁和忽略文件策略，`workspace-serve` 逐次选择 LayerFS 回收候选。最终删除、卸载前由主机同步复核归属，执行机仍按原规则操作。见[正式启动测试](../../apps/host/test/blood-n4-n5-host.test.ts)和[复盘 182](../../postmortem/182-workspace-cleanup-stale-ownership.md)。
 
 任务状态、汇报和审核记录在最外层事务提交后才产生对外通知。异步核实工作区后，委派仍须核实当前 Worker 及其运行实例。工作树创建失败的可展示说明沿活动与会话记录传递，原始 Git 输出留在主机日志和 SSH 详情。见[任务回归](../../apps/host/test/task-runs.test.ts)和[展示规则](../../apps/client/src/pages/chat/reply-failure.ts)。
 
@@ -81,7 +85,11 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 [执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。
 
+本机 Blood Broker 的 OAR 任务在[启动前](../../apps/host/src/sessions/turns.ts)解析模型覆盖，切换或清除覆盖后按新配置打开，启动成功再保存。任务和蜂群通过[会话工具](../../apps/host/src/sessions/tool-servers.ts)取得专属的 Yuki 工具桥，凭据留在 Host。接回时更新本机套接字，未确认的工具调用不会自动重放。见[正式主机测试](../../apps/host/test/blood-cp1-formal-host.test.ts)。
+
 ### 任务分支
+
+独立 Blood 主机在[创建任务](../../native/server/domain_tasks.blood)时登记项目目录和执行会话。对于工作树模式的本机任务，[重跑](../../native/server/host_api.blood)和[打开终端](../../native/server/domain_terminal.blood)共用[工作树分配逻辑](../../native/server/task_checkout.blood)。首次使用核对仓库根目录和起点，重开核对已登记的目录、仓库和分支。本机多仓库逐个分配，部分失败时保留已核实的工作树供重试。远端目录只在其所属机器上使用。清理读取不到实时占用时停止。独立 Host 尚无原生 LayerFS 卸载执行器，清理会保留挂载快照。见[复盘 211](../../postmortem/211-blood-task-create-workspace.md) 和[复盘 212](../../postmortem/212-host-turn-dispatch.md)。
 
 任务编号用于看板、依赖和工作树目录。Git 分支描述工作内容，例如 `yuki/fix-pr-status`。`local` 模式直接使用项目目录。
 
@@ -174,6 +182,10 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 普通聊天和任务聊天在用户插话时由[投递记录](../../apps/host/src/conversations/steers.ts)按接收者保存进度。运行时确认后才写入 `joined` 和 `joinedReplies`。准备输入期间重启会将未发送的内容放回对应队列，重试原 `clientId` 读取同一条消息。启动时按原消息、接收者和回复核对已有加入关系，并检查本次 `inputId` 对应的 OAR 请求回执。明确拒收时转为排队。若运行时调用已经开始却查不到确认，主机会留下 `delivery_unknown` 失败行，用户核对后再决定是否重新发送。见[重启测试](../../apps/host/test/steer-recovery.test.ts)和[复盘 026](../../postmortem/026-steer-delivery-restart.md)。
 
 插话仍在等运行时答复时，用户也可以停止该轮。任务聊天与内部评论沿用[会话投递规则](sessions.md#运行中收到排队消息)，按原轮次的停止原因判断迟到的拒收能否转为排队。停止之后新发的指令保留自己的投递机会。
+
+### 独立 Blood Host 的任务执行
+
+[执行入口](../../native/server/host_api.blood)在创建会话和启动 ACP 前，先检查清理锁，再与 `tasks.gate` 共用[依赖判定](../../native/server/host_subsystems.blood)。首次运行和重跑都要通过。运行中的任务不能获得清理锁，换用另一个会话 ID 也不能重复启动同一任务。
 
 ### 等待依赖时收到消息
 

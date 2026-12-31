@@ -1,0 +1,1381 @@
+namespace yuki_server
+
+// ============================================================================
+// D27 Async Self-Upgrade Execution Engine (`domain_upgrade_runner.blood`)
+//
+// Full Blood port of `apps/host/src/upgrade/{index,run,status}.ts`:
+// - Cooperative `UpgStatusWriter` (`can_write()` / `yielded`) preventing host &
+//   `supervisor.mjs` from clobbering `upgrade-status.json` during hand-off.
+// - Non-blocking `domain_upgrade_poll(...)` driving:
+//     waiting (600s wait / 2s busy poll)
+//     -> fetching (`git fetch` w/ `core.sshCommand` + 60s timeout)
+//     -> ff (`git merge --ff-only`)
+//     -> installing (`pnpm install --frozen-lockfile`, `CI=true`)
+//     -> building_web (`apps/client/dist/.upgrade-next`, skipped if `--web-dir`)
+//     -> building_remote (`apps/remote/dist/.upgrade-next`) + `staged()` verify
+//     -> dry_run (`pnpm run serve --version`) + pre-handoff busy re-check
+//     -> stopping (`POST /restart { id, from, to, root, dataDir, swaps }`
+//        + `isUpgradeOwnedBy(..., "supervisor")` hand-off confirmation)
+// - Failure / cancel / `domain_upgrade_halt(...)` rollback:
+//     abort live child + `clearIndexLock` + `git reset --keep <from>`
+//     + reinstall dependencies + remove `.upgrade-next` directories.
+// ============================================================================
+
+priv const UPG_NEXT_DIR: str = ".upgrade-next"
+priv const UPG_RUNNER_FILE: str = "upgrade-runner.json"
+priv const UPG_UPGRADE_PROBE_ID: str = "__upgrade__"
+
+priv const UPG_DEFAULT_WAIT_MS: i64 = 600_000i64
+priv const UPG_DEFAULT_POLL_MS: i64 = 2_000i64
+priv const UPG_DEFAULT_FETCH_MS: i64 = 60_000i64
+priv const UPG_DEFAULT_INSTALL_MS: i64 = 900_000i64
+priv const UPG_DEFAULT_BUILD_MS: i64 = 600_000i64
+priv const UPG_DEFAULT_DRY_RUN_MS: i64 = 30_000i64
+priv const UPG_DEFAULT_HAND_MS: i64 = 10_000i64
+priv const UPG_FLUSH_MS: i64 = 200i64
+
+priv const UPG_SETTING_PNPM: str = "upgrade.pnpm"
+priv const UPG_SETTING_WAIT_MS: str = "upgrade.test.waitMs"
+priv const UPG_SETTING_POLL_MS: str = "upgrade.test.pollMs"
+priv const UPG_SETTING_BUILD_MS: str = "upgrade.test.buildMs"
+priv const UPG_SETTING_INSTALL_MS: str = "upgrade.test.installMs"
+priv const UPG_SETTING_DRY_RUN_MS: str = "upgrade.test.dryRunMs"
+priv const UPG_SETTING_SKIP_ROLLBACK_INSTALL: str = "upgrade.test.skipRollbackInstall"
+
+/// Atomically writes `content` to `dest_path` with strict `0600` (`384u32`) permissions.
+priv fn upg_write_private_file(
+    data_dir: str,
+    dest_path: str,
+    content: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if (try host_ensure_private_dir(data_dir)) is .Err(err) {
+        return .Err(err.format())
+    }
+    let pid = std.sys.Process.pid().to_u64()
+    let part = "$dest_path.$pid.part"
+    let part_os = std.path.OsPath.from_str(part)
+    std.sys.Fs.remove_os(part_os) ?? ()
+    let buf = std.bytes.Bytes.with_capacity(content.len())
+    buf.push_str(content)
+    let res: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(part_os, .CreateNew, 384u32)?
+        {
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        std.sys.Fs.rename_os(part_os, std.path.OsPath.from_str(dest_path))?
+    }
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => {
+            std.sys.Fs.remove_os(part_os) ?? ()
+            .Err(err.kind.message())
+        },
+    }
+}
+
+// ============================================================================
+// Cooperative `UpgradeStatusWriter` (`#canWrite` / `yielded`)
+// ============================================================================
+
+priv struct UpgStatusWriter {
+    data_dir: str
+    status: UpgStoredStatus
+    yielded: bool
+    pending: Vec<str>
+    last_flush_ms: i64
+}
+
+priv fn upg_is_owned_by(
+    data_dir: str,
+    id: str,
+    owner: str,
+) -> bool needs { std.sys.Fs } {
+    match upg_read_status_file(data_dir) {
+        .Present { status } => status.id == id && status.owner == owner,
+        .Absent | .Unknown => false,
+    }
+}
+
+priv fn upg_writer_new(
+    data_dir: str,
+    id: str,
+    from_sha: str,
+    to_sha: Option<str>,
+    owner: str,
+    pid: i64,
+    started_at: i64,
+) -> Result<UpgStatusWriter, str> needs { std.sys.Fs, std.sys.Process } {
+    let eff_started = match upg_read_status_file(data_dir) {
+        .Present { status } if status.id == id && status.started_at > 0i64 => status.started_at,
+        _ => started_at,
+    }
+    let st = UpgStoredStatus {
+        id: id.clone(),
+        state: "running",
+        phase: "waiting",
+        failed_phase: .None,
+        from_sha: from_sha.clone(),
+        to_sha: to_sha.clone(),
+        started_at: eff_started,
+        finished_at: .None,
+        busy: .None,
+        error: .None,
+        log: [],
+        owner: owner.clone(),
+        pid,
+    }
+    upg_write_status_file(data_dir, st)?
+    .Ok(UpgStatusWriter {
+        data_dir: data_dir.clone(),
+        status: st,
+        yielded: false,
+        pending: [],
+        last_flush_ms: started_at,
+    })
+}
+
+priv fn upg_writer_attach(
+    data_dir: str,
+    id: str,
+    owner: str,
+    pid: i64,
+    now_ms: i64,
+) -> UpgStatusWriter needs { std.sys.Fs } {
+    match upg_read_status_file(data_dir) {
+        .Present { status } if status.id == id => {
+            let yielded = status.owner != owner || status.pid != pid
+            UpgStatusWriter {
+                data_dir: data_dir.clone(),
+                status,
+                yielded,
+                pending: [],
+                last_flush_ms: now_ms,
+            }
+        },
+        _ => UpgStatusWriter {
+            data_dir: data_dir.clone(),
+            status: UpgStoredStatus {
+                id: id.clone(),
+                state: "running",
+                phase: "waiting",
+                failed_phase: .None,
+                from_sha: "",
+                to_sha: .None,
+                started_at: now_ms,
+                finished_at: .None,
+                busy: .None,
+                error: .None,
+                log: [],
+                owner: owner.clone(),
+                pid,
+            },
+            yielded: true,
+            pending: [],
+            last_flush_ms: now_ms,
+        },
+    }
+}
+
+priv fn upg_writer_can_write(mut w: UpgStatusWriter) -> bool needs { std.sys.Fs } {
+    if w.yielded { return false }
+    match upg_read_status_file(w.data_dir) {
+        .Absent => true,
+        .Unknown => false,
+        .Present { status: on_disk } => {
+            if on_disk.id != w.status.id
+                || on_disk.owner != w.status.owner
+                || on_disk.pid != w.status.pid
+            {
+                w.yielded = true
+                w.pending = []
+                return false
+            }
+            true
+        },
+    }
+}
+
+priv fn upg_writer_save(mut w: UpgStatusWriter) needs { std.sys.Fs, std.sys.Process } {
+    if !upg_writer_can_write(mut w) { return }
+    let _ = upg_write_status_file(w.data_dir, w.status)
+}
+
+priv fn upg_writer_flush(mut w: UpgStatusWriter, now_ms: i64) needs { std.sys.Fs, std.sys.Process } {
+    if w.pending.is_empty() { return }
+    for i in 0..w.pending.len() {
+        w.status.log.push(w.pending[i].clone())
+    }
+    w.pending = []
+    if w.status.log.len() > UPG_LOG_LINES {
+        let start = w.status.log.len() - UPG_LOG_LINES
+        let trimmed: Vec<str> = Vec.with_capacity(UPG_LOG_LINES)
+        for i in start..w.status.log.len() {
+            trimmed.push(w.status.log[i].clone())
+        }
+        w.status.log = trimmed
+    }
+    w.last_flush_ms = now_ms
+    upg_writer_save(mut w)
+}
+
+priv fn upg_writer_log(mut w: UpgStatusWriter, line: str, now_ms: i64) needs { std.sys.Fs, std.sys.Process } {
+    if w.status.state != "running" { return }
+    let capped = if line.len() > 400u64 { host_str_slice(line, 0u64, 400u64) } else { line.clone() }
+    w.pending.push(capped)
+    if now_ms - w.last_flush_ms >= UPG_FLUSH_MS {
+        upg_writer_flush(mut w, now_ms)
+    }
+}
+
+priv fn upg_writer_target(mut w: UpgStatusWriter, to_sha: str, now_ms: i64) needs { std.sys.Fs, std.sys.Process } {
+    upg_writer_flush(mut w, now_ms)
+    w.status.to_sha = .Some(to_sha.clone())
+    upg_writer_save(mut w)
+}
+
+priv fn upg_writer_phase(
+    mut w: UpgStatusWriter,
+    phase: str,
+    move busy: Option<Vec<UpgBusyItem>>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process } {
+    upg_writer_flush(mut w, now_ms)
+    w.status.phase = phase.clone()
+    w.status.busy = move busy
+    upg_writer_save(mut w)
+}
+
+priv fn upg_writer_finish(
+    mut w: UpgStatusWriter,
+    state: str,
+    error: Option<str>,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Process } {
+    upg_writer_flush(mut w, now_ms)
+    w.status.state = state.clone()
+    w.status.busy = .None
+    w.status.finished_at = .Some(now_ms)
+    w.status.error = error.clone()
+    upg_writer_save(mut w)
+}
+
+// ============================================================================
+// Durable Runner State (`<dataDir>/upgrade-runner.json`, mode `0600`)
+// ============================================================================
+
+priv struct UpgRunnerState {
+    id: str
+    from_sha: str
+    target_sha: str
+    branch: str
+    upstream: str
+    release_pin: Option<str>
+    force: bool
+    moved: bool
+    handoff: str
+    stage: str
+    checkout_dir: str
+    web_dir: Option<str>
+    started_at: i64
+    last_poll_ms: i64
+    next_wait_poll_ms: i64
+    wait_ms: i64
+    poll_ms: i64
+    install_ms: i64
+    build_ms: i64
+    dry_run_ms: i64
+    exit_requested: bool
+    tail_lines: Vec<str>
+    cmd_label: str
+}
+
+priv fn upg_runner_path(data_dir: str) -> str {
+    std.path.join(data_dir, UPG_RUNNER_FILE)
+}
+
+priv fn upg_runner_exists(data_dir: str) -> bool needs { std.sys.Fs } {
+    if data_dir.is_empty() { return false }
+    (try std.sys.Fs.lstat(upg_runner_path(data_dir))) is .Ok(st) && st.kind == .File
+}
+
+priv fn upg_runner_remove(data_dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(upg_runner_path(data_dir))) ?? ()
+}
+
+priv fn upg_runner_save(data_dir: str, st: UpgRunnerState) needs { std.sys.Fs, std.sys.Process } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("id", st.id)
+    w.field_str("from", st.from_sha)
+    w.field_str("target", st.target_sha)
+    w.field_str("branch", st.branch)
+    w.field_str("upstream", st.upstream)
+    if st.release_pin is .Some(rp) { w.field_str("releasePin", rp) }
+    w.field_bool("force", st.force)
+    w.field_bool("moved", st.moved)
+    w.field_str("handoff", st.handoff)
+    w.field_str("stage", st.stage)
+    w.field_str("checkoutDir", st.checkout_dir)
+    if st.web_dir is .Some(wd) { w.field_str("webDir", wd) }
+    w.field_i64("startedAt", st.started_at)
+    w.field_i64("lastPollMs", st.last_poll_ms)
+    w.field_i64("nextWaitPollMs", st.next_wait_poll_ms)
+    w.field_i64("waitMs", st.wait_ms)
+    w.field_i64("pollMs", st.poll_ms)
+    w.field_i64("installMs", st.install_ms)
+    w.field_i64("buildMs", st.build_ms)
+    w.field_i64("dryRunMs", st.dry_run_ms)
+    w.field_bool("exitRequested", st.exit_requested)
+    w.field_str("cmdLabel", st.cmd_label)
+    w.key("tailLines")
+    w.begin_array()
+    for i in 0..st.tail_lines.len() { w.str(st.tail_lines[i]) }
+    w.end_array()
+    w.end_object()
+    let json = w.finish()
+    let _ = upg_write_private_file(data_dir, upg_runner_path(data_dir), json)
+}
+
+priv fn upg_runner_load(data_dir: str) -> Option<UpgRunnerState> needs { std.sys.Fs } {
+    let raw_bytes = match try std.sys.Fs.read(upg_runner_path(data_dir)) {
+        .Ok(b) if b.len() > 0u64 => b,
+        _ => return .None,
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw_bytes.len())
+    buf.push_bytes(raw_bytes.slice(0, raw_bytes.len()))
+    let cur = std.json.Cursor.new(buf.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    let .Some(id) = acp_json_opt_str(doc, "id") else { return .None }
+    let tails: Vec<str> = []
+    if acp_json_opt_field(doc, "tailLines") is .Some(tarr) && acp_json_kind_or_null(tarr) == .Array {
+        let it = tarr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) { tails.push(s) }
+        }
+    }
+    .Some(UpgRunnerState {
+        id,
+        from_sha: acp_json_opt_str(doc, "from") ?? "",
+        target_sha: acp_json_opt_str(doc, "target") ?? "",
+        branch: acp_json_opt_str(doc, "branch") ?? "HEAD",
+        upstream: acp_json_opt_str(doc, "upstream") ?? "",
+        release_pin: acp_json_opt_str(doc, "releasePin"),
+        force: acp_json_opt_bool(doc, "force") ?? false,
+        moved: acp_json_opt_bool(doc, "moved") ?? false,
+        handoff: acp_json_opt_str(doc, "handoff") ?? "none",
+        stage: acp_json_opt_str(doc, "stage") ?? "waiting",
+        checkout_dir: acp_json_opt_str(doc, "checkoutDir") ?? "",
+        web_dir: acp_json_opt_str(doc, "webDir"),
+        started_at: acp_json_opt_i64(doc, "startedAt") ?? 0i64,
+        last_poll_ms: acp_json_opt_i64(doc, "lastPollMs") ?? 0i64,
+        next_wait_poll_ms: acp_json_opt_i64(doc, "nextWaitPollMs") ?? 0i64,
+        wait_ms: acp_json_opt_i64(doc, "waitMs") ?? UPG_DEFAULT_WAIT_MS,
+        poll_ms: acp_json_opt_i64(doc, "pollMs") ?? UPG_DEFAULT_POLL_MS,
+        install_ms: acp_json_opt_i64(doc, "installMs") ?? UPG_DEFAULT_INSTALL_MS,
+        build_ms: acp_json_opt_i64(doc, "buildMs") ?? UPG_DEFAULT_BUILD_MS,
+        dry_run_ms: acp_json_opt_i64(doc, "dryRunMs") ?? UPG_DEFAULT_DRY_RUN_MS,
+        exit_requested: acp_json_opt_bool(doc, "exitRequested") ?? false,
+        tail_lines: tails,
+        cmd_label: acp_json_opt_str(doc, "cmdLabel") ?? "",
+    })
+}
+
+priv fn upg_read_timing_ms(db: SqliteDb, key: str, default_ms: i64) -> i64 needs { SqliteFfi } {
+    if (try host_db_get_setting(db, key)) is .Ok(.Some(row)) {
+        let parsed: Option<i64> = try std.num.parse_i64(row.value.trim())
+        if parsed is .Some(v) && v >= 0i64 {
+            return v
+        }
+    }
+    default_ms
+}
+
+// ============================================================================
+// Git Fast-Forward, Rollback (`clearIndexLock` + `git reset --keep`) & Staging
+// ============================================================================
+
+priv fn upg_short_sha(sha: str) -> str {
+    if sha.len() > 7u64 { host_str_slice(sha, 0u64, 7u64) } else { sha.clone() }
+}
+
+priv fn upg_minutes(ms: i64) -> i64 {
+    let m = (ms + 30_000i64) / 60_000i64
+    if m < 1i64 { 1i64 } else { m }
+}
+
+priv fn upg_busy_text(item: UpgBusyItem) -> str {
+    if item.kind == "task" {
+        let num = match item.number {
+            .Some(n) => "$n",
+            .None => "?",
+        }
+        "task #$num ${item.name}"
+    } else {
+        "a reply in ${item.name}"
+    }
+}
+
+priv fn upg_dirs_of(root: str) -> (str, str) {
+    (
+        std.path.join(std.path.join(std.path.join(root, "apps"), "client"), "dist"),
+        std.path.join(std.path.join(std.path.join(root, "apps"), "remote"), "dist"),
+    )
+}
+
+/// Checks whether `<dir>/.upgrade-next` exists and contains at least one non-dot entry.
+priv fn upg_is_staged(dir: str) -> bool needs { std.sys.Fs } {
+    let next_dir = std.path.join(dir, UPG_NEXT_DIR)
+    let entries = match try std.sys.Fs.list(next_dir) {
+        .Ok(list) => list,
+        .Err(_) => return false,
+    }
+    for i in 0..entries.len() {
+        if !entries[i].name.starts_with(".") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn upg_rm_tree_quiet(path: str) needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind == .Dir {
+        if (try std.sys.Fs.list(path)) is .Ok(entries) {
+            for i in 0..entries.len() {
+                upg_rm_tree_quiet(std.path.join(path, entries[i].name))
+            }
+        }
+        std.sys.Fs.remove(path) ?? ()
+    } else {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+/// Removes `.git/index.lock` left behind if an in-flight git command was aborted.
+priv fn upg_clear_index_lock(checkout_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some((0u8, out, _)) = upg_run_git(checkout_dir, ["rev-parse", "--git-path", "index.lock"]) else {
+        return
+    }
+    let rel = out.trim()
+    if rel.is_empty() { return }
+    let abs = if rel.starts_with("/") { rel.clone() } else { std.path.join(checkout_dir, rel) }
+    std.sys.Fs.remove(abs) ?? ()
+}
+
+priv fn upg_git_go_back(
+    checkout_dir: str,
+    commit: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match upg_run_git(checkout_dir, ["reset", "--keep", commit.clone()]) {
+        .Some((0u8, _, _)) => .Ok(()),
+        .Some((code, _, err)) => {
+            let lines = upg_split_lines(err)
+            let tail = if lines.is_empty() { "git ended with $code" } else { lines[lines.len() - 1u64].trim().clone() }
+            .Err("the checkout could not be put back on ${upg_short_sha(commit)}: $tail")
+        },
+        .None => .Err("the checkout could not be put back on ${upg_short_sha(commit)}: git failed to run"),
+    }
+}
+
+priv fn upg_resolve_pnpm(db: SqliteDb) -> (str, str, Vec<str>) needs { SqliteFfi, std.sys.Env } {
+    let named = match try host_db_get_setting(db, UPG_SETTING_PNPM) {
+        .Ok(.Some(row)) if !row.value.trim().is_empty() => row.value.trim().clone(),
+        _ => match std.sys.Env.var("YUKI_PNPM") {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone(),
+            _ => match std.sys.Env.var("npm_execpath") {
+                .Some(v) if !v.trim().is_empty() => v.trim().clone(),
+                _ => "pnpm",
+            },
+        },
+    }
+    let lower = host_ascii_lower(named)
+    if lower.ends_with(".js") || lower.ends_with(".cjs") || lower.ends_with(".mjs") {
+        let node = std.sys.Env.var("YUKI_NODE") ?? "node"
+        return (named, node, [named.clone()])
+    }
+    (named.clone(), named, [])
+}
+
+// ============================================================================
+// Async Child Process Management (Stored as `.UpgradeChild` in `quota_probes`)
+// ============================================================================
+
+priv fn upg_take_active_child(mut rt: HostRuntimeState) -> Option<DsubProbe> {
+    let old = std.mem.take(mut rt.subs.quota_probes)
+    let found: Option<DsubProbe> = .None
+    for job in move old {
+        if found.is_none() && job.kind == .UpgradeChild {
+            let prev = std.mem.replace(mut found, .Some(move job))
+            if move prev is .Some(dup) { rt.subs.quota_probes.push(move dup) }
+        } else {
+            rt.subs.quota_probes.push(move job)
+        }
+    }
+    move found
+}
+
+priv fn upg_abort_active_child(mut rt: HostRuntimeState) needs { std.sys.Process } {
+    let opt = upg_take_active_child(mut rt)
+    match move opt {
+        .Some(job) => {
+            let DsubProbe { child, .. } = move job
+            child.abort()
+        },
+        .None => (),
+    }
+}
+
+priv fn upg_spawn_child_probe(
+    mut rt: HostRuntimeState,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    move env: Vec<str>,
+    timeout_ms: i64,
+) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = .Some(move env)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        err => return .Err("failed to spawn $program: ${err.kind.message()}"),
+    }
+    let timeout_ns = (if timeout_ms > 0i64 { timeout_ms } else { 1_000i64 }).to_u64() * 1_000_000u64
+    rt.subs.quota_probes.push(DsubProbe {
+        machine_id: UPG_UPGRADE_PROBE_ID,
+        is_primary: true,
+        connection_at: .None,
+        reading: dsub_idle_reading("upgrade", .None, .None),
+        deadline: std.sys.Clock.now() + timeout_ns,
+        initialized: false,
+        kind: .UpgradeChild,
+        bridge_ready: false,
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(4096),
+    })
+    .Ok(())
+}
+
+priv fn upg_spawn_pnpm_async(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut writer: UpgStatusWriter,
+    mut run: UpgRunnerState,
+    pnpm_args: Vec<str>,
+    cwd: str,
+    timeout_ms: i64,
+    extra_ci: bool,
+    now_ms: i64,
+) -> Result<(), str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (display_pnpm, prog, before) = upg_resolve_pnpm(db)
+    let full_args: Vec<str> = Vec.with_capacity(before.len() + pnpm_args.len())
+    for i in 0..before.len() { full_args.push(before[i].clone()) }
+    for i in 0..pnpm_args.len() { full_args.push(pnpm_args[i].clone()) }
+
+    let log_cmd = std.bytes.Bytes.with_capacity(128)
+    log_cmd.push_str("$ ")
+    log_cmd.push_str(display_pnpm)
+    for i in 0..pnpm_args.len() {
+        log_cmd.push_byte(' ')
+        log_cmd.push_str(pnpm_args[i])
+    }
+    upg_writer_log(mut writer, log_cmd.into_str_lossy(), now_ms)
+
+    let label = if pnpm_args.len() >= 2u64 {
+        "${pnpm_args[0]} ${pnpm_args[1]}"
+    } else if pnpm_args.len() == 1u64 {
+        pnpm_args[0].clone()
+    } else {
+        "pnpm"
+    }
+    run.cmd_label = label
+    run.tail_lines = []
+
+    let env = domain_upgrade_sanitized_child_env()
+    if extra_ci {
+        env.push("CI=true")
+    }
+    upg_spawn_child_probe(mut rt, prog, full_args, cwd, move env, timeout_ms)
+}
+
+priv fn upg_record_tail_line(mut run: UpgRunnerState, line: str) {
+    let t = line.trim()
+    if t.is_empty() { return }
+    run.tail_lines.push(t.clone())
+    if run.tail_lines.len() > 4u64 {
+        let next: Vec<str> = Vec.with_capacity(4)
+        for i in (run.tail_lines.len() - 4u64)..run.tail_lines.len() {
+            next.push(run.tail_lines[i].clone())
+        }
+        run.tail_lines = next
+    }
+}
+
+priv fn upg_longest_tail(run: UpgRunnerState) -> Option<str> {
+    let best: Option<str> = .None
+    for i in 0..run.tail_lines.len() {
+        let line = run.tail_lines[i]
+        match best {
+            .None => best = .Some(line.clone()),
+            .Some(b) if line.len() > b.len() => best = .Some(line.clone()),
+            _ => (),
+        }
+    }
+    best
+}
+
+@derive(Copy)
+priv enum UpgChildPollResult {
+    Running
+    TimedOut
+    Exited { code: i32 }
+    EofPendingWait
+}
+
+priv fn upg_drain_child_lines(
+    mut job: DsubProbe,
+    mut writer: UpgStatusWriter,
+    mut run: UpgRunnerState,
+    now_ms: i64,
+) -> UpgChildPollResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let timed_out = std.sys.Clock.now() >= job.deadline
+    let eof_out = false
+    let err_buf = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..16 {
+        let got = try {
+            job.child.read_stdout_within(mut job.output, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break,
+            std.sys.IoError { .. } => {
+                eof_out = true
+                break
+            },
+        }
+        if got == 0u64 {
+            eof_out = true
+            break
+        }
+    }
+    for _ in 0..8 {
+        let got = try {
+            job.child.read_stderr_within(mut err_buf, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break,
+            std.sys.IoError { .. } => break,
+        }
+        if got == 0u64 { break }
+    }
+    if err_buf.len() > 0u64 {
+        let elines = upg_split_lines(err_buf.into_str_lossy())
+        for i in 0..elines.len() {
+            upg_record_tail_line(mut run, elines[i])
+            upg_writer_log(mut writer, "  ${elines[i]}", now_ms)
+        }
+    }
+    // Extract complete lines from `job.output`.
+    loop {
+        let view = job.output.view_of()
+        let nl: Option<u64> = for i in 0..view.len {
+            if view[i] == '\n' { break .Some(i) }
+        } else { .None }
+        let .Some(pos) = nl else { break }
+        let lb = std.bytes.Bytes.with_capacity(pos)
+        for i in 0..pos {
+            if !(i + 1u64 == pos && view[i] == '\r') { lb.push_byte(view[i]) }
+        }
+        job.output.consume(pos + 1u64)
+        let line = lb.into_str_lossy()
+        if !line.trim().is_empty() {
+            upg_record_tail_line(mut run, line)
+            upg_writer_log(mut writer, "  $line", now_ms)
+        }
+    }
+
+    if timed_out {
+        return .TimedOut
+    }
+    match try job.child.try_wait() {
+        .Ok(.Some(st)) => {
+            if job.output.len() > 0u64 {
+                let rem_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+                let rem = rem_b.into_str_lossy()
+                if !rem.trim().is_empty() {
+                    upg_record_tail_line(mut run, rem)
+                    upg_writer_log(mut writer, "  $rem", now_ms)
+                }
+            }
+            let code: i32 = match st {
+                .Code { code: c } => c.to_i32(),
+                .Signal { number: s } => 128i32 + s.to_i32(),
+                _ => 1i32,
+            }
+            return .Exited { code }
+        },
+        _ => (),
+    }
+    if eof_out {
+        if job.output.len() > 0u64 {
+            let rem_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+            let rem = rem_b.into_str_lossy()
+            if !rem.trim().is_empty() {
+                upg_record_tail_line(mut run, rem)
+                upg_writer_log(mut writer, "  $rem", now_ms)
+            }
+        }
+        return .EofPendingWait
+    }
+    .Running
+}
+
+// ============================================================================
+// Rollback & Terminal Settlement (`#putBack` parity)
+// ============================================================================
+
+priv fn upg_put_back(
+    db: SqliteDb,
+    run: UpgRunnerState,
+    mut writer: UpgStatusWriter,
+    aborted: bool,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if aborted {
+        upg_clear_index_lock(run.checkout_dir)
+    }
+    let cur_head = domain_upgrade_checkout_head(run.checkout_dir)
+    if cur_head != .Some(run.from_sha.clone()) {
+        if upg_git_go_back(run.checkout_dir, run.from_sha) is .Err(msg) {
+            return .Some(msg)
+        }
+        upg_writer_log(mut writer, "the checkout is back on ${upg_short_sha(run.from_sha)}", now_ms)
+    }
+    let skip_install = match try host_db_get_setting(db, UPG_SETTING_SKIP_ROLLBACK_INSTALL) {
+        .Ok(.Some(row)) => row.value == "1" || row.value == "true",
+        _ => false,
+    }
+    if !skip_install {
+        let (_, prog, before) = upg_resolve_pnpm(db)
+        let cmd = std.sys.command(prog)
+        for i in 0..before.len() { std.sys.arg(mut cmd, before[i]) }
+        std.sys.arg(mut cmd, "install")
+        std.sys.arg(mut cmd, "--frozen-lockfile")
+        std.sys.in_dir(mut cmd, run.checkout_dir)
+        let env = domain_upgrade_sanitized_child_env()
+        env.push("CI=true")
+        cmd.env = .Some(env)
+        let t_ns = (if run.install_ms > 0i64 { run.install_ms } else { UPG_DEFAULT_INSTALL_MS }).to_u64() * 1_000_000u64
+        std.sys.timeout(mut cmd, t_ns)
+        let ok = match try std.sys.Process.run_status(cmd) {
+            .Ok(out) => match out.status {
+                .Code { code: 0u8 } => true,
+                _ => false,
+            },
+            .Err(_) => false,
+        }
+        if !ok {
+            return .Some("its dependencies were not installed again")
+        }
+    }
+    let (web_dir, rem_dir) = upg_dirs_of(run.checkout_dir)
+    upg_rm_tree_quiet(std.path.join(web_dir, UPG_NEXT_DIR))
+    upg_rm_tree_quiet(std.path.join(rem_dir, UPG_NEXT_DIR))
+    .None
+}
+
+priv fn upg_fail_or_cancel_run(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    run: UpgRunnerState,
+    mut writer: UpgStatusWriter,
+    aborted: bool,
+    reason: str,
+    now_ms: i64,
+    mut events: Vec<HostWireOutboundEvent>,
+    mut dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    upg_abort_active_child(mut rt)
+    let data_dir = rt.subs.data_dir.clone()
+    let back_err: Option<str> = if run.moved {
+        upg_put_back(db, run, mut writer, aborted, now_ms)
+    } else {
+        .None
+    }
+    let ended = if aborted && back_err.is_none() { "cancelled" } else { "failed" }
+    let final_err = match back_err {
+        .Some(be) => "$reason; and the checkout was not put back on ${upg_short_sha(run.from_sha)}: $be",
+        .None => reason.clone(),
+    }
+    upg_writer_finish(mut writer, ended, .Some(final_err), now_ms)
+    upg_runner_remove(data_dir)
+    if !writer.yielded {
+        let status_json = upg_encode_status_json(writer.status, false)
+        events.push(HostWireOutboundEvent {
+            target: "upgrade",
+            name: "upgrade:status",
+            data_json: status_json,
+            at_ms: now_ms,
+        })
+        dirty.push("upgrade")
+    }
+}
+
+// ============================================================================
+// Runner Initialization, Non-Blocking Poll Tick & Halt/Cancel Entrypoints
+// ============================================================================
+
+priv fn upg_start_runner(
+    db: SqliteDb,
+    data_dir: str,
+    checkout_dir: str,
+    id: str,
+    move view: UpgCheckState,
+    from_sha: str,
+    target_sha: str,
+    force: bool,
+    release_pin: Option<str>,
+    now_ms: i64,
+) -> Result<UpgStoredStatus, str> needs { SqliteFfi, std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid().to_i64()
+    let writer = upg_writer_new(data_dir, id, from_sha, .Some(target_sha.clone()), "host", pid, now_ms)?
+    let bname = match view.branch {
+        .Some(b) => b.clone(),
+        .None => "HEAD",
+    }
+    let upstream = match view.branch {
+        .Some(b) => "origin/$b",
+        .None => "",
+    }
+    let web_dir_copy = view.web_dir.clone()
+    let force_note = if force { ", not waiting for work under way" } else { "" }
+    upg_writer_log(
+        mut writer,
+        "updating $bname from ${upg_short_sha(from_sha)} to ${upg_short_sha(target_sha)}$force_note",
+        now_ms,
+    )
+    let init_busy: Option<Vec<UpgBusyItem>> = if !force && !view.busy.is_empty() {
+        .Some(move view.busy)
+    } else {
+        .None
+    }
+    upg_writer_phase(mut writer, "waiting", move init_busy, now_ms)
+
+    let wait_ms = upg_read_timing_ms(db, UPG_SETTING_WAIT_MS, UPG_DEFAULT_WAIT_MS)
+    let poll_ms = upg_read_timing_ms(db, UPG_SETTING_POLL_MS, UPG_DEFAULT_POLL_MS)
+    let install_ms = upg_read_timing_ms(db, UPG_SETTING_INSTALL_MS, UPG_DEFAULT_INSTALL_MS)
+    let build_ms = upg_read_timing_ms(db, UPG_SETTING_BUILD_MS, UPG_DEFAULT_BUILD_MS)
+    let dry_run_ms = upg_read_timing_ms(db, UPG_SETTING_DRY_RUN_MS, UPG_DEFAULT_DRY_RUN_MS)
+
+    let runner = UpgRunnerState {
+        id: id.clone(),
+        from_sha: from_sha.clone(),
+        target_sha: target_sha.clone(),
+        branch: bname,
+        upstream,
+        release_pin: release_pin.clone(),
+        force,
+        moved: false,
+        handoff: "none",
+        stage: "waiting",
+        checkout_dir: checkout_dir.clone(),
+        web_dir: web_dir_copy,
+        started_at: now_ms,
+        last_poll_ms: now_ms,
+        next_wait_poll_ms: now_ms,
+        wait_ms,
+        poll_ms,
+        install_ms,
+        build_ms,
+        dry_run_ms,
+        exit_requested: false,
+        tail_lines: [],
+        cmd_label: "",
+    }
+    upg_runner_save(data_dir, runner)
+    .Ok(writer.status)
+}
+
+/// Non-blocking tick of any active self-upgrade run (`M-111`).
+/// Advances `waiting -> fetching -> ff -> installing -> building_web -> building_remote -> dry_run -> stopping`.
+/// Returns `true` once the supervisor has confirmed `POST /restart` hand-off and the host should exit cleanly.
+pub fn domain_upgrade_poll(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+    mut events: Vec<HostWireOutboundEvent>,
+    mut dirty: Vec<str>,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let data_dir = rt.subs.data_dir.clone()
+    let .Some(run) = upg_runner_load(data_dir) else {
+        upg_abort_active_child(mut rt)
+        return false
+    }
+    if run.handoff == "confirmed" || run.exit_requested {
+        return true
+    }
+
+    let pid = std.sys.Process.pid().to_i64()
+    let writer = upg_writer_attach(data_dir, run.id, "host", pid, now_ms)
+    if writer.yielded || writer.status.state != "running" {
+        upg_abort_active_child(mut rt)
+        upg_runner_remove(data_dir)
+        return false
+    }
+
+    run.last_poll_ms = now_ms
+
+    // Stage 1: `waiting` (600s wait / 2s poll unless `force == true`).
+    if run.stage == "waiting" {
+        if !run.force {
+            if now_ms < run.next_wait_poll_ms {
+                upg_runner_save(data_dir, run)
+                return false
+            }
+            let busy = upg_collect_busy(db, rt)
+            if !busy.is_empty() {
+                if now_ms >= run.started_at + run.wait_ms {
+                    let names = std.bytes.Bytes.with_capacity(128)
+                    for i in 0..busy.len() {
+                        if i > 0u64 { names.push_str("; ") }
+                        names.push_str(upg_busy_text(busy[i]))
+                    }
+                    let mins = upg_minutes(run.wait_ms)
+                    let msg = "work is still going on after $mins minutes (${names.into_str_lossy()}): nothing changed"
+                    upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+                    return false
+                }
+                upg_writer_phase(mut writer, "waiting", move .Some(busy), now_ms)
+                run.next_wait_poll_ms = now_ms + run.poll_ms
+                upg_runner_save(data_dir, run)
+                return false
+            }
+        }
+        // Advance to `fetching`: verify checkout still matches `from_sha` and spawn async `git fetch`.
+        upg_writer_phase(mut writer, "fetching", .None, now_ms)
+        let br_opt = upg_git_branch_of(run.checkout_dir)
+        let .Some(br) = br_opt else {
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "the checkout is not where it was when the update began: nothing was changed, check again",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        let .Some(up) = br.upstream else {
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "the checkout is not where it was when the update began: nothing was changed, check again",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        if br.commit != run.from_sha {
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "the checkout is not where it was when the update began: nothing was changed, check again",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        run.upstream = up.clone()
+        let slash = host_str_find_byte(up, '/', 0u64)
+        let .Some(at) = slash else {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, "the branch has an invalid upstream", now_ms, mut events, mut dirty)
+            return false
+        }
+        let remote = host_str_slice(up, 0u64, at)
+        let theirs = host_str_slice(up, at + 1u64, up.len())
+        let .Some(git_bin) = places_find_in_path("git") else {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, "the upstream could not be reached: git unavailable", now_ms, mut events, mut dirty)
+            return false
+        }
+        let kept_ssh = upg_git_core_ssh_command(run.checkout_dir)
+        let fetch_env = upg_build_git_env_for_fetch(kept_ssh)
+        let fetch_args: Vec<str> = [
+            "-c", "core.symlinks=false",
+            "-c", "protocol.ext.allow=never",
+            "-c", "protocol.fd.allow=never",
+            "fetch", "--no-tags", "--no-recurse-submodules", "--", remote, theirs,
+        ]
+        if upg_spawn_child_probe(mut rt, git_bin, fetch_args, run.checkout_dir, move fetch_env, UPG_DEFAULT_FETCH_MS) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "fetching"
+        run.cmd_label = "git fetch"
+        run.tail_lines = []
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // All remaining subprocess stages poll their active `.UpgradeChild` non-blockingly!
+    let .Some(job) = upg_take_active_child(mut rt) else {
+        upg_fail_or_cancel_run(
+            db, mut rt, run, mut writer, false,
+            "the upgrade child process stopped unexpectedly during ${run.stage}",
+            now_ms, mut events, mut dirty,
+        )
+        return false
+    }
+    let step = upg_drain_child_lines(mut job, mut writer, mut run, now_ms)
+    let (exit_code, timed_out): (i32, bool) = match step {
+        .Running => {
+            rt.subs.quota_probes.push(move job)
+            upg_runner_save(data_dir, run)
+            return false
+        },
+        .TimedOut => {
+            job.child.abort()
+            (124i32, true)
+        },
+        .Exited { code } => {
+            job.child.abort()
+            (code, false)
+        },
+        .EofPendingWait => {
+            let c: i32 = match try job.child.wait() {
+                .Ok(.Code { code }) => code.to_i32(),
+                .Ok(.Signal { number }) => 128i32 + number.to_i32(),
+                .Ok(_) => 1i32,
+                .Err(_) => 1i32,
+            }
+            (c, false)
+        },
+    }
+    upg_writer_flush(mut writer, now_ms)
+
+    if timed_out || exit_code != 0i32 {
+        let tail = match upg_longest_tail(run) {
+            .Some(l) => "; its last words: $l",
+            .None => "",
+        }
+        let msg = if run.stage == "fetching" {
+            if timed_out {
+                "the upstream could not be reached: it did not answer in time"
+            } else {
+                let last = upg_longest_tail(run) ?? "git ended with $exit_code"
+                "the upstream could not be reached: $last"
+            }
+        } else if run.stage == "ff" {
+            let last = upg_longest_tail(run) ?? "git ended with $exit_code"
+            "the checkout could not be moved forward: $last"
+        } else if timed_out {
+            let step_ms = if run.stage == "installing" {
+                run.install_ms
+            } else if run.stage == "dry_run" {
+                run.dry_run_ms
+            } else {
+                run.build_ms
+            }
+            let mins = upg_minutes(step_ms)
+            let sfx = if mins == 1i64 { "" } else { "s" }
+            "${run.cmd_label} did not end within $mins minute$sfx$tail"
+        } else {
+            "${run.cmd_label} ended with $exit_code$tail"
+        }
+        upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+        return false
+    }
+
+    // Stage 2 completion: `fetching` -> resolve target, check release pin & ahead, spawn `git merge --ff-only`.
+    if run.stage == "fetching" {
+        let target_opt: Option<str> = match upg_run_git(
+            run.checkout_dir,
+            ["rev-parse", "--verify", "--quiet", "${run.upstream}^{commit}"],
+        ) {
+            .Some((0u8, out, _)) if !out.trim().is_empty() => .Some(out.trim().clone()),
+            _ => .None,
+        }
+        let .Some(target) = target_opt else {
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "nothing named ${run.upstream} was found after the fetch",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        if run.release_pin is .Some(rel) && rel != target {
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "The upstream changed after the release check. Check again.",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        let (_, ahead) = upg_git_counts(run.checkout_dir, run.from_sha, target)
+        if ahead > 0i64 {
+            let sfx = if ahead == 1i64 { "" } else { "s" }
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "${run.branch} is $ahead commit$sfx ahead of ${run.upstream}: push them first",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        run.target_sha = target.clone()
+        upg_writer_target(mut writer, target, now_ms)
+        if target == run.from_sha {
+            upg_writer_log(mut writer, "the checkout is already at its upstream", now_ms)
+            upg_writer_finish(mut writer, "done", .None, now_ms)
+            upg_runner_remove(data_dir)
+            dirty.push("upgrade")
+            return false
+        }
+        run.moved = true
+        let .Some(git_bin) = places_find_in_path("git") else {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, "git unavailable", now_ms, mut events, mut dirty)
+            return false
+        }
+        let ff_args: Vec<str> = [
+            "-c", "core.symlinks=false",
+            "-c", "protocol.ext.allow=never",
+            "-c", "protocol.fd.allow=never",
+            "merge", "--ff-only", "--no-edit", "--quiet", target,
+        ]
+        let ff_env = upg_build_git_env()
+        if upg_spawn_child_probe(mut rt, git_bin, ff_args, run.checkout_dir, move ff_env, 30_000i64) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "ff"
+        run.cmd_label = "git merge"
+        run.tail_lines = []
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // Stage 3 completion: `ff` -> `installing` (`pnpm install --frozen-lockfile`).
+    if run.stage == "ff" {
+        upg_writer_log(mut writer, "the checkout is on ${upg_short_sha(run.target_sha)}", now_ms)
+        upg_writer_phase(mut writer, "installing", .None, now_ms)
+        if upg_spawn_pnpm_async(
+            db, mut rt, mut writer, mut run,
+            ["install", "--frozen-lockfile"],
+            run.checkout_dir, run.install_ms, true, now_ms,
+        ) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "installing"
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // Stage 4 completion: `installing` -> `building_web` (or `building_remote` if `--web-dir` set).
+    if run.stage == "installing" {
+        upg_writer_phase(mut writer, "building", .None, now_ms)
+        if run.web_dir.is_none() {
+            let client_dir = std.path.join(std.path.join(run.checkout_dir, "apps"), "client")
+            if upg_spawn_pnpm_async(
+                db, mut rt, mut writer, mut run,
+                ["exec", "node", "../../scripts/nsh.mjs", "package", "App.tsx", "--target", "web", "--out", "dist/$UPG_NEXT_DIR"],
+                client_dir, run.build_ms, false, now_ms,
+            ) is .Err(msg) {
+                upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+                return false
+            }
+            run.stage = "building_web"
+            upg_runner_save(data_dir, run)
+            return false
+        }
+        let (_, rem_dir) = upg_dirs_of(run.checkout_dir)
+        let rem_next = std.path.join(rem_dir, UPG_NEXT_DIR)
+        if upg_spawn_pnpm_async(
+            db, mut rt, mut writer, mut run,
+            ["exec", "node", "scripts/remote.mjs", "build", "--out", rem_next, "--as", rem_dir],
+            run.checkout_dir, run.build_ms, false, now_ms,
+        ) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "building_remote"
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // Stage 5 completion: `building_web` -> `building_remote`.
+    if run.stage == "building_web" {
+        let (_, rem_dir) = upg_dirs_of(run.checkout_dir)
+        let rem_next = std.path.join(rem_dir, UPG_NEXT_DIR)
+        if upg_spawn_pnpm_async(
+            db, mut rt, mut writer, mut run,
+            ["exec", "node", "scripts/remote.mjs", "build", "--out", rem_next, "--as", rem_dir],
+            run.checkout_dir, run.build_ms, false, now_ms,
+        ) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "building_remote"
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // Stage 6 completion: `building_remote` -> verify staged `.upgrade-next` dirs -> `dry_run`.
+    if run.stage == "building_remote" {
+        let (web_dir, rem_dir) = upg_dirs_of(run.checkout_dir)
+        let swaps: Vec<str> = if run.web_dir.is_none() { [web_dir, rem_dir] } else { [rem_dir] }
+        for i in 0..swaps.len() {
+            if !upg_is_staged(swaps[i]) {
+                let next_p = std.path.join(swaps[i], UPG_NEXT_DIR)
+                upg_fail_or_cancel_run(
+                    db, mut rt, run, mut writer, false,
+                    "nothing was built into $next_p: the build wrote nowhere",
+                    now_ms, mut events, mut dirty,
+                )
+                return false
+            }
+        }
+        let host_dir = std.path.join(std.path.join(run.checkout_dir, "apps"), "host")
+        if upg_spawn_pnpm_async(
+            db, mut rt, mut writer, mut run,
+            ["run", "serve", "--version"],
+            host_dir, run.dry_run_ms, false, now_ms,
+        ) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "dry_run"
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // Stage 7 completion: `dry_run` -> pre-handoff busy check -> `POST /restart` to `supervisor.mjs`!
+    if run.stage == "dry_run" {
+        upg_writer_log(mut writer, "the new host loads", now_ms)
+        if !run.force && !upg_collect_busy(db, rt).is_empty() {
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "work started while building: retry the update when it finishes",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        run.handoff = "asking"
+        run.stage = "stopping"
+        upg_runner_save(data_dir, run)
+        upg_writer_phase(mut writer, "stopping", .None, now_ms)
+
+        let (web_dir, rem_dir) = upg_dirs_of(run.checkout_dir)
+        let swaps: Vec<str> = if run.web_dir.is_none() { [web_dir, rem_dir] } else { [rem_dir] }
+        let body_w = std.json.Writer.with_capacity(384)
+        body_w.begin_object()
+        body_w.field_str("id", run.id)
+        body_w.field_str("from", run.from_sha)
+        body_w.field_str("to", run.target_sha)
+        body_w.field_str("root", run.checkout_dir)
+        body_w.field_str("dataDir", data_dir)
+        body_w.key("swaps")
+        body_w.begin_array()
+        for i in 0..swaps.len() { body_w.str(swaps[i]) }
+        body_w.end_array()
+        body_w.end_object()
+        let restart_body = body_w.finish()
+
+        let taken = match upg_resolve_supervisor(db) {
+            .Some(sup) => upg_supervisor_http_exchange_timeout(
+                sup, "POST", "/restart", .Some(restart_body), UPG_DEFAULT_HAND_MS / 1_000i64,
+            ),
+            .None => false,
+        }
+        let confirmed = taken || upg_is_owned_by(data_dir, run.id, "supervisor")
+        if confirmed {
+            run.handoff = "confirmed"
+            run.exit_requested = true
+            upg_runner_save(data_dir, run)
+            let status_json = upg_encode_status_json(writer.status, false)
+            events.push(HostWireOutboundEvent {
+                target: "upgrade",
+                name: "upgrade:status",
+                data_json: status_json,
+                at_ms: now_ms,
+            })
+            dirty.push("upgrade")
+            return true
+        }
+        run.handoff = "none"
+        upg_fail_or_cancel_run(
+            db, mut rt, run, mut writer, false,
+            "the supervisor did not take the restart: start the host again by hand to run the new code",
+            now_ms, mut events, mut dirty,
+        )
+        return false
+    }
+
+    false
+}
+
+/// Aborts and rolls back any active host-owned upgrade prior to supervisor hand-off (`M-112`).
+/// Used by both `upgrade.cancel` and host shutdown teardown (`halt()`).
+/// Returns `true` if a running host-owned upgrade was cancelled/halted, `false` if none was
+/// active or the supervisor already owns the restart.
+pub fn domain_upgrade_halt(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let data_dir = rt.subs.data_dir.clone()
+    let run_opt = upg_runner_load(data_dir)
+    if run_opt is .Some(run) {
+        if run.handoff != "none"
+            || upg_is_owned_by(data_dir, run.id, "supervisor")
+        {
+            return false
+        }
+        let pid = std.sys.Process.pid().to_i64()
+        let writer = upg_writer_attach(data_dir, run.id, "host", pid, now_ms)
+        if upg_is_handoff_phase(writer.status.phase) {
+            return false
+        }
+        if writer.yielded || writer.status.state != "running" {
+            upg_runner_remove(data_dir)
+            return false
+        }
+        upg_writer_log(mut writer, "the update was cancelled before hand-off", now_ms)
+        let dummy_events: Vec<HostWireOutboundEvent> = []
+        let dummy_dirty: Vec<str> = []
+        upg_fail_or_cancel_run(
+            db, mut rt, run, mut writer, true,
+            "the host was stopped during the update",
+            now_ms, mut dummy_events, mut dummy_dirty,
+        )
+        return true
+    }
+
+    // Fallback: status file written without a runner file (e.g., synthetic status in tests).
+    let st = match upg_read_status_file(data_dir) {
+        .Present { status } => status,
+        .Absent | .Unknown => return false,
+    }
+    if st.state != "running" || st.owner == "supervisor" || upg_is_handoff_phase(st.phase) {
+        return false
+    }
+    let next_log = st.log
+    next_log.push("the update was cancelled before hand-off")
+    let updated = UpgStoredStatus {
+        id: st.id,
+        state: "cancelled",
+        phase: st.phase,
+        failed_phase: st.failed_phase,
+        from_sha: st.from_sha,
+        to_sha: st.to_sha,
+        started_at: st.started_at,
+        finished_at: .Some(now_ms),
+        busy: .None,
+        error: .Some("the host was stopped during the update"),
+        log: next_log,
+        owner: "host",
+        pid: std.sys.Process.pid().to_i64(),
+    }
+    upg_write_status_file(data_dir, updated) is .Ok(())
+}

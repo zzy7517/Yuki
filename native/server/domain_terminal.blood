@@ -1,0 +1,1782 @@
+namespace yuki_server
+
+// ============================================================================
+// D16 Terminal Domain (`native/server/domain_terminal.blood`)
+//
+// Implements ALL 6 canonical ops for `D16 Terminal` (gated on platform PTY availability):
+//   `taskWorkspace.terminalOpen`
+//   `taskWorkspace.terminalList`
+//   `taskWorkspace.terminalAttach`
+//   `taskWorkspace.terminalInput`
+//   `taskWorkspace.terminalResize`
+//   `taskWorkspace.terminalClose`
+// and the dynamic state target family:
+//   `taskWorkspace.terminals.<terminalId>` -> `status` (`{ open: bool, code: number | null }`)
+// 100% aligned with `@yuki/client-contracts` (`task-workspace.ts` & `state-targets.ts`).
+//
+// Architecture & Reliability Invariants:
+// - Strictly resolves `cwd` & binding scope via `domain_workspace_where(...)` (with aligned
+//   remote SSH fallback guards) — NEVER trusts raw client `cwd` or allows cross-workspace
+//   terminal access (`no_terminal`).
+// - Passes explicit whitelisted `keptEnvironment()` `envp_nul` to `yuki_pty_spawn` so host
+//   secrets (`YUKI_AUTH_TOKEN`, supervisor tokens, API keys) NEVER leak into user PTYs.
+// - Resolves login shell matching `apps/host/src/terminal/shell.ts` (`YUKI_TERMINAL_SHELL`,
+//   `$SHELL`, `getent`/`/etc/passwd`/`dscl`, known shells, `/nologin`/`/false` filter, `-l`).
+// - Enforces `1..500` cols/rows, 1 MiB input & write buffer, resize pre-flush, 16ms/16 KiB
+//   output burst coalescing, exit-only terminal state dirtying, and `keepEnded = 1` pruning.
+// - Reuses native `pty_monitor.blood` + `c/pty_shim.c` via `host_subsystems_try_dispatch`
+//   and `host_subsystems_poll_ptys` (`TIOCSWINSZ`/`SIGWINCH`, 1 KiB non-blocking write
+//   slices, PM 169 150ms post-exit drain deadline, verified process-group reaping).
+// - Maintains a bounded **64 KiB sequenced ring buffer** per terminal (`end` monotonically
+//   counting total characters emitted since start) for deduplicated `terminalAttach` replay!
+// ============================================================================
+
+/// 64 KiB replay tail capacity per terminal (`TERMINAL_LIMITS.keepChars` parity).
+pub const DOMAIN_TERMINAL_RING_MAX_BYTES: u64 = 65_536
+
+/// Maximum single `terminalInput` payload size (`TERMINAL_LIMITS.maxInputBytes` = 1 MiB).
+pub const DOMAIN_TERMINAL_MAX_INPUT_BYTES: u64 = 1_048_576
+
+/// Terminal cell bounds (`TERMINAL_LIMITS.minCells`..`maxCells` = 1..500).
+pub const DOMAIN_TERMINAL_MIN_CELLS: u32 = 1
+pub const DOMAIN_TERMINAL_MAX_CELLS: u32 = 500
+
+/// Ended terminals retained per workspace scope (`TERMINAL_LIMITS.keepEnded` = 1).
+pub const DOMAIN_TERMINAL_KEEP_ENDED: u64 = 1
+
+/// Output burst coalescing window (`TERMINAL_LIMITS.flushMs` = 16ms, `flushChars` = 16 KiB).
+pub const DOMAIN_TERMINAL_FLUSH_NS: u64 = 16_000_000
+pub const DOMAIN_TERMINAL_FLUSH_BYTES: u64 = 16_384
+
+priv const DOMAIN_TERMINAL_DEFAULT_COLS: u64 = 80
+priv const DOMAIN_TERMINAL_DEFAULT_ROWS: u64 = 24
+priv const DOMAIN_TERMINAL_TARGET_PREFIX: str = "taskWorkspace.terminals."
+
+// ============================================================================
+// Platform PTY Gate & Public Exported Op Catalog (6 Canonical Ops)
+// ============================================================================
+
+/// Returns `true` iff this platform has a native Blood POSIX PTY backend (`pty_shim.c`).
+pub fn domain_terminal_platform_supported() -> bool {
+    std.os.target() is .Linux || std.os.target() is .MacOs
+}
+
+/// Returns the 6 canonical Wire ops owned by `D16 Terminal` when `supported` is `true`,
+/// or an empty catalog when the platform has no PTY backend (`terminal-wire.ts` parity).
+pub fn domain_terminal_ops_for_platform(supported: bool) -> Vec<HostWireOpDesc> {
+    if !supported {
+        return []
+    }
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(6)
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalOpen", target: "taskWorkspace", action: "terminalOpen", description: "Open a native PTY terminal bound to a validated task or conversation workspace" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalList", target: "taskWorkspace", action: "terminalList", description: "List active and retained terminals bound to a validated task or conversation workspace" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalAttach", target: "taskWorkspace", action: "terminalAttach", description: "Attach to a workspace terminal and replay its bounded 64 KiB sequenced output ring" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalInput", target: "taskWorkspace", action: "terminalInput", description: "Write keyboard input to a workspace terminal via 1 KiB non-blocking PTY slices" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalResize", target: "taskWorkspace", action: "terminalResize", description: "Resize a workspace terminal PTY via TIOCSWINSZ and SIGWINCH" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalClose", target: "taskWorkspace", action: "terminalClose", description: "Close a workspace terminal and reap its verified process group" })
+    ops
+}
+
+/// Returns the canonical Wire ops owned by `D16 Terminal`, gated on platform PTY availability.
+pub fn domain_terminal_ops() -> Vec<HostWireOpDesc> {
+    domain_terminal_ops_for_platform(domain_terminal_platform_supported())
+}
+
+// ============================================================================
+// Burst Coalescing & Exit-Only Dirty Filtering (`TERMINAL_LIMITS.flushMs/Chars`)
+// ============================================================================
+
+/// Returns `true` when buffered PTY output should flush now:
+/// - Leading edge (`last_flush_ns` is `.None`, so an isolated keystroke echo goes out immediately),
+/// - Burst full (`pending_bytes >= 16 KiB`), OR
+/// - Coalescing window elapsed (`now_ns - last_flush_ns >= 16ms`).
+pub fn domain_terminal_should_flush_ns(
+    pending_bytes: u64,
+    last_flush_ns: Option<u64>,
+    now_ns: u64,
+) -> bool {
+    if pending_bytes == 0u64 {
+        return false
+    }
+    if pending_bytes >= DOMAIN_TERMINAL_FLUSH_BYTES {
+        return true
+    }
+    match last_flush_ns {
+        .None => true,
+        .Some(last) => now_ns >= last + DOMAIN_TERMINAL_FLUSH_NS,
+    }
+}
+
+/// Extracts dynamic terminal state targets that became dirty from outbound terminal events.
+/// Marks `taskWorkspace.terminals.<id>` dirty ONLY on `exit` — NEVER on `data` chunks!
+pub fn domain_terminal_dirty_targets_for_events(
+    events: Vec<HostWireOutboundEvent>,
+) -> Vec<str> {
+    let dirty: Vec<str> = []
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.name == "exit" && host_starts_with(ev.target, DOMAIN_TERMINAL_TARGET_PREFIX) {
+            if !host_vec_contains_str(dirty, ev.target) {
+                dirty.push(ev.target.clone())
+            }
+        }
+    }
+    dirty
+}
+
+// ============================================================================
+// 64 KiB Sequenced Ring Buffer (Deduplicated Replay Tail + Monotonic `end`)
+// ============================================================================
+
+/// Appends `chunk` to a bounded 64 KiB ring buffer `(ring_text, ring_end)`,
+/// advancing `ring_end` monotonically by UTF-16 code units (matching `task-workspace.ts`,
+/// TS host `set.ts`, and client `unseenSlice` deduplication) and trimming oldest bytes
+/// strictly on a valid UTF-8 character boundary.
+pub fn domain_terminal_ring_append(
+    ring_text: str,
+    ring_end: u64,
+    chunk: str,
+) -> (str, u64) {
+    if chunk.is_empty() {
+        return (ring_text.clone(), ring_end)
+    }
+    let next_end = ring_end + dws_utf16_len(chunk, chunk.len())
+    let combined_len = ring_text.len() + chunk.len()
+    if combined_len <= DOMAIN_TERMINAL_RING_MAX_BYTES {
+        let b = std.bytes.Bytes.with_capacity(combined_len)
+        b.push_str(ring_text)
+        b.push_str(chunk)
+        return (b.into_str_lossy(), next_end)
+    }
+    // Keep last `DOMAIN_TERMINAL_RING_MAX_BYTES` bytes, snapping start forward past UTF-8 continuation bytes.
+    let drop = combined_len - DOMAIN_TERMINAL_RING_MAX_BYTES
+    let b = std.bytes.Bytes.with_capacity(DOMAIN_TERMINAL_RING_MAX_BYTES)
+    if drop < ring_text.len() {
+        let start = drop
+        while start < ring_text.len() && (ring_text.byte(start) & 0xC0u8) == 0x80u8 {
+            start += 1
+        }
+        for i in start..ring_text.len() {
+            b.push_byte(ring_text.byte(i))
+        }
+        b.push_str(chunk)
+    } else {
+        let start = drop - ring_text.len()
+        while start < chunk.len() && (chunk.byte(start) & 0xC0u8) == 0x80u8 {
+            start += 1
+        }
+        for i in start..chunk.len() {
+            b.push_byte(chunk.byte(i))
+        }
+    }
+    (b.into_str_lossy(), next_end)
+}
+
+// ============================================================================
+// Connection-Scoped Ephemeral Terminal Table (`_domain_live_terminals`)
+// ============================================================================
+
+priv struct DtermRecord {
+    terminal_id: str
+    scope: str
+    machine_id: str
+    kind: str
+    cwd: str
+    cols: i64
+    rows: i64
+    started_at: i64
+    open: bool
+    exit_code: Option<i64>
+    ring_text: str
+    ring_end: u64
+    ssh_host_id: Option<str>
+    ssh_conn_gen: u64
+}
+
+priv fn dterm_has_table(db: SqliteDb) -> bool needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = '_domain_live_terminals' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_ensure_table(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS _domain_live_terminals (
+            terminal_id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            machine_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            cols INTEGER NOT NULL,
+            rows INTEGER NOT NULL,
+            started_at INTEGER NOT NULL,
+            open INTEGER NOT NULL DEFAULT 1,
+            exit_code INTEGER,
+            ring_text TEXT NOT NULL DEFAULT '',
+            ring_end INTEGER NOT NULL DEFAULT 0,
+            ssh_host_id TEXT,
+            ssh_conn_gen INTEGER NOT NULL DEFAULT 0
+         );",
+    )?
+}
+
+priv fn dterm_get(db: SqliteDb, terminal_id: str) -> Option<DtermRecord> needs { SqliteFfi } {
+    if !dterm_has_table(db) {
+        return .None
+    }
+    let res: Result<Option<DtermRecord>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT terminal_id, scope, machine_id, kind, cwd, cols, rows, started_at, open, exit_code, ring_text, ring_end, ssh_host_id, ssh_conn_gen
+             FROM _domain_live_terminals WHERE terminal_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, terminal_id)?
+        match s.step()? {
+            .Done => Option.None,
+            .Row => Option.Some(DtermRecord {
+                terminal_id: s.column_text(0)?,
+                scope: s.column_text(1)?,
+                machine_id: s.column_text(2)?,
+                kind: s.column_text(3)?,
+                cwd: s.column_text(4)?,
+                cols: s.column_i64(5),
+                rows: s.column_i64(6),
+                started_at: s.column_i64(7),
+                open: s.column_i64(8) != 0,
+                exit_code: s.column_i64_opt(9)?,
+                ring_text: s.column_text(10)?,
+                ring_end: s.column_i64(11).to_u64(),
+                ssh_host_id: s.column_text_opt(12)?,
+                ssh_conn_gen: s.column_i64(13).to_u64(),
+            }),
+        }
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dterm_insert(db: SqliteDb, rec: DtermRecord) needs { SqliteFfi } fails { ServerError } {
+    dterm_ensure_table(db)?
+    let ins = db.prepare(
+        "INSERT OR REPLACE INTO _domain_live_terminals
+            (terminal_id, scope, machine_id, kind, cwd, cols, rows, started_at, open, exit_code, ring_text, ring_end, ssh_host_id, ssh_conn_gen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, rec.terminal_id)?
+    ins.bind_text(2, rec.scope)?
+    ins.bind_text(3, rec.machine_id)?
+    ins.bind_text(4, rec.kind)?
+    ins.bind_text(5, rec.cwd)?
+    ins.bind_i64(6, rec.cols)?
+    ins.bind_i64(7, rec.rows)?
+    ins.bind_i64(8, rec.started_at)?
+    ins.bind_i64(9, if rec.open { 1 } else { 0 })?
+    ins.bind_opt_i64(10, rec.exit_code)?
+    ins.bind_text(11, rec.ring_text)?
+    ins.bind_i64(12, rec.ring_end.to_i64())?
+    ins.bind_opt_text(13, rec.ssh_host_id)?
+    ins.bind_i64(14, rec.ssh_conn_gen.to_i64())?
+    let _ = ins.step()?
+}
+
+priv fn dterm_delete(db: SqliteDb, terminal_id: str) -> bool needs { SqliteFfi } {
+    if !dterm_has_table(db) {
+        return false
+    }
+    match try {
+        let d = db.prepare("DELETE FROM _domain_live_terminals WHERE terminal_id = ?1;")?
+        defer d.finalize_quiet()
+        d.bind_text(1, terminal_id)?
+        let _ = d.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_update_ring(db: SqliteDb, terminal_id: str, next_text: str, next_end: u64) -> bool needs { SqliteFfi } {
+    match try {
+        let u = db.prepare("UPDATE _domain_live_terminals SET ring_text = ?1, ring_end = ?2 WHERE terminal_id = ?3;")?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_text)?
+        u.bind_i64(2, next_end.to_i64())?
+        u.bind_text(3, terminal_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_mark_exited(db: SqliteDb, terminal_id: str, code_opt: Option<i64>) -> bool needs { SqliteFfi } {
+    match try {
+        let u = db.prepare("UPDATE _domain_live_terminals SET open = 0, exit_code = ?1 WHERE terminal_id = ?2;")?
+        defer u.finalize_quiet()
+        u.bind_opt_i64(1, code_opt)?
+        u.bind_text(2, terminal_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_update_size(db: SqliteDb, terminal_id: str, cols: i64, rows: i64) -> bool needs { SqliteFfi } {
+    match try {
+        let u = db.prepare("UPDATE _domain_live_terminals SET cols = ?1, rows = ?2 WHERE terminal_id = ?3;")?
+        defer u.finalize_quiet()
+        u.bind_i64(1, cols)?
+        u.bind_i64(2, rows)?
+        u.bind_text(3, terminal_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_prune_ended(db: SqliteDb, scope: str) -> bool needs { SqliteFfi } {
+    if !dterm_has_table(db) {
+        return false
+    }
+    match try {
+        let d = db.prepare(
+            "DELETE FROM _domain_live_terminals
+             WHERE scope = ?1 AND open = 0
+               AND terminal_id NOT IN (
+                   SELECT terminal_id FROM _domain_live_terminals
+                   WHERE scope = ?1 AND open = 0
+                   ORDER BY started_at DESC, rowid DESC
+                   LIMIT ?2
+               );",
+        )?
+        defer d.finalize_quiet()
+        d.bind_text(1, scope)?
+        d.bind_i64(2, DOMAIN_TERMINAL_KEEP_ENDED.to_i64())?
+        let _ = d.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_list_for_scope(db: SqliteDb, scope: str) -> Vec<DtermRecord> needs { SqliteFfi } {
+    if !dterm_has_table(db) {
+        return []
+    }
+    match try {
+        let s = db.prepare(
+            "SELECT terminal_id, scope, machine_id, kind, cwd, cols, rows, started_at, open, exit_code, ring_text, ring_end, ssh_host_id, ssh_conn_gen
+             FROM _domain_live_terminals
+             WHERE scope = ?1
+             ORDER BY started_at DESC, rowid DESC;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, scope)?
+        let out: Vec<DtermRecord> = []
+        while s.step()? is .Row {
+            out.push(DtermRecord {
+                terminal_id: s.column_text(0)?,
+                scope: s.column_text(1)?,
+                machine_id: s.column_text(2)?,
+                kind: s.column_text(3)?,
+                cwd: s.column_text(4)?,
+                cols: s.column_i64(5),
+                rows: s.column_i64(6),
+                started_at: s.column_i64(7),
+                open: s.column_i64(8) != 0,
+                exit_code: s.column_i64_opt(9)?,
+                ring_text: s.column_text(10)?,
+                ring_end: s.column_i64(11).to_u64(),
+                ssh_host_id: s.column_text_opt(12)?,
+                ssh_conn_gen: s.column_i64(13).to_u64(),
+            })
+        }
+        out
+    } {
+        .Ok(rows) => rows,
+        .Err(_) => [],
+    }
+}
+
+priv fn dterm_target_of(terminal_id: str) -> str {
+    "$DOMAIN_TERMINAL_TARGET_PREFIX$terminal_id"
+}
+
+/// Translates raw `host_subsystems` `terminal:data` / `terminal:exit` events into:
+/// 1. 64 KiB sequenced ring buffer updates & open/exit_code transitions in `_domain_live_terminals`
+/// 2. Canonical `taskWorkspace.terminals.<terminalId>` `data` (`{ text, end }`) & `exit` (`{ code }`) Wire events.
+priv fn dterm_ingest_subsystem_events(
+    db: SqliteDb,
+    raw_events: Vec<HostWireOutboundEvent>,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi } {
+    let out: Vec<HostWireOutboundEvent> = []
+    for i in 0..raw_events.len() {
+        let ev = raw_events[i]
+        // `host_subsystems` emits each event twice (on `"terminals.<id>"` and `"terminals"`);
+        // process only `"terminals.<id>"` to avoid duplicating bytes in the ring buffer!
+        if !host_starts_with(ev.target, "terminals.") {
+            continue
+        }
+        let ev_b = host_str_bytes(if ev.data_json.is_empty() { "{}" } else { ev.data_json })
+        let ev_cur = std.json.Cursor.new(ev_b.view_of())
+        let doc = match host_json_parse_object(mut ev_cur) {
+            .Ok(d) => d,
+            .Err(_) => continue,
+        }
+        let tid = acp_json_opt_str(doc, "terminalId") ?? continue
+        let .Some(rec) = dterm_get(db, tid) else { continue }
+        if ev.name == "terminal:data" {
+            let chunk = acp_json_opt_str(doc, "data") ?? ""
+            if chunk.is_empty() {
+                continue
+            }
+            let (next_text, next_end) = domain_terminal_ring_append(rec.ring_text, rec.ring_end, chunk)
+            let _ = dterm_update_ring(db, tid, next_text, next_end)
+            let w = std.json.Writer.with_capacity(64 + chunk.len())
+            w.begin_object()
+            w.field_str("text", chunk)
+            w.field_u64("end", next_end)
+            w.end_object()
+            out.push(HostWireOutboundEvent {
+                target: dterm_target_of(tid),
+                name: "data",
+                data_json: w.finish(),
+                at_ms: ev.at_ms,
+            })
+        } else if ev.name == "terminal:exit" {
+            let code_opt = acp_json_opt_i64(doc, "exitCode")
+            let _ = dterm_mark_exited(db, tid, code_opt)
+            let w = std.json.Writer.with_capacity(32)
+            w.begin_object()
+            host_json_write_opt_i64(mut w, "code", code_opt)
+            w.end_object()
+            out.push(HostWireOutboundEvent {
+                target: dterm_target_of(tid),
+                name: "exit",
+                data_json: w.finish(),
+                at_ms: ev.at_ms,
+            })
+        }
+    }
+    // Prune older ended terminals (`keepEnded = 1`) for every terminal whose state dirtied on `exit`.
+    let dirty_targets = domain_terminal_dirty_targets_for_events(out)
+    for i in 0..dirty_targets.len() {
+        let tgt = dirty_targets[i]
+        let tid = host_str_slice(tgt, DOMAIN_TERMINAL_TARGET_PREFIX.len(), tgt.len())
+        if dterm_get(db, tid) is .Some(rec) {
+            let _ = dterm_prune_ended(db, rec.scope)
+        }
+    }
+    out
+}
+
+/// Non-blocking poll hook for `host_boot` / `w11b-integrator` to drain all live PTYs,
+/// update 64 KiB replay ring buffers, and emit canonical `taskWorkspace.terminals.<id>` events.
+pub fn domain_terminal_poll(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = now_ms
+    let raw = host_subsystems_poll_ptys(mut rt.subs)
+    if raw.is_empty() {
+        return []
+    }
+    dterm_ingest_subsystem_events(db, raw)
+}
+
+/// Closes and reaps all live terminals bound to `scope` (invoked by `D15 Workspace` before removing a worktree).
+pub fn domain_terminal_close_for_scope(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    scope: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !dterm_has_table(db) {
+        return []
+    }
+    let tids: Vec<str> = match try {
+        let s = db.prepare("SELECT terminal_id FROM _domain_live_terminals WHERE scope = ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, scope)?
+        let out: Vec<str> = []
+        while s.step()? is .Row {
+            out.push(s.column_text(0)?)
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let events: Vec<HostWireOutboundEvent> = []
+    for i in 0..tids.len() {
+        let tid = tids[i]
+        let payload_b = host_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
+        let payload_cur = std.json.Cursor.new(payload_b.view_of())
+        if host_json_parse_object(mut payload_cur) is .Ok(c_doc) {
+            if host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", c_doc, now_ms) is .Some(.Ok { events: raw_evs, .. }) {
+                let translated = dterm_ingest_subsystem_events(db, raw_evs)
+                for ev in move translated {
+                    events.push(move ev)
+                }
+            }
+        }
+        let _ = dterm_delete(db, tid)
+    }
+    events
+}
+
+// ============================================================================
+// PTY Security (`keptEnvironment`) & Login Shell Parity (`terminal/shell.ts`)
+// ============================================================================
+
+/// Resolved login shell, arguments, and explicit whitelisted environment pairs.
+pub struct DomainTerminalShell {
+    pub file: str
+    pub args: Vec<str>
+    pub env_pairs: Vec<str>
+}
+
+priv fn dterm_is_kept_env_key(key: str) -> bool {
+    if key == "HOME"
+        || key == "USER"
+        || key == "LOGNAME"
+        || key == "PATH"
+        || key == "LANG"
+        || key == "LANGUAGE"
+        || key == "TZ"
+        || key == "TMPDIR"
+        || key == "DISPLAY"
+        || key == "WAYLAND_DISPLAY"
+        || key == "DBUS_SESSION_BUS_ADDRESS"
+        || key == "SSH_AUTH_SOCK"
+    {
+        return true
+    }
+    host_starts_with(key, "LC_") || host_starts_with(key, "XDG_")
+}
+
+/// Builds an explicit whitelisted `KEY=VALUE` environment vector matching `keptEnvironment()`
+/// in `apps/host/src/terminal/shell.ts`.
+/// NEVER copies host secrets (`YUKI_AUTH_TOKEN`, `YUKI_SUPERVISOR_TOKEN`, API keys, etc.).
+/// Always sets `TERM=xterm-256color` and `COLORTERM=truecolor` so `envp_nul` is non-empty.
+/// When `shell_path` is `.Some(sh)` (local login shell), also sets `SHELL` and defaults `PATH`.
+pub fn domain_terminal_kept_env_pairs(
+    source: Map<str, str>,
+    shell_path: Option<str>,
+) -> Vec<str> {
+    let kept: Map<str, str> = Map.new()
+    source.for_each { k, v =>
+        if !k.is_empty()
+            && !host_str_contains_byte(k, '=')
+            && !host_str_has_nul(k)
+            && !host_str_has_nul(v)
+            && dterm_is_kept_env_key(k)
+        {
+            kept.insert(k.clone(), v.clone())
+        }
+    }
+    kept.insert("TERM", "xterm-256color")
+    kept.insert("COLORTERM", "truecolor")
+    if shell_path is .Some(sh) && !sh.is_empty() && !host_str_has_nul(sh) {
+        kept.insert("SHELL", sh.clone())
+        let has_path = match kept.lookup("PATH") {
+            .Some(p) => !p.is_empty(),
+            .None => false,
+        }
+        if !has_path {
+            kept.insert("PATH", "/usr/local/bin:/usr/bin:/bin")
+        }
+    }
+    let keys: Vec<str> = []
+    kept.for_each { k, _ => keys.push(k.clone()) }
+    keys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if kept.lookup(k) is .Some(v) {
+            out.push("$k=$v")
+        }
+    }
+    out
+}
+
+/// Validates that `path` is an eligible POSIX login shell path (absolute, no control chars,
+/// and not ending in `/nologin` or `/false`).
+pub fn domain_terminal_is_allowed_shell_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '/' {
+        return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    if host_ends_with(trimmed, "/nologin") || host_ends_with(trimmed, "/false") {
+        return false
+    }
+    true
+}
+
+/// Returns login-shell arguments by shell basename (`terminal/shell.ts` `loginArgs` parity).
+pub fn domain_terminal_login_args(file: str) -> Vec<str> {
+    let start: u64 = 0
+    for i in 0..file.len() {
+        let b = file.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+    }
+    let base = host_ascii_lower(host_str_slice(file, start, file.len()))
+    if base == "pwsh" || base == "powershell" || base == "pwsh.exe" || base == "powershell.exe" {
+        return ["-NoLogo"]
+    }
+    if base == "cmd" || base == "cmd.exe" {
+        return []
+    }
+    ["-l"]
+}
+
+/// Extracts the login shell (field 7, 0-indexed field 6) for `uid_str` from `getent passwd`
+/// or `/etc/passwd` content.
+pub fn domain_terminal_parse_passwd_shell(passwd_text: str, uid_str: str) -> Option<str> {
+    if uid_str.is_empty() {
+        return .None
+    }
+    for raw_line in passwd_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.byte(0) == '#' {
+            continue
+        }
+        let fields: Vec<str> = []
+        let pos: u64 = 0
+        let n = line.len()
+        loop {
+            match host_str_find_byte(line, ':', pos) {
+                .Some(colon) => {
+                    fields.push(host_str_slice(line, pos, colon))
+                    pos = colon + 1
+                },
+                .None => {
+                    fields.push(host_str_slice(line, pos, n))
+                    break
+                },
+            }
+        }
+        if fields.len() >= 7 && fields[2] == uid_str {
+            let sh = fields[6].trim()
+            if !sh.is_empty() {
+                return .Some(sh.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Extracts the login shell from macOS `dscl . -read /Users/<user> UserShell` output.
+pub fn domain_terminal_parse_dscl_shell(dscl_output: str) -> Option<str> {
+    let prefix = "UserShell:"
+    for raw_line in dscl_output.lines() {
+        let line = raw_line.trim()
+        if !host_starts_with(line, prefix) {
+            continue
+        }
+        let rest = host_str_slice(line, prefix.len(), line.len()).trim()
+        if rest.is_empty() {
+            continue
+        }
+        let end: u64 = 0
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                break
+            }
+            end += 1
+        }
+        if end > 0 {
+            return .Some(host_str_slice(rest, 0u64, end))
+        }
+    }
+    .None
+}
+
+priv fn dterm_read_small_file(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let ok = loop {
+        if buf.len() >= cap {
+            break true
+        }
+        let got: i64 = try {
+            std.sys.Fs.read_some(fd, mut buf)?.to_i64()
+        } catch {
+            std.sys.IoError { .. } => -1,
+        }
+        if got < 0 {
+            break false
+        }
+        if got == 0 {
+            break true
+        }
+        continue
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        return .None
+    }
+    .Some(buf.into_str_lossy())
+}
+
+priv fn dterm_current_uid_str() -> Option<str> needs { std.sys.Fs } {
+    let .Some(status) = dterm_read_small_file("/proc/self/status", 16_384u64) else {
+        return .None
+    }
+    for raw_line in status.lines() {
+        if host_starts_with(raw_line, "Uid:") {
+            let rest = host_str_slice(raw_line, 4u64, raw_line.len()).trim()
+            let end: u64 = 0
+            while end < rest.len() && host_is_ascii_digit(rest.byte(end)) {
+                end += 1
+            }
+            if end > 0 {
+                return .Some(host_str_slice(rest, 0u64, end))
+            }
+        }
+    }
+    .None
+}
+
+priv fn dterm_run_probe_cmd(
+    bin: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?)
+    } catch {
+        err => .Err(err),
+    }
+    let child = match move child_res {
+        .Ok(c) => move c,
+        .Err(_) => return .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline || out.len() >= 16_384u64 {
+            break
+        }
+        let rem = deadline - now_ns
+        let slice = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        let got: i64 = try {
+            child.read_stdout_within(mut out, slice)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            std.sys.IoError { .. } => 0i64,
+        }
+        if got == 0 {
+            break
+        }
+    }
+    let exited_ok = match try child.wait_within(100_000_000u64) {
+        .Ok(.Some(.Code { code })) => code == 0,
+        _ => false,
+    }
+    child.abort()
+    if !exited_ok || out.len() == 0 {
+        return .None
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn dterm_account_shell(
+    env: Map<str, str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        let user = env.lookup("USER") ?? env.lookup("LOGNAME") ?? ""
+        if !user.is_empty() && !host_str_contains_byte(user, '/') && !host_str_has_nul(user) {
+            if dterm_run_probe_cmd("/usr/bin/dscl", [".", "-read", "/Users/$user", "UserShell"], 3_000_000_000u64) is .Some(ans) {
+                if domain_terminal_parse_dscl_shell(ans) is .Some(sh) {
+                    return .Some(sh)
+                }
+            }
+        }
+        return .None
+    }
+    let .Some(uid_str) = dterm_current_uid_str() else {
+        return .None
+    }
+    if dterm_run_probe_cmd("/usr/bin/getent", ["passwd", uid_str.clone()], 3_000_000_000u64) is .Some(line) {
+        if domain_terminal_parse_passwd_shell(line, uid_str) is .Some(sh) {
+            return .Some(sh)
+        }
+    }
+    if dterm_read_small_file("/etc/passwd", 262_144u64) is .Some(passwd_text) {
+        return domain_terminal_parse_passwd_shell(passwd_text, uid_str)
+    }
+    .None
+}
+
+priv fn dterm_is_runnable(path: str, runnable_override: Option<Set<str>>) -> bool needs { std.sys.Fs } {
+    if runnable_override is .Some(allowed) {
+        return allowed.contains(path)
+    }
+    (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File && (st.mode & 0x0049u16) != 0u16
+}
+
+/// Resolves the user's interactive login shell, login args, and whitelisted environment
+/// in exact `apps/host/src/terminal/shell.ts` precedence order:
+///   1. `YUKI_TERMINAL_SHELL`
+///   2. `$SHELL`
+///   3. Account login shell from NSS / `/etc/passwd` / `dscl`
+///   4. Known shells (`/bin/zsh` .. `/bin/bash` .. `/bin/sh`)
+///   5. Fallback `/bin/sh`
+/// Skipping relative paths, `/nologin`, `/false`, and non-executable files.
+pub fn domain_terminal_resolve_shell_with_probe(
+    env: Map<str, str>,
+    account_shell_opt: Option<str>,
+    runnable_override: Option<Set<str>>,
+) -> DomainTerminalShell needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.with_capacity(12)
+    if env.lookup("YUKI_TERMINAL_SHELL") is .Some(ov) && !ov.trim().is_empty() {
+        candidates.push(ov.trim().clone())
+    }
+    if env.lookup("SHELL") is .Some(sh) && !sh.trim().is_empty() {
+        candidates.push(sh.trim().clone())
+    }
+    if account_shell_opt is .Some(acc) && !acc.trim().is_empty() {
+        candidates.push(acc.trim().clone())
+    }
+    let known_shells: Vec<str> = [
+        "/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh", "/opt/homebrew/bin/zsh",
+        "/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash", "/bin/sh",
+    ]
+    for i in 0..known_shells.len() { candidates.push(known_shells[i].clone()) }
+
+    let chosen = "/bin/sh"
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if domain_terminal_is_allowed_shell_path(cand) && dterm_is_runnable(cand, runnable_override) {
+            chosen = cand.clone()
+            break
+        }
+    }
+    let args = domain_terminal_login_args(chosen)
+    let env_pairs = domain_terminal_kept_env_pairs(env, .Some(chosen.clone()))
+    DomainTerminalShell { file: chosen, args, env_pairs }
+}
+
+priv fn dterm_find_shell(
+    env: Map<str, str>,
+) -> DomainTerminalShell needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let acc = dterm_account_shell(env)
+    domain_terminal_resolve_shell_with_probe(env, acc, .None)
+}
+
+priv fn dterm_generate_id() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = match try std.sys.Random.bytes(16u64) {
+        .Ok(b) => b,
+        .Err(_) => {
+            let fb: Vec<u8> = Vec.with_capacity(16)
+            for k in 0..16 { fb.push((k * 17u64 & 255u64).to_u8()) }
+            fb
+        },
+    }
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let v0 = raw[i]
+        let v = if i == 6 {
+            (v0 & 0x0Fu8) | 0x40u8
+        } else if i == 8 {
+            (v0 & 0x3Fu8) | 0x80u8
+        } else {
+            v0
+        }
+        out.push_byte(hex_digits.byte((v >> 4).to_u64()))
+        out.push_byte(hex_digits.byte((v & 0x0Fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn dterm_parse_dim(
+    doc: std.json.Cursor,
+    key: str,
+    default_val: Option<u64>,
+    low: u32,
+    high: u32,
+) -> Result<u16, str> {
+    let .Some(field) = acp_json_opt_field(doc, key) else {
+        return match default_val {
+            .Some(d) => match pty_validate_cell(d.to_u32(), low, high) {
+                .Some(v) => .Ok(v),
+                .None => .Err("invalid default $key"),
+            },
+            .None => .Err("missing required integer '$key'"),
+        }
+    }
+    let val = match try field.as_u64() {
+        .Ok(v) => v,
+        .Err(_) => return .Err("terminal $key must be an integer from $low to $high"),
+    }
+    // Enforce u64 bounds BEFORE narrowing to u32 so upper-32-bit wrap (e.g. 4294967376) is rejected!
+    if val < low.to_u64() || val > high.to_u64() {
+        return .Err("terminal $key must be an integer from $low to $high")
+    }
+    match pty_validate_cell(val.to_u32(), low, high) {
+        .Some(v) => .Ok(v),
+        .None => .Err("terminal $key must be an integer from $low to $high"),
+    }
+}
+
+// ============================================================================
+// 6 Canonical Handlers (`taskWorkspace.terminal*`)
+// ============================================================================
+
+priv fn dterm_is_valid_remote_abs(path: str) -> bool {
+    if path.is_empty() || path.byte(0) != '/' {
+        return false
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv struct DtermScopeParts {
+    owner_kind: str
+    owner_id: str
+    directory_id: str
+    machine_id: str
+}
+
+priv fn dterm_make_canonical_scope(parts: DtermScopeParts) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('[')
+    if parts.owner_kind == "task" {
+        out.push_str(std.json.encode<str>(parts.owner_id))
+    } else {
+        out.push_str("{\"conversationId\":")
+        out.push_str(std.json.encode<str>(parts.owner_id))
+        out.push_byte('}')
+    }
+    out.push_byte(',')
+    out.push_str(std.json.encode<str>(parts.directory_id))
+    out.push_byte(',')
+    out.push_str(std.json.encode<str>(parts.machine_id))
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn dterm_read_branch_prefix(db: SqliteDb) -> str needs { SqliteFfi } {
+    match try host_db_get_setting(db, "tasks.branchPrefix") {
+        .Ok(.Some(row)) => {
+            let trimmed = row.value.trim()
+            if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
+                let inner = host_str_slice(trimmed, 1, trimmed.len() - 1).trim()
+                if !inner.is_empty() { return inner }
+            } else if !trimmed.is_empty() {
+                return trimmed
+            }
+            "yuki"
+        },
+        _ => "yuki",
+    }
+}
+
+priv fn dterm_check_agent_binding_guards(
+    db: SqliteDb,
+    project_kind: str,
+    owner_agent_id: Option<str>,
+    machine_id: str,
+    agent_ids: Vec<str>,
+) -> bool needs { SqliteFfi } {
+    if project_kind == "agent_home" {
+        let .Some(owner) = owner_agent_id else { return false }
+        if agent_ids.len() != 1 || agent_ids[0] != owner {
+            return false
+        }
+    }
+    for i in 0..agent_ids.len() {
+        let aid = agent_ids[i]
+        let am = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT machine_id FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+            aid,
+        ) {
+            .Ok(.Some(mid)) => mid,
+            _ => return false,
+        }
+        if am != machine_id {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dterm_resolve_legacy_dir_id(
+    db: SqliteDb,
+    owner_project_id: str,
+    req_dir_opt: Option<str>,
+    req_proj_opt: Option<str>,
+) -> Result<Option<str>, (str, str)> needs { SqliteFfi } {
+    if req_dir_opt is .Some(d) && !d.is_empty() {
+        return .Ok(.Some(d.clone()))
+    }
+    let .Some(legacy_pid) = req_proj_opt else { return .Ok(.None) }
+    if legacy_pid.is_empty() || legacy_pid == owner_project_id {
+        return .Ok(.None)
+    }
+    let dir_opt: Option<str> = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT directory_id FROM (
+             SELECT directory_id, position, 0 AS grp FROM project_directory WHERE project_id = ?1
+             UNION ALL
+             SELECT directory_id, created_at AS position, 1 AS grp FROM project_repo_checkout WHERE project_id = ?1
+         ) ORDER BY grp ASC, position ASC, directory_id ASC LIMIT 1;",
+        legacy_pid,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    match dir_opt {
+        .Some(did) if !did.is_empty() => .Ok(.Some(did)),
+        _ => .Err(("no_workspace", "This workspace is unavailable")),
+    }
+}
+
+/// Resolves validated task/conversation workspace binding, preferring `domain_workspace_where`
+/// and applying an aligned remote-SSH fallback (canonical scope format, `tasks.branchPrefix`,
+/// `project_repo_checkout`, `worktree` path check, `agent_home` & `machineForAgent` guards)
+/// when a non-primary POSIX path does not exist on the local machine. NEVER trusts client `cwd`.
+priv fn dterm_resolve_where(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> Result<DomainWorkspaceWhere, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => return .Ok(w),
+        .Err((code, msg)) => {
+            if code != "no_workspace" {
+                return .Err((code, msg))
+            }
+        },
+    }
+    let task_id_opt = acp_json_opt_str(doc, "taskId")
+    let conv_id_opt = acp_json_opt_str(doc, "conversationId")
+    let req_dir_opt = acp_json_opt_str(doc, "directoryId")
+    let req_proj_opt = acp_json_opt_str(doc, "projectId")
+    let branch_prefix = dterm_read_branch_prefix(db)
+    if task_id_opt is .Some(tid) && !tid.is_empty() && conv_id_opt.is_none() {
+        let task_proj = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT project_id FROM task WHERE id = ?1 AND archived_at IS NULL LIMIT 1;",
+            tid,
+        ) {
+            .Ok(.Some(pid)) if !pid.is_empty() => pid,
+            .Ok(_) => return .Err(("no_workspace", "This workspace is unavailable")),
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+        let eff_dir = match dterm_resolve_legacy_dir_id(db, task_proj, req_dir_opt, req_proj_opt) {
+            .Ok(v) => v ?? "",
+            .Err(e) => return .Err(e),
+        }
+        let row_opt: Result<Option<(str, str, Option<str>, str, Option<str>, str, str, Option<str>, str)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT t.project_id, p.kind, p.owner_agent_id, t.workspace_mode, t.assignee_agent,
+                        d.id, d.machine_id, w.path, d.path
+                 FROM task t
+                 JOIN project p ON p.id = t.project_id
+                 LEFT JOIN task_workspace w ON w.task_id = t.id AND (?2 = '' OR w.directory_id = ?2)
+                 JOIN (
+                     SELECT project_id, directory_id, position FROM project_directory
+                     UNION ALL
+                     SELECT project_id, directory_id, 1000000 AS position FROM project_repo_checkout
+                 ) pd ON pd.project_id = t.project_id
+                   AND ((w.directory_id IS NOT NULL AND pd.directory_id = w.directory_id)
+                        OR (w.directory_id IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM task_workspace w2 WHERE w2.task_id = t.id)
+                            AND (?2 = '' OR pd.directory_id = ?2)))
+                 JOIN directory d ON d.id = pd.directory_id
+                 JOIN machine m ON m.id = d.machine_id
+                 WHERE t.id = ?1 AND t.archived_at IS NULL AND p.archived = 0 AND p.deleted_at IS NULL
+                   AND m.kind != 'primary'
+                 ORDER BY COALESCE(w.position, 0) ASC, pd.position ASC
+                 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, tid)?
+            s.bind_text(2, eff_dir)?
+            match s.step()? {
+                .Done => Option.None,
+                .Row => Option.Some((
+                    s.column_text(0)?,
+                    s.column_text(1)?,
+                    s.column_text_opt(2)?,
+                    s.column_text(3)?,
+                    s.column_text_opt(4)?,
+                    s.column_text(5)?,
+                    s.column_text(6)?,
+                    s.column_text_opt(7)?,
+                    s.column_text(8)?,
+                )),
+            }
+        }
+        if row_opt is .Ok(.Some((proj_id, proj_kind, owner_agent, ws_mode, assignee_opt, dir_id, mach_id, bound_path_opt, dir_path))) {
+            let task_agents: Vec<str> = []
+            if assignee_opt is .Some(aid) && !aid.is_empty() {
+                task_agents.push(aid)
+            }
+            if !dterm_check_agent_binding_guards(db, proj_kind, owner_agent, mach_id, task_agents) {
+                return .Err(("no_workspace", "This workspace is unavailable"))
+            }
+            let rpath: str = if ws_mode == "local" {
+                if bound_path_opt is .Some(bp) && !bp.is_empty() && bp != dir_path {
+                    return .Err(("no_workspace", "This workspace is unavailable"))
+                }
+                dir_path
+            } else {
+                match bound_path_opt {
+                    .Some(bp) if !bp.is_empty() => bp,
+                    _ => return .Err(("no_workspace", "This workspace is unavailable")),
+                }
+            }
+            if dterm_is_valid_remote_abs(rpath) {
+                return .Ok(DomainWorkspaceWhere {
+                    owner_kind: "task",
+                    owner_id: tid.clone(),
+                    project_id: proj_id,
+                    directory_id: dir_id.clone(),
+                    machine_id: mach_id.clone(),
+                    local: false,
+                    path: rpath,
+                    scope: dterm_make_canonical_scope(DtermScopeParts {
+                        owner_kind: "task",
+                        owner_id: tid.clone(),
+                        directory_id: dir_id.clone(),
+                        machine_id: mach_id.clone(),
+                    }),
+                    compare_key: "",
+                    base: .None,
+                    default_branch: .None,
+                    explicit_base: false,
+                    remote_name: .None,
+                    task_branch_prefix: branch_prefix,
+                    read_only: false,
+                    is_git: false,
+                })
+            }
+        }
+    }
+    if conv_id_opt is .Some(cid) && !cid.is_empty() && task_id_opt.is_none() {
+        let conv_proj = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT project_id FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+            cid,
+        ) {
+            .Ok(.Some(pid)) if !pid.is_empty() => pid,
+            .Ok(_) => return .Err(("no_workspace", "This workspace is unavailable")),
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+        let eff_dir = match dterm_resolve_legacy_dir_id(db, conv_proj, req_dir_opt, req_proj_opt) {
+            .Ok(v) => v ?? "",
+            .Err(e) => return .Err(e),
+        }
+        let row_opt: Result<Option<(str, str, Option<str>, str, str, str)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT c.project_id, p.kind, p.owner_agent_id, d.id, d.machine_id, d.path
+                 FROM conversation c
+                 JOIN project p ON p.id = c.project_id
+                 JOIN effective_conversation_directory e ON e.conversation_id = c.id
+                 JOIN directory d ON d.id = e.directory_id
+                 JOIN machine m ON m.id = d.machine_id
+                 WHERE c.id = ?1 AND c.deleted_at IS NULL AND c.kind = 'group'
+                   AND c.task_id IS NULL AND c.workspace_task_id IS NULL
+                   AND p.archived = 0 AND p.deleted_at IS NULL
+                   AND (?2 = '' OR d.id = ?2)
+                   AND m.kind != 'primary'
+                 ORDER BY e.position ASC
+                 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            s.bind_text(2, eff_dir)?
+            match s.step()? {
+                .Done => Option.None,
+                .Row => Option.Some((
+                    s.column_text(0)?,
+                    s.column_text(1)?,
+                    s.column_text_opt(2)?,
+                    s.column_text(3)?,
+                    s.column_text(4)?,
+                    s.column_text(5)?,
+                )),
+            }
+        }
+        if row_opt is .Ok(.Some((proj_id, proj_kind, owner_agent, dir_id, mach_id, dir_path))) {
+            let members: Vec<str> = match try {
+                let ps = db.prepare("SELECT agent_id FROM participant WHERE conversation_id = ?1 ORDER BY agent_id ASC;")?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, cid)?
+                let out: Vec<str> = []
+                while ps.step()? is .Row {
+                    out.push(ps.column_text(0)?)
+                }
+                out
+            } {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+            if members.is_empty() || !dterm_check_agent_binding_guards(db, proj_kind, owner_agent, mach_id, members) {
+                return .Err(("no_workspace", "This workspace is unavailable"))
+            }
+            if dterm_is_valid_remote_abs(dir_path) {
+                return .Ok(DomainWorkspaceWhere {
+                    owner_kind: "conversation",
+                    owner_id: cid.clone(),
+                    project_id: proj_id,
+                    directory_id: dir_id.clone(),
+                    machine_id: mach_id.clone(),
+                    local: false,
+                    path: dir_path,
+                    scope: dterm_make_canonical_scope(DtermScopeParts {
+                        owner_kind: "conversation",
+                        owner_id: cid.clone(),
+                        directory_id: dir_id.clone(),
+                        machine_id: mach_id.clone(),
+                    }),
+                    compare_key: "",
+                    base: .None,
+                    default_branch: .None,
+                    explicit_base: false,
+                    remote_name: .None,
+                    task_branch_prefix: branch_prefix,
+                    read_only: false,
+                    is_git: false,
+                })
+            }
+        }
+    }
+    .Err(("no_workspace", "This workspace is unavailable"))
+}
+
+priv fn dterm_ssh_gen_stale(db: SqliteDb, rec: DtermRecord) -> bool needs { SqliteFfi } {
+    if rec.kind != "ssh" {
+        return false
+    }
+    let .Some(hid) = rec.ssh_host_id else { return false }
+    if rec.ssh_conn_gen == 0u64 {
+        return false
+    }
+    match try domain_ssh_read_conn_gen(db, hid) {
+        .Ok(cur_gen) => cur_gen != rec.ssh_conn_gen,
+        .Err(_) => true,
+    }
+}
+
+priv fn dterm_handle_open(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cols = match dterm_parse_dim(doc, "cols", .Some(DOMAIN_TERMINAL_DEFAULT_COLS), DOMAIN_TERMINAL_MIN_CELLS, DOMAIN_TERMINAL_MAX_CELLS) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let rows = match dterm_parse_dim(doc, "rows", .Some(DOMAIN_TERMINAL_DEFAULT_ROWS), DOMAIN_TERMINAL_MIN_CELLS, DOMAIN_TERMINAL_MAX_CELLS) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+
+    // Allocate only after validating the complete task/directory binding. Reads,
+    // list, attach and resize must never create a new worktree.
+    if acp_json_opt_str(doc, "taskId") is .Some(task) && acp_json_opt_str(doc, "conversationId").is_none() {
+        let primary_id = match try host_sql_primary_machine_id(db) {
+            .Ok(id) if !id.is_empty() => id,
+            _ => "primary",
+        }
+        let prepare = try {
+            let q = db.prepare(
+                "SELECT w.task_id FROM task_workspace w JOIN task t ON t.id=w.task_id
+                 JOIN project p ON p.id=t.project_id WHERE t.id=?1 AND t.workspace_mode='worktree'
+                 AND t.archived_at IS NULL AND p.archived=0 AND p.deleted_at IS NULL
+                 AND p.machine_id IN ('primary', ?4) AND COALESCE(t.machine_id, ?4) IN ('primary', ?4)
+                 AND w.position=0 AND w.path IS NULL
+                 AND (?2='' OR ?2=w.directory_id) AND (?3='' OR ?3=p.id OR ?3=w.directory_id);",
+            )?
+            defer q.finalize_quiet()
+            q.bind_text(1, task)?
+            q.bind_text(2, acp_json_opt_str(doc, "directoryId") ?? "")?
+            q.bind_text(3, acp_json_opt_str(doc, "projectId") ?? "")?
+            q.bind_text(4, primary_id)?
+            if q.step()? is .Row { let _ = task_checkout(db, task, rt.worktrees_dir)? }
+        }
+        if prepare is .Err(_) {
+            return .Err { message: "Could not prepare the task worktree", problem_code: .Some("no_workspace") }
+        }
+    }
+    // Strictly resolve cwd & binding scope via `dterm_resolve_where` (NEVER trust raw client cwd!)
+    let where = match dterm_resolve_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let tid = dterm_generate_id()
+    let host_env = login_env_current_map()
+    let (launch_cmd, launch_args, launch_env_pairs, launch_cwd, term_kind, ssh_host_id_opt, ssh_gen): (str, Vec<str>, Vec<str>, str, str, Option<str>, u64) =
+        if where.local {
+            let sh = dterm_find_shell(host_env)
+            (sh.file, sh.args, sh.env_pairs, where.path.clone(), "local", .None, 0u64)
+        } else {
+            // Remote SSH terminal via hardened `ssh -tt`; NEVER falls back to local shell!
+            match domain_ssh_terminal_launch(db, rt, where.machine_id, where.path) {
+                .Ok((ssh_bin, ssh_args, hid, cur_gen)) => {
+                    let ssh_env = domain_terminal_kept_env_pairs(host_env, .None)
+                    (ssh_bin, ssh_args, ssh_env, rt.default_cwd.clone(), "ssh", .Some(hid), cur_gen)
+                },
+                .Err((_, msg)) => return .Err {
+                    message: msg,
+                    problem_code: .Some("no_terminal"),
+                },
+            }
+        }
+    let open_w = std.json.Writer.with_capacity(512)
+    open_w.begin_object()
+    open_w.field_str("terminalId", tid)
+    open_w.field_str("command", launch_cmd)
+    host_json_write_str_array(mut open_w, "args", launch_args)
+    host_json_write_str_array(mut open_w, "envPairs", launch_env_pairs)
+    open_w.field_str("cwd", launch_cwd)
+    open_w.field_u64("cols", cols.to_u64())
+    open_w.field_u64("rows", rows.to_u64())
+    open_w.end_object()
+    let open_b = host_str_bytes(open_w.finish())
+    let open_cur = std.json.Cursor.new(open_b.view_of())
+    let open_doc = match host_json_parse_object(mut open_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+
+    let sub_res = match host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "open", open_doc, now_ms) {
+        .Some(r) => r,
+        .None => return .Err { message: "PTY subsystem unavailable", problem_code: .Some("no_terminal") },
+    }
+    let raw_events = match move sub_res {
+        .Ok { events, .. } => move events,
+        .Err { message, problem_code } => return .Err { message, problem_code },
+    }
+
+    if (try dterm_insert(db, DtermRecord {
+        terminal_id: tid.clone(),
+        scope: where.scope.clone(),
+        machine_id: where.machine_id.clone(),
+        kind: term_kind,
+        cwd: where.path.clone(),
+        cols: cols.to_i64(),
+        rows: rows.to_i64(),
+        started_at: now_ms,
+        open: true,
+        exit_code: .None,
+        ring_text: "",
+        ring_end: 0u64,
+        ssh_host_id: ssh_host_id_opt,
+        ssh_conn_gen: ssh_gen,
+    })) is .Err(err) {
+        // Reap spawned PTY on bookkeeping failure so zero process leaks occur!
+        let cb = host_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
+        let ccur = std.json.Cursor.new(cb.view_of())
+        if host_json_parse_object(mut ccur) is .Ok(cdoc) {
+            let _ = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", cdoc, now_ms)
+        }
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let _ = dterm_prune_ended(db, where.scope)
+    let out_events = dterm_ingest_subsystem_events(db, raw_events)
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+priv fn dterm_handle_list(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match dterm_resolve_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let polled_events = domain_terminal_poll(db, mut rt, now_ms)
+    let _ = dterm_prune_ended(db, where.scope)
+    let rows = dterm_list_for_scope(db, where.scope)
+    let w = std.json.Writer.with_capacity(64 + rows.len() * 144)
+    w.begin_object()
+    w.key("terminals")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        w.begin_object()
+        w.field_str("terminalId", r.terminal_id)
+        w.field_bool("open", r.open)
+        host_json_write_opt_i64(mut w, "code", r.exit_code)
+        w.field_i64("startedAt", r.started_at)
+        w.field_str("kind", r.kind)
+        w.field_str("machineId", r.machine_id)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move polled_events }
+}
+
+priv fn dterm_require_owned(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    doc: std.json.Cursor,
+) -> Result<DtermRecord, (str, str)> needs { SqliteFfi } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err(("invalid_args", "terminalId is required"))
+    }
+    let .Some(rec) = dterm_get(db, tid) else {
+        return .Err(("no_terminal", "That terminal is not this workspace's"))
+    }
+    if rec.scope != where.scope {
+        return .Err(("no_terminal", "That terminal is not this workspace's"))
+    }
+    .Ok(rec)
+}
+
+priv fn dterm_handle_attach(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let where = match dterm_resolve_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec0 = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    // Force-flush any coalesced output sitting in the 16ms buffer BEFORE returning replay!
+    let all_events: Vec<HostWireOutboundEvent> = []
+    let fb = host_str_bytes("{\"terminalId\":${std.json.encode<str>(rec0.terminal_id)}}")
+    let fcur = std.json.Cursor.new(fb.view_of())
+    if host_json_parse_object(mut fcur) is .Ok(fdoc) {
+        if host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "flush", fdoc, now_ms) is .Some(.Ok { events: raw_evs, .. }) {
+            let translated = dterm_ingest_subsystem_events(db, raw_evs)
+            for ev in move translated {
+                all_events.push(move ev)
+            }
+        }
+    }
+    // Also poll all live PTYs to settle exits/ring updates before returning replay!
+    let polled_events = domain_terminal_poll(db, mut rt, now_ms)
+    for ev in move polled_events {
+        all_events.push(move ev)
+    }
+    let rec = dterm_get(db, rec0.terminal_id) ?? rec0
+
+    let w = std.json.Writer.with_capacity(96 + rec.ring_text.len())
+    w.begin_object()
+    w.field_str("text", rec.ring_text)
+    w.field_u64("end", rec.ring_end)
+    w.field_bool("open", rec.open)
+    host_json_write_opt_i64(mut w, "code", rec.exit_code)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move all_events }
+}
+
+priv fn dterm_handle_input(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let where = match dterm_resolve_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let data = acp_json_opt_str(doc, "data") ?? ""
+    if data.len() > DOMAIN_TERMINAL_MAX_INPUT_BYTES {
+        return .Err { message: "terminal input is too large", problem_code: .Some("invalid_args") }
+    }
+    if !rec.open || dterm_ssh_gen_stale(db, rec) {
+        return .Ok { result_json: "{\"ok\":false}", events: [] }
+    }
+    if data.is_empty() {
+        return .Ok { result_json: "{\"ok\":true}", events: [] }
+    }
+
+    let ww = std.json.Writer.with_capacity(96 + data.len())
+    ww.begin_object()
+    ww.field_str("terminalId", rec.terminal_id)
+    ww.field_str("data", data)
+    ww.end_object()
+    let wb = host_str_bytes(ww.finish())
+    let wcur = std.json.Cursor.new(wb.view_of())
+    let wdoc = match host_json_parse_object(mut wcur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+    let sub_res = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "write", wdoc, now_ms)
+    match move sub_res {
+        .Some(.Ok { events, .. }) => {
+            let out_events = dterm_ingest_subsystem_events(db, events)
+            .Ok { result_json: "{\"ok\":true}", events: move out_events }
+        },
+        .Some(.Err { problem_code: .Some("not_found"), .. }) => {
+            // Terminal exited concurrently
+            let _ = dterm_mark_exited(db, rec.terminal_id, rec.exit_code)
+            .Ok { result_json: "{\"ok\":false}", events: [] }
+        },
+        .Some(.Err { message, problem_code }) => .Err { message, problem_code },
+        .None => .Err { message: "PTY subsystem unavailable", problem_code: .Some("no_terminal") },
+    }
+}
+
+priv fn dterm_handle_resize(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let where = match dterm_resolve_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let cols = match dterm_parse_dim(doc, "cols", .None, DOMAIN_TERMINAL_MIN_CELLS, DOMAIN_TERMINAL_MAX_CELLS) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let rows = match dterm_parse_dim(doc, "rows", .None, DOMAIN_TERMINAL_MIN_CELLS, DOMAIN_TERMINAL_MAX_CELLS) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    if !rec.open || dterm_ssh_gen_stale(db, rec) {
+        return .Ok { result_json: "{\"ok\":false}", events: [] }
+    }
+    if cols.to_i64() == rec.cols && rows.to_i64() == rec.rows {
+        return .Ok { result_json: "{\"ok\":true}", events: [] }
+    }
+
+    let rw = std.json.Writer.with_capacity(96)
+    rw.begin_object()
+    rw.field_str("terminalId", rec.terminal_id)
+    rw.field_u64("cols", cols.to_u64())
+    rw.field_u64("rows", rows.to_u64())
+    rw.end_object()
+    let rb = host_str_bytes(rw.finish())
+    let rcur = std.json.Cursor.new(rb.view_of())
+    let rdoc = match host_json_parse_object(mut rcur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+    let sub_res = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "resize", rdoc, now_ms)
+    match move sub_res {
+        .Some(.Ok { events: raw_evs, .. }) => {
+            let _ = dterm_update_size(db, rec.terminal_id, cols.to_i64(), rows.to_i64())
+            let out_events = dterm_ingest_subsystem_events(db, raw_evs)
+            .Ok { result_json: "{\"ok\":true}", events: move out_events }
+        },
+        .Some(.Err { problem_code: .Some("not_found"), .. }) => .Ok { result_json: "{\"ok\":false}", events: [] },
+        .Some(.Err { message, problem_code }) => .Err { message, problem_code },
+        .None => .Err { message: "PTY subsystem unavailable", problem_code: .Some("no_terminal") },
+    }
+}
+
+priv fn dterm_handle_close(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let where = match dterm_resolve_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+
+    let cw = std.json.Writer.with_capacity(96)
+    cw.begin_object()
+    cw.field_str("terminalId", rec.terminal_id)
+    cw.end_object()
+    let cb = host_str_bytes(cw.finish())
+    let ccur = std.json.Cursor.new(cb.view_of())
+    let cdoc = match host_json_parse_object(mut ccur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let closed = false
+    if host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", cdoc, now_ms) is .Some(.Ok { events, .. }) {
+        out_events = dterm_ingest_subsystem_events(db, events)
+        closed = true
+    } else {
+        closed = rec.open
+    }
+    let _ = dterm_delete(db, rec.terminal_id)
+    let result_json = if closed { "{\"closed\":true}" } else { "{\"closed\":false}" }
+    .Ok { result_json, events: move out_events }
+}
+
+// ============================================================================
+// Standard Domain Dispatch & Dynamic State Projection (`taskWorkspace.terminals.*`)
+// ============================================================================
+
+/// Dispatches all 6 `D16 Terminal` canonical ops (`taskWorkspace.terminal*`),
+/// gated on platform PTY availability.
+pub fn domain_terminal_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let _ = caller
+    if !domain_terminal_platform_supported() {
+        return .None
+    }
+    if target != "taskWorkspace" {
+        return .None
+    }
+    let is_ours = action == "terminalOpen"
+        || action == "terminalList"
+        || action == "terminalAttach"
+        || action == "terminalInput"
+        || action == "terminalResize"
+        || action == "terminalClose"
+    if !is_ours {
+        return .None
+    }
+    let args_b = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
+    let args_cur = std.json.Cursor.new(args_b.view_of())
+    let doc = match host_json_parse_object(mut args_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+    }
+    if action == "terminalOpen" {
+        return .Some(dterm_handle_open(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalList" {
+        return .Some(dterm_handle_list(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalAttach" {
+        return .Some(dterm_handle_attach(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalInput" {
+        return .Some(dterm_handle_input(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalResize" {
+        return .Some(dterm_handle_resize(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalClose" {
+        return .Some(dterm_handle_close(db, mut rt, doc, now_ms))
+    }
+    .None
+}
+
+/// Projects `taskWorkspace.terminals.<terminalId>` -> `{ status: { open: bool, code: number | null } }`
+/// matching `DYNAMIC_STATE_TARGET_SECTIONS["taskWorkspace.terminals.*"]` in `@yuki/client-contracts`.
+pub fn domain_terminal_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    let _ = rt
+    let _ = compact
+    let _ = now_ms
+    if !host_starts_with(target, DOMAIN_TERMINAL_TARGET_PREFIX) {
+        return .None
+    }
+    let tid = host_str_slice(target, DOMAIN_TERMINAL_TARGET_PREFIX.len(), target.len())
+    if tid.is_empty() || host_str_find_byte(tid, '.', 0u64).is_some() {
+        return .None
+    }
+    let .Some(rec) = dterm_get(db, tid) else {
+        return .None
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_bool("open", rec.open)
+    host_json_write_opt_i64(mut w, "code", rec.exit_code)
+    w.end_object()
+    let pairs: Vec<(str, str)> = [("status", w.finish())]
+    .Some(WireTargetSnapshot.from_pairs(pairs))
+}
+
+// ============================================================================
+// Comprehensive Real-PTY & 64 KiB Ring Buffer Unit Tests (ZERO `~/.yuki`!)
+// ============================================================================
+

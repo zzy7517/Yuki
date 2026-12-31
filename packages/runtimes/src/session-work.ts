@@ -1,10 +1,10 @@
-import type { Event, RawEvent, Session } from "@botiverse/oar";
+import type { RawEvent, SessionEvent } from "./contracts";
 
 export const SESSION_WORK_ACTIVITY_WINDOW_MS = 60_000;
 export const SESSION_WORK_MAX_DESCRIPTION_CHARS = 4096;
 
 export type SessionWorkTaskEvent = Extract<
-  Event,
+  SessionEvent,
   { kind: "task_started" | "task_updated" }
 >;
 
@@ -44,7 +44,7 @@ export class SessionWork {
   // completion on the parent. Keep the explicit link across those cycles.
   readonly #threads = new Map<
     string,
-    Extract<Event, { kind: "task_started" }>
+    Extract<SessionEvent, { kind: "task_started" }>
   >();
   readonly #ambient = new Set<string>();
 
@@ -71,7 +71,7 @@ export class SessionWork {
     return [...this.#active.values()].filter((event) => event.seq < firstSeq);
   }
 
-  see(event: Event): Event {
+  see<T extends SessionEvent>(event: T): T {
     // Holding Antigravity/Vibe spawns in `#active` would pin `hasTasks` / `busy()` forever,
     // leaking idle CLI processes and blocking draining SessionBroker generations.
     if (!tracksSessionWorkRuntime(this.runtime)) {
@@ -84,14 +84,24 @@ export class SessionWork {
     ) {
       return event;
     }
+    let current: Extract<
+      SessionEvent,
+      { kind: "task_started" | "task_updated" | "task_ended" }
+    > = event;
+    let output: T = event;
     const parent =
-      (event.kind === "task_updated" || event.kind === "task_ended") &&
-      event.agentPath.length === 0
-        ? this.#threads.get(event.sessionId)
+      (current.kind === "task_updated" || current.kind === "task_ended") &&
+      current.agentPath.length === 0
+        ? this.#threads.get(current.sessionId)
         : undefined;
-    const start = parent?.taskId === event.taskId ? parent : undefined;
+    const start = parent?.taskId === current.taskId ? parent : undefined;
     if (start !== undefined) {
-      event = {
+      current = {
+        ...current,
+        sessionId: start.sessionId,
+        agentPath: start.agentPath,
+      };
+      output = {
         ...event,
         sessionId: start.sessionId,
         agentPath: start.agentPath,
@@ -101,52 +111,61 @@ export class SessionWork {
     // predates a native resume. Other runtimes can reuse ids on different paths.
     const key =
       this.runtime === "codex"
-        ? event.taskId
-        : JSON.stringify([event.sessionId, ...event.agentPath, event.taskId]);
-    if (event.kind === "task_started") {
-      if (event.ambient === true) {
+        ? current.taskId
+        : JSON.stringify([
+            current.sessionId,
+            ...current.agentPath,
+            current.taskId,
+          ]);
+    if (current.kind === "task_started") {
+      if (current.ambient === true) {
         this.#active.delete(key);
         this.#ambient.add(key);
       } else {
         this.#ambient.delete(key);
         const kept =
-          event.description !== undefined && event.description !== ""
+          current.description !== undefined && current.description !== ""
             ? {
-                ...event,
-                description: event.description.slice(
+                ...current,
+                description: current.description.slice(
                   0,
                   SESSION_WORK_MAX_DESCRIPTION_CHARS,
                 ),
               }
-            : event;
+            : current;
         this.#active.set(key, kept);
         if (kept.childSessionId !== undefined && kept.childSessionId !== "") {
           this.#threads.set(kept.childSessionId, kept);
         }
       }
     } else if (
-      event.kind === "task_ended" ||
-      event.status === "stopped" ||
-      event.status === "completed" ||
-      event.status === "failed"
+      current.kind === "task_ended" ||
+      current.status === "stopped" ||
+      current.status === "completed" ||
+      current.status === "failed"
     ) {
       this.#active.delete(key);
       this.#ambient.delete(key);
     } else if (
       !this.#ambient.has(key) &&
-      (event.status !== undefined || event.background === true) &&
+      (current.status !== undefined || current.background === true) &&
       !this.#active.has(key)
     ) {
-      this.#active.set(key, start ?? event);
+      this.#active.set(key, start ?? current);
     }
-    return event;
+    return output;
   }
 
   get hasTasks(): boolean {
     return this.#active.size > 0;
   }
 
-  busy(session: Pick<Session, "status">, now = Date.now()): boolean {
+  busy(
+    session: {
+      readonly status: () => { readonly value: SessionWorkStatusSnapshot };
+    },
+    now = Date.now(),
+  ): boolean {
     if (this.hasTasks) {
       return true;
     }

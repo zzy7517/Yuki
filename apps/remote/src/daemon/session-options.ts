@@ -1,13 +1,15 @@
-import {
-  UnsupportedOptionError,
-  type Session,
-  type SessionOptions,
-} from "@botiverse/oar";
-
 import { isRecord } from "@yuki/json";
-import { bridgeLocalMcpServers } from "@yuki/mcp-bridge";
-import { isLeaderLaunch } from "@yuki/runtimes";
+import { bridgeLocalMcpServers, relayLocalTools } from "@yuki/mcp-bridge";
+import {
+  ExternalRuntimeSessionError,
+  isLeaderLaunch,
+  leaderOptions,
+  UnsupportedOptionError,
+  type SessionOptions,
+} from "@yuki/runtimes";
 import { isBundledBuild, selfPath } from "../self";
+import { openDaemonCli } from "./cli-session";
+import type { DaemonSession } from "./daemon-state";
 import { badRequest } from "./errors";
 import { hostMcpServers } from "./mcp-bridges";
 import { machineOptions, selectMcpServers } from "./permissions";
@@ -36,11 +38,11 @@ async function prepareMcp(
 ): Promise<LocalMcp> {
   const {
     runtimeId,
-    options: given = { cwd: process.cwd() },
+    options: requested = { cwd: process.cwd() },
     mcp = [],
   } = params;
   if (
-    !isRecord(given) ||
+    !isRecord(requested) ||
     !Array.isArray(mcp) ||
     !mcp.every(
       (bridge) =>
@@ -50,6 +52,18 @@ async function prepareMcp(
     )
   ) {
     throw badRequest("Invalid session options or MCP bridges");
+  }
+  let given = requested;
+  if (params.blood?.restricted === true) {
+    // Check installed capabilities before selecting MCP servers or preparing the profile.
+    const policy = leaderOptions(runtimeId, refused, false);
+    given = {
+      ...requested,
+      ...policy,
+      ...(policy.env === undefined
+        ? {}
+        : { env: { ...requested.env, ...policy.env } }),
+    };
   }
   const bridged = hostMcpServers(
     mcp,
@@ -108,7 +122,7 @@ async function prepareMcp(
 }
 
 export interface Opened {
-  session: Session;
+  session: DaemonSession;
   rust: PreparedEnvironment["rust"];
 }
 
@@ -125,6 +139,21 @@ async function launch(
       rust: env.rust,
     };
   } catch (error) {
+    if (
+      error instanceof ExternalRuntimeSessionError &&
+      installation.via === "executable" &&
+      (runtime.id === "claude" ||
+        (runtime.id === "codex" && isLeaderLaunch(env.options)))
+    ) {
+      return {
+        session: await openDaemonCli(
+          runtime.id,
+          installation.command,
+          env.options,
+        ),
+        rust: env.rust,
+      };
+    }
     if (
       !env.canRetry ||
       !(error instanceof UnsupportedOptionError) ||
@@ -153,6 +182,8 @@ async function launch(
 }
 
 export interface SessionPlan {
+  rebindTaskMcp?: (endpoint: string) => void;
+  capabilities: Capabilities;
   profile: PreparedEnvironment["profile"];
   closeLocalMcp: (() => Promise<void>) | undefined;
   open: () => Promise<Opened>;
@@ -160,18 +191,58 @@ export interface SessionPlan {
 
 export async function prepareSession(
   input: SessionPreparation,
+  taskSocket?: string,
 ): Promise<SessionPlan> {
   const capabilities = runtimeCapabilities(input);
-  const { options, closeLocalMcp } = await prepareMcp(input, capabilities);
+  if (
+    taskSocket !== undefined &&
+    (input.instance.options.build !== "host" ||
+      input.params.mcp !== undefined ||
+      !capabilities.supportsStdio ||
+      capabilities.refused.mcpServers !== undefined)
+  ) {
+    throw badRequest("This session cannot use local task tools over stdio");
+  }
+  const relay =
+    taskSocket === undefined ? undefined : await relayLocalTools(taskSocket);
+  let local: LocalMcp | undefined = undefined;
+  const close = async (): Promise<void> => {
+    await Promise.allSettled([relay?.close(), local?.closeLocalMcp?.()]);
+  };
   try {
+    local = await prepareMcp(
+      relay === undefined
+        ? input
+        : {
+            ...input,
+            params: {
+              ...input.params,
+              mcp: [{ name: "yuki", bridgeId: input.params.hostId }],
+            },
+            instance: {
+              ...input.instance,
+              options: {
+                ...input.instance.options,
+                mcpShim: {
+                  command: process.execPath,
+                  args: (): string[] => relay.args,
+                },
+              },
+            },
+          },
+      capabilities,
+    );
+    const { options } = local;
     const env = await prepareEnvironment(input, capabilities.refused, options);
     return {
+      capabilities,
       profile: env.profile,
-      closeLocalMcp,
+      closeLocalMcp: relay === undefined ? local.closeLocalMcp : close,
+      ...(relay === undefined ? {} : { rebindTaskMcp: relay.rebind }),
       open: launch.bind(null, input, capabilities, env, options),
     };
   } catch (error) {
-    await closeLocalMcp?.().catch(() => {});
+    await close();
     throw error;
   }
 }

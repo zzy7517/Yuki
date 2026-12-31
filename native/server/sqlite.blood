@@ -1,0 +1,506 @@
+namespace yuki_server
+
+/// SQLite open flags (standard SQLite 3 ABI constants).
+pub const SQLITE_OPEN_READWRITE: i32 = 2
+pub const SQLITE_OPEN_CREATE: i32 = 4
+pub const SQLITE_OPEN_FULLMUTEX: i32 = 65536
+
+/// SQLite step/result codes.
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+/// Shim-specific negative error codes returned by `c/sqlite_shim.c`.
+pub const SQLITE_ERR_TRAILING_SQL: i32 = -5
+pub const SQLITE_ERR_EMPTY_SQL: i32 = -6
+pub const SQLITE_ERR_NULL_COLUMN: i32 = -7
+
+shareable extern service SqliteFfi {
+    fn init() -> i32 = "yuki_sqlite_init"
+    fn version(mut out: [u8]) -> i32 = "yuki_sqlite_version"
+    fn libversion_number() -> i32 = "yuki_sqlite_libversion_number"
+    fn open(path: [u8], flags: i32, @ptr mut out_db: [u64]) -> i32 = "yuki_sqlite_open"
+    fn open_readonly(path: [u8], live_wal_reader: i32, @ptr mut out_db: [u64]) -> i32 = "yuki_sqlite_open_readonly"
+    fn close(db: u64) -> i32 = "yuki_sqlite_close"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "yuki_sqlite_busy_timeout"
+    fn exec(db: u64, sql: [u8], mut err_buf: [u8], @ptr mut err_len: [u32]) -> i32 = "yuki_sqlite_exec"
+    fn prepare(db: u64, sql: [u8], @ptr mut out_stmt: [u64]) -> i32 = "yuki_sqlite_prepare"
+    fn bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "yuki_sqlite_bind_int64"
+    fn bind_text(stmt: u64, idx: i32, val: [u8]) -> i32 = "yuki_sqlite_bind_text"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "yuki_sqlite_bind_null"
+    fn step(stmt: u64) -> i32 = "yuki_sqlite_step"
+    fn reset(stmt: u64) -> i32 = "yuki_sqlite_reset"
+    fn clear_bindings(stmt: u64) -> i32 = "yuki_sqlite_clear_bindings"
+    fn finalize(stmt: u64) -> i32 = "yuki_sqlite_finalize"
+    fn column_is_null(stmt: u64, col: i32) -> i32 = "yuki_sqlite_column_is_null"
+    fn column_int64(stmt: u64, col: i32) -> i64 = "yuki_sqlite_column_int64"
+    fn column_bytes(stmt: u64, col: i32) -> i32 = "yuki_sqlite_column_bytes"
+    fn column_text(stmt: u64, col: i32, mut out: [u8]) -> i32 = "yuki_sqlite_column_text"
+    fn errmsg(db: u64, mut out: [u8]) -> i32 = "yuki_sqlite_errmsg"
+}
+
+/// Owned SQLite database handle. Linear so every opened handle must be explicitly closed.
+pub linear struct SqliteDb {
+    priv raw: u64
+}
+
+/// Owned prepared statement handle. Linear so every statement must be finalized before closing the DB.
+pub linear struct SqliteStmt {
+    priv raw: u64
+    priv db_raw: u64
+}
+
+/// Step outcome for a prepared SQLite statement.
+@derive(Copy)
+pub enum StepResult {
+    Row
+    Done
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn read_errmsg_raw(db_raw: u64) -> str needs { SqliteFfi } {
+    let buf = std.bytes.Bytes.new()
+    buf.resize(512, 0)
+    let n = SqliteFfi.errmsg(db_raw, mut buf.slice_mut(0, 512))
+    if n <= 0 {
+        return "unknown sqlite error"
+    }
+    let len = if n.to_u64() > 512 { 512 } else { n.to_u64() }
+    buf.truncate(len)
+    buf.into_str_lossy()
+}
+
+/// Returns the loaded system SQLite library version string (e.g. "3.34.1").
+pub fn sqlite_version() -> str needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(128, 0)
+    let n = SqliteFfi.version(mut buf.slice_mut(0, 128))
+    if n < 0 {
+        fail ServerError.Sqlite { code: n, detail: "sqlite3_libversion failed" }
+    }
+    let len = if n.to_u64() > 128 { 128 } else { n.to_u64() }
+    buf.truncate(len)
+    buf.into_str_lossy()
+}
+
+/// Returns the loaded SQLite library numeric version (`sqlite3_libversion_number`, e.g. 3050002 for 3.50.2).
+pub fn sqlite_version_number() -> i32 needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
+    }
+    let num = SqliteFfi.libversion_number()
+    if num < 0 {
+        fail ServerError.Sqlite { code: num, detail: "sqlite3_libversion_number failed" }
+    }
+    num
+}
+
+/// Opens a SQLite database at `path` and configures Yuki server defaults:
+/// `WAL` journal mode, `busy_timeout`, `foreign_keys = ON`, `synchronous = NORMAL`.
+pub fn SqliteDb.open(path: str, busy_timeout_ms: i32) -> SqliteDb needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
+    }
+    let pbytes = str_to_bytes(path)
+    let out_db: Vec<u64> = [0]
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    if rc != SQLITE_OK || out_db[0] == 0 {
+        fail ServerError.Sqlite { code: rc, detail: "sqlite3_open_v2 failed for $path" }
+    }
+    let db = SqliteDb { raw: out_db[0] }
+    let timeout_rc = SqliteFfi.busy_timeout(db.raw, busy_timeout_ms)
+    if timeout_rc != SQLITE_OK {
+        let msg = read_errmsg_raw(db.raw)
+        SqliteDb.close_quiet(move db)
+        fail ServerError.Sqlite { code: timeout_rc, detail: "busy_timeout failed: $msg" }
+    }
+    try {
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?
+    } catch {
+        err => {
+            SqliteDb.close_quiet(move db)
+            fail err
+        },
+    }
+    db
+}
+
+/// Opens an existing SQLite database for live readers such as `memory-serve` and `tasks-serve`.
+/// SQLite may create WAL sidecars for coordination. The shim blocks SQL writes and disables
+/// checkpointing on close so the reader cannot write committed WAL frames back to the database.
+pub fn SqliteDb.open_readonly(path: str, busy_timeout_ms: i32) -> SqliteDb needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 via dlopen" }
+    }
+    let pbytes = str_to_bytes(path)
+    let out_db: Vec<u64> = [0]
+    let rc = SqliteFfi.open_readonly(pbytes.view_of(), 1, mut out_db.slice_mut(0, 1))
+    if rc != SQLITE_OK || out_db[0] == 0 {
+        fail ServerError.Sqlite { code: rc, detail: "yuki_sqlite_open_readonly failed for $path" }
+    }
+    let db = SqliteDb { raw: out_db[0] }
+    let timeout_rc = SqliteFfi.busy_timeout(db.raw, busy_timeout_ms)
+    if timeout_rc != SQLITE_OK {
+        let msg = read_errmsg_raw(db.raw)
+        SqliteDb.close_quiet(move db)
+        fail ServerError.Sqlite { code: timeout_rc, detail: "busy_timeout failed: $msg" }
+    }
+    db
+}
+
+/// Closes the SQLite connection via `sqlite3_close_v2` (deallocating immediately when all
+/// statements are finalized, or deferring cleanup until outstanding statements finalize).
+/// Fails only if `sqlite3_close_v2` returns a non-`SQLITE_OK` error code.
+pub fn SqliteDb.close(move db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    let SqliteDb { raw } = move db
+    let rc = SqliteFfi.close(raw)
+    if rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: rc, detail: "sqlite3_close_v2 returned $rc" }
+    }
+}
+
+/// Closes the SQLite connection, ignoring close errors (for `defer`/`errdefer` cleanup).
+pub fn SqliteDb.close_quiet(move db: SqliteDb) needs { SqliteFfi } {
+    let SqliteDb { raw } = move db
+    let _ = SqliteFfi.close(raw)
+}
+
+/// Executes one or more semicolon-separated SQL statements.
+pub fn SqliteDb.exec(db: SqliteDb, sql: str) needs { SqliteFfi } fails { ServerError } {
+    let sbytes = str_to_bytes(sql)
+    let err_buf = std.bytes.Bytes.new()
+    err_buf.resize(512, 0)
+    let err_len: Vec<u32> = [0]
+    let rc = SqliteFfi.exec(db.raw, sbytes.view_of(), mut err_buf.slice_mut(0, 512), mut err_len.slice_mut(0, 1))
+    if rc != SQLITE_OK {
+        let len = if err_len[0].to_u64() > 512 { 512 } else { err_len[0].to_u64() }
+        let detail = if len > 0 {
+            err_buf.truncate(len)
+            err_buf.into_str_lossy()
+        } else {
+            read_errmsg_raw(db.raw)
+        }
+        fail ServerError.Sqlite { code: rc, detail }
+    }
+}
+
+/// Prepares a single parameterized SQL statement. Rejects empty/whitespace SQL and trailing
+/// multi-statement SQL (`pzTail`).
+pub fn SqliteDb.prepare(db: SqliteDb, sql: str) -> SqliteStmt needs { SqliteFfi } fails { ServerError } {
+    let sbytes = str_to_bytes(sql)
+    let out_stmt: Vec<u64> = [0]
+    let rc = SqliteFfi.prepare(db.raw, sbytes.view_of(), mut out_stmt.slice_mut(0, 1))
+    if rc == SQLITE_ERR_EMPTY_SQL {
+        fail ServerError.Sqlite { code: rc, detail: "prepare rejected empty or whitespace-only SQL" }
+    }
+    if rc == SQLITE_ERR_TRAILING_SQL {
+        fail ServerError.Sqlite { code: rc, detail: "prepare rejected trailing multi-statement SQL" }
+    }
+    if rc != SQLITE_OK || out_stmt[0] == 0 {
+        let msg = read_errmsg_raw(db.raw)
+        fail ServerError.Sqlite { code: rc, detail: "prepare failed: $msg" }
+    }
+    SqliteStmt { raw: out_stmt[0], db_raw: db.raw }
+}
+
+/// Begins an IMMEDIATE transaction, runs `body`, commits on success, or rolls back on failure.
+pub fn SqliteDb.with_transaction<T>(
+    db: SqliteDb,
+    body: () -> T fails E,
+) -> T needs { SqliteFfi } fails { ServerError, E } {
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer {
+        db.exec("ROLLBACK") ?? ()
+    }
+    let res = body()?
+    db.exec("COMMIT")?
+    res
+}
+
+/// Queries a single scalar `i64` from the first column of the first row.
+pub fn SqliteDb.query_i64(db: SqliteDb, sql: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(sql)?
+    let res = try {
+        match stmt.step()? {
+            .Row => stmt.column_i64(0),
+            .Done => fail ServerError.Sqlite { code: SQLITE_DONE, detail: "query_i64 returned no rows" },
+        }
+    } catch {
+        err => {
+            SqliteStmt.finalize_quiet(move stmt)
+            fail err
+        },
+    }
+    stmt.finalize()?
+    res
+}
+
+/// Queries a single scalar `str` from the first column of the first row.
+pub fn SqliteDb.query_text(db: SqliteDb, sql: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(sql)?
+    let res = try {
+        match stmt.step()? {
+            .Row => stmt.column_text(0)?,
+            .Done => fail ServerError.Sqlite { code: SQLITE_DONE, detail: "query_text returned no rows" },
+        }
+    } catch {
+        err => {
+            SqliteStmt.finalize_quiet(move stmt)
+            fail err
+        },
+    }
+    stmt.finalize()?
+    res
+}
+
+pub fn SqliteStmt.bind_i64(stmt: SqliteStmt, idx: i32, val: i64) needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.bind_int64(stmt.raw, idx, val)
+    if rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: rc, detail: read_errmsg_raw(stmt.db_raw) }
+    }
+}
+
+pub fn SqliteStmt.bind_text(stmt: SqliteStmt, idx: i32, val: str) needs { SqliteFfi } fails { ServerError } {
+    let bytes = str_to_bytes(val)
+    let rc = SqliteFfi.bind_text(stmt.raw, idx, bytes.view_of())
+    if rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: rc, detail: read_errmsg_raw(stmt.db_raw) }
+    }
+}
+
+pub fn SqliteStmt.bind_null(stmt: SqliteStmt, idx: i32) needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.bind_null(stmt.raw, idx)
+    if rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: rc, detail: read_errmsg_raw(stmt.db_raw) }
+    }
+}
+
+pub fn SqliteStmt.step(stmt: SqliteStmt) -> StepResult needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.step(stmt.raw)
+    if rc == SQLITE_ROW {
+        .Row
+    } else if rc == SQLITE_DONE {
+        .Done
+    } else {
+        fail ServerError.Sqlite { code: rc, detail: read_errmsg_raw(stmt.db_raw) }
+    }
+}
+
+pub fn SqliteStmt.reset(stmt: SqliteStmt) needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.reset(stmt.raw)
+    if rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: rc, detail: read_errmsg_raw(stmt.db_raw) }
+    }
+    let crc = SqliteFfi.clear_bindings(stmt.raw)
+    if crc != SQLITE_OK {
+        fail ServerError.Sqlite { code: crc, detail: read_errmsg_raw(stmt.db_raw) }
+    }
+}
+
+pub fn SqliteStmt.column_is_null(stmt: SqliteStmt, col: i32) -> bool needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.column_is_null(stmt.raw, col)
+    if rc < 0 {
+        fail ServerError.Sqlite { code: rc, detail: "sqlite3_column_type failed" }
+    }
+    rc == 1
+}
+
+pub fn SqliteStmt.column_i64(stmt: SqliteStmt, col: i32) -> i64 needs { SqliteFfi } {
+    SqliteFfi.column_int64(stmt.raw, col)
+}
+
+pub fn SqliteStmt.column_i64_opt(stmt: SqliteStmt, col: i32) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    if stmt.column_is_null(col)? {
+        .None
+    } else {
+        .Some(SqliteFfi.column_int64(stmt.raw, col))
+    }
+}
+
+pub fn SqliteStmt.column_text_opt(stmt: SqliteStmt, col: i32) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    if stmt.column_is_null(col)? {
+        return .None
+    }
+    let needed = SqliteFfi.column_bytes(stmt.raw, col)
+    if needed < 0 {
+        fail ServerError.Sqlite { code: needed, detail: "sqlite3_column_bytes failed" }
+    }
+    if needed == 0 {
+        return .Some("")
+    }
+    let cap = needed.to_u64()
+    let buf = std.bytes.Bytes.new()
+    buf.resize(cap, 0)
+    let got = SqliteFfi.column_text(stmt.raw, col, mut buf.slice_mut(0, cap))
+    if got < 0 {
+        fail ServerError.Sqlite { code: got, detail: "sqlite3_column_text failed" }
+    }
+    let len = if got.to_u64() > cap { cap } else { got.to_u64() }
+    buf.truncate(len)
+    let text = try {
+        buf.into_str()?
+    } catch {
+        std.Malformed { at } => fail ServerError.Sqlite { code: -8, detail: "invalid UTF-8 in SQLite text column at byte $at" },
+    }
+    .Some(text)
+}
+
+pub fn SqliteStmt.column_text(stmt: SqliteStmt, col: i32) -> str needs { SqliteFfi } fails { ServerError } {
+    match stmt.column_text_opt(col)? {
+        .Some(text) => text,
+        .None => fail ServerError.Sqlite { code: SQLITE_ERR_NULL_COLUMN, detail: "unexpected NULL in text column $col" },
+    }
+}
+
+pub fn SqliteStmt.finalize(move stmt: SqliteStmt) needs { SqliteFfi } fails { ServerError } {
+    let SqliteStmt { raw, db_raw: _ } = move stmt
+    let rc = SqliteFfi.finalize(raw)
+    if rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: rc, detail: "sqlite3_finalize returned $rc" }
+    }
+}
+
+pub fn SqliteStmt.finalize_quiet(move stmt: SqliteStmt) needs { SqliteFfi } {
+    let SqliteStmt { raw, db_raw: _ } = move stmt
+    let _ = SqliteFfi.finalize(raw)
+}
+
+test "sqlite open_readonly preserves the process's existing exclusive lock" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sqlock")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "host.lock")
+        let lock = host_acquire_exclusive_lock(path)?
+        defer lock.release()
+        let probe = SqliteDb.open_readonly(path, 0)?
+        probe.close_quiet()
+
+        // Only another process can detect lost POSIX locks. SQLite also tracks locks in memory.
+        let cmd = std.sys.command("node")
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, "const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]); try { db.exec('BEGIN EXCLUSIVE'); console.log('acquired') } catch (e) { if (e.errcode !== 5) throw e; console.log('busy') } finally { db.close() }")
+        std.sys.arg(mut cmd, path)
+        let result = std.sys.Process.run(cmd)?
+        assert result.stdout.trim() == "busy"
+    }
+}
+
+test "sqlite open_readonly handles clean WAL (zero sidecars + special URI chars), active WAL visibility, and C authorizer write denial" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sqro")?
+        defer tmp.close_quiet()
+
+        // 1. Clean-closed WAL DB in path with %, ?, #, and spaces:
+        //    offline read-only open (live_wal_reader=0) MUST succeed via RFC-3986 URI
+        //    with ZERO -shm/-wal sidecars created, and C authorizer MUST deny writes.
+        let special_dir = std.path.join(tmp.path(), "dir %20 ?q #frag space")
+        std.sys.Fs.create_dir(special_dir)?
+        let clean_path = std.path.join(special_dir, "clean #1?%25.sqlite")
+        {
+            let rw = SqliteDb.open(clean_path, 5000)?
+            defer rw.close_quiet()
+            rw.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL); INSERT INTO items (val) VALUES ('clean-wal');")?
+        }
+
+        let wal_path = "$clean_path-wal"
+        let shm_path = "$clean_path-shm"
+        assert !std.sys.Fs.exists(wal_path)?
+        assert !std.sys.Fs.exists(shm_path)?
+
+        {
+            let pbytes = str_to_bytes(clean_path)
+            let out_ro: Vec<u64> = [0]
+            let ro_rc = SqliteFfi.open_readonly(pbytes.view_of(), 0, mut out_ro.slice_mut(0, 1))
+            assert ro_rc == SQLITE_OK && out_ro[0] != 0
+            let ro_clean = SqliteDb { raw: out_ro[0] }
+            defer ro_clean.close_quiet()
+            assert ro_clean.query_text("SELECT val FROM items WHERE id = 1;")? == "clean-wal"
+            assert ro_clean.query_i64("PRAGMA query_only;")? == 1
+            assert ro_clean.query_text("PRAGMA quick_check;")? == "ok"
+            // Branch A opens clean-closed WAL with `immutable=1`, which disables WAL pager
+            // (`PRAGMA journal_mode` reports "delete" while on-disk bytes 18..19 stay 0x02 0x02).
+            assert ro_clean.query_text("PRAGMA journal_mode;")? == "delete"
+
+            // C authorizer MUST deny writes, DDL, ATTACH, VACUUM, and mutating PRAGMAs!
+            let denied_sqls: Vec<str> = [
+                "INSERT INTO items (val) VALUES ('bad');",
+                "UPDATE items SET val = 'bad' WHERE id = 1;",
+                "DELETE FROM items WHERE id = 1;",
+                "CREATE TABLE evil (id INTEGER);",
+                "ALTER TABLE items ADD COLUMN extra TEXT;",
+                "DROP TABLE items;",
+                "VACUUM;",
+                "PRAGMA query_only = OFF;",
+                "PRAGMA journal_mode = DELETE;",
+                "PRAGMA user_version = 42;",
+            ]
+            for i in 0..denied_sqls.len() {
+                let blocked = try {
+                    ro_clean.exec(denied_sqls[i])?
+                    false
+                } catch {
+                    ServerError.Sqlite { .. } => true,
+                    _ => ?,
+                }
+                assert blocked
+            }
+        }
+        assert !std.sys.Fs.exists(wal_path)?
+        assert !std.sys.Fs.exists(shm_path)?
+
+        // 2. Active WAL DB with uncheckpointed rows MUST be visible to BOTH live (1) and offline (0)
+        //    read-only opens (proving Branch B avoids immutable=1 whenever -wal/-shm are active).
+        let live_path = std.path.join(tmp.path(), "live-wal.sqlite")
+        let writer = SqliteDb.open(live_path, 5000)?
+        defer writer.close_quiet()
+        writer.exec("PRAGMA wal_autocheckpoint = 0; CREATE TABLE log (id INTEGER PRIMARY KEY, body TEXT NOT NULL); INSERT INTO log (body) VALUES ('uncheckpointed-wal-row');")?
+
+        {
+            let live_ro = SqliteDb.open_readonly(live_path, 5000)?
+            defer live_ro.close_quiet()
+            assert live_ro.query_text("SELECT body FROM log WHERE id = 1;")? == "uncheckpointed-wal-row"
+            // Branch B MUST NOT use immutable=1, so WAL pager remains active!
+            assert live_ro.query_text("PRAGMA journal_mode;")? == "wal"
+            let live_write_blocked = try {
+                live_ro.exec("INSERT INTO log (body) VALUES ('mutated');")?
+                false
+            } catch {
+                ServerError.Sqlite { code, .. } => code == 23 || code == 8,
+                _ => ?,
+            }
+            assert live_write_blocked
+            let live_pragma_off_blocked = try {
+                live_ro.exec("PRAGMA query_only = OFF;")?
+                false
+            } catch {
+                ServerError.Sqlite { code, .. } => code == 23,
+                _ => ?,
+            }
+            assert live_pragma_off_blocked
+        }
+
+        // Offline open (live_wal_reader=0) on the SAME active WAL DB MUST detect -wal/-shm and see the row!
+        {
+            let lpbytes = str_to_bytes(live_path)
+            let out_off: Vec<u64> = [0]
+            let off_rc = SqliteFfi.open_readonly(lpbytes.view_of(), 0, mut out_off.slice_mut(0, 1))
+            assert off_rc == SQLITE_OK && out_off[0] != 0
+            let off_ro = SqliteDb { raw: out_off[0] }
+            defer off_ro.close_quiet()
+            assert off_ro.query_text("SELECT body FROM log WHERE id = 1;")? == "uncheckpointed-wal-row"
+        }
+    }
+}

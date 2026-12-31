@@ -12,7 +12,7 @@ import { expectPresent } from "../../../test/expect-present";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { applyMigrations, loadMigrations, openDatabase } from "./host-database";
 
 /** The directory the host reads its own migrations from (`db.ts`, `host.ts`). */
 const shippedDir = fileURLToPath(
@@ -286,6 +286,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0082-task-pull-requests",
         "0083-task-swarm-mode",
         "0084-swarm-delivery",
+        "0085-blood-native-tables",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

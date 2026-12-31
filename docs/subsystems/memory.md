@@ -24,6 +24,8 @@
 
 ## SQLite 日志增量同步
 
+默认由 TypeScript 插件维护日志。显式启用的 [Blood 记忆服务](../../native/server/memory_serve.blood)使用独立的表，当前仅供分阶段验证。启动前、停用后或启动失败时，旧接口也不能打开 Blood 日志库。日志库和主库必须是不同文件。预检、提示和按 ID 读取都会先刷新主库可见性，失败时停止本次读取。切换前仍需接通记忆面板和工具、迁移旧日志并验证回滚。见[隔离验证](../../apps/host/test/blood-memory-n5.test.ts)。
+
 [日志写入](../../apps/host/src/plugins/memory-log/journal.ts)在同一数据库更新原始事件与对应的会话索引。[目录查询](../../apps/host/src/plugins/memory-log/directory.ts)负责按范围读取会话、主题和缓存。[SQLite 探测](../../apps/host/src/plugins/memory-log/sqlite-probe.ts)独立判断当前环境的数据库能力。
 
 [主库读取器](../../apps/host/src/memory/log-source.ts)负责主库事件、修订和归档语义，[同步器](../../apps/host/src/plugins/memory-log/host-sync.ts)只编排索引写入和游标。首次同步和历史补扫使用相同的会话范围，恢复旧数据库时也保留已保存的范围。见[补扫回归](../../apps/host/test/memory-log-cursors.test.ts)。
@@ -79,3 +81,9 @@
 - `pnpm test:client test/memory-panel.test.tsx --release`
 
 使用临时数据目录、本地 libSQL、脚本化模型、模拟 SSH 和模拟云端响应。不验证真实模型的提炼质量或云端配额。
+
+### 原生日志的长文本
+
+[Blood 日志引擎](../../native/server/memory_engine.blood)在脱敏后按 UTF-16 单位截取检索正文，最多 16,000。较长的正文在同一事务另存至 `memory_event_texts`，最多 512,000 单位并注明省略长度。按事件 ID 读取时再次核对授权范围，已归档、删除或缺失的正文不会返回。见[重启读取测试](../../native/server/memory_engine_tests.blood)。
+
+原生引擎使用独立的 SQLite 文本表。现有 Host 日志插件仍读写自己的压缩表。升级存量库需要单独验证转换和回滚，旧版已截去的内容无法从摘要还原。

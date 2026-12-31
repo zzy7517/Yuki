@@ -1,0 +1,941 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-04 Sessions, Multimodal/Attachments, Recovery & Channels/Collab Dedup
+// Blood unit + isolated TempDir SQLite regression tests (NEVER touches ~/.yuki).
+// ============================================================================
+
+priv fn w13_04_make_engine(sid: str, nid: str, runtime: str, conn_gen: u64, committed: Option<i64>, now_ms: i64) -> SessionEngine {
+    SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity {
+            session_id: sid.clone(),
+            native_id: nid.clone(),
+            runtime: runtime.clone(),
+            conn_gen,
+            instance_id: 1u64,
+        },
+        purpose: .Chat,
+        restricted: false,
+        capabilities: SessionCapabilities {
+            steer: true,
+            queue: true,
+            withdraw: true,
+            stop_task: true,
+            resume: true,
+            images: .Some(true),
+            subagent_no_terminal: false,
+        },
+        model: "$runtime:model-a",
+        scope: .Solo,
+        persisted_committed_seq: committed,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms,
+    })
+}
+
+priv fn w13_04_seed_base(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "INSERT INTO machine (id, kind, name, status, created_at)
+           VALUES ('m-local', 'primary', 'local', 'online', 100);
+         INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+           VALUES ('ag-codex', 'CodexBot', 'codex', 'gpt-5', 'm-local', 100, 100),
+                  ('ag-claude', 'ClaudeBot', 'claude', 'sonnet-4', 'm-local', 100, 100);
+         INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+           VALUES ('proj-1', 'm-local', 'W13Proj', 'project', 100, 100);
+         INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id, archived, read_seq, last_seq, scope, own_context, created_at, updated_at)
+           VALUES ('conv-1', 'proj-1', 'group', 'MainChat', 'user', '', '', 'ag-codex', 'ag-codex', 0, 0, 0, 'project', 1, 100, 100);
+         INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, purpose, last_seq, created_at, updated_at)
+           VALUES ('sess-1', 'ag-codex', 'conv-1', 'proj-1', 'codex', 'nat-1', '/tmp/work', 'gpt-5', 'chat', 0, 100, 100);
+         INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+           VALUES ('conv-1', 'ag-codex', 'sess-1', 0, 100);",
+    )?
+}
+
+test "W13-04 multimodal images and attachments survive sanitization, persistence, and reload" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-mm")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+
+        // 1. Fold preserves tool-result image + text blocks.
+        let eng = w13_04_make_engine("sess-mm", "nat-mm", "codex", 1u64, .None, 1000i64)
+        let _ = eng.begin_turn(.Some("turn-mm-1"), .Some("Inspect screenshot"), 1000i64)
+        assert eng.ingest_event(1u64, "nat-mm", SessionEvent {
+            session_id: "nat-mm",
+            agent_path: [],
+            span_id: .None,
+            seq: 1i64,
+            received_at_ms: 1010i64,
+            kind: .ToolCallStarted { call_id: "call-img", tool: "screenshot", input: .Some("{}") },
+        }) == .Ok
+        assert eng.ingest_event(1u64, "nat-mm", SessionEvent {
+            session_id: "nat-mm",
+            agent_path: [],
+            span_id: .None,
+            seq: 2i64,
+            received_at_ms: 1020i64,
+            kind: .ToolCallEnded {
+                call_id: "call-img",
+                parts: [
+                    .Text { text: "captured viewport" },
+                    .Image { media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUg==" },
+                ],
+                failed: false,
+                exit_code: .Some(0i64),
+            },
+        }) == .Ok
+        let batch_opt = eng.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: true, is_final: false, end: .None })
+        let .Some(batch) = batch_opt else { assert false; return }
+        let saw_img = for row in batch.rows {
+            if row.role == .ToolResult {
+                let inner = for blk in row.content {
+                    if blk is .Image { mime_type, data } && mime_type == "image/png" && data == "iVBORw0KGgoAAAANSUhEUg==" {
+                        break true
+                    }
+                } else { false }
+                if inner { break true }
+            }
+        } else { false }
+        assert saw_img
+
+        // 2. Oversized image in `session_entry` (>200K chars) is stripped in transcript snapshot
+        //    WHILE preserving attachment blocks, top-level attachments, childSteps, exitCode,
+        //    and full image retrieval via `sessions.image` across DB reload.
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let _ = host_apply_migrations(db, host_embedded_migrations())?
+            w13_04_seed_base(db)?
+
+            let big_buf = std.bytes.Bytes.with_capacity(205_000u64)
+            for _ in 0..205_000u64 { big_buf.push_byte('A') }
+            let big_b64 = big_buf.into_str_lossy()
+            let msg_json = "{\"role\":\"toolResult\",\"toolCallId\":\"tc-1\",\"toolName\":\"vision\",\"isError\":false,\"exitCode\":0,\"details\":{\"exitCode\":0,\"tag\":\"kept-details\"},\"content\":[{\"type\":\"text\",\"text\":\"summary\"},{\"type\":\"attachment\",\"id\":\"att-9\",\"name\":\"spec.pdf\",\"contentType\":\"application/pdf\",\"size\":4096},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$big_b64\"}],\"attachments\":[{\"id\":\"att-9\",\"name\":\"spec.pdf\",\"contentType\":\"application/pdf\",\"size\":4096}],\"childSteps\":[{\"kind\":\"tool\",\"id\":\"sub-1\",\"name\":\"crop\",\"status\":\"completed\",\"output\":\"ok\"}],\"timestamp\":2000}"
+
+            let ins = db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES ('sess-1', 1, 'e-big-img', ?1, 2000);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, msg_json)?
+            let _ = ins.step()?
+        }
+
+        // Reopen SQLite cleanly (simulating host restart/reload).
+        let db2 = SqliteDb.open(db_path, 5000)?
+        defer db2.close_quiet()
+        let rt2 = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db2, move rt2) }
+        let caller = CallerContext.local(1u64, 3000i64)
+
+        let .Some(snap) = domain_sessions_project_state(db2, rt2, "sessions.sess-1", false, 3000i64) else {
+            assert false
+            return
+        }
+        let transcript_json = for s in snap.sections {
+            if s.name == "transcript" { break s.json.clone() }
+        } else { "" }
+        // Oversized image data is omitted with byte estimate, while ALL attachment/childSteps/exitCode metadata is preserved!
+        assert transcript_json.contains("\"bytes\":")
+        assert transcript_json.contains("\"type\":\"attachment\"")
+        assert transcript_json.contains("\"name\":\"spec.pdf\"")
+        assert transcript_json.contains("\"attachments\":[")
+        assert transcript_json.contains("\"childSteps\":[")
+        assert transcript_json.contains("\"exitCode\":0")
+        assert transcript_json.contains("\"details\":{\"exitCode\":0,\"tag\":\"kept-details\"}")
+        assert !transcript_json.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+
+        // `sessions.image` returns the full original base64 image at raw content[2] ([text, attachment, image]).
+        let img_res = domain_sessions_dispatch(
+            db2, mut rt2, "sessions", "image",
+            "{\"session\":\"sess-1\",\"entryId\":\"e-big-img\",\"index\":2}",
+            caller, 3005i64,
+        )
+        let .Some(.Ok { result_json: img_json, .. }) = img_res else { assert false; return }
+        assert img_json.contains("\"mimeType\":\"image/png\"")
+        assert img_json.len() > 205_000u64
+
+        // 3. Conversation attachment upload (valid 1x1 PNG) -> send -> reload -> read back exact bytes.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let up = domain_conversations_dispatch(
+            db2, mut rt2, "conversations", "attach",
+            "{\"conversationId\":\"conv-1\",\"uploadId\":\"att-mm-1\",\"name\":\"chart.png\",\"contentType\":\"image/png\",\"index\":0,\"last\":true,\"data\":\"$png_b64\"}",
+            caller, 3010i64,
+        )
+        assert up is .Some(.Ok { .. })
+        let sent = domain_conversations_dispatch(
+            db2, mut rt2, "conversations", "send",
+            "{\"conversationId\":\"conv-1\",\"text\":\"See attached chart\",\"attachments\":[\"att-mm-1\"]}",
+            caller, 3020i64,
+        )
+        let .Some(.Ok { result_json: sent_json, .. }) = sent else { assert false; return }
+        assert sent_json.contains("\"att-mm-1\"")
+        assert sent_json.contains("\"chart.png\"")
+
+        let read_att = domain_conversations_dispatch(
+            db2, mut rt2, "conversations", "attachment",
+            "{\"conversationId\":\"conv-1\",\"attachmentId\":\"att-mm-1\"}",
+            caller, 3030i64,
+        )
+        let .Some(.Ok { result_json: att_json, .. }) = read_att else { assert false; return }
+        assert att_json.contains("\"contentType\":\"image/png\"")
+        assert att_json.contains(png_b64)
+    }
+}
+
+test "W13-04 context compaction and subagent child-step folding" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-comp")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w13_04_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. Context compaction inside active turn AND standalone between turns.
+        let eng = w13_04_make_engine("sess-1", "nat-1", "claude", 1u64, .None, 1000i64)
+        let _ = eng.begin_turn(.Some("turn-c1"), .Some("summarize"), 1000i64)
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: [],
+            span_id: .None,
+            seq: 1i64,
+            received_at_ms: 1010i64,
+            kind: .Usage {
+                tokens: .None,
+                total: .None,
+                cache_write_1h: .None,
+                context: .Some(SessionContextSample { tokens: .Some(95_000i64), context_window: .Some(200_000i64), percent: .Some(48i64) }),
+            },
+        }) == .Ok
+        assert eng.context.reading.reason == .Valid
+        assert eng.context.reading.used == .Some(95_000i64)
+
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: [],
+            span_id: .None,
+            seq: 2i64,
+            received_at_ms: 1020i64,
+            kind: .CompactionStarted,
+        }) == .Ok
+        assert eng.context.reading.reason == .Compacted
+        assert eng.context.reading.used is .None
+
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: [],
+            span_id: .None,
+            seq: 3i64,
+            received_at_ms: 1030i64,
+            kind: .CompactionEnded { completed: true },
+        }) == .Ok
+        assert eng.context.reading.compacted_at_ms == .Some(1030i64)
+        assert eng.context.dirty_for_save
+
+        // 2. Subagent child-step folding into parent ToolResult.
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: [],
+            span_id: .None,
+            seq: 4i64,
+            received_at_ms: 1040i64,
+            kind: .ToolCallStarted { call_id: "parent-call", tool: "Agent", input: .Some("{\"task\":\"audit\"}") },
+        }) == .Ok
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: ["parent-call"],
+            span_id: .None,
+            seq: 5i64,
+            received_at_ms: 1050i64,
+            kind: .ToolCallStarted { call_id: "sub-tc", tool: "grep", input: .Some("{\"q\":\"auth\"}") },
+        }) == .Ok
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: ["parent-call"],
+            span_id: .None,
+            seq: 6i64,
+            received_at_ms: 1060i64,
+            kind: .ToolCallEnded { call_id: "sub-tc", parts: [.Text { text: "3 hits" }], failed: false, exit_code: .Some(0i64) },
+        }) == .Ok
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: ["parent-call"],
+            span_id: .None,
+            seq: 7i64,
+            received_at_ms: 1070i64,
+            kind: .TextDelta { text: "audit complete", message_id: .None },
+        }) == .Ok
+        assert eng.ingest_event(1u64, "nat-1", SessionEvent {
+            session_id: "nat-1",
+            agent_path: [],
+            span_id: .None,
+            seq: 8i64,
+            received_at_ms: 1080i64,
+            kind: .ToolCallEnded { call_id: "parent-call", parts: [.Text { text: "done" }], failed: false, exit_code: .Some(0i64) },
+        }) == .Ok
+
+        let batch_opt = eng.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: true, is_final: false, end: .None })
+        let .Some(batch) = batch_opt else { assert false; return }
+        let folded_ok = for row in batch.rows {
+            if row.role == .ToolResult && row.tool_call_id == .Some("parent-call") {
+                if row.child_steps.len() == 2u64 {
+                    break true
+                }
+            }
+        } else { false }
+        assert folded_ok
+
+        // 3. Persisted `context_compacted_at` without `context_observed_at` still projects `compactedAt` + `reason:"compacted"`.
+        db.exec("UPDATE session SET context_observed_at = NULL, context_compacted_at = 5555, context_reason = 'compacted' WHERE id = 'sess-1';")?
+        let .Some(snap) = domain_sessions_project_state(db, rt, "sessions.sess-1", false, 6000i64) else {
+            assert false
+            return
+        }
+        let ctx_json = for s in snap.sections {
+            if s.name == "context" { break s.json.clone() }
+        } else { "" }
+        assert ctx_json.contains("\"compactedAt\":5555")
+        assert ctx_json.contains("\"reason\":\"compacted\"")
+    }
+}
+
+test "W13-04 idle runtime switching preserves history and refuses while turn is active" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-sw")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w13_04_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. SessionEngine-level guard: refuses while Running; succeeds when Idle preserving committed_seq & compaction.
+        let eng = w13_04_make_engine("sess-sw", "nat-codex", "codex", 1u64, .Some(10i64), 1000i64)
+        let _ = eng.begin_turn(.Some("t-active"), .Some("working"), 1000i64)
+        assert eng.switch_runtime("claude", "claude:sonnet-4", "nat-claude", 1050i64) is .StaleOwner { .. }
+        assert eng.identity.runtime == "codex"
+        eng.finish_active_turn(SessionRunEnd.completed(), 1060i64)
+        assert eng.switch_runtime("claude", "claude:sonnet-4", "nat-claude", 1070i64) == .Ok
+        assert eng.identity.runtime == "claude"
+        assert eng.identity.native_id == "nat-claude"
+        assert eng.identity.instance_id == 2u64
+        assert eng.cursors.committed_seq == .Some(10i64)
+
+        // Background child active AFTER parent turn ended MUST also refuse `switch_runtime`!
+        let eng_bg_sw = w13_04_make_engine("sess-bg-sw", "nat-claude", "claude", 1u64, .Some(10i64), 1080i64)
+        let _ = eng_bg_sw.begin_turn(.Some("t-bg-sw"), .None, 1080i64)
+        assert eng_bg_sw.ingest_event(1u64, "nat-claude", SessionEvent {
+            session_id: "nat-claude", agent_path: [], span_id: .None, seq: 11i64, received_at_ms: 1085i64,
+            kind: .TaskStarted {
+                task_id: "bg-sw-1", task_type: "agent", description: .Some("Background task"),
+                child_session_id: .Some("cs-bg-1"), model: .None, background: true, ambient: false,
+            },
+        }) == .Ok
+        eng_bg_sw.finish_active_turn(SessionRunEnd.completed(), 1090i64)
+        assert eng_bg_sw.phase == .Idle
+        assert eng_bg_sw.children.has_active_work()
+        assert eng_bg_sw.switch_runtime("codex", "codex:gpt-5", "nat-codex-2", 1095i64) is .StaleOwner { .. }
+        assert eng_bg_sw.identity.runtime == "claude"
+        // Once background child completes, runtime switch succeeds!
+        assert eng_bg_sw.ingest_event(1u64, "nat-claude", SessionEvent {
+            session_id: "nat-claude", agent_path: [], span_id: .None, seq: 12i64, received_at_ms: 1096i64,
+            kind: .TaskEnded { task_id: "bg-sw-1", status: "completed", output: .Some("ok"), summary: .None },
+        }) == .Ok
+        assert eng_bg_sw.switch_runtime("codex", "codex:gpt-5", "nat-codex-2", 1098i64) == .Ok
+        assert eng_bg_sw.identity.runtime == "codex"
+
+        // 2. Domain conversation switchProjectAgent: set model override + active reply -> MUST refuse with leader_busy!
+        db.exec(
+            "UPDATE conversation SET model_override = 'codex:o3', last_seq = 2 WHERE id = 'conv-1';
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, status, created_at, updated_at)
+               VALUES ('u-1', 'conv-1', 1, 'message', 'user', 'keep this history', 'done', 1000, 1000);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, root_message_id, reply_to_id, created_at, updated_at)
+               VALUES ('r-1', 'conv-1', 2, 'message', 'agent', 'ag-codex', 'still running', 'working', 'u-1', 'u-1', 1001, 1001);",
+        )?
+        let busy_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchProjectAgent",
+            "{\"conversationId\":\"conv-1\",\"previousAgentId\":\"ag-codex\",\"agentId\":\"ag-claude\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Err { problem_code: .Some(busy_code), .. }) = busy_res else { assert false; return }
+        assert busy_code == "leader_busy"
+        assert db.query_text("SELECT steward_id FROM conversation WHERE id = 'conv-1';")? == "ag-codex"
+
+        // Complete the active reply, but add an active background native child -> MUST STILL refuse with leader_busy!
+        db.exec(
+            "UPDATE message SET status = 'done' WHERE id = 'r-1';
+             INSERT INTO session_native_child (
+               session_id, child_key, parent_key, depth, name, status, background, model, runtime,
+               capability, no_terminal_event, summary, output, rounds, step_count, seq, source_seq,
+               truncated, truncation_reasons, steps_json, address, started_at, updated_at
+             ) VALUES ('sess-1', 'bg-busy-1', NULL, 0, 'BG Worker', 'running', 1, 'sonnet-4', 'claude',
+               'live_stream', 0, 'working', NULL, 1, 1, 1, 1, 0, '[]', '[]', '', 1100, 1100);",
+        )?
+        let bg_busy_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchProjectAgent",
+            "{\"conversationId\":\"conv-1\",\"previousAgentId\":\"ag-codex\",\"agentId\":\"ag-claude\"}",
+            caller, 1150i64,
+        )
+        let .Some(.Err { problem_code: .Some(bg_busy_code), .. }) = bg_busy_res else { assert false; return }
+        assert bg_busy_code == "leader_busy"
+        assert db.query_text("SELECT steward_id FROM conversation WHERE id = 'conv-1';")? == "ag-codex"
+
+        // Complete the background child -> now idle switch succeeds, clears model_override, retires old session, preserves history!
+        db.exec("UPDATE session_native_child SET status = 'completed' WHERE session_id = 'sess-1' AND child_key = 'bg-busy-1';")?
+        let ok_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchProjectAgent",
+            "{\"conversationId\":\"conv-1\",\"previousAgentId\":\"ag-codex\",\"agentId\":\"ag-claude\"}",
+            caller, 1200i64,
+        )
+        assert ok_res is .Some(.Ok { .. })
+        assert db.query_text("SELECT steward_id FROM conversation WHERE id = 'conv-1';")? == "ag-claude"
+        assert db.query_i64("SELECT COUNT(*) FROM conversation WHERE id = 'conv-1' AND model_override IS NULL;")? == 1i64
+        assert db.query_i64("SELECT retired FROM session WHERE id = 'sess-1';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1' AND kind != 'system';")? == 2i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1' AND kind = 'system' AND data LIKE '%agent_switched%';")? == 1i64
+    }
+}
+
+test "W13-04 channel and collaboration inbound/outbound deduplication" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-dedup")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w13_04_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. Add enabled channel bound to conv-1 allowing only sender "alice".
+        let add_ch = domain_channels_dispatch(
+            db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"OpsTG\",\"token\":\"tg-tok-1\",\"allowedSenders\":[\"alice\"],\"conversationId\":\"conv-1\",\"enabled\":true,\"mirror\":true}",
+            caller, 1000i64,
+        )
+        assert add_ch is .Some(.Ok { .. })
+        let ch_id = db.query_text("SELECT id FROM channel LIMIT 1;")?
+
+        // Unauthorized sender "mallory" -> rejected + recorded in `channel_rejection`, dropped_count == 1.
+        let unauth = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"conv-1\",\"text\":\"sneaky\",\"channel\":{\"channelId\":\"$ch_id\",\"platform\":\"telegram\",\"senderId\":\"mallory\",\"messageId\":\"ext-bad-1\"}}",
+            caller, 1010i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_unauth), .. }) = unauth else { assert false; return }
+        assert c_unauth == "channel_unauthorized"
+        assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$ch_id';")? == 1i64
+
+        // Even AFTER "mallory" is added to allowedSenders, replaying `ext-bad-1` MUST remain rejected!
+        let _ = domain_channels_dispatch(
+            db, mut rt, "channels", "update",
+            "{\"channelId\":\"$ch_id\",\"allowedSenders\":[\"alice\",\"mallory\"]}",
+            caller, 1020i64,
+        )
+        let replay_bad = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"conv-1\",\"text\":\"sneaky\",\"channel\":{\"channelId\":\"$ch_id\",\"platform\":\"telegram\",\"senderId\":\"mallory\",\"messageId\":\"ext-bad-1\"}}",
+            caller, 1030i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_rej), .. }) = replay_bad else { assert false; return }
+        assert c_rej == "channel_rejected"
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1';")? == 0i64
+
+        // Authorized inbound message "ext-ok-1" admitted ONCE; replay deduplicated with ZERO duplicate rows!
+        let ok1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"conv-1\",\"text\":\"deploy status?\",\"channel\":{\"channelId\":\"$ch_id\",\"platform\":\"telegram\",\"senderId\":\"alice\",\"messageId\":\"ext-ok-1\"}}",
+            caller, 1040i64,
+        )
+        let .Some(.Ok { result_json: ok1_json, .. }) = ok1 else { assert false; return }
+        let ok2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"conv-1\",\"text\":\"deploy status?\",\"channel\":{\"channelId\":\"$ch_id\",\"platform\":\"telegram\",\"senderId\":\"alice\",\"messageId\":\"ext-ok-1\"}}",
+            caller, 1050i64,
+        )
+        let .Some(.Ok { result_json: ok2_json, .. }) = ok2 else { assert false; return }
+        assert ok1_json == ok2_json
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1' AND author = 'user';")? == 1i64
+
+        // Mark reply done -> outbound reconcile claims ONCE; second reconcile / claim returns Deduplicated!
+        db.exec("UPDATE message SET status = 'done', text = 'green' WHERE conversation_id = 'conv-1' AND author = 'agent';")?
+        let reply_id = db.query_text("SELECT id FROM message WHERE conversation_id = 'conv-1' AND author = 'agent' LIMIT 1;")?
+        assert domain_channels_reconcile_outbound_tx(db, ch_id, 1060i64)? == 1u64
+        assert domain_channels_reconcile_outbound_tx(db, ch_id, 1070i64)? == 0u64
+        assert domain_channels_claim_outbound_tx(db, ch_id, "conv-1", reply_id, 1080i64)? is .Deduplicated { .. }
+
+        // 2. Collaboration inbound & outbound deduplication.
+        let sub1 = domain_collab_submit_request_tx(db, CollabSubmitInput {
+            kind: "consult",
+            text: "Check schema",
+            depth: 0i64,
+            from_agent_id: "ag-codex",
+            from_project_id: .Some("proj-1"),
+            from_conversation_id: .Some("conv-1"),
+            from_reply_id: .Some("turn-collab-1"),
+            to_agent_id: "ag-claude",
+            to_project_id: .Some("proj-1"),
+            dedup_key: .Some("dk-1"),
+        }, 2000i64)?
+        assert !sub1.deduplicated
+        let sub2 = domain_collab_submit_request_tx(db, CollabSubmitInput {
+            kind: "consult",
+            text: "Check schema",
+            depth: 0i64,
+            from_agent_id: "ag-codex",
+            from_project_id: .Some("proj-1"),
+            from_conversation_id: .Some("conv-1"),
+            from_reply_id: .Some("turn-collab-1"),
+            to_agent_id: "ag-claude",
+            to_project_id: .Some("proj-1"),
+            dedup_key: .Some("dk-1"),
+        }, 2005i64)?
+        assert sub2.deduplicated
+        assert sub2.request_id == sub1.request_id
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 1i64
+
+        // Answer request -> outbound delivery delivers ONCE; second delivery attempt returns AlreadyDelivered!
+        db.exec("UPDATE agent_request SET status = 'answered', result = 'schema ok' WHERE id = '${sub1.request_id}';")?
+        let del1 = domain_collab_deliver_result_tx(db, sub1.request_id, 2010i64)?
+        assert del1 is .Delivered { .. }
+        let del2 = domain_collab_deliver_result_tx(db, sub1.request_id, 2020i64)?
+        assert del2 == .AlreadyDelivered
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1' AND kind = 'system';")? == 1i64
+    }
+}
+
+test "W13-04 sessions.resync cannot override execution state or consume pending asks" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-resync")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w13_04_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Seed a waiting ask at connGen=5 + a Delivered dispatch at connGen=5.
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+             VALUES ('ask-reattach', 'conv-1', 1, 'message', 'agent', 'ag-codex', '', 'waiting_for_input',
+                     '{\"ask\":{\"requestId\":\"req-re-1\",\"requestKind\":\"input_form\",\"sessionId\":\"sess-1\",\"turnId\":\"ask-reattach\",\"connGen\":5,\"questions\":[]}}',
+                     1000, 1000);",
+        )?
+        let run_ref = RunRef { session_id: "sess-1", source: .Reply { reply_id: "ask-reattach" }, turn_id: "ask-reattach" }
+        let cfg_ref = RuntimeConfigRef {
+            machine_id: "m-local", agent_id: "ag-codex", runtime_id: "codex",
+            profile_id: .None, model: "gpt-5", role: "chat", config_version: 1u64,
+        }
+        let dk_rec = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, 1i64, 1000i64)?
+        }?
+        let dk = dk_rec.dispatch_key
+        let fence = ExecutionFence {
+            turn: TurnFence { host_epoch: 1i64, session_id: "sess-1", turn_gen: 1u64, run_token: "rt-re-1" },
+            conn_gen: 5u64,
+        }
+        let _ = db.with_transaction() {
+            host_db_dispatch_cas_claim_tx(db, dk, 1i64, 1u64, 1u64, "rt-re-1", 5u64, 1001i64)?
+        }?
+        assert host_db_dispatch_mark_delivered(db, dk, fence, "nat-1", 1002i64)?
+
+        for status in ["running", "finished", "not_accepted"] {
+            let res = domain_sessions_dispatch(
+                db, mut rt, "sessions", "resync",
+                "{\"session\":\"sess-1\",\"dispatchQuery\":{\"status\":\"$status\",\"runStatus\":\"completed\",\"lastSeq\":7}}",
+                caller, 1005i64,
+            )
+            assert res is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+        }
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "resync", "{\"session\":\"sess-1\"}", caller, 1010i64) is .Some(.Ok { .. })
+        let .Some(rec) = host_db_dispatch_get(db, dk)? else { assert false; return }
+        assert rec.phase == .Delivered && rec.conn_gen == 5u64
+        assert db.query_i64("SELECT json_extract(data,'$.ask.connGen') FROM message WHERE id='ask-reattach';")? == 5
+    }
+}
+
+test "W13-04 PM180 5-tuple approval matching, pending approval across restart, ack-lost idempotency, and background child after parent end" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-04-pm180")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+
+        // 1. PM 180 5-tuple fencing on SessionEngine across generations.
+        let eng1 = w13_04_make_engine("sess-1", "nat-1", "codex", 3u64, .Some(2i64), 1000i64)
+        let _ = eng1.begin_turn(.Some("turn-ask-1"), .Some("run"), 1000i64)
+        assert eng1.register_approval("req-form-1", "input_form", "Choose env", 1010i64)
+
+        // Wrong request_kind (tool_approval vs input_form) MUST NOT consume req-form-1!
+        assert eng1.resolve_approval_fenced(SessionApprovalReplyFence {
+            conn_gen: 3u64, session_id: "sess-1", turn_id: "turn-ask-1", request_id: "req-form-1", request_kind: "tool_approval",
+        }) is .StaleApproval { .. }
+        assert eng1.pending_approvals.contains("req-form-1")
+
+        let eng2 = w13_04_make_engine("sess-1", "nat-1", "codex", 4u64, .Some(2i64), 2000i64)
+        let _ = eng2.begin_turn(.Some("turn-ask-1"), .Some("run"), 2000i64)
+        assert eng2.register_approval("req-form-1", "input_form", "Choose env", 2010i64)
+        // Stale conn_gen=3 rejected without consuming; matching conn_gen=4 + input_form succeeds once!
+        assert eng2.resolve_approval_fenced(SessionApprovalReplyFence {
+            conn_gen: 3u64, session_id: "sess-1", turn_id: "turn-ask-1", request_id: "req-form-1", request_kind: "input_form",
+        }) is .StaleApproval { .. }
+        assert eng2.pending_approvals.contains("req-form-1")
+        assert eng2.resolve_approval_fenced(SessionApprovalReplyFence {
+            conn_gen: 4u64, session_id: "sess-1", turn_id: "turn-ask-1", request_id: "req-form-1", request_kind: "input_form",
+        }) == .Accepted { request_id: "req-form-1" }
+        // Duplicate reply rejected as UnknownRequest.
+        assert eng2.resolve_approval_fenced(SessionApprovalReplyFence {
+            conn_gen: 4u64, session_id: "sess-1", turn_id: "turn-ask-1", request_id: "req-form-1", request_kind: "input_form",
+        }) == .UnknownRequest { request_id: "req-form-1" }
+
+        // 2. Domain `conversations.answerAsk` PM 180 5-tuple checks across DB reload!
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let _ = host_apply_migrations(db, host_embedded_migrations())?
+            w13_04_seed_base(db)?
+            let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let caller = CallerContext.local(1u64, 1000i64)
+
+            db.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+                 VALUES ('msg-ask-1', 'conv-1', 1, 'message', 'agent', 'ag-codex', '', 'waiting_for_input',
+                         '{\"ask\":{\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"sessionId\":\"sess-1\",\"turnId\":\"msg-ask-1\",\"connGen\":7,\"questions\":[]}}',
+                         1000, 1000),
+                        ('msg-appr-1', 'conv-1', 2, 'message', 'agent', 'ag-codex', '', 'waiting_for_input',
+                         '{\"ask\":{\"requestId\":\"req-tool-1\",\"requestKind\":\"tool_approval\",\"sessionId\":\"sess-1\",\"turnId\":\"msg-appr-1\",\"connGen\":7,\"questions\":[]}}',
+                         1001, 1001);",
+            )?
+
+            // Wrong kind on input_form -> answered:false, row UNTOUCHED!
+            let r_wkind = domain_conversations_dispatch(
+                db, mut rt, "conversations", "answerAsk",
+                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"tool_approval\",\"connGen\":7,\"sessionId\":\"sess-1\",\"turnId\":\"msg-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"ok\"}}}}",
+                caller, 1010i64,
+            )
+            assert r_wkind is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+
+            // Stale connGen=6 -> answered:false, row UNTOUCHED!
+            let r_wgen = domain_conversations_dispatch(
+                db, mut rt, "conversations", "answerAsk",
+                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"connGen\":6,\"sessionId\":\"sess-1\",\"turnId\":\"msg-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"ok\"}}}}",
+                caller, 1011i64,
+            )
+            assert r_wgen is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+
+            // Wrong sessionId -> answered:false, row UNTOUCHED!
+            let r_wsess = domain_conversations_dispatch(
+                db, mut rt, "conversations", "answerAsk",
+                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"connGen\":7,\"sessionId\":\"sess-other\",\"turnId\":\"msg-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"ok\"}}}}",
+                caller, 1012i64,
+            )
+            assert r_wsess is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+
+            // Wrong turnId -> answered:false, row UNTOUCHED!
+            let r_wturn = domain_conversations_dispatch(
+                db, mut rt, "conversations", "answerAsk",
+                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"connGen\":7,\"sessionId\":\"sess-1\",\"turnId\":\"turn-other\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"ok\"}}}}",
+                caller, 1013i64,
+            )
+            assert r_wturn is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+
+            // Default form answer against a `tool_approval` ask -> answered:false, row UNTOUCHED!
+            let r_form_on_appr = domain_conversations_dispatch(
+                db, mut rt, "conversations", "answerAsk",
+                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-appr-1\",\"requestId\":\"req-tool-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"ok\"}}}}",
+                caller, 1014i64,
+            )
+            assert r_form_on_appr is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+            assert db.query_text("SELECT status FROM message WHERE id = 'msg-appr-1';")? == "waiting_for_input"
+        }
+
+        // Restart keeps the ask pending until its driver is available.
+        {
+            let db2 = SqliteDb.open(db_path, 5000)?
+            defer db2.close_quiet()
+            let rt2 = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db2, move rt2) }
+            let caller = CallerContext.local(1u64, 2000i64)
+
+            // A persisted ask alone cannot acknowledge delivery to an absent driver.
+            let r_ok = domain_conversations_dispatch(
+                db2, mut rt2, "conversations", "answerAsk",
+                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"connGen\":7,\"sessionId\":\"sess-1\",\"turnId\":\"msg-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
+                caller, 2010i64,
+            )
+            assert r_ok is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+            assert db2.query_text("SELECT status FROM message WHERE id = 'msg-ask-1';")? == "waiting_for_input"
+            // Duplicate reply returns answered:false!
+            let r_dup = domain_conversations_dispatch(
+                db2, mut rt2, "conversations", "answerAsk",
+                "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-ask-1\",\"requestId\":\"req-180\",\"requestKind\":\"input_form\",\"connGen\":7,\"sessionId\":\"sess-1\",\"turnId\":\"msg-ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
+                caller, 2011i64,
+            )
+            assert r_dup is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+
+            // 3. Commit-succeeded-ack-lost: idempotent original ack, ZERO duplicate rows/usage.
+            db2.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at)
+                 VALUES ('turn-ack-1', 'conv-1', 3, 'message', 'agent', 'ag-codex', '', 'working', 3000, 3000);",
+            )?
+            let run_ref = RunRef { session_id: "sess-1", source: .Reply { reply_id: "turn-ack-1" }, turn_id: "turn-ack-1" }
+            let cfg_ref = RuntimeConfigRef {
+                machine_id: "m-local", agent_id: "ag-codex", runtime_id: "codex",
+                profile_id: .None, model: "gpt-5", role: "chat", config_version: 1u64,
+            }
+            let dk_rec = db2.with_transaction() {
+                host_db_dispatch_put_pending_tx(db2, run_ref, cfg_ref, 1i64, 3000i64)?
+            }?
+            let dk = dk_rec.dispatch_key
+            let fence = ExecutionFence {
+                turn: TurnFence { host_epoch: 1i64, session_id: "sess-1", turn_gen: 1u64, run_token: "rtok-1" },
+                conn_gen: 2u64,
+            }
+            let _ = db2.with_transaction() {
+                host_db_dispatch_cas_claim_tx(db2, dk, 1i64, 1u64, 1u64, "rtok-1", 2u64, 3001i64)?
+            }?
+            let _ = host_db_dispatch_mark_delivered(db2, dk, fence, "nat-1", 3002i64)?
+            let commit_payload = HostLiveTurnCommit {
+                session_id: "sess-1", conversation_id: .Some("conv-1"), task_id: .None, task_run_id: .None,
+                agent_id: "ag-codex", native_id: "nat-1", turn_id: "turn-ack-1",
+                user_entry_id: "u-turn-ack-1", user_text: "hello",
+                assistant_entry_id: "a-turn-ack-1", assistant_text: "world",
+                status: "completed", error: .None, request_key: "turn-ack-1:1:0",
+                provider: "codex", model: "gpt-5", input: 100i64, output: 50i64,
+                remote_seq: 1i64, usage_seq: 1i64, charged_input: 100i64, charged_output: 50i64, at: 3005i64,
+            }
+            let first_out = host_db_dispatch_commit_and_ack(db2, dk, fence, commit_payload, .None)?
+            let .Committed { ack_json: ack1, .. } = first_out else { assert false; return }
+            let replay_out = host_db_dispatch_commit_and_ack(db2, dk, fence, commit_payload, .None)?
+            let .IdempotentReplay { result: r2, ack_json: ack2 } = replay_out else { assert false; return }
+            assert ack1 == ack2
+            assert r2.usage_inserted == 0i64
+            assert db2.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-1';")? == 2i64
+            assert db2.query_i64("SELECT COUNT(*) FROM usage WHERE session_id = 'sess-1';")? == 1i64
+        }
+
+        // 4. Parent-turn-ended-first with background child/subagent activity.
+        let eng_bg = w13_04_make_engine("sess-bg", "nat-bg", "claude", 1u64, .None, 4000i64)
+        let _ = eng_bg.begin_turn(.Some("turn-bg-1"), .Some("spawn worker"), 4000i64)
+        assert eng_bg.ingest_event(1u64, "nat-bg", SessionEvent {
+            session_id: "nat-bg", agent_path: [], span_id: .None, seq: 1i64, received_at_ms: 4010i64,
+            kind: .TaskStarted {
+                task_id: "bg-child-1", task_type: "agent", description: .Some("Background analyzer"),
+                child_session_id: .Some("child-sess-1"), model: .Some("sonnet-4"), background: true, ambient: false,
+            },
+        }) == .Ok
+        assert eng_bg.ingest_event(1u64, "nat-bg", SessionEvent {
+            session_id: "nat-bg", agent_path: [], span_id: .None, seq: 2i64, received_at_ms: 4020i64,
+            kind: .TurnEnded { end: SessionRunEnd.completed(), input_id: .None, input_ids: [], fork_anchor: .None, structured_output: .None },
+        }) == .Ok
+        // Parent turn is Idle, yet background child MUST remain Running and block idle retirement!
+        assert eng_bg.phase == .Idle
+        assert eng_bg.children.has_active_work()
+        assert !eng_bg.can_retire_idle(4020i64 + SESSION_DEFAULT_IDLE_MS + 1000i64)
+
+        // Child continues emitting events AFTER parent turn ended!
+        assert eng_bg.ingest_event(1u64, "nat-bg", SessionEvent {
+            session_id: "child-sess-1", agent_path: [], span_id: .None, seq: 3i64, received_at_ms: 4030i64,
+            kind: .TextDelta { text: "still analyzing after parent ended", message_id: .None },
+        }) == .Ok
+        assert eng_bg.phase == .Idle
+        assert eng_bg.ingest_event(1u64, "nat-bg", SessionEvent {
+            session_id: "nat-bg", agent_path: [], span_id: .None, seq: 4i64, received_at_ms: 4040i64,
+            kind: .TaskEnded { task_id: "bg-child-1", status: "completed", output: .Some("all clear"), summary: .Some("done") },
+        }) == .Ok
+        assert !eng_bg.children.has_active_work()
+        assert eng_bg.can_retire_idle(4020i64 + SESSION_DEFAULT_IDLE_MS + 1000i64)
+    }
+}
+
+// ============================================================================
+// Wave 12 P1 Unit Tests (`D13 Sessions` P1) — isolated TempDir, ZERO ~/.yuki
+// ============================================================================
+
+test "D13 P1 domain_sessions_ops exports exact 15 active ops including P1 and Mega-Wave ops" {
+    let ops = domain_sessions_ops()
+    assert ops.len() == 15u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        assert ops[i].target == "sessions"
+        seen.insert(ops[i].name.clone(), true)
+    }
+    assert seen.lookup("sessions.fork").is_some()
+    assert seen.lookup("sessions.exportVoyage").is_some()
+    assert seen.lookup("sessions.nativeActions").is_some()
+    assert seen.lookup("sessions.structuredOutput").is_some()
+}
+
+test "D13 P1 sessions nativeActions, fork, exportVoyage redaction, and structuredOutput schema validation" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d13-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'ClaudeBot', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, direct_agent_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'MainChat', 'project', 'a1', 'a1', 100, 100);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, retired, purpose, created_at, updated_at)
+               VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'native-123', '/tmp/p1', 'claude-sonnet', 0, 'chat', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('c1', 'a1', 's1', 0, 100);
+             INSERT INTO session_entry (session_id, seq, entry_id, message, created_at)
+               VALUES ('s1', 1, 'e1', '{\"text\":\"password=supersecret_token_99\"}', 200);",
+        )?
+
+        // 1. nativeActions -> fork=true, structuredOutput=true
+        let r_na = domain_sessions_dispatch(db, mut rt, "sessions", "nativeActions", "{\"session\":\"s1\"}", caller, 1000i64)
+        let .Some(.Ok { result_json: na_json, .. }) = r_na else { assert false; return }
+        assert na_json.contains("\"fork\":true")
+        assert na_json.contains("\"structuredOutput\":true")
+
+        // 2. fork creates a draft inheriting project scope
+        let r_fork = domain_sessions_dispatch(
+            db, mut rt, "sessions", "fork",
+            "{\"session\":\"s1\",\"name\":\"Forked Branch\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: fork_json, .. }) = r_fork else { assert false; return }
+        assert fork_json.contains("\"name\":\"Forked Branch\"")
+        assert fork_json.contains("\"draft\":true")
+        assert fork_json.contains("\"conversationId\":\"conv-fork-")
+        // Verify both _conv_drafts and _conv_fork_meta rows committed atomically
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_drafts WHERE id LIKE 'conv-fork-%';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_fork_meta WHERE source_session_id = 's1';")? == 1i64
+
+        // 3. exportVoyage requires confirmed=true, writes secret-redacted JSONL
+        let r_unconf = domain_sessions_dispatch(
+            db, mut rt, "sessions", "exportVoyage",
+            "{\"session\":\"s1\",\"confirmed\":false}",
+            caller, 1200i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_unconf), .. }) = r_unconf else { assert false; return }
+        assert c_unconf == "confirmation_required"
+
+        let r_exp = domain_sessions_dispatch(
+            db, mut rt, "sessions", "exportVoyage",
+            "{\"session\":\"s1\",\"confirmed\":true}",
+            caller, 1200i64,
+        )
+        let .Some(.Ok { result_json: exp_json, .. }) = r_exp else { assert false; return }
+        assert exp_json.contains("\"count\":1")
+        let eb = host_str_bytes(exp_json)
+        let ecur = std.json.Cursor.new(eb.view_of())
+        let .Ok(.Some(edoc)) = try ecur.next_doc() else { assert false; return }
+        let exported_path = acp_json_opt_str(edoc, "path") ?? ""
+        assert !exported_path.is_empty()
+        let raw_voyage = std.sys.Fs.read_text(exported_path)?
+        assert raw_voyage.contains("\"recorder\":\"Yuki\"")
+        assert !raw_voyage.contains("supersecret_token_99")
+
+        // 4. structuredOutput validates schema strictly and rejects bad keywords
+        let r_bad_schema = domain_sessions_dispatch(
+            db, mut rt, "sessions", "structuredOutput",
+            "{\"session\":\"s1\",\"prompt\":\"hi\",\"schema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{},\\\"patternProperties\\\":{}}\"}",
+            caller, 1300i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_sch), .. }) = r_bad_schema else { assert false; return }
+        assert c_sch == "invalid_schema"
+
+        // M-051: mock setting is ignored; without an attached runtime driver, structuredOutput fails cleanly.
+        host_db_set_setting(db, "sessions.structuredOutput.s1", "{\"ok\":true}", 1300i64)?
+        let r_so = domain_sessions_dispatch(
+            db, mut rt, "sessions", "structuredOutput",
+            "{\"session\":\"s1\",\"prompt\":\"check\",\"schema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"ok\\\":{\\\"type\\\":\\\"boolean\\\"}},\\\"required\\\":[\\\"ok\\\"],\\\"additionalProperties\\\":false}\"}",
+            caller, 1300i64,
+        )
+        assert r_so is .Some(.Err { problem_code: .Some("structured_failed"), .. })
+    }
+}
+
+test "D13 0085 session_goal table persistence, update, clear, and cascade delete" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d13-goal")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w13_04_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. setGoal writes to `session_goal` and NEVER writes `session.goal.%` to `setting`.
+        let r1 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-1\",\"objective\":\"Finish 0085 cutover\",\"status\":\"active\",\"tokenBudget\":42000}",
+            caller, 1000i64,
+        )
+        assert r1 is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'session.goal.%';")? == 0i64
+        assert db.query_text("SELECT objective FROM session_goal WHERE session_id = 'sess-1';")? == "Finish 0085 cutover"
+        assert db.query_i64("SELECT token_budget FROM session_goal WHERE session_id = 'sess-1';")? == 42000i64
+
+        let .Some(snap1) = domain_sessions_project_state(db, rt, "sessions.sess-1", false, 1001i64) else {
+            assert false
+            return
+        }
+        let goal1 = for s in snap1.sections {
+            if s.name == "nativeGoal" { break s.json.clone() }
+        } else { "" }
+        assert goal1.contains("\"objective\":\"Finish 0085 cutover\"")
+        assert goal1.contains("\"status\":\"active\"")
+        assert goal1.contains("\"tokenBudget\":42000")
+
+        // 2. Updating goal overwrites row cleanly (including NULL token_budget when omitted).
+        let r2 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-1\",\"objective\":\"Updated objective\",\"status\":\"paused\"}",
+            caller, 1010i64,
+        )
+        assert r2 is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1' AND token_budget IS NULL;")? == 1i64
+        let .Some(snap2) = domain_sessions_project_state(db, rt, "sessions.sess-1", false, 1011i64) else {
+            assert false
+            return
+        }
+        let goal2 = for s in snap2.sections {
+            if s.name == "nativeGoal" { break s.json.clone() }
+        } else { "" }
+        assert goal2.contains("\"objective\":\"Updated objective\"")
+        assert goal2.contains("\"status\":\"paused\"")
+        assert !goal2.contains("tokenBudget")
+
+        // 3. clearGoal deletes from `session_goal` and is idempotent on second call.
+        let c1 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-1\"}", caller, 1020i64)
+        assert c1 is .Some(.Ok { result_json: "{\"cleared\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1';")? == 0i64
+        let c2 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-1\"}", caller, 1021i64)
+        assert c2 is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
+
+        // 4. FK ON DELETE CASCADE removes `session_goal` when parent `session` is deleted.
+        let r3 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-1\",\"objective\":\"Cascade check\"}",
+            caller, 1030i64,
+        )
+        assert r3 is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1';")? == 1i64
+        db.exec("DELETE FROM participant WHERE session_id = 'sess-1'; DELETE FROM session WHERE id = 'sess-1';")?
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 'sess-1';")? == 0i64
+    }
+}
+

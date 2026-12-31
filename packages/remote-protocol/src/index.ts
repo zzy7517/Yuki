@@ -48,32 +48,36 @@ import type {
  * named once for both programs, and the refusals' codes (`ErrorCode`).
  */
 import type {
+  AnswerQuestionOutcome,
   AuthStatus,
   CommandEntry,
+  CompactionOutcomeKind,
   ContextBreakdown,
+  GoalSetOptions,
+  InputOptions,
   InstallationProbeOptions,
   InstallationSnapshot,
   InventoryResult,
   ListModelsResult,
-  InputOptions,
-  PromptOptions,
-  GoalSetOptions,
-  McpToolsListChanged,
   ManualCompaction,
+  McpServerEntry,
+  McpToolsListChanged,
+  NativeWorkPrefixEvent,
   PlacementRequest,
+  PromptOptions,
   RawEvent,
   ResumedSessionOptions,
   RuntimeBrand,
   RuntimePlatform,
-  Session,
   SessionCapabilities,
   SessionCapabilityDeclaration,
   SessionOptions,
+  SessionPlacement,
   SessionResources,
   SkillEntry,
   ToolEntry,
-  McpServerEntry,
-} from "@botiverse/oar";
+  UserQuestionAnswer,
+} from "./protocol-types";
 import type {
   BrowserCloseReason,
   BrowserCommandResult,
@@ -390,6 +394,14 @@ export interface Methods extends BrowserMethods {
     {
       readonly sessionId: string;
       readonly afterSeq: number;
+      readonly hostId?: string;
+      readonly runtimeId?: string;
+      readonly taskMcpSocket?: string;
+      /** Blood checks the persisted launch before transferring ownership or replaying records. */
+      readonly expectedLaunch?: {
+        readonly profileId?: string;
+        readonly restricted: boolean;
+      };
       /** When true, the daemon waits for `mcp.claim` before flushing held bridge traffic. */
       readonly claimBridges?: boolean;
     },
@@ -926,6 +938,8 @@ export type RemoteBrowserClosedNotification = WirePayload<{
 
 /** What the daemon says of itself, and what the host keeps of it (`RemoteProgram.hello`). */
 export interface Hello {
+  /** Connection generation assigned by a Blood session broker. */
+  readonly connGen?: number;
   readonly name: string;
   readonly version: string;
   readonly protocol: number;
@@ -1030,7 +1044,7 @@ export interface Started {
   readonly hostId: string;
   readonly runtimeId: string;
   readonly capabilities: SessionCapabilities;
-  readonly placement: Session["placement"];
+  readonly placement: SessionPlacement | null;
   readonly members: Members;
   readonly lastSeq: number;
   /** Whether Rust build acceleration actually took effect on this execution machine. */
@@ -1050,21 +1064,20 @@ export interface SessionAlreadyExistsData {
 
 /** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
 export interface Attached {
+  /** Blood broker reports the role actually applied at launch. */
+  readonly restricted?: boolean;
   /** Preserve the launch settings used to decide whether the process can be reused. */
   readonly additionalDirectories?: readonly string[];
   readonly rustSignature?: string;
   /** Isolated account profile id bound to the live session (absent for host default). */
   readonly profileId?: string | null;
   /** Outstanding tasks that predate the retained stream. Never transcript or usage. */
-  readonly nativeWorkPrefix?: readonly Extract<
-    import("@botiverse/oar").Event,
-    { kind: "task_started" | "task_updated" }
-  >[];
+  readonly nativeWorkPrefix?: readonly NativeWorkPrefixEvent[];
   readonly sessionId: string;
   readonly hostId: string;
   readonly runtimeId: string;
   readonly capabilities: SessionCapabilities;
-  readonly placement: Session["placement"];
+  readonly placement: SessionPlacement | null;
   readonly members: Members;
   readonly fromSeq: number;
   readonly toSeq: number;
@@ -1119,15 +1132,13 @@ export interface ToldOutcome {
 
 /** What `compact` answers: which way the compaction went, and why where it did not. */
 export interface Compacted {
-  readonly kind: Awaited<ReturnType<NonNullable<Session["compact"]>>>["kind"];
+  readonly kind: CompactionOutcomeKind;
   readonly code?: string;
   readonly reason?: string;
 }
 
-/** What answering the question a session is held on says (`Session["answerQuestion"]`). */
-export type AnswerOutcome = Awaited<
-  ReturnType<NonNullable<Session["answerQuestion"]>>
->;
+/** What answering the question a session is held on says. */
+export type AnswerOutcome = AnswerQuestionOutcome;
 
 type TextArgs<Options> = {
   readonly input: string;
@@ -1142,7 +1153,7 @@ interface Controls {
   readonly queue: Method<TextArgs<InputOptions>, ToldOutcome>;
   readonly withdraw: Method<{ readonly value: string }, ToldOutcome>;
   readonly stopTask: Method<{ readonly value: string }, ToldOutcome>;
-  readonly abort: Method<NoArgs, ToldOutcome>;
+  readonly abort: Method<{ readonly turnId?: string }, ToldOutcome>;
   readonly dispose: Method<NoArgs, ToldOutcome>;
   readonly goalSet: Method<{ readonly options: GoalSetOptions }, ToldOutcome>;
   readonly goalRead: Method<NoArgs, ToldOutcome>;
@@ -1151,7 +1162,7 @@ interface Controls {
   readonly answerQuestion: Method<
     {
       readonly requestId: string;
-      readonly answer: Parameters<NonNullable<Session["answerQuestion"]>>[1];
+      readonly answer: UserQuestionAnswer;
     },
     AnswerOutcome
   >;
@@ -1164,8 +1175,8 @@ export type ControlAnswers = {
 };
 
 export type ControlCommand<O extends ControlOp> = {
-  [K in O]: { readonly op: K } & (ControlArgs[K] extends NoArgs
-    ? { readonly args?: NoArgs }
+  [K in O]: { readonly op: K } & (NoArgs extends ControlArgs[K]
+    ? { readonly args?: ControlArgs[K] }
     : { readonly args: ControlArgs[K] });
 }[O];
 
@@ -1184,6 +1195,22 @@ export interface RemoteProfileRef {
   readonly sharedHostAssets?: boolean;
 }
 
+/** Optional Blood `session.engineV1` launch directives for native ACP or on-demand OAR sessions. */
+export interface BloodSessionLaunch {
+  /** Local, private, credential-free socket for the task's yuki server. */
+  readonly taskMcpSocket?: string;
+  readonly driverProtocol?: "acp" | "oar";
+  readonly acpCommand?: string;
+  readonly acpArgs?: readonly string[];
+  readonly oarCommand?: string;
+  readonly oarArgs?: readonly string[];
+  readonly purpose?: string;
+  readonly resumeNativeId?: string;
+  readonly restricted?: boolean;
+  readonly persistedRemoteSeq?: number;
+  readonly timeoutMs?: number;
+}
+
 /** What `session.start` takes: a session for one of the host's, on one of the machine's runtimes. */
 export type SessionOpening = {
   readonly rustSignature?: string;
@@ -1198,6 +1225,8 @@ export type SessionOpening = {
   /** What the runtime is there, as `runtime.inventory` said of it. */
   readonly installation: unknown;
   readonly options?: SessionOptions;
+  /** Optional Blood `session.engineV1` launch directives. */
+  readonly blood?: BloodSessionLaunch;
   /** The host's tools the session needs, by bridge: each becomes an MCP server the CLI starts there (`mcp-shim.ts`). */
   readonly mcp?: readonly {
     readonly name: string;

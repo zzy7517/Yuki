@@ -1,0 +1,1715 @@
+namespace yuki_server
+
+// ============================================================================
+// Relay Cryptographic Primitives, Identity & E2EE v1 (`host_relay_crypto.blood`)
+// ============================================================================
+//
+// - Base64URL, SHA-256, CSPRNG token helpers, PKCS#8 DER codec.
+// - Persistent `0600` host identity (`<data-dir>/relay-keypair.json`).
+// - E2EE v1 session (dual-X25519 + HKDF-SHA256 + AES-256-GCM with 42-byte AAD,
+//   strict monotonic 64-bit counters, 5-failure lockout, u64::MAX guard).
+// - Client auth payload parsing and v2 pairing offer URI encoding.
+
+/// Yuki Relay wire protocol & E2EE versions (`packages/relay-contract/src/protocol.ts`).
+pub const HOST_RELAY_PROTOCOL_VERSION: i64 = 1
+pub const HOST_RELAY_E2EE_VERSION: i64 = 1
+pub const HOST_RELAY_E2EE_HEADER_BYTES: u64 = 42
+pub const HOST_RELAY_E2EE_TAG_BYTES: u64 = 16
+pub const HOST_RELAY_E2EE_DIR_C2H: u8 = 1
+pub const HOST_RELAY_E2EE_DIR_H2C: u8 = 2
+pub const HOST_RELAY_E2EE_TYPE_WIRE_TEXT: u8 = 1
+pub const HOST_RELAY_E2EE_TYPE_AUTH_JSON: u8 = 2
+pub const HOST_RELAY_E2EE_TYPE_BINARY: u8 = 3
+
+/// Protocol caps matching `RELAY_LIMITS`.
+pub const HOST_RELAY_MAX_CONTROL_FRAME_BYTES: u64 = 1_048_576
+pub const HOST_RELAY_MAX_DATA_FRAME_BYTES: u64 = 8_454_144
+pub const HOST_RELAY_MAX_CONNS: u64 = 8
+pub const HOST_RELAY_PING_INTERVAL_MS: u64 = 15_000
+pub const HOST_RELAY_SILENT_TIMEOUT_MS: u64 = 75_000
+pub const HOST_RELAY_CHALLENGE_TIMEOUT_MS: u64 = 10_000
+pub const HOST_RELAY_INVITE_TTL_MS: i64 = 600_000
+pub const HOST_RELAY_RESUME_TTL_MS: i64 = 2_592_000_000
+pub const HOST_RELAY_MAX_DECRYPT_FAILURES: u32 = 5
+pub const HOST_RELAY_MAX_BACKOFF_MS: u64 = 300_000
+pub const HOST_RELAY_MAX_HTTP_HDR_BYTES: u64 = 16_384
+
+priv const HOST_RELAY_B64URL_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+// RFC 8410 16-byte PKCS#8 DER prefixes for raw 32-byte X25519 / Ed25519 private keys.
+priv const PKCS8_X25519_PREFIX: [u8; 16] = [
+    0x30u8, 0x2Eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8,
+    0x03u8, 0x2Bu8, 0x65u8, 0x6Eu8, 0x04u8, 0x22u8, 0x04u8, 0x20u8,
+]
+priv const PKCS8_ED25519_PREFIX: [u8; 16] = [
+    0x30u8, 0x2Eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8,
+    0x03u8, 0x2Bu8, 0x65u8, 0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8,
+]
+
+// ============================================================================
+// Base64URL, SHA-256, Random & Key Encoding Helpers
+// ============================================================================
+
+/// Encodes raw bytes as RFC 4648 unpadded Base64URL.
+pub fn host_relay_b64url_encode(src: [u8]) -> str {
+    let n = src.len
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = src[i].to_u32()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { src[i + 1].to_u32() } else { 0u32 }
+        let b2 = if has2 { src[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte(((triple >> 18) & 63u32).to_u64()))
+        out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte(((triple >> 12) & 63u32).to_u64()))
+        if has1 {
+            out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte(((triple >> 6) & 63u32).to_u64()))
+        }
+        if has2 {
+            out.push_byte(HOST_RELAY_B64URL_ALPHABET.byte((triple & 63u32).to_u64()))
+        }
+        i += 3
+    }
+    out.into_str_lossy()
+}
+
+priv fn relay_b64url_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
+    if b == '-' || b == '+' { return 62 }
+    if b == '_' || b == '/' { return 63 }
+    -1
+}
+
+/// Decodes RFC 4648 Base64URL (with or without `=` padding) into raw bytes.
+pub fn host_relay_b64url_decode(src: str) -> std.bytes.Bytes fails { ServerError } {
+    let end = src.len()
+    while end > 0 && src.byte(end - 1) == '=' {
+        end -= 1
+    }
+    if end == 0 {
+        return std.bytes.Bytes.new()
+    }
+    let rem = end % 4
+    if rem == 1 {
+        fail ServerError.InvalidArg { detail: "invalid base64url length" }
+    }
+    let out = std.bytes.Bytes.with_capacity((end / 4) * 3 + 2)
+    let i: u64 = 0
+    while i + 4 <= end {
+        let v0 = relay_b64url_val(src.byte(i))
+        let v1 = relay_b64url_val(src.byte(i + 1))
+        let v2 = relay_b64url_val(src.byte(i + 2))
+        let v3 = relay_b64url_val(src.byte(i + 3))
+        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+            fail ServerError.InvalidArg { detail: "invalid base64url character" }
+        }
+        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6) | v3.to_u32()
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+        out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
+        out.push_byte((triple & 0xFFu32).to_u8())
+        i += 4
+    }
+    if rem == 2 {
+        let v0 = relay_b64url_val(src.byte(i))
+        let v1 = relay_b64url_val(src.byte(i + 1))
+        if v0 < 0 || v1 < 0 {
+            fail ServerError.InvalidArg { detail: "invalid base64url character" }
+        }
+        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12)
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+    } else if rem == 3 {
+        let v0 = relay_b64url_val(src.byte(i))
+        let v1 = relay_b64url_val(src.byte(i + 1))
+        let v2 = relay_b64url_val(src.byte(i + 2))
+        if v0 < 0 || v1 < 0 || v2 < 0 {
+            fail ServerError.InvalidArg { detail: "invalid base64url character" }
+        }
+        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6)
+        out.push_byte(((triple >> 16) & 0xFFu32).to_u8())
+        out.push_byte(((triple >> 8) & 0xFFu32).to_u8())
+    }
+    out
+}
+
+/// Computes `base64url(sha256(data))` matching `sha256B64Url` in `@yuki/relay-contract`.
+pub fn host_relay_sha256_b64url(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    host_relay_b64url_encode(digest)
+}
+
+/// Generates `byte_len` CSPRNG bytes encoded as Base64URL.
+pub fn host_relay_random_token(byte_len: u64) -> str needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(byte_len)?
+    } catch {
+        err => fail ServerError.Io { context: "relay.random", detail: "getentropy failed: ${err.code}" },
+    }
+    host_relay_b64url_encode(raw.view_of())
+}
+
+priv fn relay_random_32() -> [u8; 32] needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        err => fail ServerError.Io { context: "relay.random32", detail: "getentropy failed: ${err.code}" },
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn relay_random_unit_f64() -> f64 needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(4u64)?
+    } catch {
+        err => fail ServerError.Io { context: "relay.jitter", detail: "getentropy failed: ${err.code}" },
+    }
+    let v: u64 = (raw[0].to_u64() << 24)
+        | (raw[1].to_u64() << 16)
+        | (raw[2].to_u64() << 8)
+        | raw[3].to_u64()
+    v.to_f64() / 4_294_967_296.0
+}
+
+priv fn relay_bytes_to_arr32(b: [u8]) -> [u8; 32] fails { ServerError } {
+    if b.len != 32 {
+        fail ServerError.InvalidArg { detail: "expected 32-byte key material, got ${b.len}" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn relay_encode_pkcs8(prefix: [u8; 16], key: [u8; 32]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(48)
+    buf.push_bytes(prefix)
+    buf.push_bytes(key)
+    host_relay_b64url_encode(buf.view_of())
+}
+
+priv fn relay_decode_pkcs8(b64: str, prefix: [u8; 16]) -> [u8; 32] fails { ServerError } {
+    let raw = host_relay_b64url_decode(b64)?
+    if raw.len() == 32 {
+        return relay_bytes_to_arr32(raw.view_of())?
+    }
+    if raw.len() != 48 {
+        fail ServerError.InvalidArg { detail: "invalid PKCS#8 key length ${raw.len()}" }
+    }
+    for i in 0u64..16u64 {
+        if raw.byte(i) != prefix[i] {
+            fail ServerError.InvalidArg { detail: "invalid PKCS#8 key prefix" }
+        }
+    }
+    relay_bytes_to_arr32(raw.view_range(16, 48))?
+}
+
+/// Derives self-certifying `relayHostId` = `base64url(sha256(rawX25519Pub))[0..16]`.
+pub fn host_relay_derive_host_id(x25519_pub_b64: str) -> str fails { ServerError } {
+    let raw = host_relay_b64url_decode(x25519_pub_b64)?
+    if raw.len() != 32 {
+        fail ServerError.InvalidArg { detail: "X25519 public key must be 32 bytes" }
+    }
+    let digest_b64 = host_relay_sha256_b64url(raw.view_of())
+    host_str_slice(digest_b64, 0, 16)
+}
+
+/// Validates device ID format (`^[A-Za-z0-9_-]{8,64}$`).
+pub fn host_relay_valid_device_id(id: str) -> bool {
+    if id.len() < 8 || id.len() > 64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Named inputs for `host_relay_build_proof_transcript` (prevents argument transposition).
+pub struct HostRelayProofInputs {
+    pub relay_host_id: str
+    pub relay_epoch: i64
+    pub challenge_id: str
+    pub nonce_b64: str
+    pub x25519_pub_b64: str
+    pub ed25519_pub_b64: str
+}
+
+/// Builds the canonical host control proof transcript matching `buildHostProofTranscript`.
+pub fn host_relay_build_proof_transcript(inp: HostRelayProofInputs) -> str {
+    "yuki-relay-host-proof-v1\n${inp.relay_host_id}\n${inp.relay_epoch}\n${inp.challenge_id}\n${inp.nonce_b64}\n${inp.x25519_pub_b64}\n${inp.ed25519_pub_b64}"
+}
+
+/// Named inputs for `host_relay_build_device_auth_msg` (prevents argument transposition).
+pub struct HostRelayDeviceAuthInputs {
+    pub transcript_hash_b64: str
+    pub device_id: str
+    pub mode: str
+    pub pair_nonce: str
+}
+
+/// Builds the canonical device authentication message matching `buildDeviceAuthMessage`.
+pub fn host_relay_build_device_auth_msg(inp: HostRelayDeviceAuthInputs) -> str {
+    "yuki-device-auth-v1\n${inp.mode}\n${inp.device_id}\n${inp.transcript_hash_b64}\n${inp.pair_nonce}"
+}
+
+// ============================================================================
+// Persistent Host Identity (`<data-dir>/relay-keypair.json`, mode 0600)
+// ============================================================================
+
+/// Persistent host cryptographic identity (X25519 static key + Ed25519 signing key).
+pub struct HostRelayIdentity {
+    pub relay_host_id: str
+    pub x25519_priv: [u8; 32]
+    pub x25519_pub_b64: str
+    pub ed25519_priv: [u8; 32]
+    pub ed25519_pub_b64: str
+}
+
+/// Tightens an existing file's POSIX permissions to `0600` atomically via `std.sys.Fs`.
+priv fn relay_enforce_file_mode_0600(path: str) needs { std.sys.Fs } fails { ServerError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail io_err("relay.keypair_stat", err),
+    }
+    if (st.mode & 511u16) == 384u16 {
+        return
+    }
+    let raw_bytes = std.bytes.Bytes.with_capacity(if st.len > 0u64 { st.len } else { 512u64 })
+    try {
+        std.sys.Fs.read_into(path, mut raw_bytes)?
+    } catch {
+        err => fail io_err("relay.keypair_reread_chmod", err),
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp_path = std.path.OsPath.from_str("$path.chmod-$pid-$nonce")
+    try {
+        let fd = std.sys.Fs.open_mode_os(tmp_path, .CreateNew, 384u32)?
+        {
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, raw_bytes.view_of())?
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        std.sys.Fs.rename_os(tmp_path, std.path.OsPath.from_str(path))?
+    } catch {
+        err => {
+            std.sys.Fs.remove_os(tmp_path) ?? ()
+            fail io_err("relay.keypair_chmod", err)
+        },
+    }
+}
+
+/// Returns the OS hostname (matching `os.hostname()` in Node), falling back to `"yuki-host"`.
+pub fn host_relay_os_hostname() -> str needs { std.sys.Env } {
+    match try std.sys.Env.hostname() {
+        .Ok(h) if !h.trim().is_empty() => h.trim(),
+        _ => "yuki-host",
+    }
+}
+
+/// Loads or atomically creates `<data_dir>/relay-keypair.json` (mode `0600`, PKCS#8 compatible
+/// with Node `apps/host/src/relay/keypair.ts`). Refuses to regenerate a corrupt existing file.
+pub fn host_relay_load_or_create_identity(
+    data_dir: str,
+) -> HostRelayIdentity needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    host_ensure_private_dir(data_dir)?
+    let path = std.path.join(data_dir, "relay-keypair.json")
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail io_err("relay.keypair_exists", err),
+    }
+    if exists {
+        let raw = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail ServerError.Io {
+                context: "relay.keypair_read",
+                detail: "relay keypair at $path exists but cannot be read (refusing to regenerate): ${kind.message()}",
+            },
+            std.Malformed { .. } => fail ServerError.InvalidArg {
+                detail: "relay keypair at $path is not valid UTF-8 (refusing to regenerate)",
+            },
+        }
+        let raw_bytes = host_str_bytes(raw)
+        let cur = std.json.Cursor.new(raw_bytes.view_of())
+        let doc = match try cur.next_doc() {
+            .Ok(.Some(d)) => d,
+            _ => fail ServerError.InvalidArg {
+                detail: "relay keypair at $path is corrupt JSON (refusing to regenerate)",
+            },
+        }
+        let v = acp_json_opt_i64(doc, "v") ?? 0
+        if v != 1 {
+            fail ServerError.InvalidArg {
+                detail: "relay keypair at $path has invalid format version (refusing to regenerate)",
+            }
+        }
+        let stored_id = match acp_json_opt_str(doc, "relayHostId") {
+            .Some(s) if !s.is_empty() => s,
+            _ => fail ServerError.InvalidArg {
+                detail: "relay keypair at $path is missing relayHostId (refusing to regenerate)",
+            },
+        }
+        let x_obj = match acp_json_opt_field(doc, "x25519") {
+            .Some(o) => o,
+            .None => fail ServerError.InvalidArg {
+                detail: "relay keypair at $path is missing x25519 (refusing to regenerate)",
+            },
+        }
+        let ed_obj = match acp_json_opt_field(doc, "ed25519") {
+            .Some(o) => o,
+            .None => fail ServerError.InvalidArg {
+                detail: "relay keypair at $path is missing ed25519 (refusing to regenerate)",
+            },
+        }
+        let x_pub_b64 = match acp_json_opt_str(x_obj, "publicKeyB64") {
+            .Some(s) if !s.is_empty() => s,
+            _ => fail ServerError.InvalidArg { detail: "relay keypair missing x25519.publicKeyB64" },
+        }
+        let x_priv_b64 = match acp_json_opt_str(x_obj, "privateKeyPkcs8B64") {
+            .Some(s) if !s.is_empty() => s,
+            _ => fail ServerError.InvalidArg { detail: "relay keypair missing x25519.privateKeyPkcs8B64" },
+        }
+        let ed_pub_b64 = match acp_json_opt_str(ed_obj, "publicKeyB64") {
+            .Some(s) if !s.is_empty() => s,
+            _ => fail ServerError.InvalidArg { detail: "relay keypair missing ed25519.publicKeyB64" },
+        }
+        let ed_priv_b64 = match acp_json_opt_str(ed_obj, "privateKeyPkcs8B64") {
+            .Some(s) if !s.is_empty() => s,
+            _ => fail ServerError.InvalidArg { detail: "relay keypair missing ed25519.privateKeyPkcs8B64" },
+        }
+        let derived = host_relay_derive_host_id(x_pub_b64)?
+        if derived != stored_id {
+            fail ServerError.InvalidArg {
+                detail: "relay keypair at $path has mismatched relayHostId (refusing to regenerate)",
+            }
+        }
+        let x_priv = relay_decode_pkcs8(x_priv_b64, PKCS8_X25519_PREFIX)?
+        let ed_priv = relay_decode_pkcs8(ed_priv_b64, PKCS8_ED25519_PREFIX)?
+        relay_enforce_file_mode_0600(path)?
+        return HostRelayIdentity {
+            relay_host_id: stored_id,
+            x25519_priv: x_priv,
+            x25519_pub_b64: x_pub_b64,
+            ed25519_priv: ed_priv,
+            ed25519_pub_b64: ed_pub_b64,
+        }
+    }
+
+    let x_priv = relay_random_32()?
+    let x_pub = std.crypto.x25519_public(x_priv)
+    let x_pub_b64 = host_relay_b64url_encode(x_pub)
+    let ed_priv = relay_random_32()?
+    let ed_pub = std.crypto.ed25519_public(ed_priv)
+    let ed_pub_b64 = host_relay_b64url_encode(ed_pub)
+    let relay_host_id = host_relay_derive_host_id(x_pub_b64)?
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_i64("v", 1)
+    w.field_str("relayHostId", relay_host_id)
+    w.key("x25519")
+    w.begin_object()
+    w.field_str("publicKeyB64", x_pub_b64)
+    w.field_str("privateKeyPkcs8B64", relay_encode_pkcs8(PKCS8_X25519_PREFIX, x_priv))
+    w.end_object()
+    w.key("ed25519")
+    w.begin_object()
+    w.field_str("publicKeyB64", ed_pub_b64)
+    w.field_str("privateKeyPkcs8B64", relay_encode_pkcs8(PKCS8_ED25519_PREFIX, ed_priv))
+    w.end_object()
+    w.end_object()
+    let json_bytes = w.finish_bytes()
+    json_bytes.push_byte('\n')
+    host_publish_new(path, json_bytes.view_of())?
+
+    HostRelayIdentity {
+        relay_host_id,
+        x25519_priv: x_priv,
+        x25519_pub_b64: x_pub_b64,
+        ed25519_priv: ed_priv,
+        ed25519_pub_b64: ed_pub_b64,
+    }
+}
+
+/// Signs `msg` with the host Ed25519 private key and returns Base64URL signature.
+pub fn host_relay_sign_ed25519(identity: HostRelayIdentity, msg: str) -> str {
+    let mb = host_str_bytes(msg)
+    let sig = std.crypto.ed25519_sign_bytes(identity.ed25519_priv, mb.view_of())
+    host_relay_b64url_encode(sig)
+}
+
+/// Verifies a Base64URL Ed25519 signature over `msg` using a Base64URL 32-byte raw public key.
+pub fn host_relay_verify_ed25519(pub_key_b64: str, sig_b64: str, msg: str) -> bool {
+    let pk_bytes = match try host_relay_b64url_decode(pub_key_b64) {
+        .Ok(b) if b.len() == 32 => b,
+        _ => return false,
+    }
+    let pk = match try relay_bytes_to_arr32(pk_bytes.view_of()) {
+        .Ok(a) => a,
+        .Err(_) => return false,
+    }
+    let sig_bytes = match try host_relay_b64url_decode(sig_b64) {
+        .Ok(b) if b.len() == 64 => b,
+        _ => return false,
+    }
+    let mb = host_str_bytes(msg)
+    std.crypto.ed25519_verify_bytes(pk, mb.view_of(), sig_bytes.view_of()) is .Valid
+}
+
+// ============================================================================
+// E2EE v1 Cipher Session (`packages/relay-contract/src/crypto.ts`)
+// ============================================================================
+
+/// Client -> Host E2EE v1 handshake hello.
+pub struct HostRelayE2eeHello {
+    pub client_ephemeral_pub_b64: str
+    pub client_nonce_b64: str
+}
+
+/// Host -> Client E2EE v1 handshake ready.
+pub struct HostRelayE2eeReady {
+    pub session_id_b64: str
+    pub host_ephemeral_pub_b64: str
+    pub host_nonce_b64: str
+}
+
+/// Stateful host-side E2EE v1 session (dual-X25519 + HKDF-SHA256 + AES-256-GCM).
+pub struct HostRelayE2eeSession {
+    pub session_id: [u8; 32]
+    pub transcript_hash_b64: str
+    priv c2h_key: [u8; 32]
+    priv h2c_key: [u8; 32]
+    pub send_wire_ctr: u64
+    priv send_auth_ctr: u64
+    priv send_bin_ctr: u64
+    pub recv_wire_ctr: u64
+    priv recv_auth_ctr: u64
+    priv recv_bin_ctr: u64
+    pub consecutive_failures: u32
+    pub locked_out: bool
+}
+
+/// Parses an `E2eeHello` JSON cursor (must have `v == 1` and non-empty ephemeral pub & nonce).
+pub fn host_relay_parse_e2ee_hello_cursor(c: std.json.Cursor) -> Option<HostRelayE2eeHello> {
+    let v = acp_json_opt_i64(c, "v") ?? 0
+    if v != HOST_RELAY_E2EE_VERSION {
+        return .None
+    }
+    let eph = match acp_json_opt_str(c, "clientEphemeralPubB64") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let nonce = match acp_json_opt_str(c, "clientNonceB64") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    .Some(HostRelayE2eeHello {
+        client_ephemeral_pub_b64: eph,
+        client_nonce_b64: nonce,
+    })
+}
+
+/// Serializes `HostRelayE2eeReady` to JSON.
+pub fn host_relay_encode_e2ee_ready_json(ready: HostRelayE2eeReady) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_i64("v", HOST_RELAY_E2EE_VERSION)
+    w.field_str("sessionIdB64", ready.session_id_b64)
+    w.field_str("hostEphemeralPubB64", ready.host_ephemeral_pub_b64)
+    w.field_str("hostNonceB64", ready.host_nonce_b64)
+    w.end_object()
+    w.finish()
+}
+
+/// Prepares a host-side E2EE v1 session matching `E2eeSession.forHost` in `@yuki/relay-contract`.
+pub fn host_relay_e2ee_prepare(
+    identity: HostRelayIdentity,
+    hello: HostRelayE2eeHello,
+) -> (HostRelayE2eeSession, HostRelayE2eeReady) needs { std.sys.Random } fails { ServerError } {
+    let client_eph_bytes = host_relay_b64url_decode(hello.client_ephemeral_pub_b64)?
+    let client_eph = relay_bytes_to_arr32(client_eph_bytes.view_of())?
+    let client_nonce = host_relay_b64url_decode(hello.client_nonce_b64)?
+    if client_nonce.len() == 0 {
+        fail ServerError.InvalidArg { detail: "empty clientNonceB64" }
+    }
+
+    let host_eph_priv = relay_random_32()?
+    let host_eph_pub = std.crypto.x25519_public(host_eph_priv)
+    let host_eph_pub_b64 = host_relay_b64url_encode(host_eph_pub)
+    let session_id = relay_random_32()?
+    let session_id_b64 = host_relay_b64url_encode(session_id)
+    let host_nonce = relay_random_32()?
+    let host_nonce_b64 = host_relay_b64url_encode(host_nonce)
+
+    let canonical = "yuki-e2ee-v1\n${identity.relay_host_id}\n${identity.x25519_pub_b64}\n${hello.client_ephemeral_pub_b64}\n${hello.client_nonce_b64}\n$session_id_b64\n$host_eph_pub_b64\n$host_nonce_b64"
+    let canon_bytes = host_str_bytes(canonical)
+    let transcript_hash = std.crypto.sha256(canon_bytes.view_of())
+    let transcript_hash_b64 = host_relay_b64url_encode(transcript_hash)
+
+    let ee = try {
+        std.crypto.x25519_shared(host_eph_priv, client_eph)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail ServerError.InvalidArg {
+            detail: "low-order client ephemeral X25519 key",
+        },
+    }
+    let es = try {
+        std.crypto.x25519_shared(identity.x25519_priv, client_eph)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail ServerError.InvalidArg {
+            detail: "low-order client ephemeral X25519 key",
+        },
+    }
+
+    let ikm = std.bytes.Bytes.with_capacity(64)
+    ikm.push_bytes(ee)
+    ikm.push_bytes(es)
+
+    let label = "yuki-e2ee-v1"
+    let salt_in = std.bytes.Bytes.with_capacity(label.len() + client_nonce.len() + 32)
+    salt_in.push_str(label)
+    salt_in.push_bytes(client_nonce.view_of())
+    salt_in.push_bytes(host_nonce)
+    let salt = std.crypto.sha256(salt_in.view_of())
+
+    let info = std.bytes.Bytes.with_capacity(label.len() + 32)
+    info.push_str(label)
+    info.push_bytes(transcript_hash)
+
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm.view_of())
+    let okm = try {
+        std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail ServerError.Assertion { detail: "hkdf expand failed" },
+    }
+    let c2h_key = relay_bytes_to_arr32(okm.view_of()[0..32])?
+    let h2c_key = relay_bytes_to_arr32(okm.view_of()[32..64])?
+
+    let sess = HostRelayE2eeSession {
+        session_id,
+        transcript_hash_b64,
+        c2h_key,
+        h2c_key,
+        send_wire_ctr: 0u64,
+        send_auth_ctr: 0u64,
+        send_bin_ctr: 0u64,
+        recv_wire_ctr: 0u64,
+        recv_auth_ctr: 0u64,
+        recv_bin_ctr: 0u64,
+        consecutive_failures: 0u32,
+        locked_out: false,
+    }
+    let ready = HostRelayE2eeReady {
+        session_id_b64,
+        host_ephemeral_pub_b64: host_eph_pub_b64,
+        host_nonce_b64,
+    }
+    (sess, ready)
+}
+
+priv fn relay_e2ee_build_header(
+    session_id: [u8; 32],
+    direction: u8,
+    payload_type: u8,
+    counter: u64,
+) -> std.bytes.Bytes {
+    let hdr = std.bytes.Bytes.with_capacity(HOST_RELAY_E2EE_HEADER_BYTES)
+    hdr.push_bytes(session_id)
+    hdr.push_byte(direction)
+    hdr.push_byte(payload_type)
+    hdr.push_byte(((counter >> 56) & 0xFFu64).to_u8())
+    hdr.push_byte(((counter >> 48) & 0xFFu64).to_u8())
+    hdr.push_byte(((counter >> 40) & 0xFFu64).to_u8())
+    hdr.push_byte(((counter >> 32) & 0xFFu64).to_u8())
+    hdr.push_byte(((counter >> 24) & 0xFFu64).to_u8())
+    hdr.push_byte(((counter >> 16) & 0xFFu64).to_u8())
+    hdr.push_byte(((counter >> 8) & 0xFFu64).to_u8())
+    hdr.push_byte((counter & 0xFFu64).to_u8())
+    hdr
+}
+
+priv fn relay_e2ee_build_iv(direction: u8, payload_type: u8, counter: u64) -> [u8; 12] {
+    [
+        direction,
+        payload_type,
+        0u8,
+        0u8,
+        ((counter >> 56) & 0xFFu64).to_u8(),
+        ((counter >> 48) & 0xFFu64).to_u8(),
+        ((counter >> 40) & 0xFFu64).to_u8(),
+        ((counter >> 32) & 0xFFu64).to_u8(),
+        ((counter >> 24) & 0xFFu64).to_u8(),
+        ((counter >> 16) & 0xFFu64).to_u8(),
+        ((counter >> 8) & 0xFFu64).to_u8(),
+        (counter & 0xFFu64).to_u8(),
+    ]
+}
+
+/// Seals a Host -> Client E2EE v1 frame (42-byte header AAD + AES-256-GCM ciphertext + 16-byte tag).
+/// Locks out before counter wrap-around (`u64::MAX`) to guarantee strict nonce uniqueness.
+pub fn HostRelayE2eeSession.encrypt(
+    mut s: HostRelayE2eeSession,
+    payload_type: u8,
+    plain: [u8],
+) -> std.bytes.Bytes fails { ServerError } {
+    if s.locked_out {
+        fail ServerError.InvalidArg { detail: "E2EE session locked out" }
+    }
+    let counter = if payload_type == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
+        if s.send_wire_ctr == std.u64.MAX {
+            s.locked_out = true
+            fail ServerError.Framing { detail: "E2EE send counter exhausted" }
+        }
+        let c = s.send_wire_ctr
+        s.send_wire_ctr += 1u64
+        c
+    } else if payload_type == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
+        if s.send_auth_ctr == std.u64.MAX {
+            s.locked_out = true
+            fail ServerError.Framing { detail: "E2EE send counter exhausted" }
+        }
+        let c = s.send_auth_ctr
+        s.send_auth_ctr += 1u64
+        c
+    } else if payload_type == HOST_RELAY_E2EE_TYPE_BINARY {
+        if s.send_bin_ctr == std.u64.MAX {
+            s.locked_out = true
+            fail ServerError.Framing { detail: "E2EE send counter exhausted" }
+        }
+        let c = s.send_bin_ctr
+        s.send_bin_ctr += 1u64
+        c
+    } else {
+        fail ServerError.InvalidArg { detail: "invalid E2EE payloadType $payload_type" }
+    }
+    let hdr = relay_e2ee_build_header(s.session_id, HOST_RELAY_E2EE_DIR_H2C, payload_type, counter)
+    let iv = relay_e2ee_build_iv(HOST_RELAY_E2EE_DIR_H2C, payload_type, counter)
+    let out = std.bytes.Bytes.with_capacity(HOST_RELAY_E2EE_HEADER_BYTES + plain.len + HOST_RELAY_E2EE_TAG_BYTES)
+    out.push_bytes(hdr.view_of())
+    try {
+        std.crypto.aes_gcm_seal(s.h2c_key, iv, hdr.view_of(), plain, mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => fail ServerError.Assertion { detail: "AES-256-GCM seal failed" },
+    }
+    out
+}
+
+priv fn relay_e2ee_record_fail(mut s: HostRelayE2eeSession, reason: str) fails { ServerError } {
+    s.consecutive_failures += 1u32
+    if s.consecutive_failures >= HOST_RELAY_MAX_DECRYPT_FAILURES {
+        s.locked_out = true
+    }
+    fail ServerError.Framing { detail: reason.clone() }
+}
+
+/// Opens a Client -> Host E2EE v1 frame, enforcing sessionId, direction, strict monotonic counter,
+/// GCM authentication tag, and 5-consecutive-failure lockout.
+pub fn HostRelayE2eeSession.decrypt(
+    mut s: HostRelayE2eeSession,
+    frame: [u8],
+) -> (u8, std.bytes.Bytes) fails { ServerError } {
+    if s.locked_out {
+        fail ServerError.Framing { detail: "E2EE session locked out" }
+    }
+    if frame.len < HOST_RELAY_E2EE_HEADER_BYTES + HOST_RELAY_E2EE_TAG_BYTES {
+        relay_e2ee_record_fail(mut s, "E2EE frame too short")?
+    }
+    for i in 0u64..32u64 {
+        if frame[i] != s.session_id[i] {
+            relay_e2ee_record_fail(mut s, "E2EE sessionId mismatch")?
+        }
+    }
+    let dir = frame[32]
+    if dir != HOST_RELAY_E2EE_DIR_C2H {
+        relay_e2ee_record_fail(mut s, "E2EE unexpected frame direction")?
+    }
+    let ptype = frame[33]
+    if ptype != HOST_RELAY_E2EE_TYPE_WIRE_TEXT
+        && ptype != HOST_RELAY_E2EE_TYPE_AUTH_JSON
+        && ptype != HOST_RELAY_E2EE_TYPE_BINARY
+    {
+        relay_e2ee_record_fail(mut s, "E2EE unknown payload type")?
+    }
+    let counter: u64 = (frame[34].to_u64() << 56)
+        | (frame[35].to_u64() << 48)
+        | (frame[36].to_u64() << 40)
+        | (frame[37].to_u64() << 32)
+        | (frame[38].to_u64() << 24)
+        | (frame[39].to_u64() << 16)
+        | (frame[40].to_u64() << 8)
+        | frame[41].to_u64()
+    let expected = if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
+        s.recv_wire_ctr
+    } else if ptype == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
+        s.recv_auth_ctr
+    } else {
+        s.recv_bin_ctr
+    }
+    if counter != expected {
+        relay_e2ee_record_fail(mut s, "E2EE counter mismatch")?
+    }
+    let aad = frame[0..42]
+    let sealed = frame[42..frame.len]
+    let iv = relay_e2ee_build_iv(HOST_RELAY_E2EE_DIR_C2H, ptype, counter)
+    let plain = std.bytes.Bytes.with_capacity(sealed.len - HOST_RELAY_E2EE_TAG_BYTES)
+    let open_ok = try {
+        std.crypto.aes_gcm_open(s.c2h_key, iv, aad, sealed, mut plain)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false,
+    }
+    if !open_ok {
+        relay_e2ee_record_fail(mut s, "E2EE authentication tag verification failed")?
+    }
+    s.consecutive_failures = 0u32
+    if expected == std.u64.MAX {
+        s.locked_out = true
+    } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT {
+        s.recv_wire_ctr += 1u64
+    } else if ptype == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
+        s.recv_auth_ctr += 1u64
+    } else {
+        s.recv_bin_ctr += 1u64
+    }
+    (ptype, plain)
+}
+
+// ============================================================================
+// Client Auth Payload Codec & Pairing Offer URI Encoder
+// ============================================================================
+
+/// Decoded client `e2ee-auth` control message.
+pub enum HostRelayClientAuth {
+    Pair {
+        transcript_hash_b64: str
+        pair_nonce: str
+        device_id: str
+        device_name: str
+        device_pub_key_b64: str
+        signature_b64: str
+        resume_token_hash: str
+        install_req_id: str
+    }
+    Device {
+        transcript_hash_b64: str
+        device_id: str
+        signature_b64: str
+    }
+    Rotate {
+        req_id: str
+        resume_token_hash: str
+    }
+}
+
+/// Parses an encrypted client `AuthJson` payload (`e2ee-auth` or `e2ee-rotate-credential`).
+pub fn host_relay_parse_client_auth(text: str) -> Option<HostRelayClientAuth> {
+    let raw = host_str_bytes(text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    }
+    let msg_type = match acp_json_opt_str(doc, "type") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if msg_type == "e2ee-rotate-credential" {
+        let req_id = match acp_json_opt_str(doc, "reqId") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .None,
+        }
+        let rhash = match acp_json_opt_str(doc, "resumeTokenHash") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .None,
+        }
+        return .Some(.Rotate { req_id, resume_token_hash: rhash })
+    }
+    if msg_type != "e2ee-auth" {
+        return .None
+    }
+    if (acp_json_opt_i64(doc, "v") ?? 0) != HOST_RELAY_E2EE_VERSION {
+        return .None
+    }
+    let th = match acp_json_opt_str(doc, "transcriptHashB64") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let dev_id = match acp_json_opt_str(doc, "deviceId") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let sig = match acp_json_opt_str(doc, "signatureB64") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let mode = match acp_json_opt_str(doc, "mode") {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if mode == "device" {
+        return .Some(.Device {
+            transcript_hash_b64: th,
+            device_id: dev_id,
+            signature_b64: sig,
+        })
+    }
+    if mode == "pair" {
+        let pair_nonce = match acp_json_opt_str(doc, "pairNonce") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .None,
+        }
+        let dev_name = acp_json_opt_str(doc, "deviceName") ?? ""
+        let dev_pub = match acp_json_opt_str(doc, "devicePubKeyB64") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .None,
+        }
+        let rhash = match acp_json_opt_str(doc, "resumeTokenHash") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .None,
+        }
+        let req_id = match acp_json_opt_str(doc, "installReqId") {
+            .Some(s) if !s.is_empty() => s,
+            _ => return .None,
+        }
+        return .Some(.Pair {
+            transcript_hash_b64: th,
+            pair_nonce,
+            device_id: dev_id,
+            device_name: dev_name,
+            device_pub_key_b64: dev_pub,
+            signature_b64: sig,
+            resume_token_hash: rhash,
+            install_req_id: req_id,
+        })
+    }
+    .None
+}
+
+/// Encodes `e2ee-authenticated` JSON reply signed by the host Ed25519 identity key.
+pub fn host_relay_encode_authenticated_json(
+    identity: HostRelayIdentity,
+    transcript_hash_b64: str,
+    device_id: str,
+    resume_committed: Option<bool>,
+    resume_expires_at: Option<i64>,
+) -> str {
+    let host_sig = host_relay_sign_ed25519(
+        identity,
+        "yuki-host-auth-v1\n$transcript_hash_b64\n$device_id",
+    )
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("type", "e2ee-authenticated")
+    w.field_i64("v", HOST_RELAY_E2EE_VERSION)
+    w.field_str("transcriptHashB64", transcript_hash_b64)
+    w.field_str("deviceId", device_id)
+    w.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+    w.field_str("hostSignatureB64", host_sig)
+    if resume_committed is .Some(rc) {
+        w.field_bool("resumeCommitted", rc)
+    }
+    if resume_expires_at is .Some(re) {
+        w.field_i64("resumeExpiresAt", re)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a v2 pairing offer URI (`yuki://pair?v=2&code=...`) matching `encodePairingOffer`.
+pub fn host_relay_encode_pairing_uri(
+    identity: HostRelayIdentity,
+    host_name: str,
+    pair_nonce: str,
+    expires_at: i64,
+    relay_url: str,
+    relay_epoch: i64,
+    invite_token: str,
+    direct_origins: Vec<str> = [],
+    mode: str = "relay-only",
+) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_i64("v", 2)
+    w.field_str("relayHostId", identity.relay_host_id)
+    w.field_str("hostName", host_name)
+    w.field_str("hostX25519PubB64", identity.x25519_pub_b64)
+    w.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+    host_json_write_str_array(mut w, "directOrigins", direct_origins)
+    w.field_str("pairNonce", pair_nonce)
+    w.field_i64("expiresAt", expires_at)
+    w.key("relay")
+    w.begin_object()
+    w.field_str("url", relay_url)
+    w.field_i64("relayEpoch", relay_epoch)
+    w.field_str("inviteToken", invite_token)
+    w.field_i64("inviteExpiresAt", expires_at)
+    w.end_object()
+    w.field_str("mode", mode)
+    w.end_object()
+    let json = w.finish_bytes()
+    let code = host_relay_b64url_encode(json.view_of())
+    "yuki://pair?v=2&code=$code"
+}
+
+// ============================================================================
+// Physical LAN IPv4 Picker & Direct Origins (`apps/host/src/relay/lan.ts`)
+// ============================================================================
+
+priv fn relay_lan_is_virtual_iface(iface_lower: str) -> bool {
+    host_starts_with(iface_lower, "lo")
+        || host_starts_with(iface_lower, "utun")
+        || host_starts_with(iface_lower, "tun")
+        || host_starts_with(iface_lower, "tap")
+        || host_starts_with(iface_lower, "awdl")
+        || host_starts_with(iface_lower, "llw")
+        || host_starts_with(iface_lower, "bridge")
+        || host_starts_with(iface_lower, "docker")
+        || host_starts_with(iface_lower, "br-")
+        || host_starts_with(iface_lower, "veth")
+        || host_starts_with(iface_lower, "virbr")
+        || host_starts_with(iface_lower, "vmnet")
+        || host_starts_with(iface_lower, "vboxnet")
+        || host_starts_with(iface_lower, "tailscale")
+        || host_starts_with(iface_lower, "wg")
+        || host_starts_with(iface_lower, "zt")
+        || host_starts_with(iface_lower, "anpi")
+}
+
+priv fn relay_lan_is_private_172(ip: str) -> bool {
+    if !host_starts_with(ip, "172.") {
+        return false
+    }
+    let dot2 = match host_str_find_byte(ip, '.', 4u64) {
+        .Some(pos) => pos,
+        .None => return false,
+    }
+    let second_str = host_str_slice(ip, 4u64, dot2)
+    let second_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(second_str)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match second_opt {
+        .Some(v) => v >= 16u64 && v <= 31u64,
+        .None => false,
+    }
+}
+
+priv fn relay_lan_is_excluded_ipv4(ip: str) -> bool {
+    ip.is_empty()
+        || ip == "0.0.0.0"
+        || host_starts_with(ip, "127.")
+        || host_starts_with(ip, "169.254.")
+}
+
+/// Scores a `(iface_name, ipv4)` candidate matching `apps/host/src/relay/lan.ts::scoreLanInterface`.
+pub fn host_relay_score_lan_ipv4(iface_name: str, address: str) -> i64 {
+    let lower = host_ascii_lower(iface_name)
+    let score: i64 = 0i64
+    if !lower.is_empty() && !relay_lan_is_virtual_iface(lower) {
+        score += 100i64
+    }
+    if host_starts_with(address, "192.168.") {
+        score += 30i64
+    } else if host_starts_with(address, "10.") {
+        score += 20i64
+    } else if relay_lan_is_private_172(address) {
+        score += 10i64
+    } else {
+        score += 5i64
+    }
+    if lower == "en0" || lower == "wlan0" || lower == "eth0" || lower == "wi-fi" || lower == "wifi" {
+        score += 5i64
+    }
+    score
+}
+
+/// Selects the highest-scoring non-loopback, non-link-local IPv4 address from `(iface, ip)` pairs.
+pub fn host_relay_pick_lan_ipv4_from(candidates: Vec<(str, str)>) -> Option<str> {
+    let best_ip: Option<str> = .None
+    let best_score: i64 = -1i64
+    for i in 0..candidates.len() {
+        let (iface, ip) = candidates[i]
+        if relay_lan_is_excluded_ipv4(ip) {
+            continue
+        }
+        let sc = host_relay_score_lan_ipv4(iface, ip)
+        if best_ip.is_none() || sc > best_score {
+            best_ip = .Some(ip.clone())
+            best_score = sc
+        }
+    }
+    best_ip
+}
+
+priv fn relay_lan_parse_ip_addr_output(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_end = host_str_find_byte(text, '\n', pos) ?? n
+        let line = host_str_slice(text, pos, line_end).trim()
+        pos = line_end + 1u64
+        if line.is_empty() {
+            continue
+        }
+        let colon = match host_str_find_byte(line, ':', 0u64) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let p = colon + 1u64
+        while p < line.len() && (line.byte(p) == ' ' || line.byte(p) == '\t') {
+            p += 1u64
+        }
+        let iface_end = p
+        while iface_end < line.len() && line.byte(iface_end) != ' ' && line.byte(iface_end) != '\t' && line.byte(iface_end) != '@' {
+            iface_end += 1u64
+        }
+        let iface = host_str_slice(line, p, iface_end)
+        let inet_pos: Option<u64> = .None
+        for k in iface_end..line.len() {
+            if k + 6u64 <= line.len()
+                && (line.byte(k) == ' ' || line.byte(k) == '\t')
+                && line.byte(k + 1u64) == 'i'
+                && line.byte(k + 2u64) == 'n'
+                && line.byte(k + 3u64) == 'e'
+                && line.byte(k + 4u64) == 't'
+                && (line.byte(k + 5u64) == ' ' || line.byte(k + 5u64) == '\t')
+            {
+                inet_pos = .Some(k + 6u64)
+                break
+            }
+        }
+        let .Some(ip_start_init) = inet_pos else { continue }
+        let ip_start = ip_start_init
+        while ip_start < line.len() && (line.byte(ip_start) == ' ' || line.byte(ip_start) == '\t') {
+            ip_start += 1u64
+        }
+        let ip_end = ip_start
+        while ip_end < line.len() && line.byte(ip_end) != '/' && line.byte(ip_end) != ' ' && line.byte(ip_end) != '\t' {
+            ip_end += 1u64
+        }
+        let ip = host_str_slice(line, ip_start, ip_end)
+        if !iface.is_empty() && !relay_lan_is_excluded_ipv4(ip) {
+            out.push((iface, ip))
+        }
+    }
+    out
+}
+
+/// Discovers non-loopback LAN IPv4 using `std.sys.Net.local_addrs()` only (no subprocess needed).
+pub fn host_relay_pick_lan_ipv4_net() -> Option<str> needs { std.sys.Net } {
+    let addrs = match try std.sys.Net.local_addrs() {
+        .Ok(a) => a,
+        .Err(_) => return .None,
+    }
+    let fallback: Vec<(str, str)> = []
+    for i in 0..addrs.len() {
+        let ip_txt = addrs[i].text()
+        if !relay_lan_is_excluded_ipv4(ip_txt) {
+            fallback.push(("eth", ip_txt))
+        }
+    }
+    host_relay_pick_lan_ipv4_from(fallback)
+}
+
+/// Discovers physical LAN IPv4 addresses, preferring `ip -o -4 addr show` interface names
+/// when available and falling back to `std.sys.Net.local_addrs()`.
+pub fn host_relay_pick_lan_ipv4() -> Option<str> needs { std.sys.Net, std.sys.Process } {
+    if std.os.linux() {
+        let cmd = std.sys.command("ip")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "-4")
+        std.sys.arg(mut cmd, "addr")
+        std.sys.arg(mut cmd, "show")
+        std.sys.timeout(mut cmd, 2_000_000_000u64)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            if out.status is .Code { code: 0u8 } {
+                let parsed = relay_lan_parse_ip_addr_output(out.stdout)
+                if host_relay_pick_lan_ipv4_from(parsed) is .Some(ip) {
+                    return .Some(ip)
+                }
+            }
+        }
+    }
+    host_relay_pick_lan_ipv4_net()
+}
+
+/// Returns `true` iff `host` is a loopback bind address (`127.*`, `::1`, `localhost`).
+pub fn host_relay_is_loopback_host(host: str) -> bool {
+    let trimmed = host_ascii_lower(host.trim())
+    let clean = if trimmed.len() >= 2 && trimmed.byte(0) == '[' && trimmed.byte(trimmed.len() - 1) == ']' {
+        host_str_slice(trimmed, 1u64, trimmed.len() - 1u64)
+    } else {
+        trimmed
+    }
+    clean == "localhost"
+        || clean == "::1"
+        || clean == "127.0.0.1"
+        || host_starts_with(clean, "127.")
+}
+
+/// Computes `directOrigins` for `PairingOfferV2` matching `apps/host/src/relay/lan.ts::lanDirectOrigins`.
+pub fn host_relay_lan_direct_origins(
+    port: u16,
+    host_hostname: str,
+    allow_direct_origins: bool,
+) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    if port == 0u16 || !allow_direct_origins {
+        return out
+    }
+    let trimmed = host_hostname.trim()
+    let effective = if trimmed.is_empty() { "127.0.0.1" } else { trimmed }
+    if host_relay_is_loopback_host(effective) {
+        return out
+    }
+    if effective == "0.0.0.0" || effective == "::" {
+        let addrs = match try std.sys.Net.local_addrs() {
+            .Ok(a) => a,
+            .Err(_) => return out,
+        }
+        for i in 0..addrs.len() {
+            let ip_txt = addrs[i].text()
+            if !relay_lan_is_excluded_ipv4(ip_txt) {
+                out.push("http://$ip_txt:$port")
+            }
+        }
+        return out
+    }
+    let clean = if effective.len() >= 2 && effective.byte(0) == '[' && effective.byte(effective.len() - 1) == ']' {
+        host_str_slice(effective, 1u64, effective.len() - 1u64)
+    } else {
+        effective
+    }
+    let formatted = if host_str_contains_byte(clean, ':') { "[$clean]" } else { clean }
+    out.push("http://$formatted:$port")
+    out
+}
+
+// ============================================================================
+// Relay Bridge Dynamic Lifecycle & Control Socket Helpers (`M-027`/`M-028`/`M-029`)
+// ============================================================================
+
+priv struct PendingCtlInvite {
+    ctl_fd: i32
+    pair_nonce: str
+    expires_at: i64
+}
+
+priv struct RelayBridgeDynState {
+    active_enabled: bool
+    active_managed_local: bool
+    active_advertise_url: str
+    active_join_secret: Option<str>
+    relay_parsed: HostRelayUrl
+    relay_addr: std.sys.SocketAddr
+    control_resume_secret: Option<str>
+    reconnect_attempts: u32
+    next_connect_at_ms: i64
+    last_cfg_updated_at: i64
+    last_db_sync_ms: i64
+}
+
+priv fn relay_bridge_fail_ctl_waiters(
+    mut poll: std.sys.Poller,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    mut pending_ctl_invites: Map<str, PendingCtlInvite>,
+    mut pending_ctl_installs: Map<str, i32>,
+    reason: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    let ikeys = pending_ctl_invites.keys()
+    for i in 0..ikeys.len() {
+        if pending_ctl_invites.remove(ikeys[i]) is .Some(pi) {
+            relay_ctl_finish_reply(mut poll, mut ctl_conns, pi.ctl_fd, relay_ctl_err_json("relay_invite_failed", reason))
+        }
+    }
+    let ckeys = pending_ctl_installs.keys()
+    for i in 0..ckeys.len() {
+        if pending_ctl_installs.remove(ckeys[i]) is .Some(cfd) {
+            relay_ctl_finish_reply(mut poll, mut ctl_conns, cfd, relay_ctl_install_err_json(reason))
+        }
+    }
+}
+
+priv fn relay_bridge_consume_local_srv(
+    move local_srv: Vec<HostRelayServer>,
+    mut poll: std.sys.Poller,
+) needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
+    for srv in move local_srv {
+        srv.stop(mut poll)
+    }
+}
+
+priv fn relay_bridge_stop_local_srv(
+    mut local_srv: Vec<HostRelayServer>,
+    mut poll: std.sys.Poller,
+) needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
+    let opt: Option<HostRelayServer> = try {
+        .Some(local_srv.swap_remove(0)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match move opt {
+        .Some(srv) => srv.stop(mut poll),
+        .None => (),
+    }
+}
+
+priv fn relay_bridge_disconnect_ctrl_for_reconfig(
+    mut poll: std.sys.Poller,
+    mut ctrl: Vec<RelayControlSock>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    mut pending_invite: Option<PendingInviteFile>,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    mut pending_ctl_invites: Map<str, PendingCtlInvite>,
+    mut pending_ctl_installs: Map<str, i32>,
+) needs { TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let cs_opt: Option<RelayControlSock> = try {
+        .Some(ctrl.swap_remove(0)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if cs_opt is .Some(cs) {
+        if cs.stage == .Open {
+            host_ws_client_encode_close(mut cs.outbox, HOST_WS_CLOSE_NORMAL, "reconfigure")
+            let _ = relay_flush_sock(cs.fd, cs.tls_handle, mut cs.outbox, mut cs.tls_write_want_read)
+        }
+        std.sys.Poll.deregister(mut poll, cs.fd) ?? ()
+        relay_close_sock(cs.fd, cs.tls_handle)
+    }
+    pending_installs.clear()
+    pending_invite = .None
+    pending_db_invites.clear()
+    pending_db_revokes.clear()
+    relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, "relay control disconnected")
+}
+
+priv fn relay_bridge_handle_ctl_client(
+    ev: std.sys.PollEvent,
+    ctl_token: str,
+    config: HostRelayBridgeConfig,
+    relay_epoch: i64,
+    mut dyn: RelayBridgeDynState,
+    mut poll: std.sys.Poller,
+    mut ctrl: Vec<RelayControlSock>,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut nonces: RelayPairNonceStore,
+    mut nonce_scopes: Map<str, Vec<str>>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    mut pending_invite: Option<PendingInviteFile>,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
+    mut local_srv: Vec<HostRelayServer>,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    mut pending_ctl_invites: Map<str, PendingCtlInvite>,
+    mut pending_ctl_installs: Map<str, i32>,
+    mut pending_start_local_fds: Vec<i32>,
+    tick_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let cfd = (ev.token.raw - HOST_RELAY_CTL_FD_BASE).to_i32()
+    let .Some(cc) = ctl_conns.remove(cfd) else { return }
+    let keep_cc = !ev.error || ev.readable
+    if keep_cc && !cc.handled && !cc.waiting && (ev.readable || ev.hangup) {
+        loop {
+            match host_fd_read(cc.fd, mut cc.inbox) {
+                .Done { .. } => {
+                    if cc.inbox.len() > 65_536u64 {
+                        keep_cc = false
+                        break
+                    }
+                    if host_str_find_byte_in_bytes(cc.inbox, '\n') is .Some(nl) {
+                        let lb = std.bytes.Bytes.with_capacity(nl)
+                        lb.push_bytes(cc.inbox.view_range(0u64, nl))
+                        cc.inbox.consume(nl + 1u64)
+                        let line = lb.into_str_lossy()
+                        let rb = host_str_bytes(line)
+                        let cur = std.json.Cursor.new(rb.view_of())
+                        let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+                            .Ok(d) => d,
+                            .Err(_) => .None,
+                        }
+                        let .Some(cdoc) = doc_opt else {
+                            cc.outbox.push_str(relay_ctl_err_json("bad_request", "malformed json"))
+                            cc.outbox.push_byte('\n')
+                            cc.handled = true
+                            break
+                        }
+                        let tok = acp_json_opt_str(cdoc, "token") ?? ""
+                        if !relay_safe_equal(tok, ctl_token) {
+                            cc.outbox.push_str(relay_ctl_err_json("unauthorized", "bad token"))
+                            cc.outbox.push_byte('\n')
+                            cc.handled = true
+                            break
+                        }
+                        let op = acp_json_opt_str(cdoc, "op") ?? ""
+                        if op == "invite-create" {
+                            if ctrl.len() == 0 || !ctrl[0].authed || ctrl[0].stage != .Open {
+                                cc.outbox.push_str(relay_ctl_err_json("relay_not_connected", "Connect this host to a relay before creating a pairing code."))
+                                cc.outbox.push_byte('\n')
+                                cc.handled = true
+                                break
+                            }
+                            let rid = acp_json_opt_str(cdoc, "reqId") ?? ""
+                            let ihash = acp_json_opt_str(cdoc, "inviteTokenHash") ?? ""
+                            let pnonce = acp_json_opt_str(cdoc, "pairNonce") ?? ""
+                            let exp_at = acp_json_opt_i64(cdoc, "expiresAt") ?? (tick_ms + HOST_RELAY_INVITE_TTL_MS)
+                            let max_uses = acp_json_opt_i64(cdoc, "maxUses") ?? RELAY_INVITE_MAX_USES
+                            if rid.is_empty() || ihash.is_empty() || pnonce.is_empty() {
+                                cc.outbox.push_str(relay_ctl_err_json("bad_args", "missing invite fields"))
+                                cc.outbox.push_byte('\n')
+                                cc.handled = true
+                                break
+                            }
+                            if host_json_opt_str_array(cdoc, "scopes") is .Ok(.Some(scs)) {
+                                if !scs.is_empty() {
+                                    nonce_scopes.insert(pnonce.clone(), scs)
+                                }
+                            }
+                            if (try relay_nonce_issue(mut nonces, pnonce, .Relay, exp_at, tick_ms)) is .Err(err) {
+                                let _ = nonce_scopes.remove(pnonce)
+                                cc.outbox.push_str(relay_ctl_err_json("relay_invite_failed", err.format()))
+                                cc.outbox.push_byte('\n')
+                                cc.handled = true
+                                break
+                            }
+                            let iw = std.json.Writer.with_capacity(256)
+                            iw.begin_object()
+                            iw.field_str("type", "invite-create")
+                            iw.field_str("reqId", rid)
+                            iw.field_str("inviteTokenHash", ihash)
+                            iw.field_i64("expiresAt", exp_at)
+                            iw.field_i64("maxUses", max_uses)
+                            iw.end_object()
+                            if host_ws_client_queue_text(mut ctrl[0].outbox, iw.finish(), config.max_outbox_bytes) {
+                                if host_relay_sock_should_flush(ctrl[0].stage, ctrl[0].outbox.len(), false, false, ctrl[0].tls_write_want_read) {
+                                    let _ = relay_flush_sock(ctrl[0].fd, ctrl[0].tls_handle, mut ctrl[0].outbox, mut ctrl[0].tls_write_want_read)
+                                }
+                                let _ = relay_watch_sock(mut poll, ctrl[0].fd, ctrl[0].stage, ctrl[0].outbox.len(), ctrl[0].tls_hs_want_read, ctrl[0].tls_hs_want_write, ctrl[0].tls_read_want_write, ctrl[0].tls_write_want_read)
+                                pending_ctl_invites.insert(rid, PendingCtlInvite { ctl_fd: cc.fd, pair_nonce: pnonce, expires_at: exp_at })
+                                cc.waiting = true
+                            } else {
+                                cc.outbox.push_str(relay_ctl_err_json("relay_invite_failed", "control outbox full"))
+                                cc.outbox.push_byte('\n')
+                                cc.handled = true
+                            }
+                        } else if op == "credential-install" {
+                            if ctrl.len() == 0 || !ctrl[0].authed || ctrl[0].stage != .Open {
+                                cc.outbox.push_str(relay_ctl_install_err_json("relay control is not connected"))
+                                cc.outbox.push_byte('\n')
+                                cc.handled = true
+                                break
+                            }
+                            let rid = acp_json_opt_str(cdoc, "reqId") ?? ""
+                            let dev_id = acp_json_opt_str(cdoc, "deviceId") ?? ""
+                            let rhash = acp_json_opt_str(cdoc, "resumeTokenHash") ?? ""
+                            let exp_at = acp_json_opt_i64(cdoc, "expiresAt") ?? (tick_ms + HOST_RELAY_RESUME_TTL_MS)
+                            let opt_cid = acp_json_opt_str(cdoc, "connId")
+                            let cw = std.json.Writer.with_capacity(256)
+                            cw.begin_object()
+                            cw.field_str("type", "credential-install")
+                            cw.field_str("reqId", rid)
+                            cw.field_str("deviceId", dev_id)
+                            if opt_cid is .Some(cid) {
+                                if !cid.is_empty() { cw.field_str("connId", cid) }
+                            }
+                            cw.field_str("resumeTokenHash", rhash)
+                            cw.field_i64("expiresAt", exp_at)
+                            cw.end_object()
+                            if host_ws_client_queue_text(mut ctrl[0].outbox, cw.finish(), config.max_outbox_bytes) {
+                                if host_relay_sock_should_flush(ctrl[0].stage, ctrl[0].outbox.len(), false, false, ctrl[0].tls_write_want_read) {
+                                    let _ = relay_flush_sock(ctrl[0].fd, ctrl[0].tls_handle, mut ctrl[0].outbox, mut ctrl[0].tls_write_want_read)
+                                }
+                                let _ = relay_watch_sock(mut poll, ctrl[0].fd, ctrl[0].stage, ctrl[0].outbox.len(), ctrl[0].tls_hs_want_read, ctrl[0].tls_hs_want_write, ctrl[0].tls_read_want_write, ctrl[0].tls_write_want_read)
+                                pending_ctl_installs.insert(rid, cc.fd)
+                                cc.waiting = true
+                            } else {
+                                cc.outbox.push_str(relay_ctl_install_err_json("control outbox full"))
+                                cc.outbox.push_byte('\n')
+                                cc.handled = true
+                            }
+                        } else if op == "reconfigure" {
+                            dyn.last_cfg_updated_at = 0i64
+                            dyn.last_db_sync_ms = 0i64
+                            cc.outbox.push_str("{\"ok\":true}\n")
+                            cc.handled = true
+                        } else if op == "start-local" {
+                            let req_lan = acp_json_opt_str(cdoc, "lanIp")
+                            let req_port = match acp_json_opt_u64(cdoc, "port") {
+                                .Some(p) if p <= 65_535u64 => p.to_u16(),
+                                _ => config.local_relay_port,
+                            }
+                            let req_sec = acp_json_opt_str(cdoc, "joinSecret")
+                            if local_srv.len() > 0 && dyn.active_managed_local && ctrl.len() > 0 && ctrl[0].authed {
+                                let w = std.json.Writer.with_capacity(192)
+                                w.begin_object()
+                                w.field_bool("ok", true)
+                                w.field_str("url", dyn.active_advertise_url)
+                                w.field_str("connectUrl", local_srv[0].ws_url)
+                                w.field_u64("port", local_srv[0].bound_port.to_u64())
+                                w.field_i64("relayEpoch", relay_epoch)
+                                w.end_object()
+                                cc.outbox.push_str(w.finish())
+                                cc.outbox.push_byte('\n')
+                                cc.handled = true
+                            } else {
+                                let picked_ip: Option<str> = match req_lan {
+                                    .Some(ip) if !ip.is_empty() => .Some(ip),
+                                    _ => match config.lan_ip_override {
+                                        .Some(ip) if !ip.is_empty() => .Some(ip.clone()),
+                                        _ => host_relay_pick_lan_ipv4_net(),
+                                    },
+                                }
+                                let .Some(lan_ip) = picked_ip else {
+                                    cc.outbox.push_str(relay_ctl_err_json("no_lan_network", "No LAN IP address found."))
+                                    cc.outbox.push_byte('\n')
+                                    cc.handled = true
+                                    break
+                                }
+                                relay_bridge_disconnect_ctrl_for_reconfig(
+                                    mut poll, mut ctrl, mut pending_installs, mut pending_invite,
+                                    mut pending_db_invites, mut pending_db_revokes,
+                                    mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+                                )
+                                relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
+                                nonces = relay_nonce_store_new()
+                                nonce_scopes.clear()
+                                relay_bridge_stop_local_srv(mut local_srv, mut poll)
+                                let js = match req_sec {
+                                    .Some(s) if !s.is_empty() => s,
+                                    _ => match try host_relay_random_token(24u64) {
+                                        .Ok(t) => t,
+                                        .Err(_) => "local-secret",
+                                    },
+                                }
+                                match try HostRelayServer.start(HostRelayServerConfig {
+                                    hostname: "0.0.0.0",
+                                    port: req_port,
+                                    fallback_ephemeral_on_in_use: true,
+                                    db_path: std.path.join(config.data_dir, "relay.sqlite"),
+                                    join_secret: .Some(js.clone()),
+                                }) {
+                                    .Ok(srv) => {
+                                        let _ = srv.register_in_poller(mut poll)
+                                        let bp = srv.bound_port
+                                        let dial_u = "ws://127.0.0.1:$bp"
+                                        if (try host_relay_parse_url(dial_u, true)) is .Ok(dp) {
+                                            dyn.relay_parsed = dp
+                                            dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
+                                            dyn.active_enabled = true
+                                            dyn.active_managed_local = true
+                                            dyn.active_advertise_url = "ws://$lan_ip:$bp"
+                                            dyn.active_join_secret = .Some(js)
+                                            dyn.control_resume_secret = .None
+                                            dyn.reconnect_attempts = 0u32
+                                            dyn.next_connect_at_ms = 0i64
+                                            local_srv.push(move srv)
+                                            pending_start_local_fds.push(cc.fd)
+                                            cc.waiting = true
+                                        } else {
+                                            srv.stop(mut poll)
+                                            cc.outbox.push_str(relay_ctl_err_json("local_relay_failed", "failed to parse local relay url"))
+                                            cc.outbox.push_byte('\n')
+                                            cc.handled = true
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        cc.outbox.push_str(relay_ctl_err_json("local_relay_failed", err.format()))
+                                        cc.outbox.push_byte('\n')
+                                        cc.handled = true
+                                    },
+                                }
+                            }
+                        } else {
+                            cc.outbox.push_str(relay_ctl_err_json("unknown_op", "unknown control op"))
+                            cc.outbox.push_byte('\n')
+                            cc.handled = true
+                        }
+                        break
+                    }
+                    continue
+                },
+                .WouldBlock => break,
+                .Eof | .Err { .. } => {
+                    keep_cc = false
+                    break
+                },
+            }
+        }
+    }
+    if keep_cc && cc.outbox.len() > 0u64 {
+        keep_cc = relay_flush_outbox(cc.fd, mut cc.outbox)
+    }
+    if keep_cc && cc.handled && cc.outbox.len() == 0u64 {
+        keep_cc = false
+    }
+    if keep_cc && !relay_ctl_watch_conn(mut poll, cc) {
+        keep_cc = false
+    }
+    if keep_cc {
+        ctl_conns.insert(cc.fd, move cc)
+    } else {
+        std.sys.Poll.deregister(mut poll, cc.fd) ?? ()
+        host_fd_close(cc.fd)
+    }
+}
+
+priv fn relay_bridge_apply_dynamic_config(
+    db: SqliteDb,
+    config: HostRelayBridgeConfig,
+    identity: HostRelayIdentity,
+    relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+    last_close_code: u16,
+    snapshot_slot: Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
+    mut dyn: RelayBridgeDynState,
+    mut poll: std.sys.Poller,
+    mut ctrl: Vec<RelayControlSock>,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut nonces: RelayPairNonceStore,
+    mut nonce_scopes: Map<str, Vec<str>>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    mut pending_invite: Option<PendingInviteFile>,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
+    mut local_srv: Vec<HostRelayServer>,
+    mut ctl_conns: Map<i32, RelayCtlConn>,
+    mut pending_ctl_invites: Map<str, PendingCtlInvite>,
+    mut pending_ctl_installs: Map<str, i32>,
+    tick_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Ok(bcfg) = (try host_relay_boot_load_config(db)) else { return }
+    if bcfg.updated_at <= dyn.last_cfg_updated_at {
+        return
+    }
+    dyn.last_cfg_updated_at = bcfg.updated_at
+    if !bcfg.configured || bcfg.mode == "disabled" {
+        relay_bridge_disconnect_ctrl_for_reconfig(
+            mut poll, mut ctrl, mut pending_installs, mut pending_invite,
+            mut pending_db_invites, mut pending_db_revokes,
+            mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+        )
+        relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
+        nonces = relay_nonce_store_new()
+        nonce_scopes.clear()
+        relay_bridge_stop_local_srv(mut local_srv, mut poll)
+        dyn.active_enabled = false
+        dyn.active_managed_local = false
+        dyn.active_advertise_url = ""
+        dyn.active_join_secret = .None
+        dyn.control_resume_secret = .None
+        relay_persist_live_state(db, false, "", relay_epoch, identity.relay_host_id, [], tick_ms)
+        relay_publish_snapshot(snapshot_slot, false, "", identity, relay_epoch, generation, reconnect_count, 0u64, relay_count_active_devices(db, tick_ms), 0, last_close_code, tick_ms)
+    } else if bcfg.mode == "external" {
+        if bcfg.url is .Some(new_url) {
+            let dial_target = bcfg.connect_url ?? new_url.clone()
+            let parsed_res = try {
+                let p = host_relay_parse_url(dial_target, true)?
+                host_relay_require_tls_if_needed(p)?
+                let a = host_relay_resolve_addr(p.host, p.port)?
+                (p, a)
+            }
+            if parsed_res is .Ok((np, na)) {
+                let url_changed = dyn.active_managed_local || (!dyn.active_advertise_url.is_empty() && dyn.active_advertise_url != new_url)
+                relay_bridge_disconnect_ctrl_for_reconfig(
+                    mut poll, mut ctrl, mut pending_installs, mut pending_invite,
+                    mut pending_db_invites, mut pending_db_revokes,
+                    mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+                )
+                if url_changed {
+                    relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
+                    nonces = relay_nonce_store_new()
+                    nonce_scopes.clear()
+                }
+                relay_bridge_stop_local_srv(mut local_srv, mut poll)
+                dyn.relay_parsed = np
+                dyn.relay_addr = na
+                dyn.active_enabled = true
+                dyn.active_managed_local = false
+                dyn.active_advertise_url = new_url
+                dyn.active_join_secret = bcfg.join_secret
+                dyn.control_resume_secret = .None
+                dyn.reconnect_attempts = 0u32
+                dyn.next_connect_at_ms = 0i64
+                relay_persist_live_state(db, false, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, relay_collect_connected_devices(legs), tick_ms)
+                relay_publish_snapshot(snapshot_slot, false, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len(), relay_count_active_devices(db, tick_ms), 0, last_close_code, tick_ms)
+            }
+        }
+    } else if bcfg.mode == "local" && local_srv.len() == 0 {
+        let lan_ip = match config.lan_ip_override {
+            .Some(ip) if !ip.is_empty() => ip.clone(),
+            _ => match host_relay_pick_lan_ipv4_net() {
+                .Some(ip) => ip,
+                .None => "127.0.0.1",
+            },
+        }
+        let js = match bcfg.join_secret {
+            .Some(s) if !s.is_empty() => s,
+            _ => match try host_relay_random_token(24u64) { .Ok(t) => t, .Err(_) => "local-secret" },
+        }
+        relay_bridge_disconnect_ctrl_for_reconfig(
+            mut poll, mut ctrl, mut pending_installs, mut pending_invite,
+            mut pending_db_invites, mut pending_db_revokes,
+            mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs,
+        )
+        relay_close_all_legs(mut poll, mut legs, mut upstream_to_leg, mut pending_installs, RELAY_CLOSE_PEER_GONE.to_u16(), "relay_reconfigured")
+        nonces = relay_nonce_store_new()
+        nonce_scopes.clear()
+        if (try HostRelayServer.start(HostRelayServerConfig {
+            hostname: "0.0.0.0",
+            port: config.local_relay_port,
+            fallback_ephemeral_on_in_use: true,
+            db_path: std.path.join(config.data_dir, "relay.sqlite"),
+            join_secret: .Some(js.clone()),
+        })) is .Ok(srv) {
+            let _ = srv.register_in_poller(mut poll)
+            let bp = srv.bound_port
+            if (try host_relay_parse_url("ws://127.0.0.1:$bp", true)) is .Ok(dp) {
+                dyn.relay_parsed = dp
+                dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
+                dyn.active_enabled = true
+                dyn.active_managed_local = true
+                dyn.active_advertise_url = "ws://$lan_ip:$bp"
+                dyn.active_join_secret = .Some(js)
+                dyn.control_resume_secret = .None
+                dyn.reconnect_attempts = 0u32
+                dyn.next_connect_at_ms = 0i64
+                local_srv.push(move srv)
+            } else {
+                srv.stop(mut poll)
+            }
+        }
+    }
+}

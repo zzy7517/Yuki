@@ -1,0 +1,1659 @@
+namespace yuki_server
+
+// ============================================================================
+// Ephemeral SQLite TEMP Tables (Zero Persistent Disk Tables / Zero `~/.yuki`)
+// ============================================================================
+
+/// Default reverse client command timeout (30 seconds).
+pub const DOMAIN_BROWSER_CLIENT_CMD_TIMEOUT_MS: i64 = 30_000
+/// Maximum console entries kept in the per-tab ring buffer.
+pub const DOMAIN_BROWSER_CONSOLE_RING_MAX: i64 = 200
+/// Maximum chunk size for browser download relay (`BROWSER_DOWNLOAD_CHUNK_BYTES`).
+pub const DOMAIN_BROWSER_DOWNLOAD_CHUNK_BYTES: u64 = 262_144
+
+priv struct DbrowNode {
+    node_id: str
+    kind: str                  // "host" | "ssh" | "client"
+    label: str
+    aliases_json: str          // JSON string array of extra lookup aliases (`configHost`/`host`)
+    machine_id: Option<str>    // Some for host/ssh; None for client
+    platform: str
+    arch: str
+    status: str                // "ready" | "unavailable" | "offline"
+    default_mode: str          // "managed" | "attach"
+    supported_modes_json: str  // JSON string array e.g. `["managed","attach"]`
+    browser_version: Option<str>
+    cap_managed: bool
+    cap_attach: bool
+    cap_headless: bool
+    cap_persistent_profiles: bool
+    cap_max_tabs: u64
+    cap_max_frame_bytes: u64
+    diagnostics_json: Option<str>
+    owner_conn_id: Option<u64>
+    registered_at: i64
+}
+
+priv struct DbrowViewer {
+    browser_id: str
+    viewer_id: str
+    conn_id: Option<u64>
+    last_seq: i64
+    inflight_seq: Option<i64>
+    dropped_frames: i64
+}
+
+priv struct DbrowPendingCmd {
+    command_id: str
+    node_id: str
+    browser_id: Option<str>
+    kind: str
+    sub_kind: Option<str>
+    scope: Option<str>
+    request_id: Option<str>
+    caller_conn_id: Option<u64>
+    command_json: str
+    issued_at: i64
+    deadline_at: i64
+    status: str
+    result_json: Option<str>
+    error_json: Option<str>
+}
+
+priv struct DbrowDownloadRelay {
+    download_id: str
+    browser_id: str
+    node_id: str
+    filename: str
+    url: Option<str>
+    command_id: Option<str>
+    total_received: i64
+    data_b64: str
+    started_at: i64
+}
+
+priv struct DbrowTab {
+    browser_id: str
+    scope: str
+    owner_kind: str
+    owner_id: str
+    workspace_root: str
+    node_id: str
+    node_kind: str
+    node_label: str
+    machine_id: Option<str>
+    mode: str
+    profile_kind: str          // "named" | "incognito"
+    profile_name: str
+    open: bool
+    control: str               // "idle" | "agent" | "human" | "secretTaint"
+    secret_taint: bool
+    active_agent_ops: i64
+    active_agent_label: Option<str>
+    url: str
+    title: str
+    loading: bool
+    can_go_back: bool
+    can_go_forward: bool
+    console_error_count: i64
+    vp_width: u64
+    vp_height: u64
+    vp_dpr_x10000: u64
+    viewer_count: u64
+    state_rev: i64
+    started_at: i64
+    updated_at: i64
+    last_activity_at: i64
+    last_seq: i64
+}
+
+pub fn dbrow_has_tables(db: SqliteDb) -> bool needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = '_domain_browser_nodes' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dbrow_ensure_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    if dbrow_has_tables(db) {
+        return
+    }
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS _domain_browser_nodes (
+            node_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            label TEXT NOT NULL,
+            aliases_json TEXT NOT NULL DEFAULT '[]',
+            machine_id TEXT,
+            platform TEXT NOT NULL,
+            arch TEXT NOT NULL,
+            status TEXT NOT NULL,
+            default_mode TEXT NOT NULL,
+            supported_modes_json TEXT NOT NULL,
+            browser_version TEXT,
+            cap_managed INTEGER NOT NULL,
+            cap_attach INTEGER NOT NULL,
+            cap_headless INTEGER NOT NULL,
+            cap_persistent_profiles INTEGER NOT NULL,
+            cap_max_tabs INTEGER NOT NULL,
+            cap_max_frame_bytes INTEGER NOT NULL,
+            diagnostics_json TEXT,
+            owner_conn_id INTEGER,
+            registered_at INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_browser_tabs (
+            browser_id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            owner_kind TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            workspace_root TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            node_kind TEXT NOT NULL,
+            node_label TEXT NOT NULL,
+            machine_id TEXT,
+            mode TEXT NOT NULL,
+            profile_kind TEXT NOT NULL,
+            profile_name TEXT NOT NULL,
+            open INTEGER NOT NULL DEFAULT 1,
+            control TEXT NOT NULL DEFAULT 'idle',
+            secret_taint INTEGER NOT NULL DEFAULT 0,
+            active_agent_ops INTEGER NOT NULL DEFAULT 0,
+            active_agent_label TEXT,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            loading INTEGER NOT NULL DEFAULT 0,
+            can_go_back INTEGER NOT NULL DEFAULT 0,
+            can_go_forward INTEGER NOT NULL DEFAULT 0,
+            console_error_count INTEGER NOT NULL DEFAULT 0,
+            vp_width INTEGER NOT NULL,
+            vp_height INTEGER NOT NULL,
+            vp_dpr_x10000 INTEGER NOT NULL,
+            state_rev INTEGER NOT NULL DEFAULT 1,
+            started_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            last_activity_at INTEGER NOT NULL,
+            last_seq INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_browser_viewers (
+            browser_id TEXT NOT NULL,
+            viewer_id TEXT NOT NULL,
+            conn_id INTEGER,
+            vp_width INTEGER NOT NULL,
+            vp_height INTEGER NOT NULL,
+            vp_dpr_x10000 INTEGER NOT NULL,
+            quality INTEGER,
+            last_seq INTEGER NOT NULL DEFAULT 0,
+            inflight_seq INTEGER,
+            dropped_frames INTEGER NOT NULL DEFAULT 0,
+            attached_at INTEGER NOT NULL,
+            PRIMARY KEY (browser_id, viewer_id)
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_browser_pending_cmds (
+            command_id TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
+            browser_id TEXT,
+            kind TEXT NOT NULL,
+            sub_kind TEXT,
+            scope TEXT,
+            request_id TEXT,
+            caller_conn_id INTEGER,
+            command_json TEXT NOT NULL,
+            issued_at INTEGER NOT NULL,
+            deadline_at INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            result_json TEXT,
+            error_json TEXT
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_browser_console (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            browser_id TEXT NOT NULL,
+            level TEXT NOT NULL,
+            text TEXT NOT NULL,
+            ts INTEGER NOT NULL,
+            url TEXT,
+            line_number INTEGER
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_browser_downloads (
+            download_id TEXT PRIMARY KEY,
+            browser_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            url TEXT,
+            command_id TEXT,
+            total_received INTEGER NOT NULL DEFAULT 0,
+            data_b64 TEXT NOT NULL DEFAULT '',
+            started_at INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_browser_seq (
+            k TEXT PRIMARY KEY,
+            v INTEGER NOT NULL
+         );",
+    )?
+}
+
+priv fn dbrow_next_seq(db: SqliteDb, key: str) -> u64 needs { SqliteFfi } {
+    match try {
+        dbrow_ensure_tables(db)?
+        let s = db.prepare("SELECT v FROM _domain_browser_seq WHERE k = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, key)?
+        let next_v: i64 = match s.step()? {
+            .Row => s.column_i64(0) + 1i64,
+            .Done => 1i64,
+        }
+        let u = db.prepare("INSERT OR REPLACE INTO _domain_browser_seq (k, v) VALUES (?1, ?2);")?
+        defer u.finalize_quiet()
+        u.bind_text(1, key)?
+        u.bind_i64(2, next_v)?
+        let _ = u.step()?
+        next_v.to_u64()
+    } {
+        .Ok(v) => v,
+        .Err(_) => 1u64,
+    }
+}
+
+priv fn dbrow_primary_machine_info(db: SqliteDb) -> (str, str) needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("SELECT id, name FROM machine WHERE kind = 'primary' LIMIT 1;")?
+        defer s.finalize_quiet()
+        match s.step()? {
+            .Row => {
+                let id = s.column_text(0)?
+                let name = s.column_text(1)?
+                (if id.is_empty() { "primary" } else { id }, if name.is_empty() { "This Computer" } else { name })
+            },
+            .Done => ("primary", "This Computer"),
+        }
+    } {
+        .Ok(pair) => pair,
+        .Err(_) => ("primary", "This Computer"),
+    }
+}
+
+priv fn dbrow_ensure_local_host_node(db: SqliteDb, now_ms: i64) -> str needs { SqliteFfi } fails { ServerError } {
+    dbrow_ensure_tables(db)?
+    let (machine_id, label) = dbrow_primary_machine_info(db)
+    let node_id = "host:$machine_id"
+    let chk = db.prepare("SELECT 1 FROM _domain_browser_nodes WHERE node_id = ?1 LIMIT 1;")?
+    defer chk.finalize_quiet()
+    chk.bind_text(1, node_id)?
+    if chk.step()? is .Row {
+        return node_id
+    }
+    let ins = db.prepare(
+        "INSERT OR IGNORE INTO _domain_browser_nodes
+            (node_id, kind, label, aliases_json, machine_id, platform, arch, status, default_mode,
+             supported_modes_json, browser_version, cap_managed, cap_attach, cap_headless,
+             cap_persistent_profiles, cap_max_tabs, cap_max_frame_bytes, diagnostics_json,
+             owner_conn_id, registered_at)
+         VALUES (?1, 'host', ?2, '[]', ?3, ?4, ?5, 'ready', 'managed',
+                 '[\"managed\",\"attach\"]', NULL, 1, 1, 1, 1, ?6, ?7, NULL, NULL, ?8);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, node_id)?
+    ins.bind_text(2, label)?
+    ins.bind_text(3, machine_id)?
+    ins.bind_text(4, server_platform())?
+    ins.bind_text(5, broker_arch_str())?
+    ins.bind_i64(6, DOMAIN_BROWSER_MAX_TOTAL_TABS.to_i64())?
+    ins.bind_i64(7, DOMAIN_BROWSER_MAX_FRAME_BYTES.to_i64())?
+    ins.bind_i64(8, now_ms)?
+    let _ = ins.step()?
+    node_id
+}
+
+priv fn dbrow_read_node_row(s: SqliteStmt) -> DbrowNode needs { SqliteFfi } fails { ServerError } {
+    let owner_opt: Option<u64> = match s.column_i64_opt(18)? {
+        .Some(v) => .Some(v.to_u64()),
+        .None => .None,
+    }
+    DbrowNode {
+        node_id: s.column_text(0)?,
+        kind: s.column_text(1)?,
+        label: s.column_text(2)?,
+        aliases_json: s.column_text(3)?,
+        machine_id: s.column_text_opt(4)?,
+        platform: s.column_text(5)?,
+        arch: s.column_text(6)?,
+        status: s.column_text(7)?,
+        default_mode: s.column_text(8)?,
+        supported_modes_json: s.column_text(9)?,
+        browser_version: s.column_text_opt(10)?,
+        cap_managed: s.column_i64(11) != 0,
+        cap_attach: s.column_i64(12) != 0,
+        cap_headless: s.column_i64(13) != 0,
+        cap_persistent_profiles: s.column_i64(14) != 0,
+        cap_max_tabs: s.column_i64(15).to_u64(),
+        cap_max_frame_bytes: s.column_i64(16).to_u64(),
+        diagnostics_json: s.column_text_opt(17)?,
+        owner_conn_id: owner_opt,
+        registered_at: s.column_i64(19),
+    }
+}
+
+priv fn dbrow_node_aliases(n: DbrowNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.aliases_json.is_empty() || n.aliases_json == "[]" {
+        return out
+    }
+    let ab = host_str_bytes(n.aliases_json)
+    let cur = std.json.Cursor.new(ab.view_of())
+    let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
+        return out
+    }
+    if acp_json_kind_or_null(doc) != .Array {
+        return out
+    }
+    let it = doc
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        if acp_json_as_str_opt(el) is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() && !host_vec_contains_str(out, t) {
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+pub fn dbrow_clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn dbrow_clone_node(n: DbrowNode) -> DbrowNode {
+    DbrowNode {
+        node_id: n.node_id.clone(),
+        kind: n.kind.clone(),
+        label: n.label.clone(),
+        aliases_json: n.aliases_json.clone(),
+        machine_id: dbrow_clone_opt_str(n.machine_id),
+        platform: n.platform.clone(),
+        arch: n.arch.clone(),
+        status: n.status.clone(),
+        default_mode: n.default_mode.clone(),
+        supported_modes_json: n.supported_modes_json.clone(),
+        browser_version: dbrow_clone_opt_str(n.browser_version),
+        cap_managed: n.cap_managed,
+        cap_attach: n.cap_attach,
+        cap_headless: n.cap_headless,
+        cap_persistent_profiles: n.cap_persistent_profiles,
+        cap_max_tabs: n.cap_max_tabs,
+        cap_max_frame_bytes: n.cap_max_frame_bytes,
+        diagnostics_json: dbrow_clone_opt_str(n.diagnostics_json),
+        owner_conn_id: n.owner_conn_id,
+        registered_at: n.registered_at,
+    }
+}
+
+priv fn dbrow_clone_tab(t: DbrowTab) -> DbrowTab {
+    DbrowTab {
+        browser_id: t.browser_id.clone(),
+        scope: t.scope.clone(),
+        owner_kind: t.owner_kind.clone(),
+        owner_id: t.owner_id.clone(),
+        workspace_root: t.workspace_root.clone(),
+        node_id: t.node_id.clone(),
+        node_kind: t.node_kind.clone(),
+        node_label: t.node_label.clone(),
+        machine_id: dbrow_clone_opt_str(t.machine_id),
+        mode: t.mode.clone(),
+        profile_kind: t.profile_kind.clone(),
+        profile_name: t.profile_name.clone(),
+        open: t.open,
+        control: t.control.clone(),
+        secret_taint: t.secret_taint,
+        active_agent_ops: t.active_agent_ops,
+        active_agent_label: dbrow_clone_opt_str(t.active_agent_label),
+        url: t.url.clone(),
+        title: t.title.clone(),
+        loading: t.loading,
+        can_go_back: t.can_go_back,
+        can_go_forward: t.can_go_forward,
+        console_error_count: t.console_error_count,
+        vp_width: t.vp_width,
+        vp_height: t.vp_height,
+        vp_dpr_x10000: t.vp_dpr_x10000,
+        viewer_count: t.viewer_count,
+        state_rev: t.state_rev,
+        started_at: t.started_at,
+        updated_at: t.updated_at,
+        last_activity_at: t.last_activity_at,
+        last_seq: t.last_seq,
+    }
+}
+
+priv fn dbrow_get_node(db: SqliteDb, node_id: str) -> Option<DbrowNode> needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return .None
+    }
+    let res: Result<Option<DbrowNode>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT node_id, kind, label, aliases_json, machine_id, platform, arch, status, default_mode,
+                    supported_modes_json, browser_version, cap_managed, cap_attach, cap_headless,
+                    cap_persistent_profiles, cap_max_tabs, cap_max_frame_bytes, diagnostics_json,
+                    owner_conn_id, registered_at
+             FROM _domain_browser_nodes WHERE node_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, node_id)?
+        match s.step()? {
+            .Row => Option.Some(dbrow_read_node_row(s)?),
+            .Done => Option.None,
+        }
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dbrow_list_nodes(db: SqliteDb) -> Vec<DbrowNode> needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return []
+    }
+    match try {
+        let s = db.prepare(
+            "SELECT node_id, kind, label, aliases_json, machine_id, platform, arch, status, default_mode,
+                    supported_modes_json, browser_version, cap_managed, cap_attach, cap_headless,
+                    cap_persistent_profiles, cap_max_tabs, cap_max_frame_bytes, diagnostics_json,
+                    owner_conn_id, registered_at
+             FROM _domain_browser_nodes ORDER BY registered_at ASC, node_id ASC;",
+        )?
+        defer s.finalize_quiet()
+        let out: Vec<DbrowNode> = []
+        while s.step()? is .Row {
+            out.push(dbrow_read_node_row(s)?)
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn dbrow_node_active_tabs(db: SqliteDb, node_id: str) -> u64 needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return 0u64
+    }
+    match try {
+        let s = db.prepare("SELECT COUNT(*) FROM _domain_browser_tabs WHERE node_id = ?1 AND open = 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, node_id)?
+        match s.step()? {
+            .Row => s.column_i64(0).to_u64(),
+            .Done => 0u64,
+        }
+    } {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn dbrow_tab_viewer_count(db: SqliteDb, browser_id: str) -> u64 needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return 0u64
+    }
+    match try {
+        let s = db.prepare("SELECT COUNT(*) FROM _domain_browser_viewers WHERE browser_id = ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, browser_id)?
+        match s.step()? {
+            .Row => s.column_i64(0).to_u64(),
+            .Done => 0u64,
+        }
+    } {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn dbrow_read_tab_row(db: SqliteDb, s: SqliteStmt) -> DbrowTab needs { SqliteFfi } fails { ServerError } {
+    let bid = s.column_text(0)?
+    let vc = dbrow_tab_viewer_count(db, bid)
+    DbrowTab {
+        browser_id: bid,
+        scope: s.column_text(1)?,
+        owner_kind: s.column_text(2)?,
+        owner_id: s.column_text(3)?,
+        workspace_root: s.column_text(4)?,
+        node_id: s.column_text(5)?,
+        node_kind: s.column_text(6)?,
+        node_label: s.column_text(7)?,
+        machine_id: s.column_text_opt(8)?,
+        mode: s.column_text(9)?,
+        profile_kind: s.column_text(10)?,
+        profile_name: s.column_text(11)?,
+        open: s.column_i64(12) != 0,
+        control: s.column_text(13)?,
+        secret_taint: s.column_i64(14) != 0,
+        active_agent_ops: s.column_i64(15),
+        active_agent_label: s.column_text_opt(16)?,
+        url: s.column_text(17)?,
+        title: s.column_text(18)?,
+        loading: s.column_i64(19) != 0,
+        can_go_back: s.column_i64(20) != 0,
+        can_go_forward: s.column_i64(21) != 0,
+        console_error_count: s.column_i64(22),
+        vp_width: s.column_i64(23).to_u64(),
+        vp_height: s.column_i64(24).to_u64(),
+        vp_dpr_x10000: s.column_i64(25).to_u64(),
+        viewer_count: vc,
+        state_rev: s.column_i64(26),
+        started_at: s.column_i64(27),
+        updated_at: s.column_i64(28),
+        last_activity_at: s.column_i64(29),
+        last_seq: s.column_i64(30),
+    }
+}
+
+pub fn dbrow_get_tab(db: SqliteDb, browser_id: str) -> Option<DbrowTab> needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return .None
+    }
+    let res: Result<Option<DbrowTab>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT browser_id, scope, owner_kind, owner_id, workspace_root, node_id, node_kind,
+                    node_label, machine_id, mode, profile_kind, profile_name, open, control,
+                    secret_taint, active_agent_ops, active_agent_label, url, title, loading,
+                    can_go_back, can_go_forward, console_error_count, vp_width, vp_height,
+                    vp_dpr_x10000, state_rev, started_at, updated_at, last_activity_at, last_seq
+             FROM _domain_browser_tabs WHERE browser_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, browser_id)?
+        match s.step()? {
+            .Row => Option.Some(dbrow_read_tab_row(db, s)?),
+            .Done => Option.None,
+        }
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dbrow_list_open_tabs(db: SqliteDb) -> Vec<DbrowTab> needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return []
+    }
+    match try {
+        let s = db.prepare(
+            "SELECT browser_id, scope, owner_kind, owner_id, workspace_root, node_id, node_kind,
+                    node_label, machine_id, mode, profile_kind, profile_name, open, control,
+                    secret_taint, active_agent_ops, active_agent_label, url, title, loading,
+                    can_go_back, can_go_forward, console_error_count, vp_width, vp_height,
+                    vp_dpr_x10000, state_rev, started_at, updated_at, last_activity_at, last_seq
+             FROM _domain_browser_tabs WHERE open = 1
+             ORDER BY started_at DESC, browser_id DESC;",
+        )?
+        defer s.finalize_quiet()
+        let out: Vec<DbrowTab> = []
+        while s.step()? is .Row {
+            out.push(dbrow_read_tab_row(db, s)?)
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+// ============================================================================
+// Wire Contract JSON Serializers (100% Matching `@yuki/client-contracts`)
+// ============================================================================
+
+priv fn dbrow_tab_target(browser_id: str) -> str {
+    "$DOMAIN_BROWSER_TAB_TARGET_PREFIX$browser_id"
+}
+
+priv fn dbrow_cmd_target(node_id: str) -> str {
+    "$DOMAIN_BROWSER_CMD_TARGET_PREFIX$node_id"
+}
+
+priv fn dbrow_write_node_view(db: SqliteDb, mut w: std.json.Writer, n: DbrowNode, is_default: bool) needs { SqliteFfi } {
+    let active_tabs = dbrow_node_active_tabs(db, n.node_id)
+    w.begin_object()
+    w.field_str("nodeId", n.node_id)
+    w.field_str("kind", n.kind)
+    w.field_str("label", n.label)
+    if n.kind != "client" {
+        if n.machine_id is .Some(mid) && !mid.is_empty() {
+            w.field_str("machineId", mid)
+        }
+    }
+    w.field_str("platform", n.platform)
+    w.field_str("arch", n.arch)
+    w.field_str("status", n.status)
+    w.field_bool("isWorkspaceDefault", is_default)
+    w.field_str("defaultMode", n.default_mode)
+    w.key("supportedModes")
+    w.raw(n.supported_modes_json) ?? ()
+    if n.browser_version is .Some(bv) && !bv.is_empty() {
+        w.field_str("browserVersion", bv)
+    }
+    w.field_u64("activeTabs", active_tabs)
+    w.key("capabilities")
+    w.begin_object()
+    w.field_bool("managed", n.cap_managed)
+    w.field_bool("attach", n.cap_attach)
+    w.field_bool("headless", n.cap_headless)
+    w.field_bool("persistentProfiles", n.cap_persistent_profiles)
+    w.field_u64("maxTabs", n.cap_max_tabs)
+    w.field_u64("maxFrameBytes", n.cap_max_frame_bytes)
+    w.end_object()
+    if n.diagnostics_json is .Some(dj) && dj != "[]" && !dj.is_empty() {
+        w.key("diagnostics")
+        w.raw(dj) ?? ()
+    }
+    w.end_object()
+}
+
+priv fn dbrow_write_tab_state_fields(mut w: std.json.Writer, t: DbrowTab) {
+    // Coupled `BrowserControlSnapshot` invariant: illegal combinations are unrepresentable.
+    if t.secret_taint || t.control == "secretTaint" {
+        w.field_str("control", "secretTaint")
+        w.field_bool("secretTaint", true)
+    } else if t.control == "agent" {
+        w.field_str("control", "agent")
+        w.field_bool("secretTaint", false)
+        if t.active_agent_label is .Some(lbl) && !lbl.is_empty() {
+            w.field_str("activeAgentLabel", lbl)
+        }
+    } else if t.control == "human" {
+        w.field_str("control", "human")
+        w.field_bool("secretTaint", false)
+    } else {
+        w.field_str("control", "idle")
+        w.field_bool("secretTaint", false)
+    }
+    w.field_str("browserId", t.browser_id)
+    w.field_str("url", t.url)
+    w.field_str("title", t.title)
+    w.field_bool("loading", t.loading)
+    w.field_bool("canGoBack", t.can_go_back)
+    w.field_bool("canGoForward", t.can_go_forward)
+    w.field_i64("consoleErrorCount", t.console_error_count)
+    w.key("viewport")
+    dbrow_write_viewport(mut w, DomainBrowserViewport {
+        width: t.vp_width,
+        height: t.vp_height,
+        dpr_x10000: t.vp_dpr_x10000,
+    })
+    w.field_u64("viewerCount", t.viewer_count)
+    w.field_i64("updatedAt", t.updated_at)
+}
+
+priv fn dbrow_encode_tab_state(t: DbrowTab) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    dbrow_write_tab_state_fields(mut w, t)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dbrow_encode_tab_info(db: SqliteDb, t: DbrowTab) -> str needs { SqliteFfi } {
+    let node_label = match dbrow_get_node(db, t.node_id) {
+        .Some(n) => n.label,
+        .None => t.node_label.clone(),
+    }
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    dbrow_write_tab_state_fields(mut w, t)
+    w.field_str("nodeId", t.node_id)
+    w.field_str("nodeKind", t.node_kind)
+    w.field_str("nodeLabel", node_label)
+    if t.node_kind != "client" {
+        if t.machine_id is .Some(mid) && !mid.is_empty() {
+            w.field_str("machineId", mid)
+        }
+    }
+    w.field_str("mode", t.mode)
+    w.key("profile")
+    w.begin_object()
+    if t.profile_kind == "incognito" {
+        w.field_str("kind", "incognito")
+    } else {
+        w.field_str("kind", "named")
+        w.field_str("name", t.profile_name)
+    }
+    w.end_object()
+    w.field_bool("open", t.open)
+    w.field_i64("startedAt", t.started_at)
+    w.end_object()
+    w.finish()
+}
+
+pub fn dbrow_make_state_event(t: DbrowTab, now_ms: i64) -> HostWireOutboundEvent {
+    let st_json = dbrow_encode_tab_state(t)
+    let w = std.json.Writer.with_capacity(st_json.len() + 32)
+    w.begin_object()
+    w.field_str("kind", "state")
+    w.key("state")
+    w.raw(st_json) ?? ()
+    w.end_object()
+    HostWireOutboundEvent {
+        target: dbrow_tab_target(t.browser_id),
+        name: "state",
+        data_json: w.finish(),
+        at_ms: now_ms,
+    }
+}
+
+priv fn dbrow_make_closed_event(
+    browser_id: str,
+    reason: str,
+    message: Option<str>,
+    now_ms: i64,
+) -> HostWireOutboundEvent {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("kind", "closed")
+    w.field_str("browserId", browser_id)
+    w.field_str("reason", reason)
+    if message is .Some(msg) && !msg.is_empty() {
+        w.field_str("message", msg)
+    }
+    w.end_object()
+    HostWireOutboundEvent {
+        target: dbrow_tab_target(browser_id),
+        name: "closed",
+        data_json: w.finish(),
+        at_ms: now_ms,
+    }
+}
+
+priv fn dbrow_record_reverse_cmd_ex(
+    db: SqliteDb,
+    node_id: str,
+    owner_conn_id: Option<u64>,
+    browser_id: Option<str>,
+    kind: str,
+    sub_kind: Option<str>,
+    scope: Option<str>,
+    request_id: Option<str>,
+    caller_conn_id: Option<u64>,
+    command_json: str,
+    now_ms: i64,
+) -> (str, HostWireOutboundEvent) needs { SqliteFfi } {
+    let seq = dbrow_next_seq(db, "cmd")
+    let cmd_id = "cmd_$now_ms-$seq"
+    let deadline_at = now_ms + DOMAIN_BROWSER_CLIENT_CMD_TIMEOUT_MS
+    let eff_owner: Option<u64> = match owner_conn_id {
+        .Some(c) => .Some(c),
+        .None => match dbrow_get_node(db, node_id) {
+            .Some(n) => n.owner_conn_id,
+            .None => .None,
+        },
+    }
+    let recorded = match try {
+        dbrow_ensure_tables(db)?
+        let ins = db.prepare(
+            "INSERT INTO _domain_browser_pending_cmds
+                (command_id, node_id, browser_id, kind, sub_kind, scope, request_id,
+                 caller_conn_id, command_json, issued_at, deadline_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending');",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, cmd_id)?
+        ins.bind_text(2, node_id)?
+        ins.bind_opt_text(3, browser_id)?
+        ins.bind_text(4, kind)?
+        ins.bind_opt_text(5, sub_kind)?
+        ins.bind_opt_text(6, scope)?
+        ins.bind_opt_text(7, request_id)?
+        match caller_conn_id {
+            .Some(cid) => ins.bind_i64(8, cid.to_i64())?,
+            .None => ins.bind_null(8)?,
+        }
+        ins.bind_text(9, command_json)?
+        ins.bind_i64(10, now_ms)?
+        ins.bind_i64(11, deadline_at)?
+        let _ = ins.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let _ = recorded
+    let w = std.json.Writer.with_capacity(command_json.len() + 128)
+    w.begin_object()
+    w.field_str("nodeId", node_id)
+    w.field_str("commandId", cmd_id)
+    w.key("command")
+    w.raw(command_json) ?? ()
+    w.field_i64("issuedAt", now_ms)
+    w.end_object()
+    (
+        cmd_id,
+        HostWireOutboundEvent {
+            conn_id: eff_owner,
+            target: dbrow_cmd_target(node_id),
+            name: "command",
+            data_json: w.finish(),
+            at_ms: now_ms,
+        },
+    )
+}
+
+priv fn dbrow_record_reverse_cmd(
+    db: SqliteDb,
+    node_id: str,
+    browser_id: Option<str>,
+    kind: str,
+    command_json: str,
+    now_ms: i64,
+) -> HostWireOutboundEvent needs { SqliteFfi } {
+    let (_, ev) = dbrow_record_reverse_cmd_ex(
+        db, node_id, .None, browser_id, kind, .None, .None, .None, .None, command_json, now_ms,
+    )
+    ev
+}
+
+priv fn dbrow_get_pending_cmd(db: SqliteDb, command_id: str) -> Option<DbrowPendingCmd> needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return .None
+    }
+    let res: Result<Option<DbrowPendingCmd>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT command_id, node_id, browser_id, kind, sub_kind, scope, request_id,
+                    caller_conn_id, command_json, issued_at, deadline_at, status, result_json, error_json
+             FROM _domain_browser_pending_cmds WHERE command_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, command_id)?
+        match s.step()? {
+            .Row => Option.Some(DbrowPendingCmd {
+                command_id: s.column_text(0)?,
+                node_id: s.column_text(1)?,
+                browser_id: s.column_text_opt(2)?,
+                kind: s.column_text(3)?,
+                sub_kind: s.column_text_opt(4)?,
+                scope: s.column_text_opt(5)?,
+                request_id: s.column_text_opt(6)?,
+                caller_conn_id: match s.column_i64_opt(7)? {
+                    .Some(v) => .Some(v.to_u64()),
+                    .None => .None,
+                },
+                command_json: s.column_text(8)?,
+                issued_at: s.column_i64(9),
+                deadline_at: s.column_i64(10),
+                status: s.column_text(11)?,
+                result_json: s.column_text_opt(12)?,
+                error_json: s.column_text_opt(13)?,
+            }),
+            .Done => Option.None,
+        }
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dbrow_rebind_tab_browser_id(
+    db: SqliteDb,
+    old_bid: str,
+    new_bid: str,
+) -> Result<bool, (str, str)> needs { SqliteFfi } {
+    if new_bid.is_empty() || new_bid == old_bid {
+        return .Ok(false)
+    }
+    if dbrow_get_tab(db, new_bid) is .Some(existing) && existing.open {
+        return .Err(("browser_policy_denied", "Browser tab id '$new_bid' is already registered"))
+    }
+    match try {
+        let u1 = db.prepare("UPDATE _domain_browser_tabs SET browser_id = ?1 WHERE browser_id = ?2;")?
+        defer u1.finalize_quiet()
+        u1.bind_text(1, new_bid)?
+        u1.bind_text(2, old_bid)?
+        let _ = u1.step()?
+        let u2 = db.prepare("UPDATE _domain_browser_viewers SET browser_id = ?1 WHERE browser_id = ?2;")?
+        defer u2.finalize_quiet()
+        u2.bind_text(1, new_bid)?
+        u2.bind_text(2, old_bid)?
+        let _ = u2.step()?
+        let u3 = db.prepare("UPDATE _domain_browser_console SET browser_id = ?1 WHERE browser_id = ?2;")?
+        defer u3.finalize_quiet()
+        u3.bind_text(1, new_bid)?
+        u3.bind_text(2, old_bid)?
+        let _ = u3.step()?
+        let u4 = db.prepare("UPDATE _domain_browser_pending_cmds SET browser_id = ?1 WHERE browser_id = ?2;")?
+        defer u4.finalize_quiet()
+        u4.bind_text(1, new_bid)?
+        u4.bind_text(2, old_bid)?
+        let _ = u4.step()?
+        true
+    } {
+        .Ok(v) => .Ok(v),
+        .Err(err) => .Err(("db_error", err.format())),
+    }
+}
+
+priv fn dbrow_get_viewer(db: SqliteDb, browser_id: str, viewer_id: str) -> Option<DbrowViewer> needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return .None
+    }
+    let res: Result<Option<DbrowViewer>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT browser_id, viewer_id, conn_id, last_seq, inflight_seq, dropped_frames
+             FROM _domain_browser_viewers WHERE browser_id = ?1 AND viewer_id = ?2 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, browser_id)?
+        s.bind_text(2, viewer_id)?
+        match s.step()? {
+            .Row => Option.Some(DbrowViewer {
+                browser_id: s.column_text(0)?,
+                viewer_id: s.column_text(1)?,
+                conn_id: match s.column_i64_opt(2)? {
+                    .Some(v) => .Some(v.to_u64()),
+                    .None => .None,
+                },
+                last_seq: s.column_i64(3),
+                inflight_seq: s.column_i64_opt(4)?,
+                dropped_frames: s.column_i64(5),
+            }),
+            .Done => Option.None,
+        }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+/// Enforces strict 1-frame inflight ack backpressure (`DOMAIN_BROWSER_STREAM_ACK_WINDOW == 1`)
+/// and monotonic frame sequence ordering (`seq > last_seq`).
+/// Returns `(true, viewer.conn_id)` and sets `inflight_seq = seq` when the window is open,
+/// or `(false, .None)` (incrementing `dropped_frames`) when a prior frame is still unacked
+/// OR the incoming `seq` is duplicate/stale (`seq <= last_seq`).
+priv fn dbrow_viewer_try_send_frame(
+    db: SqliteDb,
+    browser_id: str,
+    viewer_id: str,
+    seq: u64,
+    now_ms: i64,
+) -> (bool, Option<u64>) needs { SqliteFfi } {
+    let .Some(v) = dbrow_get_viewer(db, browser_id, viewer_id) else {
+        return (false, .None)
+    }
+    let seq_i64 = seq.to_i64()
+    if v.inflight_seq.is_some() || seq_i64 <= v.last_seq {
+        let bumped = match try {
+            let u = db.prepare(
+                "UPDATE _domain_browser_viewers SET dropped_frames = dropped_frames + 1
+                 WHERE browser_id = ?1 AND viewer_id = ?2;",
+            )?
+            defer u.finalize_quiet()
+            u.bind_text(1, browser_id)?
+            u.bind_text(2, viewer_id)?
+            let _ = u.step()?
+            true
+        } {
+            .Ok(r) => r,
+            .Err(_) => false,
+        }
+        let _ = bumped
+        return (false, .None)
+    }
+    let ok = match try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_viewers
+             SET last_seq = MAX(last_seq, ?1), inflight_seq = ?1
+             WHERE browser_id = ?2 AND viewer_id = ?3;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, seq_i64)?
+        u.bind_text(2, browser_id)?
+        u.bind_text(3, viewer_id)?
+        let _ = u.step()?
+        let ut = db.prepare(
+            "UPDATE _domain_browser_tabs SET last_seq = MAX(last_seq, ?1), last_activity_at = ?2 WHERE browser_id = ?3;",
+        )?
+        defer ut.finalize_quiet()
+        ut.bind_i64(1, seq_i64)?
+        ut.bind_i64(2, now_ms)?
+        ut.bind_text(3, browser_id)?
+        let _ = ut.step()?
+        true
+    } {
+        .Ok(r) => r,
+        .Err(_) => false,
+    }
+    if ok { (true, v.conn_id) } else { (false, .None) }
+}
+
+/// Clears `inflight_seq` when `seq >= inflight_seq` and advances `last_seq` on `browserFrameAck`.
+priv fn dbrow_viewer_ack_frame(
+    db: SqliteDb,
+    browser_id: str,
+    viewer_id: str,
+    seq: u64,
+    now_ms: i64,
+) -> Result<(), str> needs { SqliteFfi } {
+    let seq_i64 = seq.to_i64()
+    match try {
+        let uv = db.prepare(
+            "UPDATE _domain_browser_viewers
+             SET last_seq = MAX(last_seq, ?1),
+                 inflight_seq = CASE WHEN inflight_seq IS NOT NULL AND inflight_seq <= ?1 THEN NULL ELSE inflight_seq END
+             WHERE browser_id = ?2 AND viewer_id = ?3;",
+        )?
+        defer uv.finalize_quiet()
+        uv.bind_i64(1, seq_i64)?
+        uv.bind_text(2, browser_id)?
+        uv.bind_text(3, viewer_id)?
+        let _ = uv.step()?
+        let ut = db.prepare(
+            "UPDATE _domain_browser_tabs SET last_seq = MAX(last_seq, ?1), last_activity_at = ?2 WHERE browser_id = ?3;",
+        )?
+        defer ut.finalize_quiet()
+        ut.bind_i64(1, seq_i64)?
+        ut.bind_i64(2, now_ms)?
+        ut.bind_text(3, browser_id)?
+        let _ = ut.step()?
+    } {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err.format()),
+    }
+}
+
+priv fn dbrow_recompute_console_error_count(db: SqliteDb, browser_id: str, now_ms: i64) -> i64 needs { SqliteFfi } {
+    match try {
+        let c = db.prepare("SELECT COUNT(*) FROM _domain_browser_console WHERE browser_id = ?1 AND level = 'error';")?
+        defer c.finalize_quiet()
+        c.bind_text(1, browser_id)?
+        let cnt = match c.step()? {
+            .Row => c.column_i64(0),
+            .Done => 0i64,
+        }
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs SET console_error_count = ?1, updated_at = ?2 WHERE browser_id = ?3;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, cnt)?
+        u.bind_i64(2, now_ms)?
+        u.bind_text(3, browser_id)?
+        let _ = u.step()?
+        cnt
+    } {
+        .Ok(n) => n,
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn dbrow_prune_console_ring(db: SqliteDb, browser_id: str) needs { SqliteFfi } {
+    let pruned = match try {
+        let d = db.prepare(
+            "DELETE FROM _domain_browser_console
+             WHERE browser_id = ?1 AND id NOT IN (
+                SELECT id FROM _domain_browser_console WHERE browser_id = ?1 ORDER BY id DESC LIMIT ?2
+             );",
+        )?
+        defer d.finalize_quiet()
+        d.bind_text(1, browser_id)?
+        d.bind_i64(2, DOMAIN_BROWSER_CONSOLE_RING_MAX)?
+        let _ = d.step()?
+        true
+    } {
+        .Ok(r) => r,
+        .Err(_) => false,
+    }
+    let _ = pruned
+}
+
+priv fn dbrow_record_console_entry_ring(
+    db: SqliteDb,
+    browser_id: str,
+    level: str,
+    text: str,
+    ts: i64,
+    url: Option<str>,
+    line_number: Option<i64>,
+) -> bool needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return false
+    }
+    let ok = match try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_browser_console (browser_id, level, text, ts, url, line_number)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, browser_id)?
+        ins.bind_text(2, level)?
+        ins.bind_text(3, text)?
+        ins.bind_i64(4, ts)?
+        ins.bind_opt_text(5, url)?
+        ins.bind_opt_i64(6, line_number)?
+        let _ = ins.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if ok {
+        dbrow_prune_console_ring(db, browser_id)
+        let _ = dbrow_recompute_console_error_count(db, browser_id, ts)
+    }
+    ok
+}
+
+/// Replaces cached console entries for `browser_id` from a node's `console` response array
+/// (`entries: [{ level, text, timestamp, url?, lineNumber? }]`) and syncs `console_error_count`.
+priv fn dbrow_sync_console_entries(
+    db: SqliteDb,
+    browser_id: str,
+    entries_arr: std.json.Cursor,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } {
+    if !dbrow_has_tables(db) || acp_json_kind_or_null(entries_arr) != .Array {
+        return false
+    }
+    let ok = match try {
+        let del = db.prepare("DELETE FROM _domain_browser_console WHERE browser_id = ?1;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, browser_id)?
+        let _ = del.step()?
+        let it = entries_arr
+        let count: i64 = 0i64
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if acp_json_kind_or_null(el) != .Object { continue }
+            let lvl = acp_json_opt_str(el, "level") ?? "log"
+            let txt = acp_json_opt_str(el, "text") ?? ""
+            let ts = acp_json_opt_i64(el, "timestamp") ?? now_ms
+            let u = acp_json_opt_str(el, "url")
+            let ln = acp_json_opt_i64(el, "lineNumber")
+            let ins = db.prepare(
+                "INSERT INTO _domain_browser_console (browser_id, level, text, ts, url, line_number)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, browser_id)?
+            ins.bind_text(2, lvl)?
+            ins.bind_text(3, txt)?
+            ins.bind_i64(4, ts)?
+            ins.bind_opt_text(5, u)?
+            ins.bind_opt_i64(6, ln)?
+            let _ = ins.step()?
+            count += 1i64
+            if count >= DOMAIN_BROWSER_CONSOLE_RING_MAX { break }
+        }
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if ok {
+        let _ = dbrow_recompute_console_error_count(db, browser_id, now_ms)
+    }
+    ok
+}
+
+priv fn dbrow_merge_tab_state_cursor(
+    db: SqliteDb,
+    tab: DbrowTab,
+    sf: std.json.Cursor,
+    now_ms: i64,
+) -> Result<Option<DbrowTab>, str> needs { SqliteFfi } {
+    let next_url = acp_json_opt_str(sf, "url") ?? tab.url
+    let next_title = acp_json_opt_str(sf, "title") ?? tab.title
+    let next_loading = acp_json_opt_bool(sf, "loading") ?? tab.loading
+    let next_back = acp_json_opt_bool(sf, "canGoBack") ?? tab.can_go_back
+    let next_fwd = acp_json_opt_bool(sf, "canGoForward") ?? tab.can_go_forward
+    let next_errs = acp_json_opt_i64(sf, "consoleErrorCount") ?? tab.console_error_count
+    let incoming_st = acp_json_opt_bool(sf, "secretTaint") ?? tab.secret_taint
+    let incoming_ctrl = acp_json_opt_str(sf, "control") ?? tab.control
+    let incoming_lbl = acp_json_opt_str(sf, "activeAgentLabel")
+    let (merged_ctrl, merged_st) = if incoming_st || incoming_ctrl == "secretTaint" {
+        ("secretTaint", true)
+    } else if incoming_ctrl == "human" {
+        ("human", false)
+    } else if incoming_ctrl == "agent" || tab.active_agent_ops > 0i64 {
+        ("agent", false)
+    } else {
+        ("idle", false)
+    }
+    let next_lbl: Option<str> = if merged_ctrl == "agent" {
+        match incoming_lbl {
+            .Some(l) if !l.is_empty() => .Some(l),
+            _ => dbrow_clone_opt_str(tab.active_agent_label),
+        }
+    } else {
+        .None
+    }
+    let (vp_w, vp_h, vp_d) = match acp_json_opt_field(sf, "viewport") {
+        .Some(vf) => match dbrow_parse_viewport_obj(vf) {
+            .Ok(vp) => (vp.width, vp.height, vp.dpr_x10000),
+            .Err(_) => (tab.vp_width, tab.vp_height, tab.vp_dpr_x10000),
+        },
+        .None => (tab.vp_width, tab.vp_height, tab.vp_dpr_x10000),
+    }
+    if (try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET url = ?1, title = ?2, loading = ?3, can_go_back = ?4, can_go_forward = ?5,
+                 console_error_count = ?6, control = ?7, secret_taint = ?8, active_agent_label = ?9,
+                 vp_width = ?10, vp_height = ?11, vp_dpr_x10000 = ?12,
+                 state_rev = state_rev + 1, updated_at = ?13, last_activity_at = ?13
+             WHERE browser_id = ?14;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_url)?
+        u.bind_text(2, next_title)?
+        u.bind_i64(3, if next_loading { 1 } else { 0 })?
+        u.bind_i64(4, if next_back { 1 } else { 0 })?
+        u.bind_i64(5, if next_fwd { 1 } else { 0 })?
+        u.bind_i64(6, next_errs)?
+        u.bind_text(7, merged_ctrl)?
+        u.bind_i64(8, if merged_st { 1 } else { 0 })?
+        u.bind_opt_text(9, next_lbl)?
+        u.bind_i64(10, vp_w.to_i64())?
+        u.bind_i64(11, vp_h.to_i64())?
+        u.bind_i64(12, vp_d.to_i64())?
+        u.bind_i64(13, now_ms)?
+        u.bind_text(14, tab.browser_id)?
+        let _ = u.step()?
+    }) is .Err(err) {
+        return .Err(err.format())
+    }
+    .Ok(dbrow_get_tab(db, tab.browser_id))
+}
+
+priv struct DbrowPopupTabSpec {
+    child_bid: str
+    url: str
+    title: str
+    mode: str
+    profile_kind: str
+    profile_name: str
+    vp: DomainBrowserViewport
+    started_at: i64
+}
+
+/// Registers a popup child tab (`event.kind == "popup"` or SSH `browser.opened`) under the
+/// parent tab's workspace scope while strictly enforcing 5/scope, 16/host, and `node.maxTabs`.
+priv fn dbrow_register_popup_tab(
+    db: SqliteDb,
+    node: DbrowNode,
+    parent: DbrowTab,
+    spec: DbrowPopupTabSpec,
+    now_ms: i64,
+) -> Result<(DbrowTab, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi } {
+    if spec.child_bid.is_empty() {
+        return .Err(("bad_request", "popup event requires non-empty browserId"))
+    }
+    if dbrow_get_tab(db, spec.child_bid) is .Some(existing) && existing.open {
+        return .Err(("browser_policy_denied", "Browser tab id '${spec.child_bid}' is already registered"))
+    }
+    let events = dbrow_enforce_quotas(db, parent.scope, node, now_ms)?
+    let eff_mode = if spec.mode == "managed" || spec.mode == "attach" { spec.mode } else { parent.mode.clone() }
+    let eff_url = if domain_browser_is_allowed_url(spec.url) { spec.url } else { "about:blank" }
+    if (try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_browser_tabs
+                (browser_id, scope, owner_kind, owner_id, workspace_root, node_id, node_kind,
+                 node_label, machine_id, mode, profile_kind, profile_name, open, control,
+                 secret_taint, active_agent_ops, active_agent_label, url, title, loading,
+                 can_go_back, can_go_forward, console_error_count, vp_width, vp_height,
+                 vp_dpr_x10000, state_rev, started_at, updated_at, last_activity_at, last_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, 'idle', 0, 0, NULL,
+                     ?13, ?14, 0, 0, 0, 0, ?15, ?16, ?17, 1, ?18, ?19, ?19, 0);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, spec.child_bid)?
+        ins.bind_text(2, parent.scope)?
+        ins.bind_text(3, parent.owner_kind)?
+        ins.bind_text(4, parent.owner_id)?
+        ins.bind_text(5, parent.workspace_root)?
+        ins.bind_text(6, node.node_id)?
+        ins.bind_text(7, node.kind)?
+        ins.bind_text(8, node.label)?
+        ins.bind_opt_text(9, node.machine_id)?
+        ins.bind_text(10, eff_mode)?
+        ins.bind_text(11, spec.profile_kind)?
+        ins.bind_text(12, spec.profile_name)?
+        ins.bind_text(13, eff_url)?
+        ins.bind_text(14, spec.title)?
+        ins.bind_i64(15, spec.vp.width.to_i64())?
+        ins.bind_i64(16, spec.vp.height.to_i64())?
+        ins.bind_i64(17, spec.vp.dpr_x10000.to_i64())?
+        ins.bind_i64(18, spec.started_at)?
+        ins.bind_i64(19, now_ms)?
+        let _ = ins.step()?
+    }) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+    let .Some(child_tab) = dbrow_get_tab(db, spec.child_bid) else {
+        return .Err(("internal_error", "failed to load registered popup tab"))
+    }
+    events.push(dbrow_make_state_event(child_tab, now_ms))
+    .Ok((child_tab, move events))
+}
+
+priv fn dbrow_download_upsert(db: SqliteDb, dl: DbrowDownloadRelay) -> bool needs { SqliteFfi } {
+    match try {
+        dbrow_ensure_tables(db)?
+        let s = db.prepare(
+            "INSERT OR REPLACE INTO _domain_browser_downloads
+                (download_id, browser_id, node_id, filename, url, command_id, total_received, data_b64, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, dl.download_id)?
+        s.bind_text(2, dl.browser_id)?
+        s.bind_text(3, dl.node_id)?
+        s.bind_text(4, dl.filename)?
+        s.bind_opt_text(5, dl.url)?
+        s.bind_opt_text(6, dl.command_id)?
+        s.bind_i64(7, dl.total_received)?
+        s.bind_text(8, dl.data_b64)?
+        s.bind_i64(9, dl.started_at)?
+        let _ = s.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dbrow_download_get_by_cmd(db: SqliteDb, command_id: str) -> Option<DbrowDownloadRelay> needs { SqliteFfi } {
+    if !dbrow_has_tables(db) {
+        return .None
+    }
+    let res: Result<Option<DbrowDownloadRelay>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT download_id, browser_id, node_id, filename, url, command_id, total_received, data_b64, started_at
+             FROM _domain_browser_downloads WHERE command_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, command_id)?
+        match s.step()? {
+            .Row => Option.Some(DbrowDownloadRelay {
+                download_id: s.column_text(0)?,
+                browser_id: s.column_text(1)?,
+                node_id: s.column_text(2)?,
+                filename: s.column_text(3)?,
+                url: s.column_text_opt(4)?,
+                command_id: s.column_text_opt(5)?,
+                total_received: s.column_i64(6),
+                data_b64: s.column_text(7)?,
+                started_at: s.column_i64(8),
+            }),
+            .Done => Option.None,
+        }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dbrow_download_delete(db: SqliteDb, download_id: str) needs { SqliteFfi } {
+    let deleted = match try {
+        let d = db.prepare("DELETE FROM _domain_browser_downloads WHERE download_id = ?1;")?
+        defer d.finalize_quiet()
+        d.bind_text(1, download_id)?
+        let _ = d.step()?
+        true
+    } {
+        .Ok(r) => r,
+        .Err(_) => false,
+    }
+    let _ = deleted
+}
+
+// ============================================================================
+// Tab Closing, Idle Sweep (45m), & Quota LRU Eviction (5/scope, 16/host)
+// ============================================================================
+
+priv fn dbrow_close_tab_internal(
+    db: SqliteDb,
+    tab: DbrowTab,
+    reason: str,
+    message: Option<str>,
+    now_ms: i64,
+    emit_reverse_close: bool,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi } {
+    let events: Vec<HostWireOutboundEvent> = []
+    if !tab.open {
+        return events
+    }
+    let cleaned = match try {
+        let dv = db.prepare("DELETE FROM _domain_browser_viewers WHERE browser_id = ?1;")?
+        defer dv.finalize_quiet()
+        dv.bind_text(1, tab.browser_id)?
+        let _ = dv.step()?
+        let dc = db.prepare("DELETE FROM _domain_browser_console WHERE browser_id = ?1;")?
+        defer dc.finalize_quiet()
+        dc.bind_text(1, tab.browser_id)?
+        let _ = dc.step()?
+        let dd = db.prepare("DELETE FROM _domain_browser_downloads WHERE browser_id = ?1;")?
+        defer dd.finalize_quiet()
+        dd.bind_text(1, tab.browser_id)?
+        let _ = dd.step()?
+        let dt = db.prepare("DELETE FROM _domain_browser_tabs WHERE browser_id = ?1;")?
+        defer dt.finalize_quiet()
+        dt.bind_text(1, tab.browser_id)?
+        let _ = dt.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let _ = cleaned
+    if emit_reverse_close && tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("kind", "close")
+        cw.field_str("browserId", tab.browser_id)
+        cw.field_str("reason", reason)
+        cw.end_object()
+        events.push(dbrow_record_reverse_cmd(db, tab.node_id, .Some(tab.browser_id.clone()), "close", cw.finish(), now_ms))
+    }
+    events.push(dbrow_make_closed_event(tab.browser_id, reason, message, now_ms))
+    events
+}
+
+/// Sweeps idle viewerless tabs whose inactivity has reached `45m` (`DOMAIN_BROWSER_TAB_IDLE_TIMEOUT_MS`).
+/// Tabs with active viewers or under `human` / `agent` / `secretTaint` control are NEVER evicted!
+pub fn domain_browser_sweep_idle_tabs(
+    db: SqliteDb,
+    now_ms: i64,
+) -> (Vec<str>, Vec<HostWireOutboundEvent>) needs { SqliteFfi } {
+    let reaped: Vec<str> = []
+    let events: Vec<HostWireOutboundEvent> = []
+    let tabs = dbrow_list_open_tabs(db)
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        if t.viewer_count == 0u64 && t.control == "idle" && !t.secret_taint {
+            if now_ms >= t.last_activity_at && (now_ms - t.last_activity_at) >= DOMAIN_BROWSER_TAB_IDLE_TIMEOUT_MS {
+                let bid = t.browser_id.clone()
+                let evs = dbrow_close_tab_internal(db, t, "idle_timeout", .None, now_ms, true)
+                for ev in move evs {
+                    events.push(move ev)
+                }
+                reaped.push(bid)
+            }
+        }
+    }
+    (reaped, events)
+}
+
+priv fn dbrow_pick_lru_victim(candidates: Vec<DbrowTab>) -> Option<DbrowTab> {
+    let best_idx: Option<u64> = .None
+    let best_act: i64 = 0
+    let best_start: i64 = 0
+    for i in 0..candidates.len() {
+        let t = candidates[i]
+        if !t.open || t.viewer_count > 0u64 || t.control != "idle" || t.secret_taint {
+            continue
+        }
+        let is_older = match best_idx {
+            .None => true,
+            .Some(_) => t.last_activity_at < best_act
+                || (t.last_activity_at == best_act && t.started_at < best_start),
+        }
+        if is_older {
+            best_idx = .Some(i)
+            best_act = t.last_activity_at
+            best_start = t.started_at
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(dbrow_clone_tab(candidates[idx])),
+        .None => .None,
+    }
+}
+
+priv fn dbrow_is_finite_json_number_token(raw_tok: str) -> bool {
+    let s = raw_tok.trim()
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    if s.byte(i) == '-' {
+        i += 1u64
+        if i >= s.len() {
+            return false
+        }
+    }
+    if s.byte(i) == '0' {
+        i += 1u64
+    } else if s.byte(i) >= '1' && s.byte(i) <= '9' {
+        while i < s.len() && host_is_ascii_digit(s.byte(i)) {
+            i += 1u64
+        }
+    } else {
+        return false
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1u64
+        if i >= s.len() || !host_is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        while i < s.len() && host_is_ascii_digit(s.byte(i)) {
+            i += 1u64
+        }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1u64
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1u64
+        }
+        if i >= s.len() || !host_is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        while i < s.len() && host_is_ascii_digit(s.byte(i)) {
+            i += 1u64
+        }
+    }
+    i == s.len()
+}
+
+priv fn dbrow_has_finite_number_field(obj: std.json.Cursor, key: str) -> bool {
+    let .Some(f) = acp_json_opt_field(obj, key) else {
+        return false
+    }
+    if acp_json_kind_or_null(f) != .Number {
+        return false
+    }
+    match dbrow_raw_str(f) {
+        .Ok(r) => dbrow_is_finite_json_number_token(r),
+        .Err(_) => false,
+    }
+}
+
+priv fn dbrow_raw_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        .Some(obj.field(key)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn dbrow_remove_tab_from_vec(tabs: Vec<DbrowTab>, bid: str) -> Vec<DbrowTab> {
+    let kept: Vec<DbrowTab> = Vec.with_capacity(tabs.len())
+    for i in 0..tabs.len() {
+        if tabs[i].browser_id != bid {
+            kept.push(dbrow_clone_tab(tabs[i]))
+        }
+    }
+    kept
+}
+
+priv fn dbrow_enforce_quotas(
+    db: SqliteDb,
+    scope: str,
+    node: DbrowNode,
+    now_ms: i64,
+) -> Result<Vec<HostWireOutboundEvent>, (str, str)> needs { SqliteFfi } {
+    let (_, events) = domain_browser_sweep_idle_tabs(db, now_ms)
+
+    // Atomic victim planning: validate ALL 3 quotas (scope=5, host=16, node.maxTabs) BEFORE
+    // closing any tab so `browser_limit_reached` never partially deletes tabs or drops `closed` events!
+    let remaining = dbrow_list_open_tabs(db)
+    let victims: Vec<DbrowTab> = []
+
+    // 1. Per-workspace scope quota (`5` tabs max)
+    let scope_tabs: Vec<DbrowTab> = []
+    for i in 0..remaining.len() {
+        if remaining[i].scope == scope {
+            scope_tabs.push(dbrow_clone_tab(remaining[i]))
+        }
+    }
+    if scope_tabs.len() >= DOMAIN_BROWSER_MAX_TABS_PER_SCOPE {
+        let .Some(victim) = dbrow_pick_lru_victim(scope_tabs) else {
+            return .Err(("browser_limit_reached", "Workspace already has $DOMAIN_BROWSER_MAX_TABS_PER_SCOPE active browser tabs"))
+        }
+        remaining = dbrow_remove_tab_from_vec(remaining, victim.browser_id)
+        victims.push(move victim)
+    }
+
+    // 2. Host-wide quota (`16` tabs max)
+    if remaining.len() >= DOMAIN_BROWSER_MAX_TOTAL_TABS {
+        let .Some(victim) = dbrow_pick_lru_victim(remaining) else {
+            return .Err(("browser_limit_reached", "Host already has $DOMAIN_BROWSER_MAX_TOTAL_TABS active browser tabs"))
+        }
+        remaining = dbrow_remove_tab_from_vec(remaining, victim.browser_id)
+        victims.push(move victim)
+    }
+
+    // 3. Per-node quota (`min(16, node.cap_max_tabs)`)
+    let node_cap = if node.cap_max_tabs < DOMAIN_BROWSER_MAX_TOTAL_TABS {
+        node.cap_max_tabs
+    } else {
+        DOMAIN_BROWSER_MAX_TOTAL_TABS
+    }
+    let node_tabs: Vec<DbrowTab> = []
+    for i in 0..remaining.len() {
+        if remaining[i].node_id == node.node_id {
+            node_tabs.push(dbrow_clone_tab(remaining[i]))
+        }
+    }
+    if node_tabs.len() >= node_cap {
+        let .Some(victim) = dbrow_pick_lru_victim(node_tabs) else {
+            return .Err(("browser_limit_reached", "Browser node '${node.label}' already has $node_cap active tabs"))
+        }
+        victims.push(move victim)
+    }
+
+    // All quotas satisfiable -> now commit evictions and collect their `closed` events!
+    for i in 0..victims.len() {
+        let evs = dbrow_close_tab_internal(db, victims[i], "evicted_lru", .None, now_ms, true)
+        for ev in move evs { events.push(move ev) }
+    }
+
+    .Ok(move events)
+}
+

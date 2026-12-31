@@ -12,7 +12,7 @@ import {
 } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import type { BackendPool } from "./backend";
 import { type Catalog, type McpRow, scrubSecrets } from "./catalog";
 import type { Checks } from "./check";

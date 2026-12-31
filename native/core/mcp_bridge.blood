@@ -1,0 +1,49 @@
+namespace yuki
+
+// SQLite key up to the digest. The host supplies UTF-16 bridge, epoch and
+// JSON-RPC id in order, using ECMAScript's number spelling for old keys.
+@export("yuki_mcp_tool_prefix")
+pub fn mcp_tool_prefix(method: [u16], kind: u32, fields: [u16],
+    bridge_len: u32, epoch_len: u32, mut out: [u16]) -> u32 {
+    if !ascii_equal(method, b"tools/call") { return 0 }
+    let tag: u16 = if kind == 1 { 110 } else if kind == 2 { 115 } else { return 0 }
+    let bridge = bridge_len.to_u64()
+    let id = bridge + epoch_len.to_u64()
+    if id > fields.len() || fields.len()+5 > out.len() { return 0 }
+    for i in 0..bridge { out[i] = fields[i] }
+    out[bridge] = 58
+    for i in bridge..id { out[i+1] = fields[i] }
+    out[id+1] = 58
+    out[id+2] = tag
+    out[id+3] = 58
+    for i in id..fields.len() { out[i+4] = fields[i] }
+    out[fields.len()+4] = 58
+    (fields.len()+5).to_u32()
+}
+
+// Prefer the committed line both on arrival and after awaiting the owner.
+// Otherwise share its promise or its nonempty reply (including HTTP errors).
+// 0 = no reply, 1 = persisted, 2 = shared.
+@export("yuki_mcp_tool_replay")
+pub fn mcp_tool_replay(cached: u32, running: u32, lines: u32) -> u32 {
+    if cached != 0 { return 1 }
+    if running != 0 || lines != 0 { return 2 }
+    0
+}
+
+@export("yuki_mcp_tool_cacheable")
+pub fn mcp_tool_cacheable(ok: u32, lines: u32) -> u32 {
+    if ok != 0 && lines == 1 { 1 } else { 0 }
+}
+
+test "MCP tool replays distinguish shared replies from durable ones" {
+    assert mcp_tool_replay(0, 0, 0) == 0
+    assert mcp_tool_replay(0, 1, 0) == 2
+    assert mcp_tool_replay(1, 1, 0) == 1
+    assert mcp_tool_replay(1, 0, 2) == 1
+    assert mcp_tool_replay(0, 0, 2) == 2
+    assert mcp_tool_cacheable(1, 1) == 1
+    assert mcp_tool_cacheable(0, 1) == 0
+    assert mcp_tool_cacheable(1, 0) == 0
+    assert mcp_tool_cacheable(1, 2) == 0
+}

@@ -2,13 +2,15 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as oar from "@botiverse/oar";
-import * as kernel from "@botiverse/oar/kernel";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import type { Registry } from "@yuki/runtimes";
+import { scriptedRuntime } from "../../host/test/fixtures/oar-free-testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeServices } from "../src/daemon/services";
 import type { LoginShellCapture } from "../src/login-env";
 import { paths } from "../src/self";
+
+type Runtime = ReturnType<Registry["list"]>[number];
+type SessionOptions = Parameters<Runtime["session"]>[1];
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -32,9 +34,9 @@ describe("remote daemon isolated agent profiles", () => {
     );
 
     const observed: {
-      authEnv?: oar.SessionOptions["env"];
-      usageEnv?: oar.SessionOptions["env"];
-      logoutEnv?: oar.SessionOptions["env"];
+      authEnv?: SessionOptions["env"];
+      usageEnv?: SessionOptions["env"];
+      logoutEnv?: SessionOptions["env"];
     } = {};
 
     const baseClaude = scriptedRuntime({
@@ -42,7 +44,7 @@ describe("remote daemon isolated agent profiles", () => {
       brand: { name: "Claude Code", icon: null },
       turn: async () => undefined,
     });
-    const claudeRuntime: oar.Runtime = {
+    const claudeRuntime: Runtime = {
       ...baseClaude,
       credentials: {
         scope: "single_account",
@@ -106,8 +108,6 @@ describe("remote daemon isolated agent profiles", () => {
         list: () => [claudeRuntime],
       },
       warn: () => undefined,
-      oar,
-      kernel,
     });
 
     const profileId = randomUUID();

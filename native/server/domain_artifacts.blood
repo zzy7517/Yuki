@@ -1,0 +1,1484 @@
+namespace yuki_server
+
+// ============================================================================
+// D18 Artifacts (`domain_artifacts.blood`)
+//
+// Canonical `@yuki/client-contracts` implementation for ALL 14 P0 `artifacts.*` ops:
+//   list, get, readText, readChunk, readSource, create, createFromMessage,
+//   createFromWidget, updateMeta, delete, restore, restoreVersion, diff,
+//   exportToWorkspace
+// and BOTH state target families:
+//   - `artifacts` -> `list` (`ArtifactSummary[]`)
+//   - `artifacts.<id>` -> `meta` (`ArtifactDetail | null`), `versions` (`ArtifactVersionView[]`)
+//
+// Reuses `yuki.sqlite` tables `artifact` & `artifact_version` (0063 + 0074) and
+// strictly enforces PM 153 immutable version directories (`<dataDir>/artifacts/<id>/v<N>/`),
+// companion preservation across versions, and NFD/path-escape/symlink rejection.
+// ============================================================================
+
+priv const ART_DOM_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024
+pub const ART_DOM_MAX_BINARY_BYTES: u64 = 20 * 1024 * 1024
+priv const ART_DOM_CHUNK_BYTES: u64 = 384 * 1024
+priv const ART_DOM_MAX_DIFF_LINES: u64 = 8000
+priv const ART_DOM_DIFF_CONTEXT: u64 = 3
+
+priv struct ArtDomRow {
+    id: str
+    title: str
+    kind: str
+    current_version: i64
+    project_id: Option<str>
+    task_id: Option<str>
+    conversation_id: Option<str>
+    origin_message_id: Option<str>
+    created_by_kind: str
+    created_by_agent: Option<str>
+    source_machine_id: Option<str>
+    pinned: bool
+    kv_bytes: i64
+    archived_at: Option<i64>
+    deleted_at: Option<i64>
+    created_at: i64
+    updated_at: i64
+}
+
+priv struct ArtDomVersionRow {
+    artifact_id: str
+    version: i64
+    filename: str
+    content_type: str
+    size: i64
+    sha256: str
+    summary: str
+    created_by_kind: str
+    created_by_agent: Option<str>
+    conversation_id: Option<str>
+    message_id: Option<str>
+    run_id: Option<str>
+    source_path: Option<str>
+    source_commit: Option<str>
+    created_at: i64
+    files_json: str
+    capabilities_json: str
+}
+
+priv struct ArtDomCompanion {
+    path: str
+    content_type: str
+    size: i64
+    sha256: str
+}
+
+// ============================================================================
+// Parsing, Path/NFC Safety, and Content-Type Helpers
+// ============================================================================
+
+priv fn art_dom_is_kind(kind: str) -> bool {
+    kind == "markdown"
+        || kind == "html"
+        || kind == "mermaid"
+        || kind == "svg"
+        || kind == "image"
+        || kind == "file"
+}
+
+priv fn art_dom_is_text_kind(kind: str) -> bool {
+    kind == "markdown" || kind == "html" || kind == "mermaid" || kind == "svg"
+}
+
+priv fn art_dom_is_safe_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// PM 153: rejects NFD combining marks, Hangul Jamo decomposed sequences, and canonical
+/// singletons so canonically-equivalent paths cannot collide across APFS/HFS+ and Linux.
+priv fn art_dom_is_nfc_portable(path: str) -> bool {
+    let i: u64 = 0
+    while i < path.len() {
+        let dec = std.text.decode_char(path, i)
+        let cp = dec.c
+        if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+            || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+            || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+            || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+            || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+            || (cp >= 0x1100u32 && cp <= 0x11FFu32)
+            || cp == 0x2126u32
+            || cp == 0x212Au32
+            || cp == 0x212Bu32
+            || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+            || (cp >= 0xFB1Du32 && cp <= 0xFB4Eu32)
+        {
+            return false
+        }
+        i += if dec.len > 0 { dec.len } else { 1u64 }
+    }
+    true
+}
+
+pub fn art_dom_valid_part_path(path: str) -> bool {
+    art_validate_part_path(path) && art_dom_is_nfc_portable(path)
+}
+
+priv fn art_dom_default_ext(kind: str) -> str {
+    if kind == "markdown" { return ".md" }
+    if kind == "html" { return ".html" }
+    if kind == "mermaid" { return ".mmd" }
+    if kind == "svg" { return ".svg" }
+    if kind == "image" { return ".png" }
+    ".txt"
+}
+
+priv fn art_dom_default_content_type(kind: str, filename: str) -> str {
+    let lower = host_ascii_lower(filename)
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".avif") { return "image/avif" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".md") || lower.ends_with(".markdown") { return "text/markdown; charset=utf-8" }
+    if lower.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lower.ends_with(".csv") { return "text/csv; charset=utf-8" }
+    if lower.ends_with(".pdf") { return "application/pdf" }
+    if kind == "markdown" { return "text/markdown; charset=utf-8" }
+    if kind == "html" { return "text/html; charset=utf-8" }
+    if kind == "mermaid" { return "text/vnd.mermaid; charset=utf-8" }
+    if kind == "svg" { return "image/svg+xml" }
+    if kind == "image" { return "image/png" }
+    "application/octet-stream"
+}
+
+priv fn art_dom_sanitize_stem(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let trimmed = raw.trim()
+    let prev_dash = false
+    for i in 0..trimmed.len() {
+        if out.len() >= 48 { break }
+        let c = trimmed.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' {
+            out.push_byte(c)
+            prev_dash = false
+        } else if c == '-' || c == ' ' {
+            if !prev_dash && out.len() > 0 {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        }
+    }
+    let s = out.into_str_lossy()
+    let trimmed_s = s.trim()
+    if trimmed_s.is_empty() || trimmed_s == "." || trimmed_s == ".." || !art_dom_valid_part_path(trimmed_s) {
+        return "artifact"
+    }
+    trimmed_s.clone()
+}
+
+priv fn art_dom_derive_filename(title: str, kind: str, explicit_opt: Option<str>) -> Result<str, HostApiCallResult> {
+    if explicit_opt is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if !art_dom_valid_part_path(trimmed) {
+                return .Err(.Err {
+                    message: "expected a safe relative artifact path",
+                    problem_code: .Some("bad_path"),
+                })
+            }
+            return .Ok(trimmed.clone())
+        }
+    }
+    let ext = art_dom_default_ext(kind)
+    let stem = art_dom_sanitize_stem(if title.trim().is_empty() { "artifact" } else { title })
+    let candidate = if host_ascii_lower(stem).ends_with(ext) {
+        stem
+    } else {
+        "$stem$ext"
+    }
+    if !art_dom_valid_part_path(candidate) {
+        return .Ok("artifact$ext")
+    }
+    .Ok(candidate)
+}
+
+priv fn art_dom_trim_incomplete_utf8(data: [u8]) -> u64 {
+    let n = data.len
+    if n == 0u64 { return 0u64 }
+    let back: u64 = 0
+    while back < 4u64 && back < n {
+        let b = data[n - 1u64 - back]
+        if (b & 0xC0u8) != 0x80u8 {
+            let need: u64 = if (b & 0x80u8) == 0u8 {
+                1u64
+            } else if (b & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (b & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                return n - 1u64 - back
+            }
+            let have = back + 1u64
+            if have < need {
+                return n - have
+            }
+            return n
+        }
+        back += 1u64
+    }
+    n
+}
+
+priv fn art_dom_is_binary_payload(kind: str, content_type: str, data: [u8]) -> bool {
+    if kind == "image" { return true }
+    let ct = host_ascii_lower(content_type)
+    let probe_len = if data.len < 8192u64 { data.len } else { 8192u64 }
+    for i in 0..probe_len {
+        if data[i] == 0u8 { return true }
+    }
+    if !host_is_valid_utf8(data) { return true }
+    if ct.starts_with("image/") && !ct.starts_with("image/svg+xml") { return true }
+    if ct.starts_with("application/pdf") || ct.starts_with("application/zip") || ct.starts_with("audio/") || ct.starts_with("video/") {
+        return true
+    }
+    false
+}
+
+pub fn art_dom_str_contains_ci(haystack: str, needle: str) -> bool {
+    let h = host_ascii_lower(haystack)
+    let n = host_ascii_lower(needle)
+    if n.is_empty() { return true }
+    if n.len() > h.len() { return false }
+    let lim = h.len() - n.len() + 1
+    for i in 0..lim {
+        let ok = for j in 0..n.len() {
+            if h.byte(i + j) != n.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+// ============================================================================
+// Safe Filesystem Helpers (lstat Component Walk, Rejecting Symlinks & Escapes)
+// ============================================================================
+
+priv fn art_dom_split_rel(rel_path: str) -> Result<Vec<str>, (str, str)> {
+    if rel_path.is_empty() || !art_dom_valid_part_path(rel_path) {
+        return .Err(("expected a safe relative artifact path", "bad_path"))
+    }
+    let segs: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..(rel_path.len() + 1) {
+        if i == rel_path.len() || rel_path.byte(i) == '/' {
+            if i == start {
+                return .Err(("expected a safe relative artifact path", "bad_path"))
+            }
+            let seg = rel_path[start..i].clone()
+            if seg == "." || seg == ".." {
+                return .Err(("expected a safe relative artifact path", "bad_path"))
+            }
+            segs.push(seg)
+            start = i + 1
+        }
+    }
+    if segs.is_empty() {
+        return .Err(("expected a safe relative artifact path", "bad_path"))
+    }
+    .Ok(segs)
+}
+
+priv fn art_dom_resolve_safe_path(
+    root_dir: str,
+    rel_path: str,
+    create_missing: bool,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let segs = match art_dom_split_rel(rel_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match try std.sys.Fs.lstat(root_dir) {
+        .Ok(st) if st.kind is .Dir => (),
+        .Ok(_) => return .Err(("root directory is not a regular directory", "bad_path")),
+        .Err(_) => return .Err(("root directory not found", "not_found")),
+    }
+    let cur = root_dir.clone()
+    let dir_count = segs.len() - 1
+    for i in 0..dir_count {
+        cur = std.path.join(cur, segs[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) if st.kind is .Dir => (),
+            .Ok(_) => return .Err(("refusing symlink or non-directory component", "bad_path")),
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                if !create_missing {
+                    return .Err(("there is no such artifact file", "not_found"))
+                }
+                match try std.sys.Fs.create_dir_mode(cur, HOST_DIR_MODE) {
+                    .Ok(_) => (),
+                    .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                        match try std.sys.Fs.lstat(cur) {
+                            .Ok(st2) if st2.kind is .Dir => (),
+                            _ => return .Err(("refusing symlink component", "bad_path")),
+                        }
+                    },
+                    .Err(err) => return .Err(("mkdir failed: ${err.kind.message()}", "io_error")),
+                }
+            },
+            .Err(err) => return .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+        }
+    }
+    .Ok(std.path.join(cur, segs[dir_count]))
+}
+
+pub fn art_dom_read_safe_file(
+    root_dir: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    let full = match art_dom_resolve_safe_path(root_dir, rel_path, false) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such artifact file", "not_found")),
+        .Err(err) => return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
+    }
+    if !(st.kind is .File) || st.nlink < 1 {
+        return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
+    }
+    if st.len > max_bytes {
+        return .Err(("artifact exceeds maximum size", "artifact_too_large"))
+    }
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    if (try std.sys.Fs.read_into(full, mut buf)) is .Err(err) {
+        return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable"))
+    }
+    .Ok(move buf)
+}
+
+/// Reads at most `max_bytes` from a safe regular artifact file without failing on larger files
+/// (used by `artifacts.readText` for the 2 MiB + 1 truncation probe).
+pub fn art_dom_read_safe_prefix(
+    root_dir: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    let full = match art_dom_resolve_safe_path(root_dir, rel_path, false) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such artifact file", "not_found")),
+        .Err(err) => return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
+    }
+    if !(st.kind is .File) || st.nlink < 1 {
+        return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
+    }
+    let to_read = if st.len < max_bytes { st.len } else { max_bytes }
+    let full_buf = std.bytes.Bytes.with_capacity(st.len)
+    if st.len <= max_bytes {
+        if (try std.sys.Fs.read_into(full, mut full_buf)) is .Err(err) {
+            return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable"))
+        }
+        return .Ok(move full_buf)
+    }
+    match try std.sys.Fs.read_regular_bounded_nofollow(full, ART_DOM_MAX_BINARY_BYTES) {
+        .Ok(b) => {
+            let sub = std.bytes.Bytes.with_capacity(to_read)
+            sub.push_bytes(b.view_range(0u64, to_read))
+            .Ok(move sub)
+        },
+        .Err(err) => .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
+    }
+}
+
+priv fn art_dom_write_new_file(
+    root_dir: str,
+    rel_path: str,
+    bytes: [u8],
+) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    let full = match art_dom_resolve_safe_path(root_dir, rel_path, true) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    match try std.sys.Fs.lstat(full) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Err(("refusing symlink target", "bad_path"))
+            }
+            return .Err(("file already exists", "already_exists"))
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(err) => return .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+    }
+    match try host_publish_new(full, bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err((err.format(), "io_error")),
+    }
+}
+
+priv fn art_dom_rm_tree_quiet(path: str) needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind is .Dir {
+        if (try std.sys.Fs.list(path)) is .Ok(entries) {
+            for e in entries {
+                art_dom_rm_tree_quiet(std.path.join(path, e.name))
+            }
+        }
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+// ============================================================================
+// SQLite Queries & JSON Encoders
+// ============================================================================
+
+pub fn art_dom_parse_companions(files_json: str) -> Vec<ArtDomCompanion> {
+    let out: Vec<ArtDomCompanion> = []
+    if files_json.is_empty() || files_json == "[]" {
+        return out
+    }
+    let raw = std.bytes.Bytes.with_capacity(files_json.len())
+    raw.push_str(files_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(arr_c) = doc_opt else { return out }
+    if acp_json_kind_or_null(arr_c) != .Array { return out }
+    let arr = arr_c
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let path = acp_json_opt_str(item, "path") ?? ""
+        if !path.is_empty() {
+            out.push(ArtDomCompanion {
+                path,
+                content_type: acp_json_opt_str(item, "contentType") ?? "application/octet-stream",
+                size: acp_json_opt_i64(item, "size") ?? 0,
+                sha256: acp_json_opt_str(item, "sha256") ?? "",
+            })
+        }
+        continue
+    }
+    out
+}
+
+priv fn art_dom_row_from_stmt(stmt: SqliteStmt) -> ArtDomRow needs { SqliteFfi } fails { ServerError } {
+    ArtDomRow {
+        id: stmt.column_text(0)?,
+        title: stmt.column_text(1)?,
+        kind: stmt.column_text(2)?,
+        current_version: stmt.column_i64(3),
+        project_id: stmt.column_text_opt(4)?,
+        task_id: stmt.column_text_opt(5)?,
+        conversation_id: stmt.column_text_opt(6)?,
+        origin_message_id: stmt.column_text_opt(7)?,
+        created_by_kind: stmt.column_text(8)?,
+        created_by_agent: stmt.column_text_opt(9)?,
+        source_machine_id: stmt.column_text_opt(10)?,
+        pinned: stmt.column_i64(11) != 0,
+        kv_bytes: stmt.column_i64(12),
+        archived_at: stmt.column_i64_opt(13)?,
+        deleted_at: stmt.column_i64_opt(14)?,
+        created_at: stmt.column_i64(15),
+        updated_at: stmt.column_i64(16),
+    }
+}
+
+priv fn art_dom_ver_from_stmt(stmt: SqliteStmt) -> ArtDomVersionRow needs { SqliteFfi } fails { ServerError } {
+    ArtDomVersionRow {
+        artifact_id: stmt.column_text(0)?,
+        version: stmt.column_i64(1),
+        filename: stmt.column_text(2)?,
+        content_type: stmt.column_text(3)?,
+        size: stmt.column_i64(4),
+        sha256: stmt.column_text(5)?,
+        summary: stmt.column_text(6)?,
+        created_by_kind: stmt.column_text(7)?,
+        created_by_agent: stmt.column_text_opt(8)?,
+        conversation_id: stmt.column_text_opt(9)?,
+        message_id: stmt.column_text_opt(10)?,
+        run_id: stmt.column_text_opt(11)?,
+        source_path: stmt.column_text_opt(12)?,
+        source_commit: stmt.column_text_opt(13)?,
+        created_at: stmt.column_i64(14),
+        files_json: stmt.column_text(15)?,
+        capabilities_json: stmt.column_text(16)?,
+    }
+}
+
+pub fn art_dom_db_get(db: SqliteDb, id: str, include_deleted: bool) -> Option<ArtDomRow> needs { SqliteFfi } fails { ServerError } {
+    let sql = if include_deleted {
+        "SELECT id, title, kind, current_version, project_id, task_id, conversation_id, origin_message_id,
+                created_by_kind, created_by_agent, source_machine_id, pinned, kv_bytes, archived_at,
+                deleted_at, created_at, updated_at
+         FROM artifact WHERE id = ?1 LIMIT 1;"
+    } else {
+        "SELECT id, title, kind, current_version, project_id, task_id, conversation_id, origin_message_id,
+                created_by_kind, created_by_agent, source_machine_id, pinned, kv_bytes, archived_at,
+                deleted_at, created_at, updated_at
+         FROM artifact WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;"
+    }
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Row => .Some(art_dom_row_from_stmt(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv fn art_dom_db_versions(db: SqliteDb, artifact_id: str) -> Vec<ArtDomVersionRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT artifact_id, version, filename, content_type, size, sha256, summary,
+                created_by_kind, created_by_agent, conversation_id, message_id, run_id,
+                source_path, source_commit, created_at, files, capabilities
+         FROM artifact_version
+         WHERE artifact_id = ?1
+         ORDER BY version DESC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, artifact_id)?
+    let out: Vec<ArtDomVersionRow> = []
+    while stmt.step()? is .Row {
+        out.push(art_dom_ver_from_stmt(stmt)?)
+    }
+    out
+}
+
+pub fn art_dom_db_get_version(db: SqliteDb, artifact_id: str, version: i64) -> Option<ArtDomVersionRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT artifact_id, version, filename, content_type, size, sha256, summary,
+                created_by_kind, created_by_agent, conversation_id, message_id, run_id,
+                source_path, source_commit, created_at, files, capabilities
+         FROM artifact_version
+         WHERE artifact_id = ?1 AND version = ?2
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, artifact_id)?
+    stmt.bind_i64(2, version)?
+    match stmt.step()? {
+        .Row => .Some(art_dom_ver_from_stmt(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv fn art_dom_encode_version(v: ArtDomVersionRow) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + v.files_json.len() + v.capabilities_json.len())
+    out.push_str("{\"artifactId\":")
+    out.push_str(std.json.encode<str>(v.artifact_id))
+    out.push_str(",\"files\":")
+    out.push_str(if v.files_json.is_empty() { "[]" } else { v.files_json })
+    out.push_str(",\"capabilities\":")
+    out.push_str(if v.capabilities_json.is_empty() { "[]" } else { v.capabilities_json })
+    out.push_str(",\"version\":")
+    out.push_i64(v.version)
+    out.push_str(",\"filename\":")
+    out.push_str(std.json.encode<str>(v.filename))
+    out.push_str(",\"contentType\":")
+    out.push_str(std.json.encode<str>(v.content_type))
+    out.push_str(",\"size\":")
+    out.push_i64(v.size)
+    out.push_str(",\"sha256\":")
+    out.push_str(std.json.encode<str>(v.sha256))
+    out.push_str(",\"summary\":")
+    out.push_str(std.json.encode<str>(v.summary))
+    out.push_str(",\"createdBy\":{\"kind\":")
+    out.push_str(std.json.encode<str>(v.created_by_kind))
+    out.push_str(",\"agentId\":")
+    match v.created_by_agent {
+        .Some(ag) => out.push_str(std.json.encode<str>(ag)),
+        .None => out.push_str("null"),
+    }
+    out.push_str("},\"conversationId\":")
+    match v.conversation_id {
+        .Some(c) => out.push_str(std.json.encode<str>(c)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"messageId\":")
+    match v.message_id {
+        .Some(m) => out.push_str(std.json.encode<str>(m)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"runId\":")
+    match v.run_id {
+        .Some(r) => out.push_str(std.json.encode<str>(r)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"sourcePath\":")
+    match v.source_path {
+        .Some(sp) => out.push_str(std.json.encode<str>(sp)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"sourceCommit\":")
+    match v.source_commit {
+        .Some(sc) => out.push_str(std.json.encode<str>(sc)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"createdAt\":")
+    out.push_i64(v.created_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn art_dom_push_summary_fields(mut out: std.bytes.Bytes, a: ArtDomRow, cur: ArtDomVersionRow) {
+    out.push_str("\"id\":")
+    out.push_str(std.json.encode<str>(a.id))
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(a.title))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode<str>(a.kind))
+    out.push_str(",\"currentVersion\":")
+    out.push_i64(a.current_version)
+    out.push_str(",\"filename\":")
+    out.push_str(std.json.encode<str>(cur.filename))
+    out.push_str(",\"contentType\":")
+    out.push_str(std.json.encode<str>(cur.content_type))
+    out.push_str(",\"size\":")
+    out.push_i64(cur.size)
+    out.push_str(",\"sha256\":")
+    out.push_str(std.json.encode<str>(cur.sha256))
+    out.push_str(",\"summary\":")
+    out.push_str(std.json.encode<str>(cur.summary))
+    out.push_str(",\"projectId\":")
+    match a.project_id {
+        .Some(p) => out.push_str(std.json.encode<str>(p)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"taskId\":")
+    match a.task_id {
+        .Some(t) => out.push_str(std.json.encode<str>(t)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"conversationId\":")
+    match a.conversation_id {
+        .Some(c) => out.push_str(std.json.encode<str>(c)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"originMessageId\":")
+    match a.origin_message_id {
+        .Some(m) => out.push_str(std.json.encode<str>(m)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"createdBy\":{\"kind\":")
+    out.push_str(std.json.encode<str>(a.created_by_kind))
+    out.push_str(",\"agentId\":")
+    match a.created_by_agent {
+        .Some(ag) => out.push_str(std.json.encode<str>(ag)),
+        .None => out.push_str("null"),
+    }
+    out.push_str("},\"sourceMachineId\":")
+    match a.source_machine_id {
+        .Some(sm) => out.push_str(std.json.encode<str>(sm)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"pinned\":")
+    out.push_str(if a.pinned { "true" } else { "false" })
+    out.push_str(",\"kvBytes\":")
+    out.push_i64(a.kv_bytes)
+    out.push_str(",\"archivedAt\":")
+    match a.archived_at {
+        .Some(ts) => out.push_i64(ts),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"createdAt\":")
+    out.push_i64(a.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(a.updated_at)
+}
+
+priv fn art_dom_encode_summary(a: ArtDomRow, cur: ArtDomVersionRow) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    art_dom_push_summary_fields(mut out, a, cur)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn art_dom_encode_detail(a: ArtDomRow, versions: Vec<ArtDomVersionRow>) -> str {
+    let cur = versions[0]
+    for i in 0..versions.len() {
+        if versions[i].version == a.current_version {
+            cur = versions[i]
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512 + versions.len() * 256)
+    out.push_byte('{')
+    art_dom_push_summary_fields(mut out, a, cur)
+    out.push_str(",\"versions\":[")
+    for i in 0..versions.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(art_dom_encode_version(versions[i]))
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn art_dom_list_summaries(
+    db: SqliteDb,
+    project_id: Option<str>,
+    task_id: Option<str>,
+    conversation_id: Option<str>,
+    kind: Option<str>,
+    query: Option<str>,
+    include_archived: bool,
+    limit: i64,
+) -> Vec<(ArtDomRow, ArtDomVersionRow)> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT a.id, a.title, a.kind, a.current_version, a.project_id, a.task_id, a.conversation_id,
+                a.origin_message_id, a.created_by_kind, a.created_by_agent, a.source_machine_id,
+                a.pinned, a.kv_bytes, a.archived_at, a.deleted_at, a.created_at, a.updated_at,
+                v.artifact_id, v.version, v.filename, v.content_type, v.size, v.sha256, v.summary,
+                v.created_by_kind, v.created_by_agent, v.conversation_id, v.message_id, v.run_id,
+                v.source_path, v.source_commit, v.created_at, v.files, v.capabilities
+         FROM artifact a
+         JOIN artifact_version v ON v.artifact_id = a.id AND v.version = a.current_version
+         WHERE a.deleted_at IS NULL
+         ORDER BY a.pinned DESC, a.updated_at DESC, a.id DESC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<(ArtDomRow, ArtDomVersionRow)> = []
+    let q_trim = match query {
+        .Some(q) => q.trim().clone(),
+        .None => "",
+    }
+    while stmt.step()? is .Row {
+        if out.len().to_i64() >= limit { break }
+        let a = art_dom_row_from_stmt(stmt)?
+        let v = ArtDomVersionRow {
+            artifact_id: stmt.column_text(17)?,
+            version: stmt.column_i64(18),
+            filename: stmt.column_text(19)?,
+            content_type: stmt.column_text(20)?,
+            size: stmt.column_i64(21),
+            sha256: stmt.column_text(22)?,
+            summary: stmt.column_text(23)?,
+            created_by_kind: stmt.column_text(24)?,
+            created_by_agent: stmt.column_text_opt(25)?,
+            conversation_id: stmt.column_text_opt(26)?,
+            message_id: stmt.column_text_opt(27)?,
+            run_id: stmt.column_text_opt(28)?,
+            source_path: stmt.column_text_opt(29)?,
+            source_commit: stmt.column_text_opt(30)?,
+            created_at: stmt.column_i64(31),
+            files_json: stmt.column_text(32)?,
+            capabilities_json: stmt.column_text(33)?,
+        }
+        if !include_archived && a.archived_at.is_some() { continue }
+        if project_id is .Some(pid) {
+            if a.project_id != .Some(pid.clone()) { continue }
+        }
+        if task_id is .Some(tid) {
+            if a.task_id != .Some(tid.clone()) { continue }
+        }
+        if conversation_id is .Some(cid) {
+            if a.conversation_id != .Some(cid.clone()) { continue }
+        }
+        if kind is .Some(k) {
+            if a.kind != k { continue }
+        }
+        if !q_trim.is_empty() {
+            let hit = art_dom_str_contains_ci(a.title, q_trim)
+                || art_dom_str_contains_ci(v.filename, q_trim)
+                || art_dom_str_contains_ci(v.summary, q_trim)
+            if !hit { continue }
+        }
+        out.push((a, v))
+    }
+    out
+}
+
+// ============================================================================
+// Wave 12 P1 `artifacts.*` (14 Ops):
+//   kvGet, kvSet, kvDelete, kvClear, kvList, createFromTemplate, resource,
+//   runtime, page, data, storage, comments, openBrowser, lan
+// ============================================================================
+
+priv const ART_DOM_KV_MAX_BYTES: i64 = 256 * 1024
+priv const ART_DOM_KV_MAX_KEY_LEN: u64 = 128
+priv const ART_DOM_KV_MAX_VALUE_BYTES: u64 = 64 * 1024
+
+priv const ART_DOM_DB_MAX_DOC_BYTES: i64 = 256 * 1024
+priv const ART_DOM_DB_MAX_TOTAL_BYTES: i64 = 32 * 1024 * 1024
+priv const ART_DOM_DB_MAX_RESULT_BYTES: i64 = 2 * 1024 * 1024
+priv const ART_DOM_DB_MAX_DOCS: i64 = 25_000
+priv const ART_DOM_DB_MAX_BATCH: u64 = 100
+priv const ART_DOM_DB_MAX_DEPTH: u64 = 32
+
+priv const ART_DOM_MAX_ASSETS: i64 = 1000
+priv const ART_DOM_MAX_ASSET_BYTES: i64 = 1024 * 1024 * 1024
+priv const ART_DOM_MAX_COMMENTS_PER_VER: i64 = 100
+priv const ART_DOM_COMMENT_MAX_BODY: u64 = 4096
+
+priv const ART_DOM_RUNTIME_SCRIPT: str = "(call, capabilities, hotState, localUrl) => {\n  const frozen = Object.freeze;\n  const enabled = new Set(capabilities);\n  const abort = new AbortController();\n  const copy = value => JSON.parse(JSON.stringify(value));\n  const data = request => call({capability:\"db\", request});\n  const asset = request => call({capability:\"assets\", request});\n  const last = path => path.split(\"/\").pop();\n  function docSnap(path, row) {\n    return frozen({id:last(path), path, ref:doc(path), exists:!!row,\n      data:()=>row ? copy(row.data) : undefined,\n      get:field=>row ? copy(row.data)[field] : undefined});\n  }\n  function snapshot(request,result) {\n    const rows=result.documents;\n    if(request.action===\"get\") return docSnap(request.path,rows[0]);\n    const docs=frozen(rows.map(row=>docSnap(row.path,row)));\n    return frozen({docs, size:docs.length, empty:!docs.length, forEach:fn=>docs.forEach(fn)});\n  }\n  const listeners = new Set();\n  let watching = false;\n  function subscribe(request,next,error) {\n    if(typeof next!==\"function\")throw new TypeError(\"onSnapshot expects a callback\");\n    const entry={request,next,error};\n    listeners.add(entry);\n    void refresh(entry);\n    return ()=>listeners.delete(entry);\n  }\n  async function refresh(entry) {\n    try {\n      const result=await data(entry.request);\n      if(abort.signal.aborted || !listeners.has(entry))return;\n      entry.revision=result.revision;\n      const key=JSON.stringify(result.documents.map(row=>[row.path,row.revision]));\n      if(key!==entry.key) {\n        entry.key=key;\n        entry.next(snapshot(entry.request,result));\n      }\n    } catch(e) {\n      if(listeners.delete(entry))entry.error?.(e);\n    }\n    if(!watching)void watch();\n  }\n  async function watch() {\n    watching=true;\n    try {\n      while(!abort.signal.aborted && listeners.size) {\n        const revision=Math.min(...Array.from(listeners,entry=>entry.revision??Infinity));\n        if(!Number.isFinite(revision))return;\n        const result=await data({action:\"watch\",revision});\n        if(abort.signal.aborted)return;\n        const stale=Array.from(listeners).filter(entry=>entry.revision<result.revision);\n        await Promise.all(stale.map(refresh));\n      }\n    } catch(error) {\n      const entries=Array.from(listeners);\n      listeners.clear();\n      for(const entry of entries)entry.error?.(error);\n    } finally { watching=false; }\n  }\n  function reader(request) {\n    return {get:async()=>snapshot(request,await data(request)),\n      onSnapshot:(next,error)=>subscribe(request,next,error)};\n  }\n  function doc(path) {\n    return frozen({...reader({action:\"get\",path}), path,id:last(path),\n      collection:name=>collection(path+\"/\"+name),\n      set:(value,options)=>data({action:\"set\",path,data:value,merge:options?.merge}),\n      update:value=>data({action:\"update\",path,data:value}),\n      delete:()=>data({action:\"delete\",path})});\n  }\n  function query(request) {\n    return frozen({...reader(request),\n      where:(field,op,value)=>query({...request,where:[...request.where,{field,op,value}]}),\n      orderBy:(field,direction)=>query({...request,orderBy:[...request.orderBy,{field,direction}]}),\n      limit:limit=>query({...request,limit}),\n      offset:offset=>query({...request,offset}),\n      count:async()=>(await data({...request,limit:1})).count});\n  }\n  function newId() {\n    return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,\"0\")).join(\"\");\n  }\n  function collection(path) {\n    return frozen({...query({action:\"query\",path,where:[],orderBy:[]}),\n      path,id:last(path), doc:(id=newId())=>doc(path+\"/\"+id),\n      add:async value=>{const ref=doc(path+\"/\"+newId()); await ref.set(value); return ref;}\n    });\n  }\n  function batch(expectedRevision) {\n    const writes=[];\n    let done=false;\n    function push(action,ref,value,options) {\n      if(done)throw new Error(\"Batch already committed\");\n      writes.push(copy({action,path:ref.path,data:value,merge:options?.merge}));\n      return api;\n    }\n    const api=frozen({set:(ref,value,options)=>push(\"set\",ref,value,options),\n      update:(ref,value)=>push(\"update\",ref,value),delete:ref=>push(\"delete\",ref),\n      async commit(){\n        if(done)throw new Error(\"Batch already committed\");\n        done=true;\n        return data({action:\"batch\",writes,expectedRevision});\n      }});\n    return api;\n  }\n  async function runTransaction(fn,options) {\n    const attempts=Math.max(1,Math.min(10,Number(options?.maxAttempts)||5));\n    for(let i=1;;i++) {\n      const {revision}=await data({action:\"stats\"});\n      const pending=batch(revision);\n      const tx=frozen({get:ref=>ref.get(),\n        set(...args){pending.set(...args);return tx;},\n        update(...args){pending.update(...args);return tx;},\n        delete(ref){pending.delete(ref);return tx;}});\n      const result=await fn(tx);\n      try {\n        await pending.commit();\n        return result;\n      } catch(e) {\n        if(i>=attempts || !/conflict/i.test(e.code||e.message))throw e;\n      }\n    }\n  }\n  const db=frozen({doc,collection,writeBatch:()=>batch(),runTransaction});\n  async function encoded(blob) {\n    if(blob.size>2*1024*1024)throw new RangeError(\"Page uploads are limited to 2 MiB. For larger files ask the agent to use workspace source_path.\");\n    const bytes=new Uint8Array(await blob.arrayBuffer());\n    let binary=\"\";\n    for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));\n    return btoa(binary);\n  }\n  function describe(item) {\n    return frozen({...item,sizeBytes:item.size,url:\"/_blob/\"+item.id});\n  }\n  const assetId=ref=>last(typeof ref===\"string\"?ref:ref.id);\n  const assets=frozen({\n    async upload(blob,options) {\n      if(!(blob instanceof Blob)||!blob.size)throw new TypeError(\"Expected a nonempty Blob\");\n      const result=await asset({action:\"put\",filename:options?.filename||blob.name||\"asset\",\n        contentType:options?.type||blob.type,contentBase64:await encoded(blob)});\n      return describe(result.asset);\n    },\n    async list(){return frozen({assets:frozen((await asset({action:\"list\"})).assets.map(describe))});},\n    delete:ref=>asset({action:\"delete\",id:assetId(ref)}),\n    url:ref=>localUrl(\"/_blob/\"+assetId(ref)),\n  });\n  if(typeof MutationObserver!==\"undefined\" && enabled.has(\"assets\")) {\n    const names=[\"src\",\"poster\",\"href\"];\n    function resolve(el) {\n      for(const name of names) {\n        const src=el.getAttribute(name);\n        if(!/^\\/_blob\\/[a-f0-9]{32}$/.test(src))continue;\n        localUrl(src).then(url=>{if(url!==src && el.getAttribute(name)===src)el.setAttribute(name,url);}).catch(()=>{});\n      }\n    }\n    const observer=new MutationObserver(records=>{\n      for(const record of records) {\n        if(record.type===\"attributes\") resolve(record.target);\n        else for(const node of record.addedNodes) if(node.nodeType===1){\n          resolve(node);\n          for(const el of node.querySelectorAll(\"[src^='/_blob/'],[poster^='/_blob/'],[href^='/_blob/']\"))resolve(el);\n        }\n      }\n    });\n    observer.observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:names});\n    abort.signal.addEventListener(\"abort\",()=>observer.disconnect(),{once:true});\n  }\n  async function publish(input,options) {\n    const request={summary:options?.summary};\n    if(typeof input===\"string\") request.content=input;\n    else {\n      if(!input || typeof input!==\"object\" || Array.isArray(input))throw new TypeError(\"Expected HTML or a file map\");\n      request.files=[];\n      for(const [path,value] of Object.entries(input)){\n        if(value===null || value?.delete===true)request.files.push({path,delete:true});\n        else if(value instanceof Blob)request.files.push({path,contentBase64:await encoded(value)});\n        else if(typeof value===\"string\" || typeof value?.content===\"string\")\n          request.files.push({path,content:typeof value===\"string\"?value:value.content});\n        else throw new TypeError(\"Invalid file change\");\n      }\n    }\n    return call({capability:\"artifact\",request});\n  }\n  const artifact=frozen({publish, async sync(fn) {\n    const content=typeof fn===\"function\"?await fn():fn;\n    if(content!==undefined) return publish(content);\n  }});\n  const me=frozen({id:\"local\",name:\"\",email:null,avatarUrl:null,isOwner:true,isMe:true,canEdit:true});\n  const user=frozen({me:async()=>me,id:async()=>me.id,name:async()=>me.name,\n    isOwner:async()=>true,canEdit:async()=>true,\n    can:async name=>name===\"data.write\"?enabled.has(\"db\"):name===\"assets.write\"?enabled.has(\"assets\"):false,\n    profiles:async ids=>frozen([ids].flat().includes(me.id)?{local:me}:{})});\n  const comments=frozen({list:async()=>frozen((await call({capability:\"comments\"})).comments)});\n  const services=frozen({db,user,artifact,self:artifact,assets,comments});\n  const use=async name=>{\n    if(name===\"self\")name=\"artifact\";\n    if(!enabled.has(name) && !(name===\"artifact\" && enabled.has(\"self\")))return null;\n    return Object.hasOwn(services,name)?services[name]:null;\n  };\n  function safe(el) {\n    if(!el || !/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(el.tagName))return false;\n    if(/^(password|hidden|file)$/i.test(el.type) || el.hidden || el.closest?.(\"[hidden]\"))return false;\n    const ac=el.getAttribute(\"autocomplete\")||el.autocomplete||el.form?.getAttribute(\"autocomplete\");\n    if(ac && ac.toLowerCase()!==\"off\")return false;\n    for(const selector of [\":autofill\",\":-webkit-autofill\"]) {\n      try {if(el.matches(selector))return false;} catch {}\n    }\n    return true;\n  }\n  const fields=()=>Array.from(document.querySelectorAll(\"input,textarea,select,button\"));\n  let snapshotFn,readyFn,restored=false;\n  const hot=frozen({data:hotState?.data??{},gen:hotState?.gen??0,from:hotState?.from??null,\n    signal:abort.signal,snapshot:fn=>{snapshotFn=fn;},\n    ready:fn=>{readyFn=fn;if(restored)fn(hot.data);}});\n  const claude={use};\n  Object.defineProperty(claude,\"hot\",{value:hot});\n  Object.defineProperty(window,\"claude\",{value:frozen(claude)});\n  async function capture() {\n    abort.abort();\n    listeners.clear();\n    const state={gen:hot.gen+1,scroll:[window.scrollX,window.scrollY],data:{}};\n    const el=document.activeElement;\n    if(safe(el)) state.focus={index:fields().indexOf(el),id:el.id,tag:el.tagName,type:el.type,\n      start:el.selectionStart,end:el.selectionEnd};\n    if(snapshotFn) {\n      let timer;\n      try {\n        const value=await Promise.race([snapshotFn(),new Promise(resolve=>{timer=setTimeout(()=>resolve({}),500);})]);\n        const json=JSON.stringify(value);\n        if(json && new TextEncoder().encode(json).length<250000)state.data=JSON.parse(json);\n      } catch {} finally {clearTimeout(timer);}\n    }\n    return state;\n  }\n  function restore() {\n    if(restored)return;\n    restored=true;\n    readyFn?.(hot.data);\n    if(!hotState)return;\n    requestAnimationFrame(()=>{\n      if(hotState.scroll)window.scrollTo(...hotState.scroll);\n      const focus=hotState.focus;\n      if(!focus)return;\n      const el=focus.id?document.getElementById(focus.id):fields()[focus.index];\n      if(!safe(el)||el.tagName!==focus.tag||el.type!==focus.type)return;\n      el.focus({preventScroll:true});\n      if(typeof focus.start===\"number\")el.setSelectionRange?.(focus.start,focus.end);\n    });\n  }\n  return frozen({capture,restore});\n}"
+
+pub fn art_dom_is_hex_len(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn art_dom_parse_str_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() || raw == "[]" { return out }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(arr_c) = doc_opt else { return out }
+    if acp_json_kind_or_null(arr_c) != .Array { return out }
+    let arr = arr_c
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_as_str_opt(el) is .Some(s) {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+/// Computes effective granted capabilities for `(artifactId, version)` — intersection with
+/// current version's capabilities so historical pages never retain revoked grants (PM 005).
+priv fn art_dom_effective_caps(
+    db: SqliteDb,
+    artifact_id: str,
+    version: i64,
+) -> Result<(ArtDomRow, ArtDomVersionRow, Vec<str>), HostApiCallResult> needs { SqliteFfi } {
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err(.Err { message: "No such HTML artifact", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if a.kind != "html" {
+        return .Err(.Err { message: "Expected an HTML artifact", problem_code: .Some("not_found") })
+    }
+    let cur_ver = match try art_dom_db_get_version(db, artifact_id, a.current_version) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err(.Err { message: "No such artifact version", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let req_ver = match try art_dom_db_get_version(db, artifact_id, version) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err(.Err { message: "No such artifact version", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let granted = art_dom_parse_str_list(cur_ver.capabilities_json)
+    let requested = art_dom_parse_str_list(req_ver.capabilities_json)
+    let eff: Vec<str> = []
+    for i in 0..requested.len() {
+        if host_vec_contains_str(granted, requested[i]) && !host_vec_contains_str(eff, requested[i]) {
+            eff.push(requested[i].clone())
+        }
+    }
+    .Ok((a, req_ver, eff))
+}
+
+// ============================================================================
+// Standard Wave 12 Domain Exports (`D18 Artifacts` — 28/28 Active Ops)
+// ============================================================================
+
+/// Returns all 29 canonical active Wire operations for `artifacts.*` (15 P0 incl. `versions` + 14 P1).
+pub fn domain_artifacts_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(29)
+    // 15 P0 ops
+    ops.push(HostWireOpDesc { name: "artifacts.list", target: "artifacts", action: "list", description: "List artifacts with optional project/task/conversation/kind/query filters" })
+    ops.push(HostWireOpDesc { name: "artifacts.get", target: "artifacts", action: "get", description: "Read full artifact detail and immutable version history" })
+    ops.push(HostWireOpDesc { name: "artifacts.readText", target: "artifacts", action: "readText", description: "Read UTF-8 text content of an immutable artifact version" })
+    ops.push(HostWireOpDesc { name: "artifacts.readChunk", target: "artifacts", action: "readChunk", description: "Read a 384 KiB base64-encoded chunk of an artifact version" })
+    ops.push(HostWireOpDesc { name: "artifacts.versions", target: "artifacts", action: "versions", description: "List immutable version history for an artifact" })
+    ops.push(HostWireOpDesc { name: "artifacts.readSource", target: "artifacts", action: "readSource", description: "Read entry or companion source file of an immutable artifact version" })
+    ops.push(HostWireOpDesc { name: "artifacts.create", target: "artifacts", action: "create", description: "Create a new artifact or publish an immutable next version (PM 153)" })
+    ops.push(HostWireOpDesc { name: "artifacts.createFromMessage", target: "artifacts", action: "createFromMessage", description: "Promote a conversation message to a persistent markdown/mermaid artifact" })
+    ops.push(HostWireOpDesc { name: "artifacts.createFromWidget", target: "artifacts", action: "createFromWidget", description: "Promote an interactive widget block to a persistent HTML artifact" })
+    ops.push(HostWireOpDesc { name: "artifacts.updateMeta", target: "artifacts", action: "updateMeta", description: "Update artifact title, pinned, or archived status" })
+    ops.push(HostWireOpDesc { name: "artifacts.delete", target: "artifacts", action: "delete", description: "Soft-delete an artifact" })
+    ops.push(HostWireOpDesc { name: "artifacts.restore", target: "artifacts", action: "restore", description: "Restore a soft-deleted artifact" })
+    ops.push(HostWireOpDesc { name: "artifacts.restoreVersion", target: "artifacts", action: "restoreVersion", description: "Publish a new immutable version restored from an earlier version" })
+    ops.push(HostWireOpDesc { name: "artifacts.diff", target: "artifacts", action: "diff", description: "Compute unified WorkspaceDiffView between two artifact versions" })
+    ops.push(HostWireOpDesc { name: "artifacts.exportToWorkspace", target: "artifacts", action: "exportToWorkspace", description: "Export an artifact version into a bound task or conversation workspace" })
+    // 14 P1 ops
+    ops.push(HostWireOpDesc { name: "artifacts.kvGet", target: "artifacts", action: "kvGet", description: "Read one key from an artifact's isolated data.sqlite KV store" })
+    ops.push(HostWireOpDesc { name: "artifacts.kvSet", target: "artifacts", action: "kvSet", description: "Write a bounded JSON value to an artifact's isolated data.sqlite KV store with PM 008 version check" })
+    ops.push(HostWireOpDesc { name: "artifacts.kvDelete", target: "artifacts", action: "kvDelete", description: "Delete one key from an artifact's isolated data.sqlite KV store with PM 008 version check" })
+    ops.push(HostWireOpDesc { name: "artifacts.kvClear", target: "artifacts", action: "kvClear", description: "Clear all KV entries of an artifact with PM 008 version check" })
+    ops.push(HostWireOpDesc { name: "artifacts.kvList", target: "artifacts", action: "kvList", description: "List all KV entries and byte usage of an artifact" })
+    ops.push(HostWireOpDesc { name: "artifacts.createFromTemplate", target: "artifacts", action: "createFromTemplate", description: "Create a starter HTML artifact from one of the 8 built-in templates" })
+    ops.push(HostWireOpDesc { name: "artifacts.resource", target: "artifacts", action: "resource", description: "Stream a chunked static resource or asset blob for an immutable HTML artifact version" })
+    ops.push(HostWireOpDesc { name: "artifacts.runtime", target: "artifacts", action: "runtime", description: "Return the sandboxed client runtime bridge script and effective granted capabilities" })
+    ops.push(HostWireOpDesc { name: "artifacts.page", target: "artifacts", action: "page", description: "Execute a version-bound, capability-gated interactive page RPC (db, assets, comments, artifact)" })
+    ops.push(HostWireOpDesc { name: "artifacts.data", target: "artifacts", action: "data", description: "Execute a document store request against an HTML artifact's isolated data.sqlite" })
+    ops.push(HostWireOpDesc { name: "artifacts.storage", target: "artifacts", action: "storage", description: "Report KV, document DB, asset, and version storage usage for an HTML artifact" })
+    ops.push(HostWireOpDesc { name: "artifacts.comments", target: "artifacts", action: "comments", description: "List or add owner visual anchor annotations on an HTML artifact version" })
+    ops.push(HostWireOpDesc { name: "artifacts.openBrowser", target: "artifacts", action: "openBrowser", description: "Issue an isolated loopback capability preview URL (never on Yuki's main Origin)" })
+    ops.push(HostWireOpDesc { name: "artifacts.lan", target: "artifacts", action: "lan", description: "Toggle or inspect private IPv4 LAN sharing for an HTML artifact" })
+    ops
+}
+
+/// Dispatches all 29 canonical active `artifacts.*` operations (15 P0 + 14 P1).
+pub fn domain_artifacts_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if target != "artifacts" {
+        return .None
+    }
+    if action == "__internal_mcp_probe" {
+        if !(caller.conn_id == 0u64 && caller.device_id.is_none() && caller.transport == .LocalLoopback) {
+            return .None
+        }
+    } else if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "caller is not permitted to invoke $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    let data_dir = rt.subs.data_dir.clone()
+    if action == "list" { return .Some(art_dom_handle_list(db, doc)) }
+    if action == "get" { return .Some(art_dom_handle_get(db, doc)) }
+    if action == "versions" { return .Some(art_dom_handle_versions(db, doc)) }
+    if action == "readText" { return .Some(art_dom_handle_read_text(db, data_dir, doc)) }
+    if action == "readChunk" { return .Some(art_dom_handle_read_chunk(db, data_dir, doc)) }
+    if action == "readSource" { return .Some(art_dom_handle_read_source(db, data_dir, doc)) }
+    if action == "create" { return .Some(art_dom_handle_create(db, data_dir, doc, now_ms)) }
+    if action == "createFromMessage" { return .Some(art_dom_handle_create_from_message(db, data_dir, doc, now_ms)) }
+    if action == "createFromWidget" { return .Some(art_dom_handle_create_from_widget(db, data_dir, doc, now_ms)) }
+    if action == "updateMeta" { return .Some(art_dom_handle_update_meta(db, data_dir, doc, now_ms)) }
+    if action == "delete" { return .Some(art_dom_handle_delete(db, data_dir, doc, now_ms)) }
+    if action == "restore" { return .Some(art_dom_handle_restore(db, doc, now_ms)) }
+    if action == "restoreVersion" { return .Some(art_dom_handle_restore_version(db, data_dir, doc, now_ms)) }
+    if action == "diff" { return .Some(art_dom_handle_diff(db, data_dir, doc)) }
+    if action == "exportToWorkspace" { return .Some(art_dom_handle_export_to_workspace(db, rt, data_dir, doc)) }
+    // Wave 12 P1 ops
+    if action == "kvGet" { return .Some(art_dom_handle_kv_get(db, data_dir, doc)) }
+    if action == "kvSet" { return .Some(art_dom_handle_kv_set(db, data_dir, doc, now_ms)) }
+    if action == "kvDelete" { return .Some(art_dom_handle_kv_delete(db, data_dir, doc, now_ms)) }
+    if action == "kvClear" { return .Some(art_dom_handle_kv_clear(db, data_dir, doc, now_ms)) }
+    if action == "kvList" { return .Some(art_dom_handle_kv_list(db, data_dir, doc)) }
+    if action == "createFromTemplate" { return .Some(art_dom_handle_create_from_template(db, data_dir, doc, now_ms)) }
+    if action == "resource" { return .Some(art_dom_handle_resource(db, data_dir, doc)) }
+    if action == "runtime" { return .Some(art_dom_handle_runtime(db, doc)) }
+    if action == "page" { return .Some(art_dom_handle_page(db, data_dir, doc, now_ms)) }
+    if action == "data" { return .Some(art_dom_handle_data(db, data_dir, doc)) }
+    if action == "storage" { return .Some(art_dom_handle_storage(db, data_dir, doc)) }
+    if action == "comments" { return .Some(art_dom_handle_comments(db, doc, now_ms)) }
+    if action == "openBrowser" { return .Some(art_dom_handle_open_browser(db, data_dir, doc, now_ms)) }
+    if action == "lan" { return .Some(art_dom_handle_lan_core(db, data_dir, doc, .None, .None)) }
+    if action == "__internal_mcp_probe" {
+        return .Some(art_dom_internal_mcp_probe(db, data_dir, doc, now_ms))
+    }
+    .None
+}
+
+/// Network-enabled dispatch wrapper for `artifacts.lan` that probes real non-bridge
+/// host private IPv4 interfaces (`art_prev_pick_lan_ipv4`).
+pub fn domain_artifacts_dispatch_lan_net(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    args_raw: str,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) if acp_json_kind_or_null(d) == .Object => d,
+        _ => return .Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") },
+    }
+    let ip_opt = art_prev_pick_lan_ipv4()
+    art_dom_handle_lan_core(db, rt.subs.data_dir, doc, ip_opt, .None)
+}
+
+/// Internal local-only MCP bridge entry keeping all 5 Artifact MCP tools and live preview
+/// helpers reachable from `yuki_server.main` for W3D-2 session wiring.
+priv fn art_dom_internal_mcp_probe(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let tool_name = acp_json_opt_str(doc, "tool") ?? ""
+    if tool_name.is_empty() {
+        let srv = match try HostMcpServer.new("yuki", .Yuki, .Some(ART_MCP_TOOLS_INSTRUCTIONS), "internal") {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("internal_error") },
+        }
+        if (try domain_artifacts_register_mcp_tools(mut srv)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("internal_error") }
+        }
+        let names = srv.visible_tool_names()
+        return .Ok { result_json: "{\"tools\":${host_json_encode_str_array(names)}}", events: [] }
+    }
+    let args_raw = match acp_json_opt_field(doc, "args") {
+        .Some(ac) => match try acp_cursor_raw_str(ac) { .Ok(s) => s, .Err(_) => "{}" },
+        .None => "{}",
+    }
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(p) => p, .Err(_) => "primary" }
+    let ctx = ArtMcpContext {
+        role: acp_json_opt_str(doc, "role") ?? "chat",
+        agent_id: acp_json_opt_str(doc, "agentId") ?? "agent-local",
+        task_id: acp_json_opt_str(doc, "taskId"),
+        conversation_id: acp_json_opt_str(doc, "conversationId"),
+        project_id: acp_json_opt_str(doc, "projectId"),
+        reply_message_id: acp_json_opt_str(doc, "replyMessageId"),
+        run_id: acp_json_opt_str(doc, "runId"),
+        workspace_root: acp_json_opt_str(doc, "workspaceRoot"),
+        workspace_machine_id: acp_json_opt_str(doc, "workspaceMachineId"),
+        agent_machine_id: acp_json_opt_str(doc, "agentMachineId") ?? primary_id.clone(),
+        primary_machine_id: primary_id,
+    }
+    match domain_artifacts_mcp_call(db, data_dir, ctx, tool_name, args_raw, now_ms) {
+        .Some(res) => .Ok { result_json: "{\"isError\":${if res.is_error { "true" } else { "false" }},\"content\":${res.content_json}}", events: [] },
+        .None => .Err { message: "unknown artifact MCP tool: $tool_name", problem_code: .Some("not_found") },
+    }
+}
+
+/// Projects state target families:
+/// - `artifacts` -> `{ list }`
+/// - `artifacts.<id>` -> `{ meta, versions }`
+pub fn domain_artifacts_project_state(
+    db: SqliteDb,
+    _rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target == "artifacts" {
+        let rows = match try art_dom_list_summaries(db, .None, .None, .None, .None, .None, true, 200i64) {
+            .Ok(r) => r,
+            .Err(_) => return .None,
+        }
+        let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 320)
+        out.push_byte('[')
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            let (a, v) = rows[i]
+            out.push_str(art_dom_encode_summary(a, v))
+        }
+        out.push_byte(']')
+        let pairs: Vec<(str, str)> = [("list", out.into_str_lossy())]
+        return .Some(WireTargetSnapshot.from_pairs(pairs))
+    }
+    if target.starts_with("artifacts.") && target.len() > 10 {
+        let aid = target[10..target.len()].clone()
+        // Reject nested dots (`artifacts.a.b` does not match `artifacts.*`).
+        for i in 0..aid.len() {
+            if aid.byte(i) == '.' { return .None }
+        }
+        let row_opt = match try art_dom_db_get(db, aid, true) {
+            .Ok(r) => r,
+            .Err(_) => return .None,
+        }
+        let .Some(row) = row_opt else { return .None }
+        if row.deleted_at.is_some() {
+            let pairs: Vec<(str, str)> = [("meta", "null"), ("versions", "[]")]
+            return .Some(WireTargetSnapshot.from_pairs(pairs))
+        }
+        let versions = match try art_dom_db_versions(db, aid) {
+            .Ok(vs) => vs,
+            .Err(_) => return .None,
+        }
+        if versions.is_empty() { return .None }
+        let meta_json = art_dom_encode_detail(row, versions)
+        let vbuf = std.bytes.Bytes.with_capacity(64 + versions.len() * 256)
+        vbuf.push_byte('[')
+        for i in 0..versions.len() {
+            if i > 0 { vbuf.push_byte(',') }
+            vbuf.push_str(art_dom_encode_version(versions[i]))
+        }
+        vbuf.push_byte(']')
+        let pairs: Vec<(str, str)> = [("meta", meta_json), ("versions", vbuf.into_str_lossy())]
+        return .Some(WireTargetSnapshot.from_pairs(pairs))
+    }
+    .None
+}
+
+// ============================================================================
+// Static HTML Verifier (`verifyArtifactHtml` in `check.ts`)
+// ============================================================================
+
+pub struct ArtVerifyIssue {
+    pub severity: str
+    pub code: str
+    pub message: str
+}
+
+priv fn art_verify_is_void(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
+        || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn art_verify_is_optional(tag: str) -> bool {
+    tag == "html" || tag == "head" || tag == "body" || tag == "p" || tag == "li"
+        || tag == "dt" || tag == "dd" || tag == "rt" || tag == "rp" || tag == "optgroup"
+        || tag == "option" || tag == "colgroup" || tag == "thead" || tag == "tbody"
+        || tag == "tfoot" || tag == "tr" || tag == "td" || tag == "th"
+}
+
+priv fn art_verify_is_raw(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "textarea" || tag == "title"
+}
+
+priv fn art_verify_push(
+    mut issues: Vec<ArtVerifyIssue>,
+    mut seen: Vec<str>,
+    code: str,
+    message: str,
+    severity: str,
+) {
+    if issues.len() >= ART_VERIFY_MAX_ISSUES { return }
+    let detail = if message.len() > ART_VERIFY_MAX_DETAIL {
+        host_str_slice(message, 0u64, ART_VERIFY_MAX_DETAIL)
+    } else {
+        message.clone()
+    }
+    if host_vec_contains_str(seen, detail) { return }
+    seen.push(detail.clone())
+    issues.push(ArtVerifyIssue { severity: severity.clone(), code: code.clone(), message: detail })
+}
+
+priv fn art_verify_is_external_scheme(ref_val: str) -> bool {
+    if host_starts_with(ref_val, "//") { return true }
+    let n = ref_val.len()
+    if n < 2u64 { return false }
+    let c0 = ref_val.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+    for i in 1..n {
+        let c = ref_val.byte(i)
+        if c == ':' { return true }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    false
+}
+
+priv fn art_verify_check_ref(
+    ref_raw: str,
+    paths: Vec<str>,
+    assets: Vec<str>,
+    mut issues: Vec<ArtVerifyIssue>,
+    mut seen: Vec<str>,
+) {
+    if ref_raw.is_empty() { return }
+    let c0 = ref_raw.byte(0)
+    if c0 == '?' || c0 == '#' { return }
+    let lower = host_ascii_lower(ref_raw)
+    if host_starts_with(lower, "data:") || host_starts_with(lower, "blob:")
+        || host_starts_with(lower, "mailto:") || host_starts_with(lower, "tel:")
+    {
+        return
+    }
+    if art_verify_is_external_scheme(ref_raw) {
+        if !host_starts_with(lower, "https://cdnjs.cloudflare.com/")
+            && !host_starts_with(lower, "https://cdn.jsdelivr.net/npm/")
+        {
+            art_verify_push(mut issues, mut seen, "external_url", "External URL outside the sandbox allowlist: $ref_raw", "warning")
+        }
+        return
+    }
+    let cut = for i in 0..ref_raw.len() {
+        if ref_raw.byte(i) == '?' || ref_raw.byte(i) == '#' { break i }
+    } else { ref_raw.len() }
+    let path_enc = host_str_slice(ref_raw, 0u64, cut)
+    let .Some(path_dec) = art_svg_url_decode(path_enc) else {
+        art_verify_push(mut issues, mut seen, "invalid_url", "Malformed URL: $ref_raw", "warning")
+        return
+    }
+    let path = if host_starts_with(path_dec, "./") {
+        host_str_slice(path_dec, 2u64, path_dec.len())
+    } else if host_starts_with(path_dec, "/") {
+        host_str_slice(path_dec, 1u64, path_dec.len())
+    } else {
+        path_dec
+    }
+    let local = if host_starts_with(path, "artifacts/") {
+        host_str_slice(path, 10u64, path.len())
+    } else if host_starts_with(path, "a/") {
+        host_str_slice(path, 2u64, path.len())
+    } else {
+        path.clone()
+    }
+    if host_starts_with(local, "_blob/") {
+        let bid = host_str_slice(local, 6u64, local.len())
+        if !host_vec_contains_str(assets, bid) {
+            art_verify_push(mut issues, mut seen, "missing_asset", "Missing asset: $path", "error")
+        }
+    } else if host_starts_with(local, "_libs/") {
+        let lib = host_str_slice(local, 6u64, local.len())
+        if !art_is_library_name(lib) {
+            art_verify_push(mut issues, mut seen, "missing_library", "Unknown offline library: $path", "error")
+        }
+    } else if !host_vec_contains_str(paths, path) {
+        art_verify_push(mut issues, mut seen, "missing_file", "Missing file: $path", "error")
+    }
+}
+
+priv fn art_verify_find_close_raw_ci(html: str, tag: str, from: u64) -> Option<(u64, u64)> {
+    let lower = host_ascii_lower(html)
+    let needle = "</$tag"
+    let pos = from
+    while pos < lower.len() {
+        let .Some(idx) = art_svg_find_substr(lower, needle, pos) else { return .None }
+        let j = idx + needle.len()
+        while j < lower.len() && art_svg_is_xml_ws(lower.byte(j)) { j += 1 }
+        if j < lower.len() && lower.byte(j) == '>' {
+            return .Some((idx, j + 1))
+        }
+        pos = idx + 1
+    }
+    .None
+}
+
+priv fn art_verify_scan_claude_use(body: str, caps: Vec<str>, mut issues: Vec<ArtVerifyIssue>, mut seen: Vec<str>) {
+    let n = body.len()
+    let pos: u64 = 0
+    while pos < n {
+        let .Some(idx) = art_svg_find_substr(body, "claude", pos) else { break }
+        let prev_ok = idx == 0u64 || !art_jsx_is_ident_char(body.byte(idx - 1))
+        let j = idx + 6
+        if prev_ok {
+            j = art_jsx_skip_ws(body, j)
+            if j < n && body.byte(j) == '.' {
+                j = art_jsx_skip_ws(body, j + 1)
+                if j + 3u64 <= n && host_str_slice(body, j, j + 3) == "use" {
+                    j = art_jsx_skip_ws(body, j + 3)
+                    if j < n && body.byte(j) == '(' {
+                        j = art_jsx_skip_ws(body, j + 1)
+                        if j < n && (body.byte(j) == '"' || body.byte(j) == '\'') {
+                            let q = body.byte(j)
+                            let cs = j + 1
+                            let ce = cs
+                            while ce < n && body.byte(ce) != q { ce += 1 }
+                            if ce < n {
+                                let cap = host_str_slice(body, cs, ce)
+                                if !cap.is_empty() && !host_vec_contains_str(caps, cap) {
+                                    art_verify_push(mut issues, mut seen, "undeclared_capability", "Undeclared claude.use capability: $cap", "warning")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = idx + 1
+    }
+}
+
+/// Static HTML verifier matching `verifyArtifactHtml` in `apps/host/src/artifacts/check.ts`.
+pub fn art_verify_html(
+    html: str,
+    filename: str,
+    companion_paths: Vec<str>,
+    capabilities: Vec<str>,
+    asset_ids: Vec<str>,
+) -> Vec<ArtVerifyIssue> {
+    let issues: Vec<ArtVerifyIssue> = []
+    let seen: Vec<str> = []
+    if html.trim().is_empty() {
+        art_verify_push(mut issues, mut seen, "empty_page", "HTML is empty", "error")
+    }
+    let paths: Vec<str> = [filename.clone()]
+    for i in 0..companion_paths.len() { paths.push(companion_paths[i].clone()) }
+    let caps: Vec<str> = []
+    for i in 0..capabilities.len() {
+        let c = capabilities[i]
+        if !host_vec_contains_str(caps, c) { caps.push(c.clone()) }
+    }
+    if host_vec_contains_str(caps, "self") && !host_vec_contains_str(caps, "artifact") { caps.push("artifact") }
+    if host_vec_contains_str(caps, "artifact") && !host_vec_contains_str(caps, "self") { caps.push("self") }
+
+    let stack: Vec<str> = []
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n && issues.len() < ART_VERIFY_MAX_ISSUES {
+        let .Some(lt) = host_str_find_byte(html, '<', pos) else { break }
+        if lt + 4u64 <= n && host_str_slice(html, lt, lt + 4) == "<!--" {
+            let .Some(end_c) = art_svg_find_substr(html, "-->", lt + 4) else {
+                art_verify_push(mut issues, mut seen, "unclosed_comment", "Unclosed HTML comment", "error")
+                break
+            }
+            pos = end_c + 3
+            continue
+        }
+        let i = lt + 1
+        if i >= n { break }
+        let closing = html.byte(i) == '/'
+        if closing { i += 1 }
+        if i >= n { break }
+        let c0 = html.byte(i)
+        if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+            pos = lt + 1
+            continue
+        }
+        let ns = i
+        while i < n {
+            let c = html.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '_' || c == ':' || c == '-'
+            if !ok { break }
+            i += 1
+        }
+        if i >= n || !(art_svg_is_xml_ws(html.byte(i)) || html.byte(i) == '/' || html.byte(i) == '>') {
+            pos = lt + 1
+            continue
+        }
+        let tag_name = host_ascii_lower(host_str_slice(html, ns, i))
+        let attr_start = i
+        let end = i
+        while end < n {
+            let ch = html.byte(end)
+            if ch == '>' { break }
+            if ch == '"' || ch == '\'' {
+                let qend = host_str_find_byte(html, ch, end + 1) ?? n
+                end = qend
+                if end >= n { break }
+            }
+            end += 1
+        }
+        if end >= n {
+            art_verify_push(mut issues, mut seen, "unclosed_tag", "Unterminated tag: $tag_name", "error")
+            break
+        }
+        pos = end + 1
+        if closing {
+            while !stack.is_empty() && stack[stack.len() - 1] != tag_name && art_verify_is_optional(stack[stack.len() - 1]) {
+                match try stack.pop() { .Ok(_) | .Err(_) => () }
+            }
+            if stack.is_empty() || stack[stack.len() - 1] != tag_name {
+                art_verify_push(mut issues, mut seen, "unbalanced_tag", "Unexpected closing tag: $tag_name", "error")
+            } else {
+                match try stack.pop() { .Ok(_) | .Err(_) => () }
+            }
+            continue
+        }
+
+        // Scan attributes inside `html[attr_start..end]`
+        let attrs_raw = host_str_slice(html, attr_start, end)
+        let script_type = ""
+        let ai: u64 = 0
+        while ai < attrs_raw.len() {
+            while ai < attrs_raw.len() && art_svg_is_xml_ws(attrs_raw.byte(ai)) { ai += 1 }
+            if ai >= attrs_raw.len() || attrs_raw.byte(ai) == '/' { break }
+            let ks = ai
+            while ai < attrs_raw.len() {
+                let ch = attrs_raw.byte(ai)
+                if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == ':' || ch == '-') { break }
+                ai += 1
+            }
+            if ai == ks { ai += 1; continue }
+            let akey = host_ascii_lower(host_str_slice(attrs_raw, ks, ai))
+            while ai < attrs_raw.len() && art_svg_is_xml_ws(attrs_raw.byte(ai)) { ai += 1 }
+            if ai >= attrs_raw.len() || attrs_raw.byte(ai) != '=' { continue }
+            ai += 1
+            while ai < attrs_raw.len() && art_svg_is_xml_ws(attrs_raw.byte(ai)) { ai += 1 }
+            if ai >= attrs_raw.len() { break }
+            let val = if attrs_raw.byte(ai) == '"' || attrs_raw.byte(ai) == '\'' {
+                let q = attrs_raw.byte(ai)
+                let vs = ai + 1
+                let ve = host_str_find_byte(attrs_raw, q, vs) ?? attrs_raw.len()
+                ai = if ve < attrs_raw.len() { ve + 1 } else { attrs_raw.len() }
+                host_str_slice(attrs_raw, vs, ve).trim()
+            } else {
+                let vs = ai
+                while ai < attrs_raw.len() && !art_svg_is_xml_ws(attrs_raw.byte(ai)) && attrs_raw.byte(ai) != '"' && attrs_raw.byte(ai) != '\'' {
+                    ai += 1
+                }
+                host_str_slice(attrs_raw, vs, ai).trim()
+            }
+            if akey == "type" { script_type = host_ascii_lower(val) }
+            if akey == "src" || akey == "href" || akey == "poster" {
+                art_verify_check_ref(val, paths, asset_ids, mut issues, mut seen)
+            }
+        }
+
+        let trimmed_attrs = attrs_raw.trim()
+        if art_verify_is_void(tag_name) || (!trimmed_attrs.is_empty() && trimmed_attrs.byte(trimmed_attrs.len() - 1) == '/') {
+            continue
+        }
+        if !art_verify_is_raw(tag_name) {
+            stack.push(tag_name)
+            continue
+        }
+        let .Some((close_idx, after_close)) = art_verify_find_close_raw_ci(html, tag_name, pos) else {
+            art_verify_push(mut issues, mut seen, "unbalanced_tag", "Unclosed tag: $tag_name", "error")
+            break
+        }
+        let body = host_str_slice(html, pos, close_idx)
+        pos = after_close
+        if tag_name != "script" { continue }
+        if script_type == "application/json" || script_type == "application/ld+json" || script_type == "importmap" {
+            let jb = host_str_bytes(body)
+            let jc = std.json.Cursor.new(jb.view_of())
+            let ok = try {
+                let first = jc.next_doc()?
+                if first.is_none() { false } else { (jc.next_doc()?).is_none() }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ok {
+                art_verify_push(mut issues, mut seen, "invalid_json_script", "Invalid JSON script at offset $attr_start", "error")
+            }
+        } else {
+            art_verify_scan_claude_use(body, caps, mut issues, mut seen)
+        }
+    }
+
+    for i in 0..stack.len() {
+        if !art_verify_is_optional(stack[i]) {
+            art_verify_push(mut issues, mut seen, "unbalanced_tag", "Unclosed tag: ${stack[i]}", "error")
+        }
+    }
+    issues
+}
+

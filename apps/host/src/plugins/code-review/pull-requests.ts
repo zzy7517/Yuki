@@ -32,11 +32,11 @@ function directory(task: BoardTaskDetail, requested?: string): string {
   return requested ?? task.directoryIds?.[0] ?? task.projectId ?? "default";
 }
 
-function checkedTask(
+async function checkedTask(
   workspace: PluginWorkspaceService,
   selected: Selection,
-): BoardTaskDetail {
-  const task = workspace.getTask(selected.taskId);
+): Promise<BoardTaskDetail> {
+  const task = await Promise.resolve(workspace.getTask(selected.taskId));
   if (!task) {
     throw new Refusal("unknown_task", "Unknown task");
   }
@@ -76,7 +76,7 @@ async function readSelection(
     );
   }
   const workspace = ctx.readWorkspace();
-  const task = workspace.getTask(taskId);
+  const task = await Promise.resolve(workspace.getTask(taskId));
   if (!task) {
     throw new Refusal("unknown_task", "Unknown task");
   }
@@ -127,7 +127,7 @@ async function readSelection(
     .update(JSON.stringify([taskId, directoryId, sources]))
     .digest("hex");
   const selection = { id, taskId, directoryId, sources, createdAt: Date.now() };
-  checkedTask(workspace, selection);
+  await checkedTask(workspace, selection);
   return selection;
 }
 
@@ -172,7 +172,7 @@ async function analyzeSelection(
     groups.every((group) => !group.partial),
   );
   ctx.signal.throwIfAborted();
-  checkedTask(ctx.readWorkspace(), selected);
+  await checkedTask(ctx.readWorkspace(), selected);
   return store.saveReport({
     taskId,
     directoryId,
@@ -227,7 +227,7 @@ export function registerPullRequestReviews(
       const taskId = args.string("taskId");
       const task =
         selected?.taskId === taskId
-          ? checkedTask(ctx.readWorkspace(), selected)
+          ? await checkedTask(ctx.readWorkspace(), selected)
           : undefined;
       if (
         !selected ||

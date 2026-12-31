@@ -1,0 +1,1730 @@
+namespace yuki_server
+
+// ============================================================================
+// Projections: Board Summary (PM 201), BoardTaskDetail, Activity, RunStarts, Usage
+// ============================================================================
+
+/// `tasks.list` handler (`M-068`): supports optional `projectId` and `archived` (`exclude`|`include`|`only`).
+priv fn dt_handle_list(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult needs { SqliteFfi } {
+    let archived_filter = match host_json_opt_str_checked(doc, "archived") {
+        .Ok(.None) => "exclude",
+        .Ok(.Some(v)) if v == "exclude" || v == "include" || v == "only" => v,
+        .Ok(.Some(_)) => return .Err { message: "tasks.list: archived is exclude, include or only", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let proj_opt: Option<str> = match host_json_opt_str_checked(doc, "projectId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => .Some(v.trim()),
+        .Ok(_) => .None,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    match try dt_snapshot_board_list_filtered(db, archived_filter, proj_opt) {
+        .Ok(arr_json) => .Ok { result_json: "{\"tasks\":$arr_json}", events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dt_encode_wait_periods_json(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT data, created_at FROM task_activity
+         WHERE task_id = ?1 AND kind = 'status'
+         ORDER BY rowid ASC;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    let p_status: Vec<str> = []
+    let p_start: Vec<i64> = []
+    let p_end: Vec<Option<i64>> = []
+    while s.step()? is .Row {
+        let d = s.column_text(0)?
+        let ts = s.column_i64(1)
+        let b = host_str_bytes(d)
+        let cur = std.json.Cursor.new(b.view_of())
+        let parsed: Option<(str, str)> = match host_json_parse_object(mut cur) {
+            .Ok(obj) => match (acp_json_opt_str(obj, "from"), acp_json_opt_str(obj, "to")) {
+                (.Some(f), .Some(t)) if !f.is_empty() && !t.is_empty() => .Some((f, t)),
+                _ => .None,
+            },
+            .Err(_) => .None,
+        }
+        match parsed {
+            .None => {
+                p_status.clear()
+                p_start.clear()
+                p_end.clear()
+            },
+            .Some((from_s, to_s)) => {
+                if from_s == "done" || from_s == "cancelled" {
+                    p_status.clear()
+                    p_start.clear()
+                    p_end.clear()
+                } else if !p_status.is_empty() {
+                    let last = p_status.len() - 1u64
+                    if p_end[last].is_none() {
+                        if from_s == p_status[last] {
+                            p_end[last] = .Some(ts)
+                        } else {
+                            p_status.clear()
+                            p_start.clear()
+                            p_end.clear()
+                        }
+                    }
+                }
+                if to_s == "in_review" || to_s == "later" {
+                    p_status.push(to_s)
+                    p_start.push(ts)
+                    p_end.push(.None)
+                }
+            },
+        }
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_array()
+    for i in 0..p_status.len() {
+        w.begin_object()
+        w.field_str("status", p_status[i])
+        w.field_i64("start", p_start[i])
+        if p_end[i] is .Some(e) {
+            w.field_i64("end", e)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn dt_encode_task_artifacts_json(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT id, title, kind, current_version, updated_at FROM artifact
+         WHERE task_id = ?1 AND deleted_at IS NULL
+         ORDER BY updated_at DESC;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_array()
+    while s.step()? is .Row {
+        w.begin_object()
+        w.field_str("id", s.column_text(0)?)
+        w.field_str("title", s.column_text(1)?)
+        w.field_str("kind", s.column_text(2)?)
+        w.field_i64("version", s.column_i64(3))
+        w.field_i64("updatedAt", s.column_i64(4))
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn dt_compute_derived_base_json(db: SqliteDb, task_id: str, dir_id: Option<str>) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(did) = dir_id else { return .None }
+    let s = db.prepare(
+        "SELECT p.id, p.number, p.title, p.status, w.branch
+         FROM task_dependency d
+         JOIN task p ON p.id = d.depends_on_id
+         LEFT JOIN task_workspace w ON w.task_id = p.id AND w.directory_id = ?2
+         WHERE d.task_id = ?1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    s.bind_text(2, did)?
+    let count: i64 = 0i64
+    let dep_id = ""
+    let dep_num: i64 = 0i64
+    let dep_title = ""
+    let dep_status = ""
+    let dep_branch: Option<str> = .None
+    while s.step()? is .Row {
+        count += 1i64
+        if count > 1i64 { return .None }
+        dep_id = s.column_text(0)?
+        dep_num = s.column_i64(1)
+        dep_title = s.column_text(2)?
+        dep_status = s.column_text(3)?
+        dep_branch = s.column_text_opt(4)?
+    }
+    if count != 1i64 { return .None }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    if dep_status == "done" {
+        w.field_str("kind", "head")
+    } else if dep_branch is .Some(br) && !br.is_empty() {
+        w.field_str("kind", "branch")
+        w.field_str("branch", br)
+    } else {
+        return .None
+    }
+    w.key("task")
+    w.begin_object()
+    w.field_str("taskId", dep_id)
+    w.field_i64("number", dep_num)
+    w.field_str("title", dep_title)
+    w.field_str("status", dep_status)
+    w.end_object()
+    w.end_object()
+    .Some(w.finish())
+}
+
+/// PM 201 summary-column SQL projection for `tasks.list` and `tasks.archived`.
+/// NEVER loads `task.description` or full `task_run` logs so multi-MiB histories stay compact.
+/// Includes inherited ancestor dependencies (`via`) in `waitingOn` (`M-068`) plus
+/// `completedAt`, `bugReviewTargetId`, and `waitPeriods` (`M-071`).
+priv fn dt_snapshot_board_list(db: SqliteDb, archived: bool) -> str needs { SqliteFfi } fails { ServerError } {
+    dt_snapshot_board_list_filtered(db, if archived { "only" } else { "exclude" }, .None)?
+}
+
+priv fn dt_snapshot_board_list_filtered(
+    db: SqliteDb,
+    archived_filter: str,
+    project_id_opt: Option<str>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let arch_cond = if archived_filter == "only" {
+        "t.archived_at IS NOT NULL"
+    } else if archived_filter == "include" {
+        "1 = 1"
+    } else {
+        "t.archived_at IS NULL"
+    }
+    let order_clause = if archived_filter == "only" {
+        "ORDER BY t.archived_at DESC, t.number DESC"
+    } else {
+        "ORDER BY t.updated_at DESC, t.number DESC"
+    }
+    let sql = "SELECT COALESCE(json_group_array(CASE WHEN json_type(card, '$.completedAt') = 'null' THEN json(json_remove(card, '$.completedAt')) ELSE json(card) END), '[]') FROM (SELECT json_object(
+       'id', t.id,
+       'number', t.number,
+       'title', t.title,
+       'status', t.status,
+       'bugReviewTargetId', (SELECT br.task_id FROM task_bug_review br WHERE br.review_task_id = t.id LIMIT 1),
+       'createdBy', json_object(
+         'kind', CASE WHEN t.created_by_agent IS NULL THEN 'user' ELSE 'agent' END,
+         'agentId', t.created_by_agent
+       ),
+       'assigneeAgentId', t.assignee_agent,
+       'originConversationId', t.origin_conversation_id,
+       'conversationId', t.conversation_id,
+       'projectId', t.project_id,
+       'machineId', t.machine_id,
+       'directoryIds', json((SELECT COALESCE(json_group_array(w.directory_id), '[]')
+         FROM (SELECT directory_id FROM task_workspace WHERE task_id = t.id ORDER BY position ASC) w)),
+       'workspaceMode', t.workspace_mode,
+       'executionMode', t.execution_mode,
+       'runId', r.id,
+       'runStatus', r.status,
+       'queueReason', r.queue_reason,
+       'runStartedAt', COALESCE(r.started_at, r.created_at),
+       'parentId', t.parent_id,
+       'runsWithChildren', json(CASE WHEN t.runs_with_children = 1 THEN 'true' ELSE 'false' END),
+       'subtasks', CASE
+         WHEN (SELECT count(*) FROM task c WHERE c.parent_id = t.id AND c.status <> 'cancelled') > 0 THEN
+           json_object(
+             'total', (SELECT count(*) FROM task c WHERE c.parent_id = t.id AND c.status <> 'cancelled'),
+             'done', (SELECT count(*) FROM task c WHERE c.parent_id = t.id AND c.status = 'done')
+           )
+         ELSE NULL
+       END,
+       'comments', (SELECT count(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment'),
+       'createdAt', t.created_at,
+       'updatedAt', t.updated_at,
+       'completedAt', (
+         SELECT MAX(a.created_at) FROM task_activity a
+         WHERE a.task_id = t.id AND a.kind = 'status'
+           AND json_extract(a.data, '$.to') IN ('done', 'cancelled')
+       ),
+       'lastActivityAt', COALESCE(
+         (SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id),
+         t.created_at
+       ),
+       'pinned', json(CASE
+         WHEN t.pinned = 1 AND t.archived_at IS NULL AND t.status NOT IN ('later','done','cancelled')
+         THEN 'true' ELSE 'false' END),
+       'downstreamBlockCount', (
+         SELECT count(*) FROM task_dependency d JOIN task dt ON dt.id = d.task_id
+         WHERE d.depends_on_id = t.id AND dt.archived_at IS NULL AND dt.status NOT IN ('done','cancelled')
+       ),
+       'nextAction', CASE
+         WHEN t.status IN ('done','cancelled') THEN 'done'
+         WHEN t.status = 'later' THEN 'later'
+         WHEN EXISTS (SELECT 1 FROM task_question q WHERE q.task_id = t.id AND q.status = 'pending') THEN 'answer_question'
+         WHEN r.status IN ('failed','interrupted') THEN 'fix_failure'
+         WHEN t.status = 'blocked' THEN 'unblock'
+         WHEN t.status = 'in_review' THEN 'review'
+         WHEN t.status = 'backlog' THEN 'backlog'
+         WHEN r.status = 'queued' OR EXISTS (
+           WITH RECURSIVE anc(aid, depth) AS (
+             SELECT t.id, 0
+             UNION ALL
+             SELECT p0.parent_id, anc.depth + 1 FROM anc JOIN task p0 ON p0.id = anc.aid
+             WHERE p0.parent_id IS NOT NULL AND anc.depth < 32
+           )
+           SELECT 1 FROM anc
+           JOIN task_dependency d ON d.task_id = anc.aid
+           JOIN task p ON p.id = d.depends_on_id
+           WHERE NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
+         ) THEN 'queued'
+         ELSE 'in_progress'
+       END,
+       'archivedAt', t.archived_at,
+       'archivedBy', t.archived_by,
+       'dependsOn', json((SELECT COALESCE(json_group_array(json(edge)), '[]') FROM (
+         SELECT json_object(
+           'taskId', p.id, 'number', p.number, 'title', p.title, 'status', p.status,
+           'requireDone', json(CASE WHEN d.require_done = 1 THEN 'true' ELSE 'false' END),
+           'state', CASE WHEN p.status = 'cancelled' THEN 'cancelled'
+                     WHEN p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0)
+                     THEN 'resolved' ELSE 'waiting' END
+         ) AS edge
+         FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
+         WHERE d.task_id = t.id ORDER BY p.number ASC
+       ))),
+       'waitingOn', json((SELECT COALESCE(json_group_array(json(wedge)), '[]') FROM (
+         WITH RECURSIVE anc(aid, owner_num, depth) AS (
+           SELECT t.id, NULL, 0
+           UNION ALL
+           SELECT p0.id, p0.number, anc.depth + 1
+           FROM anc
+           JOIN task cur ON cur.id = anc.aid
+           JOIN task p0 ON p0.id = cur.parent_id
+           WHERE anc.depth < 32
+         ),
+         ranked AS (
+           SELECT p.id AS pid, p.number AS pnum, p.title AS ptitle, p.status AS pstatus,
+                  anc.owner_num AS via_num,
+                  ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY anc.depth ASC) AS rn
+           FROM anc
+           JOIN task_dependency d ON d.task_id = anc.aid
+           JOIN task p ON p.id = d.depends_on_id
+           WHERE NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
+         )
+         SELECT json_object(
+           'taskId', pid, 'number', pnum, 'title', ptitle, 'status', pstatus,
+           'state', CASE WHEN pstatus = 'cancelled' THEN 'cancelled' ELSE 'waiting' END,
+           'via', via_num
+         ) AS wedge
+         FROM ranked
+         WHERE rn = 1
+         ORDER BY pnum ASC
+       )))
+     ) AS card
+     FROM task t
+     LEFT JOIN task_run r ON r.rowid = (
+       SELECT last.rowid FROM task_run last
+       WHERE last.task_id = t.id AND last.agent_id IS NULL
+       ORDER BY last.created_at DESC, last.rowid DESC LIMIT 1
+     )
+     WHERE $arch_cond AND (?1 IS NULL OR t.project_id = ?1)
+     $order_clause);"
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_text(1, project_id_opt)?
+    match stmt.step()? {
+        .Row => stmt.column_text(0)?,
+        .Done => "[]",
+    }
+}
+
+priv fn dt_encode_task_run_view(
+    id: str,
+    role: str,
+    agent_id: Option<str>,
+    status: str,
+    queue_reason: Option<str>,
+    machine_id: Option<str>,
+    session_id: Option<str>,
+    session_title: Option<str>,
+    continues_run_id: Option<str>,
+    workspace: Option<str>,
+    nudged: bool,
+    error: Option<str>,
+    created_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+) -> str {
+    let w = std.json.Writer.with_capacity(288)
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("role", role)
+    match agent_id { .Some(v) => w.field_str("agentId", v), .None => w.field_null("agentId") }
+    w.field_str("status", status)
+    match queue_reason { .Some(v) => w.field_str("queueReason", v), .None => w.field_null("queueReason") }
+    match machine_id { .Some(v) => w.field_str("machineId", v), .None => w.field_null("machineId") }
+    match session_id { .Some(v) => w.field_str("sessionId", v), .None => w.field_null("sessionId") }
+    if session_title is .Some(st) && !st.is_empty() { w.field_str("sessionTitle", st) }
+    match continues_run_id { .Some(v) => w.field_str("continuesRunId", v), .None => w.field_null("continuesRunId") }
+    match workspace { .Some(v) => w.field_str("workspace", v), .None => w.field_null("workspace") }
+    w.field_bool("nudged", nudged)
+    match error { .Some(v) => w.field_str("error", v), .None => w.field_null("error") }
+    w.field_i64("createdAt", created_at)
+    match started_at { .Some(v) => w.field_i64("startedAt", v), .None => w.field_null("startedAt") }
+    match finished_at { .Some(v) => w.field_i64("finishedAt", v), .None => w.field_null("finishedAt") }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dt_encode_task_run_by_id(db: SqliteDb, run_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT r.id, r.role, r.agent_id, r.status, r.queue_reason, r.machine_id, r.session_id,
+                s.session_title, r.continues_run_id, r.workspace, r.nudged, r.error,
+                r.created_at, r.started_at, r.finished_at
+         FROM task_run r
+         LEFT JOIN session s ON s.id = r.session_id
+         WHERE r.id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, run_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(dt_encode_task_run_view(
+            stmt.column_text(0)?,
+            stmt.column_text(1)?,
+            stmt.column_text_opt(2)?,
+            stmt.column_text(3)?,
+            stmt.column_text_opt(4)?,
+            stmt.column_text_opt(5)?,
+            stmt.column_text_opt(6)?,
+            stmt.column_text_opt(7)?,
+            stmt.column_text_opt(8)?,
+            stmt.column_text_opt(9)?,
+            stmt.column_i64(10) != 0,
+            stmt.column_text_opt(11)?,
+            stmt.column_i64(12),
+            stmt.column_i64_opt(13)?,
+            stmt.column_i64_opt(14)?,
+        )),
+    }
+}
+
+priv fn dt_execution_conversation_id(db: SqliteDb, task_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id FROM conversation WHERE task_id = ?1 AND scope = 'task' AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_text(0)?),
+        .Done => .None,
+    }
+}
+
+priv fn dt_encode_bug_review_for_task(
+    db: SqliteDb,
+    task_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT b.spec_json, b.resolved_agent_id, b.conversation_id, b.review_task_id,
+                (SELECT rt.number FROM task rt WHERE rt.id = b.review_task_id LIMIT 1),
+                b.phase, b.round, b.max_rounds, b.last_verdict, b.last_summary,
+                b.last_findings_json, b.fixed_count, b.warning
+         FROM task_bug_review b WHERE b.task_id = ?1 LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    if s.step()? is .Done { return .None }
+    let spec_raw = s.column_text(0)?
+    let spec_json = if !spec_raw.is_empty() && spec_raw.byte(0) == '{' { spec_raw } else { "{\"enabled\":true}" }
+    let agent_id = s.column_text(1)?
+    let conv_id = s.column_text_opt(2)?
+    let rev_tid = s.column_text_opt(3)?
+    let rev_tnum = s.column_i64_opt(4)?
+    let phase = task_bug_review_phase_from_str(s.column_text(5)?).as_str()
+    let round = s.column_i64(6)
+    let max_rounds = s.column_i64(7)
+    let verdict = s.column_text_opt(8)?
+    let summary = s.column_text_opt(9)?
+    let findings_raw = s.column_text(10)?
+    let findings_json = if !findings_raw.is_empty() && findings_raw.byte(0) == '[' { findings_raw } else { "[]" }
+    let fixed_count = s.column_i64(11)
+    let warning = s.column_text_opt(12)?
+
+    let out = std.bytes.Bytes.with_capacity(256 + spec_json.len() + findings_json.len())
+    out.push_str("{\"spec\":")
+    out.push_str(spec_json)
+    out.push_str(",\"agentId\":")
+    out.push_str(std.json.encode<str>(agent_id))
+    out.push_str(",\"conversationId\":")
+    match conv_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    if rev_tid is .Some(rtid) {
+        out.push_str(",\"reviewTaskId\":")
+        out.push_str(std.json.encode<str>(rtid))
+        out.push_str(",\"reviewTaskNumber\":")
+        match rev_tnum { .Some(n) => out.push_i64(n), .None => out.push_str("null") }
+    }
+    out.push_str(",\"phase\":")
+    out.push_str(std.json.encode<str>(phase))
+    out.push_str(",\"round\":")
+    out.push_i64(round)
+    out.push_str(",\"maxRounds\":")
+    out.push_i64(max_rounds)
+    out.push_str(",\"verdict\":")
+    match verdict { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"summary\":")
+    match summary { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"findings\":")
+    out.push_str(findings_json)
+    out.push_str(",\"fixedCount\":")
+    out.push_i64(fixed_count)
+    out.push_str(",\"warning\":")
+    match warning { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn dt_encode_bug_review_target(
+    db: SqliteDb,
+    review_task_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT b.task_id, t.number, t.title
+         FROM task_bug_review b JOIN task t ON t.id = b.task_id
+         WHERE b.review_task_id = ?1 LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, review_task_id)?
+    if s.step()? is .Done { return .None }
+    let parent_tid = s.column_text(0)?
+    let pnum = s.column_i64(1)
+    let ptitle = s.column_text(2)?
+    let .Some(rev_json) = dt_encode_bug_review_for_task(db, parent_tid)? else { return .None }
+    let out = std.bytes.Bytes.with_capacity(128 + rev_json.len())
+    out.push_str("{\"taskId\":")
+    out.push_str(std.json.encode<str>(parent_tid))
+    out.push_str(",\"number\":")
+    out.push_i64(pnum)
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(ptitle))
+    out.push_str(",\"review\":")
+    out.push_str(rev_json)
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+/// Encodes a full `BoardTaskDetail` JSON object matching `packages/client-contracts/src/tasks.ts`.
+pub fn domain_tasks_encode_detail(
+    db: SqliteDb,
+    task_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT t.id, t.number, t.title, t.description, t.description_attachments, t.status,
+                t.created_by_agent, t.assignee_agent, t.model_override, t.conversation_id,
+                t.origin_conversation_id, t.project_id, t.machine_id, t.workspace_mode,
+                t.execution_mode, t.base_branch, t.worktree_path, t.worktree_branch,
+                t.parent_id, t.runs_with_children, t.pinned, t.archived_at, t.archived_by,
+                t.created_at, t.updated_at
+         FROM task t WHERE t.id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    if stmt.step()? is .Done {
+        return .None
+    }
+    let id = stmt.column_text(0)?
+    let number = stmt.column_i64(1)
+    let title = stmt.column_text(2)?
+    let description = stmt.column_text(3)?
+    let desc_att_raw = stmt.column_text(4)?
+    let status = stmt.column_text(5)?
+    let created_by_agent = stmt.column_text_opt(6)?
+    let assignee_agent = stmt.column_text_opt(7)?
+    let model_override = stmt.column_text_opt(8)?
+    let conversation_id = stmt.column_text_opt(9)?
+    let origin_conversation_id = stmt.column_text_opt(10)?
+    let project_id = stmt.column_text_opt(11)?
+    let machine_id = stmt.column_text_opt(12)?
+    let workspace_mode = stmt.column_text(13)?
+    let execution_mode = stmt.column_text(14)?
+    let base_branch = stmt.column_text_opt(15)?
+    let worktree_path = stmt.column_text_opt(16)?
+    let worktree_branch = stmt.column_text_opt(17)?
+    let parent_id = stmt.column_text_opt(18)?
+    let runs_with_children = stmt.column_i64(19) != 0
+    let pinned_raw = stmt.column_i64(20) != 0
+    let archived_at = stmt.column_i64_opt(21)?
+    let archived_by = stmt.column_text_opt(22)?
+    let created_at = stmt.column_i64(23)
+    let updated_at = stmt.column_i64(24)
+    let pinned = pinned_raw && domain_tasks_is_pinnable(status, archived_at)
+
+    // Runs (oldest first) + latest executor run summary + `sessionTitle` (`M-071`)
+    let run_stmt = db.prepare(
+        "SELECT r.id, r.role, r.agent_id, r.status, r.queue_reason, r.machine_id, r.session_id,
+                s.session_title, r.continues_run_id, r.workspace, r.nudged, r.error,
+                r.created_at, r.started_at, r.finished_at
+         FROM task_run r
+         LEFT JOIN session s ON s.id = r.session_id
+         WHERE r.task_id = ?1 ORDER BY r.created_at ASC, r.rowid ASC;",
+    )?
+    defer run_stmt.finalize_quiet()
+    run_stmt.bind_text(1, id)?
+    let run_jsons: Vec<str> = []
+    let latest_run_id: Option<str> = .None
+    let latest_run_status: Option<str> = .None
+    let latest_queue_reason: Option<str> = .None
+    let latest_started_at: Option<i64> = .None
+    let latest_finished_at: Option<i64> = .None
+    while run_stmt.step()? is .Row {
+        let rid = run_stmt.column_text(0)?
+        let rrole = run_stmt.column_text(1)?
+        let raid = run_stmt.column_text_opt(2)?
+        let rstatus = run_stmt.column_text(3)?
+        let rqreason = run_stmt.column_text_opt(4)?
+        let rmid = run_stmt.column_text_opt(5)?
+        let rsid = run_stmt.column_text_opt(6)?
+        let rstitle = run_stmt.column_text_opt(7)?
+        let rcont = run_stmt.column_text_opt(8)?
+        let rws = run_stmt.column_text_opt(9)?
+        let rnudged = run_stmt.column_i64(10) != 0
+        let rerr = run_stmt.column_text_opt(11)?
+        let rcreated = run_stmt.column_i64(12)
+        let rstarted = run_stmt.column_i64_opt(13)?
+        let rfinished = run_stmt.column_i64_opt(14)?
+        if raid.is_none() {
+            latest_run_id = .Some(rid.clone())
+            latest_run_status = .Some(rstatus.clone())
+            latest_queue_reason = match rqreason { .Some(v) => .Some(v.clone()), .None => .None }
+            latest_started_at = .Some(rstarted ?? rcreated)
+            latest_finished_at = if rstarted.is_some() { rfinished } else { .None }
+        }
+        run_jsons.push(dt_encode_task_run_view(
+            rid, rrole, raid, rstatus, rqreason, rmid, rsid, rstitle, rcont, rws, rnudged, rerr, rcreated, rstarted, rfinished,
+        ))
+    }
+
+    // Dependencies (`dependsOn`) & inherited `waitingOn` with `via` (`M-068`)
+    let dep_stmt = db.prepare(
+        "SELECT p.id, p.number, p.title, p.status, d.require_done
+         FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
+         WHERE d.task_id = ?1 ORDER BY p.number ASC;",
+    )?
+    defer dep_stmt.finalize_quiet()
+    dep_stmt.bind_text(1, id)?
+    let dep_jsons: Vec<str> = []
+    while dep_stmt.step()? is .Row {
+        let pid = dep_stmt.column_text(0)?
+        let pnum = dep_stmt.column_i64(1)
+        let ptitle = dep_stmt.column_text(2)?
+        let pstatus = dep_stmt.column_text(3)?
+        let req_done = dep_stmt.column_i64(4) != 0
+        let edge_u32 = task_edge_state(dt_status_to_u32(pstatus), req_done)
+        let edge_state = if edge_u32 == TASK_EDGE_CANCELLED {
+            "cancelled"
+        } else if edge_u32 == TASK_EDGE_RESOLVED {
+            "resolved"
+        } else {
+            "waiting"
+        }
+        let dw = std.json.Writer.with_capacity(160)
+        dw.begin_object()
+        dw.field_str("taskId", pid)
+        dw.field_i64("number", pnum)
+        dw.field_str("title", ptitle)
+        dw.field_str("status", pstatus)
+        dw.field_bool("requireDone", req_done)
+        dw.field_str("state", edge_state)
+        dw.end_object()
+        dep_jsons.push(dw.finish())
+    }
+    let inherited_gate = dt_task_gate_inherited(db, id)?
+    let wait_jsons: Vec<str> = []
+    for wi in 0..inherited_gate.waiting_on.len() {
+        let we = inherited_gate.waiting_on[wi]
+        let ww = std.json.Writer.with_capacity(160)
+        ww.begin_object()
+        ww.field_str("taskId", we.task_id)
+        ww.field_i64("number", we.number)
+        ww.field_str("title", we.title)
+        ww.field_str("status", we.status)
+        ww.field_str("state", we.state)
+        host_json_write_opt_i64(mut ww, "via", we.via)
+        ww.end_object()
+        wait_jsons.push(ww.finish())
+    }
+
+    // Dependents (tasks waiting on this task)
+    let dt_stmt = db.prepare(
+        "SELECT c.id, c.number, c.title, c.status, d.require_done, c.archived_at
+         FROM task_dependency d JOIN task c ON c.id = d.task_id
+         WHERE d.depends_on_id = ?1 ORDER BY c.number ASC;",
+    )?
+    defer dt_stmt.finalize_quiet()
+    dt_stmt.bind_text(1, id)?
+    let dependent_jsons: Vec<str> = []
+    let downstream_block_count: i64 = 0
+    while dt_stmt.step()? is .Row {
+        let cid = dt_stmt.column_text(0)?
+        let cnum = dt_stmt.column_i64(1)
+        let ctitle = dt_stmt.column_text(2)?
+        let cstatus = dt_stmt.column_text(3)?
+        let req_done = dt_stmt.column_i64(4) != 0
+        let carch = dt_stmt.column_i64_opt(5)?
+        if carch.is_none() && cstatus != "done" && cstatus != "cancelled" {
+            downstream_block_count += 1
+        }
+        let edge_u32 = task_edge_state(dt_status_to_u32(status), req_done)
+        let edge_state = if edge_u32 == TASK_EDGE_CANCELLED {
+            "cancelled"
+        } else if edge_u32 == TASK_EDGE_RESOLVED {
+            "resolved"
+        } else {
+            "waiting"
+        }
+        let dw = std.json.Writer.with_capacity(160)
+        dw.begin_object()
+        dw.field_str("taskId", cid)
+        dw.field_i64("number", cnum)
+        dw.field_str("title", ctitle)
+        dw.field_str("status", cstatus)
+        dw.field_bool("requireDone", req_done)
+        dw.field_str("state", edge_state)
+        dw.end_object()
+        dependent_jsons.push(dw.finish())
+    }
+
+    // Children (oldest first) & subtasks summary
+    let ch_stmt = db.prepare("SELECT id, number, title, status FROM task WHERE parent_id = ?1 ORDER BY number ASC;")?
+    defer ch_stmt.finalize_quiet()
+    ch_stmt.bind_text(1, id)?
+    let child_jsons: Vec<str> = []
+    let sub_total: i64 = 0
+    let sub_done: i64 = 0
+    while ch_stmt.step()? is .Row {
+        let cid = ch_stmt.column_text(0)?
+        let cnum = ch_stmt.column_i64(1)
+        let ctitle = ch_stmt.column_text(2)?
+        let cstatus = ch_stmt.column_text(3)?
+        if cstatus != "cancelled" {
+            sub_total += 1
+            if cstatus == "done" { sub_done += 1 }
+        }
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("taskId", cid)
+        cw.field_i64("number", cnum)
+        cw.field_str("title", ctitle)
+        cw.field_str("status", cstatus)
+        cw.end_object()
+        child_jsons.push(cw.finish())
+    }
+
+    // Ancestors (top first breadcrumb)
+    let anc_rev: Vec<str> = []
+    let cur_parent: Option<str> = match parent_id { .Some(v) => .Some(v.clone()), .None => .None }
+    let steps: u64 = 0
+    while steps < 32 {
+        let .Some(pid) = cur_parent else { break }
+        let asmt = db.prepare("SELECT id, number, title, status, parent_id FROM task WHERE id = ?1 LIMIT 1;")?
+        defer asmt.finalize_quiet()
+        asmt.bind_text(1, pid)?
+        if asmt.step()? is .Row {
+            let aw = std.json.Writer.with_capacity(128)
+            aw.begin_object()
+            aw.field_str("taskId", asmt.column_text(0)?)
+            aw.field_i64("number", asmt.column_i64(1))
+            aw.field_str("title", asmt.column_text(2)?)
+            aw.field_str("status", asmt.column_text(3)?)
+            aw.end_object()
+            anc_rev.push(aw.finish())
+            cur_parent = asmt.column_text_opt(4)?
+        } else {
+            break
+        }
+        steps += 1
+    }
+
+    // Workspaces (`directoryIds` + `workspaces` + `baseSync`)
+    let ws_stmt = db.prepare(
+        "SELECT directory_id, path, branch, base_ref, base_commit, base_sync FROM task_workspace WHERE task_id = ?1 ORDER BY position ASC;",
+    )?
+    defer ws_stmt.finalize_quiet()
+    ws_stmt.bind_text(1, id)?
+    let dir_ids: Vec<str> = []
+    let ws_jsons: Vec<str> = []
+    let first_base_sync: Option<str> = .None
+    while ws_stmt.step()? is .Row {
+        let did = ws_stmt.column_text(0)?
+        let wpath = ws_stmt.column_text_opt(1)?
+        let wbranch = ws_stmt.column_text_opt(2)?
+        let wbase_ref = ws_stmt.column_text_opt(3)?
+        let wbase_commit = ws_stmt.column_text_opt(4)?
+        let wbase_sync = ws_stmt.column_text_opt(5)?
+        if first_base_sync.is_none() {
+            first_base_sync = match wbase_sync { .Some(s) => .Some(s.clone()), .None => .None }
+        }
+        dir_ids.push(did.clone())
+        let ww = std.json.Writer.with_capacity(224)
+        ww.begin_object()
+        match project_id { .Some(p) => ww.field_str("projectId", p), .None => ww.field_str("projectId", "") }
+        ww.field_str("directoryId", did)
+        ww.field_str("mode", workspace_mode)
+        match base_branch { .Some(b) => ww.field_str("base", b), .None => ww.field_null("base") }
+        if wbase_ref is .Some(v) { ww.field_str("baseRef", v) }
+        if wbase_commit is .Some(v) { ww.field_str("baseCommit", v) }
+        if wbase_sync is .Some(bs) && !bs.is_empty() && bs.byte(0) == '{' {
+            ww.key("baseSync")
+            ww.raw(bs) ?? ()
+        }
+        match wpath { .Some(v) => ww.field_str("path", v), .None => ww.field_null("path") }
+        match wbranch { .Some(v) => ww.field_str("branch", v), .None => ww.field_null("branch") }
+        ww.end_object()
+        ws_jsons.push(ww.finish())
+    }
+    let artifacts_json = dt_encode_task_artifacts_json(db, id)?
+    let wait_periods_json = dt_encode_wait_periods_json(db, id)?
+    let derived_base_json = dt_compute_derived_base_json(db, id, if dir_ids.is_empty() { .None } else { .Some(dir_ids[0].clone()) })?
+    let completed_at_opt = host_sql_query_opt_i64_1(
+        db,
+        "SELECT MAX(created_at) FROM task_activity WHERE task_id = ?1 AND kind = 'status' AND json_extract(data, '$.to') IN ('done','cancelled');",
+        id,
+    )?
+
+    // Pull request links
+    let pr_stmt = db.prepare("SELECT url FROM task_pull_request WHERE task_id = ?1 ORDER BY id ASC;")?
+    defer pr_stmt.finalize_quiet()
+    pr_stmt.bind_text(1, id)?
+    let pr_urls: Vec<str> = []
+    while pr_stmt.step()? is .Row {
+        pr_urls.push(pr_stmt.column_text(0)?)
+    }
+
+    // Comment count & pending question
+    let c_stmt = db.prepare("SELECT COUNT(*) FILTER (WHERE kind = 'comment'), MAX(created_at) FROM task_activity WHERE task_id = ?1;")?
+    defer c_stmt.finalize_quiet()
+    c_stmt.bind_text(1, id)?
+    let comments_count = if c_stmt.step()? is .Row { c_stmt.column_i64(0) } else { 0i64 }
+
+    let last_activity_at = c_stmt.column_i64_opt(1)? ?? created_at
+    let q_stmt = db.prepare("SELECT 1 FROM task_question WHERE task_id = ?1 AND status = 'pending' LIMIT 1;")?
+    defer q_stmt.finalize_quiet()
+    q_stmt.bind_text(1, id)?
+    let has_question = q_stmt.step()? is .Row
+
+    let exec_conv_id = dt_execution_conversation_id(db, id)?
+    let bug_review_json = dt_encode_bug_review_for_task(db, id)?
+    let bug_review_target_json = dt_encode_bug_review_target(db, id)?
+    let next_action = domain_tasks_derive_next_action(status, latest_run_status, has_question, wait_jsons.len().to_i64())
+
+    let out = std.bytes.Bytes.with_capacity(768 + description.len())
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(id))
+    out.push_str(",\"number\":")
+    out.push_i64(number)
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(title))
+    out.push_str(",\"description\":")
+    out.push_str(std.json.encode<str>(description))
+    if !desc_att_raw.is_empty() && desc_att_raw != "[]" && desc_att_raw.byte(0) == '[' {
+        out.push_str(",\"descriptionAttachments\":")
+        out.push_str(desc_att_raw)
+    }
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(status))
+    out.push_str(",\"createdBy\":{\"kind\":")
+    match created_by_agent {
+        .Some(aid) => {
+            out.push_str("\"agent\",\"agentId\":")
+            out.push_str(std.json.encode<str>(aid))
+        },
+        .None => out.push_str("\"user\",\"agentId\":null"),
+    }
+    out.push_str("},\"assigneeAgentId\":")
+    match assignee_agent { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    if model_override is .Some(mo) {
+        if !mo.is_empty() {
+            out.push_str(",\"modelOverride\":")
+            out.push_str(std.json.encode<str>(mo))
+        }
+    }
+    out.push_str(",\"originConversationId\":")
+    match origin_conversation_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"conversationId\":")
+    match conversation_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    if exec_conv_id is .Some(ecid) {
+        out.push_str(",\"executionConversationId\":")
+        out.push_str(std.json.encode<str>(ecid))
+    }
+    out.push_str(",\"projectId\":")
+    match project_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"machineId\":")
+    match machine_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"directoryIds\":[")
+    for i in 0..dir_ids.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(dir_ids[i]))
+    }
+    out.push_str("],\"workspaceMode\":")
+    out.push_str(std.json.encode<str>(workspace_mode))
+    if execution_mode != "single" {
+        out.push_str(",\"executionMode\":")
+        out.push_str(std.json.encode<str>(execution_mode))
+    }
+    out.push_str(",\"projectIds\":[")
+    if project_id is .Some(pid) { out.push_str(std.json.encode<str>(pid)) }
+    out.push_str("],\"lastActivityAt\":")
+    out.push_i64(last_activity_at)
+    out.push_str(",\"workspace\":{\"mode\":")
+    out.push_str(std.json.encode<str>(workspace_mode))
+    out.push_str(",\"base\":")
+    match base_branch { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    match first_base_sync {
+        .Some(bs) => {
+            if !bs.is_empty() && bs.byte(0) == '{' {
+                out.push_str(",\"baseSync\":")
+                out.push_str(bs)
+            }
+        },
+        .None => (),
+    }
+    if derived_base_json is .Some(dbj) {
+        out.push_str(",\"derivedBase\":")
+        out.push_str(dbj)
+    }
+    out.push_str(",\"path\":")
+    match worktree_path { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"branch\":")
+    match worktree_branch { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str("},\"workspaces\":[")
+    for i in 0..ws_jsons.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(ws_jsons[i])
+    }
+    out.push_str("],\"artifacts\":")
+    out.push_str(artifacts_json)
+    if completed_at_opt is .Some(cat) {
+        out.push_str(",\"completedAt\":")
+        out.push_i64(cat)
+    }
+    out.push_str(",\"waitPeriods\":")
+    out.push_str(wait_periods_json)
+    if !pr_urls.is_empty() {
+        out.push_str(",\"pullRequestLinks\":[")
+        for i in 0..pr_urls.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<str>(pr_urls[i]))
+        }
+        out.push_byte(']')
+    }
+    if bug_review_json is .Some(brj) {
+        out.push_str(",\"bugReview\":")
+        out.push_str(brj)
+    }
+    if bug_review_target_json is .Some(brtj) {
+        out.push_str(",\"bugReviewTarget\":")
+        out.push_str(brtj)
+    }
+    out.push_str(",\"runId\":")
+    match latest_run_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"runStatus\":")
+    match latest_run_status { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"queueReason\":")
+    match latest_queue_reason { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"runStartedAt\":")
+    match latest_started_at { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
+    if latest_finished_at is .Some(v) {
+        out.push_str(",\"runFinishedAt\":")
+        out.push_i64(v)
+    }
+    out.push_str(",\"runs\":[")
+    for i in 0..run_jsons.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(run_jsons[i])
+    }
+    out.push_str("],\"dependsOn\":[")
+    for i in 0..dep_jsons.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dep_jsons[i])
+    }
+    out.push_str("],\"waitingOn\":[")
+    for i in 0..wait_jsons.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(wait_jsons[i])
+    }
+    out.push_str("],\"dependents\":[")
+    for i in 0..dependent_jsons.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dependent_jsons[i])
+    }
+    out.push_str("],\"parentId\":")
+    match parent_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    if runs_with_children {
+        out.push_str(",\"runsWithChildren\":true")
+    }
+    out.push_str(",\"subtasks\":")
+    if sub_total > 0 {
+        out.push_str("{\"total\":")
+        out.push_i64(sub_total)
+        out.push_str(",\"done\":")
+        out.push_i64(sub_done)
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"children\":[")
+    for i in 0..child_jsons.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(child_jsons[i])
+    }
+    out.push_str("],\"ancestors\":[")
+    let ai = anc_rev.len()
+    let first_anc = true
+    while ai > 0 {
+        ai -= 1
+        if !first_anc { out.push_byte(',') }
+        first_anc = false
+        out.push_str(anc_rev[ai])
+    }
+    out.push_str("],\"comments\":")
+    out.push_i64(comments_count)
+    out.push_str(",\"createdAt\":")
+    out.push_i64(created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(updated_at)
+    out.push_str(",\"pinned\":")
+    out.push_str(if pinned { "true" } else { "false" })
+    out.push_str(",\"downstreamBlockCount\":")
+    out.push_i64(downstream_block_count)
+    out.push_str(",\"nextAction\":")
+    out.push_str(std.json.encode<str>(next_action))
+    out.push_str(",\"archivedAt\":")
+    match archived_at { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
+    out.push_str(",\"archivedBy\":")
+    match archived_by { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn dt_encode_activity_list(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT a.id, a.kind, a.run_id, a.actor, a.actor_agent,
+                COALESCE(a.body, m.text), a.data, a.created_at
+         FROM task_activity a
+         LEFT JOIN message m ON m.id = a.message_id
+         WHERE a.task_id = ?1 ORDER BY a.rowid ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let count: u64 = 0
+    while stmt.step()? is .Row {
+        if count > 0 { out.push_byte(',') }
+        count += 1
+        let aid = stmt.column_text(0)?
+        let kind = stmt.column_text(1)?
+        let run_id = stmt.column_text_opt(2)?
+        let actor = stmt.column_text(3)?
+        let actor_agent = stmt.column_text_opt(4)?
+        let body = stmt.column_text_opt(5)?
+        let data = stmt.column_text(6)?
+        let created_at = stmt.column_i64(7)
+        out.push_str("{\"id\":")
+        out.push_str(std.json.encode<str>(aid))
+        out.push_str(",\"kind\":")
+        out.push_str(std.json.encode<str>(kind))
+        out.push_str(",\"runId\":")
+        match run_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+        out.push_str(",\"actor\":{\"kind\":")
+        out.push_str(std.json.encode<str>(actor))
+        out.push_str(",\"agentId\":")
+        match actor_agent { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+        out.push_str("},\"body\":")
+        match body { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+        out.push_str(",\"data\":")
+        out.push_str(if !data.is_empty() && data.byte(0) == '{' { data } else { "{}" })
+        out.push_str(",\"createdAt\":")
+        out.push_i64(created_at)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn dt_encode_run_starts(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT run_id, created_at FROM task_activity
+         WHERE task_id = ?1 AND kind = 'run_started' AND run_id IS NOT NULL
+         ORDER BY rowid ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    while stmt.step()? is .Row {
+        let rid = stmt.column_text(0)?
+        let ts = stmt.column_i64(1)
+        w.field_i64(rid, ts)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Legacy read-only timeline projection for tasks without an execution conversation (`M-071` `legacyHistory`).
+priv fn dt_encode_legacy_history(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(t) = host_db_get_task(db, task_id)? else {
+        return "{\"messages\":[],\"hasMore\":false,\"held\":[]}"
+    }
+    let req_text = if t.description.trim().is_empty() { t.title.clone() } else { t.description.clone() }
+    let executor = t.assignee_agent ?? (dt_task_created_by_agent(db, task_id)? ?? "")
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"messages\":[")
+    let seq: i64 = 1i64
+    // 1. Initial task request message
+    let rw = std.json.Writer.with_capacity(256)
+    rw.begin_object()
+    rw.field_str("id", "$task_id-0")
+    rw.field_str("conversationId", task_id)
+    rw.field_i64("seq", seq)
+    rw.field_str("kind", "message")
+    rw.field_str("author", "user")
+    rw.field_null("agentId")
+    rw.field_str("text", req_text)
+    rw.field_str("thinking", "")
+    rw.field_str("status", "done")
+    rw.field_i64("revision", 1i64)
+    rw.key("mentions")
+    rw.begin_array()
+    rw.end_array()
+    rw.field_str("rootMessageId", "$task_id-0")
+    rw.field_null("replyToId")
+    rw.key("data")
+    rw.begin_object()
+    rw.end_object()
+    rw.field_i64("createdAt", t.created_at)
+    rw.field_i64("updatedAt", t.created_at)
+    rw.end_object()
+    out.push_str(rw.finish())
+
+    // 2. Comments and run failures/interrupts from `task_activity`
+    let acts = db.prepare(
+        "SELECT a.kind, a.actor, a.actor_agent, COALESCE(a.body, m.text), a.data, a.created_at, a.run_id
+         FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
+         WHERE a.task_id = ?1 AND a.kind IN ('comment', 'run_failed', 'run_interrupted')
+         ORDER BY a.created_at ASC, a.rowid ASC;",
+    )?
+    defer acts.finalize_quiet()
+    acts.bind_text(1, task_id)?
+    while acts.step()? is .Row {
+        let kind = acts.column_text(0)?
+        let actor = acts.column_text(1)?
+        let a_agent = acts.column_text_opt(2)?
+        let body_opt = acts.column_text_opt(3)?
+        let cat = acts.column_i64(5)
+        let .Some(body) = body_opt else { continue }
+        if body.is_empty() { continue }
+        if kind != "comment" && actor == "agent" { continue }
+        seq += 1i64
+        out.push_byte(',')
+        let mw = std.json.Writer.with_capacity(256)
+        mw.begin_object()
+        mw.field_str("id", "$task_id-${seq - 1}")
+        mw.field_str("conversationId", task_id)
+        mw.field_i64("seq", seq)
+        mw.field_str("kind", "message")
+        if kind == "comment" {
+            mw.field_str("author", actor)
+            host_json_write_opt_str(mut mw, "agentId", a_agent)
+            mw.field_str("status", "done")
+        } else {
+            mw.field_str("author", "agent")
+            host_json_write_opt_str(mut mw, "agentId", if executor.is_empty() { .None } else { .Some(executor.clone()) })
+            mw.field_str("status", if kind == "run_failed" { "failed" } else { "stopped" })
+        }
+        mw.field_str("text", body)
+        mw.field_str("thinking", "")
+        mw.field_i64("revision", 1i64)
+        mw.key("mentions")
+        mw.begin_array()
+        mw.end_array()
+        mw.field_null("rootMessageId")
+        mw.field_null("replyToId")
+        mw.key("data")
+        mw.begin_object()
+        mw.end_object()
+        mw.field_i64("createdAt", cat)
+        mw.field_i64("updatedAt", cat)
+        mw.end_object()
+        out.push_str(mw.finish())
+    }
+    out.push_str("],\"hasMore\":false,\"held\":[]}")
+    out.into_str_lossy()
+}
+
+/// Returns `[taskId, parentId, grandparentId, ...]` for ancestor usage pushes (`M-070`).
+pub fn dt_task_ancestor_ids(db: SqliteDb, task_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "WITH RECURSIVE anc(id, parent_id, depth) AS (
+           SELECT id, parent_id, 0 FROM task WHERE id = ?1
+           UNION ALL
+           SELECT t.id, t.parent_id, anc.depth + 1 FROM task t JOIN anc ON t.id = anc.parent_id
+           WHERE anc.depth < 32
+         )
+         SELECT id FROM anc;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    let out: Vec<str> = []
+    while s.step()? is .Row { out.push(s.column_text(0)?) }
+    out
+}
+priv fn dt_num_or_zero(raw: Option<str>) -> str {
+    let .Some(s) = raw else { return "0" }
+    let t = s.trim()
+    if t.is_empty() { return "0" }
+    t.clone()
+}
+
+priv fn dt_encode_token_totals(
+    mut out: std.bytes.Bytes,
+    t_in: i64,
+    t_out: i64,
+    t_cr: i64,
+    t_cw: i64,
+    t_reas: Option<i64>,
+    t_tot: i64,
+    t_reqs: i64,
+    t_priced: i64,
+    t_unpriced: i64,
+    cost_text: str,
+) {
+    out.push_str("{\"input\":")
+    out.push_i64(t_in)
+    out.push_str(",\"output\":")
+    out.push_i64(t_out)
+    out.push_str(",\"cacheRead\":")
+    out.push_i64(t_cr)
+    out.push_str(",\"cacheWrite\":")
+    out.push_i64(t_cw)
+    out.push_str(",\"reasoning\":")
+    match t_reas { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
+    out.push_str(",\"total\":")
+    out.push_i64(t_tot)
+    out.push_str(",\"requests\":")
+    out.push_i64(t_reqs)
+    out.push_str(",\"cost\":")
+    if t_priced > 0 {
+        out.push_str(cost_text)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"unpriced\":")
+    out.push_i64(t_unpriced)
+    out.push_byte('}')
+}
+
+/// Computes `TaskUsageView` JSON matching `packages/client-contracts/src/task-requests.ts`
+/// with Postmortem 200 provider-cost priority (explicit `0.0` authoritative over catalog `cost`),
+/// `cost`/`unpriced`, and per-model breakdowns on both runs and top-level `models`.
+pub fn domain_tasks_compute_usage_json(
+    db: SqliteDb,
+    task_id: str,
+    include_subtasks: bool,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let task_ids: Vec<str> = []
+    if include_subtasks {
+        let ts = db.prepare(
+            "WITH RECURSIVE tree(id) AS (
+               SELECT id FROM task WHERE id = ?1
+               UNION
+               SELECT t.id FROM task t JOIN tree ON t.parent_id = tree.id
+             )
+             SELECT id FROM tree;",
+        )?
+        defer ts.finalize_quiet()
+        ts.bind_text(1, task_id)?
+        while ts.step()? is .Row {
+            task_ids.push(ts.column_text(0)?)
+        }
+    } else {
+        task_ids.push(task_id.clone())
+    }
+
+    let total_runs: i64 = 0
+    let runs_without_data: i64 = 0
+    let run_items: Vec<str> = []
+    for ti in 0..task_ids.len() {
+        let tid = task_ids[ti]
+        let rs = db.prepare(
+            "SELECT r.id, r.task_id, r.agent_id, t.assignee_agent, r.status, r.started_at, r.finished_at, r.session_id
+             FROM task_run r JOIN task t ON t.id = r.task_id
+             WHERE r.task_id = ?1 AND r.session_id IS NOT NULL
+             ORDER BY r.created_at ASC, r.id ASC;",
+        )?
+        defer rs.finalize_quiet()
+        rs.bind_text(1, tid)?
+        while rs.step()? is .Row {
+            total_runs += 1
+            let rid = rs.column_text(0)?
+            let rtid = rs.column_text(1)?
+            let raid = rs.column_text_opt(2)?
+            let rexe = rs.column_text_opt(3)?
+            let rstatus = rs.column_text(4)?
+            let rstarted = rs.column_i64_opt(5)?
+            let rfinished = rs.column_i64_opt(6)?
+            let rsess = rs.column_text_opt(7)?
+            let mentioned = raid.is_some()
+            let eff_agent = if mentioned { raid } else { rexe }
+
+            let us = db.prepare(
+                "SELECT COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),
+                        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
+                        SUM(reasoning), COALESCE(SUM(total),0),
+                        SUM(CASE
+                            WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                              OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                            THEN 1 ELSE 0 END),
+                        SUM(CASE
+                            WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                              OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                            THEN 0 ELSE 1 END),
+                        CAST(COALESCE(SUM(CASE
+                            WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                            WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                            ELSE 0.0
+                        END), 0.0) AS TEXT)
+                 FROM usage u
+                 WHERE u.task_run_id = ?1
+                    OR (u.task_run_id IS NULL
+                        AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
+                        AND ?1 = COALESCE(
+                          (SELECT o.id FROM task_run o
+                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                             AND u.at >= COALESCE(o.started_at, o.created_at)
+                             AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                          (SELECT o.id FROM task_run o
+                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                        ));",
+            )?
+            defer us.finalize_quiet()
+            us.bind_text(1, rid)?
+            us.bind_text(2, rtid)?
+            us.bind_opt_text(3, rsess)?
+            let r_has_data = false
+            let r_in: i64 = 0
+            let r_out: i64 = 0
+            let r_cr: i64 = 0
+            let r_cw: i64 = 0
+            let r_reas: Option<i64> = .None
+            let r_tot: i64 = 0
+            let r_reqs: i64 = 0
+            let r_priced: i64 = 0
+            let r_unpriced: i64 = 0
+            let r_cost_text = "0"
+            if us.step()? is .Row {
+                r_reqs = us.column_i64(0)
+                if r_reqs > 0 {
+                    r_has_data = true
+                    r_in = us.column_i64(1)
+                    r_out = us.column_i64(2)
+                    r_cr = us.column_i64(3)
+                    r_cw = us.column_i64(4)
+                    r_reas = us.column_i64_opt(5)?
+                    r_tot = us.column_i64(6)
+                    r_priced = us.column_i64(7)
+                    r_unpriced = us.column_i64(8)
+                    r_cost_text = dt_num_or_zero(us.column_text_opt(9)?)
+                }
+            }
+            if !r_has_data {
+                runs_without_data += 1
+            }
+
+            // Per-model breakdown for this run (most tokens first).
+            let rmodels = std.bytes.Bytes.with_capacity(128)
+            rmodels.push_byte('[')
+            if r_has_data {
+                let rms = db.prepare(
+                    "SELECT COALESCE(provider, ''), COALESCE(model, ''),
+                            COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),
+                            COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
+                            SUM(reasoning), COALESCE(SUM(total),0),
+                            SUM(CASE
+                                WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                                  OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                                THEN 1 ELSE 0 END),
+                            SUM(CASE
+                                WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                                  OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                                THEN 0 ELSE 1 END),
+                            CAST(COALESCE(SUM(CASE
+                                WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                                WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                                ELSE 0.0
+                            END), 0.0) AS TEXT)
+                     FROM usage u
+                     WHERE u.task_run_id = ?1
+                        OR (u.task_run_id IS NULL
+                            AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
+                            AND ?1 = COALESCE(
+                              (SELECT o.id FROM task_run o
+                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                                 AND u.at >= COALESCE(o.started_at, o.created_at)
+                                 AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                              (SELECT o.id FROM task_run o
+                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                            ))
+                     GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
+                     ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
+                )?
+                defer rms.finalize_quiet()
+                rms.bind_text(1, rid)?
+                rms.bind_text(2, rtid)?
+                rms.bind_opt_text(3, rsess)?
+                let rm_idx: u64 = 0
+                while rms.step()? is .Row {
+                    if rm_idx > 0u64 { rmodels.push_byte(',') }
+                    rmodels.push_str("{\"provider\":")
+                    rmodels.push_str(std.json.encode<str>(rms.column_text(0)?))
+                    rmodels.push_str(",\"model\":")
+                    rmodels.push_str(std.json.encode<str>(rms.column_text(1)?))
+                    rmodels.push_str(",\"tokens\":")
+                    dt_encode_token_totals(
+                        mut rmodels,
+                        rms.column_i64(3),
+                        rms.column_i64(4),
+                        rms.column_i64(5),
+                        rms.column_i64(6),
+                        rms.column_i64_opt(7)?,
+                        rms.column_i64(8),
+                        rms.column_i64(2),
+                        rms.column_i64(9),
+                        rms.column_i64(10),
+                        dt_num_or_zero(rms.column_text_opt(11)?),
+                    )
+                    rmodels.push_byte('}')
+                    rm_idx += 1u64
+                }
+            }
+            rmodels.push_byte(']')
+
+            let rw = std.bytes.Bytes.with_capacity(288)
+            rw.push_str("{\"runId\":")
+            rw.push_str(std.json.encode<str>(rid))
+            rw.push_str(",\"taskId\":")
+            rw.push_str(std.json.encode<str>(rtid))
+            rw.push_str(",\"agentId\":")
+            match eff_agent { .Some(v) => rw.push_str(std.json.encode<str>(v)), .None => rw.push_str("null") }
+            rw.push_str(",\"mentioned\":")
+            rw.push_str(if mentioned { "true" } else { "false" })
+            rw.push_str(",\"status\":")
+            rw.push_str(std.json.encode<str>(rstatus))
+            rw.push_str(",\"startedAt\":")
+            match rstarted { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
+            rw.push_str(",\"finishedAt\":")
+            match rfinished { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
+            rw.push_str(",\"tokens\":")
+            if r_has_data {
+                dt_encode_token_totals(
+                    mut rw,
+                    r_in,
+                    r_out,
+                    r_cr,
+                    r_cw,
+                    r_reas,
+                    r_tot,
+                    r_reqs,
+                    r_priced,
+                    r_unpriced,
+                    r_cost_text,
+                )
+            } else {
+                rw.push_str("null")
+            }
+            rw.push_str(",\"models\":")
+            rw.push_bytes(rmodels.view_of())
+            rw.push_byte('}')
+            run_items.push(rw.into_str_lossy())
+        }
+    }
+
+    // Aggregate totals and per-model breakdown directly in SQLite (PM 200 priority, zero Blood float ops).
+    let cte = if include_subtasks {
+        "WITH RECURSIVE tree(id) AS (
+           SELECT id FROM task WHERE id = ?1
+           UNION
+           SELECT t.id FROM task t JOIN tree ON t.parent_id = tree.id
+         )"
+    } else {
+        "WITH tree(id) AS (SELECT ?1)"
+    }
+
+    let total_reqs: i64 = 0
+    let total_in: i64 = 0
+    let total_out: i64 = 0
+    let total_cr: i64 = 0
+    let total_cw: i64 = 0
+    let total_reas: Option<i64> = .None
+    let total_tok: i64 = 0
+    let total_priced: i64 = 0
+    let total_unpriced: i64 = 0
+    let total_cost_text = "0"
+    {
+        let tot_s = db.prepare(
+            "$cte
+             SELECT COUNT(*), COALESCE(SUM(u.input),0), COALESCE(SUM(u.output),0),
+                    COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.cache_write),0),
+                    SUM(u.reasoning), COALESCE(SUM(u.total),0),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 1 ELSE 0 END),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 0 ELSE 1 END),
+                    CAST(COALESCE(SUM(CASE
+                        WHEN u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308 THEN u.provider_cost
+                        WHEN u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308 THEN u.cost
+                        ELSE 0.0
+                    END), 0.0) AS TEXT)
+             FROM usage u
+             WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                OR (u.task_run_id IS NULL AND (
+                    u.task_id IN (SELECT id FROM tree)
+                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
+                ));",
+        )?
+        defer tot_s.finalize_quiet()
+        tot_s.bind_text(1, task_id)?
+        if tot_s.step()? is .Row {
+            total_reqs = tot_s.column_i64(0)
+            if total_reqs > 0 {
+                total_in = tot_s.column_i64(1)
+                total_out = tot_s.column_i64(2)
+                total_cr = tot_s.column_i64(3)
+                total_cw = tot_s.column_i64(4)
+                total_reas = tot_s.column_i64_opt(5)?
+                total_tok = tot_s.column_i64(6)
+                total_priced = tot_s.column_i64(7)
+                total_unpriced = tot_s.column_i64(8)
+                total_cost_text = dt_num_or_zero(tot_s.column_text_opt(9)?)
+            }
+        }
+    }
+
+    let top_models = std.bytes.Bytes.with_capacity(192)
+    top_models.push_byte('[')
+    if total_reqs > 0 {
+        let ms = db.prepare(
+            "$cte
+             SELECT COALESCE(u.provider, ''), COALESCE(u.model, ''),
+                    COUNT(*), COUNT(DISTINCT u.task_run_id),
+                    COALESCE(SUM(u.input),0), COALESCE(SUM(u.output),0),
+                    COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.cache_write),0),
+                    SUM(u.reasoning), COALESCE(SUM(u.total),0),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 1 ELSE 0 END),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 0 ELSE 1 END),
+                    CAST(COALESCE(SUM(CASE
+                        WHEN u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308 THEN u.provider_cost
+                        WHEN u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308 THEN u.cost
+                        ELSE 0.0
+                    END), 0.0) AS TEXT)
+             FROM usage u
+             WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                OR (u.task_run_id IS NULL AND (
+                    u.task_id IN (SELECT id FROM tree)
+                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
+                ))
+             GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
+             ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
+        )?
+        defer ms.finalize_quiet()
+        ms.bind_text(1, task_id)?
+        let mi: u64 = 0
+        while ms.step()? is .Row {
+            if mi > 0u64 { top_models.push_byte(',') }
+            top_models.push_str("{\"provider\":")
+            top_models.push_str(std.json.encode<str>(ms.column_text(0)?))
+            top_models.push_str(",\"model\":")
+            top_models.push_str(std.json.encode<str>(ms.column_text(1)?))
+            top_models.push_str(",\"tokens\":")
+            dt_encode_token_totals(
+                mut top_models,
+                ms.column_i64(4),
+                ms.column_i64(5),
+                ms.column_i64(6),
+                ms.column_i64(7),
+                ms.column_i64_opt(8)?,
+                ms.column_i64(9),
+                ms.column_i64(2),
+                ms.column_i64(10),
+                ms.column_i64(11),
+                dt_num_or_zero(ms.column_text_opt(12)?),
+            )
+            top_models.push_str(",\"runs\":")
+            top_models.push_i64(ms.column_i64(3))
+            top_models.push_str(",\"runsWithoutData\":0}")
+            mi += 1u64
+        }
+    }
+    top_models.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"taskId\":")
+    out.push_str(std.json.encode<str>(task_id))
+    out.push_str(",\"includesSubtasks\":")
+    out.push_str(if include_subtasks { "true" } else { "false" })
+    out.push_str(",\"taskIds\":[")
+    for i in 0..task_ids.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(task_ids[i]))
+    }
+    out.push_str("],\"totals\":{\"tokens\":")
+    if total_reqs > 0 {
+        dt_encode_token_totals(
+            mut out,
+            total_in,
+            total_out,
+            total_cr,
+            total_cw,
+            total_reas,
+            total_tok,
+            total_reqs,
+            total_priced,
+            total_unpriced,
+            total_cost_text,
+        )
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"runs\":")
+    out.push_i64(total_runs)
+    out.push_str(",\"runsWithoutData\":")
+    out.push_i64(runs_without_data)
+    out.push_str("},\"models\":")
+    out.push_bytes(top_models.view_of())
+    out.push_str(",\"runs\":[")
+    for i in 0..run_items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(run_items[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Projects `taskChats.unread` matching `UNREAD_TASK_REPLY_SQL` (`apps/host/src/tasks/chats.ts`).
+priv fn dt_encode_task_chats_unread(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT c.task_id,
+           (SELECT count(*) FROM message m
+            WHERE m.conversation_id = c.id AND m.seq > c.read_seq
+              AND m.author = 'agent' AND m.status IN ('done', 'failed', 'stopped')
+              AND (m.root_message_id IS NOT m.id OR (
+                json_extract(m.data, '$.progressForReplyId') IS NULL
+                AND json_extract(m.data, '$.joinedReplies') IS NULL
+              ))) AS unread
+         FROM conversation c
+         JOIN task t ON t.id = c.task_id
+         WHERE c.scope = 'task' AND c.archived = 0 AND c.deleted_at IS NULL
+           AND t.archived_at IS NULL AND c.last_seq > c.read_seq
+         ORDER BY c.task_id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    while stmt.step()? is .Row {
+        let tid = stmt.column_text(0)?
+        let cnt = stmt.column_i64(1)
+        if cnt > 0 {
+            w.field_i64(tid, cnt)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Standard State Projection Export: `tasks`, `tasks.<id>`, `taskChats`
+// ============================================================================
+
+/// Projects state target snapshots for `D20 Tasks`:
+/// - `tasks`      -> `list`, `archived`, `settings`
+/// - `tasks.<id>` -> `task`, `timeline` (when no exec chat), `activity` (!compact) / `runStarts` (compact), `usage`
+/// - `taskChats`  -> `unread`
+pub fn domain_tasks_project_state(
+    db: SqliteDb,
+    _rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target == "tasks" {
+        let list_json = match try dt_snapshot_board_list(db, false) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let archived_json = match try dt_snapshot_board_list(db, true) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let settings_json = match try dt_encode_board_settings(db) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        return .Some(WireTargetSnapshot.from_pairs([
+            ("list", list_json),
+            ("archived", archived_json),
+            ("settings", settings_json),
+        ]))
+    }
+    if target == "taskChats" {
+        let unread_json = match try dt_encode_task_chats_unread(db) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        return .Some(WireTargetSnapshot.from_pairs([("unread", unread_json)]))
+    }
+    if host_starts_with(target, "tasks.") {
+        let tid = host_str_slice(target, 6, target.len())
+        if tid.is_empty() || host_str_contains_byte(tid, '.') {
+            return .None
+        }
+        let detail_json = match try domain_tasks_encode_detail(db, tid) {
+            .Ok(.Some(v)) => v,
+            _ => return .None,
+        }
+        let exec_conv: Option<str> = match try dt_execution_conversation_id(db, tid) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let usage_json = match try domain_tasks_compute_usage_json(db, tid, true) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        let pairs: Vec<(str, str)> = [("task", detail_json)]
+        if exec_conv.is_none() {
+            let legacy_tl = match try dt_encode_legacy_history(db, tid) {
+                .Ok(v) => v,
+                .Err(_) => "{\"messages\":[],\"hasMore\":false,\"held\":[]}",
+            }
+            pairs.push(("timeline", legacy_tl))
+        }
+        if compact {
+            let rs_json = match try dt_encode_run_starts(db, tid) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            pairs.push(("runStarts", rs_json))
+        } else {
+            let act_json = match try dt_encode_activity_list(db, tid) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            pairs.push(("activity", act_json))
+        }
+        pairs.push(("usage", usage_json))
+        return .Some(WireTargetSnapshot.from_pairs(pairs))
+    }
+    .None
+}
+

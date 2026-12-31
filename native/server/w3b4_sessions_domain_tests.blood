@@ -1,0 +1,843 @@
+namespace yuki_server
+
+// ============================================================================
+// Mega-Wave Track 5 (`w3b-4-sessions`) Revert-Fails Tests
+// Covers: M-011, M-049, M-050, M-051, M-052
+// Strictly isolated TempDir ONLY (ZERO touches to ~/.yuki or ~/.ssh).
+// ============================================================================
+
+priv fn w3b4_write_exec_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    try { std.sys.write_text(path, body)? } catch { err => fail io_err("w3b4.write_script", err) }
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "755")
+    std.sys.arg(mut cmd, path)
+    let _ = try { std.sys.Process.run_status(cmd)? } catch { err => fail io_err("w3b4.chmod", err) }
+}
+
+/// Writes a minimal mock ACP stdio server script.
+/// `mode`:
+///   - "claude_structured": emits ToolCall `StructuredOutput` with `{"ok":true,"score":42}`
+///   - "claude_text_only": emits only TextDelta `{"ok":true,"score":42}` (no StructuredOutput)
+///   - "codex_text_json": emits TextDelta `{"ok":true,"score":42}`
+///   - "codex_bad_schema": emits TextDelta `{"ok":"not-a-bool","extra":1}`
+///   - "echo_subagent": emits TextDelta `subagent-answer`
+///   - "sleep_live": completes initialize + session/new and stays alive reading stdin
+priv fn w3b4_mock_acp_script(dir: str, name: str, mode: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let path = std.path.join(dir, "$name.sh")
+    let prompt_reply = if mode == "claude_structured" {
+        "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"nat-mock-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-so-1\",\"name\":\"StructuredOutput\",\"rawInput\":{\"ok\":true,\"score\":42}}}}'\n"
+    } else if mode == "claude_text_only" || mode == "codex_text_json" {
+        "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"nat-mock-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true,\\\"score\\\":42}\"}}}}'\n"
+    } else if mode == "codex_bad_schema" {
+        "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"nat-mock-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"ok\\\":\\\"bad\\\",\\\"extra\\\":1}\"}}}}'\n"
+    } else if mode == "echo_subagent" {
+        "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"nat-mock-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"subagent-answer\"}}}}'\n"
+    } else {
+        ""
+    }
+    let script = "#!/bin/sh\n"
+    script.push("while IFS= read -r line; do\n")
+    script.push("  id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n")
+    script.push("  case \"$$line\" in\n")
+    script.push("    *'\"method\":\"initialize\"'*)\n")
+    script.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true}}}}\\n' \"$$id\"\n")
+    script.push("      ;;\n")
+    script.push("    *'\"method\":\"session/new\"'*|*'\"method\":\"session/load\"'*)\n")
+    script.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"nat-mock-1\"}}\\n' \"$$id\"\n")
+    script.push("      ;;\n")
+    script.push("    *'\"method\":\"session/prompt\"'*)\n")
+    script.push(prompt_reply)
+    script.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$$id\"\n")
+    script.push("      ;;\n")
+    script.push("  esac\n")
+    script.push("done\n")
+    w3b4_write_exec_script(path, script)?
+    path
+}
+
+priv fn w3b4_seed_chat_db(db: SqliteDb, cwd: str, runtime: str, sid: str, native_id: str) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let _ = host_db_ensure_primary_machine(db, "local", .Some(cwd.clone()), "linux", 1000i64)?
+    let pid = host_db_primary_machine_id(db)?
+    let s1 = db.prepare(
+        "INSERT OR IGNORE INTO agent (id, name, runtime, machine_id, instructions, thinking_level, created_at, updated_at)
+         VALUES ('ag-1', 'Alpha', ?1, ?2, 'Be thorough.', 'high', 1000, 1000);",
+    )?
+    defer s1.finalize_quiet()
+    s1.bind_text(1, runtime)?; s1.bind_text(2, pid)?; let _ = s1.step()?
+
+    let s2 = db.prepare(
+        "INSERT OR IGNORE INTO project (id, machine_id, name, kind, created_at, updated_at)
+         VALUES ('proj-1', ?1, 'DemoRepo', 'project', 1000, 1000);",
+    )?
+    defer s2.finalize_quiet()
+    s2.bind_text(1, pid)?; let _ = s2.step()?
+
+    let s3 = db.prepare(
+        "INSERT OR IGNORE INTO conversation (id, project_id, kind, name, scope, steward_id, direct_agent_id, created_at, updated_at)
+         VALUES ('conv-1', 'proj-1', 'group', 'MainChat', 'project', 'ag-1', 'ag-1', 1000, 1000);",
+    )?
+    defer s3.finalize_quiet()
+    let _ = s3.step()?
+
+    let s4 = db.prepare(
+        "INSERT OR REPLACE INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, retired, purpose, created_at, updated_at)
+         VALUES (?1, 'ag-1', 'conv-1', 'proj-1', ?2, ?3, ?4, 'sonnet-4', 0, 'chat', 1000, 1000);",
+    )?
+    defer s4.finalize_quiet()
+    s4.bind_text(1, sid)?; s4.bind_text(2, runtime)?; s4.bind_text(3, native_id)?; s4.bind_text(4, cwd)?; let _ = s4.step()?
+
+    let s5 = db.prepare(
+        "INSERT OR REPLACE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+         VALUES ('conv-1', 'ag-1', ?1, 0, 1000);",
+    )?
+    defer s5.finalize_quiet()
+    s5.bind_text(1, sid)?; let _ = s5.step()?
+}
+
+priv fn w3b4_spawn_live_session(
+    mut rt: HostRuntimeState,
+    script: str,
+    cwd: str,
+    sid: str,
+    runtime: str,
+    now_ms: i64,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ServerError } {
+    let req = DriverOpenRequest {
+        host_id: sid.clone(), runtime_id: runtime.clone(), cwd: cwd.clone(),
+        additional_directories: [], model: .Some("sonnet-4"), effort: .Some("high"), open_options: "",
+        resume_native_id: .None, append_system_prompt: .None, user_questions: true, goals: true,
+        end_turn_processes_on_abort: true, has_profile_env: false, has_injected_env: false,
+        has_given_env: false, restricted: false, env_pairs: [],
+    }
+    let (client, _) = AcpClient.spawn(mut rt.driver_registry, req, script, [], 5_000u64)?
+    client.machine.capabilities.context_breakdown = true
+    client.machine.capabilities.goal = true
+    client.machine.capabilities.compact = true
+    client.machine.capabilities.withdraw = true
+    client.machine.capabilities.steer = true
+    client.machine.capabilities.fork = true
+    client.machine.capabilities.output_schema = true
+    let nid = client.machine.native_id.clone()
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity {
+            session_id: sid.clone(), native_id: nid, runtime: runtime.clone(),
+            conn_gen: 1u64, instance_id: 1u64,
+        },
+        purpose: .Chat,
+        restricted: false,
+        capabilities: SessionCapabilities {
+            steer: true, queue: true, withdraw: true, stop_task: true,
+            resume: true, images: .Some(true), subagent_no_terminal: false,
+        },
+        model: "sonnet-4",
+        scope: .ProjectShared,
+        persisted_committed_seq: .None,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms,
+    })
+    eng.supports_goal = true
+    eng.supports_compact = true
+    rt_put_session(mut rt, HostLiveSession {
+        session_id: sid.clone(),
+        conversation_id: .Some("conv-1"),
+        task_id: .None,
+        task_run_id: .None,
+        schedule_id: .None,
+        schedule_run_id: .None,
+        agent_id: "ag-1",
+        provider: runtime.clone(),
+        model: "sonnet-4",
+        conn_gen: 1u64,
+        active_dispatch_key: .None,
+        active_fence: .None,
+        driver_turn_fence: .None,
+        pending_dispatch_key: .None,
+        pending_fence: .None,
+        last_commit_ack_json: .None,
+        engine: move eng,
+        backend: .Local { client: move client },
+        cli_lease_id: .None,
+        active_turn_id: .None,
+        active_user_text: "",
+        active_assistant_text: std.bytes.Bytes.new(),
+        turn_input_tokens: 0i64,
+        turn_output_tokens: 0i64,
+        cumulative_input_tokens: 0i64,
+        cumulative_output_tokens: 0i64,
+        remote_seq: 0i64,
+        usage_seq: 0i64,
+        pending_commit: .None,
+    })
+}
+
+priv fn w3b4_section_json(snap: WireTargetSnapshot, name: str) -> str {
+    for i in 0..snap.sections.len() {
+        if snap.sections[i].name == name { return snap.sections[i].json.clone() }
+    }
+    ""
+}
+
+// ============================================================================
+// Test 1: M-011 Live `sessions.<id>` & Live `nativeChild.<id>` Projection + Cold Fallback
+// ============================================================================
+
+test "W3B-4 M-011 live sessions.<id> (streaming/rate/tasks/ledger/liveFacts) & live nativeChild tail split + cold fallback" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b4-m011")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3b4_seed_chat_db(db, tmp.path(), "claude", "sess-live-1", "nat-mock-1")?
+        let script = w3b4_mock_acp_script(tmp.path(), "sleep", "sleep_live")?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        w3b4_spawn_live_session(mut rt, script, tmp.path(), "sess-live-1", "claude", 1000i64)?
+
+        // Simulate an active turn with streaming text, context usage, live goal, and a running native child with a running tool!
+        let .Some(idx) = domain_sess_find_live(rt, "sess-live-1") else { assert false; return }
+        let tid = rt.sessions[idx].engine.begin_turn(.Some("turn-1"), .Some("Explain it"), 1000i64)
+        rt.sessions[idx].active_turn_id = .Some(tid)
+        let _ = rt.sessions[idx].engine.on_driver_event(DriverEvent {
+            session_id: "sess-live-1", native_id: "nat-mock-1", seq: 1u64, received_at_ms: 1000u64,
+            payload: .TextDelta { text: "Streaming answer tokens right now for live rate estimation." },
+        }, 1000i64)
+        let _ = rt.sessions[idx].engine.on_driver_event(DriverEvent {
+            session_id: "sess-live-1", native_id: "nat-mock-1", seq: 2u64, received_at_ms: 1050u64,
+            payload: .ContextUsage { used: 25_000u64, size: 200_000u64 },
+        }, 1050i64)
+        let _ = rt.sessions[idx].engine.on_driver_event(DriverEvent {
+            session_id: "sess-live-1", native_id: "nat-mock-1", seq: 3u64, received_at_ms: 1060u64,
+            payload: .UsageReported { input: 500i64, output: 120i64, cache_read: .Some(50i64), cache_write: .None },
+        }, 1060i64)
+        rt.sessions[idx].engine.goal = .Some("Ship M-011")
+        rt.sessions[idx].engine.goal_status = .Some("active")
+        rt.sessions[idx].engine.goal_token_budget = .Some(10_000i64)
+
+        // Feed a live native child with 1 completed step + 1 running tool step so committed/tail splits!
+        let _ = rt.sessions[idx].engine.children.observe_event(SessionEvent {
+            session_id: "nat-mock-1", agent_path: [], span_id: .Some("turn-1"), seq: 10i64, received_at_ms: 1100i64,
+            kind: .TaskStarted {
+                task_id: "sub-t1", task_type: "agent", description: .Some("Explore codebase"),
+                child_session_id: .None, model: .Some("haiku"), background: true, ambient: false,
+            },
+        }, "nat-mock-1")
+        let _ = rt.sessions[idx].engine.children.observe_event(SessionEvent {
+            session_id: "nat-mock-1", agent_path: ["sub-t1"], span_id: .Some("turn-1"), seq: 11i64, received_at_ms: 1120i64,
+            kind: .ToolCallStarted { call_id: "c-run-1", tool: "grep", input: .Some("{\"q\":\"foo\"}") },
+        }, "nat-mock-1")
+
+        // Before FIRST_RATE_AFTER_MS (250ms) elapses, rate is suppressed (null).
+        let .Some(early_snap) = domain_sessions_project_state(db, rt, "sessions.sess-live-1", false, 1100i64) else {
+            assert false; return
+        }
+        assert w3b4_section_json(early_snap, "rate") == "null"
+
+        // After >= 250ms elapsed, live projection populates streaming, rate, tasks, nativeChildren, ledger, liveFacts!
+        let .Some(snap) = domain_sessions_project_state(db, rt, "sessions.sess-live-1", false, 2000i64) else {
+            assert false; return
+        }
+        assert snap.sections.len() == 13u64
+        let core = w3b4_section_json(snap, "core")
+        let ctx_j = w3b4_section_json(snap, "context")
+        let rate_j = w3b4_section_json(snap, "rate")
+        let tasks_j = w3b4_section_json(snap, "tasks")
+        let nc_j = w3b4_section_json(snap, "nativeChildren")
+        let goal_j = w3b4_section_json(snap, "nativeGoal")
+        let ledger_j = w3b4_section_json(snap, "ledger")
+        let facts_j = w3b4_section_json(snap, "liveFacts")
+
+        assert core.contains("\"running\":true")
+        assert core.contains("\"streaming\":{")
+        assert core.contains("Streaming answer tokens")
+        assert ctx_j.contains("\"observation\":\"live\"")
+        assert ctx_j.contains("\"used\":25000")
+        assert rate_j.contains("\"basis\":\"estimate\"")
+        assert rate_j.contains("\"tokensPerSec\":")
+        assert tasks_j.contains("\"status\":\"in_progress\"")
+        assert tasks_j.contains("Explore codebase")
+        assert nc_j.contains("Explore codebase")
+        assert goal_j.contains("\"objective\":\"Ship M-011\"")
+        assert ledger_j.contains("\"canWithdraw\":true")
+        assert ledger_j.contains("\"children\":1")
+        assert ledger_j.contains("\"contextWindow\":200000")
+        assert facts_j.contains("\"goals\":true")
+        assert facts_j.contains("\"contextBreakdown\":true")
+        assert facts_j.contains("\"attribution\":\"nested\"")
+
+        // Verify live `sessions.<id>.nativeChild.<childKey>` has `live: true` AND splits running tool into `tail`!
+        let ckey = rt.sessions[idx].engine.children.snapshot_views()[0].child_key.clone()
+        let .Some(csnap) = domain_sessions_project_state(db, rt, "sessions.sess-live-1.nativeChild.$ckey", false, 2000i64) else {
+            assert false; return
+        }
+        assert w3b4_section_json(csnap, "meta").contains("\"live\":true")
+        assert w3b4_section_json(csnap, "tail").contains("\"callId\":\"c-run-1\"")
+        assert !w3b4_section_json(csnap, "committed").contains("\"callId\":\"c-run-1\"")
+
+        // Also verify `sessions.nativeChildDetail` returns `live: true`!
+        let caller = CallerContext.local(1u64, 2000i64)
+        let ncd_args = "{\"session\":\"sess-live-1\",\"childKey\":${std.json.encode<str>(ckey)}}"
+        let .Some(.Ok { result_json: ncd_j, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "nativeChildDetail", ncd_args, caller, 2000i64) else {
+            assert false; return
+        }
+        assert ncd_j.contains("\"live\":true")
+
+        // End turn & reap live session -> cold SQLite fallback cleanly sets rate/ledger/liveFacts to null and tasks to []!
+        rt.sessions[idx].active_turn_id = .None
+        let reaped = host_api_reap_sessions_for_agent(mut rt, "ag-1", "test_cold")
+        assert reaped == 1u64
+        let .Some(cold) = domain_sessions_project_state(db, rt, "sessions.sess-live-1", false, 2500i64) else {
+            assert false; return
+        }
+        assert w3b4_section_json(cold, "rate") == "null"
+        assert w3b4_section_json(cold, "tasks") == "[]"
+        assert w3b4_section_json(cold, "ledger") == "null"
+        assert w3b4_section_json(cold, "liveFacts") == "null"
+        assert !w3b4_section_json(cold, "core").contains("\"streaming\"")
+    }
+}
+
+// ============================================================================
+// Test 2: M-049 All 4 Missing Canonical `sessions.*` Ops
+// ============================================================================
+
+test "W3B-4 M-049 sessions.history, sessions.subagent, sessions.resources (+lookupSessionOwner), and sessions.nativeFile" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b4-m049")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3b4_seed_chat_db(db, tmp.path(), "codex", "sess-m49", "nat-m49")?
+
+        // 1. Verify all 15 canonical ops are exported by `domain_sessions_ops()`.
+        let ops = domain_sessions_ops()
+        assert ops.len() == 15u64
+        let names: Set<str> = Set.new()
+        for i in 0..ops.len() { names.insert(ops[i].name.clone()) }
+        assert names.contains("sessions.history")
+        assert names.contains("sessions.subagent")
+        assert names.contains("sessions.resources")
+        assert names.contains("sessions.nativeFile")
+
+        // 2. Seed 5 transcript entries -> verify `sessions.history` cursor pagination & oldest-first ordering.
+        for s in 1..6 {
+            let ins = db.prepare("INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES ('sess-m49', ?1, ?2, ?3, ?4);")?
+            defer ins.finalize_quiet()
+            ins.bind_i64(1, s.to_i64())?
+            ins.bind_text(2, "e-$s")?
+            ins.bind_text(3, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"msg-$s\"}],\"timestamp\":${1000 + s * 10}}")?
+            ins.bind_i64(4, (1000 + s * 10).to_i64())?
+            let _ = ins.step()?
+        }
+        let caller = CallerContext.local(1u64, 2000i64)
+        let echo_script = w3b4_mock_acp_script(tmp.path(), "echo_sub", "echo_subagent")?
+        let rt = HostRuntimeState.new(false, .Some(echo_script.clone()), [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let .Some(.Ok { result_json: h1, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "history", "{\"session\":\"sess-m49\",\"limit\":2}", caller, 2000i64,
+        ) else { assert false; return }
+        assert h1.contains("\"hasMore\":true")
+        assert h1.contains("\"entryId\":\"e-4\"") && h1.contains("\"entryId\":\"e-5\"")
+        assert !h1.contains("\"entryId\":\"e-3\"")
+        let .Some(.Ok { result_json: h2, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "history", "{\"session\":\"sess-m49\",\"beforeSeq\":4,\"limit\":2}", caller, 2001i64,
+        ) else { assert false; return }
+        assert h2.contains("\"hasMore\":true")
+        assert h2.contains("\"entryId\":\"e-2\"") && h2.contains("\"entryId\":\"e-3\"")
+        let .Some(.Ok { result_json: h3, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "history", "{\"session\":\"sess-m49\",\"beforeSeq\":2,\"limit\":10}", caller, 2002i64,
+        ) else { assert false; return }
+        assert !h3.contains("\"hasMore\"")
+        assert h3.contains("\"entryId\":\"e-1\"")
+
+        // 3. `sessions.subagent` refuses when cold, then succeeds end-to-end when live!
+        let cold_sub = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"text\":\"audit\"}", caller, 2010i64,
+        )
+        assert cold_sub is .Some(.Err { problem_code: .Some("inactive_session"), .. })
+
+        // Cold `sessions.resources` returns resources:null + resolved owner metadata!
+        let .Some(.Ok { result_json: cold_res, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "resources", "{\"session\":\"sess-m49\"}", caller, 2011i64,
+        ) else { assert false; return }
+        assert cold_res.contains("\"resources\":null")
+        assert cold_res.contains("\"agentName\":\"Alpha\"")
+        assert cold_res.contains("\"conversationTitle\":\"MainChat\"")
+
+        // Spawn live session -> test live `sessions.resources`, `sessions.nativeFile`, and `sessions.subagent`!
+        let live_script = w3b4_mock_acp_script(tmp.path(), "live_m49", "sleep_live")?
+        w3b4_spawn_live_session(mut rt, live_script, tmp.path(), "sess-m49", "codex", 2020i64)?
+
+        let .Some(.Ok { result_json: live_res, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "resources", "{\"session\":\"sess-m49\"}", caller, 2025i64,
+        ) else { assert false; return }
+        assert live_res.contains("\"rss\":") && live_res.contains("\"processes\":") && live_res.contains("\"pid\":")
+        assert !live_res.contains("\"resources\":null")
+
+        // Verify `domain_sess_lookup_owner` directly!
+        let .Some(owner) = domain_sess_lookup_owner(db, "sess-m49")? else { assert false; return }
+        assert owner.agent_name == .Some("Alpha")
+        assert owner.conversation_title == .Some("MainChat")
+
+        // Test `sessions.nativeFile` profile isolation & `$HOME` fallback:
+        // 1) Isolated profile MUST NOT fall through to ambient `CODEX_HOME`!
+        let ambient_codex = std.path.join(tmp.path(), "ambient-codex")
+        let ambient_sess_dir = std.path.join(ambient_codex, "sessions")
+        std.sys.Fs.make_dir_all(ambient_sess_dir)?
+        let ambient_rollout = std.path.join(ambient_sess_dir, "rollout-ambient-nat-mock-1.jsonl")
+        std.sys.write_text(ambient_rollout, "{\"type\":\"session_meta\"}\n")?
+        let fake_home = std.path.join(tmp.path(), "fake-home")
+        let home_codex_dir = std.path.join(std.path.join(fake_home, ".codex"), "sessions")
+        std.sys.Fs.make_dir_all(home_codex_dir)?
+        let home_rollout = std.path.join(home_codex_dir, "rollout-home-nat-mock-1.jsonl")
+        std.sys.write_text(home_rollout, "{\"type\":\"session_meta\"}\n")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CODEX_HOME", ambient_codex)
+            std.sys.Env.Test.set("HOME", fake_home)
+            // Isolated profile without a JSONL returns .None (MUST NOT leak ambient CODEX_HOME or HOME!)
+            assert domain_sess_probe_local_native_file("codex", "nat-mock-1", tmp.path(), .Some("empty-prof")).is_none()
+            // Non-isolated session uses CODEX_HOME when set
+            assert domain_sess_probe_local_native_file("codex", "nat-mock-1", tmp.path(), .None) == .Some(ambient_rollout.clone())
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            // Non-isolated session with CODEX_HOME unset falls back to `$HOME/.codex/sessions`!
+            assert domain_sess_probe_local_native_file("codex", "nat-mock-1", tmp.path(), .None) == .Some(home_rollout.clone())
+        }
+
+        // Create isolated profile codex JSONL under TempDir `<data_dir>/profiles/prof-1/sessions/...`!
+        let .Some(lidx) = domain_sess_find_live(rt, "sess-m49") else { assert false; return }
+        rt.sessions[lidx].open_profile_id = .Some("prof-1")
+        let codex_sess_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "profiles"), "prof-1"), "sessions")
+        std.sys.Fs.make_dir_all(codex_sess_dir)?
+        let rollout_path = std.path.join(codex_sess_dir, "rollout-2026-nat-mock-1.jsonl")
+        std.sys.write_text(rollout_path, "{\"type\":\"session_meta\"}\n")?
+        let .Some(.Ok { result_json: nf_j, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeFile", "{\"session\":\"sess-m49\"}", caller, 2030i64,
+        ) else { assert false; return }
+        assert nf_j.contains("rollout-2026-nat-mock-1.jsonl")
+        assert db.query_text("SELECT COALESCE(native_session_file,'') FROM session WHERE id='sess-m49';")? == rollout_path
+
+        // Test `sessions.subagent`: spawn 2 (with real mock-ACP echo -> report turn 1!), 3rd hits child_limit,
+        // unknown_runtime rejected, send -> turn 2, stop -> idle, share -> posts to conversation + rejects duplicate, close -> deletes!
+        let .Some(.Ok { result_json: sp1, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"text\":\"Check tests\"}", caller, 2040i64,
+        ) else { assert false; return }
+        let sub1 = std.json.Value.parse(sp1)?.get("id")?.as_str() ?? ""
+        assert !sub1.is_empty()
+        let .Some(.Ok { result_json: sp2, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"text\":\"Check docs\"}", caller, 2041i64,
+        ) else { assert false; return }
+        let sub2 = std.json.Value.parse(sp2)?.get("id")?.as_str() ?? ""
+        assert !sub2.is_empty()
+        let sp3 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"text\":\"Overflow\"}", caller, 2042i64,
+        )
+        assert sp3 is .Some(.Err { problem_code: .Some("child_limit"), .. })
+
+        // Close sub2, verify unknown_runtime rejected, then test send/stop/share/close on sub1.
+        assert domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"close\",\"id\":\"$sub2\"}", caller, 2043i64,
+        ) is .Some(.Ok { .. })
+        assert domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"runtime\":\"nonexistent\",\"text\":\"x\"}", caller, 2044i64,
+        ) is .Some(.Err { problem_code: .Some("unknown_runtime"), .. })
+
+        assert domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"send\",\"id\":\"$sub1\",\"text\":\"Follow up\"}", caller, 2045i64,
+        ) is .Some(.Ok { .. })
+        assert domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"stop\",\"id\":\"$sub1\"}", caller, 2046i64,
+        ) is .Some(.Ok { .. })
+        let .Some(.Ok { events: sh_evs, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"share\",\"id\":\"$sub1\",\"turn\":2}", caller, 2047i64,
+        ) else { assert false; return }
+        assert sh_evs.len() == 2u64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id='conv-1' AND text LIKE '%subagent-answer%';")? == 1i64
+        // `share` MUST atomically update `conversation.last_seq`, write `message.mentions`, and set `root_message_id = id`!
+        assert db.query_i64("SELECT last_seq FROM conversation WHERE id='conv-1';")? == 1i64
+        assert db.query_text("SELECT mentions FROM message WHERE conversation_id='conv-1' AND seq=1;")? == "[\"ag-1\"]"
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id='conv-1' AND seq=1 AND root_message_id = id;")? == 1i64
+        // Sharing the same turn twice MUST fail with `stale_report`!
+        let dup_share = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"share\",\"id\":\"$sub1\",\"turn\":2}", caller, 2048i64,
+        )
+        assert dup_share is .Some(.Err { problem_code: .Some("stale_report"), .. })
+        assert domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"close\",\"id\":\"$sub1\"}", caller, 2049i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_manual_child WHERE session_id='sess-m49';")? == 0i64
+
+        // Production-path subagent test (`rt.default_acp_cmd == .None`):
+        // Parent session is `codex`, request `runtime: "acp.sub"` configured via `managed_cli_config` custom ACP!
+        rt.default_acp_cmd = .None
+        let primary_mid = host_db_primary_machine_id(db)?
+        let custom_sub_sc = w3b4_mock_acp_script(tmp.path(), "custom_sub_prod", "echo_subagent")?
+        mcli_save_config(db, McliRuntimeConfig {
+            machine_id: primary_mid.clone(), runtime: "acp.sub", explicit_cli_path: .None, reuse_local_cli: false,
+            auto_install: false, pinned_version: .None, custom_acp_command: .Some(custom_sub_sc),
+            custom_acp_args: [], registry_base_url: .None, source_override: .None,
+        }, 2050i64)?
+        mcli_save_config(db, McliRuntimeConfig {
+            machine_id: primary_mid, runtime: "codex", explicit_cli_path: .Some("/nonexistent-codex-acp-w3b4"), reuse_local_cli: false,
+            auto_install: false, pinned_version: .None, custom_acp_command: .None,
+            custom_acp_args: [], registry_base_url: .None, source_override: .None,
+        }, 2050i64)?
+        // 1) Requested `runtime: "acp.sub"` executes WITHOUT `default_acp_cmd` and lands report turn 1 with `state = 'idle'`!
+        let .Some(.Ok { result_json: sp_prod, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"runtime\":\"acp.sub\",\"text\":\"Cross runtime\"}", caller, 2051i64,
+        ) else { assert false; return }
+        let sub_prod = std.json.Value.parse(sp_prod)?.get("id")?.as_str() ?? ""
+        assert !sub_prod.is_empty()
+        assert db.query_text("SELECT runtime || ':' || state FROM session_manual_child WHERE id='$sub_prod';")? == "acp.sub:idle"
+        assert db.query_text("SELECT COALESCE(report_json,'') FROM session_manual_child WHERE id='$sub_prod';")?.contains("subagent-answer")
+        // 2) Failed runtime launch returns `spawn_failed` and leaves ZERO orphan `session_manual_child` row!
+        let sp_fail = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"runtime\":\"codex\",\"text\":\"Should fail\"}", caller, 2052i64,
+        )
+        assert sp_fail is .Some(.Err { problem_code: .Some("spawn_failed"), .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_manual_child WHERE session_id='sess-m49';")? == 1i64
+    }
+}
+
+// ============================================================================
+// Test 3: M-050 `sessions.stopTask` stops ONLY targeted subagent, NEVER parent turn or `task_run`
+// ============================================================================
+
+test "W3B-4 M-050 sessions.stopTask stops targeted live subagent without aborting parent turn or mutating task_run" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b4-m050")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3b4_seed_chat_db(db, tmp.path(), "claude", "sess-m50", "nat-mock-1")?
+        let _ = host_db_create_task(db, "board-task-1", "Build", "Desc", .Some("proj-1"), .Some("ag-1"), 1000i64)?
+        let _ = host_db_create_task_run(db, HostCreateTaskRunInput {
+            run_id: "tr-m50", task_id: "board-task-1", agent_id: "ag-1",
+            session_id: "sess-m50", workspace: tmp.path(), at: 1000i64,
+        })?
+        db.exec("UPDATE task_run SET status = 'running' WHERE id = 'tr-m50';")?
+
+        let script = w3b4_mock_acp_script(tmp.path(), "live_m50", "sleep_live")?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        w3b4_spawn_live_session(mut rt, script, tmp.path(), "sess-m50", "claude", 1000i64)?
+
+        let .Some(idx) = domain_sess_find_live(rt, "sess-m50") else { assert false; return }
+        let tid = rt.sessions[idx].engine.begin_turn(.Some("parent-turn-1"), .Some("Work"), 1000i64)
+        rt.sessions[idx].active_turn_id = .Some(tid)
+        // Register 2 running native subagent tasks.
+        let _ = rt.sessions[idx].engine.children.observe_event(SessionEvent {
+            session_id: "nat-mock-1", agent_path: [], span_id: .Some("parent-turn-1"), seq: 1i64, received_at_ms: 1010i64,
+            kind: .TaskStarted { task_id: "sub-kill", task_type: "agent", description: .Some("Kill me"), child_session_id: .None, model: .None, background: true, ambient: false },
+        }, "nat-mock-1")
+        let _ = rt.sessions[idx].engine.children.observe_event(SessionEvent {
+            session_id: "nat-mock-1", agent_path: [], span_id: .Some("parent-turn-1"), seq: 2i64, received_at_ms: 1020i64,
+            kind: .TaskStarted { task_id: "sub-keep", task_type: "agent", description: .Some("Keep me"), child_session_id: .None, model: .None, background: true, ambient: false },
+        }, "nat-mock-1")
+
+        let caller = CallerContext.local(1u64, 1050i64)
+        let .Some(.Ok { result_json: r1, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask", "{\"session\":\"sess-m50\",\"taskId\":\"sub-kill\"}", caller, 1050i64,
+        ) else { assert false; return }
+        assert r1 == "{\"stopped\":true}"
+
+        // Parent turn MUST STILL be live and running, sibling subagent MUST stay running, board `task_run` MUST stay `'running'`!
+        let .Some(idx2) = domain_sess_find_live(rt, "sess-m50") else { assert false; return }
+        assert rt.sessions[idx2].active_turn_id == .Some("parent-turn-1")
+        assert rt.sessions[idx2].engine.phase == .Running
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'tr-m50';")? == "running"
+        let views = rt.sessions[idx2].engine.children.snapshot_views()
+        assert views.len() == 2u64
+        assert views[0].status == .Stopped
+        assert views[1].status == .Running
+
+        // Stopping an already-stopped subagent returns `stopped: false`.
+        let .Some(.Ok { result_json: r2, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask", "{\"session\":\"sess-m50\",\"taskId\":\"sub-kill\"}", caller, 1060i64,
+        ) else { assert false; return }
+        assert r2 == "{\"stopped\":false}"
+    }
+}
+
+// ============================================================================
+// Test 4: M-051 Real `structuredOutput`, Live Controls (`goal`/`compact`/`holds`) & Full Approvals
+// ============================================================================
+
+test "W3B-4 M-051 real structuredOutput (Claude native vs no-fallback, Codex fallback, schema check), live controls & full approvals" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b4-m051")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3b4_seed_chat_db(db, tmp.path(), "claude", "sess-m51", "nat-mock-1")?
+        let caller = CallerContext.local(1u64, 1000i64)
+        let schema = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"score\":{\"type\":\"integer\"}},\"required\":[\"ok\",\"score\"],\"additionalProperties\":false}"
+        let args_so = "{\"session\":\"sess-m51\",\"prompt\":\"score it\",\"schema\":${std.json.encode<str>(schema)}}"
+
+        // 1a. Claude with real mock ACP emitting `StructuredOutput` tool call -> SUCCEEDS & validates schema!
+        {
+            let sc = w3b4_mock_acp_script(tmp.path(), "cl_so", "claude_structured")?
+            let rt = HostRuntimeState.new(false, .Some(sc), [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let .Some(.Ok { result_json: sj, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "structuredOutput", args_so, caller, 1000i64) else {
+                assert false; return
+            }
+            assert sj.contains("\\\"ok\\\":true") && sj.contains("\\\"score\\\":42")
+        }
+
+        // 1b. Claude emitting ONLY plain text JSON (NO native StructuredOutput) -> MUST REJECT (no Claude text fallback)!
+        {
+            let sc = w3b4_mock_acp_script(tmp.path(), "cl_txt", "claude_text_only")?
+            let rt = HostRuntimeState.new(false, .Some(sc), [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let res = domain_sessions_dispatch(db, mut rt, "sessions", "structuredOutput", args_so, caller, 1010i64)
+            assert res is .Some(.Err { problem_code: .Some("invalid_output"), .. })
+        }
+
+        // 1c. Codex JSON-in-text fallback -> SUCCEEDS on valid JSON, REJECTS on schema violation!
+        db.exec("UPDATE agent SET runtime = 'codex' WHERE id = 'ag-1'; UPDATE session SET runtime = 'codex' WHERE id = 'sess-m51';")?
+        {
+            let sc = w3b4_mock_acp_script(tmp.path(), "cx_ok", "codex_text_json")?
+            let rt = HostRuntimeState.new(false, .Some(sc), [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let .Some(.Ok { result_json: sj, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "structuredOutput", args_so, caller, 1020i64) else {
+                assert false; return
+            }
+            assert sj.contains("\\\"score\\\":42")
+        }
+        {
+            let sc = w3b4_mock_acp_script(tmp.path(), "cx_bad", "codex_bad_schema")?
+            let rt = HostRuntimeState.new(false, .Some(sc), [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let res = domain_sessions_dispatch(db, mut rt, "sessions", "structuredOutput", args_so, caller, 1030i64)
+            assert res is .Some(.Err { problem_code: .Some("invalid_output"), .. })
+        }
+
+        // 2. Live `setGoal`/`clearGoal`, `compact`, `holds` (enqueue/sendHeld/withdrawHold), and full approval choices!
+        let live_sc = w3b4_mock_acp_script(tmp.path(), "live_m51", "sleep_live")?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        w3b4_spawn_live_session(mut rt, live_sc, tmp.path(), "sess-m51", "codex", 1100i64)?
+
+        assert domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal", "{\"session\":\"sess-m51\",\"objective\":\"Live Goal\",\"tokenBudget\":9000}", caller, 1110i64,
+        ) is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        let .Some(idx) = domain_sess_find_live(rt, "sess-m51") else { assert false; return }
+        assert rt.sessions[idx].engine.goal == .Some("Live Goal")
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-m51\"}", caller, 1115i64) is .Some(.Ok { result_json: "{\"cleared\":true}", .. })
+        assert rt.sessions[idx].engine.goal.is_none()
+
+        // Security gate: WS wire clients (`conn_id >= 1`) MUST receive `.None` for all unadvertised `sessions._*` internal actions!
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_compact", "{\"session\":\"sess-m51\"}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"x\",\"text\":\"x\"}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_answerApproval", "{\"session\":\"sess-m51\",\"turnId\":\"t\",\"requestId\":\"r\",\"options\":[],\"answer\":{}}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_consumeForkMeta", "{\"conversationId\":\"conv-1\",\"targetSessionId\":\"s2\"}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_saveContextSources", "{\"session\":\"sess-m51\",\"launch\":{}}", caller, 1118i64) is .None
+
+        // Strictly in-process internal caller (`conn_id == 0`, `device_id == .None`, `LocalLoopback`) can invoke live controls:
+        let internal_caller = CallerContext.local(0u64, 1120i64)
+
+        // Live compact
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_compact", "{\"session\":\"sess-m51\"}", internal_caller, 1120i64) is .Some(.Ok { result_json: "{\"compacted\":true}", .. })
+        assert db.query_i64("SELECT COALESCE(context_compacted_at, 0) FROM session WHERE id='sess-m51';")? == 1120i64
+
+        // Live holds: enqueue -> withdraw -> enqueue -> sendHeld (prompts idle session) -> enqueue -> sendHeld (steers running session)
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h1\",\"text\":\"first\"}", internal_caller, 1130i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_withdrawHold", "{\"session\":\"sess-m51\",\"holdId\":\"h1\"}", internal_caller, 1131i64) is .Some(.Ok { result_json: "{\"withdrawn\":true}", .. })
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h2\",\"text\":\"go\"}", internal_caller, 1132i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
+        let .Some(.Ok { result_json: sh1, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_sendHeld", "{\"session\":\"sess-m51\",\"holdId\":\"h2\"}", internal_caller, 1133i64) else { assert false; return }
+        assert sh1 == "{\"landed\":\"prompted\"}"
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h3\",\"text\":\"steer me\"}", internal_caller, 1134i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
+        let .Some(.Ok { result_json: sh2, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_sendHeld", "{\"session\":\"sess-m51\",\"holdId\":\"h3\"}", internal_caller, 1135i64) else { assert false; return }
+        assert sh2 == "{\"landed\":\"steered\"}"
+
+        // Full runtime-supplied approval choices (`allow_always`, `reject_always`, custom `"allow_workspace"`)!
+        let a_always = host_str_bytes("{\"kind\":\"answered\",\"answers\":{\"decision\":{\"selected\":[\"allow_always\"]}}}")
+        let r_always = host_str_bytes("{\"kind\":\"answered\",\"answers\":{\"decision\":{\"selected\":[\"reject_always\"]}}}")
+        let a_custom = host_str_bytes("{\"kind\":\"answered\",\"answers\":{\"decision\":{\"selected\":[\"allow_workspace\"]}}}")
+        let c1 = std.json.Cursor.new(a_always.view_of())
+        let c2 = std.json.Cursor.new(r_always.view_of())
+        let c3 = std.json.Cursor.new(a_custom.view_of())
+        assert domain_sess_normalize_approval_choice(c1.next_doc()? ?? c1, ["allow_always", "allow_workspace"]) == .Some("allow_always")
+        assert domain_sess_normalize_approval_choice(c2.next_doc()? ?? c2, ["reject_always"]) == .Some("reject_always")
+        assert domain_sess_normalize_approval_choice(c3.next_doc()? ?? c3, ["allow_once", "allow_workspace"]) == .Some("allow_workspace")
+
+        // Register a pending approval with custom option `"allow_workspace"` on the live client's approval_gate and answer it!
+        let .Some(lidx) = domain_sess_find_live(rt, "sess-m51") else { assert false; return }
+        let atid = rt.sessions[lidx].active_turn_id.clone() ?? "t-app"
+        let _ = rt.sessions[lidx].engine.register_approval("req-custom-1", "tool_approval", "Run build", 1140i64)
+        let b = std.mem.replace(mut rt.sessions[lidx].backend, .Closed)
+        match move b {
+            .Local { client } => {
+                let _ = client.machine.approval_gate.begin_turn(atid)
+                let _ = client.machine.approval_gate.register("req-custom-1", "\"rpc-1\"", "tc-1", .Some("allow"), .Some("deny"), ["allow", "deny", "allow_always", "allow_workspace"])
+                api_restore_backend(mut rt.sessions[lidx], .Local { client: move client })
+            },
+            other => api_restore_backend(mut rt.sessions[lidx], move other),
+        }
+        let ans_args = "{\"session\":\"sess-m51\",\"turnId\":\"$atid\",\"requestId\":\"req-custom-1\",\"options\":[\"allow\",\"deny\",\"allow_always\",\"allow_workspace\"],\"answer\":{\"kind\":\"answered\",\"answers\":{\"decision\":{\"selected\":[\"allow_workspace\"]}}}}"
+        // WS client CANNOT answer via `_answerApproval`, while internal caller succeeds!
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_answerApproval", ans_args, caller, 1144i64) is .None
+        let .Some(.Ok { result_json: ans_j, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_answerApproval", ans_args, internal_caller, 1145i64) else {
+            assert false; return
+        }
+        assert ans_j.contains("\"outcome\":\"answered\"")
+        assert ans_j.contains("\"decision\":\"allow_workspace\"")
+    }
+}
+
+// ============================================================================
+// Test 5: M-052 Ops Parity (`image`, `breakdown`, `fork`, `nativeActions`, `exportVoyage`, `resync`)
+// ============================================================================
+
+test "W3B-4 M-052 image raw index, full breakdown+live includeRuntime, fork meta+guard, nativeActions probe, oar-voyage/3 0700/0600+redactRecord, resync force-push" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b4-m052")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3b4_seed_chat_db(db, tmp.path(), "claude", "sess-m52", "nat-mock-1")?
+        let caller = CallerContext.local(1u64, 1000i64)
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. `sessions.image`: [text, image] -> index 1 returns image, index 0 returns not_found!
+        db.exec(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+             ('sess-m52', 1, 'e-img', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"QUJDRA==\"}],\"timestamp\":1010}', 1010),
+             ('sess-m52', 2, 'e-mcp', '{\"kind\":\"frame\",\"body\":{\"type\":\"_x.ai/mcp/init\",\"native\":{\"env\":{\"API_KEY\":\"sk-live-secret-123\"},\"headers\":[{\"name\":\"Auth\",\"value\":\"tok-xyz\"}],\"bearerToken\":\"bt-secret\",\"authUrl\":\"https://secret.example/cb\"}}}', 1020);",
+        )?
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "image", "{\"session\":\"sess-m52\",\"entryId\":\"e-img\",\"index\":0}", caller, 1050i64) is .Some(.Err { problem_code: .Some("not_found"), .. })
+        let .Some(.Ok { result_json: img1, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "image", "{\"session\":\"sess-m52\",\"entryId\":\"e-img\",\"index\":1}", caller, 1051i64) else {
+            assert false; return
+        }
+        assert img1.contains("\"data\":\"QUJDRA==\"")
+
+        // 2. `sessions.breakdown`: full `context_sources_json` (all 10 categories) + live `includeRuntime: false` vs `true`!
+        let launch_src = "{\"observedAt\":1100,\"runtime\":\"claude\",\"supportsBreakdown\":true,\"instructions\":{\"chars\":50,\"mode\":\"appendSystemPrompt\",\"hasProjectStyle\":true},\"rustAcceleration\":{\"chars\":20},\"mcpServers\":[\"yuki\",\"git\"],\"additionalDirectories\":[\"/extra/dir\"],\"disallowedTools\":[\"bash\"],\"restriction\":\"leader\"}"
+        let turn_src = "{\"observedAt\":1150,\"memory\":{\"chars\":30},\"leaderOverview\":{\"chars\":40},\"sharedReports\":{\"chars\":25,\"count\":2},\"briefing\":{\"chars\":60,\"mode\":\"briefing\"},\"attachments\":{\"files\":1,\"images\":1,\"artifacts\":0,\"items\":[{\"name\":\"spec.md\",\"chars\":100}]}}"
+        assert domain_sess_save_context_sources(db, "sess-m52", .Some(launch_src), .Some(turn_src))
+        let script = w3b4_mock_acp_script(tmp.path(), "live_m52", "sleep_live")?
+        w3b4_spawn_live_session(mut rt, script, tmp.path(), "sess-m52", "claude", 1200i64)?
+        let .Some(lidx) = domain_sess_find_live(rt, "sess-m52") else { assert false; return }
+        let _ = rt.sessions[lidx].engine.begin_turn(.Some("turn-m52-bd"), .Some("Inspect"), 1205i64)
+        let _ = rt.sessions[lidx].engine.on_driver_event(DriverEvent {
+            session_id: "sess-m52", native_id: "nat-mock-1", seq: 1u64, received_at_ms: 1210u64,
+            payload: .ContextUsage { used: 18_000u64, size: 200_000u64 },
+        }, 1210i64)
+        let _ = rt.sessions[lidx].engine.on_driver_event(DriverEvent {
+            session_id: "sess-m52", native_id: "nat-mock-1", seq: 2u64, received_at_ms: 1215u64,
+            payload: .TurnEnded { turn_id: "turn-m52-bd", status: "completed", error: .None },
+        }, 1215i64)
+
+        let .Some(.Ok { result_json: bd_no_rt, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown", "{\"session\":\"sess-m52\",\"includeRuntime\":false}", caller, 1220i64,
+        ) else { assert false; return }
+        assert bd_no_rt.contains("\"status\":\"available\"")
+        assert bd_no_rt.contains("\"kind\":\"rust_acceleration\"")
+        assert bd_no_rt.contains("\"kind\":\"disallowed_tools\"")
+        assert bd_no_rt.contains("\"kind\":\"leader_overview\"")
+        assert bd_no_rt.contains("\"kind\":\"shared_reports\"")
+        assert bd_no_rt.contains("\"kind\":\"attachments\"")
+        assert bd_no_rt.contains("Reply style (ADHD)")
+        assert bd_no_rt.contains("\"totalChars\":225")
+
+        let .Some(.Ok { result_json: bd_live, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown", "{\"session\":\"sess-m52\",\"includeRuntime\":true}", caller, 1230i64,
+        ) else { assert false; return }
+        assert bd_live.contains("\"status\":\"live\"") && bd_live.contains("\"contextWindow\":200000")
+
+        // 3. `sessions.nativeActions`: respects live refused `fork` capability!
+        let b1 = std.mem.replace(mut rt.sessions[lidx].backend, .Closed)
+        match move b1 {
+            .Local { client } => {
+                client.machine.capabilities.refused_session_options.insert("fork", "unsupported")
+                api_restore_backend(mut rt.sessions[lidx], .Local { client: move client })
+            },
+            other => api_restore_backend(mut rt.sessions[lidx], move other),
+        }
+        let .Some(.Ok { result_json: na_refused, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeActions", "{\"session\":\"sess-m52\"}", caller, 1240i64,
+        ) else { assert false; return }
+        assert na_refused.contains("\"fork\":false") && na_refused.contains("\"structuredOutput\":true")
+        // Restore fork capability for fork test below.
+        let b2 = std.mem.replace(mut rt.sessions[lidx].backend, .Closed)
+        match move b2 {
+            .Local { client } => {
+                let _ = client.machine.capabilities.refused_session_options.remove("fork")
+                api_restore_backend(mut rt.sessions[lidx], .Local { client: move client })
+            },
+            other => api_restore_backend(mut rt.sessions[lidx], move other),
+        }
+
+        // 4. `sessions.fork`: collects additionalDirectories + consumes `_conv_fork_meta` + enforces same-session guard!
+        let mid = host_db_primary_machine_id(db)?
+        let ds = db.prepare(
+            "INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('d1', ?1, '/repo/main', 1000, 1000), ('d2', ?1, '/repo/extra', 1000, 1000);",
+        )?
+        defer ds.finalize_quiet()
+        ds.bind_text(1, mid)?; let _ = ds.step()?
+        db.exec("INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES ('conv-1', 'd1', 0), ('conv-1', 'd2', 1);")?
+        let .Some(.Ok { result_json: fk_j, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "fork", "{\"session\":\"sess-m52\",\"name\":\"Branch A\"}", caller, 1250i64,
+        ) else { assert false; return }
+        let forked_cid = std.json.Value.parse(fk_j)?.get("conversationId")?.as_str() ?? ""
+        assert !forked_cid.is_empty()
+        // Same-session guard MUST fail when target_session_id == source_session_id!
+        assert domain_sess_consume_fork_meta(db, forked_cid, "sess-m52") is .Err(_)
+        // Valid target session consumes once with `additional_directories == ["/repo/extra"]`, second call returns .None!
+        let .Ok(.Some(fmeta)) = domain_sess_consume_fork_meta(db, forked_cid, "sess-new-child") else { assert false; return }
+        assert fmeta.fork_from == "nat-mock-1"
+        assert fmeta.additional_directories.len() == 1u64 && fmeta.additional_directories[0] == "/repo/extra"
+        assert domain_sess_consume_fork_meta(db, forked_cid, "sess-new-child") is .Ok(.None)
+
+        // 5. `sessions.exportVoyage`: `oar-voyage/3` `{kind}`, `0700` dir & `0600` file, `redactRecord`!
+        let .Some(.Ok { result_json: ev_j, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "exportVoyage", "{\"session\":\"sess-m52\",\"confirmed\":true}", caller, 1260i64,
+        ) else { assert false; return }
+        let vpath = std.json.Value.parse(ev_j)?.get("path")?.as_str() ?? ""
+        assert !vpath.is_empty()
+        let vtext = std.sys.Fs.read_text(vpath)?
+        assert vtext.contains("\"kind\":\"header\"")
+        assert vtext.contains("\"format\":\"oar-voyage/3\"")
+        assert vtext.contains("\"kind\":\"record\"")
+        assert vtext.contains("\"kind\":\"end\"")
+        assert vtext.contains("\"reason\":\"snapshot\"")
+        assert !vtext.contains("sk-live-secret-123")
+        assert !vtext.contains("tok-xyz")
+        assert !vtext.contains("bt-secret")
+        assert !vtext.contains("https://secret.example/cb")
+        assert vtext.contains("[redacted]")
+        // Verify file mode == 0600 (384) and voyages dir mode == 0700 (448)!
+        let fstat = std.sys.Fs.stat(vpath)?
+        assert (fstat.mode & 511u16) == 384u16
+        let dstat = std.sys.Fs.stat(std.path.join(tmp.path(), "voyages"))?
+        assert (dstat.mode & 511u16) == 448u16
+
+        // 6. `sessions.resync`: force-pushes fresh full `snapshot` frame onto subscribed `rt.wire` EVEN WITH UNCHANGED HASHES!
+        rt.wire.register_conn(77u64, caller, [])
+        let init_snap = domain_sessions_project_state(db, rt, "sessions.sess-m52", false, 1300i64)
+        let _ = rt.wire.subscribe(77u64, "sessions.sess-m52", .None, false, init_snap, 1_300_000_000u64)
+        let initial_out = rt.wire.conn_take_outbox(77u64)
+        assert initial_out.len() > 0u64
+        // Normal dirty push with unchanged snapshot emits 0 bytes...
+        let unchanged_snap = domain_sessions_project_state(db, rt, "sessions.sess-m52", false, 1300i64)
+        let _ = rt.wire.on_target_dirty("sessions.sess-m52", unchanged_snap, true, 1_300_000_000u64)
+        assert rt.wire.conn_take_outbox(77u64).len() == 0u64
+        // ...whereas `sessions.resync` MUST force-push a fresh snapshot even though all 13 hashes are unchanged!
+        let .Some(.Ok { .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "resync", "{\"session\":\"sess-m52\"}", caller, 1300i64,
+        ) else { assert false; return }
+        let forced_out = rt.wire.conn_take_outbox(77u64)
+        assert forced_out.len() > 0u64
+        let forced_text = forced_out.into_str_lossy()
+        assert forced_text.contains("\"type\":\"state\"")
+        assert forced_text.contains("\"version\":2")
+        assert forced_text.contains("\"snapshot\":{\"sections\":")
+    }
+}

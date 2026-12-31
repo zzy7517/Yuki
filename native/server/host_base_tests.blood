@@ -1,0 +1,430 @@
+namespace yuki_server
+
+// ============================================================================
+// Unit Tests for Shared Base Helpers:
+//   - `host_util.blood`
+//   - `host_json.blood`
+//   - `host_sql.blood`
+//
+// All filesystem & SQLite tests use isolated temporary directories (`TempDir`)
+// and NEVER touch `~/.yuki`.
+// ============================================================================
+
+// ============================================================================
+// 1. `host_util.blood` Tests
+// ============================================================================
+
+test "host_util bytes, slicing, UTF-8/ASCII, and NUL/byte scanning edge cases" {
+    // host_str_bytes
+    let empty_b = host_str_bytes("")
+    assert empty_b.len() == 0u64
+    let hello_b = host_str_bytes("hello")
+    assert hello_b.len() == 5u64
+    assert hello_b.byte(0) == 'h'
+    assert hello_b.byte(4) == 'o'
+
+    // host_str_slice edge cases: empty, inverted, out-of-bounds, exact, UTF-8
+    assert host_str_slice("", 0, 0) == ""
+    assert host_str_slice("abcdef", 0, 0) == ""
+    assert host_str_slice("abcdef", 4, 2) == ""
+    assert host_str_slice("abcdef", 6, 10) == ""
+    assert host_str_slice("abcdef", 10, 20) == ""
+    assert host_str_slice("abcdef", 0, 6) == "abcdef"
+    assert host_str_slice("abcdef", 2, 5) == "cde"
+    assert host_str_slice("abcdef", 3, 999) == "def"
+    let utf8 = "αβγ-ok"
+    // "α" (2) + "β" (2) + "γ" (2) + "-ok" (3) = 9 bytes
+    assert utf8.len() == 9u64
+    assert host_str_slice(utf8, 0, 6) == "αβγ"
+    assert host_str_slice(utf8, 6, 9) == "-ok"
+    // Mid-codepoint slice does not panic and produces replacement char via lossy decoding
+    let mid = host_str_slice(utf8, 1, 3)
+    assert !mid.is_empty()
+
+    // ASCII case-folding & CI equality
+    assert host_ascii_lower_byte('A') == 'a'
+    assert host_ascii_lower_byte('Z') == 'z'
+    assert host_ascii_lower_byte('a') == 'a'
+    assert host_ascii_lower_byte('@') == '@'
+    assert host_ascii_lower_byte('[') == '['
+    assert host_ascii_lower_byte(0u8) == 0u8
+    assert host_ascii_lower("Hello, WORLD! 123 中文") == "hello, world! 123 中文"
+    assert host_ascii_lower("") == ""
+    assert host_eq_ci("Content-Type", "content-type")
+    assert host_eq_ci("", "")
+    assert !host_eq_ci("abc", "abcd")
+    assert !host_eq_ci("abc", "abd")
+
+    // Prefix / suffix / CI prefix
+    assert host_starts_with("hello", "")
+    assert host_starts_with("hello", "he")
+    assert host_starts_with("hello", "hello")
+    assert !host_starts_with("hello", "hello!")
+    assert !host_starts_with("hello", "HE")
+    assert host_ends_with("file.sql", "")
+    assert host_ends_with("file.sql", ".sql")
+    assert host_ends_with("file.sql", "file.sql")
+    assert !host_ends_with("file.sql", "afile.sql")
+    assert !host_ends_with("file.sql", ".SQL")
+    assert host_starts_with_ci("HTTPS://Example.com", "https://")
+    assert host_starts_with_ci("Bearer tok", "bearer ")
+    assert host_starts_with_ci("abc", "")
+    assert !host_starts_with_ci("ab", "abc")
+    assert !host_starts_with_ci("http://", "https://")
+
+    // NUL bytes & byte search
+    let with_nul_buf = std.bytes.Bytes.with_capacity(5)
+    with_nul_buf.push_str("ab")
+    with_nul_buf.push_byte(0u8)
+    with_nul_buf.push_str("cd")
+    let with_nul = with_nul_buf.into_str_lossy()
+    assert host_str_has_nul(with_nul)
+    assert !host_str_has_nul("abcd")
+    assert !host_str_has_nul("")
+    assert host_str_contains_byte("a;b;c", ';')
+    assert !host_str_contains_byte("abc", ';')
+    assert host_str_find_byte("a;b;c", ';', 0) == .Some(1u64)
+    assert host_str_find_byte("a;b;c", ';', 2) == .Some(3u64)
+    assert host_str_find_byte("a;b;c", ';', 4) == .None
+    assert host_str_find_byte("a;b;c", ';', 99) == .None
+    assert host_str_find_byte(with_nul, 0u8, 0) == .Some(2u64)
+
+    // Path slash trimming
+    assert host_trim_trailing_slash("") == ""
+    assert host_trim_trailing_slash("/") == "/"
+    assert host_trim_trailing_slash("///") == "/"
+    assert host_trim_trailing_slash("/a/b/") == "/a/b"
+    assert host_trim_trailing_slash("/a/b///") == "/a/b"
+    assert host_trim_trailing_slash("rel/path/") == "rel/path"
+
+    // Digits & hex
+    assert host_is_ascii_digit('0')
+    assert host_is_ascii_digit('9')
+    assert !host_is_ascii_digit('/')
+    assert !host_is_ascii_digit(':')
+    assert host_hex_nibble(0u8) == '0'
+    assert host_hex_nibble(9u8) == '9'
+    assert host_hex_nibble(10u8) == 'a'
+    assert host_hex_nibble(15u8) == 'f'
+    assert host_hex_nibble(0xFAu8) == 'a'
+    let raw_hex: Vec<u8> = [0x00u8, 0x0au8, 0x7fu8, 0xffu8]
+    assert host_hex_encode(raw_hex.view_of()) == "000a7fff"
+    let empty_vec: Vec<u8> = []
+    assert host_hex_encode(empty_vec.view_of()) == ""
+
+    // Vec membership
+    let items: Vec<str> = ["alpha", "beta", "gamma"]
+    assert host_vec_contains_str(items, "beta")
+    assert !host_vec_contains_str(items, "delta")
+    let empty_items: Vec<str> = []
+    assert !host_vec_contains_str(empty_items, "")
+}
+
+test "host_util clock, random ID, and FD I/O step classification" {
+    provide { std.sys.Host } {
+        let now = host_now_ms()
+        assert now > 1_600_000_000_000i64
+
+        let id0 = host_random_id("pfx-", 0u64)?
+        assert id0 == "pfx-"
+        let id1 = host_random_id("tok_", 8u64)?
+        let id2 = host_random_id("tok_", 8u64)?
+        assert host_starts_with(id1, "tok_")
+        assert id1.len() == 4u64 + 16u64
+        assert id2.len() == 4u64 + 16u64
+        assert id1 != id2
+        for i in 4u64..id1.len() {
+            let c = id1.byte(i)
+            assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        }
+
+        // Non-blocking error classification
+        let wb = host_fd_step_of_io(std.sys.IoError { kind: .WouldBlock, path: "" })
+        assert wb is .WouldBlock
+        let eintr = host_fd_step_of_io(std.sys.IoError { kind: .Other { code: std.os.EINTR }, path: "" })
+        assert eintr is .WouldBlock
+        let broken = host_fd_step_of_io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+        assert broken is .Err { .. }
+
+        // Negative FD guards
+        host_fd_close(-1)
+        let rbuf = std.bytes.Bytes.new()
+        assert host_fd_read(-1, mut rbuf) is .Err { .. }
+        let wbuf = host_str_bytes("x")
+        assert host_fd_write(-1, wbuf, 0) is .Err { .. }
+
+        // Live non-blocking Unix socketpair: WouldBlock -> write -> read -> WouldBlock -> EOF -> close
+        let (a_sock, b_sock) = std.sys.Unix.pair_nonblocking()?
+        let afd = std.os.into_raw(move a_sock)
+        let bfd = std.os.into_raw(move b_sock)
+
+        let empty_r = std.bytes.Bytes.with_capacity(16)
+        assert host_fd_read(bfd, mut empty_r) is .WouldBlock
+
+        let payload = host_str_bytes("ping-base")
+        match host_fd_write(afd, payload, 0u64) {
+            .Done { n } => assert n == 9u64,
+            _ => assert false,
+        }
+        let recv_buf = std.bytes.Bytes.with_capacity(32)
+        match host_fd_read(bfd, mut recv_buf) {
+            .Done { n } => {
+                assert n == 9u64
+                assert recv_buf.into_str_lossy() == "ping-base"
+            },
+            _ => assert false,
+        }
+        let empty_r2 = std.bytes.Bytes.with_capacity(16)
+        assert host_fd_read(bfd, mut empty_r2) is .WouldBlock
+
+        host_fd_close(afd)
+        let eof_buf = std.bytes.Bytes.with_capacity(16)
+        assert host_fd_read(bfd, mut eof_buf) is .Eof
+        host_fd_close(bfd)
+    }
+}
+
+// ============================================================================
+// 2. `host_json.blood` Tests
+// ============================================================================
+
+test "host_json parse_object, with_doc, with_object, and strict type-checked readers" {
+    // host_json_with_doc
+    let arr_len = host_json_with_doc("[1,2,3]", { doc =>
+        let count: u64 = 0u64
+        let a = doc
+        loop {
+            let .Ok(.Some(_)) = (try a.next_elem()) else { break }
+            count += 1u64
+        }
+        count
+    })
+    assert arr_len == .Some(3u64)
+    assert host_json_with_doc("", { _ => 1i64 }) == .None
+    assert host_json_with_doc("{broken", { _ => 1i64 }) == .None
+
+    // host_json_with_object rejects empty, invalid JSON, arrays, primitives
+    assert host_json_with_object("", { _ => 1i64 }) is .Err(_)
+    assert host_json_with_object("{bad", { _ => 1i64 }) is .Err(_)
+    assert host_json_with_object("[1,2]", { _ => 1i64 }) is .Err(_)
+    assert host_json_with_object("\"str\"", { _ => 1i64 }) is .Err(_)
+    assert host_json_with_object("null", { _ => 1i64 }) is .Err(_)
+
+    // Strict typed readers: valid values, absent keys, explicit nulls, wrong types
+    let raw = "{\"s\":\"hi\",\"s_null\":null,\"s_num\":42,\"b\":true,\"b_false\":false,\"b_str\":\"true\",\"i\":-99,\"i_null\":null,\"i_float\":1.5,\"i_str\":\"7\",\"arr\":[\"a\",\"b\"],\"arr_empty\":[],\"arr_bad\":[\"a\",123],\"arr_null\":null,\"arr_str\":\"nope\"}"
+    let res = host_json_with_object(raw, { doc =>
+        // opt_str_checked
+        assert host_json_opt_str_checked(doc, "s") == .Ok(.Some("hi"))
+        assert host_json_opt_str_checked(doc, "missing") == .Ok(.None)
+        assert host_json_opt_str_checked(doc, "s_null") is .Err(_)
+        assert host_json_opt_str_checked(doc, "s_num") is .Err(_)
+
+        // opt_bool_checked
+        assert host_json_opt_bool_checked(doc, "b") == .Ok(.Some(true))
+        assert host_json_opt_bool_checked(doc, "b_false") == .Ok(.Some(false))
+        assert host_json_opt_bool_checked(doc, "missing") == .Ok(.None)
+        assert host_json_opt_bool_checked(doc, "b_str") is .Err(_)
+        assert host_json_opt_bool_checked(doc, "s_null") is .Err(_)
+        assert host_json_opt_bool_checked(doc, "s_num") is .Err(_)
+
+        // opt_i64_checked
+        assert host_json_opt_i64_checked(doc, "i") == .Ok(.Some(-99i64))
+        assert host_json_opt_i64_checked(doc, "missing") == .Ok(.None)
+        assert host_json_opt_i64_checked(doc, "i_null") is .Err(_)
+        assert host_json_opt_i64_checked(doc, "i_float") is .Err(_)
+        assert host_json_opt_i64_checked(doc, "i_str") is .Err(_)
+        assert host_json_opt_i64_checked(doc, "b") is .Err(_)
+
+        // opt_nullable_str
+        assert host_json_opt_nullable_str(doc, "s") == .Ok(.Some(.Some("hi")))
+        assert host_json_opt_nullable_str(doc, "s_null") == .Ok(.Some(.None))
+        assert host_json_opt_nullable_str(doc, "missing") == .Ok(.None)
+        assert host_json_opt_nullable_str(doc, "s_num") is .Err(_)
+
+        // opt_nullable_i64
+        assert host_json_opt_nullable_i64(doc, "i") == .Ok(.Some(.Some(-99i64)))
+        assert host_json_opt_nullable_i64(doc, "i_null") == .Ok(.Some(.None))
+        assert host_json_opt_nullable_i64(doc, "missing") == .Ok(.None)
+        assert host_json_opt_nullable_i64(doc, "i_str") is .Err(_)
+        assert host_json_opt_nullable_i64(doc, "i_float") is .Err(_)
+
+        // opt_str_array & str_array_or_empty (PM 187: never silently drop bad elements)
+        match host_json_opt_str_array(doc, "arr") {
+            .Ok(.Some(v)) => {
+                assert v.len() == 2u64
+                assert v[0] == "a"
+                assert v[1] == "b"
+            },
+            _ => assert false,
+        }
+        match host_json_opt_str_array(doc, "arr_empty") {
+            .Ok(.Some(v)) => assert v.is_empty(),
+            _ => assert false,
+        }
+        assert host_json_opt_str_array(doc, "missing") is .Ok(.None)
+        match host_json_opt_str_array(doc, "arr_bad") {
+            .Err(msg) => assert host_str_contains_byte(msg, '1'),
+            _ => assert false,
+        }
+        assert host_json_opt_str_array(doc, "arr_null") is .Err(_)
+        assert host_json_opt_str_array(doc, "arr_str") is .Err(_)
+
+        match host_json_str_array_or_empty(doc, "missing") {
+            .Ok(v) => assert v.is_empty(),
+            _ => assert false,
+        }
+        match host_json_str_array_or_empty(doc, "arr") {
+            .Ok(v) => assert v.len() == 2u64,
+            _ => assert false,
+        }
+        assert host_json_str_array_or_empty(doc, "arr_null") is .Err(_)
+        assert host_json_str_array_or_empty(doc, "arr_bad") is .Err(_)
+        true
+    })
+    assert res == .Ok(true)
+
+    // Writer helpers
+    let empty_s: Vec<str> = []
+    assert host_json_encode_str_array(empty_s) == "[]"
+    assert host_json_encode_str_array(["a", "b\"c"]) == "[\"a\",\"b\\\"c\"]"
+
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    host_json_write_str_array(mut w, "tags", ["x", "y"])
+    host_json_write_opt_str(mut w, "name", .Some("yuki"))
+    host_json_write_opt_str(mut w, "alias", .None)
+    host_json_write_opt_i64(mut w, "count", .Some(42i64))
+    host_json_write_opt_i64(mut w, "limit", .None)
+    w.end_object()
+    assert w.finish() == "{\"tags\":[\"x\",\"y\"],\"name\":\"yuki\",\"alias\":null,\"count\":42,\"limit\":null}"
+}
+
+// ============================================================================
+// 3. `host_sql.blood` Tests (Real Temp SQLite DB — Never Touches `~/.yuki`)
+// ============================================================================
+
+test "host_sql bind_opt_*, bind_bool, column_bool*, single-param queries, has_table, and primary_machine" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sqlbase")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "base.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+
+        db.exec(
+            "CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                label TEXT,
+                qty INTEGER,
+                active INTEGER NOT NULL,
+                pinned INTEGER
+             );
+             CREATE TABLE machine (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );",
+        )?
+
+        // bind_opt_text / bind_opt_i64 / bind_bool / bind_opt_bool
+        {
+            let ins = db.prepare(
+                "INSERT INTO items (id, label, qty, active, pinned) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins.finalize_quiet()
+
+            // Row 1: all Some / true
+            ins.bind_text(1, "r1")?
+            ins.bind_opt_text(2, .Some("alpha"))?
+            ins.bind_opt_i64(3, .Some(123i64))?
+            ins.bind_bool(4, true)?
+            ins.bind_opt_bool(5, .Some(true))?
+            let _ = ins.step()?
+
+            // Row 2: None / false / Some(false)
+            ins.reset()?
+            ins.bind_text(1, "r2")?
+            ins.bind_opt_text(2, .None)?
+            ins.bind_opt_i64(3, .None)?
+            ins.bind_bool(4, false)?
+            ins.bind_opt_bool(5, .Some(false))?
+            let _ = ins.step()?
+
+            // Row 3: pinned = None (NULL)
+            ins.reset()?
+            ins.bind_text(1, "r3")?
+            ins.bind_opt_text(2, .Some("gamma"))?
+            ins.bind_opt_i64(3, .Some(0i64))?
+            ins.bind_bool(4, true)?
+            ins.bind_opt_bool(5, .None)?
+            let _ = ins.step()?
+        }
+
+        // Verify column_bool and column_bool_opt
+        {
+            let q = db.prepare("SELECT id, label, qty, active, pinned FROM items ORDER BY id ASC;")?
+            defer q.finalize_quiet()
+
+            assert q.step()? is .Row
+            assert q.column_text(0)? == "r1"
+            assert q.column_text_opt(1)? == .Some("alpha")
+            assert q.column_i64_opt(2)? == .Some(123i64)
+            assert q.column_bool(3)
+            assert q.column_bool_opt(4)? == .Some(true)
+
+            assert q.step()? is .Row
+            assert q.column_text(0)? == "r2"
+            assert q.column_text_opt(1)? == .None
+            assert q.column_i64_opt(2)? == .None
+            assert !q.column_bool(3)
+            assert q.column_bool_opt(4)? == .Some(false)
+
+            assert q.step()? is .Row
+            assert q.column_text(0)? == "r3"
+            assert q.column_text_opt(1)? == .Some("gamma")
+            assert q.column_i64_opt(2)? == .Some(0i64)
+            assert q.column_bool(3)
+            assert q.column_bool_opt(4)? == .None
+
+            assert q.step()? is .Done
+        }
+
+        // Single-parameter query/exists/exec helpers
+        assert host_sql_query_opt_text_1(db, "SELECT label FROM items WHERE id = ?1;", "r1")? == .Some("alpha")
+        assert host_sql_query_opt_text_1(db, "SELECT label FROM items WHERE id = ?1;", "r2")? == .None
+        assert host_sql_query_opt_text_1(db, "SELECT label FROM items WHERE id = ?1;", "missing")? == .None
+
+        assert host_sql_query_opt_i64_1(db, "SELECT qty FROM items WHERE id = ?1;", "r1")? == .Some(123i64)
+        assert host_sql_query_opt_i64_1(db, "SELECT qty FROM items WHERE id = ?1;", "r2")? == .None
+        assert host_sql_query_opt_i64_1(db, "SELECT qty FROM items WHERE id = ?1;", "missing")? == .None
+
+        assert host_sql_exists_1(db, "SELECT 1 FROM items WHERE id = ?1;", "r1")?
+        assert !host_sql_exists_1(db, "SELECT 1 FROM items WHERE id = ?1;", "nope")?
+
+        host_sql_exec_1_text(db, "DELETE FROM items WHERE id = ?1;", "r2")?
+        assert !host_sql_exists_1(db, "SELECT 1 FROM items WHERE id = ?1;", "r2")?
+
+        // host_sql_has_table
+        assert host_sql_has_table(db, "items")
+        assert host_sql_has_table(db, "machine")
+        assert !host_sql_has_table(db, "nonexistent_table_xyz")
+
+        // host_sql_primary_machine_id & host_sql_is_primary_machine:
+        // 1) Empty machine table -> fallback "primary"
+        assert host_sql_primary_machine_id(db)? == "primary"
+        assert host_sql_is_primary_machine(db, "primary")?
+        assert !host_sql_is_primary_machine(db, "")?
+        assert !host_sql_is_primary_machine(db, "ssh-1")?
+
+        // 2) Node-upgraded UUID primary + SSH machine
+        db.exec(
+            "INSERT INTO machine (id, kind, created_at) VALUES ('mach-uuid-001', 'primary', 100);
+             INSERT INTO machine (id, kind, created_at) VALUES ('mach-ssh-002', 'ssh', 200);",
+        )?
+        assert host_sql_primary_machine_id(db)? == "mach-uuid-001"
+        assert host_sql_is_primary_machine(db, "mach-uuid-001")?
+        assert host_sql_is_primary_machine(db, "primary")?
+        assert !host_sql_is_primary_machine(db, "mach-ssh-002")?
+        assert !host_sql_is_primary_machine(db, "unknown-id")?
+    }
+}

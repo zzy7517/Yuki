@@ -43,7 +43,7 @@ export interface Built {
       license: string;
       notice?: string;
     }[];
-    oar: string;
+    version: string;
   };
 }
 
@@ -231,9 +231,17 @@ export async function startDaemon(
       return false;
     }
   };
+  const isListening = (): boolean => {
+    if (child.pid === undefined) {
+      return false;
+    }
+    return daemon.log().includes(`[daemon] listening {"pid":${child.pid},`);
+  };
   const ready = (): boolean =>
     existsSync(paths.socket) &&
-    (options.waitForTakeover === false ? existsSync(paths.pidFile) : ownsPid());
+    (options.waitForTakeover === false
+      ? existsSync(paths.pidFile)
+      : ownsPid() && isListening());
   const end = Date.now() + 10_000;
   while (!ready()) {
     if (child.exitCode !== null) {

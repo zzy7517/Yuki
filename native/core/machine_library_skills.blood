@@ -1,0 +1,1490 @@
+namespace yuki
+
+// Pure cross-platform Skills machine-library rules (L2):
+// - `SKILL.md` YAML-subset frontmatter parser (multiline, folded/literal blocks, escapes, unreadable)
+// - Folder name sanitization (surrogate-aware), Unicode fallback, invalid name rejection
+// - Native skill realpath dedup, shared-dir recognition & sync planning (distinct from MCP ownership!)
+// - User & project placement planning (single placement per runtime, shared-dir skip, cross-machine skip)
+// - Git `info/exclude` pattern escaping & managed block editing (never touching `.gitignore`)
+// - Standing classification, copy-marker/staging placement & ownership-verified retract (postmortem 103)
+// - Preview relative path & intermediate symlink checks (postmortem 086)
+// - Git update eligibility & conflict decisions
+//
+// Zero host imports and zero mutable global state; unknown codes or undersized buffers fail closed.
+
+priv const ML_SKILL_ERR: u32 = 4294967295
+priv const ML_SKILL_NONE: u32 = 4294967295
+
+// Standing codes:
+// 0=absent, 1=linked, 2=copied, 3=conflict(link), 4=conflict(file), 5=conflict(folder),
+// 6=error(lstat), 7=error(readlink), 8=error(marker)
+priv const STAND_ABSENT: u32 = 0
+priv const STAND_LINKED: u32 = 1
+priv const STAND_COPIED: u32 = 2
+priv const STAND_CONFLICT_LINK: u32 = 3
+priv const STAND_CONFLICT_FILE: u32 = 4
+priv const STAND_CONFLICT_FOLDER: u32 = 5
+priv const STAND_ERR_LSTAT: u32 = 6
+priv const STAND_ERR_READLINK: u32 = 7
+priv const STAND_ERR_MARKER: u32 = 8
+
+priv fn ml_skill_trim_start(s: [u16], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && whitespace(s[i]) { i += 1 }
+    i
+}
+
+priv fn ml_skill_trim_end(s: [u16], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && whitespace(s[e - 1]) { e -= 1 }
+    e
+}
+
+priv fn ml_skill_is_ascii_ident(c: u16) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) || c == 95 || c == 45
+}
+
+priv fn ml_skill_is_ascii_alnum(c: u16) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+priv fn ml_skill_hex_val(c: u16) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
+    -1
+}
+
+priv fn ml_skill_eq_word(s: [u16], start: u64, end: u64, word: [u8]) -> bool {
+    if end - start != word.len() { return false }
+    let i: u64 = 0
+    while i < word.len() {
+        if s[start + i] != word[i].to_u16() { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ml_skill_push_cp(mut dst: Vec<u16>, cp: u32) -> bool {
+    if cp > 0x10FFFF { return false }
+    if cp <= 0xFFFF {
+        dst.push(cp.to_u16())
+    } else {
+        let adj = cp - 0x10000
+        let hi = (0xD800 + (adj >> 10)).to_u16()
+        let lo = (0xDC00 + (adj & 0x3FF)).to_u16()
+        dst.push(hi)
+        dst.push(lo)
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// 1. `SKILL.md` frontmatter parser
+// -----------------------------------------------------------------------------
+
+priv fn ml_skill_is_fence_close(s: [u16], ls: u64, le: u64) -> bool {
+    if le - ls < 3 { return false }
+    if s[ls] != 45 || s[ls + 1] != 45 || s[ls + 2] != 45 { return false }
+    let i = ls + 3
+    while i < le {
+        if s[i] != 32 && s[i] != 9 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ml_skill_parse_plain(s: [u16], start: u64, end: u64, mut out: Vec<u16>) -> bool {
+    // Strip inline `[ \t]#` comment.
+    let limit = end
+    let i = start
+    while i + 1 < end {
+        if (s[i] == 32 || s[i] == 9) && s[i + 1] == 35 {
+            limit = i
+            break
+        }
+        i += 1
+    }
+    let e = ml_skill_trim_end(s, start, limit)
+    // Reject `: ` inside value or trailing `:`.
+    if e > start && s[e - 1] == 58 { return false }
+    i = start
+    while i + 1 < e {
+        if s[i] == 58 && s[i + 1] == 32 { return false }
+        i += 1
+    }
+    i = start
+    while i < e {
+        out.push(s[i])
+        i += 1
+    }
+    true
+}
+
+priv fn ml_skill_parse_single_quoted(s: [u16], start: u64, end: u64, mut out: Vec<u16>) -> bool {
+    if start >= end || s[start] != 39 { return false }
+    let i = start + 1
+    let closed = false
+    while i < end {
+        if s[i] == 39 {
+            if i + 1 < end && s[i + 1] == 39 {
+                out.push(39)
+                i += 2
+            } else {
+                closed = true
+                i += 1
+                break
+            }
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    if !closed { return false }
+    while i < end && (s[i] == 32 || s[i] == 9) { i += 1 }
+    i == end || s[i] == 35
+}
+
+priv fn ml_skill_parse_double_quoted(s: [u16], start: u64, end: u64, mut out: Vec<u16>) -> bool {
+    if start >= end || s[start] != 34 { return false }
+    let i = start + 1
+    let closed = false
+    while i < end {
+        let ch = s[i]
+        if ch == 34 {
+            closed = true
+            i += 1
+            break
+        }
+        if ch != 92 {
+            out.push(ch)
+            i += 1
+            continue
+        }
+        if i + 1 >= end { return false }
+        let nx = s[i + 1]
+        if nx == 110 { out.push(10); i += 2 }
+        else if nx == 116 { out.push(9); i += 2 }
+        else if nx == 114 { out.push(13); i += 2 }
+        else if nx == 48 { out.push(0); i += 2 }
+        else if nx == 98 { out.push(8); i += 2 }
+        else if nx == 118 { out.push(11); i += 2 }
+        else if nx == 102 { out.push(12); i += 2 }
+        else if nx == 97 { out.push(7); i += 2 }
+        else if nx == 101 { out.push(27); i += 2 }
+        else if nx == 32 { out.push(32); i += 2 }
+        else if nx == 47 { out.push(47); i += 2 }
+        else if nx == 92 { out.push(92); i += 2 }
+        else if nx == 34 { out.push(34); i += 2 }
+        else if nx == 78 { out.push(0x0085); i += 2 }
+        else if nx == 95 { out.push(0x00A0); i += 2 }
+        else if nx == 76 { out.push(0x2028); i += 2 }
+        else if nx == 80 { out.push(0x2029); i += 2 }
+        else if nx == 120 || nx == 117 || nx == 85 {
+            let width: u64 = if nx == 120 { 2 } else if nx == 117 { 4 } else { 8 }
+            if i + 2 + width > end { return false }
+            let cp: u32 = 0
+            let k: u64 = 0
+            while k < width {
+                let d = ml_skill_hex_val(s[i + 2 + k])
+                if d < 0 { return false }
+                cp = (cp << 4) | d.to_u32()
+                k += 1
+            }
+            if !ml_skill_push_cp(mut out, cp) { return false }
+            i += 2 + width
+        } else {
+            return false
+        }
+    }
+    if !closed { return false }
+    while i < end && (s[i] == 32 || s[i] == 9) { i += 1 }
+    i == end || s[i] == 35
+}
+
+priv fn ml_skill_valid_block_header(s: [u16], start: u64, end: u64) -> bool {
+    // Matches `/^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#.*)?$/`
+    let i = start + 1
+    if i < end {
+        let c = s[i]
+        if c == 43 || c == 45 {
+            i += 1
+            if i < end && s[i] >= 49 && s[i] <= 57 { i += 1 }
+        } else if c >= 49 && c <= 57 {
+            i += 1
+            if i < end && (s[i] == 43 || s[i] == 45) { i += 1 }
+        }
+    }
+    while i < end && (s[i] == 32 || s[i] == 9) { i += 1 }
+    i == end || s[i] == 35
+}
+
+priv fn ml_skill_is_disallowed_plain_start(c: u16) -> bool {
+    c == 123 || c == 91 || c == 42 || c == 38 || c == 33 ||
+    c == 124 || c == 37 || c == 64 || c == 96
+}
+
+// Parse `SKILL.md` frontmatter.
+// Writes trimmed decoded `name` and `description` into `out_buf` and writes 8 words into `meta`:
+//   [0] status: 0=nothing (no block), 1=ok, 2=unreadable
+//   [1] has_name (0/1), [2] name_start, [3] name_len
+//   [4] has_desc (0/1), [5] desc_start, [6] desc_len
+//   [7] name_has_non_ascii (0/1)
+@export("yuki_skill_frontmatter")
+pub fn skill_frontmatter(src: [u16], mut out_buf: [u16], mut meta: [u32]) -> u32 {
+    if meta.len() < 8 { return ML_SKILL_ERR }
+    let m: u64 = 0
+    while m < 8 { meta[m] = 0; m += 1 }
+
+    // Strip leading BOM if present and segment lines on `\r?\n`.
+    let len = src.len()
+    let start_off: u64 = if len > 0 && src[0] == 0xFEFF { 1 } else { 0 }
+    let line_s: Vec<u32> = []
+    let line_e: Vec<u32> = []
+    let ls = start_off
+    let i = start_off
+    while true {
+        let is_end = i >= len
+        let is_lf = !is_end && src[i] == 10
+        let is_crlf = !is_end && src[i] == 13 && i + 1 < len && src[i + 1] == 10
+        if is_end || is_lf || is_crlf {
+            line_s.push(ls.to_u32())
+            line_e.push(i.to_u32())
+            if is_end { break }
+            i += if is_crlf { 2 } else { 1 }
+            ls = i
+        } else {
+            i += 1
+        }
+    }
+
+    if line_s.len() == 0 {
+        meta[0] = 0
+        return 1
+    }
+    let l0s = line_s[0].to_u64()
+    let l0e = ml_skill_trim_end(src, l0s, line_e[0].to_u64())
+    if !ml_skill_eq_word(src, l0s, l0e, b"---") {
+        meta[0] = 0
+        return 1
+    }
+
+    let has_name: u32 = 0
+    let name_vec: Vec<u16> = []
+    let has_desc: u32 = 0
+    let desc_vec: Vec<u16> = []
+
+    let at: u64 = 1
+    let nlines = line_s.len()
+    while at < nlines {
+        let cs = line_s[at].to_u64()
+        let ce = line_e[at].to_u64()
+        if ml_skill_is_fence_close(src, cs, ce) {
+            // Emit name and description into out_buf.
+            let pos: u64 = 0
+            if has_name != 0 {
+                let ns = ml_skill_trim_start(name_vec.slice(0, name_vec.len()), 0, name_vec.len())
+                let ne = ml_skill_trim_end(name_vec.slice(0, name_vec.len()), ns, name_vec.len())
+                let nlen = ne - ns
+                if pos + nlen > out_buf.len() { return ML_SKILL_ERR }
+                let k: u64 = 0
+                let non_ascii: u32 = 0
+                while k < nlen {
+                    let ch = name_vec[ns + k]
+                    if ch >= 128 { non_ascii = 1 }
+                    out_buf[pos + k] = ch
+                    k += 1
+                }
+                meta[1] = 1
+                meta[2] = pos.to_u32()
+                meta[3] = nlen.to_u32()
+                meta[7] = non_ascii
+                pos += nlen
+            }
+            if has_desc != 0 {
+                let ds = ml_skill_trim_start(desc_vec.slice(0, desc_vec.len()), 0, desc_vec.len())
+                let de = ml_skill_trim_end(desc_vec.slice(0, desc_vec.len()), ds, desc_vec.len())
+                let dlen = de - ds
+                if pos + dlen > out_buf.len() { return ML_SKILL_ERR }
+                let k: u64 = 0
+                while k < dlen {
+                    out_buf[pos + k] = desc_vec[ds + k]
+                    k += 1
+                }
+                meta[4] = 1
+                meta[5] = pos.to_u32()
+                meta[6] = dlen.to_u32()
+            }
+            meta[0] = 1
+            return 1
+        }
+
+        let ts = ml_skill_trim_start(src, cs, ce)
+        if ts == ce || src[ts] == 35 {
+            at += 1
+            continue
+        }
+
+        // Key must start at margin with non-whitespace, non-`#`.
+        if whitespace(src[cs]) || src[cs] == 35 {
+            meta[0] = 2
+            return 1
+        }
+        let colon = cs
+        while colon < ce && src[colon] != 58 { colon += 1 }
+        if colon >= ce || colon == cs {
+            meta[0] = 2
+            return 1
+        }
+        // Key is `src[cs..key_end]` where trailing ASCII spaces before `:` are excluded.
+        let key_end = colon
+        while key_end > cs && src[key_end - 1] == 32 { key_end -= 1 }
+        if key_end == cs {
+            meta[0] = 2
+            return 1
+        }
+        // After `:`, either EOL or one or more ASCII spaces (`' '`, NOT tab!).
+        let rest_s = colon + 1
+        if rest_s < ce {
+            if src[rest_s] != 32 {
+                meta[0] = 2
+                return 1
+            }
+            // Match the inline scalar grammar: JS dot excludes Unicode line separators.
+            for j in rest_s..ce {
+                if src[j] == 0x2028 || src[j] == 0x2029 {
+                    meta[0] = 2
+                    return 1
+                }
+            }
+            while rest_s < ce && src[rest_s] == 32 { rest_s += 1 }
+        }
+        at += 1
+
+        let val_s = ml_skill_trim_start(src, rest_s, ce)
+        let val_e = ml_skill_trim_end(src, val_s, ce)
+        let val_vec: Vec<u16> = []
+
+        if val_s == val_e || src[val_s] == 35 {
+            // Skip nested block (blank or space/tab indented lines).
+            while at < nlines {
+                let ns = line_s[at].to_u64()
+                let ne = line_e[at].to_u64()
+                let nts = ml_skill_trim_start(src, ns, ne)
+                if nts < ne && src[ns] != 32 && src[ns] != 9 { break }
+                at += 1
+            }
+        } else {
+            let first = src[val_s]
+            if first == 124 || first == 62 {
+                if !ml_skill_valid_block_header(src, val_s, val_e) {
+                    meta[0] = 2
+                    return 1
+                }
+                let blk_s: Vec<u32> = []
+                let blk_e: Vec<u32> = []
+                while at < nlines {
+                    let ns = line_s[at].to_u64()
+                    let ne = line_e[at].to_u64()
+                    let nts = ml_skill_trim_start(src, ns, ne)
+                    if nts == ne {
+                        blk_s.push(ns.to_u32())
+                        blk_e.push(ns.to_u32())
+                        at += 1
+                        continue
+                    }
+                    if src[ns] != 32 && src[ns] != 9 { break }
+                    blk_s.push(ns.to_u32())
+                    blk_e.push(ne.to_u32())
+                    at += 1
+                }
+                // Determine indentation from first non-empty block line.
+                let indent: u64 = 0
+                let b: u64 = 0
+                while b < blk_s.len() {
+                    if blk_s[b] < blk_e[b] {
+                        let p = blk_s[b].to_u64()
+                        let pe = blk_e[b].to_u64()
+                        while p < pe && (src[p] == 32 || src[p] == 9) { p += 1 }
+                        indent = p - blk_s[b].to_u64()
+                        break
+                    }
+                    b += 1
+                }
+                // Validate no leading tab and strip common indent.
+                let kept_s: Vec<u32> = []
+                let kept_e: Vec<u32> = []
+                b = 0
+                while b < blk_s.len() {
+                    let bs = blk_s[b].to_u64()
+                    let be = blk_e[b].to_u64()
+                    if bs < be && src[bs] == 9 {
+                        meta[0] = 2
+                        return 1
+                    }
+                    let p = bs
+                    while p < be && (src[p] == 32 || src[p] == 9) { p += 1 }
+                    let lead = p - bs
+                    let cut = if indent < lead { indent } else { lead }
+                    kept_s.push((bs + cut).to_u32())
+                    kept_e.push(be.to_u32())
+                    b += 1
+                }
+                // Assemble literal (`|`) or folded (`>`).
+                b = 0
+                while b < kept_s.len() {
+                    let ks = kept_s[b].to_u64()
+                    let ke = kept_e[b].to_u64()
+                    if first == 124 {
+                        if b > 0 { val_vec.push(10) }
+                        let k = ks
+                        while k < ke { val_vec.push(src[k]); k += 1 }
+                    } else {
+                        if b == 0 {
+                            let k = ks
+                            while k < ke { val_vec.push(src[k]); k += 1 }
+                        } else if ks == ke {
+                            val_vec.push(10)
+                        } else {
+                            let ps = kept_s[b - 1].to_u64()
+                            let pe = kept_e[b - 1].to_u64()
+                            if ps < pe {
+                                let sep_nl = src[ks] == 32 || src[ps] == 32
+                                val_vec.push(if sep_nl { 10 } else { 32 })
+                            }
+                            let k = ks
+                            while k < ke { val_vec.push(src[k]); k += 1 }
+                        }
+                    }
+                    b += 1
+                }
+            } else if first == 39 {
+                if !ml_skill_parse_single_quoted(src, val_s, val_e, mut val_vec) {
+                    meta[0] = 2
+                    return 1
+                }
+            } else if first == 34 {
+                if !ml_skill_parse_double_quoted(src, val_s, val_e, mut val_vec) {
+                    meta[0] = 2
+                    return 1
+                }
+            } else if ml_skill_is_disallowed_plain_start(first) {
+                meta[0] = 2
+                return 1
+            } else {
+                if !ml_skill_parse_plain(src, val_s, val_e, mut val_vec) {
+                    meta[0] = 2
+                    return 1
+                }
+                while at < nlines {
+                    let ns = line_s[at].to_u64()
+                    let ne = line_e[at].to_u64()
+                    let nts = ml_skill_trim_start(src, ns, ne)
+                    if nts == ne || (src[ns] != 32 && src[ns] != 9) { break }
+                    let nte = ml_skill_trim_end(src, nts, ne)
+                    val_vec.push(32)
+                    if !ml_skill_parse_plain(src, nts, nte, mut val_vec) {
+                        meta[0] = 2
+                        return 1
+                    }
+                    at += 1
+                }
+            }
+        }
+
+        if ml_skill_eq_word(src, cs, key_end, b"name") {
+            has_name = 1
+            name_vec = val_vec
+        } else if ml_skill_eq_word(src, cs, key_end, b"description") {
+            has_desc = 1
+            desc_vec = val_vec
+        }
+    }
+
+    // Reached EOF without closing `---`.
+    meta[0] = 2
+    1
+}
+
+// -----------------------------------------------------------------------------
+// 2. Folder name sanitization & Unicode fallback identity rules
+// -----------------------------------------------------------------------------
+
+// Match JS `name.replaceAll(/[^A-Za-z0-9_-]/gu, "-")`: a UTF-16 surrogate pair
+// represents ONE Unicode code point and maps to ONE `-`.
+@export("yuki_skill_folder_name")
+pub fn skill_folder_name(src: [u16], mut dst: [u16]) -> u32 {
+    let n = src.len()
+    if dst.len() < n { return ML_SKILL_ERR }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = src[i]
+        if ml_skill_is_ascii_ident(c) {
+            dst[out] = c
+            out += 1
+            i += 1
+        } else {
+            dst[out] = 45
+            out += 1
+            if c >= 0xD800 && c <= 0xDBFF && i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+    }
+    out.to_u32()
+}
+
+// Built-in Unicode Letter/Number classifier for standalone Blood usage.
+priv fn ml_skill_is_non_ascii_ln(cp: u32) -> bool {
+    if cp < 128 { return false }
+    // Latin-1 Supplement letters & superscripts/fractions
+    if cp == 0xAA || cp == 0xB2 || cp == 0xB3 || cp == 0xB5 || cp == 0xB9 || cp == 0xBA ||
+       (cp >= 0xBC && cp <= 0xBE) ||
+       (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFF) {
+        return true
+    }
+    // Latin Extended, IPA, Greek, Cyrillic, Armenian, Hebrew, Arabic, Indic, Thai, Georgian, Hangul
+    if (cp >= 0x0100 && cp <= 0x02AF) || (cp >= 0x0370 && cp <= 0x052F) ||
+       (cp >= 0x0531 && cp <= 0x0587) || (cp >= 0x05D0 && cp <= 0x06FF) ||
+       (cp >= 0x0900 && cp <= 0x109F) || (cp >= 0x10A0 && cp <= 0x13FF) ||
+       (cp >= 0x1E00 && cp <= 0x1FFF) {
+        return true
+    }
+    // Kana, CJK Unified/Compat, Hangul Syllables, Fullwidth letters/digits, CJK Ext B-F
+    if (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30A1 && cp <= 0x30FA) ||
+       (cp >= 0x3130 && cp <= 0x318F) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+       (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF) ||
+       (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF10 && cp <= 0xFF19) ||
+       (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A) ||
+       (cp >= 0x20000 && cp <= 0x2FA1F) {
+        return true
+    }
+    false
+}
+
+priv fn ml_skill_loses_ln(s: [u16], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let c = s[i]
+        if c < 128 {
+            i += 1
+            continue
+        }
+        let cp: u32 = if c >= 0xD800 && c <= 0xDBFF && i + 1 < end &&
+                         s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF {
+            let hi = (c - 0xD800).to_u32()
+            let lo = (s[i + 1] - 0xDC00).to_u32()
+            i += 2
+            0x10000 + ((hi << 10) | lo)
+        } else {
+            i += 1
+            c.to_u32()
+        }
+        if ml_skill_is_non_ascii_ln(cp) { return true }
+    }
+    false
+}
+
+priv fn ml_skill_keeps_something(s: [u16], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let c = s[i]
+        if ml_skill_is_ascii_alnum(c) || c == 95 { return true }
+        i += 1
+    }
+    false
+}
+
+// Resolve final folder name from `(asked, folder, readable, has_asked, non_ascii_ln_override)`.
+// `non_ascii_ln_override`: 0=use Blood Unicode table, 1=force loses_ln=true, 2=force loses_ln=false.
+// Returns output length in `out_name`, or `ML_SKILL_ERR` if final name is `""`, `"."`, or `".."`.
+@export("yuki_skill_identity")
+pub fn skill_identity(
+    asked: [u16],
+    folder: [u16],
+    readable: u32,
+    has_asked: u32,
+    non_ascii_ln_override: u32,
+    mut out_name: [u16],
+) -> u32 {
+    let use_asked = false
+    let a_s = ml_skill_trim_start(asked, 0, asked.len())
+    let a_e = ml_skill_trim_end(asked, a_s, asked.len())
+    if readable != 0 && has_asked != 0 && a_s < a_e {
+        let loses = if non_ascii_ln_override == 1 {
+            true
+        } else if non_ascii_ln_override == 2 {
+            false
+        } else {
+            ml_skill_loses_ln(asked, a_s, a_e)
+        }
+        if !loses && ml_skill_keeps_something(asked, a_s, a_e) {
+            use_asked = true
+        }
+    }
+
+    let n = if use_asked {
+        skill_folder_name(asked[a_s..a_e], mut out_name)
+    } else {
+        skill_folder_name(folder, mut out_name)
+    }
+    if n == ML_SKILL_ERR || n == 0 { return ML_SKILL_ERR }
+    if n == 1 && out_name[0] == 46 { return ML_SKILL_ERR }
+    if n == 2 && out_name[0] == 46 && out_name[1] == 46 { return ML_SKILL_ERR }
+    n
+}
+
+// -----------------------------------------------------------------------------
+// 3. Standing classification, folder identity, copy-marker & retract rules (PM 103)
+// -----------------------------------------------------------------------------
+
+priv fn ml_skill_strip_win_prefix(s: [u16]) -> u64 {
+    if s.len() >= 4 && s[0] == 92 && s[1] == 92 && s[2] == 63 && s[3] == 92 { 4 } else { 0 }
+}
+
+priv fn ml_skill_lower_ascii(c: u16) -> u16 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+@export("yuki_skill_same_folder")
+pub fn skill_same_folder(left: [u16], right: [u16], is_windows: u32) -> u32 {
+    let ls = ml_skill_strip_win_prefix(left)
+    let rs = ml_skill_strip_win_prefix(right)
+    let ll = left.len() - ls
+    let rl = right.len() - rs
+    if ll != rl { return 0 }
+    let i: u64 = 0
+    while i < ll {
+        let a = if is_windows != 0 { ml_skill_lower_ascii(left[ls + i]) } else { left[ls + i] }
+        let b = if is_windows != 0 { ml_skill_lower_ascii(right[rs + i]) } else { right[rs + i] }
+        if a != b { return 0 }
+        i += 1
+    }
+    1
+}
+
+// Classify standing at target path from host lstat/readlink/marker facts.
+// `lstat_kind`: 0=enoent, 1=lstat_err, 2=symlink, 3=dir, 4=other_file.
+// `marker_state`: 0=unchecked, 1=enoent, 2=io_err, 3=json_ok, 4=json_invalid.
+@export("yuki_skill_standing")
+pub fn skill_standing(
+    lstat_kind: u32,
+    link_read_ok: u32,
+    link_matches_lib: u32,
+    marker_state: u32,
+    marker_id_matches: u32,
+) -> u32 {
+    if lstat_kind == 0 { return STAND_ABSENT }
+    if lstat_kind == 1 { return STAND_ERR_LSTAT }
+    if lstat_kind == 2 {
+        if link_read_ok == 0 { return STAND_ERR_READLINK }
+        return if link_matches_lib != 0 { STAND_LINKED } else { STAND_CONFLICT_LINK }
+    }
+    if lstat_kind == 4 { return STAND_CONFLICT_FILE }
+    if lstat_kind != 3 { return STAND_ERR_LSTAT }
+    if marker_state == 1 { return STAND_CONFLICT_FOLDER }
+    if marker_state == 2 { return STAND_ERR_MARKER }
+    if marker_state == 3 && marker_id_matches != 0 { return STAND_COPIED }
+    STAND_CONFLICT_FOLDER
+}
+
+// Map `(standing, kept)` to `placementView` projection:
+// Bits 0..3: view_state (0=linked, 1=copied, 2=conflict, 3=kept, 4=error)
+// Bits 4..7: view_conflict (0=none, 1=link, 2=file, 3=folder)
+// Bits 8..9: detail_kind (0=null, 1=standing_error_detail, 2=nothing_there)
+@export("yuki_skill_placement_view")
+pub fn skill_placement_view(standing: u32, kept: u32) -> u32 {
+    if standing == STAND_LINKED { return 0 }
+    if standing == STAND_COPIED { return 1 }
+    if standing == STAND_ABSENT { return 4 | (2 << 8) }
+    if standing == STAND_CONFLICT_LINK || standing == STAND_CONFLICT_FILE || standing == STAND_CONFLICT_FOLDER {
+        if kept != 0 { return 3 }
+        let c: u32 = if standing == STAND_CONFLICT_LINK { 1 }
+                     else if standing == STAND_CONFLICT_FILE { 2 }
+                     else { 3 }
+        return 2 | (c << 4)
+    }
+    // Any error or unknown code fails closed to error with standing detail.
+    4 | (1 << 8)
+}
+
+// Placement state machine (`place.ts`, postmortem 103).
+// `phase`: 0=preflight, 1=after_backup, 2=after_symlink_error, 3=pre_publish_or_rename_error.
+// `err_kind` (phase 2): 1=EEXIST, 2=EPERM, 3=other.
+// Returns action:
+//   0=return_standing, 1=error_lib_gone, 2=error_within_gone, 3=error_backup_required,
+//   4=backup_and_recheck, 5=proceed_link, 6=recheck_standing, 7=retry_junction,
+//   8=stage_copy, 9=publish_rename.
+@export("yuki_skill_place_step")
+pub fn skill_place_step(
+    phase: u32,
+    standing: u32,
+    rewrite: u32,
+    lib_ok: u32,
+    has_within: u32,
+    within_ok: u32,
+    has_aside: u32,
+    is_windows: u32,
+    err_kind: u32,
+) -> u32 {
+    if phase == 0 {
+        let replacing = standing == STAND_COPIED && rewrite != 0
+        if !replacing && standing != STAND_ABSENT { return 0 }
+        if lib_ok == 0 { return 1 }
+        if has_within != 0 && within_ok == 0 { return 2 }
+        if replacing {
+            return if has_aside == 0 { 3 } else { 4 }
+        }
+        return 5
+    }
+    if phase == 1 {
+        return if standing == STAND_ABSENT { 5 } else { 0 }
+    }
+    if phase == 2 {
+        if err_kind == 1 { return 6 }
+        if is_windows != 0 && err_kind == 2 { return 7 }
+        return 8
+    }
+    if phase == 3 {
+        return if standing == STAND_ABSENT { 9 } else { 0 }
+    }
+    0
+}
+
+// Ownership-verified retract action (`takeAway`):
+// 0=noop (absent/conflict/error - never touch user files or swapped links), 1=unlink, 2=backup_copy.
+@export("yuki_skill_retract_action")
+pub fn skill_retract_action(standing: u32) -> u32 {
+    if standing == STAND_LINKED { return 1 }
+    if standing == STAND_COPIED { return 2 }
+    0
+}
+
+// -----------------------------------------------------------------------------
+// 4. Native skill realpath dedup, source recognition & sync planning
+// -----------------------------------------------------------------------------
+
+// `entries` (8 u32 words per scanned disk entry):
+//   [0]=where_id, [1]=is_agents_shared, [2]=target_path_id, [3]=real_path_id,
+//   [4]=is_within_shared, [5]=skip_applied_ours, [6]=skip_catalog_taken,
+//   [7]=skip_library_or_catalog_copy
+// `roots` (2 u32 words per root): [runtime_id, reads_shared]
+// Outputs:
+//   `out_groups` (8 words per unique real_path_id):
+//     [real_path_id, first_entry_idx, in_shared, place_off, place_len,
+//      native_rt_off, native_rt_len, shared_rt_len]
+//   `out_places`: entry indices for each group's unique (where_id, target_path_id) places
+//   `out_native_rts`: distinct non-agents runtime_ids for each group
+// Returns unique native skill count or ML_SKILL_ERR.
+@export("yuki_skill_dedup_native")
+pub fn skill_dedup_native(
+    entries: [u32],
+    entry_count: u32,
+    roots: [u32],
+    root_count: u32,
+    mut out_groups: [u32],
+    mut out_places: [u32],
+    mut out_native_rts: [u32],
+) -> u32 {
+    let n = entry_count.to_u64()
+    let rc = root_count.to_u64()
+    if entries.len() < n * 8 || roots.len() < rc * 2 { return ML_SKILL_ERR }
+
+    let shared_rt_count: u32 = 0
+    let r: u64 = 0
+    while r < rc {
+        if roots[r * 2 + 1] != 0 { shared_rt_count += 1 }
+        r += 1
+    }
+
+    let group_real: Vec<u32> = []
+    let group_first: Vec<u32> = []
+    let group_in_shared: Vec<u32> = []
+    let entry_group: Vec<u32> = []
+    let i: u64 = 0
+    while i < n {
+        entry_group.push(ML_SKILL_NONE)
+        i += 1
+    }
+
+    i = 0
+    while i < n {
+        let base = i * 8
+        if entries[base + 5] != 0 || entries[base + 6] != 0 || entries[base + 7] != 0 {
+            i += 1
+            continue
+        }
+        let rp = entries[base + 3]
+        let is_ag = entries[base + 1]
+        let within_sh = entries[base + 4]
+        let g: u64 = 0
+        let found = false
+        while g < group_real.len() {
+            if group_real[g] == rp {
+                found = true
+                break
+            }
+            g += 1
+        }
+        if !found {
+            entry_group[i] = group_real.len().to_u32()
+            group_real.push(rp)
+            group_first.push(i.to_u32())
+            group_in_shared.push(if is_ag != 0 || within_sh != 0 { 1 } else { 0 })
+        } else {
+            entry_group[i] = g.to_u32()
+            if is_ag != 0 || within_sh != 0 { group_in_shared[g] = 1 }
+        }
+        i += 1
+    }
+
+    let gc = group_real.len()
+    if out_groups.len() < gc * 8 { return ML_SKILL_ERR }
+    let place_pos: u64 = 0
+    let rt_pos: u64 = 0
+
+    let g: u64 = 0
+    while g < gc {
+        let p_off = place_pos
+        let r_off = rt_pos
+        let seen_where: Vec<u32> = []
+        let seen_target: Vec<u32> = []
+        let seen_rt: Vec<u32> = []
+
+        i = 0
+        while i < n {
+            if entry_group[i].to_u64() == g {
+                let w = entries[i * 8]
+                let is_ag = entries[i * 8 + 1]
+                let tp = entries[i * 8 + 2]
+                let dup_p = false
+                let k: u64 = 0
+                while k < seen_where.len() {
+                    if seen_where[k] == w && seen_target[k] == tp { dup_p = true; break }
+                    k += 1
+                }
+                if !dup_p {
+                    seen_where.push(w)
+                    seen_target.push(tp)
+                    if place_pos >= out_places.len() { return ML_SKILL_ERR }
+                    out_places[place_pos] = i.to_u32()
+                    place_pos += 1
+                    if is_ag == 0 {
+                        let dup_r = false
+                        let m: u64 = 0
+                        while m < seen_rt.len() {
+                            if seen_rt[m] == w { dup_r = true; break }
+                            m += 1
+                        }
+                        if !dup_r {
+                            seen_rt.push(w)
+                            if rt_pos >= out_native_rts.len() { return ML_SKILL_ERR }
+                            out_native_rts[rt_pos] = w
+                            rt_pos += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+
+        out_groups[g * 8] = group_real[g]
+        out_groups[g * 8 + 1] = group_first[g]
+        out_groups[g * 8 + 2] = group_in_shared[g]
+        out_groups[g * 8 + 3] = p_off.to_u32()
+        out_groups[g * 8 + 4] = (place_pos - p_off).to_u32()
+        out_groups[g * 8 + 5] = r_off.to_u32()
+        out_groups[g * 8 + 6] = (rt_pos - r_off).to_u32()
+        out_groups[g * 8 + 7] = if group_in_shared[g] != 0 { shared_rt_count } else { 0 }
+        g += 1
+    }
+    gc.to_u32()
+}
+
+priv fn ml_skill_contains_u32(arr: [u32], val: u32) -> bool {
+    let i: u64 = 0
+    while i < arr.len() {
+        if arr[i] == val { return true }
+        i += 1
+    }
+    false
+}
+
+// Plan retract and place actions for `syncNativeSkill`.
+// `out_retract[i]`: 1 to retract applied record i, 0 to keep.
+// `out_place[j]`: 1 to place wanted runtime j, 0 to skip (already covered or no root).
+@export("yuki_skill_plan_native_sync")
+pub fn skill_plan_native_sync(
+    native_rts: [u32],
+    shared_rts: [u32],
+    wanted_rts: [u32],
+    root_rts: [u32],
+    applied_rts: [u32],
+    mut out_retract: [u32],
+    mut out_place: [u32],
+) -> u32 {
+    if out_retract.len() < applied_rts.len() || out_place.len() < wanted_rts.len() {
+        return ML_SKILL_ERR
+    }
+    let i: u64 = 0
+    while i < applied_rts.len() {
+        let rt = applied_rts[i]
+        let covered = ml_skill_contains_u32(native_rts, rt) || ml_skill_contains_u32(shared_rts, rt)
+        let still_needed = ml_skill_contains_u32(wanted_rts, rt) && !covered
+        out_retract[i] = if still_needed { 0 } else { 1 }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < wanted_rts.len() {
+        let rt = wanted_rts[j]
+        let covered = ml_skill_contains_u32(native_rts, rt) || ml_skill_contains_u32(shared_rts, rt)
+        let has_root = ml_skill_contains_u32(root_rts, rt)
+        out_place[j] = if !covered && has_root { 1 } else { 0 }
+        j += 1
+    }
+    1
+}
+
+// -----------------------------------------------------------------------------
+// 5. User & project placement planning (`placements.ts`)
+// -----------------------------------------------------------------------------
+
+// Single batched placement planner for a catalog skill:
+// `agent_entries` (4 words each): [is_runtime_prefix, agent_exists, on_primary_machine, runtime_id]
+// `roots` (2 words each): [runtime_id, reads_shared]
+// `projects` (2 words each): [exists, local_dir_count]
+// Outputs:
+//   `out_live_mask[i]`: 1 if agent entry survives DB pruning (runtime:* or existing agent), 0 otherwise
+//   `out_user_roots` (3 words per wanted user placement): [root_idx, agent_off, agent_len]
+//   `out_user_agents`: indices into `agent_entries` grouped per runtime (single placement for multi-agent!)
+//   `out_project_mask[p]`: 1 if project produces local placements on this machine, 0 otherwise
+// Returns count of wanted user placements or ML_SKILL_ERR.
+@export("yuki_skill_plan_placements")
+pub fn skill_plan_placements(
+    agent_entries: [u32],
+    agent_count: u32,
+    roots: [u32],
+    root_count: u32,
+    in_shared: u32,
+    projects: [u32],
+    project_count: u32,
+    mut out_live_mask: [u32],
+    mut out_user_roots: [u32],
+    mut out_user_agents: [u32],
+    mut out_project_mask: [u32],
+) -> u32 {
+    let ac = agent_count.to_u64()
+    let rc = root_count.to_u64()
+    let pc = project_count.to_u64()
+    if agent_entries.len() < ac * 4 || roots.len() < rc * 2 || projects.len() < pc * 2 ||
+       out_live_mask.len() < ac || out_user_roots.len() < rc * 3 ||
+       out_user_agents.len() < ac || out_project_mask.len() < pc {
+        return ML_SKILL_ERR
+    }
+
+    let i: u64 = 0
+    while i < ac {
+        let is_rt = agent_entries[i * 4]
+        let exists = agent_entries[i * 4 + 1]
+        out_live_mask[i] = if is_rt != 0 || exists != 0 { 1 } else { 0 }
+        i += 1
+    }
+
+    let placed_roots: u64 = 0
+    let ag_pos: u64 = 0
+    let r: u64 = 0
+    while r < rc {
+        let root_rt = roots[r * 2]
+        let reads_shared = roots[r * 2 + 1]
+        if in_shared != 0 && reads_shared != 0 {
+            r += 1
+            continue
+        }
+        let start_ag = ag_pos
+        i = 0
+        while i < ac {
+            let is_rt = agent_entries[i * 4]
+            let exists = agent_entries[i * 4 + 1]
+            let on_primary = agent_entries[i * 4 + 2]
+            let rt = agent_entries[i * 4 + 3]
+            if rt == root_rt && (is_rt != 0 || (exists != 0 && on_primary != 0)) {
+                out_user_agents[ag_pos] = i.to_u32()
+                ag_pos += 1
+            }
+            i += 1
+        }
+        if ag_pos > start_ag {
+            out_user_roots[placed_roots * 3] = r.to_u32()
+            out_user_roots[placed_roots * 3 + 1] = start_ag.to_u32()
+            out_user_roots[placed_roots * 3 + 2] = (ag_pos - start_ag).to_u32()
+            placed_roots += 1
+        }
+        r += 1
+    }
+
+    let p: u64 = 0
+    while p < pc {
+        let exists = projects[p * 2]
+        let dirs = projects[p * 2 + 1]
+        out_project_mask[p] = if exists != 0 && dirs > 0 { 1 } else { 0 }
+        p += 1
+    }
+    placed_roots.to_u32()
+}
+
+// Determine which `kept` conflict entries survive reconciliation (`unkeepExcept`).
+@export("yuki_skill_kept_survivors")
+pub fn skill_kept_survivors(
+    library_present: u32,
+    standings: [u32],
+    count: u32,
+    mut out_keep: [u32],
+) -> u32 {
+    let n = count.to_u64()
+    if standings.len() < n || out_keep.len() < n { return ML_SKILL_ERR }
+    let i: u64 = 0
+    while i < n {
+        let s = standings[i]
+        let keep = library_present == 0 ||
+            s == STAND_CONFLICT_LINK || s == STAND_CONFLICT_FILE || s == STAND_CONFLICT_FOLDER ||
+            s == STAND_ERR_LSTAT || s == STAND_ERR_READLINK || s == STAND_ERR_MARKER
+        out_keep[i] = if keep { 1 } else { 0 }
+        i += 1
+    }
+    1
+}
+
+// -----------------------------------------------------------------------------
+// 6. Project git `info/exclude` escaping & managed block rules (`project.ts`)
+// -----------------------------------------------------------------------------
+
+priv fn ml_skill_push_pattern(path: [u16], mut dst: Vec<u16>) {
+    let n = path.len()
+    let trail = n
+    while trail > 0 && whitespace(path[trail - 1]) { trail -= 1 }
+    let i: u64 = 0
+    while i < trail {
+        let c = path[i]
+        let esc = (i == 0 && (c == 35 || c == 33)) ||
+            c == 92 || c == 42 || c == 63 || c == 91 || c == 93
+        if esc { dst.push(92) }
+        dst.push(c)
+        i += 1
+    }
+    while i < n {
+        dst.push(92)
+        dst.push(path[i])
+        i += 1
+    }
+}
+
+@export("yuki_skill_exclude_pattern")
+pub fn skill_exclude_pattern(path: [u16], mut dst: [u16]) -> u32 {
+    let buf: Vec<u16> = []
+    ml_skill_push_pattern(path, mut buf)
+    if buf.len() > dst.len() { return ML_SKILL_ERR }
+    let i: u64 = 0
+    while i < buf.len() { dst[i] = buf[i]; i += 1 }
+    buf.len().to_u32()
+}
+
+priv fn ml_skill_push_bytes(mut dst: Vec<u16>, b: [u8]) {
+    let i: u64 = 0
+    while i < b.len() { dst.push(b[i].to_u16()); i += 1 }
+}
+
+priv fn ml_skill_push_eol(mut dst: Vec<u16>, crlf: bool) {
+    if crlf { dst.push(13) }
+    dst.push(10)
+}
+
+priv fn ml_skill_emit_line(src: [u16], s0: u64, e0: u64, crlf: bool, mut target: Vec<u16>, count: u64) -> u64 {
+    if count > 0 { ml_skill_push_eol(mut target, crlf) }
+    let k = s0
+    while k < e0 { target.push(src[k]); k += 1 }
+    count + 1
+}
+
+// Edit `.git/info/exclude` managed `# yuki:skills:begin` .. `# yuki:skills:end` block.
+// Never touches `.gitignore` or any user lines outside the block.
+// `entry_spans`: pairs `[start, len]` into `entries_buf` (2 words per entry).
+// Returns output length written to `out`, or ML_SKILL_ERR if `out` is too small.
+@export("yuki_skill_exclude_block")
+pub fn skill_exclude_block(
+    text: [u16],
+    prefix: [u16],
+    entries_buf: [u16],
+    entry_spans: [u32],
+    entry_count: u32,
+    mut out: [u16],
+) -> u32 {
+    let ec = entry_count.to_u64()
+    if entry_spans.len() < ec * 2 { return ML_SKILL_ERR }
+    let tlen = text.len()
+    let crlf = false
+    let p: u64 = 0
+    while p + 1 < tlen {
+        if text[p] == 13 && text[p + 1] == 10 { crlf = true; break }
+        p += 1
+    }
+
+    // Split existing lines matching JS `text === "" ? [] : text.split(/\r?\n/u)`.
+    let line_s: Vec<u32> = []
+    let line_e: Vec<u32> = []
+    if tlen > 0 {
+        let ls: u64 = 0
+        let i: u64 = 0
+        while true {
+            let is_end = i >= tlen
+            let is_lf = !is_end && text[i] == 10
+            let is_crlf = !is_end && text[i] == 13 && i + 1 < tlen && text[i + 1] == 10
+            if is_end || is_lf || is_crlf {
+                line_s.push(ls.to_u32())
+                line_e.push(i.to_u32())
+                if is_end { break }
+                i += if is_crlf { 2 } else { 1 }
+                ls = i
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    // Find `# yuki:skills:begin` and `# yuki:skills:end`.
+    let begin_idx: i64 = -1
+    let end_idx: i64 = -1
+    let i: u64 = 0
+    while i < line_s.len() {
+        if begin_idx < 0 {
+            if ml_skill_eq_word(text, line_s[i].to_u64(), line_e[i].to_u64(), b"# yuki:skills:begin") {
+                begin_idx = i.to_i64()
+            }
+        } else if ml_skill_eq_word(text, line_s[i].to_u64(), line_e[i].to_u64(), b"# yuki:skills:end") {
+            end_idx = i.to_i64()
+            break
+        }
+        i += 1
+    }
+
+    // Build formatted managed block lines into `block_buf` / `block_s` / `block_e`.
+    let block_buf: Vec<u16> = []
+    let block_s: Vec<u32> = []
+    let block_e: Vec<u32> = []
+    if ec > 0 {
+        block_s.push(block_buf.len().to_u32())
+        ml_skill_push_bytes(mut block_buf, b"# yuki:skills:begin")
+        block_e.push(block_buf.len().to_u32())
+
+        let e: u64 = 0
+        while e < ec {
+            let es = entry_spans[e * 2].to_u64()
+            let el = entry_spans[e * 2 + 1].to_u64()
+            if es > entries_buf.len() || el > entries_buf.len() - es { return ML_SKILL_ERR }
+            let combined: Vec<u16> = []
+            let k: u64 = 0
+            while k < prefix.len() { combined.push(prefix[k]); k += 1 }
+            k = 0
+            while k < el { combined.push(entries_buf[es + k]); k += 1 }
+            block_s.push(block_buf.len().to_u32())
+            ml_skill_push_pattern(combined.slice(0, combined.len()), mut block_buf)
+            block_e.push(block_buf.len().to_u32())
+            e += 1
+        }
+
+        block_s.push(block_buf.len().to_u32())
+        ml_skill_push_bytes(mut block_buf, b"# yuki:skills:end")
+        block_e.push(block_buf.len().to_u32())
+    }
+
+    // Assemble resulting lines into `res`.
+    let res: Vec<u16> = []
+    let emitted_lines: u64 = 0
+
+    if begin_idx >= 0 && end_idx >= 0 {
+        let b_u = begin_idx.to_u64()
+        let e_u = end_idx.to_u64()
+        let from = if ec == 0 && b_u > 0 && line_s[b_u - 1] == line_e[b_u - 1] {
+            b_u - 1
+        } else {
+            b_u
+        }
+        i = 0
+        while i < from {
+            emitted_lines = ml_skill_emit_line(text, line_s[i].to_u64(), line_e[i].to_u64(), crlf, mut res, emitted_lines)
+            i += 1
+        }
+        let b: u64 = 0
+        while b < block_s.len() {
+            emitted_lines = ml_skill_emit_line(block_buf.slice(0, block_buf.len()), block_s[b].to_u64(), block_e[b].to_u64(), crlf, mut res, emitted_lines)
+            b += 1
+        }
+        i = e_u + 1
+        while i < line_s.len() {
+            emitted_lines = ml_skill_emit_line(text, line_s[i].to_u64(), line_e[i].to_u64(), crlf, mut res, emitted_lines)
+            i += 1
+        }
+    } else if ec > 0 {
+        i = 0
+        while i < line_s.len() {
+            emitted_lines = ml_skill_emit_line(text, line_s[i].to_u64(), line_e[i].to_u64(), crlf, mut res, emitted_lines)
+            i += 1
+        }
+        if line_s.len() > 0 && line_s[line_s.len() - 1] != line_e[line_s.len() - 1] {
+            ml_skill_push_eol(mut res, crlf)
+            emitted_lines += 1
+        }
+        let b: u64 = 0
+        while b < block_s.len() {
+            emitted_lines = ml_skill_emit_line(block_buf.slice(0, block_buf.len()), block_s[b].to_u64(), block_e[b].to_u64(), crlf, mut res, emitted_lines)
+            b += 1
+        }
+    } else {
+        i = 0
+        while i < line_s.len() {
+            emitted_lines = ml_skill_emit_line(text, line_s[i].to_u64(), line_e[i].to_u64(), crlf, mut res, emitted_lines)
+            i += 1
+        }
+    }
+
+    let ended = tlen == 0 || text[tlen - 1] == 10
+    if ec > 0 && ended {
+        let ends_eol = if crlf {
+            res.len() >= 2 && res[res.len() - 2] == 13 && res[res.len() - 1] == 10
+        } else {
+            res.len() >= 1 && res[res.len() - 1] == 10
+        }
+        if !ends_eol {
+            ml_skill_push_eol(mut res, crlf)
+        }
+    }
+
+    if res.len() > out.len() { return ML_SKILL_ERR }
+    i = 0
+    while i < res.len() { out[i] = res[i]; i += 1 }
+    res.len().to_u32()
+}
+
+// -----------------------------------------------------------------------------
+// 7. Preview path & intermediate symlink guard (postmortem 086) + update rules
+// -----------------------------------------------------------------------------
+
+// Validate a relative skill key / file path.
+// `allow_empty`: 1 for `safeKey` (folder install key), 0 for `readFileOf`.
+// Returns: 0=ok, 1=empty_disallowed, 2=bad_path.
+@export("yuki_skill_preview_path_check")
+pub fn skill_preview_path_check(path: [u16], allow_empty: u32) -> u32 {
+    let n = path.len()
+    if n == 0 { return if allow_empty != 0 { 0 } else { 1 } }
+    if path[0] == 47 { return 2 }
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || path[i] == 47 {
+            let seg_len = i - seg_start
+            if seg_len == 0 { return 2 }
+            if seg_len == 1 && path[seg_start] == 46 { return 2 }
+            if seg_len == 2 && path[seg_start] == 46 && path[seg_start + 1] == 46 { return 2 }
+            seg_start = i + 1
+        } else {
+            let c = path[i]
+            if c == 92 || c == 0 { return 2 }
+        }
+        i += 1
+    }
+    0
+}
+
+// Validate each directory component (is_leaf=0) and final file (is_leaf=1) for `readFileOf` (PM 086).
+// Returns: 0=ok, 1=not_a_file (missing, symlink, wrong type), 2=too_large, 3=not_text.
+@export("yuki_skill_preview_entry_check")
+pub fn skill_preview_entry_check(
+    is_leaf: u32,
+    exists: u32,
+    is_symlink: u32,
+    is_dir: u32,
+    is_file: u32,
+    size_bytes: f64,
+    max_bytes: f64,
+    has_nul: u32,
+) -> u32 {
+    if exists == 0 || is_symlink != 0 { return 1 }
+    if is_leaf == 0 {
+        return if is_dir != 0 { 0 } else { 1 }
+    }
+    if is_file == 0 { return 1 }
+    if !size_bytes.is_finite() || !max_bytes.is_finite() || size_bytes > max_bytes { return 2 }
+    if has_nul != 0 { return 3 }
+    0
+}
+
+// Update eligibility decision for `bring` / `look` in `library.ts`.
+// `mode`: 0=look (after fetch when head != commit), 1=bring_preflight.
+// mode=0 returns: 0=gone, 1=current_advance_commit, 2=available.
+// mode=1 returns: 0=refuse_not_git, 1=refuse_edited, 2=refuse_no_ref, 3=current_noop, 4=fetch_and_apply.
+@export("yuki_skill_update_decision")
+pub fn skill_update_decision(
+    mode: u32,
+    is_git: u32,
+    edited: u32,
+    replace_edited: u32,
+    has_head: u32,
+    head_eq_commit: u32,
+    has_skill_file: u32,
+    hash_eq: u32,
+) -> u32 {
+    if mode == 0 {
+        if has_skill_file == 0 { return 0 }
+        return if hash_eq != 0 { 1 } else { 2 }
+    }
+    if is_git == 0 { return 0 }
+    if edited != 0 && replace_edited == 0 { return 1 }
+    if has_head == 0 { return 2 }
+    if head_eq_commit != 0 { return 3 }
+    4
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests (Blood native)
+// -----------------------------------------------------------------------------
+
+priv fn ml_skill_u16(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in b { out.push(c.to_u16()) }
+    out
+}
+
+test "skill_frontmatter parses folded multiline, escapes, nested blocks, and rejects unreadable" {
+    let doc = ml_skill_u16(b"---\nmetadata:\n  nested: a: b\nname: docx\ndescription: >\n  First line\n  and next\n\n  Para two.\n---\n# body\n")
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < 256 { out.push(0); i += 1 }
+    let meta: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert skill_frontmatter(doc.slice(0, doc.len()), mut out.slice_mut(0, 256), mut meta.slice_mut(0, 8)) == 1
+    assert meta[0] == 1 && meta[1] == 1 && meta[4] == 1
+    assert ml_skill_eq_word(out.slice(0, 256), meta[2].to_u64(), (meta[2] + meta[3]).to_u64(), b"docx")
+    assert ml_skill_eq_word(out.slice(0, 256), meta[5].to_u64(), (meta[5] + meta[6]).to_u64(), b"First line and next\nPara two.")
+
+    // Tab after colon -> unreadable
+    let bad = ml_skill_u16(b"---\nname:\tdocx\n---\n")
+    assert skill_frontmatter(bad.slice(0, bad.len()), mut out.slice_mut(0, 256), mut meta.slice_mut(0, 8)) == 1
+    assert meta[0] == 2
+
+    // Unclosed -> unreadable
+    let unclosed = ml_skill_u16(b"---\nname: docx\n")
+    assert skill_frontmatter(unclosed.slice(0, unclosed.len()), mut out.slice_mut(0, 256), mut meta.slice_mut(0, 8)) == 1
+    assert meta[0] == 2
+}
+
+test "skill_identity falls back to folder on Unicode letters and rejects invalid names" {
+    // CTF•密码学 -> falls back to folder
+    let cjk: Vec<u16> = [67, 84, 70, 0x2022, 0x5BC6, 0x7801, 0x5B66]
+    let folder = ml_skill_u16(b"ctf-tools")
+    let out: Vec<u16> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let n = skill_identity(cjk.slice(0, cjk.len()), folder.slice(0, folder.len()), 1, 1, 0, mut out.slice_mut(0, 16))
+    assert n == 9
+    assert ml_skill_eq_word(out.slice(0, 16), 0, 9, b"ctf-tools")
+
+    // Invalid empty/dot names rejected
+    let dot = ml_skill_u16(b"")
+    let empty: Vec<u16> = []
+    assert skill_identity(empty.slice(0, 0), dot.slice(0, 0), 1, 0, 0, mut out.slice_mut(0, 16)) == ML_SKILL_ERR
+}
+
+test "skill_plan_placements collapses multi-agent runtime, skips shared dir and cross-machine" {
+    // Agents:
+    // 0: claude agent on primary (rt 1)
+    // 1: second claude agent on primary (rt 1) -> collapsed into single placement!
+    // 2: codex agent on primary (rt 2) -> skipped when in_shared=1 & reads_shared=1!
+    // 3: cursor agent on REMOTE machine (rt 3, on_primary=0) -> live in DB, NO disk placement!
+    // 4: deleted agent (exists=0) -> pruned from DB!
+    let agents: Vec<u32> = [
+        0, 1, 1, 1,
+        0, 1, 1, 1,
+        0, 1, 1, 2,
+        0, 1, 0, 3,
+        0, 0, 0, 1,
+    ]
+    let roots: Vec<u32> = [1, 0, 2, 1, 3, 0]
+    let projects: Vec<u32> = [1, 2, 1, 0] // proj 0 local (2 dirs), proj 1 remote (0 dirs)
+    let out_live: Vec<u32> = [0, 0, 0, 0, 0]
+    let out_ur: Vec<u32> = [0,0,0, 0,0,0, 0,0,0]
+    let out_ua: Vec<u32> = [0, 0, 0, 0, 0]
+    let out_pm: Vec<u32> = [0, 0]
+    let placed = skill_plan_placements(
+        agents.slice(0, 20), 5,
+        roots.slice(0, 6), 3,
+        1, // in_shared = true
+        projects.slice(0, 4), 2,
+        mut out_live.slice_mut(0, 5),
+        mut out_ur.slice_mut(0, 9),
+        mut out_ua.slice_mut(0, 5),
+        mut out_pm.slice_mut(0, 2),
+    )
+    assert out_live[0] == 1 && out_live[1] == 1 && out_live[2] == 1 && out_live[3] == 1 && out_live[4] == 0
+    assert placed == 1 // only claude (root 0)
+    assert out_ur[0] == 0 && out_ur[1] == 0 && out_ur[2] == 2
+    assert out_ua[0] == 0 && out_ua[1] == 1
+    assert out_pm[0] == 1 && out_pm[1] == 0
+}
+
+test "skill_place_step and skill_preview_entry_check enforce postmortems 086 and 103" {
+    // PM 103: replacing copy requires backup; pre-publish aborts on conflict
+    assert skill_place_step(0, STAND_COPIED, 1, 1, 0, 0, 0, 0, 0) == 3 // error_backup_required
+    assert skill_place_step(0, STAND_COPIED, 1, 1, 0, 0, 1, 0, 0) == 4 // backup_and_recheck
+    assert skill_place_step(3, STAND_ABSENT, 0, 1, 0, 0, 0, 0, 0) == 9 // publish_rename
+    assert skill_place_step(3, STAND_CONFLICT_FOLDER, 0, 1, 0, 0, 0, 0, 0) == 0 // abort!
+    assert skill_retract_action(STAND_CONFLICT_LINK) == 0 // never unlink swapped link!
+    assert skill_retract_action(STAND_LINKED) == 1
+    assert skill_retract_action(STAND_COPIED) == 2
+
+    // PM 086: intermediate symlink dir rejected
+    assert skill_preview_entry_check(0, 1, 1, 1, 0, 0.0, 262144.0, 0) == 1
+    assert skill_preview_entry_check(0, 1, 0, 1, 0, 0.0, 262144.0, 0) == 0
+    assert skill_preview_entry_check(1, 1, 0, 0, 1, 100.0, 262144.0, 0) == 0
+    assert skill_preview_entry_check(1, 1, 0, 0, 1, 300000.0, 262144.0, 0) == 2
+    assert skill_preview_entry_check(1, 1, 0, 0, 1, 100.0, 262144.0, 1) == 3
+}
+
+test "skill_exclude_block preserves user lines and removes separator blank line cleanly" {
+    let text = ml_skill_u16(b"*.local\n")
+    let prefix = ml_skill_u16(b"")
+    let entries = ml_skill_u16(b".claude/skills/docx.agents/skills/docx")
+    let spans: Vec<u32> = [0, 19, 19, 19]
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < 256 { out.push(0); i += 1 }
+    let n = skill_exclude_block(
+        text.slice(0, text.len()),
+        prefix.slice(0, 0),
+        entries.slice(0, entries.len()),
+        spans.slice(0, 4),
+        2,
+        mut out.slice_mut(0, 256),
+    )
+    assert n != ML_SKILL_ERR
+    let expected = ml_skill_u16(b"*.local\n\n# yuki:skills:begin\n.claude/skills/docx\n.agents/skills/docx\n# yuki:skills:end\n")
+    assert n.to_u64() == expected.len()
+    let k: u64 = 0
+    while k < expected.len() { assert out[k] == expected[k]; k += 1 }
+
+    // Now remove all entries -> restores exactly "*.local\n"
+    let out2: Vec<u16> = []
+    i = 0
+    while i < 256 { out2.push(0); i += 1 }
+    let n2 = skill_exclude_block(
+        out.slice(0, n.to_u64()),
+        prefix.slice(0, 0),
+        entries.slice(0, 0),
+        spans.slice(0, 0),
+        0,
+        mut out2.slice_mut(0, 256),
+    )
+    let restored = ml_skill_u16(b"*.local\n")
+    assert n2.to_u64() == restored.len()
+    k = 0
+    while k < restored.len() { assert out2[k] == restored[k]; k += 1 }
+}

@@ -1,0 +1,1223 @@
+namespace yuki_server
+
+/// Maximum retained stderr bytes per ACP session (64 KiB, Contract B.2.3).
+pub const ACP_STDERR_CAP_BYTES: u64 = 65_536
+
+/// Maximum ACP JSON-RPC line frame size (4 MiB).
+pub const ACP_MAX_LINE_BYTES: u64 = 4_194_304
+
+/// Maximum bounded byte length for redacted tool/subagent/approval payloads (aligned with docs/oar-coverage.md 4000-char cap).
+pub const ACP_TOOL_PAYLOAD_CAP_BYTES: u64 = 4_000
+
+/// Maximum slash commands retained per ACP session catalog (aligned with apps/host/src/sessions/commands.ts).
+pub const ACP_MAX_COMMANDS: u64 = 512
+
+/// Default ACP protocol version advertised by Yuki's native client.
+pub const ACP_CLIENT_PROTOCOL_VERSION: u64 = 1
+
+// Only host-authored diagnostics may be displayed. ACP error strings can contain credentials.
+priv fn acp_reply_failure_text(error: Option<str>) -> str {
+    match error {
+        .Some(reason) if reason == CODEX_CONNECTION_FAILED || reason == CODEX_AUTH_FAILED || reason == CODEX_TURN_FAILED => reason.clone(),
+        .Some("agent exited before turn completed") => "The agent exited before completing the reply.",
+        _ => "",
+    }
+}
+
+// ============================================================================
+// Typed JSON cursor helpers (explicit `std.json.Bad` handling, zero silent `_`)
+// ============================================================================
+
+pub fn acp_json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        c.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try {
+        c.opt_u64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        c.opt_i64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try {
+        c.bool_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+pub fn acp_json_u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        c.u64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+pub fn acp_json_next_elem(mut arr: std.json.Cursor) -> Option<std.json.Cursor> {
+    try {
+        arr.next_elem()?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn acp_json_kind_or_null(c: std.json.Cursor) -> std.json.Kind {
+    try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => .Null,
+    }
+}
+
+pub fn acp_json_as_str_opt(c: std.json.Cursor) -> Option<str> {
+    try {
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ============================================================================
+// Stderr redaction & 64 KiB cap
+// ============================================================================
+
+priv fn acp_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn acp_is_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '~'
+        || b == '+'
+        || b == '/'
+        || b == '='
+}
+
+priv fn acp_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn acp_match_ci_at(src: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > src.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if acp_ascii_lower(src.byte(pos + i)) != acp_ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn acp_match_exact_at(src: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > src.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if src.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn acp_skip_token(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() && acp_is_token_char(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn acp_match_api_key_prefix(src: str, pos: u64) -> u64 {
+    if pos > 0 && acp_is_ident_char(src.byte(pos - 1)) {
+        return 0
+    }
+    let prefixes: Vec<str> = ["sk-ant-", "sk-proj-", "sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "AIza", "AKIA", "ASIA"]
+    for i in 0..prefixes.len() {
+        let p = prefixes[i]
+        if acp_match_exact_at(src, pos, p) {
+            let end = acp_skip_token(src, pos + p.len())
+            if end >= pos + p.len() + 6 {
+                return end
+            }
+        }
+    }
+    0
+}
+
+priv fn acp_secret_keys() -> Vec<str> {
+    [
+        "proxy-authorization",
+        "authorization",
+        "x-api-key",
+        "set-cookie",
+        "cookie",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "access-token",
+        "refresh_token",
+        "refresh-token",
+        "auth_token",
+        "auth-token",
+        "id_token",
+        "client_secret",
+        "client-secret",
+        "private_key",
+        "private-key",
+        "access_key",
+        "secret",
+        "password",
+        "passwd",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "idtoken",
+        "clientsecret",
+        "privatekey",
+        "accesskey",
+    ]
+}
+
+// Decode JSON keys before matching. A secret can be escaped, contain spaces,
+// or be a whole object. Text replacement on serialized JSON loses those boundaries.
+pub fn acp_public_json(c: std.json.Cursor) -> str {
+    let kind = acp_json_kind_or_null(c)
+    if kind == .Str { return std.json.encode<str>(acp_redact_text(acp_json_as_str_opt(c) ?? "")) }
+    if kind != .Object && kind != .Array { return ext_raw(c) }
+    let items = c
+    let w = std.json.Writer.with_capacity(128)
+    if kind == .Array {
+        w.begin_array()
+        loop {
+            let .Some(item) = acp_json_next_elem(mut items) else { break }
+            w.raw(acp_public_json(item)) ?? ()
+        }
+        w.end_array()
+    } else {
+        w.begin_object()
+        let keys = acp_secret_keys()
+        loop {
+            let .Some(field) = (items.next_field() ?? .None) else { break }
+            let key = field.key_str() ?? ""
+            let sensitive = for k in keys {
+                if key.len() == k.len() && acp_match_ci_at(key,0,k) { break true }
+            } else { false }
+            if sensitive { w.field_str(key,"[REDACTED]") }
+            else { w.field_raw(key,acp_public_json(field.value)) ?? () }
+        }
+        w.end_object()
+    }
+    w.finish()
+}
+
+priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
+    if pos > 0 && acp_is_ident_char(src.byte(pos - 1)) {
+        return .None
+    }
+    let keys = acp_secret_keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if acp_match_ci_at(src, pos, k) {
+            let after = pos + k.len()
+            if after < src.len() && (src.byte(after) == '"' || src.byte(after) == '\'') {
+                after += 1
+            }
+            while after < src.len() && (src.byte(after) == ' ' || src.byte(after) == '\t') {
+                after += 1
+            }
+            if after < src.len() && (src.byte(after) == '=' || src.byte(after) == ':') {
+                return .Some(after + 1)
+            }
+        }
+    }
+    .None
+}
+
+priv fn acp_find_header_end(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' || b == '"' {
+            break
+        }
+        if b == '\\' && i + 1 < src.len() {
+            let nxt = src.byte(i + 1)
+            if nxt == 'n' || nxt == 'r' {
+                break
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn acp_match_pem_end(src: str, pos: u64) -> u64 {
+    if !acp_match_exact_at(src, pos, "-----BEGIN ") {
+        return 0
+    }
+    let line_end = acp_find_header_end(src, pos)
+    let hdr = src[pos..line_end]
+    if !hdr.contains("PRIVATE KEY-----") {
+        return 0
+    }
+    // Find matching `-----END ... PRIVATE KEY-----` or redact to end of JSON string / buffer if truncated.
+    let i = line_end
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '"' {
+            return i
+        }
+        if b == '\\' && i + 1 < src.len() && (src.byte(i + 1) == '"' || src.byte(i + 1) == '\\') {
+            i += 2
+            continue
+        }
+        if acp_match_exact_at(src, i, "-----END ") {
+            let end_line = acp_find_header_end(src, i)
+            if src[i..end_line].contains("PRIVATE KEY-----") {
+                return end_line
+            }
+        }
+        i += 1
+    }
+    src.len()
+}
+
+priv fn acp_match_url_creds_end(src: str, pos: u64) -> u64 {
+    if !acp_match_exact_at(src, pos, "://") {
+        return 0
+    }
+    let i = pos + 3
+    let saw_colon = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '@' {
+            return if saw_colon && i > pos + 3 { i + 1 } else { 0 }
+        }
+        if b == ':' {
+            saw_colon = true
+            i += 1
+            continue
+        }
+        if b == '/' || b == '?' || b == '#' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '"' || b == '\'' {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn acp_find_closing_quote(src: str, start: u64, quote_ch: u8) -> u64 {
+    let q = start
+    while q < src.len() {
+        let b = src.byte(q)
+        if b == '\n' || b == '\r' {
+            break
+        }
+        if b == '\\' && q + 1 < src.len() {
+            q += 2
+            continue
+        }
+        if b == quote_ch {
+            break
+        }
+        q += 1
+    }
+    q
+}
+
+/// Redacts PEM private keys, URL credentials, bearer tokens, Authorization/Proxy-Authorization/
+/// X-Api-Key/Cookie/Set-Cookie headers, prefixed API keys, and secret key-value assignments.
+pub fn acp_redact_text(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        // PEM private key block (full or truncated)
+        let pem_end = acp_match_pem_end(input, i)
+        if pem_end > i {
+            out.push_str("[REDACTED_PRIVATE_KEY]")
+            i = pem_end
+            continue
+        }
+        // URL credentials: `://user:pass@` -> `://[REDACTED]@`
+        let url_end = acp_match_url_creds_end(input, i)
+        if url_end > i {
+            out.push_str("://[REDACTED]@")
+            i = url_end
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "proxy-authorization:") {
+            out.push_str("Proxy-Authorization: [REDACTED]")
+            i = acp_find_header_end(input, i + 20)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "authorization:") {
+            out.push_str("Authorization: [REDACTED]")
+            i = acp_find_header_end(input, i + 14)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "x-api-key:") {
+            out.push_str("X-Api-Key: [REDACTED]")
+            i = acp_find_header_end(input, i + 10)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "set-cookie:") {
+            out.push_str("Set-Cookie: [REDACTED]")
+            i = acp_find_header_end(input, i + 11)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "cookie:") {
+            out.push_str("Cookie: [REDACTED]")
+            i = acp_find_header_end(input, i + 7)
+            continue
+        }
+        if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "bearer ") {
+            let j = i + 7
+            while j < n && (input.byte(j) == ' ' || input.byte(j) == '\t') {
+                j += 1
+            }
+            let end = acp_skip_token(input, j)
+            if end > j {
+                out.push_str("Bearer [REDACTED]")
+                i = end
+                continue
+            }
+        }
+        let key_end = acp_match_api_key_prefix(input, i)
+        if key_end > i {
+            out.push_str("[REDACTED]")
+            i = key_end
+            continue
+        }
+        if acp_match_kv_secret(input, i) is .Some(sep_end) {
+            let j = sep_end
+            while j < n && (input.byte(j) == ' ' || input.byte(j) == '\t') {
+                j += 1
+            }
+            let quoted = j < n && (input.byte(j) == '"' || input.byte(j) == '\'')
+            let quote_ch: u8 = if quoted { input.byte(j) } else { 0u8 }
+            let val_start = if quoted { j + 1 } else { j }
+            let val_end = if quoted {
+                acp_find_closing_quote(input, val_start, quote_ch)
+            } else {
+                acp_skip_token(input, val_start)
+            }
+            if val_end > val_start {
+                for k in i..val_start {
+                    out.push_byte(input.byte(k))
+                }
+                out.push_str("[REDACTED]")
+                if quoted && val_end < n && input.byte(val_end) == quote_ch {
+                    out.push_byte(quote_ch)
+                    i = val_end + 1
+                } else {
+                    i = val_end
+                }
+                continue
+            }
+            // Empty quoted value (e.g. `"token":""`) or non-token value (e.g. `"secret":{}`):
+            // emit key + separator once without duplicating or corrupting JSON.
+            for k in i..sep_end {
+                out.push_byte(input.byte(k))
+            }
+            i = sep_end
+            continue
+        }
+        out.push_byte(input.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Redacts secrets first, then bounds the payload to `max_bytes` on a UTF-8 char boundary.
+pub fn acp_bound_redacted_payload(raw: str, max_bytes: u64) -> str {
+    let clean = acp_redact_text(raw)
+    if max_bytes == 0 || clean.len() <= max_bytes {
+        return clean
+    }
+    let suffix = "...[truncated]"
+    if max_bytes <= suffix.len() {
+        let cut = clean.floor_char_boundary(max_bytes)
+        return clean[0..cut].clone()
+    }
+    let cut = clean.floor_char_boundary(max_bytes - suffix.len())
+    let out = std.bytes.Bytes.with_capacity(cut + suffix.len())
+    out.push_str(clean[0..cut])
+    out.push_str(suffix)
+    out.into_str_lossy()
+}
+
+/// Bounded 64 KiB redacted stderr accumulator for ACP agent processes.
+pub struct AcpRedactedStderr {
+    priv inner: BoundedStderr
+}
+
+pub fn AcpRedactedStderr.new(cap_bytes: u64) -> AcpRedactedStderr {
+    let eff_cap = if cap_bytes == 0 || cap_bytes > ACP_STDERR_CAP_BYTES {
+        ACP_STDERR_CAP_BYTES
+    } else {
+        cap_bytes
+    }
+    AcpRedactedStderr { inner: BoundedStderr.new(eff_cap) }
+}
+
+pub fn AcpRedactedStderr.push(mut s: AcpRedactedStderr, chunk: [u8]) {
+    s.inner.push(chunk)
+}
+
+pub fn AcpRedactedStderr.total_bytes(s: AcpRedactedStderr) -> u64 {
+    s.inner.total_bytes
+}
+
+pub fn AcpRedactedStderr.truncated(s: AcpRedactedStderr) -> bool {
+    s.inner.truncated
+}
+
+pub fn AcpRedactedStderr.redacted_text(s: AcpRedactedStderr) -> str {
+    let copy = std.bytes.Bytes.with_capacity(s.inner.retained.len())
+    copy.push_bytes(s.inner.retained.view_of())
+    let raw = copy.into_str_lossy()
+    let clean = acp_redact_text(raw)
+    if clean.len() <= s.inner.cap_bytes {
+        clean
+    } else {
+        let cut = clean.floor_char_boundary(s.inner.cap_bytes)
+        clean[0..cut].clone()
+    }
+}
+
+// ============================================================================
+// ACP JSON-RPC 2.0 frame codec
+// ============================================================================
+
+/// Parsed incoming JSON-RPC 2.0 frame from ACP agent stdout.
+pub enum AcpIncomingFrame {
+    Response {
+        id_raw: str
+        result_raw: Option<str>
+        error_code: Option<i64>
+        error_message: Option<str>
+        error_data_raw: Option<str>
+    }
+    Request {
+        id_raw: str
+        method: str
+        params_raw: str
+    }
+    Notification {
+        method: str
+        params_raw: str
+    }
+}
+
+priv fn acp_bytes_to_str(slice: [u8]) -> str fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(slice.len)
+    b.push_bytes(slice)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { at } => fail ServerError.Framing { detail: "invalid UTF-8 in ACP JSON at byte $at" },
+    }
+}
+
+pub fn acp_cursor_raw_str(c: std.json.Cursor) -> str fails { ServerError } {
+    let slice = try {
+        c.raw()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid JSON value: ${err.format()}" },
+    }
+    acp_bytes_to_str(slice)?
+}
+
+/// Strictly parses a single line-delimited ACP JSON-RPC 2.0 frame.
+/// Rejects invalid JSON, trailing garbage, non-objects, and invalid JSON-RPC envelopes.
+pub fn acp_parse_frame(line: str) -> AcpIncomingFrame fails { ServerError } {
+    if line.is_empty() {
+        fail ServerError.Framing { detail: "empty ACP frame on stdout" }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid ACP JSON frame: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty ACP JSON document" }
+    }
+    let trailing = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "trailing invalid JSON on ACP stdout: ${err.format()}" },
+    }
+    if trailing.is_some() {
+        fail ServerError.Framing { detail: "unexpected trailing JSON value on ACP stdout line" }
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid ACP JSON root: ${err.format()}" },
+    }
+    if kind != .Object {
+        fail ServerError.Framing { detail: "ACP JSON-RPC frame must be an object" }
+    }
+
+    let version = try {
+        doc.opt_str("jsonrpc")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid jsonrpc field: ${err.format()}" },
+    }
+    match version {
+        .Some(v) => {
+            if v != "2.0" {
+                fail ServerError.Framing { detail: "unsupported jsonrpc version '$v'" }
+            }
+        },
+        .None => fail ServerError.Framing { detail: "missing jsonrpc 2.0 field" },
+    }
+
+    let id_field = try {
+        doc.opt_field("id")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid id field: ${err.format()}" },
+    }
+    let method_opt = try {
+        doc.opt_str("method")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid method field: ${err.format()}" },
+    }
+
+    match (id_field, method_opt) {
+        (.Some(id_c), .Some(method)) => {
+            let id_raw = acp_cursor_raw_str(id_c)?
+            let params_raw = match try {
+                doc.opt_field("params")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid params field: ${err.format()}" },
+            } {
+                .Some(p) => acp_cursor_raw_str(p)?,
+                .None => "{}",
+            }
+            .Request { id_raw, method, params_raw }
+        },
+        (.None, .Some(method)) => {
+            let params_raw = match try {
+                doc.opt_field("params")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid params field: ${err.format()}" },
+            } {
+                .Some(p) => acp_cursor_raw_str(p)?,
+                .None => "{}",
+            }
+            .Notification { method, params_raw }
+        },
+        (.Some(id_c), .None) => {
+            let id_raw = acp_cursor_raw_str(id_c)?
+            let res_field = try {
+                doc.opt_field("result")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid result field: ${err.format()}" },
+            }
+            let err_field = try {
+                doc.opt_field("error")?
+            } catch {
+                err => fail ServerError.Framing { detail: "invalid error field: ${err.format()}" },
+            }
+            if res_field.is_none() && err_field.is_none() {
+                fail ServerError.Framing { detail: "JSON-RPC response missing both result and error" }
+            }
+            let result_raw: Option<str> = match res_field {
+                .Some(r) => .Some(acp_cursor_raw_str(r)?),
+                .None => .None,
+            }
+            let error_code: Option<i64> = .None
+            let error_message: Option<str> = .None
+            let error_data_raw: Option<str> = .None
+            if err_field is .Some(ec) {
+                let ekind = try {
+                    ec.kind()?
+                } catch {
+                    err => fail ServerError.Framing { detail: "invalid error object: ${err.format()}" },
+                }
+                if ekind != .Object {
+                    fail ServerError.Framing { detail: "JSON-RPC error must be an object" }
+                }
+                error_code = acp_json_opt_i64(ec, "code")
+                error_message = acp_json_opt_str(ec, "message")
+                if acp_json_opt_field(ec, "data") is .Some(dc) {
+                    error_data_raw = .Some(acp_cursor_raw_str(dc)?)
+                }
+            }
+            .Response { id_raw, result_raw, error_code, error_message, error_data_raw }
+        },
+        (.None, .None) => fail ServerError.Framing { detail: "JSON-RPC frame missing both id and method" },
+    }
+}
+
+/// Encodes ACP `initialize` request.
+pub fn acp_encode_initialize(id: u64, protocol_version: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":")
+    out.push_u64(protocol_version)
+    out.push_str(",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":true,\"elicitation\":{\"form\":{}},\"_meta\":$ACP_CLIENT_META},\"clientInfo\":{\"name\":\"yuki-server\",\"version\":")
+    out.push_str(std.json.encode<str>(SERVER_VERSION))
+    out.push_str("}}}")
+    out.into_str_lossy()
+}
+
+/// Base64-encoded image content block for ACP `session/prompt` multimodal requests.
+pub struct AcpImageBlock {
+    pub mime_type: str
+    pub data: str
+}
+
+/// Validates an ACP image content block (fail-closed on empty/non-image MIME or empty data).
+pub fn acp_validate_image_block(img: AcpImageBlock) fails { ServerError } {
+    if !img.mime_type.starts_with("image/") || img.mime_type.len() <= 6 {
+        fail ServerError.InvalidArg {
+            detail: "invalid ACP image mimeType '${img.mime_type}' (expected image/*)",
+        }
+    }
+    for i in 0..img.mime_type.len() {
+        let b = img.mime_type.byte(i)
+        if b <= 32 || b == 127 {
+            fail ServerError.InvalidArg {
+                detail: "ACP image mimeType contains invalid whitespace or control character",
+            }
+        }
+    }
+    if img.data.is_empty() {
+        fail ServerError.InvalidArg { detail: "ACP image block requires non-empty base64 data" }
+    }
+}
+
+/// Encodes ACP `session/prompt` request with optional multimodal image content blocks.
+/// Strictly gated on `image_support == .Supported` (`promptCapabilities.image == true`);
+/// fails closed whenever images are supplied to an agent that did not advertise support.
+pub fn acp_encode_session_prompt_blocks(
+    id: u64,
+    native_session_id: str,
+    text: str,
+    images: [AcpImageBlock],
+    image_support: DriverImageSupport,
+    meta: str,
+) -> str fails { ServerError } {
+    if images.len == 0 {
+        return acp_rpc(id,"session/prompt",acp_prompt_params(native_session_id,text,meta))
+    }
+    if image_support != .Supported {
+        fail ServerError.InvalidArg {
+            detail: "agent did not advertise promptCapabilities.image=true; refusing image prompt input",
+        }
+    }
+    let total_img_bytes: u64 = 0
+    for i in 0..images.len {
+        acp_validate_image_block(images[i])?
+        total_img_bytes += images[i].mime_type.len() + images[i].data.len() + 48
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + text.len() + total_img_bytes)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode<str>(native_session_id))
+    out.push_str(",\"prompt\":[")
+    let wrote: u64 = 0
+    if !text.is_empty() {
+        out.push_str("{\"type\":\"text\",\"text\":")
+        out.push_str(std.json.encode<str>(text))
+        out.push_byte('}')
+        wrote += 1
+    }
+    for i in 0..images.len {
+        if wrote > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"type\":\"image\",\"mimeType\":")
+        out.push_str(std.json.encode<str>(images[i].mime_type))
+        out.push_str(",\"data\":")
+        out.push_str(std.json.encode<str>(images[i].data))
+        out.push_byte('}')
+        wrote += 1
+    }
+    out.push_byte(']')
+    if !meta.is_empty() { out.push_str(acp_prompt_suffix(meta)) }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ACP `session/cancel` notification.
+pub fn acp_encode_session_cancel(native_session_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode<str>(native_session_id))
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes JSON-RPC response to ACP agent's `session/request_permission`.
+pub fn acp_encode_permission_reply(rpc_id_raw: str, cancelled: bool, selected_option_id: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(rpc_id_raw)
+    out.push_str(",\"result\":{\"outcome\":")
+    if cancelled {
+        out.push_str("{\"outcome\":\"cancelled\"}")
+    } else {
+        match selected_option_id {
+            .Some(opt) => {
+                out.push_str("{\"outcome\":\"selected\",\"optionId\":")
+                out.push_str(std.json.encode<str>(opt))
+                out.push_byte('}')
+            },
+            .None => out.push_str("{\"outcome\":\"cancelled\"}"),
+        }
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes JSON-RPC `-32601 Method not found` error response for unsupported agent requests.
+pub fn acp_encode_method_not_found(rpc_id_raw: str, method: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(rpc_id_raw)
+    out.push_str(",\"error\":{\"code\":-32601,\"message\":")
+    out.push_str(std.json.encode<str>("unsupported agent request method '$method'"))
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Extracts `DriverCapabilities` from an ACP `initialize` result JSON object using explicit negotiation options.
+pub fn acp_parse_initialize_result_with_options(
+    result_raw: str,
+    opts: AcpNegotiationOptions,
+) -> DriverCapabilities fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
+    bytes.push_str(result_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid initialize result: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty initialize result" }
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid initialize result kind: ${err.format()}" },
+    }
+    if kind != .Object {
+        fail ServerError.Framing { detail: "initialize result must be a JSON object" }
+    }
+
+    let version = match acp_json_opt_field(doc, "protocolVersion") {
+        .Some(vf) => {
+            let vkind = acp_json_kind_or_null(vf)
+            if vkind == .Str {
+                match acp_json_as_str_opt(vf) {
+                    .Some(s) => s,
+                    .None => "1",
+                }
+            } else if vkind == .Number {
+                acp_cursor_raw_str(vf)?
+            } else {
+                fail ServerError.Framing { detail: "initialize protocolVersion must be string or number" }
+            }
+        },
+        .None => "1",
+    }
+
+    let load_session = false
+    let images = DriverImageSupport.Unknown
+    let mcp_transports: Vec<str> = ["stdio"]
+
+    if acp_json_opt_field(doc, "agentCapabilities") is .Some(ac) {
+        if acp_json_kind_or_null(ac) == .Object {
+            if acp_json_opt_bool(ac, "loadSession") is .Some(ls) {
+                load_session = ls
+            }
+            if acp_json_opt_field(ac, "promptCapabilities") is .Some(pc) {
+                if acp_json_opt_bool(pc, "image") is .Some(img_ok) {
+                    images = if img_ok { .Supported } else { .Unsupported }
+                }
+            }
+            if acp_json_opt_field(ac, "mcpCapabilities") is .Some(mc) {
+                if acp_json_opt_bool(mc, "http") is .Some(http_ok) {
+                    if http_ok {
+                        mcp_transports.push("http")
+                    }
+                }
+            }
+        }
+    }
+
+    let caps = DriverCapabilities.default_acp(version, load_session, images, move mcp_transports, .Explicit)
+    if acp_json_opt_field(doc, "agentCapabilities") is .Some(ac) {
+        if opts.enable_standard_experimental {
+            acp_negotiate(mut caps, ac, opts.client_meta)
+        } else {
+            acp_negotiate_with_options(mut caps, ac, opts)
+        }
+    } else {
+        let _ = caps.select_transport("elicitation", .StandardStable, "elicitation/create")
+        let _ = caps.select_transport("usage", .StandardStable, "session/update:usage_update")
+    }
+    caps
+}
+
+/// Extracts `DriverCapabilities` from an ACP `initialize` result JSON object.
+pub fn acp_parse_initialize_result(result_raw: str) -> DriverCapabilities fails { ServerError } {
+    acp_parse_initialize_result_with_options(
+        result_raw,
+        AcpNegotiationOptions {
+            client_meta: ACP_CLIENT_META,
+            enable_standard_experimental: true,
+        },
+    )?
+}
+
+priv fn acp_clean_command_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\r' || b == '\n' {
+            return .None
+        }
+    }
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '/' {
+        start += 1
+    }
+    if start >= trimmed.len() {
+        return .None
+    }
+    .Some(trimmed[start..trimmed.len()].clone())
+}
+
+/// Extracts a normalized, deduplicated, bounded `availableCommands` catalog from an ACP
+/// `initialize`, `session/new`, `session/load`, or `available_commands_update` JSON object.
+/// Mirrors `apps/host/src/sessions/commands.ts`: explicit `[]` yields `.Some([])`, while a
+/// non-empty array with zero parseable entries or a missing/non-array field yields `.None`.
+pub fn acp_extract_available_commands(doc: std.json.Cursor) -> Option<Vec<str>> {
+    let .Some(arr_c) = acp_json_opt_field(doc, "availableCommands") else {
+        return .None
+    }
+    if acp_json_kind_or_null(arr_c) != .Array {
+        return .None
+    }
+    let cmds: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let raw_count: u64 = 0
+    let arr = arr_c
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        raw_count += 1
+        if cmds.len() >= ACP_MAX_COMMANDS {
+            continue
+        }
+        let kind = acp_json_kind_or_null(item)
+        let candidate: Option<str> = if kind == .Object {
+            acp_json_opt_str(item, "name")
+        } else if kind == .Str {
+            acp_json_as_str_opt(item)
+        } else {
+            .None
+        }
+        if candidate is .Some(raw_name) {
+            if acp_clean_command_name(raw_name) is .Some(clean) {
+                if !seen.contains(clean) {
+                    seen.insert(clean.clone())
+                    cmds.push(clean)
+                }
+            }
+        }
+        continue
+    }
+    if raw_count > 0 && cmds.is_empty() {
+        return .None
+    }
+    .Some(cmds)
+}
+
+/// Parses `availableCommands` from a raw JSON object string (e.g. ACP handshake responses).
+pub fn acp_parse_available_commands_json(raw: str) -> Option<Vec<str>> {
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .None
+    }
+    acp_extract_available_commands(doc)
+}
+
+priv fn acp_extract_subagent_meta(update: std.json.Cursor) -> Option<str> {
+    let kind_opt = acp_json_opt_str(update, "kind")
+    let parent_tc = acp_json_opt_str(update, "parentToolCallId")
+    let child_sid = acp_json_opt_str(update, "childSessionId")
+    let subagent_id = acp_json_opt_str(update, "subagentId")
+    let task_id = acp_json_opt_str(update, "taskId")
+    let role_opt = acp_json_opt_str(update, "role")
+    let model_opt = acp_json_opt_str(update, "model")
+    let effect_kind: Option<str> = .None
+    let is_subagent = match kind_opt {
+        .Some(k) => k == "subagent" || k == "agent" || k == "task",
+        .None => false,
+    }
+    if acp_json_opt_field(update, "_meta") is .Some(meta) {
+        if acp_json_kind_or_null(meta) == .Object {
+            if acp_json_opt_str(meta, "effect_kind") is .Some(ek) {
+                if ek == "subagent" {
+                    is_subagent = true
+                }
+                effect_kind = .Some(ek)
+            }
+            if acp_json_opt_field(meta, "subagent") is .Some(sub_c) {
+                is_subagent = true
+                if acp_json_kind_or_null(sub_c) == .Object {
+                    if child_sid.is_none() {
+                        child_sid = acp_json_opt_str(sub_c, "sessionId")
+                    }
+                    if child_sid.is_none() {
+                        child_sid = acp_json_opt_str(sub_c, "childSessionId")
+                    }
+                    if subagent_id.is_none() {
+                        subagent_id = acp_json_opt_str(sub_c, "id")
+                    }
+                    if role_opt.is_none() {
+                        role_opt = acp_json_opt_str(sub_c, "role")
+                    }
+                    if model_opt.is_none() {
+                        model_opt = acp_json_opt_str(sub_c, "model")
+                    }
+                }
+            }
+            if parent_tc.is_none() {
+                parent_tc = acp_json_opt_str(meta, "parentToolCallId")
+            }
+            if child_sid.is_none() {
+                child_sid = acp_json_opt_str(meta, "childSessionId")
+            }
+            if task_id.is_none() {
+                task_id = acp_json_opt_str(meta, "taskId")
+            }
+        }
+    }
+    if !is_subagent && parent_tc.is_none() && child_sid.is_none() && subagent_id.is_none() && task_id.is_none() {
+        return .None
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("subagent", true)
+    if effect_kind is .Some(v) {
+        w.field_str("effectKind", v)
+    }
+    if parent_tc is .Some(v) {
+        w.field_str("parentToolCallId", v)
+    }
+    if child_sid is .Some(v) {
+        w.field_str("childSessionId", v)
+    }
+    if subagent_id is .Some(v) {
+        w.field_str("subagentId", v)
+    }
+    if task_id is .Some(v) {
+        w.field_str("taskId", v)
+    }
+    if role_opt is .Some(v) {
+        w.field_str("role", v)
+    }
+    if model_opt is .Some(v) {
+        w.field_str("model", v)
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn acp_is_valid_json_doc(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let ok = try {
+        let first = cur.next_doc()?
+        if first.is_none() {
+            false
+        } else {
+            let second = cur.next_doc()?
+            second.is_none()
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    ok
+}
+
+priv fn acp_encode_bounded_json_str(clean: str, max_encoded_bytes: u64) -> str {
+    if max_encoded_bytes < 2 {
+        return "\"\""
+    }
+    let full = std.json.encode<str>(clean)
+    if full.len() <= max_encoded_bytes {
+        return full
+    }
+    let limit = max_encoded_bytes - 2
+    loop {
+        let preview = acp_bound_redacted_payload(clean, limit)
+        let enc = std.json.encode<str>(preview)
+        if enc.len() <= max_encoded_bytes || limit == 0 {
+            return if enc.len() <= max_encoded_bytes { enc } else { "\"\"" }
+        }
+        let excess = enc.len() - max_encoded_bytes
+        limit = if limit > excess { limit - excess } else { limit / 2 }
+        continue
+    }
+}
+
+priv fn acp_merge_tool_payload(raw_in: str, subagent_meta: Option<str>) -> str {
+    match subagent_meta {
+        .None => acp_bound_redacted_payload(raw_in, ACP_TOOL_PAYLOAD_CAP_BYTES),
+        .Some(meta) => {
+            let clean_meta = acp_redact_text(meta)
+            if raw_in.is_empty() {
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+            let clean_in = acp_redact_text(raw_in)
+            let prefix = "{\"subagentMeta\":$clean_meta,\"input\":"
+            let overhead = prefix.len() + 1
+            if overhead >= ACP_TOOL_PAYLOAD_CAP_BYTES {
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+            let remaining = ACP_TOOL_PAYLOAD_CAP_BYTES - overhead
+            if clean_in.len() <= remaining && acp_is_valid_json_doc(clean_in) {
+                return "$prefix$clean_in}"
+            }
+            let encoded_in = acp_encode_bounded_json_str(clean_in, remaining)
+            "$prefix$encoded_in}"
+        },
+    }
+}
+
+priv fn acp_merge_subagent_summary_payload(summary_raw: str, subagent_meta: Option<str>) -> str {
+    let clean_summary = acp_redact_text(summary_raw)
+    match subagent_meta {
+        .None => {
+            if clean_summary.is_empty() {
+                ""
+            } else {
+                acp_encode_bounded_json_str(clean_summary, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+        },
+        .Some(meta) => {
+            let clean_meta = acp_redact_text(meta)
+            if clean_summary.is_empty() {
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+            let prefix = "{\"subagentMeta\":$clean_meta,\"summary\":"
+            let overhead = prefix.len() + 1
+            if overhead >= ACP_TOOL_PAYLOAD_CAP_BYTES {
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+            let remaining = ACP_TOOL_PAYLOAD_CAP_BYTES - overhead
+            let encoded_sum = acp_encode_bounded_json_str(clean_summary, remaining)
+            "$prefix$encoded_sum}"
+        },
+    }
+}
+
+priv fn acp_extract_content_text(c: std.json.Cursor) -> Option<str> {
+    let kind = acp_json_kind_or_null(c)
+    if kind == .Str {
+        return acp_json_as_str_opt(c)
+    }
+    if kind == .Object {
+        if acp_json_opt_str(c, "text") is .Some(t) {
+            return .Some(t)
+        }
+        if acp_json_opt_field(c, "content") is .Some(inner) {
+            return acp_extract_content_text(inner)
+        }
+        return .None
+    }
+    if kind == .Array {
+        let out = std.bytes.Bytes.new()
+        let arr = c
+        let parts: u64 = 0
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_extract_content_text(el) is .Some(t) {
+                if parts > 0 {
+                    out.push_byte('\n')
+                }
+                out.push_str(t)
+                parts += 1
+            }
+            continue
+        }
+        if parts > 0 {
+            return .Some(out.into_str_lossy())
+        }
+    }
+    .None
+}

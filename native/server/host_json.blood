@@ -1,0 +1,310 @@
+namespace yuki_server
+
+// ============================================================================
+// Shared JSON Helpers (`native/server/host_json.blood` · Bottom Layer)
+//
+// Borrowing-safe document/object cursor helpers, strict type-checked field
+// readers (Postmortem 187 fail-closed semantics), and `std.json.Writer`
+// convenience helpers.
+//
+// Dependency rule: depends ONLY on `std.*`, `error.blood`, and `host_util.blood`.
+// Never references any domain struct, `HostRuntimeState`, or wire dispatcher.
+// ============================================================================
+
+// ============================================================================
+// Cursor Open & Object Validation
+// ============================================================================
+
+/// Reads the next JSON document from `cur` and validates that its root value is a JSON object.
+pub fn host_json_parse_object(mut cur: std.json.Cursor) -> Result<std.json.Cursor, str> {
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON arguments"),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid JSON arguments")
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON arguments"),
+    }
+    if kind != .Object {
+        return .Err("arguments must be a JSON object")
+    }
+    .Ok(doc)
+}
+
+/// Parses `raw` as any single JSON document and invokes `body` while the backing
+/// buffer remains alive. Returns `.None` if `raw` is empty or invalid JSON.
+pub fn host_json_with_doc<T>(
+    raw: str,
+    body: (std.json.Cursor) -> T fails E,
+) -> Option<T> fails E {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(doc) = doc_opt else {
+        return .None
+    }
+    .Some(body(doc)?)
+}
+
+/// Parses `raw` as a root JSON object and invokes `body` while the backing
+/// buffer remains alive. Returns `.Err(...)` on invalid JSON or non-object root.
+pub fn host_json_with_object<T>(
+    raw: str,
+    body: (std.json.Cursor) -> T fails E,
+) -> Result<T, str> fails E {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(body(doc)?)
+}
+
+// ============================================================================
+// Strict Type-Checked Object Field Readers
+// ============================================================================
+
+/// Reads an optional string field `key` from object cursor `doc`.
+/// - Absent key -> `.Ok(.None)`
+/// - String value -> `.Ok(.Some(s))`
+/// - `null` or any non-string value -> `.Err("'$key' must be a string")`
+pub fn host_json_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON object"),
+        }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+/// Reads an optional boolean field `key` from object cursor `doc`.
+/// - Absent key -> `.Ok(.None)`
+/// - Boolean value -> `.Ok(.Some(b))`
+/// - `null` or any non-boolean value -> `.Err("'$key' must be a boolean")`
+pub fn host_json_opt_bool_checked(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON object"),
+        }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_bool() {
+                .Ok(b) => .Ok(.Some(b)),
+                .Err(_) => .Err("'$key' must be a boolean"),
+            }
+        }
+        continue
+    }
+}
+
+/// Reads an optional `i64` integer field `key` from object cursor `doc`.
+/// - Absent key -> `.Ok(.None)`
+/// - Integer fitting in `i64` -> `.Ok(.Some(v))`
+/// - `null`, float, string, bool, or overflow -> `.Err("'$key' must be an integer")`
+pub fn host_json_opt_i64_checked(doc: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON object"),
+        }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_i64() {
+                .Ok(v) => .Ok(.Some(v)),
+                .Err(_) => .Err("'$key' must be an integer"),
+            }
+        }
+        continue
+    }
+}
+
+/// Reads an optional nullable string field `key` from object cursor `doc`.
+/// - Absent key -> `.Ok(.None)`
+/// - Explicit `null` -> `.Ok(.Some(.None))`
+/// - String value -> `.Ok(.Some(.Some(s)))`
+/// - Any other type -> `.Err("'$key' must be a string or null")`
+pub fn host_json_opt_nullable_str(
+    doc: std.json.Cursor,
+    key: str,
+) -> Result<Option<Option<str>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON object"),
+        }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("invalid JSON value for '$key'"),
+            }
+            if kind == .Null {
+                return .Ok(.Some(.None))
+            }
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(.Some(s))),
+                .Err(_) => .Err("'$key' must be a string or null"),
+            }
+        }
+        continue
+    }
+}
+
+/// Reads an optional nullable `i64` field `key` from object cursor `doc`.
+/// - Absent key -> `.Ok(.None)`
+/// - Explicit `null` -> `.Ok(.Some(.None))`
+/// - Integer fitting in `i64` -> `.Ok(.Some(.Some(v)))`
+/// - Any other type -> `.Err("'$key' must be an integer or null")`
+pub fn host_json_opt_nullable_i64(
+    doc: std.json.Cursor,
+    key: str,
+) -> Result<Option<Option<i64>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON object"),
+        }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("invalid JSON value for '$key'"),
+            }
+            if kind == .Null {
+                return .Ok(.Some(.None))
+            }
+            return match try entry.value.as_i64() {
+                .Ok(v) => .Ok(.Some(.Some(v))),
+                .Err(_) => .Err("'$key' must be an integer or null"),
+            }
+        }
+        continue
+    }
+}
+
+/// Strictly reads an optional array-of-strings field `key` from object cursor `doc` (PM 187).
+/// - Absent key -> `.Ok(.None)`
+/// - Non-array (including `null`) -> `.Err("'$key' must be an array of strings")`
+/// - Any non-string element -> `.Err("'$key[$idx]' must be a string")`
+pub fn host_json_opt_str_array(
+    doc: std.json.Cursor,
+    key: str,
+) -> Result<Option<Vec<str>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON object"),
+        }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") != key {
+            continue
+        }
+        let kind = match try entry.value.kind() {
+            .Ok(k) => k,
+            .Err(_) => return .Err("invalid JSON value for '$key'"),
+        }
+        if kind != .Array {
+            return .Err("'$key' must be an array of strings")
+        }
+        let out: Vec<str> = []
+        let arr = entry.value
+        let idx: u64 = 0u64
+        loop {
+            let elem_opt = try {
+                arr.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return .Err("invalid JSON array element for '$key[$idx]'"),
+            }
+            let .Some(elem) = elem_opt else { break }
+            match try elem.as_str() {
+                .Ok(s) => out.push(s),
+                .Err(_) => return .Err("'$key[$idx]' must be a string"),
+            }
+            idx += 1u64
+            continue
+        }
+        return .Ok(.Some(out))
+    }
+}
+
+/// Strictly reads a string array field `key`, returning `[]` ONLY when `key` is absent (PM 187).
+/// Rejects `null`, non-arrays, and arrays containing any non-string element.
+pub fn host_json_str_array_or_empty(doc: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    match host_json_opt_str_array(doc, key) {
+        .Ok(.Some(items)) => .Ok(items),
+        .Ok(.None) => .Ok([]),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+// ============================================================================
+// Writer Helpers
+// ============================================================================
+
+/// Encodes `items` as a JSON string array (`["a","b"]`).
+pub fn host_json_encode_str_array(items: Vec<str>) -> str {
+    let w = std.json.Writer.with_capacity(16u64 + items.len() * 16u64)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Writes field `key: [...]` containing string elements `items` into an open JSON object writer.
+pub fn host_json_write_str_array(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+}
+
+/// Writes field `key: "val"` or `key: null` into an open JSON object writer.
+pub fn host_json_write_opt_str(mut w: std.json.Writer, key: str, val: Option<str>) {
+    match val {
+        .Some(v) => w.field_str(key, v),
+        .None => w.field_null(key),
+    }
+}
+
+/// Writes field `key: 123` or `key: null` into an open JSON object writer.
+pub fn host_json_write_opt_i64(mut w: std.json.Writer, key: str, val: Option<i64>) {
+    match val {
+        .Some(v) => w.field_i64(key, v),
+        .None => w.field_null(key),
+    }
+}

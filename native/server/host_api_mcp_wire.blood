@@ -1,0 +1,1449 @@
+namespace yuki_server
+
+// ============================================================================
+// Unified Host MCP Session Attachment (`native/server/host_api_mcp_wire.blood`)
+//
+// Wires ALL 8 domain MCP tool suites onto `HostMcpServer` by session role:
+//   - `domain_tasks_register_mcp_tools` (GlobalLeader / ProjectChat / TaskWorker / BugReviewer)
+//   - `domain_schedules_register_mcp_tools` (`list_schedules`, `manage_schedule`)
+//   - `domain_swarms_register_mcp_tools` (10 `swarm_*` tools + `SWARM_TOOLS_INSTRUCTIONS`)
+//   - `domain_artifacts_register_mcp_tools` (5 artifact tools)
+//   - `domain_browser_register_mcp_tools` (22 `yuki-browser` tools, Leader/policy gated)
+//   - `domain_collab_register_mcp_tools` (`request_agent`, `answer_request`, `cancel_request`)
+//   - `domain_plugins_register_mcp_tools` (`show_widget`, `render_ui`, active `mcp:tools`)
+//   - `domain_memory_register_mcp_tools` (5 `memory_*` tools incl. `memory_sql_query`)
+// And attaches the built server & `HostMcpBridge` registration during `api_start_acp_turn`.
+// ============================================================================
+
+/// Canonical host session role governing which MCP tool suites are attached.
+@derive(Copy, Eq)
+pub enum HostSessionMcpRole {
+    GlobalLeader
+    ProjectChat
+    TaskWorker
+    TaskSwarmCoordinator
+    SwarmWorker
+    BugReviewer
+    TaskWorkspaceFreeChat
+    Schedule
+    Naming
+}
+
+pub fn HostSessionMcpRole.as_str(role: HostSessionMcpRole) -> str {
+    match role {
+        .GlobalLeader => "global_leader",
+        .ProjectChat => "project_chat",
+        .TaskWorker => "task_worker",
+        .TaskSwarmCoordinator => "task_swarm_coordinator",
+        .SwarmWorker => "swarm_worker",
+        .BugReviewer => "bug_reviewer",
+        .TaskWorkspaceFreeChat => "task_workspace_free_chat",
+        .Schedule => "schedule",
+        .Naming => "naming",
+    }
+}
+
+/// Session metadata needed to build and attach a role-scoped `HostMcpServer`.
+pub struct HostSessionMcpConfig {
+    pub session_id: str
+    pub role: HostSessionMcpRole
+    pub conversation_id: Option<str>
+    pub task_id: Option<str>
+    pub project_id: Option<str>
+    pub directory_id: Option<str>
+    pub agent_id: str
+    pub agent_label: Option<str>
+    pub is_leader: bool
+    pub bearer_token: str
+    pub include_memory: bool = true
+    pub include_browser: bool = true
+}
+
+/// Constructed role-scoped MCP bundle attached to a live session.
+pub struct HostSessionMcpBundle {
+    pub role: HostSessionMcpRole
+    pub server: HostMcpServer
+    pub registered_suites: Vec<str>
+    pub baseline_server_names: Vec<str>
+    pub browser_attached: bool
+    pub plugin_tool_count: u64
+}
+
+/// Resolves the exact `HostSessionMcpRole` for a session from SQLite state.
+pub fn host_api_resolve_session_mcp_role(
+    db: SqliteDb,
+    purpose: SessionPurpose,
+    conversation_id: Option<str>,
+    task_id: Option<str>,
+    task_run_id: Option<str>,
+    schedule_id: Option<str>,
+) -> HostSessionMcpRole needs { SqliteFfi } {
+    if schedule_id.is_some() {
+        return .Schedule
+    }
+    if purpose == .Naming {
+        return .Naming
+    }
+    // Check Bug Review run or companion subtask first (strictly 1-tool `submit_bug_review` role).
+    if task_run_id is .Some(rid) && !rid.is_empty() {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT role FROM task_run WHERE id = ?1 LIMIT 1;",
+            rid,
+        )) is .Ok(.Some(rrole)) {
+            if rrole == "bug_review" || rrole == "reviewer" {
+                return .BugReviewer
+            }
+        }
+    }
+    if task_id is .Some(tid) && !tid.is_empty() {
+        if (try dt_br_is_review_task(db, tid)) is .Ok(true) {
+            return .BugReviewer
+        }
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;",
+            tid,
+        )) is .Ok(.Some(mode)) {
+            if mode == "swarm" {
+                return .TaskSwarmCoordinator
+            }
+        }
+        return .TaskWorker
+    }
+    if conversation_id is .Some(cid) && !cid.is_empty() {
+        if (try domain_conv_get_global_leader(db)) is .Ok(.Some((global_cid, _))) {
+            if global_cid == cid {
+                return .GlobalLeader
+            }
+        }
+        let conv_meta: Result<Option<(Option<str>, Option<str>, Option<str>)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT swarm_id, workspace_task_id, task_id FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            match s.step()? {
+                .Row => Option.Some((s.column_text_opt(0)?, s.column_text_opt(1)?, s.column_text_opt(2)?)),
+                .Done => Option.None,
+            }
+        }
+        if conv_meta is .Ok(.Some((swarm_opt, ws_tid_opt, c_tid_opt))) {
+            if swarm_opt is .Some(sw) && !sw.is_empty() {
+                return .SwarmWorker
+            }
+            if c_tid_opt.is_none() && ws_tid_opt is .Some(wt) && !wt.is_empty() {
+                return .TaskWorkspaceFreeChat
+            }
+            if c_tid_opt is .Some(ct) && !ct.is_empty() {
+                if (try dt_br_is_review_task(db, ct)) is .Ok(true) {
+                    return .BugReviewer
+                }
+                if (try host_sql_query_opt_text_1(
+                    db,
+                    "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;",
+                    ct,
+                )) is .Ok(.Some(mode)) {
+                    if mode == "swarm" {
+                        return .TaskSwarmCoordinator
+                    }
+                }
+                return .TaskWorker
+            }
+        }
+    }
+    .ProjectChat
+}
+
+/// Checks whether a session belongs to Bug Review (`task_run.role IN ('bug_review','reviewer')`
+/// or companion review subtask via `dt_br_is_review_task`), keeping MCP role & session open in parity.
+pub fn host_api_is_bug_review_session(
+    db: SqliteDb,
+    task_id: Option<str>,
+    task_run_id: Option<str>,
+) -> bool needs { SqliteFfi } {
+    if task_run_id is .Some(rid) && !rid.is_empty() {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT role FROM task_run WHERE id = ?1 LIMIT 1;",
+            rid,
+        )) is .Ok(.Some(rrole)) {
+            if rrole == "bug_review" || rrole == "reviewer" { return true }
+        }
+    }
+    if task_id is .Some(tid) && !tid.is_empty() {
+        if (try dt_br_is_review_task(db, tid)) is .Ok(true) { return true }
+    }
+    false
+}
+
+/// True iff JSON object `raw_json` has key `field` with a non-null JSON value.
+pub fn host_json_has_non_null_field(raw_json: str, field: str) -> bool {
+    if raw_json.trim().is_empty() { return false }
+    let b = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return false }
+    match acp_json_opt_field(doc, field) {
+        .Some(f) => acp_json_kind_or_null(f) != .Null,
+        .None => false,
+    }
+}
+
+/// Checks whether the SQLite memory log index is enabled (default `true` when unset,
+/// falling back to `leader.memory.logIndexEnabled`, matching `domain_memory.blood:325-333`).
+pub fn host_mcp_memory_tools_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
+    if !host_sql_has_table(db, "setting") {
+        return true
+    }
+    match try host_db_get_setting(db, "memory.logIndexEnabled") {
+        .Ok(.Some(row)) => row.value.trim() != "false" && row.value.trim() != "0",
+        .Ok(.None) => match try host_db_get_setting(db, "leader.memory") {
+            .Ok(.Some(lrow)) => match host_json_with_object(lrow.value, { d => acp_json_opt_bool(d, "logIndexEnabled") }) {
+                .Ok(.Some(false)) => false,
+                _ => true,
+            },
+            _ => true,
+        },
+        .Err(_) => true,
+    }
+}
+
+/// Builds a unified role-scoped `HostMcpServer` registering ALL applicable domain MCP tool suites
+/// onto `srv` for `cfg.role`:
+///   - `domain_tasks_register_mcp_tools` (FIRST, because it calls `set_tools`)
+///   - `domain_schedules_register_mcp_tools`
+///   - `domain_swarms_register_mcp_tools`
+///   - `domain_artifacts_register_mcp_tools`
+///   - `domain_browser_register_mcp_tools` (Leader & `policy.mcpTools` gated)
+///   - `domain_collab_register_mcp_tools`
+///   - `domain_plugins_register_mcp_tools`
+///   - `domain_memory_register_mcp_tools`
+pub fn host_api_build_session_mcp_server(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    cfg: HostSessionMcpConfig,
+) -> HostSessionMcpBundle needs { SqliteFfi } fails { ServerError } {
+    let token = if cfg.bearer_token.is_empty() {
+        "tok-${cfg.session_id}"
+    } else {
+        cfg.bearer_token.clone()
+    }
+    let srv = HostMcpServer.new("yuki", .Yuki, .None, token)?
+    let suites: Vec<str> = []
+    let browser_attached = false
+    let plugin_tool_count = 0u64
+
+    let is_restricted = cfg.role == .GlobalLeader || cfg.role == .BugReviewer || cfg.is_leader
+    let is_bug_review = cfg.role == .BugReviewer
+    let has_conv_tools = cfg.role != .Naming && cfg.role != .Schedule && cfg.role != .TaskWorkspaceFreeChat
+
+    if cfg.role == .Naming || cfg.role == .Schedule {
+        let baseline = host_mcp_baseline_server_names(HostMcpBaselinePolicy {
+            purpose: if cfg.role == .Naming { "naming" } else { "schedule" },
+            restricted: false,
+            is_bug_review: false,
+            has_conversation_tools: false,
+            has_browser_tools: false,
+        }, [])
+        return HostSessionMcpBundle {
+            role: cfg.role,
+            server: move srv,
+            registered_suites: suites,
+            baseline_server_names: baseline,
+            browser_attached: false,
+            plugin_tool_count: 0u64,
+        }
+    }
+
+    // 1. Tasks / GlobalLeader / ProjectChat / TaskWorker / BugReviewer suite
+    //    (MUST be registered FIRST because `domain_tasks_register_mcp_tools` uses `srv.set_tools`).
+    match cfg.role {
+        .BugReviewer => {
+            domain_tasks_register_mcp_tools(mut srv, db, .BugReviewer)?
+            suites.push("tasks:bug_reviewer")
+            let baseline = host_mcp_baseline_server_names(HostMcpBaselinePolicy {
+                purpose: "chat",
+                restricted: true,
+                is_bug_review: true,
+                has_conversation_tools: true,
+                has_browser_tools: false,
+            }, [])
+            return HostSessionMcpBundle {
+                role: cfg.role,
+                server: move srv,
+                registered_suites: suites,
+                baseline_server_names: baseline,
+                browser_attached: false,
+                plugin_tool_count: 0u64,
+            }
+        },
+        .GlobalLeader => {
+            domain_tasks_register_mcp_tools(mut srv, db, .GlobalLeader)?
+            suites.push("tasks:global_leader")
+        },
+        .ProjectChat => {
+            domain_tasks_register_mcp_tools(mut srv, db, .ProjectChat)?
+            suites.push("tasks:project_chat")
+        },
+        .TaskWorker | .TaskSwarmCoordinator => {
+            domain_tasks_register_mcp_tools(mut srv, db, .TaskWorker)?
+            suites.push("tasks:task_worker")
+        },
+        .SwarmWorker | .TaskWorkspaceFreeChat | .Schedule | .Naming => (),
+    }
+
+    // 2. Schedules MCP tools (`list_schedules`, `manage_schedule`)
+    if cfg.role == .GlobalLeader
+        || cfg.role == .ProjectChat
+        || cfg.role == .TaskWorker
+        || cfg.role == .TaskSwarmCoordinator
+    {
+        domain_schedules_register_mcp_tools(mut srv)?
+        suites.push("schedules")
+    }
+
+    // 3. Swarms MCP tools (all 10 `swarm_*` tools + `SWARM_TOOLS_INSTRUCTIONS`)
+    if cfg.role == .TaskSwarmCoordinator || cfg.role == .SwarmWorker {
+        domain_swarms_register_mcp_tools(mut srv)?
+        suites.push("swarms")
+    }
+
+    // 4. Artifacts MCP tools (all 5 `*_artifact` / `artifact_data` tools)
+    domain_artifacts_register_mcp_tools(mut srv)?
+    suites.push("artifacts")
+
+    // 5. Inter-agent Collaboration MCP tools (`request_agent`, `answer_request`, `cancel_request`)
+    if cfg.role == .GlobalLeader || cfg.role == .ProjectChat {
+        domain_collab_register_mcp_tools(mut srv)?
+        suites.push("collab")
+    }
+
+    // 6. Embedded Browser MCP tools (`yuki-browser`, gated against Leader & `TaskWorkspaceFreeChat`)
+    if cfg.include_browser && !is_restricted && cfg.role != .TaskWorkspaceFreeChat {
+        let bctx = DomainBrowserMcpContext {
+            conversation_id: cfg.conversation_id.clone(),
+            task_id: cfg.task_id.clone(),
+            directory_id: cfg.directory_id.clone(),
+            agent_id: if cfg.agent_id.is_empty() { .None } else { .Some(cfg.agent_id.clone()) },
+            agent_label: cfg.agent_label.clone(),
+            is_leader: cfg.is_leader || cfg.role == .GlobalLeader,
+        }
+        if domain_browser_register_mcp_tools(mut srv, db, bctx) is .Ok(cnt) && cnt > 0u64 {
+            browser_attached = true
+            suites.push("browser")
+        }
+    }
+
+    // 7. Active Plugin MCP tools (`show_widget`, `render_ui`, `read_widget_guide`, etc.)
+    if rt.subs.plugins is .Some(mgr) {
+        let added = domain_plugins_register_mcp_tools(mgr, mut srv)?
+        plugin_tool_count = added
+        if added > 0u64 {
+            suites.push("plugins")
+        }
+    }
+
+    // 8. Memory MCP tools (`memory_search`, `memory_read`, `memory_hot_cache_*`, `memory_sql_query`)
+    if cfg.include_memory && host_mcp_memory_tools_enabled(db) {
+        domain_memory_register_mcp_tools(mut srv)?
+        suites.push("memory")
+    }
+
+    let baseline = host_mcp_baseline_server_names(HostMcpBaselinePolicy {
+        purpose: "chat",
+        restricted: is_restricted,
+        is_bug_review,
+        has_conversation_tools: has_conv_tools,
+        has_browser_tools: browser_attached,
+    }, [])
+
+    HostSessionMcpBundle {
+        role: cfg.role,
+        server: move srv,
+        registered_suites: suites,
+        baseline_server_names: baseline,
+        browser_attached,
+        plugin_tool_count,
+    }
+}
+
+/// Attaches (or refreshes) the unified role-scoped `HostMcpServer` onto `sess` and registers its
+/// bridge ID in `rt.mcp_bridge` so `api_start_acp_turn` exposes the exact session tool surface.
+pub fn host_api_attach_session_mcp(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut sess: HostLiveSession,
+    purpose: SessionPurpose,
+    task_run_id: Option<str>,
+    schedule_id: Option<str>,
+) -> Option<HostSessionMcpRole> needs { SqliteFfi } {
+    let role = host_api_resolve_session_mcp_role(
+        db,
+        purpose,
+        sess.conversation_id.clone(),
+        sess.task_id.clone(),
+        task_run_id,
+        schedule_id,
+    )
+    let agent_label: Option<str> = match try host_db_get_agent(db, sess.agent_id) {
+        .Ok(.Some(ag)) => .Some(ag.name),
+        _ => .None,
+    }
+    let project_id: Option<str> = match try host_db_get_session(db, sess.session_id) {
+        .Ok(.Some(sr)) => sr.project_id,
+        _ => .None,
+    }
+    let cfg = HostSessionMcpConfig {
+        session_id: sess.session_id.clone(),
+        role,
+        conversation_id: sess.conversation_id.clone(),
+        task_id: sess.task_id.clone(),
+        project_id,
+        directory_id: .None,
+        agent_id: sess.agent_id.clone(),
+        agent_label,
+        is_leader: sess.open_leader || role == .GlobalLeader,
+        bearer_token: "sess-mcp-${role.as_str()}-${sess.session_id}",
+        include_memory: true,
+        include_browser: true,
+    }
+    match try host_api_build_session_mcp_server(db, rt, cfg) {
+        .Ok(bundle) => {
+            let bridge_id = "mcp-${sess.session_id}"
+            rt.mcp_bridge.register(bridge_id, bundle.server.name, bundle.server.role)
+            sess.mcp_server = .Some(move bundle.server)
+            .Some(bundle.role)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Routes a single JSON-RPC 2.0 MCP line through a live session's attached `HostMcpServer`
+/// and `HostMcpBridge` with durable SQLite `mcp_tool_idempotency` dedup on `db`.
+pub fn host_api_route_session_mcp_line(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    session_id: str,
+    line: str,
+    now_ms: i64,
+) -> Vec<str> needs { SqliteFfi, std.sys.Random } {
+    let bridge_id = "mcp-$session_id"
+    let shim_epoch: i64 = match rt.mcp_bridge.targets.get_view(bridge_id) {
+        .Some(t) => t.shim_epoch,
+        .None => 0i64,
+    }
+    let idem_key_opt: Option<str> = {
+        let lb = host_str_bytes(line)
+        let lcur = std.json.Cursor.new(lb.view_of())
+        match try lcur.next_doc() {
+            .Ok(.Some(doc)) => host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc),
+            _ => .None,
+        }
+    }
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id {
+            let srv_opt = std.mem.replace(mut rt.sessions[i].mcp_server, .None)
+            return match move srv_opt {
+                .Some(srv) => {
+                    if idem_key_opt is .Some(key) {
+                        if (try lib_mcp_idem_get(db, key, now_ms, HOST_MCP_IDEMPOTENCY_TTL_MS)) is .Ok(.Some(cached)) {
+                            srv.dedup_hits += 1u64
+                            rt.sessions[i].mcp_server = .Some(move srv)
+                            return [cached]
+                        }
+                    }
+                    let no_db: Option<SqliteDb> = .None
+                    defer { match move no_db { .Some(d) => d.close_quiet(), .None => () } }
+                    let replies = rt.mcp_bridge.from_remote(mut srv, no_db, bridge_id, line, now_ms)
+                    if idem_key_opt is .Some(key) && replies.len() == 1u64 {
+                        let r0 = replies[0]
+                        if !r0.contains("\"error\"") && !r0.contains("\"isError\":true") {
+                            if (try lib_mcp_idem_set(db, key, r0, now_ms)) is .Err(_) { () }
+                        }
+                    }
+                    rt.sessions[i].mcp_server = .Some(move srv)
+                    move replies
+                },
+                .None => {
+                    let ids = mcp_jsonrpc_ids_of(line)
+                    mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "no MCP server attached to session '$session_id'")
+                },
+            }
+        }
+    }
+    let ids = mcp_jsonrpc_ids_of(line)
+    mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "session '$session_id' is not live")
+}
+
+/// Owner HTTP handler for `POST /api/v1/sessions/mcp` (`{ sessionId, line }`) routing JSON-RPC
+/// through a live session's attached `HostMcpServer` with SQLite `mcp_tool_idempotency` dedup.
+pub fn host_api_try_http_mcp(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    body: str,
+    now_ms: i64,
+) -> (u16, str, str) needs { SqliteFfi, std.sys.Random } {
+    let cur = std.json.Cursor.new(body)
+    let sid = acp_json_opt_str(cur, "sessionId") ?? ""
+    let line = acp_json_opt_str(cur, "line") ?? ""
+    if sid.is_empty() || line.is_empty() {
+        return (400u16, "Bad Request", "{\"ok\":false,\"error\":\"sessionId and line are required\"}")
+    }
+    let replies = host_api_route_session_mcp_line(db, mut rt, sid, line, now_ms)
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("replies")
+    w.begin_array()
+    for i in 0..replies.len() { w.str(replies[i]) }
+    w.end_array()
+    w.end_object()
+    (200u16, "OK", w.finish())
+}
+
+/// Per-turn metadata attached onto `HostLiveSession` BEFORE prompt send so synchronous turn
+/// settlement inside `api_start_acp_turn` still receives seen_seq, cursors, and schedule workspace.
+pub struct HostTurnLaunchExtras {
+    pub briefing_seen_seq: Option<i64> = .None
+    pub facts_delta_snaps: Vec<DtFactsCursorSnap> = []
+    pub shared_reports_cursor: Option<(str, str, i64, str)> = .None
+    pub schedule_workspace: Option<DschedPreparedWorkspace> = .None
+    pub schedule_deadline_ms: Option<i64> = .None
+}
+
+/// Runs post-settlement hooks for a session whose turn just finished (either synchronously inside
+/// `api_start_acp_turn` or asynchronously inside `host_api_poll_live_sessions`).
+pub fn host_api_finish_settled_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut sess: HostLiveSession,
+    settled_turn_id: str,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let pre_cid = sess.conversation_id.clone()
+    let pre_sch_id = sess.schedule_id.clone()
+    let pre_srun_id = sess.schedule_run_id.clone()
+    if pre_cid is .Some(scid) { let _ = rt.retirement.end_run(scid) }
+    sess.briefing_seen_seq = .None
+    sess.schedule_deadline_ms = .None
+    let snaps = std.mem.replace(mut sess.pending_facts_snaps, [])
+    let rep_cur = std.mem.replace(mut sess.pending_reports_cursor, .None)
+    let ws_opt = std.mem.replace(mut sess.schedule_workspace, .None)
+    let snap = host_reply_fold_snapshot(sess.reply_fold, true)
+    let st_str = sess.reply_fold.last_status.clone()
+    let err_str = sess.reply_fold.last_error.clone()
+    host_api_after_turn_settled(
+        db, mut rt, pre_cid, settled_turn_id, pre_sch_id, pre_srun_id, st_str, snap.text, err_str,
+        snaps, rep_cur, ws_opt, now_ms, mut out,
+    )
+}
+
+/// Actively reaps a schedule session that hit its 30m timeout OR requested interactive input
+/// (`schedule_deadline_ms == .Some(0i64)`), settling the run as failed and cleaning its worktree.
+pub fn host_api_reap_expired_schedule(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    move sess: HostLiveSession,
+    deadline_ms: i64,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sch_id_opt = sess.schedule_id.clone()
+    let srun_id_opt = sess.schedule_run_id.clone()
+    let dk_opt = sess.active_dispatch_key.clone()
+    let f_opt: Option<ExecutionFence> = match sess.active_fence { .Some(f) => .Some(f.clone_fence()), .None => .None }
+    let ws_opt = std.mem.replace(mut sess.schedule_workspace, .None)
+    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "schedule_timeout", 200u64)
+    if dk_opt is .Some(dk) { if (try host_db_dispatch_mark_failed(db, dk, f_opt, now_ms)) is .Err(_) { () } }
+    let err_txt = if deadline_ms == 0i64 {
+        "Scheduled session requested interactive input"
+    } else {
+        "Scheduled session timed out after 1800s"
+    }
+    if sch_id_opt is .Some(sid) && srun_id_opt is .Some(rid) {
+        host_api_settle_schedule_prep_failure(db, sid, rid, false, .None, err_txt, now_ms, mut out)
+    }
+    if ws_opt is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) }
+}
+
+/// Cleans up a schedule worktree on session cancel (removing both the directory AND its
+/// `.git/worktrees/` registration via `git worktree remove --force`) without requiring `std.sys.Env`.
+pub fn host_api_cleanup_schedule_workspace_on_cancel(
+    ws: DschedPreparedWorkspace,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(target) = ws.worktree_path else { return true }
+    let reserved = SwarmDirIdentity { dev: ws.worktree_dev, ino: ws.worktree_ino }
+    let owned = match swarm_read_dir_identity(target) {
+        .Some(cur) => cur.dev == reserved.dev && cur.ino == reserved.ino,
+        .None => false,
+    }
+    if !owned { return false }
+    if ws.repo_cwd is .Some(repo) && !repo.is_empty() {
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "worktree")
+        std.sys.arg(mut cmd, "remove")
+        std.sys.arg(mut cmd, "--force")
+        std.sys.arg(mut cmd, target)
+        std.sys.in_dir(mut cmd, repo)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code { code: 0u8 } {
+            return true
+        }
+    }
+    match try swarm_safe_rollback_dir(target, reserved) {
+        .Ok(.Removed) => true,
+        _ => match try std.sys.Fs.exists(target) { .Ok(false) => true, _ => false },
+    }
+}
+
+// ============================================================================
+// Live Reply Folding (`M-053` · `apps/host/src/conversations/reply.ts`)
+// ============================================================================
+
+/// One tool call tracked during a live reply turn (`ToolActivity`).
+pub struct HostReplyToolActivity {
+    pub id: str
+    pub name: str
+    pub input_json: str
+    pub output: Option<str>
+    pub status: str
+    pub details_json: Option<str>
+}
+
+/// Ordered block stream used to compute `splitReply(blocks)` -> `{ process, answer }`.
+pub enum HostReplyBlock {
+    Thinking { text: str }
+    Text { text: str }
+    Tool { id: str }
+    Steer
+}
+
+/// Live per-turn folding accumulator attached to `HostLiveSession`.
+pub struct HostReplyFoldState {
+    pub blocks: Vec<HostReplyBlock>
+    pub activity: Vec<HostReplyToolActivity>
+    pub widget_inputs: Map<str, str>
+    pub last_persist_ms: i64
+    pub fork_session: Option<str>
+    pub fork_anchor: Option<str>
+    pub dirty: bool
+    pub last_status: str
+    pub last_error: Option<str>
+}
+
+pub fn HostReplyFoldState.new() -> HostReplyFoldState {
+    HostReplyFoldState {
+        blocks: [],
+        activity: [],
+        widget_inputs: Map.new(),
+        last_persist_ms: 0i64,
+        fork_session: .None,
+        fork_anchor: .None,
+        dirty: false,
+        last_status: "completed",
+        last_error: .None,
+    }
+}
+
+pub fn HostReplyFoldState.reset(mut f: HostReplyFoldState, fork_session: Option<str>, fork_anchor: Option<str>) {
+    f.blocks = []
+    f.activity = []
+    f.widget_inputs = Map.new()
+    f.last_persist_ms = 0i64
+    f.fork_session = fork_session.clone()
+    f.fork_anchor = fork_anchor.clone()
+    f.dirty = false
+    f.last_status = "completed"
+    f.last_error = .None
+}
+
+/// Materialized reply fields written to `message.{text, thinking, data}`.
+pub struct HostReplySnapshot {
+    pub text: str
+    pub thinking: str
+    pub activity_json: str
+    pub process_json: str
+}
+
+priv fn prompt_is_show_widget_tool(name: str) -> bool {
+    name == "show_widget" || host_ends_with(name, "__show_widget")
+}
+
+priv fn prompt_is_render_ui_tool(name: str) -> bool {
+    name == "render_ui" || host_ends_with(name, "__render_ui")
+}
+
+priv fn prompt_extract_widget_details(name: str, raw_json: str) -> Option<str> {
+    if !prompt_is_show_widget_tool(name) && !prompt_is_render_ui_tool(name) { return .None }
+    if raw_json.trim().is_empty() { return .None }
+    let b = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    let wc: Option<str> = if prompt_is_show_widget_tool(name) { acp_json_opt_str(doc, "widget_code") } else { .None }
+    let code: Option<str> = if prompt_is_render_ui_tool(name) { acp_json_opt_str(doc, "code") } else { .None }
+    let title = acp_json_opt_str(doc, "title")
+    if wc.is_none() && code.is_none() && title.is_none() { return .None }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if wc is .Some(v) { w.field_str("widget_code", v) }
+    if code is .Some(v) { w.field_str("code", v) }
+    if title is .Some(v) { w.field_str("title", v) }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn prompt_compact_cursor(cur: std.json.Cursor, depth: u64) -> str {
+    if depth > 12u64 { return "\"…\"" }
+    match acp_json_kind_or_null(cur) {
+        .Str => {
+            let s = acp_json_as_str_opt(cur) ?? ""
+            if s.len() > HOST_REPLY_MAX_VALUE {
+                let clipped = "${prompt_utf8_prefix(s, HOST_REPLY_MAX_VALUE)}… (${s.len()} characters)"
+                return std.json.encode<str>(clipped)
+            }
+            std.json.encode<str>(s)
+        },
+        .Array => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            out.push_byte('[')
+            let it = cur
+            let count = 0u64
+            let kept = 0u64
+            while acp_json_next_elem(mut it) is .Some(el) {
+                if kept < HOST_REPLY_MAX_ITEMS {
+                    if kept > 0u64 { out.push_byte(',') }
+                    out.push_str(prompt_compact_cursor(el, depth + 1u64))
+                    kept += 1u64
+                }
+                count += 1u64
+            }
+            if count > HOST_REPLY_MAX_ITEMS {
+                if kept > 0u64 { out.push_byte(',') }
+                let rem = count - HOST_REPLY_MAX_ITEMS
+                out.push_str(std.json.encode<str>("… ($rem more)"))
+            }
+            out.push_byte(']')
+            out.into_str_lossy()
+        },
+        _ => match try cur.raw() {
+            .Ok(slice) => {
+                let b = std.bytes.Bytes.with_capacity(slice.len)
+                b.push_bytes(slice)
+                b.into_str_lossy()
+            },
+            .Err(_) => "{}",
+        },
+    }
+}
+
+priv fn prompt_compact_tool_input(raw_input: str) -> str {
+    let trimmed = raw_input.trim()
+    if trimmed.is_empty() { return "{}" }
+    let b = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else {
+        if trimmed.len() > HOST_REPLY_MAX_VALUE {
+            let clipped = "${prompt_utf8_prefix(trimmed, HOST_REPLY_MAX_VALUE)}… (${trimmed.len()} characters)"
+            return "{\"input\":${std.json.encode<str>(clipped)}}"
+        }
+        return "{\"input\":${std.json.encode<str>(trimmed)}}"
+    }
+    let out = prompt_compact_cursor(doc, 0u64)
+    if out.len() > HOST_REPLY_MAX_INPUT { "{\"tooLargeToKeep\":true}" } else { out }
+}
+
+/// Feeds one `DriverEvent` into `HostReplyFoldState`; returns `true` when content changed.
+pub fn host_reply_fold_on_event(mut fold: HostReplyFoldState, ev: DriverEvent) -> bool {
+    match ev.payload {
+        .TextDelta { text } => {
+            if text.is_empty() { return false }
+            let n = fold.blocks.len()
+            if n > 0u64 {
+                if fold.blocks[n - 1u64] is .Text { text: prev } {
+                    fold.blocks[n - 1u64] = .Text { text: "$prev$text" }
+                    fold.dirty = true
+                    return true
+                }
+            }
+            fold.blocks.push(.Text { text: text.clone() })
+            fold.dirty = true
+            true
+        },
+        .ThinkingDelta { text } => {
+            if text.is_empty() { return false }
+            let n = fold.blocks.len()
+            if n > 0u64 {
+                if fold.blocks[n - 1u64] is .Thinking { text: prev } {
+                    fold.blocks[n - 1u64] = .Thinking { text: "$prev$text" }
+                    fold.dirty = true
+                    return true
+                }
+            }
+            fold.blocks.push(.Thinking { text: text.clone() })
+            fold.dirty = true
+            true
+        },
+        .ToolCallStarted { call_id, name, raw_input } => {
+            if prompt_extract_widget_details(name, raw_input) is .Some(wd) {
+                fold.widget_inputs.insert(call_id.clone(), wd)
+            }
+            let input_json = prompt_compact_tool_input(raw_input)
+            fold.activity.push(HostReplyToolActivity {
+                id: call_id.clone(),
+                name: name.clone(),
+                input_json,
+                output: .None,
+                status: "running",
+                details_json: .None,
+            })
+            fold.blocks.push(.Tool { id: call_id.clone() })
+            fold.dirty = true
+            true
+        },
+        .ToolCallFinished { call_id, result, is_error } => {
+            let trimmed_out: Option<str> = if result.is_empty() {
+                .None
+            } else {
+                .Some(prompt_utf8_prefix(result, HOST_REPLY_MAX_OUTPUT))
+            }
+            for i in 0..fold.activity.len() {
+                if fold.activity[i].id == call_id {
+                    fold.activity[i].output = trimmed_out
+                    fold.activity[i].status = if is_error { "failed" } else { "completed" }
+                    if !is_error {
+                        if fold.widget_inputs.get_view(call_id) is .Some(wd) {
+                            fold.activity[i].details_json = .Some(wd.to_owned())
+                        }
+                    }
+                    fold.dirty = true
+                    return true
+                }
+            }
+            false
+        },
+        .SteerApplied { .. } => {
+            fold.blocks.push(.Steer)
+            fold.dirty = true
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Computes canonical `replyOf` / `splitReply` snapshot (`text`, `thinking`, `activity_json`, `process_json`).
+pub fn host_reply_fold_snapshot(fold: HostReplyFoldState, is_final: bool) -> HostReplySnapshot {
+    let n = fold.blocks.len()
+    let answer_start = n
+    while answer_start > 0u64 {
+        if fold.blocks[answer_start - 1u64] is .Text { .. } {
+            answer_start -= 1u64
+        } else {
+            break
+        }
+    }
+    let ans_buf = std.bytes.Bytes.with_capacity(256)
+    let ans_cnt: u64 = 0u64
+    for i in answer_start..n {
+        if fold.blocks[i] is .Text { text } && !text.is_empty() {
+            if ans_cnt > 0u64 { ans_buf.push_str("\n\n") }
+            ans_buf.push_str(text)
+            ans_cnt += 1u64
+        }
+    }
+    let think_buf = std.bytes.Bytes.with_capacity(256)
+    let think_cnt: u64 = 0u64
+    for i in 0..n {
+        if fold.blocks[i] is .Thinking { text } && !text.is_empty() {
+            if think_cnt > 0u64 { think_buf.push_str("\n\n") }
+            think_buf.push_str(text)
+            think_cnt += 1u64
+        }
+    }
+    let pw = std.json.Writer.with_capacity(256)
+    pw.begin_array()
+    for i in 0..answer_start {
+        match fold.blocks[i] {
+            .Thinking { text } => {
+                pw.begin_object()
+                pw.field_str("type", "thinking")
+                pw.field_str("text", text)
+                pw.end_object()
+            },
+            .Text { text } => {
+                pw.begin_object()
+                pw.field_str("type", "text")
+                pw.field_str("text", text)
+                pw.end_object()
+            },
+            .Tool { id } => {
+                pw.begin_object()
+                pw.field_str("type", "tool")
+                pw.field_str("id", id)
+                pw.end_object()
+            },
+            .Steer => {
+                pw.begin_object()
+                pw.field_str("type", "steer")
+                pw.end_object()
+            },
+        }
+    }
+    pw.end_array()
+
+    let aw = std.json.Writer.with_capacity(256)
+    aw.begin_array()
+    for i in 0..fold.activity.len() {
+        let a = fold.activity[i]
+        let eff_status = if is_final && a.status == "running" { "failed" } else { a.status.clone() }
+        aw.begin_object()
+        aw.field_str("id", a.id)
+        aw.field_str("name", a.name)
+        aw.field_raw("input", a.input_json) ?? aw.field_raw("input", "{}") ?? ()
+        if a.output is .Some(o) && !o.is_empty() { aw.field_str("output", o) }
+        aw.field_str("status", eff_status)
+        if a.details_json is .Some(dj) && !dj.is_empty() {
+            aw.field_raw("details", dj) ?? ()
+        }
+        aw.end_object()
+    }
+    aw.end_array()
+
+    HostReplySnapshot {
+        text: ans_buf.into_str_lossy(),
+        thinking: think_buf.into_str_lossy(),
+        activity_json: aw.finish(),
+        process_json: pw.finish(),
+    }
+}
+
+/// Persists paced mid-turn reply streaming state and emits a `conversations.<cid>` push when due.
+pub fn host_api_persist_live_reply_paced(
+    db: SqliteDb,
+    mut sess: HostLiveSession,
+    force: bool,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi } {
+    if !sess.reply_fold.dirty { return }
+    let .Some(cid) = sess.conversation_id else { return }
+    let .Some(turn_id) = sess.active_turn_id else { return }
+    if !force && sess.reply_fold.last_persist_ms > 0i64 && (now_ms - sess.reply_fold.last_persist_ms) < HOST_REPLY_PERSIST_PACE_MS {
+        return
+    }
+    let snap = host_reply_fold_snapshot(sess.reply_fold, false)
+    if (try host_db_persist_live_reply(
+        db, turn_id, snap, sess.reply_fold.fork_session, sess.reply_fold.fork_anchor, now_ms,
+    )) is .Ok(_) {
+        sess.reply_fold.last_persist_ms = now_ms
+        sess.reply_fold.dirty = false
+        let ew = std.json.Writer.with_capacity(128)
+        ew.begin_object()
+        ew.field_str("conversationId", cid)
+        ew.field_str("messageId", turn_id)
+        ew.end_object()
+        out.push(HostWireOutboundEvent {
+            target: "conversations.$cid",
+            name: "chat:reply_updated",
+            data_json: ew.finish(),
+            at_ms: now_ms,
+        })
+    }
+}
+
+// ============================================================================
+// Crash Recovery, Remote `AwayReply` & Shutdown (`M-056`)
+// ============================================================================
+
+/// Surviving remote reply awaiting its SSH daemon reconnect (`reply-recovery.ts::AwayReply`).
+pub struct HostAwayReply {
+    pub reply_id: str
+    pub conversation_id: str
+    pub agent_id: str
+    pub machine_id: str
+    pub session_id: str
+    pub run_from: Option<i64>
+}
+
+/// Tracks remote replies across host startup until each remote SSH machine resolves `online`/`down`.
+pub struct HostAwayReplyTracker {
+    pub pending: Vec<HostAwayReply>
+}
+
+pub fn HostAwayReplyTracker.new() -> HostAwayReplyTracker {
+    HostAwayReplyTracker { pending: [] }
+}
+
+pub fn HostAwayReplyTracker.has_machine(t: HostAwayReplyTracker, machine_id: str) -> bool {
+    for i in 0..t.pending.len() {
+        if t.pending[i].machine_id == machine_id { return true }
+    }
+    false
+}
+
+/// Scans SQLite for surviving remote replies on non-primary machines with live `native_id` sessions
+/// and registers them in `tracker` so SSH reconnect can rejoin them from `runFrom` (PM 208 / M-056).
+pub fn host_api_collect_away_replies(
+    db: SqliteDb,
+    mut tracker: HostAwayReplyTracker,
+) -> Vec<HostAwayReply> needs { SqliteFfi } fails { ServerError } {
+    let primary_mid = host_db_primary_machine_id(db)?
+    let stmt = db.prepare(
+        "SELECT m.id, m.conversation_id, m.agent_id, COALESCE(a.machine_id, 'primary'),
+                s.id, json_extract(m.data, '$.runFrom')
+         FROM message m
+         JOIN agent a ON a.id = m.agent_id AND a.deleted_at IS NULL
+         JOIN participant p ON p.conversation_id = m.conversation_id AND p.agent_id = m.agent_id
+         JOIN session s ON s.id = p.session_id AND s.retired = 0 AND s.native_id IS NOT NULL AND s.native_id <> ''
+         WHERE m.author = 'agent' AND m.status IN ('working', 'waiting_for_input', 'stopping')
+           AND COALESCE(a.machine_id, 'primary') NOT IN ('primary', ?1)
+         ORDER BY m.created_at ASC, m.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, primary_mid)?
+    let found: Vec<HostAwayReply> = []
+    while stmt.step()? is .Row {
+        let item = HostAwayReply {
+            reply_id: stmt.column_text(0)?,
+            conversation_id: stmt.column_text(1)?,
+            agent_id: stmt.column_text(2)?,
+            machine_id: stmt.column_text(3)?,
+            session_id: stmt.column_text(4)?,
+            run_from: stmt.column_i64_opt(5)?,
+        }
+        let dup = for j in 0..tracker.pending.len() {
+            if tracker.pending[j].reply_id == item.reply_id { break true }
+        } else { false }
+        if !dup { tracker.pending.push(item.clone()) }
+        found.push(item)
+    }
+    found
+}
+
+/// Settles or rejoins tracked remote `AwayReply` entries for `machine_id` once SSH standing resolves.
+pub fn host_api_rejoin_machine_replies(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    machine_id: str,
+    standing_online: bool,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let prev = std.mem.replace(mut rt.away_replies.pending, [])
+    let matched: Vec<HostAwayReply> = []
+    for item in move prev {
+        if item.machine_id == machine_id {
+            matched.push(item)
+        } else {
+            rt.away_replies.pending.push(item)
+        }
+    }
+    let out: Vec<HostWireOutboundEvent> = []
+    if matched.is_empty() { return out }
+    if standing_online {
+        host_api_reattach_remote_dispatches(db, mut rt, now_ms)?
+        for i in 0..matched.len() {
+            let cid = matched[i].conversation_id
+            out.push(HostWireOutboundEvent {
+                target: "conversations.$cid",
+                name: "chat:remote_rejoined",
+                data_json: "{\"replyId\":${std.json.encode<str>(matched[i].reply_id)},\"machineId\":${std.json.encode<str>(machine_id)}}",
+                at_ms: now_ms,
+            })
+        }
+        return out
+    }
+    db.with_transaction() {
+        for i in 0..matched.len() {
+            let m = matched[i]
+            let st_opt = host_sql_query_opt_text_1(db, "SELECT status FROM message WHERE id = ?1 LIMIT 1;", m.reply_id)?
+            let .Some(cur_st) = st_opt else { continue }
+            if cur_st == "stopping" {
+                let u = db.prepare(
+                    "UPDATE message SET status='stopped', data=json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'),
+                            revision=revision+1, updated_at=?2 WHERE id=?1 AND status='stopping';",
+                )?
+                defer u.finalize_quiet()
+                u.bind_text(1, m.reply_id)?
+                u.bind_i64(2, now_ms)?
+                let _ = u.step()?
+            } else if cur_st == "working" || cur_st == "waiting_for_input" {
+                let u = db.prepare(
+                    "UPDATE message SET status='failed',
+                            text=COALESCE(NULLIF(text,''), ?2),
+                            data=json_set(json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'),'$.code','restart'),
+                            revision=revision+1, text_revision=text_revision+1, updated_at=?3
+                     WHERE id=?1 AND status IN ('working','waiting_for_input');",
+                )?
+                defer u.finalize_quiet()
+                u.bind_text(1, m.reply_id)?
+                u.bind_text(2, HOST_RESTART_TEXT)?
+                u.bind_i64(3, now_ms)?
+                let _ = u.step()?
+            }
+            out.push(HostWireOutboundEvent {
+                target: "conversations.${m.conversation_id}",
+                name: "chat:reply_interrupted",
+                data_json: "{\"replyId\":${std.json.encode<str>(m.reply_id)},\"code\":\"restart\"}",
+                at_ms: now_ms,
+            })
+        }
+    }?
+    out
+}
+
+/// Polls tracked remote `AwayReply` machines against `machine.status` so remote turns rejoin when
+/// standing connectivity comes online or settle cleanly when the remote machine is offline/gone (`M-056`).
+pub fn host_api_poll_away_replies(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if rt.away_replies.pending.is_empty() { return }
+    let mids: Vec<str> = []
+    for i in 0..rt.away_replies.pending.len() {
+        let mid = rt.away_replies.pending[i].machine_id
+        let seen = for j in 0..mids.len() { if mids[j] == mid { break true } } else { false }
+        if !seen { mids.push(mid.clone()) }
+    }
+    for i in 0..mids.len() {
+        let mid = mids[i]
+        if !rt.away_replies.has_machine(mid) { continue }
+        let action: Option<bool> = match try host_db_get_machine(db, mid) {
+            .Ok(.None) => .Some(false),
+            .Ok(.Some(m)) => if m.status == "online" {
+                .Some(true)
+            } else {
+                // PM 180 / PM 208: keep waiting while an active remote dispatch lease exists
+                // or while the SSH host is still trying/kept; only settle down on terminal failure.
+                let has_lease = (try host_sql_exists_1(
+                    db,
+                    "SELECT 1 FROM execution_dispatch WHERE machine_id = ?1 AND phase IN ('pending','claimed','delivered') LIMIT 1;",
+                    mid,
+                )) is .Ok(true)
+                if has_lease {
+                    .None
+                } else {
+                    let ssh_st: Result<Option<(str, i64)>, ServerError> = try {
+                        let ss = db.prepare(
+                            "SELECT COALESCE(c.status, 'disconnected'), COALESCE(c.kept, 0)
+                             FROM ssh_host h LEFT JOIN ssh_connection c ON c.host_id = h.id
+                             WHERE h.machine_id = ?1 AND h.removed_at IS NULL LIMIT 1;",
+                        )?
+                        defer ss.finalize_quiet()
+                        ss.bind_text(1, mid)?
+                        match ss.step()? {
+                            .Row => Option.Some((ss.column_text(0)?, ss.column_i64(1))),
+                            .Done => Option.None,
+                        }
+                    }
+                    match ssh_st {
+                        .Ok(.Some((st, kept))) => if st == "auth-failed" || st == "reconnection-failed" || st == "error" || (st == "disconnected" && kept == 0i64) {
+                            .Some(false)
+                        } else {
+                            .None
+                        },
+                        .Ok(.None) => if m.status == "error" { .Some(false) } else { .None },
+                        .Err(_) => .None,
+                    }
+                }
+            },
+            .Err(_) => .None,
+        }
+        if action is .Some(online) {
+            if (try host_api_rejoin_machine_replies(db, mut rt, mid, online, now_ms)) is .Ok(evs) {
+                for ev in move evs { out.push(move ev) }
+            }
+        }
+    }
+}
+/// and local pending reply queue without failing remote replies.
+pub fn host_api_withdraw_queued_holds(mut rt: HostRuntimeState) -> u64 {
+    let cleared = rt.pending_replies.len()
+    rt.pending_replies = []
+    for i in 0..rt.sessions.len() {
+        let held = rt.sessions[i].engine.holds.len()
+        if held > 0u64 {
+            rt.sessions[i].engine.holds = []
+            cleared += held
+        }
+    }
+    cleared
+}
+
+/// Shutdown hook (`M-056` `detachRemote`): detaches all remote SSH bridges cleanly without sending
+/// remote `abort`/`dispose` so remote daemon turns survive local host shutdown (PM 208).
+pub fn host_api_detach_remote(mut rt: HostRuntimeState) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let detached = 0u64
+    let prev = std.mem.replace(mut rt.sessions, [])
+    for sess in move prev {
+        if sess.backend is .Remote { .. } {
+            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "host_shutdown", 50u64)
+            detached += 1u64
+        } else {
+            rt.sessions.push(move sess)
+        }
+    }
+    rt.away_replies.pending = []
+    detached
+}
+
+// ============================================================================
+// Post-Commit Settlement, Schedule Prep Failure & Ask Cleanup Hooks
+// ============================================================================
+
+/// Post-commit turn settlement hooks (`M-055`/`M-063`/`M-066`/`M-075`/`M-078`/`M-099`).
+pub fn host_api_after_turn_settled(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id_opt: Option<str>,
+    turn_id: str,
+    schedule_id_opt: Option<str>,
+    schedule_run_id_opt: Option<str>,
+    status: str,
+    output_text: str,
+    error_opt: Option<str>,
+    facts_snaps: Vec<DtFactsCursorSnap>,
+    reports_cursor: Option<(str, str, i64, str)>,
+    sched_ws_opt: Option<DschedPreparedWorkspace>,
+    at: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !facts_snaps.is_empty() {
+        if conv_id_opt is .Some(cid) && !cid.is_empty() {
+            if (try db.with_transaction() { dt_orch_commit_facts_cursor_tx(db, cid, facts_snaps, at)? }) is .Err(_) { () }
+        }
+    }
+    if reports_cursor is .Some((pid, aid, sat, sid)) {
+        if (try db.with_transaction() { dt_orch_shared_reports_commit_tx(db, pid, aid, sat, sid)? }) is .Err(_) { () }
+    }
+    if conv_id_opt is .Some(cid) && !cid.is_empty() {
+        let _ = domain_swarms_on_lane_settled(db, mut rt, cid, at)
+        if status == "completed" {
+            if (try domain_conv_mentions_wake(db, turn_id, at)) is .Ok(woken) {
+                for wi in 0..woken.len() {
+                    rt.pending_replies.push(woken[wi].clone())
+                }
+            }
+        }
+        if (try {
+            let qs = db.prepare("SELECT id FROM message WHERE conversation_id = ?1 AND author = 'agent' AND status = 'queued' ORDER BY seq ASC LIMIT 1;")?
+            defer qs.finalize_quiet()
+            qs.bind_text(1, cid)?
+            if qs.step()? is .Row {
+                let qid = qs.column_text(0)?
+                if !host_vec_contains_str(rt.pending_replies, qid) { rt.pending_replies.push(qid) }
+            }
+            ()
+        }) is .Err(_) { () }
+        let ch_rt = ChannelRuntimeState.new(ChannelEndpoints.production())
+        let ch_dirty: Vec<str> = []
+        if status == "completed" {
+            let _ = domain_channels_deliver(db, mut ch_rt, rt.subs.data_dir, turn_id, at, mut ch_dirty)
+        }
+        let _ = domain_channels_done(db, mut ch_rt, turn_id)
+        domain_channels_stop_all(move ch_rt)
+        for di in 0..ch_dirty.len() {
+            out.push(HostWireOutboundEvent { target: ch_dirty[di].clone(), name: "channel:updated", data_json: "{}", at_ms: at })
+        }
+    }
+    if schedule_id_opt is .Some(sch_id) && schedule_run_id_opt is .Some(srun_id) {
+        if (try host_db_get_schedule_run(db, srun_id)) is .Ok(.Some(srun)) {
+            if srun.conversation_id.is_none() {
+                let capped: Option<str> = if output_text.trim().is_empty() {
+                    .None
+                } else {
+                    .Some(prompt_utf8_prefix(output_text, HOST_DSCHED_MAX_OUTPUT_CHARS))
+                }
+                let mat_res = try dsched_materialize_run_result(db, DschedRunResultInput {
+                    run_id: srun_id.clone(),
+                    schedule_id: sch_id.clone(),
+                    trigger: srun.trigger,
+                    scheduled_for: srun.scheduled_for,
+                    started_at: srun.started_at,
+                    finished_at: at,
+                    status: if status == "completed" { "succeeded" } else { "failed" },
+                    agent_id: srun.agent_id,
+                    runtime_id: srun.runtime_id,
+                    cwd: srun.cwd,
+                    output: capped,
+                    error: error_opt.clone(),
+                    synced_from_remote: false,
+                    target_gone: false,
+                    skip_conversation: false,
+                    claim_floor: .None,
+                    claimed_cron: .None,
+                    claimed_timezone: .None,
+                    override_project_id: .None,
+                    override_directory_id: .None,
+                    override_name: .None,
+                    override_prompt: .None,
+                    override_archive_on_finish: .None,
+                })
+                if mat_res is .Ok(mat) {
+                    for ev in move mat.events { out.push(move ev) }
+                }
+            }
+        }
+    }
+    if sched_ws_opt is .Some(ws) {
+        let _ = dsched_cleanup_run_workspace(ws)
+    }
+}
+
+pub fn host_api_has_active_chat_turn(rt: HostRuntimeState, cid: str, aid: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.conversation_id == .Some(cid.clone()) && s.agent_id == aid && s.active_turn_id.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn host_api_fail_reply_and_notify(
+    db: SqliteDb, mut rt: HostRuntimeState, id: str, reason: str, at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    host_db_finish_reply(db, id, "failed", "The reply could not be started: $reason", at)?
+    if host_sql_query_opt_text_1(db, "SELECT conversation_id FROM message WHERE id = ?1 LIMIT 1;", id)? is .Some(cid) && !cid.is_empty() {
+        rt.recovered_events.push(HostWireOutboundEvent {
+            target: "conversations.$cid",
+            name: "chat:turn_ended",
+            data_json: "{}",
+            at_ms: at,
+        })
+    }
+}
+
+/// Settles a local schedule run that failed workspace preparation (`TargetGone` / `Failed`).
+pub fn host_api_settle_schedule_prep_failure(
+    db: SqliteDb,
+    schedule_id: str,
+    run_id: str,
+    target_gone: bool,
+    cwd_opt: Option<str>,
+    error_msg: str,
+    at: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let srun_opt: Option<HostScheduleRunRow> = match try host_db_get_schedule_run(db, run_id) { .Ok(v) => v, .Err(_) => .None }
+    let (trigger, sched_for, started_at, aid, rid): (str, i64, i64, Option<str>, Option<str>) = match srun_opt {
+        .Some(sr) => (sr.trigger, sr.scheduled_for, sr.started_at, sr.agent_id, sr.runtime_id),
+        .None => ("schedule", at, at, .None, .None),
+    }
+    let mat_res = try dsched_materialize_run_result(db, DschedRunResultInput {
+        run_id: run_id.clone(),
+        schedule_id: schedule_id.clone(),
+        trigger,
+        scheduled_for: sched_for,
+        started_at,
+        finished_at: at,
+        status: "failed",
+        agent_id: aid,
+        runtime_id: rid,
+        cwd: cwd_opt.clone(),
+        output: .None,
+        error: .Some(error_msg.clone()),
+        synced_from_remote: false,
+        target_gone,
+        skip_conversation: target_gone,
+        claim_floor: .None,
+        claimed_cron: .None,
+        claimed_timezone: .None,
+        override_project_id: .None,
+        override_directory_id: .None,
+        override_name: .None,
+        override_prompt: .None,
+        override_archive_on_finish: .None,
+    })
+    if mat_res is .Ok(mat) {
+        for ev in move mat.events { out.push(move ev) }
+    }
+}
+
+/// Clears `data.ask` and restores `'working'` when an ACP approval/input request is cancelled.
+pub fn host_api_clear_cancelled_ask(db: SqliteDb, conv_id: str, turn_id: str, at: i64) needs { SqliteFfi } {
+    if (try {
+        let u = db.prepare(
+            "UPDATE message
+             SET status = 'working',
+                 data = json_remove(COALESCE(NULLIF(data, ''), '{}'), '$.ask'),
+                 revision = revision + 1,
+                 updated_at = ?3
+             WHERE id = ?1 AND conversation_id = ?2 AND status = 'waiting_for_input';",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, turn_id)?
+        u.bind_text(2, conv_id)?
+        u.bind_i64(3, at)?
+        let _ = u.step()?
+        ()
+    }) is .Err(_) { () }
+}
+
+/// Parses `session.charged_usage` root input/output baseline (shared by `host_api.blood` & `host_api_remote.blood`).
+pub fn api_parse_charged_root(charged_opt: Option<str>) -> (i64, i64) {
+    let .Some(raw) = charged_opt else { return (0, 0) }
+    if raw.is_empty() { return (0, 0) }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return (0, 0) }
+    let .Some(doc) = doc_opt else { return (0, 0) }
+    let .Some(root) = acp_json_opt_field(doc, "root") else { return (0, 0) }
+    let inp = acp_json_opt_i64(root, "input") ?? 0
+    let out = acp_json_opt_i64(root, "output") ?? 0
+    (inp, out)
+}
+
+/// Emits a Wire event across `sessions.<id>`, optional `conversations.<id>`, and optional `tasks.<id>`.
+pub fn api_emit_for_session(
+    sess: HostLiveSession,
+    name: str,
+    data_json: str,
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    out.push(HostWireOutboundEvent { target: "sessions.${sess.session_id}", name: name.clone(), data_json: data_json.clone(), at_ms })
+    if sess.conversation_id is .Some(cid) && !cid.is_empty() {
+        out.push(HostWireOutboundEvent { target: "conversations.$cid", name: name.clone(), data_json: data_json.clone(), at_ms })
+    }
+    if sess.task_id is .Some(tid) && !tid.is_empty() {
+        out.push(HostWireOutboundEvent { target: "tasks.$tid", name: name.clone(), data_json: data_json.clone(), at_ms })
+    }
+}
+
+/// Reconciles `Delivered` dispatches on startup/reconnect against broker capabilities (ZERO auto-resend!).
+pub fn host_api_reconcile_delivered_dispatches(
+    db: SqliteDb,
+    broker_capabilities: Vec<str>,
+    query_responses: Map<str, str>,
+) -> Vec<(str, DispatchRecoveryAction)> needs { SqliteFfi } fails { ServerError } {
+    let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
+    let out: Vec<(str, DispatchRecoveryAction)> = []
+    let supports_query = execution_broker_supports_query_dispatch(broker_capabilities)
+    for i in 0..delivered.len() {
+        let rec = delivered[i]
+        let query_res: DispatchQueryResult = if !supports_query {
+            .Unknown { reason: "broker lacks session.queryDispatchV1" }
+        } else {
+            match query_responses.lookup(rec.dispatch_key) {
+                .Some(raw) => {
+                    let buf = host_str_bytes(raw)
+                    let cur = std.json.Cursor.new(buf.view_of())
+                    match try cur.next_doc() {
+                        .Ok(.Some(doc)) => match dispatch_query_result_from_json(doc) {
+                            .NotAccepted { sealed_token } if sealed_token != rec.run_token =>
+                                .Unknown { reason: "dispatch token mismatch" },
+                            result => move result,
+                        },
+                        _ => .Unknown { reason: "malformed queryDispatch response" },
+                    }
+                },
+                .None => .Unknown { reason: "missing queryDispatch response" },
+            }
+        }
+        let action = execution_plan_dispatch_recovery(query_res, rec.committed_remote_seq)
+        out.push((rec.dispatch_key.clone(), move action))
+    }
+    out
+}

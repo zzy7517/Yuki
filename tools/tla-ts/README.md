@@ -28,7 +28,7 @@ pnpm tla:ts models v1-pipe-filter-events v1-pipe-filter-reply --expect-clean
 | 模型                             | 查的是                                                                                       | 清单 | 基线                                                   |
 | -------------------------------- | -------------------------------------------------------------------------------------------- | ---- | ------------------------------------------------------ |
 | `ring`                           | `RingBuffer`（`packages/browser-engine/src/ring-buffer.ts`）                                 |      | 通过，43 个状态                                        |
-| `pipe-connection`                | 一条连接接真实的 `createWire`（`apps/host/src/pipe`）：`connection.ts` 文件头的规则          |      | 通过，1200 个状态                                      |
+| `pipe-connection`                | 一条连接接真实的 `createWire`（`tools/tla-ts/lib/pipe-connection.ts`）：连接层规则           |      | 通过，1200 个状态                                      |
 | `pipe-wire-pacing`               | `createWire`：帧预算和它的定时器                                                             |      | 通过，95 个状态                                        |
 | `pipe-wire-state`                | `createWire`：状态的快照和补丁                                                               |      | 通过，129 个状态                                       |
 | `pipe-wire-drop`                 | `createWire`：socket 断开                                                                    |      | 通过，150 个状态                                       |
@@ -36,12 +36,10 @@ pnpm tla:ts models v1-pipe-filter-events v1-pipe-filter-reply --expect-clean
 | `pipe-wire-direct`               | `createWire`：`eventTo`，发给一个 socket 的事件                                              |      | 通过，1135 个状态                                      |
 | `v1-pipe-filter-events`          | 订阅的 `filter` 不是字符串：之后的事件                                                       | V1   | 违反 `eventsKeepFlowing`，17 个状态                    |
 | `v1-pipe-filter-reply`           | 订阅的 `filter` 不是字符串：这一帧换来什么                                                   | V1   | 违反 `oddFrameIsAnErrorFrame`，3 个状态                |
-| `steer-gate`                     | `Running`，一轮的 steer 闸门（`apps/host/src/conversations/execution.ts`）                   |      | 通过，947 个状态                                       |
+| `steer-gate`                     | `Running`，一轮的 steer 闸门（`tools/tla-ts/lib/steer-gate.ts`）                             |      | 通过，947 个状态                                       |
 | `cdp`                            | `CdpConnection` 和 `CdpSession`（`packages/browser-engine/src`）                             |      | 通过，6862 个状态                                      |
 | `screencast`                     | `ScreencastController`（`packages/browser-engine/src/screencast.ts`）。settle 那一步没有进去 |      | 通过，18,607 个状态                                    |
-| `plugins`                        | `HostPluginManager`（`apps/host/src/plugins/manager.ts`），至多 4 次调用                     |      | 通过，4688 个状态                                      |
-| `v2-native-children-budget`      | `NativeChildren`：序列化之后的步骤负载不超预算                                               | V2   | 违反 `payloadWithinBudget`，44 个状态                  |
-| `native-children-rules`          | `NativeChildren`：预算之外的规则（丢掉的文本有声明）                                         |      | 通过，899 个状态                                       |
+| `bug-review-gate`                | Bug Review 工作区互斥与修复轮次（`tools/tla-ts/lib/bug-review-gate.ts`）                     |      | 通过，153 个状态                                       |
 | `v3-stick-to-bottom-first-event` | 聊天时间线启动或 `reset()` 之后的第一个 scroll 事件                                          | V3   | 违反 `growthBeforeTheFirstScrollEventSticks`，7 个状态 |
 | `stick-to-bottom-geometry`       | 聊天时间线的贴底状态机：长高、缩短、滚动                                                     |      | 通过，12,620 个状态                                    |
 | `stick-to-bottom-callbacks`      | 聊天时间线的贴底状态机：页面对它做的每一件事                                                 |      | 通过，8568 个状态                                      |
@@ -52,36 +50,26 @@ pnpm tla:ts models v1-pipe-filter-events v1-pipe-filter-reply --expect-clean
 
 `replay/` 下的脚本在普通 Node 里（经 tsx）把真实代码按一个固定的顺序驱动一遍，把每一步的状态打印出来。它们用于检查器加载不了的模块——依赖里有 Node 内置模块或第三方包的。重放说明代码对那个顺序没有防护，不说明生产里多常发生。
 
-| 重放                        | 清单 | 脚本                                        | 复现的标志（输出里出现这一行）                             |
-| --------------------------- | ---- | ------------------------------------------- | ---------------------------------------------------------- |
-| `v1-pipe-filter`            | V1   | `v1-pipe-filter.mts`                        | `emit threw: TypeError`                                    |
-| `v2-native-children-budget` | V2   | `v2-native-children-budget.mts`             | `OVER BUDGET by`                                           |
-| `v4-stuck-agent-control`    | V4   | `host-browser/v4-stuck-agent-control.mts`   | 接管被拒之后 `list()` 里还是 `control=agent`               |
-| `v5-tab-cap-race`           | V5   | `host-browser/v5-tab-cap-race.mts`          | 两个都登记之后 `list() -> 2 tab(s)`                        |
-| `v6-duplicate-tab-id`       | V6   | `host-browser/v6-duplicate-tab-id.mts`      | 被拒绝之后节点上还有两个页签                               |
-| `v7-context-release`        | V7   | `browser-engine/v7-context-release.mts`     | `disposeBrowserContext = ["ctx_1"]`，而 `sibling A` 还活着 |
-| `v8-navigate-dead-tab`      | V8   | `browser-engine/v8-navigate-dead-tab.mts`   | `after tab.dispose(): navigate() resolved`                 |
-| `v9-stale-sweep`            | V9   | `browser-engine/v9-stale-sweep.mts`         | B 已经有观看者，回收仍然返回 `["A","B"]`                   |
-| `v10-untracked-live-tab`    | V10  | `browser-engine/v10-untracked-live-tab.mts` | `hasLiveTabs() = false`，而引擎上还有一个活页签            |
-| `v11-grandchild-popup`      | V11  | `browser-engine/v11-grandchild-popup.mts`   | 没有一条命令提到 `grandchild_1`，也没有 `closeTarget`      |
-| `v12-early-waiter`          | V12  | `browser-engine/v12-early-waiter.mts`       | 旧的 load 事件之后 `navigate() resolved after 0ms`         |
-| `v13-stale-select-popup`    | V13  | `browser-engine/v13-stale-select-popup.mts` | 导航之后 `popups emitted after navigation # 1 = 1`         |
-| `v14-ssh-rename`            | V14  | `host-browser/v14-ssh-rename.mts`           | 改名之后 `host table: []`，节点上还有两个页签              |
-| `v15-label-shadow`          | V15  | `host-browser/v15-label-shadow.mts`         | SSH 节点离线时，页签 `resolved` 在 `desktop-1` 上          |
-| `v16-state-revision-key`    | V16  | `host-browser/v16-state-revision-key.mts`   | 同一毫秒的第二次只发了事件，订阅者手里还是 `Title 1`       |
-| `v17-idle-sweep`            | V17  | `host-browser/v17-idle-sweep.mts`           | 参考：V17 是读代码发现的，这个脚本只演示那个方法做什么     |
+| 重放                     | 清单 | 脚本                                        | 复现的标志（输出里出现这一行）                             |
+| ------------------------ | ---- | ------------------------------------------- | ---------------------------------------------------------- |
+| `v1-pipe-filter`         | V1   | `v1-pipe-filter.mts`                        | `emit threw: TypeError`                                    |
+| `v7-context-release`     | V7   | `browser-engine/v7-context-release.mts`     | `disposeBrowserContext = ["ctx_1"]`，而 `sibling A` 还活着 |
+| `v8-navigate-dead-tab`   | V8   | `browser-engine/v8-navigate-dead-tab.mts`   | `after tab.dispose(): navigate() resolved`                 |
+| `v9-stale-sweep`         | V9   | `browser-engine/v9-stale-sweep.mts`         | B 已经有观看者，回收仍然返回 `["A","B"]`                   |
+| `v10-untracked-live-tab` | V10  | `browser-engine/v10-untracked-live-tab.mts` | `hasLiveTabs() = false`，而引擎上还有一个活页签            |
+| `v11-grandchild-popup`   | V11  | `browser-engine/v11-grandchild-popup.mts`   | 没有一条命令提到 `grandchild_1`，也没有 `closeTarget`      |
+| `v12-early-waiter`       | V12  | `browser-engine/v12-early-waiter.mts`       | 旧的 load 事件之后 `navigate() resolved after 0ms`         |
+| `v13-stale-select-popup` | V13  | `browser-engine/v13-stale-select-popup.mts` | 导航之后 `popups emitted after navigation # 1 = 1`         |
 
-`host-browser/_fakes.mts` 和 `browser-engine/helpers.mts` 是这些脚本共用的替身：内存里的 SSH 节点和桌面客户端、假的 CDP 服务、注入了时钟和调度的 `createWire`。没有 socket、数据库、文件和计时器。
+`browser-engine/helpers.mts` 是这些脚本共用的替身：假的 CDP 服务，没有 socket、数据库、文件和计时器。
 
 「复现的标志」是 `run.mjs` 的 `REPLAYS` 表里的一条正则，对着脚本在最关键那一步的输出写的。修好之后它报 `no longer reproduces`。脚本的输出格式变了也会这样，所以看到它时读一遍上面的输出：是修好了，还是该跟着改这条正则。
 
 ## 给检查器用的副本
 
-有三个模块在原地加载不了，`run.mjs` 在每次跑模型之前，从当前的源码重建它们的副本到 `.scratch/`（不进仓库，不要手改）。副本和原件差在哪里，全部写在 `run.mjs` 的 `COPIES` 表里：
+有一个模块在原地加载不了，`run.mjs` 在每次跑模型之前，从当前的源码重建它的副本到 `.scratch/`（不进仓库，不要手改）。副本和原件差在哪里，全部写在 `run.mjs` 的 `COPIES` 表里：
 
 - `apps/client/src/pages/chat/stick-to-bottom.ts`：逐字节复制。它的 `tsconfig.json` 继承了一个生成的文件，新检出的工作树里没有，检查器读不下去。
-- `apps/host/src/sessions/native-children.ts`：把 `Buffer.byteLength(…)` 换成一个行为相同的本地函数（检查器的运行环境里没有 `Buffer`），另外改了两条相对 import 的路径。`redact.ts` 和 `text.ts` 原样复制。
-- `apps/host/src/plugins/manager.ts` 的参数校验直接使用 [args.ts](../../packages/host-core/src/args.ts)、[错误码](../../packages/host-core/src/refusal.ts) 和 [JSON 读取器](../../packages/json/src/index.ts)。装配脚本把导入指向生产实现，避开注册入口依赖的 `node:crypto`，并用 Node 擦除检查器无法解析的条件类型。
 
 如果 `COPIES` 里的任一处替换在原件中找不到，脚本会停止并指出缺失的片段。检查新源码与模型的差异后再更新相应规则。
 

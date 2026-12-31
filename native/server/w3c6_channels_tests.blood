@@ -1,0 +1,1047 @@
+namespace yuki_server
+
+// ============================================================================
+// W3C-6 Channels Comprehensive Unit & Loopback Mock-HTTP/WS Tests
+// (`native/server/w3c6_channels_tests.blood`)
+//
+// Zero `~/.yuki` touches, zero real internet access:
+//   - Isolated `std.r#test.TempDir` per test
+//   - Real loopback HTTP/1.1 + RFC 6455 WebSocket mock server bound on `127.0.0.1:0`
+//   - Revert-fails coverage for every `M-099` & `M-100` acceptance criterion
+// ============================================================================
+
+priv fn w3c6_seed_base(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+         INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+           VALUES ('a1', 'BotAgent', 'claude', 'm1', 100, 100);
+         INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+           VALUES ('a2', 'OtherAgent', 'claude', 'm1', 100, 100);
+         INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+           VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+         INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, own_context, created_at, updated_at)
+           VALUES ('c1', 'p1', 'group', 'OpsChat', 'a1', 'project', 0, 100, 100);
+         INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, own_context, created_at, updated_at)
+           VALUES ('c2', 'p1', 'group', 'BusyTopic', 'a1', 'project', 0, 100, 100);
+         INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, own_context, created_at, updated_at)
+           VALUES ('c_nol', 'p1', 'group', 'NoLeaderChat', NULL, 'project', 0, 100, 100);",
+    )?
+    let _ = host_db_set_setting(db, "chat.defaultAgent", "\"a1\"", 100i64)?
+}
+
+/// Minimal valid JPEG bytes (SOI + APP0 JFIF + EOI) for Telegram photo magic-header check.
+priv fn w3c6_sample_jpeg() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_byte(0xFFu8); b.push_byte(0xD8u8); b.push_byte(0xFFu8); b.push_byte(0xE0u8)
+    b.push_byte(0x00u8); b.push_byte(0x10u8); b.push_byte(0x4Au8); b.push_byte(0x46u8)
+    b.push_byte(0x49u8); b.push_byte(0x46u8); b.push_byte(0x00u8); b.push_byte(0x01u8)
+    b.push_byte(0x01u8); b.push_byte(0x00u8); b.push_byte(0x00u8); b.push_byte(0x01u8)
+    b.push_byte(0x00u8); b.push_byte(0x01u8); b.push_byte(0x00u8); b.push_byte(0x00u8)
+    b.push_byte(0xFFu8); b.push_byte(0xD9u8)
+    move b
+}
+
+/// Minimal PNG bytes (valid 8-byte PNG signature + IHDR header) for attachment tests.
+priv fn w3c6_sample_png() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_byte(0x89u8); b.push_byte(0x50u8); b.push_byte(0x4Eu8); b.push_byte(0x47u8)
+    b.push_byte(0x0Du8); b.push_byte(0x0Au8); b.push_byte(0x1Au8); b.push_byte(0x0Au8)
+    b.push_byte(0x00u8); b.push_byte(0x00u8); b.push_byte(0x00u8); b.push_byte(0x0Du8)
+    b.push_byte(0x49u8); b.push_byte(0x48u8); b.push_byte(0x44u8); b.push_byte(0x52u8)
+    for _ in 0..16 { b.push_byte(0x00u8) }
+    move b
+}
+
+priv fn w3c6_wait_port(
+    port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
+    timeout_ms: u64,
+) -> u16 needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let p = port_slot.with({ a => a.load(std.sync.Ordering.SeqCst) })
+        if p != 0u16 { return p }
+        if std.sys.Clock.now() >= deadline { return 0u16 }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn w3c6_http_reply(status: u16, reason: str, content_type: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len + 160u64)
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Content-Type: $content_type\r\n")
+    out.push_str("Content-Length: ${body.len}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(body)
+    move out
+}
+
+priv fn w3c6_http_json(status: u16, reason: str, json_str: str) -> std.bytes.Bytes {
+    let b = host_str_bytes(json_str)
+    w3c6_http_reply(status, reason, "application/json", b.view_of())
+}
+
+/// Shared atomic counters recording mock platform interactions across all 4 connectors.
+priv struct W3c6MockCounters {
+    tg_send_count: std.sync.Shared<std.sync.Atomic<u64>>
+    tg_fallback_count: std.sync.Shared<std.sync.Atomic<u64>>
+    tg_typing_count: std.sync.Shared<std.sync.Atomic<u64>>
+    tg_upload_count: std.sync.Shared<std.sync.Atomic<u64>>
+    dc_identify_count: std.sync.Shared<std.sync.Atomic<u64>>
+    dc_heartbeat_count: std.sync.Shared<std.sync.Atomic<u64>>
+    dc_send_count: std.sync.Shared<std.sync.Atomic<u64>>
+    dc_typing_count: std.sync.Shared<std.sync.Atomic<u64>>
+    sl_ack_count: std.sync.Shared<std.sync.Atomic<u64>>
+    sl_send_count: std.sync.Shared<std.sync.Atomic<u64>>
+    sl_upload_steps: std.sync.Shared<std.sync.Atomic<u64>>
+    sl_react_add: std.sync.Shared<std.sync.Atomic<u64>>
+    sl_react_rem: std.sync.Shared<std.sync.Atomic<u64>>
+    dt_ack_count: std.sync.Shared<std.sync.Atomic<u64>>
+    dt_oauth_count: std.sync.Shared<std.sync.Atomic<u64>>
+    dt_webhook_count: std.sync.Shared<std.sync.Atomic<u64>>
+    tg_force_400_once: std.sync.Shared<std.sync.Atomic<u64>>
+    tg_updates_delivered: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn w3c6_counters_new() -> W3c6MockCounters {
+    W3c6MockCounters {
+        tg_send_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        tg_fallback_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        tg_typing_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        tg_upload_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        dc_identify_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        dc_heartbeat_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        dc_send_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        dc_typing_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        sl_ack_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        sl_send_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        sl_upload_steps: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        sl_react_add: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        sl_react_rem: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        dt_ack_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        dt_oauth_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        dt_webhook_count: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        tg_force_400_once: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        tg_updates_delivered: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+    }
+}
+
+priv fn w3c6_counters_share(c: W3c6MockCounters) -> W3c6MockCounters {
+    W3c6MockCounters {
+        tg_send_count: c.tg_send_count.share(),
+        tg_fallback_count: c.tg_fallback_count.share(),
+        tg_typing_count: c.tg_typing_count.share(),
+        tg_upload_count: c.tg_upload_count.share(),
+        dc_identify_count: c.dc_identify_count.share(),
+        dc_heartbeat_count: c.dc_heartbeat_count.share(),
+        dc_send_count: c.dc_send_count.share(),
+        dc_typing_count: c.dc_typing_count.share(),
+        sl_ack_count: c.sl_ack_count.share(),
+        sl_send_count: c.sl_send_count.share(),
+        sl_upload_steps: c.sl_upload_steps.share(),
+        sl_react_add: c.sl_react_add.share(),
+        sl_react_rem: c.sl_react_rem.share(),
+        dt_ack_count: c.dt_ack_count.share(),
+        dt_oauth_count: c.dt_oauth_count.share(),
+        dt_webhook_count: c.dt_webhook_count.share(),
+        tg_force_400_once: c.tg_force_400_once.share(),
+        tg_updates_delivered: c.tg_updates_delivered.share(),
+    }
+}
+
+priv fn w3c6_counters_release(move c: W3c6MockCounters) {
+    let W3c6MockCounters {
+        tg_send_count, tg_fallback_count, tg_typing_count, tg_upload_count,
+        dc_identify_count, dc_heartbeat_count, dc_send_count, dc_typing_count,
+        sl_ack_count, sl_send_count, sl_upload_steps, sl_react_add, sl_react_rem,
+        dt_ack_count, dt_oauth_count, dt_webhook_count, tg_force_400_once, tg_updates_delivered,
+    } = move c
+    std.sync.Shared.release_atomic(move tg_send_count)
+    std.sync.Shared.release_atomic(move tg_fallback_count)
+    std.sync.Shared.release_atomic(move tg_typing_count)
+    std.sync.Shared.release_atomic(move tg_upload_count)
+    std.sync.Shared.release_atomic(move dc_identify_count)
+    std.sync.Shared.release_atomic(move dc_heartbeat_count)
+    std.sync.Shared.release_atomic(move dc_send_count)
+    std.sync.Shared.release_atomic(move dc_typing_count)
+    std.sync.Shared.release_atomic(move sl_ack_count)
+    std.sync.Shared.release_atomic(move sl_send_count)
+    std.sync.Shared.release_atomic(move sl_upload_steps)
+    std.sync.Shared.release_atomic(move sl_react_add)
+    std.sync.Shared.release_atomic(move sl_react_rem)
+    std.sync.Shared.release_atomic(move dt_ack_count)
+    std.sync.Shared.release_atomic(move dt_oauth_count)
+    std.sync.Shared.release_atomic(move dt_webhook_count)
+    std.sync.Shared.release_atomic(move tg_force_400_once)
+    std.sync.Shared.release_atomic(move tg_updates_delivered)
+}
+
+priv fn w3c6_inc(a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let cur = a.with({ x => x.load(std.sync.Ordering.SeqCst) })
+    a.with({ x => x.store(cur + 1u64, std.sync.Ordering.SeqCst) })
+}
+
+priv fn w3c6_load(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    a.with({ x => x.load(std.sync.Ordering.SeqCst) })
+}
+
+priv fn w3c6_parse_content_length(headers_text: str) -> u64 {
+    let pos: u64 = 0u64
+    while pos < headers_text.len() {
+        let nl = host_str_find_byte(headers_text, '\n', pos) ?? headers_text.len()
+        let line = host_str_slice(headers_text, pos, nl).trim()
+        if host_starts_with_ci(line, "content-length:") {
+            let val = host_str_slice(line, 15u64, line.len()).trim()
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            if parsed is .Some(n) { return n }
+        }
+        pos = nl + 1u64
+    }
+    0u64
+}
+
+priv fn w3c6_handle_http(
+    port: u16,
+    path: str,
+    body_str: str,
+    c: W3c6MockCounters,
+) -> std.bytes.Bytes {
+    // 1. Telegram routes
+    if path.contains("/telegram/botbad-token/") {
+        return w3c6_http_json(401u16, "Unauthorized", "{\"ok\":false,\"description\":\"Unauthorized\"}")
+    }
+    if path.contains("/telegram/bottransient-tok/") {
+        return w3c6_http_json(503u16, "Service Unavailable", "{\"ok\":false,\"description\":\"temporarily unavailable\"}")
+    }
+    if path.contains("/telegram/bot") && path.contains("/getMe") {
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":{\"id\":987654,\"is_bot\":true,\"username\":\"yuki_bot\"}}")
+    }
+    if path.contains("/telegram/bot") && path.contains("/getUpdates") {
+        if w3c6_load(c.tg_updates_delivered) == 0u64 {
+            w3c6_inc(c.tg_updates_delivered)
+            return w3c6_http_json(
+                200u16,
+                "OK",
+                "{\"ok\":true,\"result\":[{\"update_id\":101,\"message\":{\"message_id\":55,\"from\":{\"id\":42,\"first_name\":\"Alice\"},\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"hello telegram\",\"photo\":[{\"file_id\":\"tg-photo-1\",\"file_size\":32}]}}]}",
+            )
+        }
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":[]}")
+    }
+    if path.contains("/telegram/bot") && path.contains("/getFile") {
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":{\"file_id\":\"tg-photo-1\",\"file_size\":32,\"file_path\":\"photos/pic.png\"}}")
+    }
+    if path.contains("/telegram/file/bot") {
+        let jpg = w3c6_sample_jpeg()
+        return w3c6_http_reply(200u16, "OK", "image/jpeg", jpg.view_of())
+    }
+    if path.contains("/telegram/bot") && path.contains("/sendMessage") {
+        if body_str.contains("\"parse_mode\":\"HTML\"") && w3c6_load(c.tg_force_400_once) == 1u64 {
+            c.tg_force_400_once.with({ x => x.store(0u64, std.sync.Ordering.SeqCst) })
+            return w3c6_http_json(400u16, "Bad Request", "{\"ok\":false,\"description\":\"Bad Request: can't parse entities\"}")
+        }
+        if !body_str.contains("\"parse_mode\"") {
+            w3c6_inc(c.tg_fallback_count)
+        }
+        w3c6_inc(c.tg_send_count)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":{\"message_id\":56}}")
+    }
+    if path.contains("/telegram/bot") && (path.contains("/sendPhoto") || path.contains("/sendDocument")) {
+        w3c6_inc(c.tg_upload_count)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":{\"message_id\":57}}")
+    }
+    if path.contains("/telegram/bot") && path.contains("/sendChatAction") {
+        w3c6_inc(c.tg_typing_count)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":true}")
+    }
+
+    // 2. Discord routes
+    if path == "/discord/api/v10/gateway" {
+        return w3c6_http_json(200u16, "OK", "{\"url\":\"ws://127.0.0.1:$port/discord-gw\"}")
+    }
+    if host_starts_with(path, "/discord/api/v10/channels/") && path.contains("/typing") {
+        w3c6_inc(c.dc_typing_count)
+        return w3c6_http_json(204u16, "No Content", "{}")
+    }
+    if host_starts_with(path, "/discord/api/v10/channels/") && path.contains("/messages") {
+        w3c6_inc(c.dc_send_count)
+        return w3c6_http_json(200u16, "OK", "{\"id\":\"dc-out-1\"}")
+    }
+    if path == "/files/sample.png" {
+        let png = w3c6_sample_png()
+        return w3c6_http_reply(200u16, "OK", "image/png", png.view_of())
+    }
+
+    // 3. Slack routes
+    if path == "/slack/api/apps.connections.open" {
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"url\":\"ws://127.0.0.1:$port/slack-ws\"}")
+    }
+    if path == "/slack/api/auth.test" {
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"user_id\":\"U_BOT\",\"team_id\":\"T_TEAM\"}")
+    }
+    if host_starts_with(path, "/slack/api/users.info") {
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"user\":{\"name\":\"bob\",\"profile\":{\"display_name\":\"Bob Display\"}}}")
+    }
+    if path == "/slack/api/chat.postMessage" {
+        w3c6_inc(c.sl_send_count)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"ts\":\"1700.01\"}")
+    }
+    if path == "/slack/api/reactions.add" {
+        w3c6_inc(c.sl_react_add)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true}")
+    }
+    if path == "/slack/api/reactions.remove" {
+        w3c6_inc(c.sl_react_rem)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true}")
+    }
+    if path == "/slack/api/files.getUploadURLExternal" {
+        if body_str.contains("evil-upload.txt") {
+            return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"upload_url\":\"http://evil.example/upload\",\"file_id\":\"F_EVIL\"}")
+        }
+        w3c6_inc(c.sl_upload_steps)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"upload_url\":\"http://127.0.0.1:$port/slack-upload\",\"file_id\":\"F_SL_1\"}")
+    }
+    if path == "/slack-upload" {
+        w3c6_inc(c.sl_upload_steps)
+        return w3c6_http_json(200u16, "OK", "OK")
+    }
+    if path == "/slack/api/files.completeUploadExternal" {
+        w3c6_inc(c.sl_upload_steps)
+        return w3c6_http_json(200u16, "OK", "{\"ok\":true}")
+    }
+
+    // 4. DingTalk routes
+    if path == "/dingtalk/v1.0/gateway/connections/open" {
+        return w3c6_http_json(200u16, "OK", "{\"endpoint\":\"ws://127.0.0.1:$port/dingtalk-ws\",\"ticket\":\"dt-tkt-1\"}")
+    }
+    if path == "/dingtalk/v1.0/oauth2/accessToken" {
+        w3c6_inc(c.dt_oauth_count)
+        return w3c6_http_json(200u16, "OK", "{\"accessToken\":\"dt-oauth-tok\",\"expireIn\":7200}")
+    }
+    if path == "/dingtalk/v1.0/robot/messageFiles/download" {
+        return w3c6_http_json(200u16, "OK", "{\"downloadUrl\":\"http://127.0.0.1:$port/files/sample.png\"}")
+    }
+    if path == "/dingtalk-webhook" {
+        w3c6_inc(c.dt_webhook_count)
+        return w3c6_http_json(200u16, "OK", "{\"errcode\":0,\"errmsg\":\"ok\"}")
+    }
+
+    w3c6_http_json(404u16, "Not Found", "{\"ok\":false}")
+}
+
+/// Non-blocking loopback HTTP/1.1 + RFC 6455 WebSocket mock server serving all 4 platforms.
+priv fn w3c6_run_mock_server(
+    port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    counters: W3c6MockCounters,
+) needs { std.sys.Net, std.sys.Clock } {
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => { std.sys.Net.close_quiet(move listener); return },
+    }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let lfd = std.os.into_raw(move listener)
+    defer host_fd_close(lfd)
+    port_slot.with({ a => a.store(port, std.sync.Ordering.SeqCst) })
+
+    // Per-connection state: (mode: 0=http, 1=discord_ws, 2=slack_ws, 3=dingtalk_ws, inbox, outbox, close_after_flush)
+    let conns: Map<i32, (u8, std.bytes.Bytes, std.bytes.Bytes, bool)> = Map.new()
+    while !stop.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+        let lf = std.os.from_raw(lfd)
+        let acc: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move lf)
+        match move acc {
+            .Some(cfd) => {
+                std.sys.Net.set_nonblocking(cfd, true) ?? ()
+                conns.insert(std.os.into_raw(move cfd), (0u8, std.bytes.Bytes.with_capacity(2048u64), std.bytes.Bytes.with_capacity(2048u64), false))
+            },
+            .None => (),
+        }
+
+        let fds = conns.keys()
+        for i in 0..fds.len() {
+            let cfd = fds[i]
+            let .Some((mode_init, inbox, outbox, close_after_init)) = conns.remove(cfd) else { continue }
+            let mode = mode_init
+            let close_after = close_after_init
+            let keep = true
+            match host_fd_read(cfd, mut inbox) {
+                .Done { .. } | .WouldBlock => (),
+                .Eof | .Err { .. } => keep = false,
+            }
+
+            if keep && mode == 0u8 && !close_after {
+                if relay_find_hdr_end(inbox) is .Some(hend) {
+                    let hb = std.bytes.Bytes.with_capacity(hend)
+                    hb.push_bytes(inbox.view_range(0u64, hend))
+                    let htxt = hb.into_str_lossy()
+                    let nl = host_str_find_byte(htxt, '\n', 0u64) ?? htxt.len()
+                    let req_line = host_str_slice(htxt, 0u64, nl).trim()
+                    let sp1 = host_str_find_byte(req_line, ' ', 0u64) ?? 0u64
+                    let rest = host_str_slice(req_line, sp1 + 1u64, req_line.len())
+                    let sp2 = host_str_find_byte(rest, ' ', 0u64) ?? rest.len()
+                    let path = host_str_slice(rest, 0u64, sp2)
+
+                    if host_ws_server_check_upgrade("GET", htxt) is .Some(acc_k) {
+                        inbox.consume(hend + 4u64)
+                        host_ws_write_upgrade_response(mut outbox, acc_k)
+                        if host_starts_with(path, "/discord-gw") {
+                            mode = 1u8
+                            let _ = host_ws_queue_text(mut outbox, "{\"op\":10,\"d\":{\"heartbeat_interval\":50}}", 65_536u64)
+                        } else if host_starts_with(path, "/slack-ws") {
+                            mode = 2u8
+                            // Send one wrong-team event (must be ignored) and one valid team DM with file_share!
+                            let _ = host_ws_queue_text(mut outbox, "{\"type\":\"events_api\",\"envelope_id\":\"env-wrong\",\"payload\":{\"team_id\":\"T_OTHER\",\"event\":{\"type\":\"message\",\"channel_type\":\"im\",\"channel\":\"D9\",\"user\":\"U_BOB\",\"text\":\"ignore me\",\"ts\":\"1700.00\"}}}", 65_536u64)
+                            let _ = host_ws_queue_text(mut outbox, "{\"type\":\"events_api\",\"envelope_id\":\"env-ok-1\",\"payload\":{\"team_id\":\"T_TEAM\",\"event\":{\"type\":\"message\",\"subtype\":\"file_share\",\"channel_type\":\"im\",\"channel\":\"D1\",\"user\":\"U_BOB\",\"text\":\"hello slack\",\"ts\":\"1700.01\",\"files\":[{\"name\":\"pic.png\",\"mimetype\":\"image/png\",\"url_private\":\"http://127.0.0.1:$port/files/sample.png\",\"size\":32}]}}}", 65_536u64)
+                        } else if host_starts_with(path, "/dingtalk-ws") {
+                            mode = 3u8
+                            let data_inner = "{\"msgId\":\"dt-m1\",\"senderStaffId\":\"staff-1\",\"senderNick\":\"Li\",\"conversationType\":\"1\",\"msgtype\":\"text\",\"text\":{\"content\":\"hello dingtalk\"},\"sessionWebhook\":\"http://127.0.0.1:$port/dingtalk-webhook\"}"
+                            let frame = "{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"dt-hdr-1\",\"topic\":\"/v1.0/im/bot/messages/get\"},\"data\":${std.json.encode<str>(data_inner)}}"
+                            let _ = host_ws_queue_text(mut outbox, frame, 65_536u64)
+                        }
+                    } else {
+                        let cl = w3c6_parse_content_length(htxt)
+                        let body_start = hend + 4u64
+                        if inbox.len() >= body_start + cl {
+                            let bb = std.bytes.Bytes.with_capacity(cl)
+                            if cl > 0u64 { bb.push_bytes(inbox.view_range(body_start, body_start + cl)) }
+                            let resp = w3c6_handle_http(port, path, bb.into_str_lossy(), counters)
+                            outbox.push_bytes(resp.view_of())
+                            inbox.consume(body_start + cl)
+                            close_after = true
+                        }
+                    }
+                }
+            }
+
+            if keep && mode != 0u8 {
+                loop {
+                    match host_ws_decode_frame(inbox, 65_536u64) {
+                        .Incomplete => break,
+                        .Error { .. } => { keep = false; break },
+                        .Frame { opcode, payload, consumed, .. } => {
+                            inbox.consume(consumed)
+                            if opcode == HOST_WS_OP_CLOSE {
+                                keep = false
+                                break
+                            }
+                            if opcode == HOST_WS_OP_TEXT {
+                                let txt = payload.into_str_lossy()
+                                if mode == 1u8 {
+                                    if txt.contains("\"op\":2") {
+                                        w3c6_inc(counters.dc_identify_count)
+                                        if txt.contains("\"token\":\"dc-bad-4004\"") {
+                                            let cb = std.bytes.Bytes.with_capacity(4u64)
+                                            cb.push_byte(((4004u16 >> 8) & 0xFFu16).to_u8())
+                                            cb.push_byte((4004u16 & 0xFFu16).to_u8())
+                                            host_ws_encode_frame(mut outbox, HOST_WS_OP_CLOSE, cb.view_of())
+                                            close_after = true
+                                        } else {
+                                            let _ = host_ws_queue_text(mut outbox, "{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"user\":{\"id\":\"dc-bot-1\"}}}", 65_536u64)
+                                            let _ = host_ws_queue_text(mut outbox, "{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"s\":2,\"d\":{\"id\":\"dc-m1\",\"channel_id\":\"dc-ch-1\",\"content\":\"hello discord\",\"author\":{\"id\":\"dc-u1\",\"username\":\"Carol\",\"bot\":false},\"attachments\":[{\"filename\":\"shot.png\",\"url\":\"http://127.0.0.1:$port/files/sample.png\",\"content_type\":\"image/png\",\"size\":32}]}}", 65_536u64)
+                                        }
+                                    } else if txt.contains("\"op\":1") {
+                                        w3c6_inc(counters.dc_heartbeat_count)
+                                    }
+                                } else if mode == 2u8 && txt.contains("\"envelope_id\"") {
+                                    w3c6_inc(counters.sl_ack_count)
+                                } else if mode == 3u8 && txt.contains("\"messageId\"") {
+                                    w3c6_inc(counters.dt_ack_count)
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+
+            if keep && outbox.len() > 0u64 {
+                match host_fd_write(cfd, outbox, 0u64) {
+                    .Done { n } => if n > 0u64 { outbox.consume(n) },
+                    .WouldBlock => (),
+                    .Eof | .Err { .. } => keep = false,
+                }
+            }
+            if close_after && outbox.len() == 0u64 {
+                keep = false
+            }
+            if keep {
+                conns.insert(cfd, (mode, move inbox, move outbox, close_after))
+            } else {
+                host_fd_close(cfd)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(3i64))
+    }
+
+    let rem = conns.keys()
+    for i in 0..rem.len() { host_fd_close(rem[i]) }
+}
+
+priv fn w3c6_poll_until_all_ready(
+    db: SqliteDb,
+    mut ch_rt: ChannelRuntimeState,
+    data_dir: str,
+    counters: W3c6MockCounters,
+    start_ms: i64,
+    mut evs: Vec<HostWireOutboundEvent>,
+    mut dirty: Vec<str>,
+    mut reply_ids: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    for step in 0..80 {
+        let now_step = start_ms + step.to_i64() * 30i64
+        domain_channels_poll(db, mut ch_rt, data_dir, now_step, mut evs, mut dirty, mut reply_ids)
+        let chats = match try db.query_i64("SELECT COUNT(*) FROM channel_chat;") { .Ok(n) => n, .Err(_) => 0i64 }
+        if chats >= 4i64 && w3c6_load(counters.dc_heartbeat_count) >= 1u64 && w3c6_load(counters.sl_ack_count) >= 2u64 && w3c6_load(counters.dt_ack_count) >= 1u64 {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+priv fn w3c6_poll_until_status(
+    db: SqliteDb,
+    mut ch_rt: ChannelRuntimeState,
+    data_dir: str,
+    channel_id: str,
+    want_status: str,
+    start_ms: i64,
+    mut evs: Vec<HostWireOutboundEvent>,
+    mut dirty: Vec<str>,
+    mut reply_ids: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    for step in 0..40 {
+        domain_channels_poll(db, mut ch_rt, data_dir, start_ms + step.to_i64() * 20i64, mut evs, mut dirty, mut reply_ids)
+        let cur = match try db.query_text("SELECT status FROM channel WHERE id = '$channel_id';") {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        if cur == want_status { return }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+// ============================================================================
+// Test 1: Canonical 7 Ops, CRUD, Secret Redaction & Atomic Pairing (D24)
+// ============================================================================
+
+test "W3C-6 D24 canonical 7 ops, CRUD, secret scrubbing, atomic pairing & state target" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let ops = domain_channels_ops()
+        assert ops.len() == 7u64
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c6-crud")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Bad platform & missing appKey refused
+        assert domain_channels_dispatch(
+            db, mut rt, "channels", "add",
+            "{\"platform\":\"irc\",\"name\":\"Bad\",\"token\":\"tok\",\"allowedSenders\":[],\"agentId\":\"a1\"}",
+            caller, 1000i64,
+        ) is .Some(.Err { problem_code: .Some("bad_platform"), .. })
+        assert domain_channels_dispatch(
+            db, mut rt, "channels", "add",
+            "{\"platform\":\"slack\",\"name\":\"MySlack\",\"token\":\"xoxb-sec\",\"allowedSenders\":[],\"agentId\":\"a1\"}",
+            caller, 1000i64,
+        ) is .Some(.Err { problem_code: .Some("bad_app_key"), .. })
+
+        // Add agent-bound Slack channel & verify secret redaction (literal + URL-encoded)
+        let r_add = domain_channels_dispatch(
+            db, mut rt, "channels", "add",
+            "{\"platform\":\"slack\",\"name\":\"TeamBot\",\"token\":\"123456:TOP-SEC\",\"appKey\":\"xapp-TOP-456\",\"allowedSenders\":[\"u1\",\" u1 \",\"\"],\"agentId\":\"a1\",\"enabled\":true}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = r_add else { assert false; return }
+        assert add_json.contains("\"tokenSet\":true")
+        assert add_json.contains("\"allowedSenders\":[\"u1\"]")
+        assert !add_json.contains("123456:TOP-SEC")
+        assert !add_json.contains("xapp-TOP-456")
+
+        let ch_id = db.query_text("SELECT id FROM channel LIMIT 1;")?
+        let err_stmt = db.prepare(
+            "UPDATE channel SET status = 'connected', last_error = 'GET bot123456%3ATOP-SEC failed', reply_error = 'bad xapp-TOP-456 123456%3aTOP-SEC' WHERE id = ?1;",
+        )?
+        defer err_stmt.finalize_quiet()
+        err_stmt.bind_text(1, ch_id)?
+        let _ = err_stmt.step()?
+
+        let .Some(snap) = domain_channels_project_state(db, rt, "channels", false, 1500i64) else { assert false; return }
+        assert !snap.sections[0].json.contains("123456:TOP-SEC")
+        assert !snap.sections[0].json.contains("123456%3ATOP-SEC")
+        assert !snap.sections[0].json.contains("123456%3aTOP-SEC")
+        assert !snap.sections[0].json.contains("xapp-TOP-456")
+        assert snap.sections[0].json.contains("[redacted]")
+
+        // Pair -> capture -> confirmPair -> replay fails atomically
+        let .Some(.Ok { result_json: pair_json, .. }) = domain_channels_dispatch(
+            db, mut rt, "channels", "pair", "{\"channelId\":${std.json.encode<str>(ch_id)}}", caller, 2000i64,
+        ) else { assert false; return }
+        assert pair_json.contains("\"code\":\"YUKI-")
+        let .Some(pr) = ch_get_pairing(db, ch_id)? else { assert false; return }
+        ch_upsert_pairing(db, ch_id, pr.code, pr.expires_at, .Some("u2"))?
+        let .Some(.Ok { result_json: conf_json, .. }) = domain_channels_dispatch(
+            db, mut rt, "channels", "confirmPair",
+            "{\"channelId\":${std.json.encode<str>(ch_id)},\"code\":${std.json.encode<str>(pr.code)},\"senderId\":\"u2\"}",
+            caller, 2500i64,
+        ) else { assert false; return }
+        assert conf_json.contains("\"u2\"")
+        assert !conf_json.contains("\"pairing\":")
+        assert domain_channels_dispatch(
+            db, mut rt, "channels", "confirmPair",
+            "{\"channelId\":${std.json.encode<str>(ch_id)},\"code\":${std.json.encode<str>(pr.code)},\"senderId\":\"u2\"}",
+            caller, 2600i64,
+        ) is .Some(.Err { problem_code: .Some("expired"), .. })
+
+        // Pair -> rejectPair does NOT add sender
+        assert domain_channels_dispatch(db, mut rt, "channels", "pair", "{\"channelId\":${std.json.encode<str>(ch_id)}}", caller, 3000i64) is .Some(.Ok { .. })
+        let .Some(pr2) = ch_get_pairing(db, ch_id)? else { assert false; return }
+        ch_upsert_pairing(db, ch_id, pr2.code, pr2.expires_at, .Some("u3"))?
+        let .Some(.Ok { result_json: rej_json, .. }) = domain_channels_dispatch(
+            db, mut rt, "channels", "rejectPair",
+            "{\"channelId\":${std.json.encode<str>(ch_id)},\"code\":${std.json.encode<str>(pr2.code)},\"senderId\":\"u3\"}",
+            caller, 3100i64,
+        ) else { assert false; return }
+        assert !rej_json.contains("\"u3\"")
+
+        // Remove cascades channel_outbound_dedup
+        assert domain_channels_dispatch(db, mut rt, "channels", "remove", "{\"channelId\":${std.json.encode<str>(ch_id)}}", caller, 3400i64) is .Some(.Ok { .. })
+        assert ch_db_get(db, ch_id)?.is_none()
+    }
+}
+
+// ============================================================================
+// Test 2: M-100 Revert-Fails Parity (No Fake Delivery, 2-Tuple FP, 128-Char ID, Pairing Suppress, Outbound Auth)
+// ============================================================================
+
+test "W3C-6 M-100 removes fake reconcile in update, enforces 2-tuple fp, 128-char clientId, pairing suppression & outbound auth" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c6-m100")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. Add disabled Telegram channel bound to c1; seed an unsent completed reply.
+        assert domain_channels_dispatch(
+            db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"TgM100\",\"token\":\"tok-1\",\"allowedSenders\":[\"alice\"],\"conversationId\":\"c1\",\"enabled\":false,\"mirror\":true}",
+            caller, 1000i64,
+        ) is .Some(.Ok { .. })
+        let ch_id = db.query_text("SELECT id FROM channel LIMIT 1;")?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, text, thinking, status, revision, mentions, data, created_at, updated_at)
+               VALUES ('u-m1', 'c1', 1, 'message', 'user', 'hi', '', 'done', 1, '[]',
+                       '{\"channel\":{\"channelId\":\"$ch_id\",\"platform\":\"telegram\",\"senderId\":\"alice\",\"senderName\":\"Alice\",\"replyTo\":\"42\"}}', 1000, 1000);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+               VALUES ('r-m1', 'c1', 2, 'message', 'agent', 'a1', 'unsent reply', '', 'done', 1, '[]', 'u-m1', 'u-m1', '{}', 1005, 1005);",
+        )?
+
+        // Enabling or updating the channel MUST NOT falsely claim delivery in channel_outbound_dedup or last_reply_at!
+        assert domain_channels_dispatch(
+            db, mut rt, "channels", "setEnabled",
+            "{\"channelId\":\"$ch_id\",\"enabled\":true}",
+            caller, 1100i64,
+        ) is .Some(.Ok { .. })
+        assert domain_channels_dispatch(
+            db, mut rt, "channels", "update",
+            "{\"channelId\":\"$ch_id\",\"name\":\"TgM100v2\",\"enabled\":true}",
+            caller, 1200i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup;")? == 0i64
+        let .Some(ch_after) = ch_db_get(db, ch_id)? else { assert false; return }
+        assert ch_after.last_reply_at.is_none()
+
+        // 2. Canonical 2-tuple fingerprint == sha256(JSON.stringify([senderId, messageId]))
+        let fp = domain_channels_inbound_fingerprint("mallory", "ext-1")
+        assert fp == host_sha256_str("[\"mallory\",\"ext-1\"]")
+        let v_unauth = domain_channels_admit_inbound_tx(db, ChannelInboundAdmitInput {
+            channel_id: ch_id.clone(), platform: "telegram", sender_id: "mallory", external_message_id: "ext-1", conversation_id: "c1",
+        }, 1300i64)?
+        assert v_unauth == .Unauthorized { fingerprint: fp.clone() }
+        // Even if platform field differs, 2-tuple fingerprint matches stored rejection row!
+        let v_replay = domain_channels_admit_inbound_tx(db, ChannelInboundAdmitInput {
+            channel_id: ch_id.clone(), platform: "discord", sender_id: "mallory", external_message_id: "ext-1", conversation_id: "c1",
+        }, 1310i64)?
+        assert v_replay == .DuplicateRejected { fingerprint: fp.clone() }
+
+        // 3. 128-char clientId cap (`ch:<sha256[:40]>`)
+        let short_cid = domain_channels_client_id("ch-1", "msg-1")
+        assert short_cid == "ch:ch-1:msg-1"
+        let long_msg = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        let capped_cid = domain_channels_client_id("ch-long-id", long_msg)
+        assert capped_cid.len() == 43u64
+        assert host_starts_with(capped_cid, "ch:")
+        let expected_cap = "ch:${host_str_slice(host_sha256_str("ch:ch-long-id:$long_msg"), 0u64, 40u64)}"
+        assert capped_cid == expected_cap
+
+        // 4. `pairing: bool` suppresses `dropped_count` while recording `channel_rejection`
+        let drops_before = db.query_i64("SELECT dropped_count FROM channel WHERE id = '$ch_id';")?
+        domain_channels_record_dropped_tx(db, ch_id, "fp-pair-1", true, 1400i64)?
+        assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$ch_id';")? == drops_before
+        assert db.query_i64("SELECT COUNT(*) FROM channel_rejection WHERE channel_id = '$ch_id' AND fingerprint = 'fp-pair-1';")? == 1i64
+        domain_channels_record_dropped_tx(db, ch_id, "fp-nonpair-1", false, 1410i64)?
+        assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$ch_id';")? == drops_before + 1i64
+
+        // 5. Outbound auth checks: status == "connected", allowedSenders, steward_id == agent_id
+        // Currently status == "connecting" -> MUST be refused!
+        assert domain_channels_verify_outbound_send(db, ch_id, "c1", "alice")?.is_none()
+        ch_set_status_tx(db, ch_id, "connected", .None, 1500i64)?
+        assert domain_channels_verify_outbound_send(db, ch_id, "c1", "alice")?.is_some()
+        // Unauthorized sender -> MUST be refused!
+        assert domain_channels_verify_outbound_send(db, ch_id, "c1", "stranger")?.is_none()
+
+        // Agent-bound steward check
+        assert domain_channels_dispatch(
+            db, mut rt, "channels", "add",
+            "{\"platform\":\"discord\",\"name\":\"AgBot\",\"token\":\"dc-tok\",\"allowedSenders\":[\"u1\"],\"agentId\":\"a1\",\"enabled\":true}",
+            caller, 1600i64,
+        ) is .Some(.Ok { .. })
+        let ag_ch_id = db.query_text("SELECT id FROM channel WHERE name = 'AgBot' LIMIT 1;")?
+        ch_set_status_tx(db, ag_ch_id, "connected", .None, 1610i64)?
+        db.exec("INSERT INTO channel_chat (channel_id, sender_id, conversation_id) VALUES ('$ag_ch_id', 'u1', 'c1');")?
+        assert domain_channels_verify_outbound_send(db, ag_ch_id, "c1", "u1")?.is_some()
+        // Change conversation steward to 'a2' (!= 'a1') -> MUST be refused!
+        db.exec("UPDATE conversation SET steward_id = 'a2' WHERE id = 'c1';")?
+        assert domain_channels_verify_outbound_send(db, ag_ch_id, "c1", "u1")?.is_none()
+    }
+}
+
+// ============================================================================
+// Test 3: Markdown Renderers, Fence-Preserving `splitMarkdown`, Mark & Parsers
+// ============================================================================
+
+test "W3C-6 platform markdown renderers, fence-preserving splitMarkdown, mark & 4 platform parsers" {
+    // Telegram HTML
+    let tg_html = ch_render_telegram_html("## Title & <More>\n**bold** *ital* `x < y` [Go](https://example.com/a?x=1&y=2)\n```ts\nconst a = b < c;\n```")
+    assert tg_html.contains("<b>Title &amp; &lt;More&gt;</b>")
+    assert tg_html.contains("<b>bold</b> <i>ital</i> <code>x &lt; y</code> <a href=\"https://example.com/a?x=1&amp;y=2\">Go</a>")
+    assert tg_html.contains("<pre><code class=\"language-ts\">const a = b &lt; c;</code></pre>")
+
+    // Slack mrkdwn
+    let sl = ch_render_slack_mrkdwn("# Head **Two**\n**bold** *ital* ~~del~~ `a<b>` [Docs](https://x.test)\n```\n*raw*\n```")
+    assert sl.contains("*Head Two*")
+    assert sl.contains("*bold* _ital_ ~del~ `a<b>` <https://x.test|Docs>")
+    assert sl.contains("```\n*raw*\n```")
+
+    // DingTalk title CJK / UTF-16 truncation + fallback
+    assert ch_dingtalk_title("   \n  ") == "回复"
+    assert ch_dingtalk_title("### **Hello** `World`") == "Hello World"
+    let long_cjk = "你好世界测试标题超过四十个字符的长度验证确保截断不会破坏编码边界你好世界测试标题超过四十个字符"
+    let dt_title = ch_dingtalk_title(long_cjk)
+    assert host_ends_with(dt_title, "…")
+    assert ch_utf16_len(dt_title) == 41u64
+
+    // Fence-preserving `splitMarkdown`
+    let fenced = "```rust\nline_one_aaaaaaaaaa\nline_two_bbbbbbbbbb\nline_three_cccccccc\n```"
+    let pieces = ch_split_markdown(fenced, 48u64, "discord")
+    assert pieces.len() >= 2u64
+    for i in 0..pieces.len() {
+        assert host_starts_with(pieces[i], "```rust\n")
+        assert host_ends_with(pieces[i], "\n```")
+        assert ch_utf16_len(ch_render_platform("discord", pieces[i])) <= 48u64
+    }
+
+    // ChannelMark format & strip round-trip
+    let m = ChannelMark {
+        channel_id: "ch1", platform: "telegram", sender_id: "42",
+        sender_name: "Alice", reply_to: "42", message_id: .Some("99"),
+    }
+    let formatted = ch_format_inbound_text(m, "line1\nline2")
+    assert formatted == "[telegram] Alice (42)\n> line1\n> line2"
+    assert ch_strip_channel_mark(formatted) == "line1\nline2"
+
+    // Parsers: Telegram private vs group, Discord DM vs bot/guild, Slack DM vs edit, DingTalk direct vs group
+    let .Some((tg_msgs, tg_cur)) = ch_parse_telegram_inbound(
+        "{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":{\"message_id\":1,\"from\":{\"id\":7,\"username\":\"bob\"},\"chat\":{\"id\":-100,\"type\":\"group\"},\"text\":\"skip\"}},{\"update_id\":11,\"message\":{\"message_id\":2,\"from\":{\"id\":7,\"username\":\"bob\"},\"chat\":{\"id\":7,\"type\":\"private\"},\"caption\":\"pic\",\"document\":{\"file_id\":\"df1\",\"file_name\":\"a.png\",\"mime_type\":\"image/png\"}}}]}",
+    ) else { assert false; return }
+    assert tg_cur == "12"
+    assert tg_msgs.len() == 1u64
+    assert tg_msgs[0].sender_name == "bob"
+    assert tg_msgs[0].files.len() == 1u64
+    assert tg_msgs[0].files[0].kind == "image"
+
+    assert ch_parse_discord_inbound("{\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"1\",\"channel_id\":\"c\",\"guild_id\":\"g\",\"content\":\"hi\",\"author\":{\"id\":\"u\",\"username\":\"u\"}}}").is_none()
+    assert ch_parse_discord_inbound("{\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"1\",\"channel_id\":\"c\",\"content\":\"hi\",\"author\":{\"id\":\"u\",\"username\":\"u\",\"bot\":true}}}").is_none()
+    assert ch_parse_discord_inbound("{\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"1\",\"channel_id\":\"c\",\"content\":\"hi\",\"author\":{\"id\":\"u\",\"username\":\"u\",\"bot\":false}}}").is_some()
+
+    let .Some((sl_none, sl_ack, _)) = ch_parse_slack_inbound("{\"type\":\"events_api\",\"envelope_id\":\"e1\",\"payload\":{\"team_id\":\"T1\",\"event\":{\"type\":\"message\",\"subtype\":\"message_changed\",\"channel_type\":\"im\",\"channel\":\"D1\",\"user\":\"U1\",\"text\":\"edit\",\"ts\":\"1.0\"}}}") else { assert false; return }
+    assert sl_none.is_none()
+    assert sl_ack.contains("e1")
+
+    let .Some((dt_none, dt_ack)) = ch_parse_dingtalk_inbound("{\"type\":\"CALLBACK\",\"headers\":{\"messageId\":\"m1\",\"topic\":\"/v1.0/im/bot/messages/get\"},\"data\":\"{\\\"msgId\\\":\\\"x\\\",\\\"senderStaffId\\\":\\\"s\\\",\\\"conversationType\\\":\\\"2\\\",\\\"msgtype\\\":\\\"text\\\",\\\"text\\\":{\\\"content\\\":\\\"grp\\\"},\\\"sessionWebhook\\\":\\\"https://x\\\"}\"}") else { assert false; return }
+    assert dt_none.is_none()
+    assert dt_ack.contains("\"messageId\":\"m1\"")
+}
+
+// ============================================================================
+// Test 4: Loopback Mock HTTP+WS End-to-End for All 4 Platforms, Pairing Capture,
+//         Auto-createDirect, account_hash, Attachments, ADR-0004 Bounce & Backoff
+// ============================================================================
+
+test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & DingTalk" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c6-e2e")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 10_000i64)
+
+        let port_slot = std.sync.Shared.new(std.sync.Atomic.new(0u16))
+        let stop_flag = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let counters = w3c6_counters_new()
+        defer std.sync.Shared.release_atomic(move port_slot)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer w3c6_counters_release(move counters)
+
+        scope {
+        let srv_task = fork {
+            let ps = port_slot.share()
+            let sf = stop_flag.share()
+            let cs = w3c6_counters_share(counters)
+            defer std.sync.Shared.release_atomic(move ps)
+            defer std.sync.Shared.release_atomic(move sf)
+            defer w3c6_counters_release(move cs)
+            w3c6_run_mock_server(ps, sf, cs)
+            0u8
+        }
+        defer {
+            stop_flag.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+            let _ = std.tasks.Task.join_ok(move srv_task)
+        }
+        let port = w3c6_wait_port(port_slot, 3_000u64)
+        assert port > 0u16
+
+        let ep = ChannelEndpoints.for_loopback("http://127.0.0.1:$port")
+        let ch_rt = ChannelRuntimeState.new(ep.clone())
+        defer domain_channels_stop_all(move ch_rt)
+
+        // Add all 4 agent-bound channels!
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"TG\",\"token\":\"tg-ok-tok\",\"allowedSenders\":[\"42\"],\"agentId\":\"a1\",\"enabled\":true}",
+            caller, 10_000i64) is .Some(.Ok { .. })
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"discord\",\"name\":\"DC\",\"token\":\"dc-ok-tok\",\"allowedSenders\":[\"dc-u1\"],\"agentId\":\"a1\",\"enabled\":true}",
+            caller, 10_001i64) is .Some(.Ok { .. })
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"slack\",\"name\":\"SL\",\"token\":\"xoxb-ok\",\"appKey\":\"xapp-ok\",\"allowedSenders\":[\"U_BOB\"],\"agentId\":\"a1\",\"enabled\":true}",
+            caller, 10_002i64) is .Some(.Ok { .. })
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"dingtalk\",\"name\":\"DT\",\"token\":\"dt-sec\",\"appKey\":\"dt-app-1\",\"allowedSenders\":[\"staff-1\"],\"agentId\":\"a1\",\"enabled\":true}",
+            caller, 10_003i64) is .Some(.Ok { .. })
+
+        let tg_id = db.query_text("SELECT id FROM channel WHERE name = 'TG' LIMIT 1;")?
+        let dc_id = db.query_text("SELECT id FROM channel WHERE name = 'DC' LIMIT 1;")?
+        let sl_id = db.query_text("SELECT id FROM channel WHERE name = 'SL' LIMIT 1;")?
+        let dt_id = db.query_text("SELECT id FROM channel WHERE name = 'DT' LIMIT 1;")?
+
+        // Poll until all 4 platforms connect, ingest inbound messages + attachments, auto-createDirect & send WS acks/heartbeats!
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        let reply_ids: Vec<str> = []
+        w3c6_poll_until_all_ready(db, mut ch_rt, tmp.path(), counters, 10_100i64, mut evs, mut dirty, mut reply_ids)
+
+        // Verify ALL 4 newly queued inbound reply_ids were returned so `rt.pending_replies` wakes the agent!
+        assert reply_ids.len() == 4u64
+        for ri in 0..reply_ids.len() {
+            let rid = reply_ids[ri]
+            assert db.query_text("SELECT status FROM message WHERE id = '$rid' AND author = 'agent';")? == "queued"
+        }
+
+        // Verify ALL 4 channels connected, pinned account_hash, and auto-created 4 channel_chat direct conversations!
+        assert db.query_text("SELECT status FROM channel WHERE id = '$tg_id';")? == "connected"
+        assert db.query_text("SELECT status FROM channel WHERE id = '$dc_id';")? == "connected"
+        assert db.query_text("SELECT status FROM channel WHERE id = '$sl_id';")? == "connected"
+        assert db.query_text("SELECT status FROM channel WHERE id = '$dt_id';")? == "connected"
+        assert db.query_i64("SELECT COUNT(*) FROM channel_chat;")? == 4i64
+        // Verify Telegram, Discord & Slack inbound PNG attachments were saved via `domain_attachments_save`!
+        assert db.query_i64("SELECT COUNT(*) FROM attachment WHERE sent = 1;")? >= 3i64
+        // Verify Discord Identify + Heartbeat, Slack envelope ack (both wrong-team & ok-team), DingTalk callback ack!
+        assert w3c6_load(counters.dc_identify_count) >= 1u64
+        assert w3c6_load(counters.dc_heartbeat_count) >= 1u64
+        assert w3c6_load(counters.sl_ack_count) >= 2u64
+        assert w3c6_load(counters.dt_ack_count) >= 1u64
+        // Verify Slack users.info resolved senderName ("Bob Display") & wrong-team message was ignored (only 1 Slack user msg)!
+        let sl_cid = db.query_text("SELECT conversation_id FROM channel_chat WHERE channel_id = '$sl_id';")?
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = '$sl_cid' AND author = 'user';")? == 1i64
+        assert db.query_text("SELECT text FROM message WHERE conversation_id = '$sl_cid' AND author = 'user' LIMIT 1;")?.contains("Bob Display")
+
+        // Test DingTalk OAuth token cache + inbound attachment pull (`ch_dingtalk_pull`)
+        let dt_file = ChannelInboundFile {
+            kind: "image", name: "dt.png", ref_id: "dl-code-1\ndt-robot",
+            content_type: .Some("image/png"), size: .Some(32i64),
+        }
+        assert ch_dingtalk_pull(ep, mut ch_rt.dingtalk_tokens, "dt-sec", .Some("dt-app-1"), dt_file, 12_000i64).is_some()
+        assert ch_dingtalk_pull(ep, mut ch_rt.dingtalk_tokens, "dt-sec", .Some("dt-app-1"), dt_file, 12_050i64).is_some()
+        // Cached token MUST only call `/oauth2/accessToken` ONCE!
+        assert w3c6_load(counters.dt_oauth_count) == 1u64
+
+        // Test `working` -> `deliver` (with attachments + Telegram 400 HTML fallback!) -> `done` hooks!
+        counters.tg_force_400_once.with({ x => x.store(1u64, std.sync.Ordering.SeqCst) })
+        // Stage one outbound PNG attachment on Telegram & Slack conversations
+        let tg_cid = db.query_text("SELECT conversation_id FROM channel_chat WHERE channel_id = '$tg_id';")?
+        let png = w3c6_sample_png()
+        let .Ok(tg_att) = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: tg_cid.clone(), attachment_id: .None,
+            name: "out.png", content_type: .Some("image/png"), now_ms: 13_000i64, persist_db: true,
+        }, png.view_of()) else { assert false; return }
+        let .Ok(sl_att) = domain_attachments_save(db, tmp.path(), DomainAttachmentSaveInput {
+            owner_kind: "conversation", owner_id: sl_cid.clone(), attachment_id: .None,
+            name: "sl_out.png", content_type: .Some("image/png"), now_ms: 13_000i64, persist_db: true,
+        }, png.view_of()) else { assert false; return }
+
+        // Transition all 4 queued replies to 'working' -> poll -> triggers typing / Slack eyes reaction!
+        db.exec("UPDATE message SET status = 'working' WHERE author = 'agent';")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_100i64, mut evs, mut dirty, mut reply_ids)
+        assert w3c6_load(counters.tg_typing_count) >= 1u64
+        assert w3c6_load(counters.dc_typing_count) >= 1u64
+        assert w3c6_load(counters.sl_react_add) >= 1u64
+
+        // Transition replies to 'done' with markdown text & outbound attachments -> poll -> delivers & clears Slack reaction!
+        let tg_att_json = "{\"attachments\":[{\"id\":\"${tg_att.id}\",\"name\":\"out.png\"}]}"
+        let sl_att_json = "{\"attachments\":[{\"id\":\"${sl_att.id}\",\"name\":\"sl_out.png\"}]}"
+        db.exec(
+            "UPDATE message SET status = 'done', text = '**Done** reply!' WHERE author = 'agent';
+             UPDATE message SET data = '$tg_att_json' WHERE conversation_id = '$tg_cid' AND author = 'agent';
+             UPDATE message SET data = '$sl_att_json' WHERE conversation_id = '$sl_cid' AND author = 'agent';",
+        )?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_200i64, mut evs, mut dirty, mut reply_ids)
+        assert w3c6_load(counters.tg_send_count) >= 1u64
+        assert w3c6_load(counters.tg_fallback_count) == 1u64
+        assert w3c6_load(counters.tg_upload_count) == 1u64
+        assert w3c6_load(counters.dc_send_count) >= 1u64
+        assert w3c6_load(counters.sl_send_count) >= 1u64
+        assert w3c6_load(counters.sl_upload_steps) == 3u64
+        assert w3c6_load(counters.sl_react_rem) >= 1u64
+        assert w3c6_load(counters.dt_webhook_count) >= 1u64
+        // Verified delivery recorded all 4 rows in channel_outbound_dedup + set last_reply_at!
+        assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup;")? == 4i64
+        // Second poll MUST NOT duplicate any outbound sends!
+        let tg_sends_before = w3c6_load(counters.tg_send_count)
+        let dt_sends_before = w3c6_load(counters.dt_webhook_count)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_300i64, mut evs, mut dirty, mut reply_ids)
+        assert w3c6_load(counters.tg_send_count) == tg_sends_before
+        assert w3c6_load(counters.dt_webhook_count) == dt_sends_before
+
+        // Security #4: Slack `files.getUploadURLExternal` returning non-HTTPS external `http://evil.example/upload` MUST be blocked!
+        assert !ch_url_allowed_external(ChannelEndpoints.production(), "http://evil.example/upload")
+        assert !ch_url_allowed_external(ChannelEndpoints.production(), "http://127.0.0.1:$port/slack-upload")
+        assert !ch_url_allowed_external(ep, "http://evil.example/upload")
+        let evil_bytes = host_str_bytes("secret-payload")
+        let evil_out = ChannelOutbound {
+            reply_to: "D_SL_1",
+            quote_id: .None,
+            pieces: [],
+            files: [ChannelOutboundFile { name: "evil-upload.txt", content_type: "text/plain", bytes: move evil_bytes }],
+        }
+        let evil_res = ch_slack_send(ep, "xoxb-ok", evil_out)
+        assert evil_res == .Err(.Transient { message: "Slack upload URL blocked" })
+
+        // Security #1: Private body staging uses `0700` dir + `0600` file, cleans up completely,
+        // `curl` argv starts with `-q` and enforces `--tlsv1.2`, and `1xx` preambles are stripped!
+        let secret_body = host_str_bytes("{\"appSecret\":\"super-secret\"}")
+        let .Ok((st_dir, st_file)) = ch_stage_private_body(secret_body.view_of()) else { assert false; return }
+        let dir_st = std.sys.Fs.lstat(st_dir)?
+        let file_st = std.sys.Fs.lstat(st_file)?
+        assert (dir_st.mode & 511u16) == 448u16
+        assert (file_st.mode & 511u16) == 384u16
+        ch_cleanup_private_body(st_dir, st_file)
+        assert (try std.sys.Fs.lstat(st_file)) is .Err(_)
+        assert (try std.sys.Fs.lstat(st_dir)) is .Err(_)
+
+        let c_argv = ch_curl_argv(15_000i64, 4_194_304u64)
+        assert c_argv.len() >= 4u64 && c_argv[0] == "-q"
+        assert host_vec_contains_str(c_argv, "--tlsv1.2")
+
+        let rx_1xx = host_str_bytes(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\nHTTP/1.0 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+        )
+        let .Ok(parsed_1xx) = move ch_http_parse_response(mut rx_1xx, 1024u64) else { assert false; return }
+        assert parsed_1xx.status == 200u16
+        assert parsed_1xx.body.into_str_lossy() == "{\"ok\":true}"
+
+        // Test duplicate bot `account_hash` conflict -> needs_reauth!
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"TG_DUP\",\"token\":\"tg-dup-tok\",\"allowedSenders\":[],\"agentId\":\"a1\",\"enabled\":true}",
+            caller, 14_000i64) is .Some(.Ok { .. })
+        let dup_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_DUP' LIMIT 1;")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_050i64, mut evs, mut dirty, mut reply_ids)
+        assert db.query_text("SELECT status FROM channel WHERE id = '$dup_id';")? == "needs_reauth"
+
+        // Test Telegram 401 auth failure -> needs_reauth!
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"TG_BAD\",\"token\":\"bad-token\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true}",
+            caller, 14_100i64) is .Some(.Ok { .. })
+        let bad_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_BAD' LIMIT 1;")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_150i64, mut evs, mut dirty, mut reply_ids)
+        assert db.query_text("SELECT status FROM channel WHERE id = '$bad_id';")? == "needs_reauth"
+
+        // Test Discord Gateway close 4004 -> needs_reauth!
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"discord\",\"name\":\"DC_BAD\",\"token\":\"dc-bad-4004\",\"allowedSenders\":[\"u1\"],\"conversationId\":\"c1\",\"enabled\":true}",
+            caller, 14_200i64) is .Some(.Ok { .. })
+        let dc_bad_id = db.query_text("SELECT id FROM channel WHERE name = 'DC_BAD' LIMIT 1;")?
+        w3c6_poll_until_status(db, mut ch_rt, tmp.path(), dc_bad_id, "needs_reauth", 14_250i64, mut evs, mut dirty, mut reply_ids)
+        assert db.query_text("SELECT status FROM channel WHERE id = '$dc_bad_id';")? == "needs_reauth"
+
+        // Test transient error -> exponential backoff (`status = 'error'`, backoff doubles)
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"TG_503\",\"token\":\"transient-tok\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true}",
+            caller, 14_500i64) is .Some(.Ok { .. })
+        let tr_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_503' LIMIT 1;")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_550i64, mut evs, mut dirty, mut reply_ids)
+        assert db.query_text("SELECT status FROM channel WHERE id = '$tr_id';")? == "error"
+
+        // Test pairing code capture via `domain_channels_accept_inbound` suppresses `dropped_count`!
+        let .Some(.Ok { .. }) = domain_channels_dispatch(db, mut rt, "channels", "pair", "{\"channelId\":\"$tg_id\"}", caller, 15_000i64) else { assert false; return }
+        let .Some(p_active) = ch_get_pairing(db, tg_id)? else { assert false; return }
+        assert ch_is_pairing_code(p_active.code)
+        let tg_drops_before = db.query_i64("SELECT dropped_count FROM channel WHERE id = '$tg_id';")?
+        let pair_msg = ChannelInbound {
+            id: "pair-msg-1", cursor: "200", sender_id: "new-user-7", sender_name: "NewUser",
+            text: "  ${p_active.code}  ", reply_to: "new-user-7", quote_id: .Some("200"), files: [],
+        }
+        assert domain_channels_accept_inbound(db, mut ch_rt, tmp.path(), tg_id, pair_msg, 15_050i64, mut evs, mut dirty, mut reply_ids) is .Ok(())
+        let .Some(p_captured) = ch_get_pairing(db, tg_id)? else { assert false; return }
+        assert p_captured.sender_id == .Some("new-user-7")
+        assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$tg_id';")? == tg_drops_before
+
+        // Test ADR-0004 bounce-back when project agent is busy in another topic!
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"TG_ADR4\",\"token\":\"tg-adr4\",\"allowedSenders\":[\"99\"],\"conversationId\":\"c1\",\"enabled\":true,\"mirror\":true}",
+            caller, 16_000i64) is .Some(.Ok { .. })
+        let adr4_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_ADR4' LIMIT 1;")?
+        ch_set_status_tx(db, adr4_id, "connected", .None, 16_010i64)?
+        // Mark agent 'a1' as actively working in sibling topic 'c2' of project 'p1'!
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, data, created_at, updated_at)
+               VALUES ('busy-r1', 'c2', 1, 'message', 'agent', 'a1', '', '', 'working', 1, '[]', '{}', 16000, 16000);",
+        )?
+        let sends_before_bounce = w3c6_load(counters.tg_send_count)
+        let busy_msg = ChannelInbound {
+            id: "adr4-m1", cursor: "300", sender_id: "99", sender_name: "Dave",
+            text: "ping while busy", reply_to: "99", quote_id: .Some("300"), files: [],
+        }
+        assert domain_channels_accept_inbound(db, mut ch_rt, tmp.path(), adr4_id, busy_msg, 16_050i64, mut evs, mut dirty, mut reply_ids) is .Ok(())
+        // Message was NOT stored in c1, dropped_count incremented, AND bounce-back was sent to Telegram!
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c1';")? == 0i64
+        assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$adr4_id';")? == 1i64
+        assert w3c6_load(counters.tg_send_count) == sends_before_bounce + 1u64
+        }
+    }
+}

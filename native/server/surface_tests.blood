@@ -1,0 +1,822 @@
+namespace yuki_server
+
+// ============================================================================
+// Focused Unit & Temp-SQLite Regression Tests (Wave 3 T10, T11, T13)
+// ============================================================================
+
+test "T10: two chats racing for one agent serialize without mixing inputs and reject stale/cross steers" {
+    let mtx = conv_mutex_new()
+    let r1 = conv_mutex_acquire(
+        mut mtx,
+        ConvTurnRequest {
+            agent_id: "agent-1",
+            conversation_id: "chat-1",
+            turn_id: "t1",
+            client_id: "c1",
+            text: "alpha-only",
+        },
+    )
+    let lease1 = match r1 {
+        .Acquired { lease } => lease,
+        .Queued { .. } => {
+            assert false
+            return
+        },
+    }
+    let r2 = conv_mutex_acquire(
+        mut mtx,
+        ConvTurnRequest {
+            agent_id: "agent-1",
+            conversation_id: "chat-2",
+            turn_id: "t2",
+            client_id: "c2",
+            text: "beta-only",
+        },
+    )
+    let r3 = conv_mutex_acquire(
+        mut mtx,
+        ConvTurnRequest {
+            agent_id: "agent-1",
+            conversation_id: "chat-3",
+            turn_id: "t3",
+            client_id: "c3",
+            text: "gamma-only",
+        },
+    )
+    assert r2 is .Queued { .. }
+    assert r3 is .Queued { .. }
+    assert conv_mutex_pending_count(mtx, "agent-1") == 2
+    assert conv_mutex_can_steer(mtx, lease1, "chat-1")
+    assert !conv_mutex_can_steer(mtx, lease1, "chat-2")
+
+    let n2 = conv_mutex_release(mut mtx, lease1)
+    let .Some(turn2) = n2 else { assert false; return }
+    assert turn2.conversation_id == "chat-2" && turn2.text == "beta-only"
+    assert !conv_mutex_can_steer(mtx, lease1, "chat-1")
+
+    let n3 = conv_mutex_release(mut mtx, turn2.lease)
+    let .Some(turn3) = n3 else { assert false; return }
+    assert turn3.conversation_id == "chat-3" && turn3.text == "gamma-only"
+    assert conv_mutex_release(mut mtx, turn3.lease) is .None
+}
+
+test "T10: idempotent (conversation_id, client_id) submission and channel reconnect exactly-once delivery" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t10")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t10.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            conv_init_schema(db)?
+            conv_create_conversation(db, "c1", "p1", .Some("a1"), 100)?
+            conv_add_participant(db, "c1", "a1", "agent")?
+            let none_m: Vec<str> = []
+            let s1 = conv_submit_message(db, "c1", "key-1", "user", none_m, "msg 1", .Steer, 101)?
+            let s1_dup = conv_submit_message(db, "c1", "key-1", "user", none_m, "msg 1", .Steer, 102)?
+            let s2 = conv_submit_message(db, "c1", "key-2", "user", none_m, "msg 2", .Queue, 103)?
+            assert !s1.deduplicated && s1_dup.deduplicated && s1.seq == s1_dup.seq
+            assert conv_message_count(db, "c1")? == 2
+
+            conv_channel_register(db, "ch1", "discord", "c1", 104)?
+            let before = conv_channel_poll_undelivered(db, "ch1")?
+            assert before.len() == 2
+            assert conv_channel_ack_delivery(db, "ch1", s1.seq, 105)?
+            assert !conv_channel_ack_delivery(db, "ch1", s1.seq, 106)?
+            let after_reconnect = conv_channel_poll_undelivered(db, "ch1")?
+            assert after_reconnect.len() == 1 && after_reconnect[0].seq == s2.seq
+            assert conv_channel_ack_delivery(db, "ch1", s2.seq, 107)?
+            assert conv_channel_poll_undelivered(db, "ch1")?.len() == 0
+            assert conv_channel_delivery_count(db, "ch1")? == 2
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "T11: postmortem 128 transport nonce re-check and postmortem 129 zero-highwater backpressure" {
+    let nonces = relay_nonce_store_new()
+    relay_nonce_issue(mut nonces, "dir-1", .Direct, 2000, 1000)?
+    relay_nonce_issue(mut nonces, "rel-1", .Relay, 2000, 1000)?
+    assert relay_nonce_precheck(nonces, "dir-1", .Relay, 1500) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "dir-1", .Relay, 1500) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "rel-1", .Direct, 1500) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "dir-1", .Direct, 2000) is .Rejected { .. }
+    assert relay_nonce_claim(mut nonces, "rel-1", .Relay, 1500) is .Valid
+    assert relay_nonce_claim(mut nonces, "rel-1", .Relay, 1501) is .Rejected { .. }
+
+    // Postmortem 129: high_water == 0 must NEVER return ForwardNow even when buffered == 0 and queue empty.
+    assert relay_splice_queue_decision(true, 0, 0, 0, 0, 10, 4, 100, 100) == .Enqueue
+    assert relay_splice_queue_decision(true, 0, 0, 0, 0, 10, 4, 0, 100) == .RejectBackpressure
+    let st = relay_splice_state_new(0, 0, 16, 4, 1024)
+    assert relay_splice_push(mut st, true, 0, 16) == .Enqueue
+    assert st.direct_forwarded == 0 && st.paused
+    assert relay_splice_push(mut st, true, 0, 1) == .RejectBackpressure
+    assert st.closed_code == RELAY_CLOSE_OVERLOADED_OR_WEDGED
+}
+
+test "T11: expired/reused invites rejected and standalone Devbox accepts device while Mac is offline" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t11")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t11.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            relay_init_schema(db)?
+            relay_register_host(db, "mac-home", "mx", "me", .MacHost, 1, 100)?
+            relay_register_host(db, "devbox-eu", "dx", "de", .StandaloneDevbox, 1, 100)?
+            relay_disconnect_host(db, "mac-home", 1, 110)?
+
+            relay_issue_invite(db, "devbox-eu", "inv-1", 500, 1, 120)?
+            assert relay_redeem_invite(db, "devbox-eu", "inv-1", 2000, 130)? == .Accepted
+            assert relay_redeem_invite(db, "devbox-eu", "inv-1", 2000, 300)? == .Exhausted
+
+            relay_issue_invite(db, "devbox-eu", "inv-exp", 200, 2, 120)?
+            assert relay_redeem_invite(db, "devbox-eu", "inv-exp", 2000, 200)? == .Expired
+
+            let auth = relay_authorize_device(
+                db,
+                RelayAuthorizeRequest {
+                    relay_host_id: "devbox-eu",
+                    device_id: "dev-1",
+                    device_name: "iPhone",
+                    device_pub_key: "pk",
+                    req_id: "r1",
+                    resume_hash: "tok1",
+                    expires_at: 9000,
+                    grace_ms: 1000,
+                    now_ms: 140,
+                },
+            )?
+            assert auth == (RelayAuthResult.Committed { expires_at: 9000 })
+            assert relay_verify_device_access(db, "devbox-eu", "tok1", 150)? is .AllowedCurrent { .. }
+            assert relay_verify_device_access(db, "mac-home", "tok1", 150)? is .HostOffline
+            assert relay_revoke_device(db, "devbox-eu", "dev-1", 160)?
+            assert relay_verify_device_access(db, "devbox-eu", "tok1", 170)? is .DeviceRevoked
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "T13: plugin uninstall leaves 0 subscriptions, isolates faults, and keeps immutable artifact v1 readable" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t13")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t13.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            ext_init_schema(db)?
+            art_init_schema(db)?
+            assert art_verify_table_separation(db)?
+
+            ext_register_plugin(db, "p-crash", "Crasher", "0.1", 10)?
+            ext_register_plugin(db, "p-ok", "Sibling", "0.1", 10)?
+            let t_crash = ext_activate_plugin(db, "p-crash", 11)?
+            let t_ok = ext_activate_plugin(db, "p-ok", 11)?
+            ext_subscribe(db, t_crash, "s1", "hook", "turn", 12)?
+            ext_subscribe(db, t_ok, "s2", "hook", "turn", 12)?
+
+            let f = ext_dispatch_hook(db, t_crash, 13) { .Err(ServerError.Process { detail: "boom" }) }?
+            let g = ext_dispatch_hook(db, t_ok, 14) { .Ok("still-ok") }?
+            assert f is .Faulted { .. } && g is .Ok { .. }
+            assert ext_uninstall_plugin(db, "p-crash")? == 1
+            assert ext_subscription_count(db, "p-crash")? == 0
+            assert !ext_verify_token(db, t_crash)?
+            assert ext_dispatch_hook(db, t_crash, 15) { .Ok("never") }? is .RejectedStale
+            assert ext_subscription_count(db, "p-ok")? == 1
+
+            let v1 = art_create(
+                db,
+                ArtCreateRequest {
+                    artifact_id: "a1",
+                    title: "Spec",
+                    kind: "markdown",
+                    filename: "spec.md",
+                    content_type: "text/markdown",
+                    content: "v1-body",
+                    content_sha256: "h1",
+                    summary: "s1",
+                    project_id: .Some("p1"),
+                    task_id: .Some("t1"),
+                    conversation_id: .Some("c1"),
+                    owner_agent_id: .Some("w1"),
+                    archived_project: false,
+                    now_ms: 20,
+                },
+            )?
+            let w = ArtScopeCaller {
+                role: .Worker,
+                agent_id: "w1",
+                project_id: .Some("p1"),
+                task_id: .Some("t1"),
+                conversation_id: .Some("c1"),
+            }
+            let v2 = art_publish_version(
+                db,
+                w,
+                ArtPublishRequest {
+                    artifact_id: "a1",
+                    expected_version: .Some(1),
+                    task_is_open: true,
+                    filename: "spec.md",
+                    content_type: "text/markdown",
+                    content: "v2-body",
+                    content_sha256: "h2",
+                    summary: "s2",
+                    now_ms: 21,
+                },
+            )?
+            let v3 = art_publish_version(
+                db,
+                w,
+                ArtPublishRequest {
+                    artifact_id: "a1",
+                    expected_version: .Some(2),
+                    task_is_open: true,
+                    filename: "spec.md",
+                    content_type: "text/markdown",
+                    content: "v3-body",
+                    content_sha256: "h3",
+                    summary: "s3",
+                    now_ms: 22,
+                },
+            )?
+            assert v1 == 1 && v2 == 2 && v3 == 3
+            assert art_read_version(db, w, "a1", .Some(1), false)?.content == "v1-body"
+            assert art_read_version(db, w, "a1", .Some(2), false)?.content == "v2-body"
+            assert art_read_version(db, w, "a1", .Some(3), false)?.content == "v3-body"
+
+            // Archived project artifact denied to all roles.
+            let _ = art_create(
+                db,
+                ArtCreateRequest {
+                    artifact_id: "a-arch",
+                    title: "Old",
+                    kind: "markdown",
+                    filename: "old.md",
+                    content_type: "text/markdown",
+                    content: "secret",
+                    content_sha256: "ha",
+                    summary: "sa",
+                    project_id: .Some("p-arch"),
+                    task_id: .None,
+                    conversation_id: .Some("c1"),
+                    owner_agent_id: .Some("w1"),
+                    archived_project: true,
+                    now_ms: 23,
+                },
+            )?
+            let leader = ArtScopeCaller {
+                role: .GlobalLeader,
+                agent_id: "leader",
+                project_id: .Some("p-arch"),
+                task_id: .None,
+                conversation_id: .Some("c1"),
+            }
+            let arch_denied = try {
+                let _ = art_read_version(db, leader, "a-arch", .Some(1), true)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert arch_denied
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "Wave 3 surface-probe runs end-to-end against temp SQLite" {
+    provide { std.sys.Host, SqliteFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-surf")?
+        defer tmp.close_quiet()
+        let r = ext_run_surface_probe(tmp.path())?
+        assert r.t10_mutex_turns_serialized == 2
+        assert r.t10_dedup_message_count == 3
+        assert r.t10_channel_delivered_once == 3
+        assert r.t11_standalone_devbox_ok
+        assert r.t11_pm128_mismatch_rejected
+        assert r.t11_pm129_zero_hw_rejected
+        assert r.t13_residual_subs_after_uninstall == 0
+        assert r.t13_fault_isolated_ok
+        assert r.t13_v1_readable_after_v3
+        assert r.t13_tables_separated
+    }
+}
+
+// ============================================================================
+// P1 Adversarial Audit Regression Tests (#340)
+// ============================================================================
+
+test "T10 P1-1 & P1-2: foreign/bogus seq rejected, out-of-order ack keeps gap undelivered, full lease identity checked" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t10-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t10-p1.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            conv_init_schema(db)?
+            conv_create_conversation(db, "c1", "p1", .Some("a1"), 100)?
+            conv_add_participant(db, "c1", "a1", "agent")?
+            conv_create_conversation(db, "c2", "p1", .Some("a1"), 100)?
+            conv_add_participant(db, "c2", "a1", "agent")?
+
+            let none_m: Vec<str> = []
+            let s1 = conv_submit_message(db, "c1", "m1", "user", none_m, "first", .Steer, 101)?
+            let s2 = conv_submit_message(db, "c1", "m2", "user", none_m, "second", .Queue, 102)?
+            let s3 = conv_submit_message(db, "c1", "m3", "user", none_m, "third", .Queue, 103)?
+            let foreign = conv_submit_message(db, "c2", "m-other", "user", none_m, "other chat", .Steer, 104)?
+            conv_channel_register(db, "ch-c1", "slack", "c1", 105)?
+
+            // Foreign-chat seq and bogus seq must be rejected without advancing cursor.
+            let foreign_rej = try {
+                let _ = conv_channel_ack_delivery(db, "ch-c1", foreign.seq, 106)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            let bogus_rej = try {
+                let _ = conv_channel_ack_delivery(db, "ch-c1", 999_999, 107)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert foreign_rej && bogus_rej
+            assert conv_channel_cursor(db, "ch-c1")? == 0
+
+            // Out-of-order ack(s2) MUST NOT skip unacked s1; cursor remains 0 until s1 is acked!
+            assert conv_channel_ack_delivery(db, "ch-c1", s2.seq, 108)?
+            assert conv_channel_cursor(db, "ch-c1")? == 0
+            let after_ooo = conv_channel_poll_undelivered(db, "ch-c1")?
+            assert after_ooo.len() == 2 && after_ooo[0].seq == s1.seq && after_ooo[1].seq == s3.seq
+
+            // Once s1 is acked, contiguous cursor jumps cleanly to s2 and poll returns only s3.
+            assert conv_channel_ack_delivery(db, "ch-c1", s1.seq, 109)?
+            assert conv_channel_cursor(db, "ch-c1")? == s2.seq
+            let rem = conv_channel_poll_undelivered(db, "ch-c1")?
+            assert rem.len() == 1 && rem[0].seq == s3.seq
+            assert conv_channel_ack_delivery(db, "ch-c1", s3.seq, 110)?
+            assert conv_channel_cursor(db, "ch-c1")? == s3.seq
+
+            // Draft promotion updates participant last_seq.
+            let drafts = conv_draft_store_new()
+            conv_draft_register(mut drafts, "d1", "p1", "a1", 200)?
+            let prom = conv_draft_promote(
+                mut drafts,
+                db,
+                ConvPromoteRequest {
+                    conversation_id: "d1",
+                    client_id: "dp1",
+                    author: "user",
+                    text: "hello",
+                    mode: .Steer,
+                    now_ms: 201,
+                },
+            )?
+            let dp = conv_list_participants(db, "d1")?
+            assert dp.len() == 1 && dp[0].last_seq == prom.seq
+
+            // Full lease identity check: forged lease with same generation but wrong conversation/turn rejected.
+            let mtx = conv_mutex_new()
+            let acq = conv_mutex_acquire(
+                mut mtx,
+                ConvTurnRequest {
+                    agent_id: "a1",
+                    conversation_id: "c1",
+                    turn_id: "t1",
+                    client_id: "cl1",
+                    text: "hi",
+                },
+            )
+            let real_lease = match acq {
+                .Acquired { lease } => lease,
+                .Queued { .. } => fail ServerError.Assertion { detail: "expected acquire" },
+            }
+            let forged_conv = ConvTurnLease {
+                agent_id: "a1",
+                conversation_id: "c2",
+                turn_id: "t1",
+                generation: real_lease.generation,
+            }
+            let forged_turn = ConvTurnLease {
+                agent_id: "a1",
+                conversation_id: "c1",
+                turn_id: "t-other",
+                generation: real_lease.generation,
+            }
+            assert !conv_mutex_mark_stopping(mut mtx, forged_conv)
+            assert !conv_mutex_mark_stopping(mut mtx, forged_turn)
+            assert conv_mutex_release(mut mtx, forged_conv) is .None
+            assert conv_mutex_release(mut mtx, forged_turn) is .None
+            assert conv_mutex_can_steer(mtx, real_lease, "c1")
+            assert conv_mutex_mark_stopping(mut mtx, real_lease)
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "T11 P1-3: cross-host invite PK isolation, unknown-host refusal, and negative cooldown clamping" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t11-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t11-p1.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            relay_init_schema(db)?
+            relay_register_host(db, "host-a", "xa", "ea", .StandaloneDevbox, 1, 100)?
+            relay_register_host(db, "host-b", "xb", "eb", .StandaloneDevbox, 1, 100)?
+
+            // Missing host rejected cleanly.
+            let missing_rej = try {
+                relay_issue_invite(db, "host-missing", "shared-hash", 5000, 1, 110)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert missing_rej
+
+            // Host A and Host B issuing the exact same invite_hash MUST NOT clobber each other!
+            relay_issue_invite(db, "host-a", "same-hash", 5000, 2, 110)?
+            relay_issue_invite(db, "host-b", "same-hash", 5000, 1, 111)?
+            assert relay_redeem_invite(db, "host-a", "same-hash", -500, 120)? == .Accepted
+            // Negative cooldown clamped to 0 so immediate second redeem on host-a succeeds without underflow.
+            assert relay_redeem_invite(db, "host-a", "same-hash", -500, 120)? == .Accepted
+            assert relay_redeem_invite(db, "host-a", "same-hash", 0, 121)? == .Exhausted
+            // Host B's invite is still completely intact!
+            assert relay_redeem_invite(db, "host-b", "same-hash", 0, 122)? == .Accepted
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "T13 P1-4 & P1-5: attachment scope/immutability/layout, stale-gen error isolation, Unicode ws rejection" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-t13-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "t13-p1.sqlite"), 5000)?
+        let res: Result<bool, ServerError> = try {
+            ext_init_schema(db)?
+            art_init_schema(db)?
+
+            // P1-5a: Unicode whitespace at segment edges rejected (U+00A0, U+3000, U+FEFF, U+2003).
+            assert !art_validate_part_path("\u{00A0}a.md")
+            assert !art_validate_part_path("a/\u{3000}b.md")
+            assert !art_validate_part_path("a/b.md\u{FEFF}")
+            assert !art_validate_part_path("a/\u{2003}c.md")
+            assert art_validate_part_path("a/normal.md")
+
+            // P1-5b: Stale-generation .Err after reactivation MUST return RejectedStale and NOT clobber gen-2 fault_count!
+            ext_register_plugin(db, "p-race", "RacePlugin", "1.0", 10)?
+            let tok_g1 = ext_activate_plugin(db, "p-race", 11)?
+            let outcome = ext_dispatch_hook(db, tok_g1, 15) {
+                let _ = try ext_disable_plugin(db, "p-race", 12)
+                let _ = try ext_activate_plugin(db, "p-race", 13)
+                .Err(ServerError.Process { detail: "stale-gen-boom" })
+            }?
+            assert outcome is .RejectedStale
+            assert ext_plugin_fault_count(db, "p-race")? == 0
+
+            // P1-4: Attachment auth, version immutability, and layout collision checks.
+            let worker = ArtScopeCaller {
+                role: .Worker,
+                agent_id: "w1",
+                project_id: .Some("p1"),
+                task_id: .Some("t1"),
+                conversation_id: .Some("c1"),
+            }
+            let outsider = ArtScopeCaller {
+                role: .Chat,
+                agent_id: "other",
+                project_id: .Some("p-other"),
+                task_id: .None,
+                conversation_id: .Some("c-other"),
+            }
+            let _ = art_create(
+                db,
+                ArtCreateRequest {
+                    artifact_id: "art-att",
+                    title: "Doc",
+                    kind: "markdown",
+                    filename: "plan.md",
+                    content_type: "text/markdown",
+                    content: "v1",
+                    content_sha256: "h1",
+                    summary: "s1",
+                    project_id: .Some("p1"),
+                    task_id: .Some("t1"),
+                    conversation_id: .Some("c1"),
+                    owner_agent_id: .Some("w1"),
+                    archived_project: false,
+                    now_ms: 20,
+                },
+            )?
+
+            // Colliding paths against entry "plan.md" ("PLAN.MD" and "plan.md/x") rejected!
+            let dup_path_rej = try {
+                art_add_attachment(
+                    db,
+                    worker,
+                    ArtAddAttachmentRequest {
+                        artifact_id: "art-att",
+                        version: 1,
+                        task_is_open: true,
+                        attachment_id: "a-dup",
+                        rel_path: "PLAN.MD",
+                        content_type: "text/plain",
+                        size_bytes: 5,
+                        content_sha256: "hc",
+                        now_ms: 21,
+                    },
+                )?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            let faf_rej = try {
+                art_add_attachment(
+                    db,
+                    worker,
+                    ArtAddAttachmentRequest {
+                        artifact_id: "art-att",
+                        version: 1,
+                        task_is_open: true,
+                        attachment_id: "a-faf",
+                        rel_path: "plan.md/x",
+                        content_type: "text/plain",
+                        size_bytes: 5,
+                        content_sha256: "hf",
+                        now_ms: 22,
+                    },
+                )?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert dup_path_rej && faf_rej
+
+            // Unauthorized caller denied on both add & list.
+            let unauth_add = try {
+                art_add_attachment(
+                    db,
+                    outsider,
+                    ArtAddAttachmentRequest {
+                        artifact_id: "art-att",
+                        version: 1,
+                        task_is_open: true,
+                        attachment_id: "a-bad",
+                        rel_path: "ok.txt",
+                        content_type: "text/plain",
+                        size_bytes: 5,
+                        content_sha256: "hb",
+                        now_ms: 23,
+                    },
+                )?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            let unauth_list = try {
+                let _ = art_list_attachments(db, outsider, "art-att", 1, false)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert unauth_add && unauth_list
+
+            // Publish v2 -> attaching to superseded immutable v1 MUST be rejected!
+            let _ = art_publish_version(
+                db,
+                worker,
+                ArtPublishRequest {
+                    artifact_id: "art-att",
+                    expected_version: .Some(1),
+                    task_is_open: true,
+                    filename: "plan.md",
+                    content_type: "text/markdown",
+                    content: "v2",
+                    content_sha256: "h2",
+                    summary: "s2",
+                    now_ms: 24,
+                },
+            )?
+            let superseded_rej = try {
+                art_add_attachment(
+                    db,
+                    worker,
+                    ArtAddAttachmentRequest {
+                        artifact_id: "art-att",
+                        version: 1,
+                        task_is_open: true,
+                        attachment_id: "a-v1-late",
+                        rel_path: "late.txt",
+                        content_type: "text/plain",
+                        size_bytes: 5,
+                        content_sha256: "hl",
+                        now_ms: 25,
+                    },
+                )?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert superseded_rej
+            true
+        }
+        db.close()?
+        let ok = res?
+        assert ok
+    }
+}
+
+test "spec-review plugin reinstall" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "review.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+        ext_register_plugin(db, "p", "Old", "0.1", 1)?
+        let tok = ext_activate_plugin(db, "p", 2)?
+        let _ = ext_uninstall_plugin(db, "p")?
+        assert !ext_verify_token(db, tok)?
+        ext_register_plugin(db, "p", "New", "0.2", 3)?
+        let tok2 = ext_activate_plugin(db, "p", 4)?
+        assert tok2.generation > tok.generation
+        assert !ext_verify_token(db, tok)?
+        assert ext_dispatch_hook(db, tok, 5) { .Ok("stale") }? is .RejectedStale
+        assert ext_verify_token(db, tok2)?
+    }
+}
+
+test "spec-review draft resend after lost reply" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "review.sqlite"), 5000)?
+        defer db.close_quiet()
+        conv_init_schema(db)?
+        let drafts = conv_draft_store_new()
+        conv_draft_register(mut drafts, "conv", "proj", "agent", 1)?
+        let req = ConvPromoteRequest {
+            conversation_id: "conv",
+            client_id: "c1",
+            author: "user",
+            text: "message",
+            mode: .Steer,
+            now_ms: 2,
+        }
+        let fst = conv_draft_promote(mut drafts, db, req)?
+        assert !fst.deduplicated
+        let snd = conv_draft_promote(mut drafts, db, req)?
+        assert snd.deduplicated && fst.seq == snd.seq
+        assert conv_message_count(db, "conv")? == 1
+        // Reusing the same client_id on a different conversation must still be rejected as client_id_taken.
+        let wrong_conv = try {
+            let _ = conv_draft_promote(
+                mut drafts,
+                db,
+                ConvPromoteRequest {
+                    conversation_id: "conv-other",
+                    client_id: "c1",
+                    author: "user",
+                    text: "hijack",
+                    mode: .Steer,
+                    now_ms: 3,
+                },
+            )?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        assert wrong_conv
+    }
+}
+
+test "spec-review relay restart" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "review.sqlite")
+        {
+            let db = SqliteDb.open(path, 5000)?
+            defer db.close_quiet()
+            relay_init_schema(db)?
+            relay_register_host(db, "dev", "dx", "de", .StandaloneDevbox, 1, 100)?
+            relay_issue_invite(db, "dev", "inv", 500, 1, 120)?
+            let _ = relay_authorize_device(
+                db,
+                RelayAuthorizeRequest {
+                    relay_host_id: "dev",
+                    device_id: "phone-1",
+                    device_name: "Pixel",
+                    device_pub_key: "pk",
+                    req_id: "r1",
+                    resume_hash: "tok-1",
+                    expires_at: 9000,
+                    grace_ms: 1000,
+                    now_ms: 125,
+                },
+            )?
+        }
+        let db2 = SqliteDb.open(path, 5000)?
+        defer db2.close_quiet()
+        relay_init_schema(db2)?
+        // Before live reconnect, BOTH invite redemption and device access must report HostOffline.
+        assert relay_redeem_invite(db2, "dev", "inv", 2000, 130)? == .HostOffline
+        assert relay_verify_device_access(db2, "dev", "tok-1", 130)? is .HostOffline
+        // After host attaches a live connection on db2, both invite redemption and device access succeed.
+        relay_register_host(db2, "dev", "dx", "de", .StandaloneDevbox, 2, 135)?
+        assert relay_redeem_invite(db2, "dev", "inv", 2000, 140)? == .Accepted
+        assert relay_verify_device_access(db2, "dev", "tok-1", 140)? is .AllowedCurrent { .. }
+    }
+}
+
+test "plugin upgrade preserves generations across uninstall before first activation" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "review.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+        ext_register_plugin(db, "p", "Old", "0.1", 1)?
+        let tok = ext_activate_plugin(db, "p", 2)?
+        // The old schema predates the persistent generation ledger.
+        db.exec("DROP TABLE ext_plugin_generations;")?
+        ext_init_schema(db)?
+        let _ = ext_uninstall_plugin(db, "p")?
+        assert !ext_verify_token(db, tok)?
+        ext_register_plugin(db, "p", "New", "0.2", 3)?
+        let tok2 = ext_activate_plugin(db, "p", 4)?
+        assert !ext_verify_token(db, tok)?
+        assert ext_dispatch_hook(db, tok, 5) { .Ok("stale") }? is .RejectedStale
+        assert ext_verify_token(db, tok2)?
+    }
+}
+
+test "relay takeover invalidates older handles without consuming the invite" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "review.sqlite")
+        let db = SqliteDb.open(path, 5000)?
+        defer db.close_quiet()
+        relay_init_schema(db)?
+        relay_register_host(db, "dev", "dx", "de", .StandaloneDevbox, 1, 100)?
+        relay_issue_invite(db, "dev", "inv", 500, 1, 120)?
+        let db2 = SqliteDb.open(path, 5000)?
+        defer db2.close_quiet()
+        relay_init_schema(db2)?
+        relay_register_host(db2, "dev", "dx", "de", .StandaloneDevbox, 2, 135)?
+        assert !relay_is_host_online(db, "dev")?
+        let req = RelayAuthorizeRequest {
+            relay_host_id: "dev", device_id: "phone", device_name: "phone", device_pub_key: "public",
+            req_id: "request", resume_hash: "token", expires_at: 500, grace_ms: 10, now_ms: 136,
+        }
+        assert !(relay_authorize_device(db, req)? is .Committed { .. })
+        assert relay_verify_device_access(db2, "dev", "token", 136)? is .UnknownCredential
+        assert relay_authorize_device(db2, req)? is .Committed { .. }
+        assert !relay_revoke_device(db, "dev", "phone", 137)?
+        assert relay_verify_device_access(db2, "dev", "token", 137)? is .AllowedCurrent { .. }
+        let refused = try {
+            relay_issue_invite(db, "dev", "stale", 500, 1, 137)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        assert refused
+        for stale_epoch in 1..3 {
+            let rejected = try {
+                relay_register_host(db, "dev", "dx", "de", .StandaloneDevbox, stale_epoch.to_i64(), 136)?
+                false
+            } catch {
+                ServerError.InvalidArg { .. } => true,
+                err => fail err,
+            }
+            assert rejected
+        }
+        assert relay_verify_device_access(db, "dev", "tok", 136)? is .HostOffline
+        relay_disconnect_host(db2, "dev", 2, 136)?
+        assert relay_redeem_invite(db, "dev", "inv", 2000, 140)? == .HostOffline
+        relay_register_host(db2, "dev", "dx", "de", .StandaloneDevbox, 3, 150)?
+        relay_disconnect_host(db2, "dev", 2, 151)?
+        assert relay_redeem_invite(db2, "dev", "inv", 2000, 152)? == .Accepted
+    }
+}

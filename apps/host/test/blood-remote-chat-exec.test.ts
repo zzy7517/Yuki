@@ -1,0 +1,802 @@
+/**
+ * P0 Real-Machine Regression Suite: Remote Devbox/SSH Chat, Task, and Schedule Execution.
+ *
+ * Proves end-to-end over real `@yuki/client-transport` Wire + compiled `yuki-server host`
+ * + mock SSH harness + real compiled `yuki-server remote-daemon` + `mock-acp-agent.mjs`:
+ * 1. Remote Devbox/SSH chat (`conversations.send`) pushes working reply -> streams live deltas
+ *    -> commits assistant reply & usage -> supports follow-up Turn 2 (`session.commitAck`),
+ *    `conversations.stop`, `conversations.answerAsk` (tool approval), and PM 208 reconnect
+ *    across local Host restart without EVER throwing `chat owner unavailable on this host`.
+ * 2. Remote task (`tasks.create` + `tasks.rerun`) executes on the remote SSH daemon and settles.
+ * 3. Remote schedule (`schedules.create` + `schedules.runNow` + `pause`/`resume`/`delete`)
+ *    passes ADR-0013 live verification and executes on the remote SSH daemon.
+ * 4. Offline / disconnected SSH host fails closed cleanly (`machine_offline`) across chat,
+ *    task, and schedule with ZERO fallback to the local primary machine!
+ *
+ * Uses isolated temporary directories only. NEVER touches `~/.yuki` or `~/.ssh`.
+ */
+import { Wire, initialWireState, type WireState } from "@yuki/client-transport";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { openDatabase } from "./host-database";
+import {
+  launchStandaloneBloodHost,
+  type StandaloneBloodHostHandle,
+} from "../src/blood-host-launcher";
+
+const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
+  /\/$/u,
+  "",
+);
+const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  `${repoRoot}/native/server/dist/yuki-server`;
+const requireBloodBin =
+  process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
+  process.env.YUKI_TEST_SERVER_BIN !== undefined;
+const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
+const tempBaseDir = process.env.TMPDIR ?? "/tmp";
+const mockAcpPath = new URL("fixtures/mock-acp-agent.mjs", import.meta.url)
+  .pathname;
+
+function resolveTestSqliteLib(): string | undefined {
+  const fromEnv = process.env.YUKI_SQLITE_LIB?.trim();
+  if (fromEnv !== undefined && fromEnv !== "") {
+    return fromEnv;
+  }
+  return existsSync(localSqlite350) ? localSqlite350 : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonRecord(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  return isRecord(parsed) ? parsed : {};
+}
+
+function strOf(obj: unknown, key: string): string {
+  if (!isRecord(obj)) {
+    return "";
+  }
+  const val = obj[key];
+  return typeof val === "string" ? val : "";
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function decodeWsPayload(data: unknown): string | undefined {
+  if (typeof data === "string") {
+    return data;
+  }
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(
+      data.filter((part): part is Buffer => Buffer.isBuffer(part)),
+    ).toString("utf8");
+  }
+  if (data instanceof ArrayBuffer) {
+    return Buffer.from(data).toString("utf8");
+  }
+  return undefined;
+}
+
+interface LiveWireClient {
+  readonly wire: Wire;
+  readonly greeted: Promise<void>;
+  state(): WireState;
+  close(): void;
+}
+
+function connectRealWire(url: string): LiveWireClient {
+  let state = initialWireState();
+  const store = {
+    getState: (): WireState => state,
+    setState: (
+      update: Partial<WireState> | ((current: WireState) => Partial<WireState>),
+    ): void => {
+      state = {
+        ...state,
+        ...(typeof update === "function" ? update(state) : update),
+      };
+    },
+  };
+  const helloDef = Promise.withResolvers<void>();
+  const wire = new Wire({
+    store,
+    initialRetryMs: 60_000,
+    maxRetryMs: 60_000,
+    observer: {
+      hello: () => {
+        helloDef.resolve();
+      },
+      incompatible: () => {
+        helloDef.reject(new Error("wire protocol incompatible"));
+      },
+      attemptFailed: () => {
+        helloDef.reject(new Error("wire connection failed before hello"));
+      },
+    },
+    open: (events) => {
+      const ws = new WebSocket(url);
+      ws.once("open", () => {
+        events.open();
+      });
+      ws.on("message", (raw: unknown) => {
+        const text = decodeWsPayload(raw);
+        if (text !== undefined) {
+          events.message(text);
+        }
+      });
+      ws.once("close", () => {
+        events.close();
+      });
+      ws.on("error", () => {
+        ws.close();
+      });
+      return {
+        send: (text: string): void => {
+          ws.send(text);
+        },
+        close: (): void => {
+          ws.close();
+        },
+      };
+    },
+  });
+  wire.connect();
+  return {
+    wire,
+    greeted: helloDef.promise,
+    state: () => state,
+    close: () => {
+      wire.close();
+    },
+  };
+}
+
+async function wireCall(
+  client: LiveWireClient,
+  target: string,
+  action: string,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const res: unknown = await client.wire.call(target, action, args);
+  if (!isRecord(res)) {
+    throw new Error(`Expected object from ${target}.${action}`);
+  }
+  return res;
+}
+
+async function waitUntil(
+  pred: () => boolean,
+  label: string | (() => string),
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred()) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 25);
+    });
+  }
+  const msg = typeof label === "function" ? label() : label;
+  throw new Error(`Timed out waiting for ${msg}`);
+}
+
+/**
+ * Installs an isolated mock `ssh` executable that executes remote commands inside
+ * `remoteHome` with `YUKI_TEST_REMOTE_EXEC=1`, logging every invocation and supporting
+ * `ok` / `auth` fault modes via `controlDir/mode`.
+ */
+function writeMockSsh(
+  binDir: string,
+  controlDir: string,
+  remoteHome: string,
+): void {
+  const script = `#!/bin/sh
+set -eu
+MODE="ok"
+if [ -r "${controlDir}/mode" ]; then
+  MODE=$(cat "${controlDir}/mode")
+fi
+HOST=""
+CMD=""
+SEEN_DD="0"
+for arg in "$@"; do
+  if [ "$SEEN_DD" = "1" ]; then
+    if [ -z "$HOST" ]; then
+      HOST="$arg"
+    elif [ -z "$CMD" ]; then
+      CMD="$arg"
+    else
+      CMD="$CMD $arg"
+    fi
+    continue
+  fi
+  if [ "$arg" = "--" ]; then
+    SEEN_DD="1"
+    continue
+  fi
+done
+printf '%s\\t%s\\n' "$HOST" "$CMD" >> "${controlDir}/ssh.log"
+if [ "$MODE" = "auth" ]; then
+  printf 'Permission denied (publickey).\\n' >&2
+  exit 255
+fi
+export HOME="${remoteHome}"
+export SHELL="/bin/sh"
+export YUKI_TEST_REMOTE_EXEC="1"
+exec /bin/sh -c "$CMD"
+`;
+  writeFileSync(join(binDir, "ssh"), script, { mode: 0o700 });
+}
+
+/**
+ * Tiny wrapper around `mock-acp-agent.mjs` that appends `{ remoteExec, cwd, pid }` to
+ * `markerLog` on every spawn so we prove ACP ran INSIDE the remote SSH daemon (and NEVER locally!).
+ */
+function writeRemoteProofAcpWrapper(
+  wrapperPath: string,
+  markerLog: string,
+): void {
+  const code = `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(markerLog)}, JSON.stringify({
+  remoteExec: process.env.YUKI_TEST_REMOTE_EXEC === "1",
+  cwd: process.cwd(),
+  pid: process.pid,
+}) + "\\n");
+await import(${JSON.stringify(`file://${mockAcpPath}`)});
+`;
+  writeFileSync(wrapperPath, code, { mode: 0o700 });
+}
+
+const hasBloodBin =
+  process.platform !== "win32" &&
+  (requireBloodBin || existsSync(bloodServerBin));
+
+describe.skipIf(!hasBloodBin)(
+  "P0 Remote Devbox/SSH Chat, Task, Schedule Execution & Offline Fail-Closed",
+  () => {
+    const tempDirs: string[] = [];
+    const hosts: StandaloneBloodHostHandle[] = [];
+    const clients: LiveWireClient[] = [];
+    const remotePids = new Set<number>();
+
+    function makeTempDir(prefix: string): string {
+      const dir = mkdtempSync(join(tempBaseDir, prefix));
+      tempDirs.push(dir);
+      return dir;
+    }
+
+    afterEach(async () => {
+      for (const c of clients.splice(0)) {
+        c.close();
+      }
+      for (const h of hosts.splice(0)) {
+        await h.stop().catch(() => {});
+      }
+      for (const pid of remotePids) {
+        if (isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            // already exited
+          }
+        }
+      }
+      remotePids.clear();
+      for (const dir of tempDirs.splice(0)) {
+        rmSync(dir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        });
+      }
+    });
+
+    it("runs remote Devbox/SSH chat (stream, Turn 2, stop, approval, PM 208 restart reconnect), remote task, remote schedule, and fails closed offline with zero local fallback", async () => {
+      const homeDir = makeTempDir("yuki-p0-home-");
+      const dataDir = makeTempDir("yuki-p0-data-");
+      const sshCfgDir = makeTempDir("yuki-p0-sshcfg-");
+      const binDir = makeTempDir("yuki-p0-bin-");
+      const controlDir = makeTempDir("yuki-p0-ctrl-");
+      const remoteHome = makeTempDir("yuki-p0-remhome-");
+      const remoteRoot = join(remoteHome, ".yuki-remote");
+      const remoteRepo = join(remoteHome, "devbox-repo");
+      mkdirSync(remoteRoot, { recursive: true });
+      mkdirSync(remoteRepo, { recursive: true });
+      writeFileSync(join(remoteRepo, "README.md"), "# Remote Devbox\n", "utf8");
+      const identityFile = join(remoteRoot, "machine-id");
+      writeFileSync(identityFile, "fp-devbox-p0-001\n", "utf8");
+      writeFileSync(join(controlDir, "mode"), "ok", "utf8");
+      writeMockSsh(binDir, controlDir, remoteHome);
+
+      const markerLog = join(controlDir, "acp-spawns.jsonl");
+      const ctxFile = join(controlDir, "acp-ctx.json");
+      const wrapperPath = join(binDir, "acp-wrapper.mjs");
+      writeRemoteProofAcpWrapper(wrapperPath, markerLog);
+      // Offline deterministic `codex` shim for remote daemon `schedules.runNow` (`M-034`/`M-074`) so tests never hit the network.
+      writeFileSync(
+        join(binDir, "codex"),
+        `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(markerLog)}, JSON.stringify({
+  remoteExec: process.env.YUKI_TEST_REMOTE_EXEC === "1",
+  cwd: process.cwd(),
+  pid: process.pid,
+}) + "\\n");
+const prompt = process.argv[2] === "exec" ? (process.argv[3] ?? "") : (process.argv[2] ?? "");
+process.stdout.write("echo:" + prompt + "\\n");
+`,
+        { mode: 0o700 },
+      );
+
+      const sqliteLib = resolveTestSqliteLib();
+      const baseEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: homeDir,
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        YUKI_SSH_CONFIG_DIR: sshCfgDir,
+        YUKI_SSH_REMOTE_ROOT: remoteRoot,
+        YUKI_SSH_BLOOD_BIN: bloodServerBin,
+        YUKI_SSH_IDENTITY_FILE: identityFile,
+        ...(sqliteLib !== undefined ? { YUKI_SQLITE_LIB: sqliteLib } : {}),
+      };
+
+      const launchHost = async (): Promise<StandaloneBloodHostHandle> => {
+        const h = await launchStandaloneBloodHost({
+          dataDir,
+          port: 0,
+          bloodServerBin,
+          sqliteLib,
+          env: baseEnv,
+          acpCmd: process.execPath,
+          acpArgs: [
+            wrapperPath,
+            "--unique-session",
+            "--load-session",
+            "--context-file",
+            ctxFile,
+          ],
+        });
+        hosts.push(h);
+        return h;
+      };
+
+      const host1 = await launchHost();
+      const client1 = connectRealWire(host1.wsUrl);
+      clients.push(client1);
+      await client1.greeted;
+
+      // 1. Register & connect remote Devbox SSH host (deploys & starts real `yuki-server remote-daemon`).
+      const added = await wireCall(client1, "sshHosts", "add", {
+        host: "devbox.internal",
+        username: "dev",
+        label: "DevboxP0",
+      });
+      const hostObj = isRecord(added.host) ? added.host : {};
+      const sshHostId = strOf(hostObj, "id");
+      const remoteMachineId = strOf(hostObj, "machineId");
+      expect(sshHostId).not.toBe("");
+      expect(remoteMachineId).not.toBe("");
+
+      const connected = await wireCall(client1, "sshHosts", "connect", {
+        hostId: sshHostId,
+      });
+      const connHost = isRecord(connected.host) ? connected.host : {};
+      const connState = isRecord(connHost.connection)
+        ? connHost.connection
+        : {};
+      expect(["connecting", "connected"]).toContain(connState.status);
+
+      const db = openDatabase(join(dataDir, "yuki.sqlite"));
+      let remoteDaemonPid = 0;
+      let convId = "";
+      let remoteProjectId = "";
+      let remoteDirId = "";
+      let remoteAgentId = "";
+      let remoteTaskId = "";
+      let remoteSchedId = "";
+      try {
+        await waitUntil(
+          () =>
+            db
+              .prepare("SELECT status FROM ssh_connection WHERE host_id = ?")
+              .get(sshHostId)?.status === "connected",
+          "ssh host connected",
+        );
+        const metaRow = db
+          .prepare(
+            "SELECT remote_meta_json AS value FROM ssh_host_runtime WHERE host_id = ?",
+          )
+          .get(sshHostId);
+        const meta =
+          isRecord(metaRow) && typeof metaRow.value === "string"
+            ? parseJsonRecord(metaRow.value)
+            : {};
+        remoteDaemonPid =
+          typeof meta.daemonPid === "number" ? meta.daemonPid : 0;
+        expect(remoteDaemonPid).toBeGreaterThan(0);
+        remotePids.add(remoteDaemonPid);
+        expect(isPidAlive(remoteDaemonPid)).toBe(true);
+
+        // 2. Add remote project, remote agent, and open remote project chat.
+        const projRes = await wireCall(client1, "projects", "add", {
+          name: "DevboxProject",
+          machineId: remoteMachineId,
+          path: remoteRepo,
+        });
+        const projObj = isRecord(projRes.project) ? projRes.project : {};
+        remoteProjectId = strOf(projObj, "id");
+        remoteDirId =
+          Array.isArray(projObj.directories) && isRecord(projObj.directories[0])
+            ? strOf(projObj.directories[0], "id")
+            : "";
+        expect(remoteProjectId).not.toBe("");
+        expect(remoteDirId).not.toBe("");
+
+        remoteAgentId = "agent-devbox-p0";
+        const nowMs = Date.now();
+        db.prepare(
+          `INSERT INTO agent (id, name, instructions, persona, runtime, model, machine_id, created_at, updated_at)
+           VALUES (?, 'DevboxAgent', '', '', 'codex', 'gpt-5', ?, ?, ?)`,
+        ).run(remoteAgentId, remoteMachineId, nowMs, nowMs);
+
+        const chatRes = await wireCall(
+          client1,
+          "conversations",
+          "openProjectChat",
+          {
+            projectId: remoteProjectId,
+            agentId: remoteAgentId,
+          },
+        );
+        convId = strOf(chatRes.conversation, "id");
+        expect(convId).not.toBe("");
+
+        // Subscribe on real Wire and verify live remote chat streaming + persistence + usage!
+        const unsubConv = client1.wire.subscribe(`conversations.${convId}`);
+        await waitUntil(
+          () =>
+            (client1.state().targets[`conversations.${convId}`]?.version ??
+              0) >= 1,
+          "initial remote conversation snapshot",
+        );
+
+        const send1 = await wireCall(client1, "conversations", "send", {
+          conversationId: convId,
+          text: "delayed-turn:80:19:27:hello-from-devbox",
+        });
+        const reply1Id =
+          Array.isArray(send1.replies) && isRecord(send1.replies[0])
+            ? strOf(send1.replies[0], "id")
+            : "";
+        expect(reply1Id).not.toBe("");
+
+        await waitUntil(
+          () =>
+            JSON.stringify(
+              client1.state().targets[`conversations.${convId}`]?.sections,
+            ).includes("hello-from-devbox"),
+          "remote chat reply delivered to Wire subscriber",
+        );
+        await waitUntil(
+          () =>
+            db.prepare("SELECT status FROM message WHERE id=?").get(reply1Id)
+              ?.status === "done",
+          "remote chat reply committed in SQLite",
+        );
+        expect(
+          db.prepare("SELECT text FROM message WHERE id=?").get(reply1Id)?.text,
+        ).toBe("working:hello-from-devbox");
+        expect(
+          Number(db.prepare("SELECT COUNT(*) AS n FROM usage").get()?.n ?? 0),
+        ).toBeGreaterThanOrEqual(1);
+
+        // Verify ACP spawned INSIDE remote SSH daemon in `remoteRepo`, NEVER locally!
+        const spawns = readFileSync(markerLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => parseJsonRecord(line));
+        expect(spawns.length).toBeGreaterThanOrEqual(1);
+        for (const s of spawns) {
+          expect(s.remoteExec).toBe(true);
+          expect(s.cwd).toBe(remoteRepo);
+        }
+
+        // Verify dispatch ledger persisted `committed` in `execution_dispatch` with ZERO argv/env!
+        const ledgerRows = db
+          .prepare(
+            "SELECT dispatch_key, phase, runtime_id, model, role, ack_json FROM execution_dispatch",
+          )
+          .all();
+        expect(ledgerRows.length).toBeGreaterThanOrEqual(1);
+        const ledgerRow = isRecord(ledgerRows[0]) ? ledgerRows[0] : {};
+        expect(ledgerRow.phase).toBe("committed");
+        const rawLedger1 = JSON.stringify(ledgerRow);
+        expect(rawLedger1).not.toContain("acp-wrapper");
+        expect(rawLedger1).not.toContain("envPairs");
+
+        // 3. Turn 2 on SAME remote chat proves `session.commitAck` cleared `pending_final_end`!
+        const send2 = await wireCall(client1, "conversations", "send", {
+          conversationId: convId,
+          text: "second-turn-on-devbox",
+        });
+        const reply2Id =
+          Array.isArray(send2.replies) && isRecord(send2.replies[0])
+            ? strOf(send2.replies[0], "id")
+            : "";
+        await waitUntil(() => {
+          const row = db
+            .prepare("SELECT status, text FROM message WHERE id=?")
+            .get(reply2Id);
+          return (
+            row?.status === "done" &&
+            typeof row.text === "string" &&
+            row.text.startsWith("echo:") &&
+            row.text.includes("second-turn-on-devbox")
+          );
+        }, "remote chat Turn 2 committed");
+
+        // 4. Stop/Cancel active remote chat turn!
+        const slowSend = await wireCall(client1, "conversations", "send", {
+          conversationId: convId,
+          text: "delayed-turn:5000:5:5:must-cancel-remote",
+        });
+        const slowReplyId =
+          Array.isArray(slowSend.replies) && isRecord(slowSend.replies[0])
+            ? strOf(slowSend.replies[0], "id")
+            : "";
+        await waitUntil(
+          () =>
+            existsSync(ctxFile) &&
+            readFileSync(ctxFile, "utf8").includes("must-cancel-remote"),
+          "remote ACP received slow turn",
+        );
+        await wireCall(client1, "conversations", "stop", {
+          conversationId: convId,
+          messageId: slowReplyId,
+        });
+        await waitUntil(
+          () =>
+            db.prepare("SELECT status FROM message WHERE id=?").get(slowReplyId)
+              ?.status === "stopped",
+          "remote slow turn settles to stopped after graceful cancel",
+        );
+
+        // 5. Tool approval (`conversations.answerAsk`) over remote SSH!
+        const apprSend = await wireCall(client1, "conversations", "send", {
+          conversationId: convId,
+          text: "create-file:remote-approved.txt",
+        });
+        const apprReplyId =
+          Array.isArray(apprSend.replies) && isRecord(apprSend.replies[0])
+            ? strOf(apprSend.replies[0], "id")
+            : "";
+        await waitUntil(
+          () =>
+            db.prepare("SELECT status FROM message WHERE id=?").get(apprReplyId)
+              ?.status === "waiting_for_input",
+          "remote approval request persisted",
+        );
+        const askRow = db
+          .prepare("SELECT data FROM message WHERE id=?")
+          .get(apprReplyId);
+        const askData =
+          isRecord(askRow) && typeof askRow.data === "string"
+            ? parseJsonRecord(askRow.data)
+            : {};
+        const askObj = isRecord(askData.ask) ? askData.ask : {};
+        const askReqId = strOf(askObj, "requestId");
+        expect(askReqId).not.toBe("");
+
+        const ansRes = await wireCall(client1, "conversations", "answerAsk", {
+          conversationId: convId,
+          messageId: apprReplyId,
+          requestId: askReqId,
+          answer: {
+            kind: "answered",
+            answers: { decision: { selected: ["allow_once"] } },
+          },
+        });
+        expect(ansRes.answered).toBe(true);
+        await waitUntil(
+          () =>
+            db
+              .prepare("SELECT status, text FROM message WHERE id=?")
+              .get(apprReplyId)?.status === "done",
+          "remote approved turn completes",
+        );
+        expect(
+          db.prepare("SELECT text FROM message WHERE id=?").get(apprReplyId)
+            ?.text,
+        ).toBe("created:remote-approved.txt");
+        expect(existsSync(join(remoteRepo, "remote-approved.txt"))).toBe(true);
+
+        // 6. Remote Task end-to-end execution over SSH!
+        const taskCreate = await wireCall(client1, "tasks", "create", {
+          projectId: remoteProjectId,
+          status: "backlog",
+          tasks: [
+            {
+              projectId: remoteProjectId,
+              directoryId: remoteDirId,
+              title: "Remote Task",
+              description: "remote-task-payload",
+              assignee: remoteAgentId,
+            },
+          ],
+        });
+        remoteTaskId =
+          Array.isArray(taskCreate.tasks) && isRecord(taskCreate.tasks[0])
+            ? strOf(taskCreate.tasks[0], "id")
+            : "";
+        expect(remoteTaskId).not.toBe("");
+        await wireCall(client1, "tasks", "rerun", { taskId: remoteTaskId });
+        await waitUntil(
+          () =>
+            db
+              .prepare(
+                "SELECT status FROM task_run WHERE task_id=? ORDER BY created_at DESC LIMIT 1",
+              )
+              .get(remoteTaskId)?.status === "completed",
+          "remote task run completes",
+        );
+
+        // 7. Remote Schedule end-to-end execution over SSH (ADR-0013 verified live)!
+        const schedCreate = await wireCall(client1, "schedules", "create", {
+          name: "Remote Nightly",
+          prompt: "remote-sched-payload",
+          projectId: remoteProjectId,
+          directoryId: remoteDirId,
+          cron: "0 1 1 1 *",
+          agentId: remoteAgentId,
+        });
+        remoteSchedId = strOf(schedCreate.schedule, "id");
+        expect(remoteSchedId).not.toBe("");
+        await wireCall(client1, "schedules", "runNow", { id: remoteSchedId });
+        await waitUntil(() => {
+          const st = db
+            .prepare(
+              "SELECT status, output FROM schedule_run WHERE schedule_id=? ORDER BY started_at DESC LIMIT 1",
+            )
+            .get(remoteSchedId)?.status;
+          return st === "succeeded" || st === "completed";
+        }, "remote schedule run completes");
+        expect(
+          db
+            .prepare(
+              "SELECT output FROM schedule_run WHERE schedule_id=? ORDER BY started_at DESC LIMIT 1",
+            )
+            .get(remoteSchedId)?.output,
+        ).toBe("echo:remote-sched-payload");
+
+        // 8. PM 208 Reconnect across local Host restart:
+        //    Start a delayed remote turn -> stop host1 -> verify remote daemon stays alive and
+        //    reply stays `working` -> boot host2 -> host2 reattaches via `session.queryDispatch` +
+        //    `session.attach` and commits the single original delivery!
+        const restartSend = await wireCall(client1, "conversations", "send", {
+          conversationId: convId,
+          text: "delayed-turn:1500:11:13:survives-local-restart",
+        });
+        const restartReplyId =
+          Array.isArray(restartSend.replies) && isRecord(restartSend.replies[0])
+            ? strOf(restartSend.replies[0], "id")
+            : "";
+        await waitUntil(
+          () =>
+            existsSync(ctxFile) &&
+            readFileSync(ctxFile, "utf8").includes("survives-local-restart"),
+          () =>
+            `remote ACP received pre-restart turn (reply=${JSON.stringify(db.prepare("SELECT status, text, data FROM message WHERE id=?").get(restartReplyId))}, ctx=${existsSync(ctxFile) ? readFileSync(ctxFile, "utf8") : "missing"})`,
+        );
+        unsubConv();
+        client1.close();
+        await host1.stop();
+
+        // PM 208: remote daemon MUST still be alive and remote reply MUST NOT be failed by local shutdown!
+        expect(isPidAlive(remoteDaemonPid)).toBe(true);
+        expect(
+          db
+            .prepare("SELECT status FROM message WHERE id=?")
+            .get(restartReplyId)?.status,
+        ).toBe("working");
+
+        const host2 = await launchHost();
+        const client2 = connectRealWire(host2.wsUrl);
+        clients.push(client2);
+        await client2.greeted;
+
+        await waitUntil(
+          () =>
+            db
+              .prepare("SELECT status FROM message WHERE id=?")
+              .get(restartReplyId)?.status === "done",
+          () =>
+            `reattached remote reply commits after host restart (reply=${JSON.stringify(db.prepare("SELECT status, text FROM message WHERE id=?").get(restartReplyId))})`,
+          12_000,
+        );
+        expect(
+          db.prepare("SELECT text FROM message WHERE id=?").get(restartReplyId)
+            ?.text,
+        ).toBe("working:survives-local-restart");
+
+        // 9. Offline Fail-Closed across Chat, Task, and Schedule (ZERO local fallback!):
+        const spawnsBeforeOffline = readFileSync(markerLog, "utf8")
+          .trim()
+          .split("\n").length;
+        await wireCall(client2, "sshHosts", "disconnect", {
+          hostId: sshHostId,
+        });
+
+        await expect(
+          client2.wire.call("conversations", "send", {
+            conversationId: convId,
+            text: "must-fail-offline",
+          }),
+        ).rejects.toThrow(/machine_offline|offline/iu);
+
+        await expect(
+          client2.wire.call("schedules", "runNow", { id: remoteSchedId }),
+        ).rejects.toThrow(/machine_offline|offline|unreachable/iu);
+
+        await wireCall(client2, "tasks", "rerun", { taskId: remoteTaskId });
+        await waitUntil(
+          () =>
+            db
+              .prepare(
+                "SELECT status, error FROM task_run WHERE task_id=? ORDER BY created_at DESC LIMIT 1",
+              )
+              .get(remoteTaskId)?.status === "failed",
+          "offline remote task fails closed",
+        );
+        const failedTaskRun = db
+          .prepare(
+            "SELECT error FROM task_run WHERE task_id=? ORDER BY created_at DESC LIMIT 1",
+          )
+          .get(remoteTaskId);
+        const taskErr =
+          isRecord(failedTaskRun) && typeof failedTaskRun.error === "string"
+            ? failedTaskRun.error
+            : "";
+        expect(taskErr).toContain("machine_offline");
+        expect(taskErr).not.toContain("task owner unavailable on this host");
+
+        // ZERO new ACP spawns occurred while offline (ZERO local fallback!).
+        const spawnsAfterOffline = readFileSync(markerLog, "utf8")
+          .trim()
+          .split("\n").length;
+        expect(spawnsAfterOffline).toBe(spawnsBeforeOffline);
+      } finally {
+        db.close();
+      }
+    }, 60_000);
+  },
+);

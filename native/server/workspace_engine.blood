@@ -1,0 +1,1332 @@
+namespace yuki_server
+
+// ============================================================================
+// Section 3: Non-reentrant cleanup lock (Postmortem 131), pre-delete live
+//            re-check (`ws_safe_take_away_worktree_live`), and dev:ino rollback
+//            safety (Postmortem 132).
+// ============================================================================
+
+pub struct WsCleanupGuard {
+    pub taking: Set<str>
+}
+
+pub fn WsCleanupGuard.new() -> WsCleanupGuard {
+    WsCleanupGuard { taking: Set.new() }
+}
+
+/// Non-reentrant per-task mutex acquisition (Postmortem 131):
+/// synchronously checks `contains` BEFORE inserting and returns `false` without
+/// touching or releasing the existing holder's lock.
+pub fn ws_try_acquire_cleanup_lock(mut guard: WsCleanupGuard, task_id: str) -> bool {
+    if guard.taking.contains(task_id) {
+        return false
+    }
+    let _ = guard.taking.insert(task_id.clone())
+    true
+}
+
+pub fn ws_release_cleanup_lock(mut guard: WsCleanupGuard, task_id: str) {
+    let _ = guard.taking.remove(task_id)
+}
+
+pub struct WsClaim {
+    pub task_id: str
+    pub directory_id: str
+    pub path: str
+    pub finished: bool
+    pub running: bool
+}
+
+pub struct WsTakeRequest {
+    pub task_id: str
+    pub directory_id: str
+    pub worktree_path: str
+    pub project_path: Option<str>
+    pub expected_dir_identity: Option<str>
+    pub discard_changes: bool
+    pub keep_ignored_files: bool
+    pub delete_branch: bool
+    pub branch: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum WsTakeOutcome {
+    Removed { branch_deleted: bool },
+    Absent,
+    SkippedBusy,
+    AbortedReclaimed,
+    AbortedRunning,
+    AbortedIdentityChanged,
+    AbortedProjectRoot,
+    KeptUncommitted,
+    KeptUnreadable,
+    KeptIgnoredFiles { count: u64, sample_paths: Vec<str>, complete: bool },
+}
+
+pub struct WsLivePreDeleteSnapshot {
+    pub claims: Vec<WsClaim>
+    pub keep_ignored_files: bool
+    pub discard_changes: bool
+}
+
+priv enum WsPreDeleteCheck {
+    Ok { dir_identity: str },
+    Stop { outcome: WsTakeOutcome },
+}
+
+/// Verify live claims, running status, directory existence, `dev:ino` identity, and
+/// project-root separation against the current filesystem & task state.
+priv fn ws_verify_predelete_ownership_and_identity(
+    wt_path: str,
+    checkout: Option<str>,
+    req: WsTakeRequest,
+    expected_id: Option<str>,
+    live_claims: Vec<WsClaim>,
+) -> WsPreDeleteCheck needs { std.sys.Fs } {
+    for i in 0..live_claims.len() {
+        let c = live_claims[i]
+        let same_path = match ws_normalize_dir_path(c.path) {
+            .Some(cp) => cp == wt_path,
+            .None => false,
+        }
+        if same_path {
+            if c.task_id != req.task_id || c.directory_id != req.directory_id {
+                return .Stop { outcome: .AbortedReclaimed }
+            }
+            if c.running {
+                return .Stop { outcome: .AbortedRunning }
+            }
+        } else if c.task_id == req.task_id && c.running {
+            return .Stop { outcome: .AbortedRunning }
+        }
+    }
+
+    let exists = try {
+        std.sys.Fs.exists(wt_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .Stop { outcome: .Absent }
+    }
+
+    let live_id = match ws_directory_identity(wt_path) {
+        .Some(actual) => actual,
+        .None => return .Stop { outcome: .AbortedIdentityChanged },
+    }
+    if expected_id is .Some(expected) {
+        if live_id != expected {
+            return .Stop { outcome: .AbortedIdentityChanged }
+        }
+    }
+
+    if checkout is .Some(co) {
+        if ws_directory_identity(co) is .Some(co_dev_ino) {
+            if live_id == co_dev_ino {
+                return .Stop { outcome: .AbortedProjectRoot }
+            }
+        }
+    }
+
+    .Ok { dir_identity: live_id }
+}
+
+/// Pin directory identity before Git runs. Every path to removal must refresh
+/// ownership and permissions after the last subprocess (131, 132, 143, 147).
+pub fn ws_safe_take_away_worktree_live(
+    mut guard: WsCleanupGuard,
+    req: WsTakeRequest,
+    read_live: () -> WsLivePreDeleteSnapshot fails E,
+    timeout_ms: u64,
+) -> WsTakeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError, E } {
+    if !ws_try_acquire_cleanup_lock(mut guard, req.task_id) {
+        return .SkippedBusy
+    }
+    defer ws_release_cleanup_lock(mut guard, req.task_id)
+    let wt_path = match ws_normalize_dir_path(req.worktree_path) {
+        .Some(p) => p,
+        .None => return .AbortedIdentityChanged,
+    }
+    // Guard against ever removing the project's main checkout.
+    let checkout: Option<str> = match req.project_path {
+        .Some(pp) => match ws_normalize_dir_path(pp) {
+            .Some(norm_pp) => {
+                if norm_pp == wt_path {
+                    return .AbortedProjectRoot
+                }
+                if ws_directory_identity(norm_pp) is .Some(_) {
+                    .Some(norm_pp)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    // Initial live ownership + dev:ino check; pin verified dev:ino across Git subprocess calls.
+    let snap0 = read_live()?
+    let pinned_id = match ws_verify_predelete_ownership_and_identity(
+        wt_path,
+        checkout,
+        req,
+        req.expected_dir_identity,
+        snap0.claims,
+    ) {
+        .Ok { dir_identity } => dir_identity,
+        .Stop { outcome } => return outcome,
+    }
+    // Live dirty / untracked check (fail-closed on any read/timeout/git error; `--untracked-files=all` per PM 039).
+    let status = try {
+        ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=all"], timeout_ms)?
+    } catch {
+        ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } => return .KeptUnreadable,
+        err => fail err,
+    }
+    if !status.ok { return .KeptUnreadable }
+    let dirty = status.stdout.len() != 0
+    let allow_force = req.discard_changes && snap0.discard_changes
+    if dirty && !allow_force { return .KeptUncommitted }
+
+    let scan_ignored = snap0.keep_ignored_files
+    let force = loop {
+        if scan_ignored {
+            let risk = ws_at_risk_ignored_files(wt_path, checkout, timeout_ms)?
+            if risk.count > 0 || !risk.complete {
+                return .KeptIgnoredFiles {
+                    count: risk.count,
+                    sample_paths: risk.sample_paths,
+                    complete: risk.complete,
+                }
+            }
+        }
+        let current = read_live()?
+        match ws_verify_predelete_ownership_and_identity(
+            wt_path, checkout, req, .Some(pinned_id.clone()), current.claims,
+        ) {
+            .Ok { .. } => (),
+            .Stop { outcome } => return outcome,
+        }
+        allow_force = allow_force && current.discard_changes
+        // PM 131 / PM 039: Re-check live working tree & newly created untracked files right before delete.
+        let recheck_status = try {
+            ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=all"], timeout_ms)?
+        } catch {
+            ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } => return .KeptUnreadable,
+            err => fail err,
+        }
+        if !recheck_status.ok { return .KeptUnreadable }
+        dirty = recheck_status.stdout.len() != 0
+        if dirty && !allow_force { return .KeptUncommitted }
+        if !scan_ignored && current.keep_ignored_files {
+            // Retention was enabled mid-status. Scan once, then recheck everything.
+            scan_ignored = true
+            continue
+        }
+        if current.keep_ignored_files {
+            // Final pre-delete re-scan right after the last live check so an ignored file
+            // created during the live check / preceding pass can never be deleted!
+            let final_risk = ws_at_risk_ignored_files(wt_path, checkout, timeout_ms)?
+            if final_risk.count > 0 || !final_risk.complete {
+                return .KeptIgnoredFiles {
+                    count: final_risk.count,
+                    sample_paths: final_risk.sample_paths,
+                    complete: final_risk.complete,
+                }
+            }
+        }
+        break allow_force
+    }
+
+    // Execute real `git worktree remove -- <path>`.
+    let git_cwd = match checkout {
+        .Some(p) => p.clone(),
+        .None => wt_path.clone(),
+    }
+    let rm_args: Vec<str> = [
+        "-c",
+        "status.showUntrackedFiles=all",
+        "worktree",
+        "remove",
+    ]
+    if force {
+        rm_args.push("--force")
+    }
+    rm_args.push("--")
+    rm_args.push(wt_path.clone())
+    let rm_res = ws_git_run(git_cwd, rm_args, timeout_ms)?
+    if !rm_res.ok {
+        fail ServerError.Process { detail: "git worktree remove failed: ${rm_res.stderr_retained}" }
+    }
+    // Branch deletion runs ONLY when a live project checkout exists and is non-fatal (cleanup.ts).
+    let branch_deleted = false
+    if req.delete_branch {
+        if checkout is .Some(co_cwd) {
+            if req.branch is .Some(br) {
+                let b = br.trim()
+                if !b.is_empty() && !b.starts_with("-") && ws_is_valid_branch_ref(b) {
+                    branch_deleted = try {
+                        let del_res = ws_git_run(co_cwd, ["branch", "-d", "--", b], timeout_ms)?
+                        del_res.ok
+                    } catch {
+                        ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } => false,
+                        err => fail err,
+                    }
+                }
+            }
+        }
+    }
+    .Removed { branch_deleted }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsRollbackOutcome {
+    Removed,
+    Absent,
+    AbortedIdentityChanged,
+}
+
+/// Fail-closed working-copy rollback guarded by `dev:ino` identity (Postmortem 132).
+/// Normalizes trailing `/` first so symlinked paths can never bypass `lstat`, and never
+/// removes root `"/"` or a replacement directory/draft placed at the same path.
+pub fn ws_safe_rollback_directory(path: str, expected_identity: str) -> WsRollbackOutcome needs { std.sys.Fs } fails { ServerError } {
+    let norm = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .AbortedIdentityChanged,
+    }
+    let exists = try {
+        std.sys.Fs.exists(norm)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .Absent
+    }
+    let live_id = ws_directory_identity(norm)
+    let matched = match live_id {
+        .Some(actual) => actual == expected_identity,
+        .None => false,
+    }
+    if !matched {
+        return .AbortedIdentityChanged
+    }
+    try {
+        std.sys.Fs.remove(norm)?
+    } catch {
+        err => fail io_err("ws_safe_rollback_directory.remove", err),
+    }
+    .Removed
+}
+
+// ============================================================================
+// Section 4: LayerFS slot claim & ghost reconciliation state machine
+//            enforcing live claim re-check across async scans (Postmortem 131).
+// ============================================================================
+
+pub struct WsLayerSlot {
+    pub workspace: str
+    pub path: str
+    pub directory_id: Option<str>
+    pub claimed_path: Option<str>
+    pub ghost: bool
+    pub retained: bool
+}
+
+pub struct WsLayerTask {
+    pub task_id: str
+    pub number: u64
+    pub directory_id: str
+    pub path: Option<str>
+    pub finished: bool
+    pub running: bool
+    pub updated_at: u64
+}
+
+pub struct WsLayerLiveState {
+    pub tasks: Vec<WsLayerTask>
+    pub cleanup_guard: WsCleanupGuard
+}
+
+@derive(Eq, Show)
+pub enum WsLayerUnmountOutcome {
+    Unmounted,
+    SkippedNotMounted,
+    SkippedBusy,
+    SkippedRetained,
+    SkippedRunning,
+    Failed { error: str },
+}
+
+pub struct WsLayerReclaimRow {
+    pub key: str
+    pub path: str
+    pub outcome: WsLayerUnmountOutcome
+}
+
+pub struct WsLayerReclaimReport {
+    pub rows: Vec<WsLayerReclaimRow>
+    pub unmounted: u64
+    pub skipped_running: u64
+    pub skipped_busy: u64
+    pub skipped_other: u64
+    pub failed: u64
+}
+
+priv fn ws_basename(path: str) -> str {
+    let n = path.len()
+    let end = n
+    while end > 0 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 47 {
+        start -= 1
+    }
+    if start < end { path[start..end].clone() } else { "" }
+}
+
+/// Parse `task-<N>` or `task-<N>-<mark>` worktree directory basename (matching `branches.ts`).
+priv fn ws_parse_worktree_dir_number(name: str) -> Option<u64> {
+    if !name.starts_with("task-") || name.len() <= 5 {
+        return .None
+    }
+    let i: u64 = 5
+    let n = name.len()
+    let num: u64 = 0
+    let digits: u64 = 0
+    while i < n && name.byte(i) >= 48 && name.byte(i) <= 57 {
+        num = num * 10 + (name.byte(i) - 48).to_u64()
+        i += 1
+        digits += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    if i == n {
+        return .Some(num)
+    }
+    if name.byte(i) != 45 || i + 1 >= n {
+        return .None
+    }
+    for k in (i + 1)..n {
+        let c = name.byte(k)
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !alnum {
+            return .None
+        }
+    }
+    .Some(num)
+}
+
+priv struct WsFinishedCandidate {
+    task_id: str
+    directory_id: str
+    path: str
+    updated_at: u64
+}
+
+priv fn ws_find_live_owner_by_path(tasks: Vec<WsLayerTask>, path: str) -> Option<u64> {
+    let target = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    for i in 0..tasks.len() {
+        if tasks[i].path is .Some(p) {
+            if ws_normalize_dir_path(p) is .Some(np) {
+                if np == target {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ws_find_live_task_exact(tasks: Vec<WsLayerTask>, task_id: str, dir_id: str, path: str) -> Option<u64> {
+    let target = match ws_normalize_dir_path(path) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    for i in 0..tasks.len() {
+        let t = tasks[i]
+        if t.task_id == task_id && t.directory_id == dir_id {
+            if t.path is .Some(p) {
+                if ws_normalize_dir_path(p) is .Some(np) {
+                    if np == target {
+                        return .Some(i)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ws_is_proven_host_orphan(
+    slot: WsLayerSlot,
+    live: WsLayerLiveState,
+    owned_dirs: Set<str>,
+) -> bool {
+    if slot.claimed_path is .Some(_) || slot.ghost || slot.path.is_empty() {
+        return false
+    }
+    let dir_id = match slot.directory_id {
+        .Some(d) => if owned_dirs.contains(d) { d } else { return false },
+        .None => return false,
+    }
+    let parsed_num = match ws_parse_worktree_dir_number(ws_basename(slot.path)) {
+        .Some(n) => n,
+        .None => return false,
+    }
+    for i in 0..live.tasks.len() {
+        let t = live.tasks[i]
+        if t.number == parsed_num && t.directory_id == dir_id {
+            if t.running || live.cleanup_guard.taking.contains(t.task_id) {
+                return false
+            }
+            // Open task whose path is still None may be mounting/preparing deps right now.
+            if !t.finished && t.path is .None {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ws_record_layer_row(mut rep: WsLayerReclaimReport, key: str, path: str, outcome: WsLayerUnmountOutcome) {
+    match outcome {
+        .Unmounted => rep.unmounted += 1,
+        .SkippedRunning => rep.skipped_running += 1,
+        .SkippedBusy => rep.skipped_busy += 1,
+        .Failed { .. } => rep.failed += 1,
+        .SkippedNotMounted | .SkippedRetained => rep.skipped_other += 1,
+    }
+    rep.rows.push(WsLayerReclaimRow { key: key.clone(), path: path.clone(), outcome: outcome.clone() })
+}
+
+priv fn ws_unmount_claimed_live(
+    mut live: WsLayerLiveState,
+    task_id: str,
+    dir_id: str,
+    path: str,
+    require_finished: bool,
+    unmount: (mut WsLayerLiveState, str) -> WsLayerUnmountOutcome,
+) -> WsLayerUnmountOutcome {
+    let idx = match ws_find_live_task_exact(live.tasks, task_id, dir_id, path) {
+        .Some(i) => i,
+        .None => return .SkippedNotMounted,
+    }
+    let cur = live.tasks[idx]
+    if (require_finished && !cur.finished) || cur.running {
+        return .SkippedRunning
+    }
+    if !ws_try_acquire_cleanup_lock(mut live.cleanup_guard, cur.task_id) {
+        return .SkippedBusy
+    }
+    // Re-verify live task state after acquiring cleanup lock.
+    let v_idx = match ws_find_live_task_exact(live.tasks, task_id, dir_id, path) {
+        .Some(i) => i,
+        .None => {
+            ws_release_cleanup_lock(mut live.cleanup_guard, task_id)
+            return .SkippedNotMounted
+        },
+    }
+    let verified = live.tasks[v_idx]
+    if (require_finished && !verified.finished) || verified.running {
+        ws_release_cleanup_lock(mut live.cleanup_guard, task_id)
+        return .SkippedRunning
+    }
+    let out = unmount(mut live, path)
+    ws_release_cleanup_lock(mut live.cleanup_guard, task_id)
+    out
+}
+
+/// Reclaim LayerFS mount slots in priority order matching `apps/host/src/tasks/layerfs-reclaim.ts`:
+///   1. Ghost slots — ALWAYS re-reading live claims from `live.tasks` on every iteration (Postmortem 131),
+///   2. Proven host-owned orphan duplicate slots (never touching foreign hosts or in-flight tasks),
+///   3. Finished idle task mounts, oldest `updated_at` first.
+pub fn ws_reclaim_layer_slots(
+    machine_id: str,
+    slots: Vec<WsLayerSlot>,
+    initial_claims: Vec<WsClaim>,
+    mounted_paths: Set<str>,
+    owned_dirs: Set<str>,
+    stop_after_freeing_one: bool,
+    mut live: WsLayerLiveState,
+    unmount: (mut WsLayerLiveState, str) -> WsLayerUnmountOutcome,
+) -> WsLayerReclaimReport {
+    let rep = WsLayerReclaimReport {
+        rows: [],
+        unmounted: 0,
+        skipped_running: 0,
+        skipped_busy: 0,
+        skipped_other: 0,
+        failed: 0,
+    }
+    let handled_claimed: Set<str> = Set.new()
+    let handled_paths: Set<str> = Set.new()
+
+    // Priority 1: Ghost slots with live claim re-check across every unmount step.
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if !slot.ghost {
+            continue
+        }
+        if slot.directory_id is .Some(d) {
+            if !owned_dirs.contains(d) {
+                continue
+            }
+        }
+        // LIVE re-read of current owner from `live.tasks` (never stale pre-loop snapshot!).
+        let owner_idx: Option<u64> = match slot.claimed_path {
+            .Some(cp) => match ws_find_live_owner_by_path(live.tasks, cp) {
+                .Some(idx) => Option.Some(idx),
+                .None => ws_find_live_owner_by_path(live.tasks, slot.path),
+            },
+            .None => ws_find_live_owner_by_path(live.tasks, slot.path),
+        }
+        if owner_idx is .Some(oi) {
+            let owner_task_id = live.tasks[oi].task_id.clone()
+            let owner_dir_id = live.tasks[oi].directory_id.clone()
+            let owner_path = match live.tasks[oi].path {
+                .Some(p) => p.clone(),
+                .None => slot.path.clone(),
+            }
+            let key = "task:$owner_task_id:$owner_dir_id"
+            let _ = handled_claimed.insert(key.clone())
+            if !slot.path.is_empty() {
+                let _ = handled_paths.insert(slot.path.clone())
+            }
+            let initially_same = match slot.claimed_path {
+                .Some(cp) => for k in 0..initial_claims.len() {
+                    let ic = initial_claims[k]
+                    if ic.path == cp && ic.task_id == owner_task_id && ic.directory_id == owner_dir_id {
+                        break true
+                    }
+                } else {
+                    false
+                },
+                .None => false,
+            }
+            let out = if slot.retained {
+                WsLayerUnmountOutcome.SkippedRetained
+            } else {
+                ws_unmount_claimed_live(mut live, owner_task_id, owner_dir_id, owner_path, !initially_same, unmount)
+            }
+            ws_record_layer_row(mut rep, key, owner_path, out)
+        } else {
+            if !slot.path.is_empty() {
+                let _ = handled_paths.insert(slot.path.clone())
+            }
+            let label = if slot.path.is_empty() { slot.workspace.clone() } else { slot.path.clone() }
+            let key = "leftover:$machine_id:$label"
+            let out = if slot.retained {
+                WsLayerUnmountOutcome.SkippedRetained
+            } else if slot.path.is_empty() {
+                WsLayerUnmountOutcome.SkippedNotMounted
+            } else {
+                unmount(mut live, slot.path)
+            }
+            ws_record_layer_row(mut rep, key, slot.path, out)
+        }
+        if stop_after_freeing_one && rep.unmounted > 0 {
+            return rep
+        }
+    }
+
+    // Priority 2: Proven host-owned orphan duplicate slots.
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if handled_paths.contains(slot.path) || ws_find_live_owner_by_path(live.tasks, slot.path) is .Some(_) {
+            continue
+        }
+        if !ws_is_proven_host_orphan(slot, live, owned_dirs) {
+            continue
+        }
+        let _ = handled_paths.insert(slot.path.clone())
+        let key = "leftover:$machine_id:${slot.path}"
+        let out = if slot.retained {
+            WsLayerUnmountOutcome.SkippedRetained
+        } else {
+            unmount(mut live, slot.path)
+        }
+        ws_record_layer_row(mut rep, key, slot.path, out)
+        if stop_after_freeing_one && rep.unmounted > 0 {
+            return rep
+        }
+    }
+
+    // Priority 3: Mounted workspaces of finished tasks, oldest `updated_at` first.
+    let retained_by_path: Set<str> = Set.new()
+    let slot_claimed_paths: Set<str> = Set.new()
+    for i in 0..slots.len() {
+        if slots[i].claimed_path is .Some(cp) {
+            let _ = slot_claimed_paths.insert(cp.clone())
+            if slots[i].retained {
+                let _ = retained_by_path.insert(cp.clone())
+            }
+        }
+    }
+
+    let candidates: Vec<WsFinishedCandidate> = []
+    for i in 0..live.tasks.len() {
+        let t = live.tasks[i]
+        if !t.finished {
+            continue
+        }
+        let p = match t.path {
+            .Some(tp) => tp,
+            .None => continue,
+        }
+        let key = "task:${t.task_id}:${t.directory_id}"
+        if handled_claimed.contains(key) {
+            continue
+        }
+        if mounted_paths.contains(p) || slot_claimed_paths.contains(p) {
+            candidates.push(WsFinishedCandidate {
+                task_id: t.task_id.clone(),
+                directory_id: t.directory_id.clone(),
+                path: p.clone(),
+                updated_at: t.updated_at,
+            })
+        }
+    }
+    candidates.sort_by { a, b => a.updated_at.cmp(b.updated_at) }
+
+    for ci in 0..candidates.len() {
+        let cand = candidates[ci]
+        let key = "task:${cand.task_id}:${cand.directory_id}"
+        let out = if retained_by_path.contains(cand.path) {
+            WsLayerUnmountOutcome.SkippedRetained
+        } else {
+            ws_unmount_claimed_live(mut live, cand.task_id, cand.directory_id, cand.path, true, unmount)
+        }
+        ws_record_layer_row(mut rep, key, cand.path, out)
+        if stop_after_freeing_one && rep.unmounted > 0 {
+            break
+        }
+    }
+    rep
+}
+
+// ============================================================================
+// Section 5: Project / directory mapping with injected ADR-0013 remote
+//            schedule-guard hook (R6).
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WsProjectKind {
+    Project,
+    AgentHome,
+}
+
+pub struct WsDirectory {
+    pub id: str
+    pub machine_id: str
+    pub path: str
+    pub is_git: bool
+    pub default_branch: Option<str>
+}
+
+pub struct WsProject {
+    pub id: str
+    pub machine_id: str
+    pub name: str
+    pub kind: WsProjectKind
+    pub archived: bool
+    pub deleted: bool
+    pub directories: Vec<WsDirectory>
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsScheduleGuardAction {
+    Archive,
+    Delete,
+}
+
+@derive(Eq, Show)
+pub enum WsScheduleGuardVerdict {
+    Verified,
+    Offline { reason: str },
+    Unverified { reason: str },
+}
+
+pub struct WsProjectStore {
+    pub projects: Map<str, WsProject>
+    pub ssh_schedules_by_project: Map<str, Vec<str>>
+    pub active_work_projects: Set<str>
+    pub directory_uses: Map<str, u64>
+}
+
+pub fn WsProjectStore.new() -> WsProjectStore {
+    WsProjectStore {
+        projects: Map.new(),
+        ssh_schedules_by_project: Map.new(),
+        active_work_projects: Set.new(),
+        directory_uses: Map.new(),
+    }
+}
+
+pub fn ws_project_create(
+    mut store: WsProjectStore,
+    id: str,
+    machine_id: str,
+    name: str,
+    kind: WsProjectKind,
+) fails { ServerError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail ServerError.InvalidArg { detail: "name_required: a project needs a name" }
+    }
+    let proj = WsProject {
+        id: id.clone(),
+        machine_id: machine_id.clone(),
+        name: trimmed,
+        kind,
+        archived: false,
+        deleted: false,
+        directories: [],
+    }
+    store.projects.insert(id.clone(), proj)
+}
+
+pub fn ws_project_add_directory(
+    mut store: WsProjectStore,
+    project_id: str,
+    dir: WsDirectory,
+) fails { ServerError } {
+    let proj = match store.projects.lookup(project_id) {
+        .Some(p) => p,
+        .None => fail ServerError.InvalidArg { detail: "project_not_found: $project_id" },
+    }
+    if proj.deleted {
+        fail ServerError.InvalidArg { detail: "project_deleted: $project_id" }
+    }
+    if proj.kind == .AgentHome {
+        fail ServerError.InvalidArg { detail: "not_your_home: an agent home directory is private" }
+    }
+    if dir.machine_id != proj.machine_id {
+        fail ServerError.InvalidArg { detail: "directory_other_machine: ${dir.path}" }
+    }
+    for i in 0..proj.directories.len() {
+        if proj.directories[i].id == dir.id || proj.directories[i].path == dir.path {
+            return
+        }
+    }
+    proj.directories.push(dir.clone())
+    store.projects.insert(project_id.clone(), proj)
+}
+
+pub fn ws_project_set_default_branch(
+    mut store: WsProjectStore,
+    project_id: str,
+    dir_id: str,
+    branch: Option<str>,
+) fails { ServerError } {
+    let proj = match store.projects.lookup(project_id) {
+        .Some(p) => p,
+        .None => fail ServerError.InvalidArg { detail: "project_not_found: $project_id" },
+    }
+    if proj.kind == .AgentHome {
+        fail ServerError.InvalidArg { detail: "not_your_home: an agent home directory is private" }
+    }
+    let validated: Option<str> = match branch {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else if !ws_is_valid_branch_ref(trimmed) || trimmed == "HEAD" || ws_is_legacy_task_number_span(trimmed, 0, trimmed.len()) {
+                fail ServerError.InvalidArg { detail: "invalid_branch: $trimmed" }
+            } else {
+                .Some(trimmed)
+            }
+        },
+        .None => .None,
+    }
+    let found = for i in 0..proj.directories.len() {
+        if proj.directories[i].id == dir_id {
+            if !proj.directories[i].is_git {
+                fail ServerError.InvalidArg { detail: "not_git_repository: $dir_id" }
+            }
+            proj.directories[i].default_branch = validated.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail ServerError.InvalidArg { detail: "directory_not_in_project: $dir_id" }
+    }
+    store.projects.insert(project_id.clone(), proj)
+}
+
+pub fn ws_project_remove_directory(
+    mut store: WsProjectStore,
+    project_id: str,
+    dir_id: str,
+) fails { ServerError } {
+    let proj = match store.projects.lookup(project_id) {
+        .Some(p) => p,
+        .None => fail ServerError.InvalidArg { detail: "project_not_found: $project_id" },
+    }
+    if proj.kind == .AgentHome {
+        fail ServerError.InvalidArg { detail: "not_your_home: an agent home directory is private" }
+    }
+    let use_key = "$project_id:$dir_id"
+    if store.directory_uses.lookup(use_key) is .Some(cnt) {
+        if cnt > 0 {
+            fail ServerError.InvalidArg { detail: "directory_in_use: $dir_id has $cnt active uses" }
+        }
+    }
+    let next_dirs: Vec<WsDirectory> = []
+    let found = false
+    for i in 0..proj.directories.len() {
+        if proj.directories[i].id == dir_id {
+            found = true
+        } else {
+            next_dirs.push(proj.directories[i].clone())
+        }
+    }
+    if !found {
+        fail ServerError.InvalidArg { detail: "directory_not_in_project: $dir_id" }
+    }
+    proj.directories = next_dirs
+    store.projects.insert(project_id.clone(), proj)
+}
+
+priv fn ws_enforce_schedule_guard(
+    store: WsProjectStore,
+    project_id: str,
+    action: WsScheduleGuardAction,
+    schedule_guard: (str, WsScheduleGuardAction) -> WsScheduleGuardVerdict,
+) fails { ServerError } {
+    if store.ssh_schedules_by_project.lookup(project_id) is .Some(plans) {
+        for i in 0..plans.len() {
+            let plan_id = plans[i]
+            match schedule_guard(plan_id, action) {
+                .Verified => (),
+                .Offline { reason } => fail ServerError.InvalidArg {
+                    detail: "machine_offline($plan_id): $reason",
+                },
+                .Unverified { reason } => fail ServerError.InvalidArg {
+                    detail: "schedule_unverified($plan_id): $reason",
+                },
+            }
+        }
+    }
+}
+
+/// Archive a project after verifying all associated SSH schedules online (ADR-0013 / R6).
+pub fn ws_project_archive(
+    mut store: WsProjectStore,
+    project_id: str,
+    schedule_guard: (str, WsScheduleGuardAction) -> WsScheduleGuardVerdict,
+) fails { ServerError } {
+    let proj = match store.projects.lookup(project_id) {
+        .Some(p) => p,
+        .None => fail ServerError.InvalidArg { detail: "project_not_found: $project_id" },
+    }
+    if proj.deleted {
+        fail ServerError.InvalidArg { detail: "project_deleted: $project_id" }
+    }
+    if proj.archived {
+        return
+    }
+    ws_enforce_schedule_guard(store, project_id, .Archive, schedule_guard)?
+    proj.archived = true
+    store.projects.insert(project_id.clone(), proj)
+}
+
+/// Soft-delete an archived project after checking kind, archive state, active work,
+/// and online SSH schedule guard (ADR-0013 / R6).
+pub fn ws_project_delete(
+    mut store: WsProjectStore,
+    project_id: str,
+    schedule_guard: (str, WsScheduleGuardAction) -> WsScheduleGuardVerdict,
+) fails { ServerError } {
+    let proj = match store.projects.lookup(project_id) {
+        .Some(p) => p,
+        .None => fail ServerError.InvalidArg { detail: "project_not_found: $project_id" },
+    }
+    if proj.deleted {
+        return
+    }
+    if proj.kind == .AgentHome {
+        fail ServerError.InvalidArg { detail: "not_your_home: an agent home directory cannot be deleted" }
+    }
+    if !proj.archived {
+        fail ServerError.InvalidArg { detail: "project_not_archived: archive $project_id before deleting" }
+    }
+    if store.active_work_projects.contains(project_id) {
+        fail ServerError.InvalidArg { detail: "project_in_use: $project_id still has active work in flight" }
+    }
+    ws_enforce_schedule_guard(store, project_id, .Delete, schedule_guard)?
+    proj.deleted = true
+    store.projects.insert(project_id.clone(), proj)
+}
+
+// ============================================================================
+// Section 6: End-to-end live probe (`yuki-server workspace-probe`) exercising
+//            all 4 Wave 3 T05 proofs against real temp Git repos & temp FS.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct WsProbeReport {
+    pub symref_skipped: bool
+    pub bench_branches: u64
+    pub bench_select_us: u64
+    pub worktrees_discovered: u64
+    pub late_env_preserved: bool
+    pub late_env_removed_unprotected: bool
+    pub reclaimed_aborted: bool
+    pub identity_aborted: bool
+    pub rollback_guarded: bool
+    pub layerfs_ghost_reclaimed_protected: bool
+    pub adr0013_offline_rejected: bool
+}
+
+priv fn ws_write_text_file(path: str, content: str) needs { std.sys.Fs } fails { ServerError } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+    } catch {
+        err => fail io_err("ws_write_text_file", err),
+    }
+}
+
+priv fn ws_git_ok(cwd: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let r = ws_git_run(cwd, args, 15_000)?
+    if !r.ok {
+        fail ServerError.Process { detail: "git failed (exit=${r.exit_code}): ${r.stderr_retained}" }
+    }
+}
+
+/// Runs the full T05 workspace engine live probe inside `work_dir` (never touching `~/.yuki`).
+pub fn ws_run_workspace_probe(
+    work_dir: str,
+) -> WsProbeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    // Proof 1: Cross-namespace symref rejection + 5,000-branch O(N) auto-base timing.
+    let sym_raw = "refs/remotes/origin/main\t1111111\trefs/heads/main\nrefs/remotes/origin/trunk\t2222222\t\n"
+    let sym_parsed = ws_parse_remote_refs(sym_raw)
+    let symref_skipped = sym_parsed.refs.len() == 1 &&
+        sym_parsed.refs[0].name == "origin/trunk" &&
+        !sym_parsed.ref_oids.contains("origin/main") &&
+        sym_parsed.defaults.len() == 0
+    if !symref_skipped {
+        fail ServerError.Assertion { detail: "cross-namespace symref was not skipped" }
+    }
+    if !ws_is_task_branch("team-3/fix-bug", "team") || !ws_is_valid_branch_ref("feature/ok-1.2") || ws_is_valid_branch_ref("bad:refspec") {
+        fail ServerError.Assertion { detail: "branch validation rule mismatch" }
+    }
+
+    let bench_count: u64 = 5000
+    let bench_refs: Vec<WsRefEntry> = Vec.with_capacity(bench_count + 1)
+    let bench_oids: Map<str, str> = Map.new()
+    for i in 0..bench_count {
+        let name = "origin/yuki/task-$i"
+        bench_oids.insert(name.clone(), "aaa")
+        bench_refs.push(WsRefEntry { name, oid: "aaa" })
+    }
+    bench_oids.insert("origin/trunk", "bbb")
+    bench_refs.push(WsRefEntry { name: "origin/trunk", oid: "bbb" })
+    let bench_avail = WsRemoteRefs { refs: bench_refs, ref_oids: bench_oids, defaults: [] }
+    let bench_opts = WsCompareOptions {
+        remote_name: .None,
+        default_branch: "",
+        base: "",
+        explicit_base: false,
+        task_branch_prefix: "",
+        saved_comparison: .None,
+    }
+    let t0 = std.sys.Clock.now()
+    let bench_pick = ws_select_compare_target(bench_avail, bench_opts)
+    let bench_ns = std.sys.Clock.now() - t0
+    let bench_select_us = bench_ns / 1000
+    if bench_pick != .Some("origin/trunk") {
+        fail ServerError.Assertion { detail: "5000-branch auto-base failed to pick sole non-task branch" }
+    }
+
+    // Proof 2: Real temp Git repo + real Git worktree + live pre-delete re-check.
+    let repo_dir = std.path.join(work_dir, "repo")
+    let wt_dir = std.path.join(work_dir, "wt-task-1")
+    try {
+        std.sys.Fs.make_dir_all(repo_dir)?
+    } catch {
+        err => fail io_err("workspace_probe.mkdir_repo", err),
+    }
+    ws_git_ok(repo_dir, ["init", "-q", "-b", "main"])?
+    ws_git_ok(repo_dir, ["config", "user.name", "Yuki Probe"])?
+    ws_git_ok(repo_dir, ["config", "user.email", "probe@yuki.local"])?
+    ws_write_text_file(std.path.join(repo_dir, ".gitignore"), ".env.local\nnode_modules/\n")?
+    ws_write_text_file(std.path.join(repo_dir, "README.md"), "hello\n")?
+    ws_git_ok(repo_dir, ["add", "."])?
+    ws_git_ok(repo_dir, ["commit", "-qm", "init"])?
+    ws_git_ok(repo_dir, ["remote", "add", "origin", repo_dir.clone()])?
+    ws_git_ok(repo_dir, ["fetch", "-q", "origin"])?
+    ws_git_ok(repo_dir, ["remote", "set-head", "origin", "main"])?
+    ws_git_ok(repo_dir, ["worktree", "add", "-qb", "yuki/task-1", wt_dir.clone()])?
+
+    let discovered = ws_discover_worktrees(repo_dir, 15_000)?
+    let worktrees_discovered = discovered.len()
+    if worktrees_discovered != 2 {
+        fail ServerError.Assertion { detail: "expected 2 worktrees, found $worktrees_discovered" }
+    }
+    let cmp = ws_compare_repo(wt_dir, bench_opts, .Cached, 15_000)?
+    if cmp.target != .Some("origin/main") || cmp.state != .Merged {
+        fail ServerError.Assertion { detail: "expected origin/main Merged, got ${cmp.state}" }
+    }
+
+    // Initial pre-scan sees 0 at-risk ignored files.
+    let initial_risk = ws_at_risk_ignored_files(wt_dir, .Some(repo_dir.clone()), 15_000)?
+    if initial_risk.count != 0 || !initial_risk.complete {
+        fail ServerError.Assertion { detail: "expected clean initial ignored scan" }
+    }
+
+    // Late `.env.local` + regenerable `node_modules/` created AFTER initial scan!
+    ws_write_text_file(std.path.join(wt_dir, ".env.local"), "SECRET=1\n")?
+    let nm_dir = std.path.join(wt_dir, "node_modules")
+    try {
+        std.sys.Fs.make_dir_all(nm_dir)?
+    } catch {
+        err => fail io_err("workspace_probe.mkdir_nm", err),
+    }
+    ws_write_text_file(std.path.join(nm_dir, "index.js"), "module.exports = 1;\n")?
+
+    let wt_id = match ws_directory_identity(wt_dir) {
+        .Some(id) => id,
+        .None => fail ServerError.Assertion { detail: "missing worktree dev:ino identity" },
+    }
+    let guard = WsCleanupGuard.new()
+
+    // 2a: Re-claimed path during cleanup MUST abort deletion.
+    let reclaimed_claims: Vec<WsClaim> = [
+        WsClaim { task_id: "task-new", directory_id: "dir-1", path: wt_dir.clone(), finished: false, running: true },
+    ]
+    let base_req = WsTakeRequest {
+        task_id: "task-1",
+        directory_id: "dir-1",
+        worktree_path: wt_dir.clone(),
+        project_path: .Some(repo_dir.clone()),
+        expected_dir_identity: .Some(wt_id.clone()),
+        discard_changes: false,
+        keep_ignored_files: true,
+        delete_branch: true,
+        branch: .Some("yuki/task-1"),
+    }
+    let initial_read = true
+    let rec_out = ws_safe_take_away_worktree_live(mut guard, base_req, { =>
+        let claims = if initial_read { [] } else { reclaimed_claims.clone() }
+        initial_read = false
+        WsLivePreDeleteSnapshot { claims, keep_ignored_files: false, discard_changes: false }
+    }, 15_000)?
+    let reclaimed_aborted = rec_out == .AbortedReclaimed
+    if !reclaimed_aborted {
+        fail ServerError.Assertion { detail: "re-claimed worktree was not aborted: $rec_out" }
+    }
+
+    // 2b: Directory identity mismatch & project-root guard MUST abort deletion.
+    let wrong_id_req = WsTakeRequest { expected_dir_identity: .Some("0:0"), ..base_req.clone() }
+    let id_out = ws_safe_take_away_worktree_live(mut guard, wrong_id_req, { =>
+        WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: true, discard_changes: false }
+    }, 15_000)?
+    let root_req = WsTakeRequest { worktree_path: repo_dir.clone(), expected_dir_identity: .None, ..base_req.clone() }
+    let root_out = ws_safe_take_away_worktree_live(mut guard, root_req, { =>
+        WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: true, discard_changes: false }
+    }, 15_000)?
+    let identity_aborted = id_out == .AbortedIdentityChanged && root_out == .AbortedProjectRoot
+    if !identity_aborted {
+        fail ServerError.Assertion { detail: "mismatched dev:ino or project-root guard was not aborted" }
+    }
+
+    // 2c: Late `.env.local` under `keep_ignored_files: true` MUST preserve worktree (while ignoring `node_modules/`).
+    let keep_out = ws_safe_take_away_worktree_live(mut guard, base_req, { =>
+        WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: true, discard_changes: false }
+    }, 15_000)?
+    let late_env_preserved = match keep_out {
+        .KeptIgnoredFiles { count, sample_paths, complete } =>
+            count == 1 && complete && sample_paths.len() == 1 && sample_paths[0] == ".env.local",
+        _ => false,
+    }
+    let still_there = (try { std.sys.Fs.exists(std.path.join(wt_dir, ".env.local"))? } catch { std.sys.IoError { .. } => false })
+    if !late_env_preserved || !still_there {
+        fail ServerError.Assertion { detail: "late .env.local was not preserved under keep_ignored_files=true" }
+    }
+
+    // 2d: With `keep_ignored_files: false`, removes worktree cleanly + deletes merged branch.
+    let rm_req = WsTakeRequest { keep_ignored_files: false, ..base_req }
+    let rm_out = ws_safe_take_away_worktree_live(mut guard, rm_req, { =>
+        WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: false }
+    }, 15_000)?
+    let gone = !(try { std.sys.Fs.exists(wt_dir)? } catch { std.sys.IoError { .. } => true })
+    let late_env_removed_unprotected = rm_out == .Removed { branch_deleted: true } && gone
+    if !late_env_removed_unprotected {
+        fail ServerError.Assertion { detail: "worktree was not cleanly removed under keep_ignored_files=false" }
+    }
+
+    // 2e: Postmortem 132 rollback dev:ino guard protects replaced directory/draft.
+    let rb_dir = std.path.join(work_dir, "rollback-dir")
+    let rb_moved = std.path.join(work_dir, "rollback-moved")
+    try {
+        std.sys.Fs.make_dir_all(rb_dir)?
+    } catch {
+        err => fail io_err("workspace_probe.mkdir_rb", err),
+    }
+    let orig_rb_id = match ws_directory_identity(rb_dir) {
+        .Some(id) => id,
+        .None => fail ServerError.Assertion { detail: "missing rollback dir identity" },
+    }
+    try {
+        std.sys.Fs.rename(rb_dir, rb_moved)?
+        std.sys.Fs.make_dir_all(rb_dir)?
+    } catch {
+        err => fail io_err("workspace_probe.swap_rb", err),
+    }
+    ws_write_text_file(std.path.join(rb_dir, "draft.txt"), "important\n")?
+    let rb_res = ws_safe_rollback_directory(rb_dir, orig_rb_id)?
+    let draft_kept = (try { std.sys.Fs.exists(std.path.join(rb_dir, "draft.txt"))? } catch { std.sys.IoError { .. } => false })
+    let rollback_guarded = rb_res == .AbortedIdentityChanged && draft_kept
+    if !rollback_guarded {
+        fail ServerError.Assertion { detail: "rollback dev:ino guard failed to protect replaced draft" }
+    }
+
+    // Proof 3: LayerFS ghost re-check protects path re-claimed during async scan (Postmortem 131).
+    let ghost1 = std.path.join(work_dir, "slot-ghost-1")
+    let ghost2 = std.path.join(work_dir, "slot-ghost-2")
+    let slots: Vec<WsLayerSlot> = [
+        WsLayerSlot { workspace: "g1", path: ghost1.clone(), directory_id: .Some("dir-1"), claimed_path: .None, ghost: true, retained: false },
+        WsLayerSlot { workspace: "g2", path: ghost2.clone(), directory_id: .Some("dir-1"), claimed_path: .None, ghost: true, retained: false },
+    ]
+    let owned_dirs: Set<str> = Set.new()
+    let _ = owned_dirs.insert("dir-1")
+    let live = WsLayerLiveState { tasks: [], cleanup_guard: WsCleanupGuard.new() }
+    let rep = ws_reclaim_layer_slots(
+        "m1",
+        slots,
+        [],
+        Set.new(),
+        owned_dirs,
+        false,
+        mut live,
+        { mut st, path =>
+            // Simulate async await gap during ghost1 unmount: a brand-new task claims ghost2!
+            if path == ghost1 {
+                st.tasks.push(WsLayerTask {
+                    task_id: "task-reclaimed",
+                    number: 99,
+                    directory_id: "dir-1",
+                    path: .Some(ghost2.clone()),
+                    finished: false,
+                    running: true,
+                    updated_at: 100,
+                })
+            }
+            WsLayerUnmountOutcome.Unmounted
+        },
+    )
+    let layerfs_ghost_reclaimed_protected = rep.unmounted == 1 &&
+        rep.skipped_running == 1 &&
+        rep.rows.len() == 2 &&
+        rep.rows[0].outcome == .Unmounted &&
+        rep.rows[1].outcome == .SkippedRunning
+    if !layerfs_ghost_reclaimed_protected {
+        fail ServerError.Assertion { detail: "LayerFS ghost re-check failed to protect re-claimed path" }
+    }
+
+    // Proof 4: Project archive/delete rejected when injected ADR-0013 guard is offline.
+    let pstore = WsProjectStore.new()
+    ws_project_create(mut pstore, "p1", "m-ssh", "Remote App", .Project)?
+    ws_project_add_directory(
+        mut pstore,
+        "p1",
+        WsDirectory { id: "d1", machine_id: "m-ssh", path: "/srv/app", is_git: true, default_branch: .None },
+    )?
+    ws_project_set_default_branch(mut pstore, "p1", "d1", .Some("main"))?
+    ws_project_remove_directory(mut pstore, "p1", "d1")?
+    pstore.ssh_schedules_by_project.insert("p1", ["sched-1"])
+
+    let archive_rejected = try {
+        ws_project_archive(mut pstore, "p1", { _, _ => WsScheduleGuardVerdict.Offline { reason: "ssh offline" } })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    // Archive with verified guard, then ensure delete is still rejected when offline.
+    ws_project_archive(mut pstore, "p1", { _, _ => WsScheduleGuardVerdict.Verified })?
+    let delete_rejected = try {
+        ws_project_delete(mut pstore, "p1", { _, _ => WsScheduleGuardVerdict.Offline { reason: "ssh offline" } })?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        err => fail err,
+    }
+    ws_project_delete(mut pstore, "p1", { _, _ => WsScheduleGuardVerdict.Verified })?
+    let adr0013_offline_rejected = archive_rejected && delete_rejected
+    if !adr0013_offline_rejected {
+        fail ServerError.Assertion { detail: "ADR-0013 offline guard did not reject archive/delete" }
+    }
+
+    WsProbeReport {
+        symref_skipped,
+        bench_branches: bench_count,
+        bench_select_us,
+        worktrees_discovered,
+        late_env_preserved,
+        late_env_removed_unprotected,
+        reclaimed_aborted,
+        identity_aborted,
+        rollback_guarded,
+        layerfs_ghost_reclaimed_protected,
+        adr0013_offline_rejected,
+    }
+}
+
+/// CLI handler for `yuki-server workspace-probe [--dir <temp-dir>]`.
+pub fn ws_run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let dir_override: Option<str> = .None
+    let idx: u64 = 1
+    while idx < args.len() {
+        if args[idx] == "--dir" {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("yuki-server: --dir requires a path")
+                return 2
+            }
+            dir_override = .Some(args[idx + 1].clone())
+            idx += 2
+        } else {
+            idx += 1
+        }
+    }
+    let tmp = match dir_override {
+        .Some(base) => try {
+            std.r#test.TempDir.new_in(base, "ys-ws")?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: failed to create temp dir in $base: ${err.kind.message()}")
+                return 1
+            },
+        },
+        .None => try {
+            std.r#test.TempDir.with_prefix("ys-ws")?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+                return 1
+            },
+        },
+    }
+    let outcome: u8 = try {
+        let r = ws_run_workspace_probe(tmp.path())?
+        let line = "ok workspace symref_skipped=${r.symref_skipped} bench=${r.bench_branches}_in_${r.bench_select_us}us worktrees=${r.worktrees_discovered} late_env_preserved=${r.late_env_preserved} removed_unprotected=${r.late_env_removed_unprotected} reclaimed_aborted=${r.reclaimed_aborted} identity_aborted=${r.identity_aborted} rollback_guarded=${r.rollback_guarded} layerfs_ghost_protected=${r.layerfs_ghost_reclaimed_protected} adr0013_rejected=${r.adr0013_offline_rejected}"
+        host_stdio_write_line(line)
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server: workspace-probe failed: ${err.format()}")
+            1
+        },
+    }
+    tmp.close_quiet()
+    outcome
+}

@@ -1,0 +1,1673 @@
+namespace yuki_server
+
+// Domain unit tests for places, workspace, library (P0/P1), upgrade, and restart settlement.
+
+pub fn upg_test_run_git(dir: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(git_bin) = places_find_in_path("git") else { assert false; return }
+    let cmd = std.sys.command(git_bin)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.symlinks=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.ext.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.fd.allow=never")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, dir)
+    let env = upg_build_git_env()
+    env.push("GIT_AUTHOR_NAME=Yuki Test")
+    env.push("GIT_AUTHOR_EMAIL=test@yuki.local")
+    env.push("GIT_COMMITTER_NAME=Yuki Test")
+    env.push("GIT_COMMITTER_EMAIL=test@yuki.local")
+    cmd.env = .Some(env)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => { assert false; return } }
+    assert out.status is .Code { code: 0u8 }
+}
+
+pub fn lib_p1_test_git(dir: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(git_bin) = places_find_in_path("git") else { assert false; return }
+    let cmd = std.sys.command(git_bin)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, dir)
+    let env = lib_dom_skill_git_env()
+    env.push("GIT_AUTHOR_NAME=Yuki Test")
+    env.push("GIT_AUTHOR_EMAIL=test@yuki.local")
+    env.push("GIT_COMMITTER_NAME=Yuki Test")
+    env.push("GIT_COMMITTER_EMAIL=test@yuki.local")
+    cmd.env = .Some(env)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => { assert false; return } }
+    assert out.status is .Code { code: 0u8 }
+}
+
+
+pub fn lib_test_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let lim = haystack.len() - needle.len() + 1
+    for i in 0..lim {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+
+pub fn dws_test_seed_db(
+    db: SqliteDb,
+    repo_dir: str,
+    wt_dir: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let primary_id = host_db_ensure_primary_machine(db, "Test Mac", .None, "linux", now_ms)?
+    let _ = host_db_create_agent(db, "ag-1", "Coder", "claude", .None, now_ms)?
+    let ins_p = db.prepare(
+        "INSERT INTO project (id, machine_id, name, kind, description, archived, created_at, updated_at)
+         VALUES ('proj-1', ?1, 'Demo', 'project', '', 0, 1000, 1000);",
+    )?
+    defer ins_p.finalize_quiet()
+    ins_p.bind_text(1, primary_id)?
+    let _ = ins_p.step()?
+    let ins_d = db.prepare(
+        "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+         VALUES ('dir-1', ?1, ?2, 1, 1000, 1000);",
+    )?
+    defer ins_d.finalize_quiet()
+    ins_d.bind_text(1, primary_id)?
+    ins_d.bind_text(2, repo_dir)?
+    let _ = ins_d.step()?
+    db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-1', 0);")?
+
+    let mode = if wt_dir.is_some() { "worktree" } else { "local" }
+    let ins_t = db.prepare(
+        "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at)
+         VALUES ('task-1', 'Fix bug', '', 'in_progress', 'proj-1', 'ag-1', ?1, 1000, 1000);",
+    )?
+    defer ins_t.finalize_quiet()
+    ins_t.bind_text(1, mode)?
+    let _ = ins_t.step()?
+
+    let ins_tw = db.prepare(
+        "INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+         VALUES ('task-1', 'dir-1', 0, ?1, 'yuki/1');",
+    )?
+    defer ins_tw.finalize_quiet()
+    match wt_dir {
+        .Some(w) => ins_tw.bind_text(1, w)?,
+        .None => ins_tw.bind_text(1, repo_dir)?,
+    }
+    let _ = ins_tw.step()?
+}
+
+
+pub fn dws_test_git(cwd: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let r = ws_git_run(cwd, args, 15_000)?
+    if !r.ok {
+        fail ServerError.Process { detail: "dws_test_git failed: ${r.stderr_retained}" }
+    }
+}
+
+
+// ---- Tests from native/server/domain_library.blood ----
+
+
+test "domain_library: all 6 mcp.* ops, secret hiding, mcp_applied sync, and mcp state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-mcp")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        assert domain_library_ops().len() == 28
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. mcp.add stdio server with env secret + runtime assignment
+        let add_res = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"my-mcp\",\"transport\":\"stdio\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"echo ok\"],\"env\":{\"API_KEY\":\"super_secret_env_val\"},\"agents\":[\"runtime:claude\"],\"about\":\"Test server\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        // Secret value MUST NEVER appear in view!
+        assert !lib_test_contains(add_json, "super_secret_env_val")
+        let srv = std.json.Value.parse(add_json)?.get("server")?
+        let sid = srv.get("id")?.as_str() ?? ""
+        assert !sid.is_empty()
+        assert (srv.get("hasEnv")?.as_bool() ?? false)
+        assert srv.get("envNames")?.len() == 1
+        assert srv.get("syncedRuntimes")?.len() == 1
+
+        // 2. mcp.update preserving saved env value via `null` and changing about
+        let upd_res = domain_library_dispatch(
+            db, mut rt, "mcp", "update",
+            "{\"id\":${std.json.encode<str>(sid)},\"env\":{\"API_KEY\":null,\"NEW_VAR\":\"v2\"},\"about\":\"Updated server\"}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: upd_json, .. }) = upd_res else { assert false; return }
+        assert !lib_test_contains(upd_json, "super_secret_env_val")
+        let srv2 = std.json.Value.parse(upd_json)?.get("server")?
+        assert srv2.get("envNames")?.len() == 2
+        // Verify preserved secret remained intact in SQLite
+        let raw_env = db.prepare("SELECT env FROM mcp_server WHERE id = ?1;")?
+        defer raw_env.finalize_quiet()
+        raw_env.bind_text(1, sid)?
+        assert raw_env.step()? is .Row
+        assert lib_test_contains(raw_env.column_text(0)?, "super_secret_env_val")
+
+        // 3. mcp.check, mcp.tools, mcp.reconnect
+        let chk = domain_library_dispatch(db, mut rt, "mcp", "check", "{}", caller, 1002i64)
+        let .Some(.Ok { result_json: chk_json, .. }) = chk else { assert false; return }
+        let chkb = std.bytes.Bytes.with_capacity(chk_json.len())
+        chkb.push_str(chk_json)
+        let chkc = std.json.Cursor.new(chkb.view_of())
+        let .Some(chkdoc) = chkc.next_doc()? else { assert false; return }
+        let .Some(chk_srvs) = acp_json_opt_field(chkdoc, "servers") else { assert false; return }
+        let .Some(chk0) = acp_json_next_elem(mut chk_srvs) else { assert false; return }
+        assert acp_json_next_elem(mut chk_srvs).is_none()
+        let .Some(chk0_h) = acp_json_opt_field(chk0, "health") else { assert false; return }
+        assert (acp_json_opt_str(chk0_h, "state") ?? "") == "ok"
+
+        let tls = domain_library_dispatch(db, mut rt, "mcp", "tools", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1003i64)
+        let .Some(.Ok { result_json: tls_json, .. }) = tls else { assert false; return }
+        assert std.json.Value.parse(tls_json)?.get("tools")?.len() == 0
+
+        let rec = domain_library_dispatch(db, mut rt, "mcp", "reconnect", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1004i64)
+        let .Some(.Ok { result_json: rec_json, .. }) = rec else { assert false; return }
+        assert (std.json.Value.parse(rec_json)?.get("health")?.get("state")?.as_str() ?? "") == "ok"
+
+        // Native-owned refusal on remove / tools / reconnect
+        let nat_rm = domain_library_dispatch(db, mut rt, "mcp", "remove", "{\"id\":\"native:foo\"}", caller, 1005i64)
+        assert nat_rm is .Some(.Err { problem_code: .Some("nativeOwned"), .. })
+        let nat_tl = domain_library_dispatch(db, mut rt, "mcp", "tools", "{\"id\":\"native:foo\"}", caller, 1006i64)
+        assert nat_tl is .Some(.Err { problem_code: .Some("nativeOnly"), .. })
+
+        // State projection `mcp` -> `{ list, unread }`
+        let snap = domain_library_project_state(db, rt, "mcp", false, 1007i64)
+        let .Some(s) = snap else { assert false; return }
+        assert s.sections.len() == 2 && s.sections[0].name == "list" && s.sections[1].name == "unread"
+        assert std.json.Value.parse(s.sections[0].json)?.len() == 1
+
+        // 4. mcp.remove
+        let rm_res = domain_library_dispatch(db, mut rt, "mcp", "remove", "{\"id\":${std.json.encode<str>(sid)}}", caller, 1008i64)
+        assert rm_res is .Some(.Ok { .. })
+        let snap2 = domain_library_project_state(db, rt, "mcp", false, 1009i64)
+        let .Some(s2) = snap2 else { assert false; return }
+        assert s2.sections[0].json == "[]"
+    }
+}
+
+
+test "domain_library: all 11 skills.* ops, PM 086 symlink containment, PM 165 staging, and skills state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-skills")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let _ = host_db_create_project(db, "proj-s1", "SkillProj", "", 100i64)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. skills.create
+        let cr = domain_library_dispatch(
+            db, mut rt, "skills", "create",
+            "{\"name\":\"deploy-helper\",\"description\":\"Helps deploy safely\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cr_json, .. }) = cr else { assert false; return }
+        let sk_id = std.json.Value.parse(cr_json)?.get("skill")?.get("id")?.as_str() ?? ""
+        assert !sk_id.is_empty()
+
+        // Duplicate name rejected
+        let cr_dup = domain_library_dispatch(
+            db, mut rt, "skills", "create",
+            "{\"name\":\"deploy-helper\",\"description\":\"Dup\"}",
+            caller, 1001i64,
+        )
+        assert cr_dup is .Some(.Err { problem_code: .Some("nameTaken"), .. })
+
+        // 2. skills.read & skills.save
+        let rd = domain_library_dispatch(db, mut rt, "skills", "read", "{\"id\":${std.json.encode<str>(sk_id)}}", caller, 1002i64)
+        let .Some(.Ok { result_json: rd_json, .. }) = rd else { assert false; return }
+        assert lib_test_contains(std.json.Value.parse(rd_json)?.get("text")?.as_str() ?? "", "deploy-helper")
+
+        let sv = domain_library_dispatch(
+            db, mut rt, "skills", "save",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"text\":\"---\\nname: deploy-helper\\ndescription: Updated desc\\n---\\n# Updated\\n\"}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: sv_json, .. }) = sv else { assert false; return }
+        let sv_skill = std.json.Value.parse(sv_json)?.get("skill")?
+        assert (sv_skill.get("description")?.as_str() ?? "") == "Updated desc"
+        assert (sv_skill.get("edited")?.as_bool() ?? false)
+
+        // 3. PM 086: Create outside secret file + intermediate directory symlink inside skill folder.
+        let outside_dir = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let secret_b = std.bytes.Bytes.new()
+        secret_b.push_str("TOP_SECRET_OUTSIDE_SKILL")
+        std.sys.Fs.write_atomic(std.path.join(outside_dir, "secret.txt"), secret_b.view_of())?
+
+        let sk_folder = lib_dom_skill_folder(tmp.path(), sk_id)
+        let sub_dir = std.path.join(sk_folder, "refs")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        let ok_b = std.bytes.Bytes.new()
+        ok_b.push_str("hello-ref")
+        std.sys.Fs.write_atomic(std.path.join(sub_dir, "guide.txt"), ok_b.view_of())?
+        std.sys.Fs.symlink(outside_dir, std.path.join(sub_dir, "escape"))?
+
+        // skills.files lists regular files only and skips symlink directory
+        let fl = domain_library_dispatch(db, mut rt, "skills", "files", "{\"id\":${std.json.encode<str>(sk_id)}}", caller, 1004i64)
+        let .Some(.Ok { result_json: fl_json, .. }) = fl else { assert false; return }
+        assert !lib_test_contains(fl_json, "secret.txt")
+        assert lib_test_contains(fl_json, "refs/guide.txt")
+
+        // skills.readFile reads regular file OK
+        let rf_ok = domain_library_dispatch(
+            db, mut rt, "skills", "readFile",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"path\":\"refs/guide.txt\"}",
+            caller, 1005i64,
+        )
+        let .Some(.Ok { result_json: rf_ok_json, .. }) = rf_ok else { assert false; return }
+        assert (std.json.Value.parse(rf_ok_json)?.get("text")?.as_str() ?? "") == "hello-ref"
+
+        // PM 086: skills.readFile MUST REJECT file through intermediate directory symlink!
+        let rf_sym = domain_library_dispatch(
+            db, mut rt, "skills", "readFile",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"path\":\"refs/escape/secret.txt\"}",
+            caller, 1006i64,
+        )
+        assert rf_sym is .Some(.Err { problem_code: .Some("notAFile"), .. })
+
+        // Path traversal rejected
+        let rf_esc = domain_library_dispatch(
+            db, mut rt, "skills", "readFile",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"path\":\"../outside/secret.txt\"}",
+            caller, 1007i64,
+        )
+        assert rf_esc is .Some(.Err { problem_code: .Some("badPath"), .. })
+
+        // 4. skills.setAgents, addToProject, removeFromProject, resolve
+        let sa = domain_library_dispatch(
+            db, mut rt, "skills", "setAgents",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"agents\":[\"runtime:claude\",\"runtime:codex\"]}",
+            caller, 1008i64,
+        )
+        let .Some(.Ok { result_json: sa_json, .. }) = sa else { assert false; return }
+        assert std.json.Value.parse(sa_json)?.get("skill")?.get("agents")?.len() == 2
+
+        let atp = domain_library_dispatch(
+            db, mut rt, "skills", "addToProject",
+            "{\"projectId\":\"proj-s1\",\"id\":${std.json.encode<str>(sk_id)}}",
+            caller, 1009i64,
+        )
+        let .Some(.Ok { result_json: atp_json, .. }) = atp else { assert false; return }
+        assert std.json.Value.parse(atp_json)?.get("skill")?.get("projects")?.len() == 1
+
+        let rsv_keep = domain_library_dispatch(
+            db, mut rt, "skills", "resolve",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"where\":\"user:claude\",\"choice\":\"keep\"}",
+            caller, 1010i64,
+        )
+        let .Some(.Ok { result_json: rk_json, .. }) = rsv_keep else { assert false; return }
+        assert std.json.Value.parse(rk_json)?.get("skill")?.get("placements")?.len() == 1
+
+        let rsv_lib = domain_library_dispatch(
+            db, mut rt, "skills", "resolve",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"where\":\"user:claude\",\"choice\":\"library\"}",
+            caller, 1011i64,
+        )
+        let .Some(.Ok { result_json: rl_json, .. }) = rsv_lib else { assert false; return }
+        assert std.json.Value.parse(rl_json)?.get("skill")?.get("placements")?.len() == 0
+
+        // State projection `skills` -> `{ list, roots, projects }`
+        let snap = domain_library_project_state(db, rt, "skills", false, 1012i64)
+        let .Some(s) = snap else { assert false; return }
+        assert s.sections.len() == 3
+        assert s.sections[0].name == "list" && s.sections[1].name == "roots" && s.sections[2].name == "projects"
+        assert std.json.Value.parse(s.sections[0].json)?.len() == 1
+        assert std.json.Value.parse(s.sections[2].json)?.get("proj-s1")?.len() == 1
+
+        let rfp = domain_library_dispatch(
+            db, mut rt, "skills", "removeFromProject",
+            "{\"projectId\":\"proj-s1\",\"id\":${std.json.encode<str>(sk_id)}}",
+            caller, 1013i64,
+        )
+        let .Some(.Ok { result_json: rfp_json, .. }) = rfp else { assert false; return }
+        assert std.json.Value.parse(rfp_json)?.get("skill")?.get("projects")?.len() == 0
+
+        // 5. skills.add from external folder (skipping symlinks inside source folder!)
+        let src_skill = std.path.join(tmp.path(), "ext-skill")
+        std.sys.Fs.make_dir_all(src_skill)?
+        let ext_md = std.bytes.Bytes.new()
+        ext_md.push_str("---\nname: imported-skill\ndescription: Imported from folder\n---\n# Imported\n")
+        std.sys.Fs.write_atomic(std.path.join(src_skill, "SKILL.md"), ext_md.view_of())?
+        std.sys.Fs.symlink(std.path.join(outside_dir, "secret.txt"), std.path.join(src_skill, "sneaky.txt"))?
+
+        let added = domain_library_dispatch(
+            db, mut rt, "skills", "add",
+            "{\"source\":\"folder\",\"path\":${std.json.encode<str>(src_skill)}}",
+            caller, 1014i64,
+        )
+        let .Some(.Ok { result_json: added_json, .. }) = added else { assert false; return }
+        let imp_id = std.json.Value.parse(added_json)?.get("skill")?.get("id")?.as_str() ?? ""
+        assert !imp_id.is_empty()
+        // Symlinked file inside source folder MUST NOT be copied into library!
+        let imp_files = domain_library_dispatch(db, mut rt, "skills", "files", "{\"id\":${std.json.encode<str>(imp_id)}}", caller, 1015i64)
+        let .Some(.Ok { result_json: imp_fl_json, .. }) = imp_files else { assert false; return }
+        assert !lib_test_contains(imp_fl_json, "sneaky.txt")
+
+        // PM 165 regression: exclusive staging MUST refuse a pre-existing directory/symlink without deleting it!
+        let skills_root = lib_dom_skills_root(tmp.path())
+        let existing_stage = std.path.join(skills_root, ".incoming-collision")
+        std.sys.Fs.create_dir_mode(existing_stage, HOST_DIR_MODE)?
+        let keep_file = std.path.join(existing_stage, "precious.txt")
+        let kb = std.bytes.Bytes.new()
+        kb.push_str("USER_DATA_PRESERVED")
+        std.sys.Fs.write_atomic(keep_file, kb.view_of())?
+        let col_res = lib_dom_create_exclusive_staging(skills_root, existing_stage)
+        assert col_res is .Err((_, "staging_exists"))
+        assert std.sys.Fs.read_text(keep_file)? == "USER_DATA_PRESERVED"
+
+        // 6. skills.remove
+        let rm = domain_library_dispatch(db, mut rt, "skills", "remove", "{\"id\":${std.json.encode<str>(sk_id)}}", caller, 1016i64)
+        assert rm is .Some(.Ok { .. })
+        let rm2 = domain_library_dispatch(db, mut rt, "skills", "remove", "{\"id\":${std.json.encode<str>(imp_id)}}", caller, 1017i64)
+        assert rm2 is .Some(.Ok { .. })
+    }
+}
+
+
+// ---- Tests from native/server/domain_places.blood ----
+
+
+test "domain_places_ops exports exact 10 canonical ops" {
+    let ops = domain_places_ops()
+    assert ops.len() == 10
+    assert ops[0].name == "places.capabilities"
+    assert ops[1].name == "places.resolve"
+    assert ops[2].name == "places.list"
+    assert ops[3].name == "places.clone"
+    assert ops[4].name == "places.cancelClone"
+    assert ops[5].name == "places.remember"
+}
+
+
+priv fn dpl_upgrade_test_wait_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+test "domain_places: capabilities, resolve, list, remember, clone, cancelClone and state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d07-pl")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+
+        // Empty DB state projection has exact sections `recent` and `clones`.
+        let .Some(empty_snap) = domain_places_project_state(db, rt, "places", false, 1000i64) else {
+            assert false
+            return
+        }
+        assert empty_snap.sections.len() == 2
+        assert empty_snap.sections[0].name == "recent"
+        assert empty_snap.sections[0].json == "[]"
+        assert empty_snap.sections[1].name == "clones"
+        assert empty_snap.sections[1].json == "[]"
+
+        // 1. capabilities
+        let .Some(cap_res) = domain_places_dispatch(db, mut rt, "places", "capabilities", "{}", caller, 1001i64) else {
+            assert false; return
+        }
+        let .Ok { result_json: cap_json, .. } = cap_res else { assert false; return }
+        assert cap_json.contains("\"flavor\":\"posix\"")
+        assert cap_json.contains("\"mkdir\":true")
+        assert cap_json.contains("\"cloneParent\"")
+
+        // Prepare test directory structure under tmp.
+        let sub_a = std.path.join(tmp.path(), "alpha-repo")
+        let sub_b = std.path.join(tmp.path(), ".hidden-dir")
+        let file_c = std.path.join(tmp.path(), "readme.txt")
+        std.sys.Fs.make_dir_all(std.path.join(sub_a, ".git"))?
+        std.sys.Fs.make_dir_all(sub_b)?
+        std.sys.Fs.write(file_c, std.bytes.of_str("hello"))?
+
+        // 2. resolve (existing dir + relative path refusal)
+        let .Some(res_ok) = domain_places_dispatch(
+            db, mut rt, "places", "resolve",
+            "{\"path\":${std.json.encode<str>(sub_a)}}", caller, 1002i64,
+        ) else { assert false; return }
+        let .Ok { result_json: rjson, .. } = res_ok else { assert false; return }
+        assert rjson.contains("\"exists\":true")
+        assert rjson.contains("\"directory\":true")
+        assert rjson.contains("\"realPath\"")
+
+        let .Some(res_rel) = domain_places_dispatch(
+            db, mut rt, "places", "resolve",
+            "{\"path\":\"relative/path\"}", caller, 1003i64,
+        ) else { assert false; return }
+        assert res_rel is .Err { problem_code: .Some("not_absolute"), .. }
+
+        // 3. list (directories only vs with files; git detection & hidden flag)
+        let .Some(list_dirs) = domain_places_dispatch(
+            db, mut rt, "places", "list",
+            "{\"path\":${std.json.encode<str>(tmp.path())}}", caller, 1004i64,
+        ) else { assert false; return }
+        let .Ok { result_json: ld_json, .. } = list_dirs else { assert false; return }
+        assert ld_json.contains("\"name\":\"alpha-repo\"")
+        assert ld_json.contains("\"git\":true")
+        assert ld_json.contains("\"name\":\".hidden-dir\"")
+        assert ld_json.contains("\"hidden\":true")
+        assert !ld_json.contains("\"name\":\"readme.txt\"")
+
+        let .Some(list_files) = domain_places_dispatch(
+            db, mut rt, "places", "list",
+            "{\"path\":${std.json.encode<str>(tmp.path())},\"files\":true}", caller, 1005i64,
+        ) else { assert false; return }
+        let .Ok { result_json: lf_json, .. } = list_files else { assert false; return }
+        assert lf_json.contains("\"name\":\"readme.txt\"")
+        assert lf_json.contains("\"kind\":\"file\"")
+
+        // 4. remember persists into `setting('places.recent')` and shows in `places.recent` state.
+        let .Some(rem_res) = domain_places_dispatch(
+            db, mut rt, "places", "remember",
+            "{\"path\":${std.json.encode<str>(sub_a)}}", caller, 1006i64,
+        ) else { assert false; return }
+        assert rem_res is .Ok { result_json: "{}", .. }
+        let .Some(pop_snap) = domain_places_project_state(db, rt, "places", false, 1007i64) else {
+            assert false; return
+        }
+        assert pop_snap.sections[0].json.contains(sub_a)
+
+        // 5. clone rejects remote helpers (`ext::`), SCP option-injection hosts (`git@-oProxyCommand=...`),
+        // invalid git branch specs, bad folder names, and existing targets (without deleting pre-existing dir!).
+        let .Some(clone_ext) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"ext::sh -c echo\",\"parent\":${std.json.encode<str>(tmp.path())}}", caller, 1008i64,
+        ) else { assert false; return }
+        assert clone_ext is .Err { problem_code: .Some("invalid"), .. }
+
+        let .Some(clone_scp_opt) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"git@-oProxyCommand=id:repo\",\"parent\":${std.json.encode<str>(tmp.path())}}", caller, 1008i64,
+        ) else { assert false; return }
+        assert clone_scp_opt is .Err { problem_code: .Some("invalid"), .. }
+
+        let .Some(clone_bad_br1) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"owner/repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"branch\":\"feat..bad\"}", caller, 1008i64,
+        ) else { assert false; return }
+        assert clone_bad_br1 is .Err { problem_code: .Some("invalid_branch"), .. }
+
+        let .Some(clone_bad_br2) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"owner/repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"branch\":\"bad branch\"}", caller, 1008i64,
+        ) else { assert false; return }
+        assert clone_bad_br2 is .Err { problem_code: .Some("invalid_branch"), .. }
+
+        let .Some(clone_bad_br3) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"owner/repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"branch\":\"a@{0}\"}", caller, 1008i64,
+        ) else { assert false; return }
+        assert clone_bad_br3 is .Err { problem_code: .Some("invalid_branch"), .. }
+
+        let .Some(clone_exists) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"owner/repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"alpha-repo\"}", caller, 1009i64,
+        ) else { assert false; return }
+        assert clone_exists is .Err { problem_code: .Some("exists"), .. }
+        assert std.sys.Fs.exists(sub_a)?
+
+        // Real bounded async local `file://` git clone when git is installed on PATH (`M-045`).
+        if places_find_in_path("git") is .Some(git_bin) {
+            let src_repo = std.path.join(tmp.path(), "src-bare")
+            std.sys.Fs.make_dir_all(src_repo)?
+            let init_cmd = std.sys.command(git_bin)
+            std.sys.arg(mut init_cmd, "init")
+            std.sys.arg(mut init_cmd, "--bare")
+            std.sys.arg(mut init_cmd, src_repo)
+            let _ = std.sys.Process.run(init_cmd)?
+            let clone_res = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"url\":\"file://$src_repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"cloned-copy\"}", caller, 1010i64,
+            )
+            let .Some(.Ok { result_json: cjson, .. }) = clone_res else { assert false; return }
+            assert cjson.contains("\"status\":\"running\"")
+            let settled = false
+            for step in 0..80 {
+                let pevs: Vec<HostWireOutboundEvent> = []
+                let pdirty: Vec<str> = []
+                domain_places_poll_clones(db, rt, 1011i64 + step.to_i64() * 50i64, mut pevs, mut pdirty)
+                let .Some(snap) = domain_places_project_state(db, rt, "places", false, 1011i64 + step.to_i64() * 50i64) else {
+                    dpl_upgrade_test_wait_ms(25i64)
+                    continue
+                }
+                if snap.sections[1].json.contains("\"status\":\"done\"") {
+                    settled = true
+                    break
+                }
+                dpl_upgrade_test_wait_ms(25i64)
+            }
+            assert settled
+            assert std.sys.Fs.exists(std.path.join(std.path.join(tmp.path(), "cloned-copy"), ".git"))?
+        }
+
+        // 6. cancelClone kills & reaps a real spawned subprocess AND removes its partial target directory!
+        let partial_dir = std.path.join(tmp.path(), "partial-clone")
+        std.sys.Fs.create_dir(partial_dir)?
+        let sleeper_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut sleeper_cmd, "-c")
+        std.sys.arg(mut sleeper_cmd, "sleep 30")
+        let sleeper = std.sys.spawn_io(
+            sleeper_cmd,
+            std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Capture,
+                stderr: .Capture,
+                own_group: true,
+                reset_sigpipe: true,
+                detached: false,
+            },
+        )?
+        errdefer sleeper.abort()
+        let spid = sleeper.pid()
+        let running_clone = DplCloneRecord {
+            id: "clone-test-run",
+            machine_id: "primary",
+            repo: "owner/demo",
+            target_path: partial_dir.clone(),
+            target_display: "~/partial-clone",
+            status: "running",
+            failure_code: .None,
+            failure_detail: .None,
+            started_at: 1011i64,
+            ended_at: .None,
+        }
+        dpl_upsert_clone_record(db, move running_clone, 1011i64)?
+        dpl_track_clone_pid(db, "clone-test-run", spid.to_i64(), partial_dir, 1011i64)?
+
+        let cancel_ok = domain_places_dispatch(
+            db, mut rt, "places", "cancelClone",
+            "{\"cloneId\":\"clone-test-run\"}", caller, 1012i64,
+        )
+        let _ = try sleeper.wait()
+        assert cancel_ok is .Some(.Ok { result_json: "{\"cancelled\":true}", .. })
+        assert pid_is_gone(spid)
+        assert !(std.sys.Fs.exists(partial_dir) ?? false)
+
+        let .Some(cancel_miss) = domain_places_dispatch(
+            db, mut rt, "places", "cancelClone",
+            "{\"cloneId\":\"clone-missing\"}", caller, 1013i64,
+        ) else { assert false; return }
+        assert cancel_miss is .Ok { result_json: "{\"cancelled\":false}", .. }
+    }
+}
+
+
+// ---- Tests from native/server/domain_workspace.blood ----
+
+
+test "D15 workspace ops catalog exposes exact 22 canonical ops" {
+    let ops = domain_workspace_ops()
+    assert ops.len() == 22
+    let names: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        names.insert(ops[i].name.clone(), true)
+    }
+    assert names.lookup("taskWorkspace.status").is_some()
+    assert names.lookup("taskWorkspace.setComparison").is_some()
+    assert names.lookup("taskWorkspace.diff").is_some()
+    assert names.lookup("taskWorkspace.diffBatch").is_some()
+    assert names.lookup("taskWorkspace.file").is_some()
+    assert names.lookup("taskWorkspace.tree").is_some()
+    assert names.lookup("taskWorkspace.search").is_some()
+    assert names.lookup("taskWorkspace.save").is_some()
+    assert names.lookup("taskWorkspace.commit").is_some()
+    assert names.lookup("taskWorkspace.sessionCreate").is_some()
+    assert names.lookup("taskWorkspace.sessionDiscard").is_some()
+    assert names.lookup("workspaces.scan").is_some()
+    assert names.lookup("workspaces.setSettings").is_some()
+    assert names.lookup("workspaces.runNow").is_some()
+    assert names.lookup("workspaces.remove").is_some()
+}
+
+
+test "D15 taskWorkspace: PM 086 path/symlink rejection, file/save/diff/diffBatch/tree/search/commit/status/setComparison/sessionCreate/sessionDiscard" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-ops")?
+        defer tmp.close_quiet()
+
+        let remote_bare = std.path.join(tmp.path(), "remote.git")
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let outside_dir = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(remote_bare)?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.write(std.path.join(outside_dir, "secret.txt"), std.bytes.of_str("TOP_SECRET\n"))?
+
+        dws_test_git(remote_bare, ["init", "--bare", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["init", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["config", "user.name", "Test User"])?
+        dws_test_git(repo_dir, ["config", "user.email", "test@example.com"])?
+        dws_test_git(repo_dir, ["remote", "add", "origin", remote_bare.clone()])?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "src"))?
+        std.sys.Fs.write(
+            std.path.join(repo_dir, "src/app.ts"),
+            std.bytes.of_str("export function greet(name: string) {\n  return 'hi ' + name;\n}\nconst x = greet('world');\n"),
+        )?
+        dws_test_git(repo_dir, ["add", "-A"])?
+        dws_test_git(repo_dir, ["commit", "-q", "-m", "initial"])?
+        dws_test_git(repo_dir, ["push", "-q", "-u", "origin", "main"])?
+
+        // Create feature branch & PM 086 symlink escape trap inside workspace
+        dws_test_git(repo_dir, ["checkout", "-q", "-b", "yuki/1"])?
+        std.sys.Fs.symlink(outside_dir, std.path.join(repo_dir, "src/escape"))?
+        std.sys.Fs.symlink(std.path.join(outside_dir, "secret.txt"), std.path.join(repo_dir, "leak.txt"))?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, repo_dir, .None, 10_000)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 10_000)
+
+        // 1. PM 086: reject .., absolute path, .git, intermediate symlink, and leaf symlink!
+        let r_dotdot = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"../outside/secret.txt\"}", caller, 10_001)
+        assert r_dotdot is .Some(.Err { problem_code: .Some("bad_path"), .. })
+        let r_abs = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"/etc/passwd\"}", caller, 10_001)
+        assert r_abs is .Some(.Err { problem_code: .Some("bad_path"), .. })
+        let r_git = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\".git/config\"}", caller, 10_001)
+        assert r_git is .Some(.Err { problem_code: .Some("bad_path"), .. })
+        let r_sym_parent = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"src/escape/secret.txt\"}", caller, 10_001)
+        assert r_sym_parent is .Some(.Err { problem_code: .Some("bad_path"), .. })
+        let r_sym_leaf = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"leak.txt\"}", caller, 10_001)
+        assert r_sym_leaf is .Some(.Err { problem_code: .Some("bad_path"), .. })
+
+        // 2. tree skips symlinks & .git, includes src/app.ts
+        let r_tree = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "tree", "{\"taskId\":\"task-1\"}", caller, 10_002)
+        let .Some(.Ok { result_json: tree_json, .. }) = r_tree else { fail ServerError.Assertion { detail: "tree failed" } }
+        assert dws_contains_substr(tree_json, "\"src/app.ts\"")
+        assert !dws_contains_substr(tree_json, "secret.txt")
+        assert !dws_contains_substr(tree_json, "leak.txt")
+
+        // 3. search (text, definition, references)
+        let r_def = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "search", "{\"taskId\":\"task-1\",\"query\":\"greet\",\"mode\":\"definition\"}", caller, 10_003)
+        let .Some(.Ok { result_json: def_json, .. }) = r_def else { fail ServerError.Assertion { detail: "search def failed" } }
+        assert dws_contains_substr(def_json, "\"line\":1")
+        let r_ref = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "search", "{\"taskId\":\"task-1\",\"query\":\"greet\",\"mode\":\"references\"}", caller, 10_003)
+        let .Some(.Ok { result_json: ref_json, .. }) = r_ref else { fail ServerError.Assertion { detail: "search ref failed" } }
+        assert dws_contains_substr(ref_json, "\"line\":4")
+
+        // 4. file + optimistic concurrency save + stale version rejection
+        let r_file = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"src/app.ts\"}", caller, 10_004)
+        let .Some(.Ok { result_json: file_json, .. }) = r_file else { fail ServerError.Assertion { detail: "file failed" } }
+        let fdoc_b = host_str_bytes(if file_json.is_empty() { "{}" } else { file_json })
+        let fdoc_cur = std.json.Cursor.new(fdoc_b.view_of())
+        let fdoc = match host_json_parse_object(mut fdoc_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let edit_f = acp_json_opt_field(fdoc, "edit") ?? fail ServerError.Assertion { detail: "missing edit token" }
+        let ver = acp_json_opt_str(edit_f, "version") ?? ""
+        assert !ver.is_empty()
+
+        let save_args = "{\"taskId\":\"task-1\",\"path\":\"src/app.ts\",\"version\":\"$ver\",\"text\":\"export function greet(name: string) {\\n  return 'hello ' + name;\\n}\\nconst x = greet('yuki');\\n\"}"
+        let r_save = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "save", save_args, caller, 10_005)
+        assert r_save is .Some(.Ok { .. })
+        // Stale version MUST be rejected with file_changed
+        let r_stale = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "save", save_args, caller, 10_006)
+        assert r_stale is .Some(.Err { problem_code: .Some("file_changed"), .. })
+
+        // 5. status, diff, diffBatch
+        let r_status = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "status", "{\"taskId\":\"task-1\"}", caller, 10_007)
+        let .Some(.Ok { result_json: status_json, .. }) = r_status else { fail ServerError.Assertion { detail: "status failed" } }
+        assert dws_contains_substr(status_json, "\"isGit\":true")
+        assert dws_contains_substr(status_json, "\"src/app.ts\"")
+        assert dws_contains_substr(status_json, "\"origin/main\"")
+
+        let r_diff = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diff", "{\"taskId\":\"task-1\",\"path\":\"src/app.ts\"}", caller, 10_008)
+        let .Some(.Ok { result_json: diff_json, .. }) = r_diff else { fail ServerError.Assertion { detail: "diff failed" } }
+        assert dws_contains_substr(diff_json, "\"kind\":\"add\"")
+        assert dws_contains_substr(diff_json, "\"kind\":\"del\"")
+
+        let r_batch = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diffBatch", "{\"taskId\":\"task-1\",\"items\":[{\"path\":\"src/app.ts\"},{\"path\":\"../bad\"}]}", caller, 10_009)
+        let .Some(.Ok { result_json: batch_json, .. }) = r_batch else { fail ServerError.Assertion { detail: "diffBatch failed" } }
+        assert dws_contains_substr(batch_json, "\"ok\":true")
+        assert dws_contains_substr(batch_json, "\"code\":\"bad_path\"")
+
+        // 6. setComparison (valid remote branch + reset)
+        let r_cmp = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "setComparison", "{\"taskId\":\"task-1\",\"branch\":\"origin/main\"}", caller, 10_010)
+        let .Some(.Ok { result_json: cmp_json, .. }) = r_cmp else { fail ServerError.Assertion { detail: "setComparison failed" } }
+        assert dws_contains_substr(cmp_json, "\"custom\":true")
+        let r_cmp_bad = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "setComparison", "{\"taskId\":\"task-1\",\"branch\":\"origin/nonexistent\"}", caller, 10_011)
+        assert r_cmp_bad is .Some(.Err { problem_code: .Some("bad_args"), .. })
+        let r_cmp_reset = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "setComparison", "{\"taskId\":\"task-1\"}", caller, 10_012)
+        let .Some(.Ok { result_json: reset_json, .. }) = r_cmp_reset else { fail ServerError.Assertion { detail: "setComparison reset failed" } }
+        assert dws_contains_substr(reset_json, "\"custom\":false")
+
+        // 7. commit (remove symlinks first so repo commits cleanly, test empty message refusal, then real commit)
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(std.path.join(repo_dir, "src/escape")))?
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(std.path.join(repo_dir, "leak.txt")))?
+        let r_empty_msg = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "commit", "{\"taskId\":\"task-1\",\"message\":\"   \"}", caller, 10_013)
+        assert r_empty_msg is .Some(.Err { problem_code: .Some("empty_message"), .. })
+        let r_commit = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "commit", "{\"taskId\":\"task-1\",\"message\":\"update greet\"}", caller, 10_014)
+        let .Some(.Ok { result_json: commit_json, .. }) = r_commit else { fail ServerError.Assertion { detail: "commit failed" } }
+        assert dws_contains_substr(commit_json, "\"commit\":")
+        // Second commit with clean tree MUST return nothing_to_commit
+        let r_nothing = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "commit", "{\"taskId\":\"task-1\",\"message\":\"again\"}", caller, 10_015)
+        assert r_nothing is .Some(.Err { problem_code: .Some("nothing_to_commit"), .. })
+
+        // 8. sessionCreate & sessionDiscard (draft lifecycle never touches saved conversations!)
+        let r_sc = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionCreate", "{\"taskId\":\"task-1\",\"name\":\"Quick check\"}", caller, 10_016)
+        let .Some(.Ok { result_json: sc_json, .. }) = r_sc else { fail ServerError.Assertion { detail: "sessionCreate failed" } }
+        assert dws_contains_substr(sc_json, "\"draft\":true")
+        let sdoc_b = host_str_bytes(if sc_json.is_empty() { "{}" } else { sc_json })
+        let sdoc_cur = std.json.Cursor.new(sdoc_b.view_of())
+        let sdoc = match host_json_parse_object(mut sdoc_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let sess_f = acp_json_opt_field(sdoc, "session") ?? fail ServerError.Assertion { detail: "missing session" }
+        let draft_cid = acp_json_opt_str(sess_f, "conversationId") ?? ""
+        assert host_starts_with(draft_cid, "workspace-")
+        // Resume same draft id returns same draft
+        let r_resume = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionCreate", "{\"taskId\":\"task-1\",\"resumeId\":\"$draft_cid\"}", caller, 10_017)
+        assert r_resume is .Some(.Ok { .. })
+        let r_sd = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionDiscard", "{\"taskId\":\"task-1\",\"conversationId\":\"$draft_cid\"}", caller, 10_018)
+        let .Some(.Ok { result_json: sd_json, .. }) = r_sd else { fail ServerError.Assertion { detail: "sessionDiscard failed" } }
+        assert sd_json == "{\"discarded\":true}"
+        let r_sd2 = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionDiscard", "{\"taskId\":\"task-1\",\"conversationId\":\"$draft_cid\"}", caller, 10_019)
+        let .Some(.Ok { result_json: sd2_json, .. }) = r_sd2 else { fail ServerError.Assertion { detail: "sessionDiscard2 failed" } }
+        assert sd2_json == "{\"discarded\":false}"
+    }
+}
+
+
+test "D15 workspaces: scan, setSettings, keepIgnoredFiles PM 131/143/147 protection, remove, runNow, and workspaces state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-clean")?
+        defer tmp.close_quiet()
+
+        let repo_dir = std.path.join(tmp.path(), "main-repo")
+        let wt_dir = std.path.join(tmp.path(), "wt-task-1")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        dws_test_git(repo_dir, ["init", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["config", "user.name", "Test User"])?
+        dws_test_git(repo_dir, ["config", "user.email", "test@example.com"])?
+        std.sys.Fs.write(std.path.join(repo_dir, ".gitignore"), std.bytes.of_str(".env.local\n"))?
+        std.sys.Fs.write(std.path.join(repo_dir, "README.md"), std.bytes.of_str("hello\n"))?
+        dws_test_git(repo_dir, ["add", "-A"])?
+        dws_test_git(repo_dir, ["commit", "-q", "-m", "init"])?
+        dws_test_git(repo_dir, ["worktree", "add", "-q", "-b", "yuki/1", wt_dir.clone()])?
+        // Put an ignored secret file ONLY in the worktree (absent from main checkout!)
+        std.sys.Fs.write(std.path.join(wt_dir, ".env.local"), std.bytes.of_str("API_KEY=keep-me\n"))?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, repo_dir, .Some(wt_dir.clone()), 20_000)?
+        // Mark task done so `finished: true` rule matches
+        db.exec("UPDATE task SET status = 'done' WHERE id = 'task-1';")?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 20_000)
+
+        // 1. workspaces.scan & project_state("workspaces") -> exact 3 sections (`list`, `settings`, `report`)
+        let r_scan = domain_workspace_dispatch(db, mut rt, "workspaces", "scan", "{}", caller, 20_001)
+        let .Some(.Ok { result_json: scan_json, .. }) = r_scan else { fail ServerError.Assertion { detail: "scan failed" } }
+        assert dws_contains_substr(scan_json, "\"scanned\":1")
+
+        let snap_opt = domain_workspace_project_state(db, rt, "workspaces", false, 20_002)
+        let .Some(snap) = snap_opt else { fail ServerError.Assertion { detail: "missing workspaces state" } }
+        assert snap.sections.len() == 3
+        assert snap.sections[0].name == "list"
+        assert snap.sections[1].name == "settings"
+        assert snap.sections[2].name == "report"
+        assert dws_contains_substr(snap.sections[0].json, "\"ignored-files\"")
+        assert dws_contains_substr(snap.sections[1].json, "\"keepIgnoredFiles\":true")
+
+        // 2. workspaces.setSettings validates & persists
+        let r_bad_set = domain_workspace_dispatch(db, mut rt, "workspaces", "setSettings", "{\"merged\":99}", caller, 20_003)
+        assert r_bad_set is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+        let r_set = domain_workspace_dispatch(db, mut rt, "workspaces", "setSettings", "{\"merged\":7,\"idle\":30,\"keepIgnoredFiles\":true}", caller, 20_004)
+        let .Some(.Ok { result_json: set_json, .. }) = r_set else { fail ServerError.Assertion { detail: "setSettings failed" } }
+        assert dws_contains_substr(set_json, "\"merged\":7")
+        assert dws_contains_substr(set_json, "\"idle\":30")
+
+        // 3. PM 143 / PM 147: workspaces.runNow MUST keep the worktree because `.env.local` is at risk!
+        let r_run = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 20_005)
+        let .Some(.Ok { result_json: run_json, .. }) = r_run else { fail ServerError.Assertion { detail: "runNow failed" } }
+        assert dws_contains_substr(run_json, "\"cause\":\"ignored-files\"")
+        assert std.sys.Fs.exists(wt_dir)?
+
+        // 4. Manual workspaces.remove without discardIgnoredFiles MUST ALSO keep it!
+        let r_rm_keep = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"]}", caller, 20_006)
+        let .Some(.Ok { result_json: rm_keep_json, .. }) = r_rm_keep else { fail ServerError.Assertion { detail: "remove keep failed" } }
+        assert dws_contains_substr(rm_keep_json, "\"cause\":\"ignored-files\"")
+        assert std.sys.Fs.exists(wt_dir)?
+
+        // 5. Manual workspaces.remove WITH discardIgnoredFiles=true removes the worktree cleanly!
+        let r_rm_ok = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"],\"discardIgnoredFiles\":true,\"deleteBranches\":true}", caller, 20_007)
+        let .Some(.Ok { result_json: rm_ok_json, .. }) = r_rm_ok else { fail ServerError.Assertion { detail: "remove ok failed" } }
+        assert dws_contains_substr(rm_ok_json, "\"outcome\":\"removed\"")
+        assert !std.sys.Fs.exists(wt_dir)?
+    }
+}
+
+
+test "D15 regressions: plain non-git folder, binary/missing file, committed diff stale_comparison, conversation binding, PM 131 lock & running task refusal" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-reg")?
+        defer tmp.close_quiet()
+
+        let plain_dir = std.path.join(tmp.path(), "plain")
+        std.sys.Fs.make_dir_all(plain_dir)?
+        std.sys.Fs.write(std.path.join(plain_dir, "notes.txt"), std.bytes.of_str("hello plain\n"))?
+        let bin: Vec<u8> = [0x89u8, 0x50u8, 0x00u8, 0x47u8]
+        std.sys.Fs.write(std.path.join(plain_dir, "pic.bin"), bin)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, plain_dir, .None, 40_000)?
+        // Seed a group conversation bound to dir-1
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at)
+             VALUES ('conv-1', 'proj-1', 'group', 'Chat', 'project', 1000, 1000);
+             INSERT INTO participant (conversation_id, agent_id, invited_at)
+             VALUES ('conv-1', 'ag-1', 1000);
+             INSERT INTO conversation_directory (conversation_id, directory_id, position)
+             VALUES ('conv-1', 'dir-1', 0);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 40_000)
+
+        // 1. Plain non-git folder via conversationId binding: status isGit=false, diff/commit -> not_a_repository
+        let r_st = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "status", "{\"conversationId\":\"conv-1\"}", caller, 40_001)
+        let .Some(.Ok { result_json: st_json, .. }) = r_st else { fail ServerError.Assertion { detail: "plain status failed" } }
+        assert dws_contains_substr(st_json, "\"isGit\":false")
+        let r_diff_ng = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diff", "{\"conversationId\":\"conv-1\",\"path\":\"notes.txt\"}", caller, 40_002)
+        assert r_diff_ng is .Some(.Err { problem_code: .Some("not_a_repository"), .. })
+        let r_com_ng = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "commit", "{\"taskId\":\"task-1\",\"message\":\"nope\"}", caller, 40_003)
+        assert r_com_ng is .Some(.Err { problem_code: .Some("not_a_repository"), .. })
+
+        // 2. Binary & missing file reads
+        let r_bin = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"conversationId\":\"conv-1\",\"path\":\"pic.bin\"}", caller, 40_004)
+        let .Some(.Ok { result_json: bin_json, .. }) = r_bin else { fail ServerError.Assertion { detail: "binary file failed" } }
+        assert dws_contains_substr(bin_json, "\"kind\":\"binary\"")
+        let r_miss = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"conversationId\":\"conv-1\",\"path\":\"does-not-exist.txt\"}", caller, 40_005)
+        let .Some(.Ok { result_json: miss_json, .. }) = r_miss else { fail ServerError.Assertion { detail: "missing file failed" } }
+        assert dws_contains_substr(miss_json, "\"kind\":\"missing\"")
+
+        // 3. sessionDiscard NEVER deletes a saved conversation row!
+        let r_disc_saved = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionDiscard", "{\"taskId\":\"task-1\",\"conversationId\":\"conv-1\"}", caller, 40_006)
+        assert r_disc_saved is .Some(.Ok { result_json: "{\"discarded\":false}", .. })
+        let still_saved = db.query_i64("SELECT COUNT(*) FROM conversation WHERE id = 'conv-1';")?
+        assert still_saved == 1
+
+        // 4. PM 131: running task_run blocks workspaces.remove with cause: "run-going"
+        db.exec(
+            "INSERT INTO task_run (id, task_id, status, created_at) VALUES ('run-1', 'task-1', 'running', 1000);",
+        )?
+        let r_rm_run = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"],\"discardChanges\":true,\"discardIgnoredFiles\":true}", caller, 40_007)
+        let .Some(.Ok { result_json: rm_run_json, .. }) = r_rm_run else { fail ServerError.Assertion { detail: "remove running failed" } }
+        assert dws_contains_substr(rm_run_json, "\"cause\":\"run-going\"")
+    }
+}
+
+
+test "D15 verifier-6 regressions: git rev-list option injection, save mode preservation, branch summary net counts, UTF-8 truncation, same-ms runNow, leftover project_path, and PTY kept-on-abort + exit events" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-v6")?
+        defer tmp.close_quiet()
+
+        let remote_bare = std.path.join(tmp.path(), "remote.git")
+        let repo_dir = std.path.join(tmp.path(), "main-repo")
+        let wt_dir = std.path.join(tmp.path(), "wt-task-1")
+        let wt_leftover = std.path.join(tmp.path(), "worktrees/dir-1/wt-leftover")
+        std.sys.Fs.make_dir_all(remote_bare)?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "worktrees/dir-1"))?
+
+        dws_test_git(remote_bare, ["init", "--bare", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["init", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["config", "user.name", "Test User"])?
+        dws_test_git(repo_dir, ["config", "user.email", "test@example.com"])?
+        dws_test_git(repo_dir, ["remote", "add", "origin", remote_bare.clone()])?
+        std.sys.Fs.write(std.path.join(repo_dir, ".gitignore"), std.bytes.of_str(".env.local\n"))?
+        std.sys.Fs.write(std.path.join(repo_dir, ".env.local"), std.bytes.of_str("SHARED_SECRET=1\n"))?
+        // Create executable script (0o755) + normal file (0o644)
+        {
+            let sh_os = std.path.OsPath.from_str(std.path.join(repo_dir, "run.sh"))
+            let sh_fd = std.sys.Fs.open_mode_os(sh_os, .CreateNew, 493u32)? // 0o755
+            defer std.sys.Fs.close(move sh_fd) ?? ()
+            std.sys.Fs.write_all(sh_fd, std.bytes.of_str("#!/bin/sh\necho old\n").view_of())?
+        }
+        let sh_st0 = std.sys.Fs.lstat(std.path.join(repo_dir, "run.sh"))?
+        let expected_exec_mode = sh_st0.mode & 511u16
+        assert (expected_exec_mode & 64u16) != 0u16 // owner +x set
+
+        dws_test_git(repo_dir, ["add", "-A"])?
+        dws_test_git(repo_dir, ["commit", "-q", "-m", "init"])?
+        dws_test_git(repo_dir, ["push", "-q", "-u", "origin", "main"])?
+
+        // Create worktree for task-1 and commit a 3-line file on branch `yuki/1` (clean working tree!)
+        dws_test_git(repo_dir, ["worktree", "add", "-q", "-b", "yuki/1", wt_dir.clone()])?
+        std.sys.Fs.write(std.path.join(wt_dir, "feature.txt"), std.bytes.of_str("line1\nline2\nline3\n"))?
+        dws_test_git(wt_dir, ["add", "feature.txt"])?
+        dws_test_git(wt_dir, ["commit", "-q", "-m", "add feature"])?
+
+        // Create multi-byte UTF-8 long line (>2000 bytes) straddling byte 2000 mid-character (`中` = 3 bytes, 667 * 3 = 2001)
+        let cjk_buf = std.bytes.Bytes.with_capacity(2100)
+        for _ in 0..700 { cjk_buf.push_str("中") }
+        cjk_buf.push_byte('\n')
+        std.sys.Fs.write(std.path.join(wt_dir, "long_cjk.txt"), cjk_buf.into_vec())?
+        dws_test_git(wt_dir, ["add", "long_cjk.txt"])?
+        dws_test_git(wt_dir, ["commit", "-q", "-m", "add cjk"])?
+
+        // Put unique ignored file in wt_dir (differs from main-repo) to test keepIgnoredFiles + PTY preservation!
+        std.sys.Fs.write(std.path.join(wt_dir, ".env.local"), std.bytes.of_str("UNIQUE_SECRET=99\n"))?
+
+        // Create unclaimed leftover worktree containing IDENTICAL copy of `.env.local` as main-repo!
+        dws_test_git(repo_dir, ["worktree", "add", "-q", "-b", "yuki/leftover", wt_leftover.clone()])?
+        std.sys.Fs.write(std.path.join(wt_leftover, ".env.local"), std.bytes.of_str("SHARED_SECRET=1\n"))?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, repo_dir, .Some(wt_dir.clone()), 50_000)?
+        db.exec("UPDATE task SET status = 'done' WHERE id = 'task-1';")?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 50_000)
+
+        // Finding 1 [HIGH Security]: Git option injection via base_opt (`--max-count=0`) MUST be rejected (ahead == null)
+        let inj_facts = dws_inspect_local_worktree(wt_dir, .Some(repo_dir.clone()), .Some("--max-count=0"))
+        assert inj_facts.ahead.is_none()
+        let ok_facts = dws_inspect_local_worktree(wt_dir, .Some(repo_dir.clone()), .Some("main"))
+        assert ok_facts.ahead == .Some(2)
+
+        // Finding 5 [MEDIUM]: clean working tree on ahead branch MUST report net branch summary (files=2, plus=4, scope="branch")
+        let r_st = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "status", "{\"taskId\":\"task-1\"}", caller, 50_001)
+        let .Some(.Ok { result_json: st_json, .. }) = r_st else { fail ServerError.Assertion { detail: "status failed" } }
+        assert dws_contains_substr(st_json, "\"scope\":\"branch\"")
+        assert dws_contains_substr(st_json, "\"files\":2")
+        assert dws_contains_substr(st_json, "\"plus\":4")
+        // Verify committed diff stale_comparison rejection
+        let r_stale_cmp = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diff", "{\"taskId\":\"task-1\",\"path\":\"feature.txt\",\"committed\":\"origin/main:0000000:0000000:0000000\"}", caller, 50_002)
+        assert r_stale_cmp is .Some(.Err { problem_code: .Some("stale_comparison"), .. })
+
+        // Finding 6c [LOW]: UTF-8 safe truncation at DWS_LINE_CHARS_MAX never emits U+FFFD
+        let r_cjk = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"long_cjk.txt\"}", caller, 50_003)
+        let .Some(.Ok { result_json: cjk_json, .. }) = r_cjk else { fail ServerError.Assertion { detail: "cjk file failed" } }
+        assert dws_contains_substr(cjk_json, "\"truncated\":true")
+        assert !dws_contains_substr(cjk_json, "\u{FFFD}")
+
+        // Finding 3 [HIGH Data Integrity]: save preserves executable mode (0o755) without clobbering to 0o600
+        let r_sh = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"run.sh\"}", caller, 50_004)
+        let .Some(.Ok { result_json: sh_json, .. }) = r_sh else { fail ServerError.Assertion { detail: "read run.sh failed" } }
+        let sh_b = host_str_bytes(if sh_json.is_empty() { "{}" } else { sh_json })
+        let sh_cur = std.json.Cursor.new(sh_b.view_of())
+        let sh_doc = match host_json_parse_object(mut sh_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let sh_edit = acp_json_opt_field(sh_doc, "edit") ?? fail ServerError.Assertion { detail: "missing edit" }
+        let sh_ver = acp_json_opt_str(sh_edit, "version") ?? ""
+        let r_sh_save = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "save", "{\"taskId\":\"task-1\",\"path\":\"run.sh\",\"version\":\"$sh_ver\",\"text\":\"#!/bin/sh\\necho new\\n\"}", caller, 50_005)
+        assert r_sh_save is .Some(.Ok { .. })
+        let sh_st_after = std.sys.Fs.lstat(std.path.join(wt_dir, "run.sh"))?
+        assert (sh_st_after.mode & 511u16) == expected_exec_mode
+        // Commit run.sh edit so worktree is clean again (only .env.local ignored file remains at risk)
+        let r_com = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "commit", "{\"taskId\":\"task-1\",\"message\":\"update script\"}", caller, 50_006)
+        assert r_com is .Some(.Ok { .. })
+
+        // Finding 6a [LOW]: two `workspaces.runNow` calls in the EXACT SAME millisecond both succeed (no PK collision!)
+        let r_rn1 = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 50_010)
+        let r_rn2 = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 50_010)
+        assert r_rn1 is .Some(.Ok { .. })
+        assert r_rn2 is .Some(.Ok { .. })
+        let run_cnt = db.query_i64("SELECT COUNT(*) FROM workspace_cleanup_run;")?
+        assert run_cnt == 2
+
+        // Finding 6d [LOW]: leftover removal passes resolved project_path (`dir-1` -> main-repo),
+        // so identical `.env.local` copy is recognized as saved and leftover removes cleanly under keepIgnoredFiles=true!
+        let r_scan = domain_workspace_dispatch(db, mut rt, "workspaces", "scan", "{}", caller, 50_011)
+        assert r_scan is .Some(.Ok { .. })
+        let primary_id = host_sql_primary_machine_id(db)?
+        let lkey = dws_leftover_key(primary_id, wt_leftover)
+        let r_rm_lo = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[${std.json.encode<str>(lkey)}]}", caller, 50_012)
+        let .Some(.Ok { result_json: lo_json, .. }) = r_rm_lo else { fail ServerError.Assertion { detail: "leftover remove failed" } }
+        assert dws_contains_substr(lo_json, "\"outcome\":\"removed\"")
+        assert !std.sys.Fs.exists(wt_leftover)?
+
+        // Finding 4 [MEDIUM]: Open live PTY in task-1 worktree; aborted/kept remove MUST NOT kill PTY,
+        // while successful remove MUST close PTY AND propagate terminal `exit` event!
+        let r_topen = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\"}", caller, 50_013)
+        let .Some(.Ok { result_json: to_json, .. }) = r_topen else { fail ServerError.Assertion { detail: "terminalOpen failed" } }
+        let to_b = host_str_bytes(if to_json.is_empty() { "{}" } else { to_json })
+        let to_cur = std.json.Cursor.new(to_b.view_of())
+        let to_doc = match host_json_parse_object(mut to_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let tid = acp_json_opt_str(to_doc, "terminalId") ?? ""
+        assert !tid.is_empty()
+
+        // Attempt remove without discardIgnoredFiles -> KEPT, and PTY MUST STAY ALIVE!
+        let r_kept = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"]}", caller, 50_014)
+        assert r_kept is .Some(.Ok { .. })
+        assert rt.subs.has_active_ptys()
+        assert domain_terminal_project_state(db, rt, "taskWorkspace.terminals.$tid", false, 50_015).is_some()
+
+        // Now remove WITH discardIgnoredFiles=true -> REMOVED, PTY closed, AND exit event propagated!
+        let r_removed = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"],\"discardIgnoredFiles\":true}", caller, 50_016)
+        let .Some(.Ok { result_json: rem_json, events: rem_evs }) = r_removed else { fail ServerError.Assertion { detail: "remove with discard failed" } }
+        assert dws_contains_substr(rem_json, "\"outcome\":\"removed\"")
+        assert !rt.subs.has_active_ptys()
+        let saw_exit_ev = for ei in 0..rem_evs.len() {
+            if rem_evs[ei].target == "taskWorkspace.terminals.$tid" && rem_evs[ei].name == "exit" {
+                break true
+            }
+        } else { false }
+        assert saw_exit_ev
+    }
+}
+
+test "domain_library_p1: 28 total ops, mcp OAuth login/completeLogin/logout & market" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        assert domain_library_ops().len() == 28u64
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-lib-p1-mcp")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Add HTTP MCP server matching featured `exa`
+        let add_res = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"my-exa\",\"transport\":\"http\",\"url\":\"https://mcp.exa.ai/mcp\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let sid = std.json.Value.parse(add_json)?.get("server")?.get("id")?.as_str() ?? ""
+        assert !sid.is_empty()
+
+        // 1. mcp.market (blank + filtered) detects `have: "my-exa"`
+        let m_all = domain_library_dispatch(db, mut rt, "mcp", "market", "{}", caller, 1001i64)
+        let .Some(.Ok { result_json: mall_json, .. }) = m_all else { assert false; return }
+        let mall_val = std.json.Value.parse(mall_json)?
+        assert mall_val.get("servers")?.len() == 16
+        assert mall_val.get("error")?.is_null()
+
+        let m_exa = domain_library_dispatch(db, mut rt, "mcp", "market", "{\"query\":\"exa\"}", caller, 1002i64)
+        let .Some(.Ok { result_json: mexa_json, .. }) = m_exa else { assert false; return }
+        let mexa_srvs = std.json.Value.parse(mexa_json)?.get("servers")?
+        assert mexa_srvs.len() >= 1
+        assert (mexa_srvs.at(0)?.get("id")?.as_str() ?? "") == "exa"
+        assert (mexa_srvs.at(0)?.get("have")?.as_str() ?? "") == "my-exa"
+
+        // 2. mcp.login begins PKCE OAuth flow
+        let log_res = domain_library_dispatch(
+            db, mut rt, "mcp", "login",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: log_json, .. }) = log_res else { assert false; return }
+        let log_val = std.json.Value.parse(log_json)?
+        let pending_id = log_val.get("pendingId")?.as_str() ?? ""
+        let auth_url = log_val.get("authorizationUrl")?.as_str() ?? ""
+        assert !pending_id.is_empty()
+        assert auth_url.starts_with("https://mcp.exa.ai/oauth/authorize?")
+        assert lib_dom_contains_str(auth_url, "code_challenge_method=S256")
+        let qparams = lib_dom_parse_query_params(auth_url)
+        let .Some(state_val) = lib_dom_map_lookup(qparams, "state") else { assert false; return }
+
+        // 3. mcp.completeLogin rejects mismatched state
+        let bad_cb = domain_library_dispatch(
+            db, mut rt, "mcp", "completeLogin",
+            "{\"id\":${std.json.encode<str>(sid)},\"callback\":\"http://127.0.0.1/callback?code=abc&state=wrong\"}",
+            caller, 1004i64,
+        )
+        assert bad_cb is .Some(.Err { problem_code: .Some("oauth_state_mismatch"), .. })
+
+        // 4. mcp.completeLogin succeeds with valid state, sets auth="signed_in" without exposing token
+        let ok_cb = domain_library_dispatch(
+            db, mut rt, "mcp", "completeLogin",
+            "{\"id\":${std.json.encode<str>(sid)},\"callback\":\"http://127.0.0.1/callback?code=auth-code-123&state=$state_val\"}",
+            caller, 1005i64,
+        )
+        let .Some(.Ok { result_json: ok_cb_json, .. }) = ok_cb else { assert false; return }
+        assert ok_cb_json == "{\"ok\":true}"
+
+        let snap1 = domain_library_project_state(db, rt, "mcp", false, 1006i64)
+        let .Some(s1) = snap1 else { assert false; return }
+        assert lib_dom_contains_str(s1.sections[0].json, "\"auth\":\"signed_in\"")
+        assert !lib_dom_contains_str(s1.sections[0].json, "auth-code-123")
+        assert !lib_dom_contains_str(s1.sections[0].json, "accessToken")
+
+        // 5. mcp.logout clears auth back to "none"
+        let out_res = domain_library_dispatch(
+            db, mut rt, "mcp", "logout",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 1007i64,
+        )
+        let .Some(.Ok { result_json: out_json, .. }) = out_res else { assert false; return }
+        assert out_json == "{}"
+        let snap2 = domain_library_project_state(db, rt, "mcp", false, 1008i64)
+        let .Some(s2) = snap2 else { assert false; return }
+        assert lib_dom_contains_str(s2.sections[0].json, "\"auth\":\"none\"")
+
+        // 6. mcp.login followed by mcp.remove MUST clean up `mcp_oauth_pending` row (and never write legacy `setting`)
+        let login2 = domain_library_dispatch(
+            db, mut rt, "mcp", "login",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 1009i64,
+        )
+        assert login2 is .Some(.Ok { .. })
+        assert host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.None)
+        let rm_res = domain_library_dispatch(
+            db, mut rt, "mcp", "remove",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 1010i64,
+        )
+        assert rm_res is .Some(.Ok { .. })
+        assert !host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.None)
+    }
+}
+
+test "domain_library_p1: skills URL/injection guards, probe, install, checkUpdate, applyUpdate, checkUpdates, updateAll, market" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-lib-p1-sk")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data_dir)?
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. Reject remote helpers (`ext::`, `fd::`), leading `-` option injection, and passwords!
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ext::sh -c id\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"fd::17/foo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"--upload-pack=evil\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"https://user:secret@example.com/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ssh://-oProxyCommand=id@github.com/acme/demo.git\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"git://secret_tok@github.com/acme/demo.git\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"user;id@github.com:acme/demo.git\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        // Multi-`@` authority/SCP smuggling, leading-`-` SSH hosts, and hyphenated remote helpers MUST be rejected!
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"remote-ext::sh -c id\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"https://a@user:secret@github.com/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"https://x@ghp_secret_tok@github.com/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ssh://ok@-oProxyCommand=id@github.com/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ok@user:secret@github.com:org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ok@user;id@github.com:org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ssh://-oProxyCommand=id/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"git@-oProxyCommand=id:org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+
+        // Verify http(s) username/token stripping in `lib_dom_skill_parse_git_address`
+        let parsed = lib_dom_skill_parse_git_address("https://ghp_secret_tok@github.com/acme/skills/tree/main/my-skill", .None, .None)
+        let .Ok(pa) = parsed else { assert false; return }
+        assert pa.url == "https://github.com/acme/skills"
+        assert pa.ref_name == .Some("main")
+        assert pa.sub_path == .Some("my-skill")
+
+        // 2. Local folder probe + install (rejecting path escape keys & PM 086 symlinked folders!)
+        let outside_skill = std.path.join(tmp.path(), "outside-secret-skill")
+        std.sys.Fs.make_dir_all(outside_skill)?
+        let out_md = std.bytes.Bytes.with_capacity(64)
+        out_md.push_str("---\nname: secret-escape\ndescription: Outside\n---\n# Secret\n")
+        std.sys.Fs.write_atomic(std.path.join(outside_skill, "SKILL.md"), out_md.view_of())?
+
+        let local_pack = std.path.join(tmp.path(), "local-pack")
+        let s1_dir = std.path.join(local_pack, "alpha-skill")
+        std.sys.Fs.make_dir_all(s1_dir)?
+        let md1 = std.bytes.Bytes.with_capacity(64)
+        md1.push_str("---\nname: alpha-skill\ndescription: Local alpha\n---\n# Alpha\n")
+        std.sys.Fs.write_atomic(std.path.join(s1_dir, "SKILL.md"), md1.view_of())?
+        // Place a symlinked folder pointing outside `local_pack` — PM 086 requires probe to skip it
+        // and install to reject it!
+        std.r#test.make_dir_link(std.path.join(local_pack, "link-escape"), outside_skill)?
+
+        let pr_local = domain_library_dispatch(
+            db, mut rt, "skills", "probe",
+            "{\"where\":${std.json.encode<str>(local_pack)}}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: prl_json, .. }) = pr_local else { assert false; return }
+        let prl_val = std.json.Value.parse(prl_json)?
+        assert prl_val.get("candidates")?.len() == 1
+        assert (prl_val.get("candidates")?.at(0)?.get("key")?.as_str() ?? "") == "alpha-skill"
+
+        // PM 086: skills.install MUST refuse symlinked candidate folder!
+        let sym_inst = domain_library_dispatch(
+            db, mut rt, "skills", "install",
+            "{\"from\":{\"kind\":\"folder\",\"path\":${std.json.encode<str>(local_pack)}},\"keys\":[\"link-escape\"]}",
+            caller, 1002i64,
+        )
+        let .Some(.Ok { result_json: sym_json, .. }) = sym_inst else { assert false; return }
+        assert std.json.Value.parse(sym_json)?.get("skills")?.len() == 0
+        assert std.json.Value.parse(sym_json)?.get("failed")?.len() == 1
+
+        // Reject traversal key in skills.install
+        let bad_key = domain_library_dispatch(
+            db, mut rt, "skills", "install",
+            "{\"from\":{\"kind\":\"folder\",\"path\":${std.json.encode<str>(local_pack)}},\"keys\":[\"../escape\"]}",
+            caller, 1002i64,
+        )
+        assert bad_key is .Some(.Err { problem_code: .Some("badPath"), .. })
+
+        // Valid folder install
+        let inst_local = domain_library_dispatch(
+            db, mut rt, "skills", "install",
+            "{\"from\":{\"kind\":\"folder\",\"path\":${std.json.encode<str>(local_pack)}},\"keys\":[\"alpha-skill\"]}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: instl_json, .. }) = inst_local else { assert false; return }
+        let instl_val = std.json.Value.parse(instl_json)?
+        assert instl_val.get("skills")?.len() == 1
+        assert instl_val.get("failed")?.len() == 0
+
+        // 3. Real local bare git repo: probe -> install -> upstream commit -> checkUpdate -> edited guard -> applyUpdate -> checkUpdates -> updateAll
+        let bare = std.path.join(tmp.path(), "skills-remote.git")
+        let seed = std.path.join(tmp.path(), "skills-seed")
+        std.sys.Fs.make_dir_all(bare)?
+        std.sys.Fs.make_dir_all(seed)?
+        lib_p1_test_git(bare, ["init", "--bare", "--initial-branch=main"])
+        lib_p1_test_git(seed, ["clone", bare.clone(), "."])
+        lib_p1_test_git(seed, ["checkout", "-B", "main"])
+        let gskill = std.path.join(seed, "beta-skill")
+        std.sys.Fs.make_dir_all(gskill)?
+        let gmd1 = std.bytes.Bytes.with_capacity(96)
+        gmd1.push_str("---\nname: beta-skill\ndescription: Version 1\n---\n# Beta v1\n")
+        std.sys.Fs.write_atomic(std.path.join(gskill, "SKILL.md"), gmd1.view_of())?
+        lib_p1_test_git(seed, ["add", "."])
+        lib_p1_test_git(seed, ["commit", "-m", "v1"])
+        lib_p1_test_git(seed, ["push", "-u", "origin", "main"])
+
+        let git_url = "file://$bare"
+        let pr_git = domain_library_dispatch(
+            db, mut rt, "skills", "probe",
+            "{\"where\":${std.json.encode<str>(git_url)}}",
+            caller, 2000i64,
+        )
+        let .Some(.Ok { result_json: prg_json, .. }) = pr_git else { assert false; return }
+        let prg_val = std.json.Value.parse(prg_json)?
+        assert (prg_val.get("from")?.get("kind")?.as_str() ?? "") == "git"
+        assert (prg_val.get("candidates")?.at(0)?.get("key")?.as_str() ?? "") == "beta-skill"
+
+        let inst_git = domain_library_dispatch(
+            db, mut rt, "skills", "install",
+            "{\"from\":{\"kind\":\"git\",\"url\":${std.json.encode<str>(git_url)},\"ref\":\"main\"},\"keys\":[\"beta-skill\"]}",
+            caller, 2001i64,
+        )
+        let .Some(.Ok { result_json: instg_json, .. }) = inst_git else { assert false; return }
+        let beta_id = std.json.Value.parse(instg_json)?.get("skills")?.at(0)?.get("id")?.as_str() ?? ""
+        assert !beta_id.is_empty()
+
+        // checkUpdate when current
+        let cu1 = domain_library_dispatch(db, mut rt, "skills", "checkUpdate", "{\"id\":${std.json.encode<str>(beta_id)}}", caller, 2002i64)
+        let .Some(.Ok { result_json: cu1_json, .. }) = cu1 else { assert false; return }
+        assert (std.json.Value.parse(cu1_json)?.get("skill")?.get("update")?.get("state")?.as_str() ?? "") == "current"
+
+        // Push v2 upstream
+        let gmd2 = std.bytes.Bytes.with_capacity(96)
+        gmd2.push_str("---\nname: beta-skill\ndescription: Version 2\n---\n# Beta v2\n")
+        std.sys.Fs.write_atomic(std.path.join(gskill, "SKILL.md"), gmd2.view_of())?
+        lib_p1_test_git(seed, ["add", "."])
+        lib_p1_test_git(seed, ["commit", "-m", "v2"])
+        lib_p1_test_git(seed, ["push", "origin", "main"])
+
+        // checkUpdates sees available update
+        let cus = domain_library_dispatch(db, mut rt, "skills", "checkUpdates", "{}", caller, 2003i64)
+        let .Some(.Ok { result_json: cus_json, .. }) = cus else { assert false; return }
+        assert lib_dom_contains_str(cus_json, "\"state\":\"available\"")
+
+        // Edit locally -> applyUpdate without replaceEdited MUST refuse with "edited"
+        let _ = domain_library_dispatch(
+            db, mut rt, "skills", "save",
+            "{\"id\":${std.json.encode<str>(beta_id)},\"text\":\"---\\nname: beta-skill\\ndescription: Local edit\\n---\\n# Local\\n\"}",
+            caller, 2004i64,
+        )
+        let au_refused = domain_library_dispatch(
+            db, mut rt, "skills", "applyUpdate",
+            "{\"id\":${std.json.encode<str>(beta_id)}}",
+            caller, 2005i64,
+        )
+        assert au_refused is .Some(.Err { problem_code: .Some("edited"), .. })
+
+        // updateAll with replaceEdited: true applies v2 cleanly!
+        let ua_res = domain_library_dispatch(
+            db, mut rt, "skills", "updateAll",
+            "{\"replaceEdited\":true}",
+            caller, 2006i64,
+        )
+        let .Some(.Ok { result_json: ua_json, .. }) = ua_res else { assert false; return }
+        assert std.json.Value.parse(ua_json)?.get("failed")?.len() == 0
+        assert lib_dom_contains_str(ua_json, "\"description\":\"Version 2\"")
+
+        // 4. skills.market works (blank & query)
+        let sm_all = domain_library_dispatch(db, mut rt, "skills", "market", "{}", caller, 2007i64)
+        let .Some(.Ok { result_json: small_json, .. }) = sm_all else { assert false; return }
+        assert std.json.Value.parse(small_json)?.get("skills")?.len() == 12
+        let sm_q = domain_library_dispatch(db, mut rt, "skills", "market", "{\"query\":\"pdf\"}", caller, 2008i64)
+        let .Some(.Ok { result_json: smq_json, .. }) = sm_q else { assert false; return }
+        assert (std.json.Value.parse(smq_json)?.get("skills")?.at(0)?.get("name")?.as_str() ?? "") == "pdf"
+    }
+}
+
+
+
+test "domain_upgrade_ops exports exact 4 canonical P1 upgrade ops" {
+    let ops = domain_upgrade_ops()
+    assert ops.len() == 4u64
+    assert ops[0].name == "upgrade.status"
+    assert ops[1].name == "upgrade.check"
+    assert ops[2].name == "upgrade.start"
+    assert ops[3].name == "upgrade.cancel"
+}
+
+test "domain_upgrade: status, check, start, cancel, lost detection, HTTP routes, and supervisor env strip" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-upg")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data_dir)?
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. No upgrade-status.json yet -> status: null, HTTP /upgrade/status -> 204
+        let s0 = domain_upgrade_dispatch(db, mut rt, "upgrade", "status", "{}", caller, 1000i64)
+        let .Some(.Ok { result_json: s0_json, .. }) = s0 else { assert false; return }
+        assert s0_json == "{\"status\":null}"
+        let h0 = domain_upgrade_http_handle(UpgradeHttpRequest {
+            method: "GET",
+            pathname: "/upgrade/status",
+            data_dir: data_dir.clone(),
+            checkout_dir: data_dir.clone(),
+            running_commit: .None,
+            now_ms: 1000i64,
+        })
+        let .Some(hr0) = h0 else { assert false; return }
+        assert hr0.status == 204u16
+        assert hr0.cache_control == "no-store"
+
+        // 2. Non-git directory -> upgrade.check reports blocked = "no-git"
+        let chk_nogit = domain_upgrade_dispatch(db, mut rt, "upgrade", "check", "{}", caller, 1000i64)
+        let .Some(.Ok { result_json: nogit_json, .. }) = chk_nogit else { assert false; return }
+        let ng_val = std.json.Value.parse(nogit_json)?
+        assert (ng_val.get("blocked")?.as_str() ?? "") == "no-git"
+        assert !(ng_val.get("available")?.as_bool() ?? true)
+
+        // 3. Create isolated bare upstream + local checkout with 1 commit behind!
+        let bare_dir = std.path.join(tmp.path(), "upstream.git")
+        let work_dir = std.path.join(tmp.path(), "checkout")
+        let pusher_dir = std.path.join(tmp.path(), "pusher")
+        std.sys.Fs.make_dir_all(bare_dir)?
+        std.sys.Fs.make_dir_all(work_dir)?
+        upg_test_run_git(bare_dir, ["init", "--bare", "--initial-branch=main"])
+        upg_test_run_git(work_dir, ["clone", bare_dir.clone(), "."])
+        upg_test_run_git(work_dir, ["checkout", "-B", "main"])
+        let f1 = std.bytes.Bytes.with_capacity(8)
+        f1.push_str("v1\n")
+        std.sys.Fs.write_atomic(std.path.join(work_dir, "README.md"), f1.view_of())?
+        upg_test_run_git(work_dir, ["add", "README.md"])
+        upg_test_run_git(work_dir, ["commit", "-m", "initial v1"])
+        upg_test_run_git(work_dir, ["push", "-u", "origin", "main"])
+
+        let .Some(v1_sha) = domain_upgrade_checkout_head(work_dir) else { assert false; return }
+        assert v1_sha.len() == 40u64
+
+        // Advance upstream via separate clone so `work_dir` is 1 commit behind!
+        std.sys.Fs.make_dir_all(pusher_dir)?
+        upg_test_run_git(pusher_dir, ["clone", bare_dir, "."])
+        let f2 = std.bytes.Bytes.with_capacity(8)
+        f2.push_str("v2\n")
+        std.sys.Fs.write_atomic(std.path.join(pusher_dir, "README.md"), f2.view_of())?
+        upg_test_run_git(pusher_dir, ["add", "README.md"])
+        upg_test_run_git(pusher_dir, ["commit", "-m", "release v2"])
+        upg_test_run_git(pusher_dir, ["push", "origin", "main"])
+        let .Some(v2_sha) = domain_upgrade_checkout_head(pusher_dir) else { assert false; return }
+        assert v2_sha != v1_sha
+
+        // Configure checkout WITHOUT supervisor -> blocked: "no-supervisor"
+        domain_upgrade_configure_checkout(db, UpgradeCheckoutConfig {
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            web_dir: .None,
+            dev_mode: false,
+            supervised: false,
+        }, 1000i64)?
+        let chk_nosup = domain_upgrade_dispatch(db, mut rt, "upgrade", "check", "{}", caller, 2000i64)
+        let .Some(.Ok { result_json: nosup_json, .. }) = chk_nosup else { assert false; return }
+        let ns_val = std.json.Value.parse(nosup_json)?
+        assert (ns_val.get("blocked")?.as_str() ?? "") == "no-supervisor"
+        assert (ns_val.get("available")?.as_bool() ?? false)
+        assert (ns_val.get("behind")?.as_i64() ?? 0i64) == 1i64
+        assert (ns_val.get("target")?.as_str() ?? "") == v2_sha
+        assert ns_val.get("commits")?.len() == 1
+
+        // Configure checkout WITH supervisor -> unblocked and ready to upgrade!
+        domain_upgrade_configure_checkout(db, UpgradeCheckoutConfig {
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            web_dir: .None,
+            dev_mode: false,
+            supervised: true,
+        }, 2000i64)?
+        let chk_ok = domain_upgrade_dispatch(db, mut rt, "upgrade", "check", "{}", caller, 2001i64)
+        let .Some(.Ok { result_json: ok_json, .. }) = chk_ok else { assert false; return }
+        let ok_val = std.json.Value.parse(ok_json)?
+        assert ok_val.get("blocked")?.is_null()
+        assert (ok_val.get("supervised")?.as_bool() ?? false)
+        assert (ok_val.get("releasePin")?.as_bool() ?? false)
+
+        // Wrong release pin must be refused!
+        let bad_pin = domain_upgrade_dispatch(
+            db, mut rt, "upgrade", "start",
+            "{\"release\":\"0000000000000000000000000000000000000000\"}",
+            caller, 2002i64,
+        )
+        assert bad_pin is .Some(.Err { problem_code: .Some("upgrade_blocked"), .. })
+
+        // Start with exact upstream release pin -> succeeds & writes upgrade-status.json!
+        let start_res = domain_upgrade_dispatch(
+            db, mut rt, "upgrade", "start",
+            "{\"release\":${std.json.encode<str>(v2_sha)}}",
+            caller, 2003i64,
+        )
+        let .Some(.Ok { result_json: start_json, .. }) = start_res else { assert false; return }
+        let upg_id = std.json.Value.parse(start_json)?.get("id")?.as_str() ?? ""
+        assert !upg_id.is_empty()
+
+        // Duplicate start while running must be refused with upgrade_running!
+        let dup_start = domain_upgrade_dispatch(db, mut rt, "upgrade", "start", "{}", caller, 2004i64)
+        assert dup_start is .Some(.Err { problem_code: .Some("upgrade_running"), .. })
+
+        // Status & HTTP /upgrade/status return running status WITHOUT internal owner/pid fields!
+        let s1 = domain_upgrade_dispatch(db, mut rt, "upgrade", "status", "{}", caller, 2005i64)
+        let .Some(.Ok { result_json: s1_json, .. }) = s1 else { assert false; return }
+        let s1_val = std.json.Value.parse(s1_json)?.get("status")?
+        assert (s1_val.get("id")?.as_str() ?? "") == upg_id
+        assert (s1_val.get("state")?.as_str() ?? "") == "running"
+        assert !s1_json.contains("\"owner\"")
+        assert !s1_json.contains("\"pid\"")
+
+        let h1 = domain_upgrade_http_handle(UpgradeHttpRequest {
+            method: "GET",
+            pathname: "/upgrade/status",
+            data_dir: data_dir.clone(),
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            now_ms: 2005i64,
+        })
+        let .Some(hr1) = h1 else { assert false; return }
+        assert hr1.status == 200u16
+        assert hr1.body.contains(upg_id)
+
+        // Cancel succeeds while host-owned before hand-off!
+        let c1 = domain_upgrade_dispatch(db, mut rt, "upgrade", "cancel", "{}", caller, 2006i64)
+        let .Some(.Ok { result_json: c1_json, .. }) = c1 else { assert false; return }
+        assert c1_json == "{\"cancelled\":true}"
+
+        // Second cancel returns false!
+        let c2 = domain_upgrade_dispatch(db, mut rt, "upgrade", "cancel", "{}", caller, 2007i64)
+        let .Some(.Ok { result_json: c2_json, .. }) = c2 else { assert false; return }
+        assert c2_json == "{\"cancelled\":false}"
+
+        // Supervisor-owned running status CANNOT be cancelled!
+        let sup_st = UpgStoredStatus {
+            id: "sup-1",
+            state: "running",
+            phase: "restarting",
+            failed_phase: .None,
+            from_sha: v1_sha.clone(),
+            to_sha: .Some(v2_sha.clone()),
+            started_at: 3000i64,
+            finished_at: .None,
+            busy: .None,
+            error: .None,
+            log: ["restarting host"],
+            owner: "supervisor",
+            pid: std.sys.Process.pid().to_i64(),
+        }
+        assert upg_write_status_file(data_dir, sup_st) is .Ok(())
+        let c_sup = domain_upgrade_dispatch(db, mut rt, "upgrade", "cancel", "{}", caller, 3001i64)
+        let .Some(.Ok { result_json: csup_json, .. }) = c_sup else { assert false; return }
+        assert csup_json == "{\"cancelled\":false}"
+
+        // Dead PID running status reports state = "lost"!
+        let lost_st = UpgStoredStatus {
+            id: "lost-1",
+            state: "running",
+            phase: "building",
+            failed_phase: .None,
+            from_sha: v1_sha.clone(),
+            to_sha: .Some(v2_sha.clone()),
+            started_at: 1000i64,
+            finished_at: .None,
+            busy: .None,
+            error: .None,
+            log: [],
+            owner: "host",
+            pid: 0i64,
+        }
+        assert upg_write_status_file(data_dir, lost_st) is .Ok(())
+        let s_lost = domain_upgrade_dispatch(db, mut rt, "upgrade", "status", "{}", caller, 50_000i64)
+        let .Some(.Ok { result_json: lost_json, .. }) = s_lost else { assert false; return }
+        assert (std.json.Value.parse(lost_json)?.get("status")?.get("state")?.as_str() ?? "") == "lost"
+
+        // HTTP /upgrade/verification succeeds ONLY when state=="done", phase=="verifying", clean checkout == running_commit!
+        let done_st = UpgStoredStatus {
+            id: "ver-1",
+            state: "done",
+            phase: "verifying",
+            failed_phase: .None,
+            from_sha: v2_sha.clone(),
+            to_sha: .Some(v1_sha.clone()),
+            started_at: 4000i64,
+            finished_at: .Some(4500i64),
+            busy: .None,
+            error: .None,
+            log: ["verified"],
+            owner: "supervisor",
+            pid: std.sys.Process.pid().to_i64(),
+        }
+        assert upg_write_status_file(data_dir, done_st) is .Ok(())
+        let hv = domain_upgrade_http_handle(UpgradeHttpRequest {
+            method: "GET",
+            pathname: "/upgrade/verification",
+            data_dir: data_dir.clone(),
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            now_ms: 4600i64,
+        })
+        let .Some(hrv) = hv else { assert false; return }
+        assert hrv.status == 200u16
+        assert hrv.body.contains("\"id\":\"ver-1\"")
+        assert hrv.body.contains(v1_sha)
+
+        // Dirty checkout MUST fail /upgrade/verification -> 204!
+        let dirty_b = std.bytes.Bytes.with_capacity(8)
+        dirty_b.push_str("dirty\n")
+        std.sys.Fs.write_atomic(std.path.join(work_dir, "untracked.txt"), dirty_b.view_of())?
+        let hv_dirty = domain_upgrade_http_handle(UpgradeHttpRequest {
+            method: "GET",
+            pathname: "/upgrade/verification",
+            data_dir: data_dir.clone(),
+            checkout_dir: work_dir.clone(),
+            running_commit: .Some(v1_sha.clone()),
+            now_ms: 4601i64,
+        })
+        let .Some(hrv_d) = hv_dirty else { assert false; return }
+        assert hrv_d.status == 204u16
+
+        // Canonical `upgrade.status` op returns current status (no unlisted `"upgrade"` wire target).
+        assert domain_upgrade_dispatch(db, mut rt, "upgrade", "status", "{}", caller, 4600i64) is .Some(.Ok { .. })
+
+        // Early supervisor capture & child env stripping works cleanly.
+        let sup_none = domain_upgrade_capture_supervisor_env()
+        assert sup_none.is_none()
+        let stripped = domain_upgrade_strip_supervisor_env([
+            "PATH=/usr/bin",
+            "YUKI_SUPERVISOR=http://127.0.0.1:9999",
+            "YUKI_SUPERVISOR_TOKEN=secret-tok",
+            "HOME=/tmp/test",
+        ])
+        assert stripped.len() == 2u64
+        assert stripped[0] == "PATH=/usr/bin"
+        assert stripped[1] == "HOME=/tmp/test"
+    }
+}
+
+
+test "host restart settles only local task runs including legacy nullable machine bindings" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-restart")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path().clone()), "linux", 1i64)?
+        let _ = host_db_create_task(db, "local", "Local", "", .None, .None, 1i64)?
+        let _ = host_db_create_task(db, "remote", "Remote", "", .None, .None, 1i64)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('box', 'ssh', 'Box', 1);
+             UPDATE task SET machine_id = 'box' WHERE id = 'remote';
+             INSERT INTO task_run (id, task_id, machine_id, status, created_at) VALUES
+               ('a', 'local', NULL, 'running', 1), ('b', 'local', 'box', 'starting', 1),
+               ('c', 'remote', NULL, 'running', 1), ('d', 'remote', 'primary', 'starting', 1);",
+        )?
+        host_db_sweep_orphaned_runs(db, "host_restarted", 2i64)?
+        assert db.query_i64("SELECT count(*) FROM task_run WHERE id IN ('a','d') AND status = 'interrupted';")? == 2
+        assert db.query_i64("SELECT count(*) FROM task_run WHERE id IN ('b','c') AND finished_at IS NULL AND error IS NULL;")? == 2
+    }
+}

@@ -1,0 +1,645 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 13-09 Unit & Integration Tests (`native/server/workspace_w13_tests.blood`)
+//
+// Covers all W13-09 requirements using isolated TempDir git repos & SQLite DBs
+// (ZERO touches to `~/.yuki`):
+// 1. Multi-repo `task_checkout_prepare` (`positions 0..N-1`), UUID primary
+//    machine resolution, `dev:ino` identity verification, per-repo upstream base
+//    ref resolution, and branch collision resolution.
+// 2. Partial preparation resume: repo 0 succeeds, repo 1 fails -> repo 0's
+//    confirmed checkout & user files are preserved; retry resumes cleanly
+//    without duplicating or corrupting repo 0.
+// 3. Remote machine workspace descriptors (`RemoteSsh` verified vs
+//    `TemporarilyOffline` vs `IdentityMismatch` — ZERO local fallback).
+// 4. No simulated LayerFS unmounts from cached slot metadata.
+// 5. PM 131 / PM 039 / PM 143 / PM 147 pre-delete live safety re-checks:
+//    live session/dispatch/PTY occupancy, newly created untracked & hidden
+//    files, and late ignored files (`keepIgnoredFiles` race).
+// 6. D-05 fix in `domain_places.blood`: upgraded Node DB with UUID primary
+//    machine (`kind = 'primary'`) succeeds across `places.*` and `places`
+//    state projection while refusing offline SSH & unknown machines.
+// ============================================================================
+
+priv fn w1309_git(cwd: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let r = ws_git_run(cwd, args, 15_000)?
+    if !r.ok {
+        fail ServerError.Process { detail: "w1309 git ${args[0]} failed: ${r.stderr_retained}" }
+    }
+    r.stdout.into_str_lossy().trim().clone()
+}
+
+priv fn w1309_init_repo(dir: str, marker_file: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => fail io_err("w1309.mkdir", err),
+    }
+    let _ = w1309_git(dir, ["init", "-q", "-b", "main"])?
+    let _ = w1309_git(dir, ["config", "user.name", "W13 Test"])?
+    let _ = w1309_git(dir, ["config", "user.email", "w13@example.com"])?
+    try {
+        std.sys.Fs.write(std.path.join(dir, ".gitignore"), std.bytes.of_str(".env\n.env.*\n"))?
+        std.sys.Fs.write(std.path.join(dir, marker_file), std.bytes.of_str("init $marker_file\n"))?
+    } catch {
+        err => fail io_err("w1309.write", err),
+    }
+    let _ = w1309_git(dir, ["add", "."])?
+    let _ = w1309_git(dir, ["commit", "-qm", "initial $marker_file"])?
+    w1309_git(dir, ["rev-parse", "HEAD"])?
+}
+
+test "W13-09 multi-repo task_checkout_prepare (positions 0..2), UUID primary machine, dev:ino identity, branch collision, and per-repo upstream base" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1309-multi")?
+        defer tmp.close_quiet()
+
+        let r0 = std.path.join(tmp.path(), "repo-api")
+        let r1 = std.path.join(tmp.path(), "repo-web")
+        let r2 = std.path.join(tmp.path(), "repo-cli")
+        let wt_root = std.path.join(tmp.path(), "worktrees")
+        let h0 = w1309_init_repo(r0, "api.txt")?
+        let h1 = w1309_init_repo(r1, "web.txt")?
+        let h2 = w1309_init_repo(r2, "cli.txt")?
+
+        // Create tag collision on repo0 (`yuki/multi-feat`) so repo0 must resolve to `-2`.
+        let _ = w1309_git(r0, ["tag", "yuki/multi-feat"])?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        // Seed Node-style UUID primary machine (`kind = 'primary'`, NO literal `'primary'` row).
+        db.exec(
+            "INSERT INTO machine(id,kind,name,status,created_at) VALUES('mach-uuid-primary','primary','Workstation','online',100);
+             INSERT INTO project(id,machine_id,name,created_at,updated_at) VALUES('proj-m','mach-uuid-primary','MultiRepo','100','100');
+             INSERT INTO directory(id,machine_id,path,git,git_default_branch,created_at,updated_at) VALUES
+               ('dir-api','mach-uuid-primary','$r0',1,'main',100,100),
+               ('dir-web','mach-uuid-primary','$r1',1,'main',100,100),
+               ('dir-cli','mach-uuid-primary','$r2',1,'main',100,100);
+             INSERT INTO project_directory(project_id,directory_id,position) VALUES
+               ('proj-m','dir-api',0),('proj-m','dir-web',1),('proj-m','dir-cli',2);
+             INSERT INTO task(number,id,title,status,project_id,machine_id,workspace_mode,branch_slug,created_at,updated_at) VALUES
+               (1,'t-multi','Multi Repo Feature','in_progress','proj-m','mach-uuid-primary','worktree','multi-feat',100,100),
+               (2,'t-other','Other Task','in_progress','proj-m','mach-uuid-primary','worktree','other',100,100),
+               (3,'t-child','Child Stacked Task','in_progress','proj-m','mach-uuid-primary','worktree','stacked',100,100);
+             INSERT INTO task_workspace(task_id,directory_id,position,allocated_branch) VALUES
+               ('t-multi','dir-api',0,NULL),
+               ('t-multi','dir-web',1,NULL),
+               ('t-multi','dir-cli',2,NULL),
+               ('t-other','dir-web',0,'yuki/multi-feat'),
+               ('t-child','dir-api',0,NULL),
+               ('t-child','dir-web',1,NULL);
+             UPDATE task SET base_task_number = 1 WHERE id = 't-child';",
+        )?
+
+        let batch = task_checkout_prepare(db, "t-multi", wt_root)?
+        assert batch.entries.len() == 3u64
+        assert batch.entries[0].position == 0 && batch.entries[0].directory_id == "dir-api"
+        assert batch.entries[1].position == 1 && batch.entries[1].directory_id == "dir-web"
+        assert batch.entries[2].position == 2 && batch.entries[2].directory_id == "dir-cli"
+        assert !batch.entries[0].resumed && !batch.entries[1].resumed && !batch.entries[2].resumed
+
+        // repo0 collided with git tag `yuki/multi-feat` -> `-2`;
+        // repo1 collided with DB-reserved `t-other`'s `yuki/multi-feat` -> `-2`;
+        // repo2 had no collision -> `yuki/multi-feat`.
+        assert batch.entries[0].branch == "yuki/multi-feat-2"
+        assert batch.entries[1].branch == "yuki/multi-feat-2"
+        assert batch.entries[2].branch == "yuki/multi-feat"
+        assert batch.entries[0].base_commit == h0
+        assert batch.entries[1].base_commit == h1
+        assert batch.entries[2].base_commit == h2
+
+        // Verify distinct dev:ino identities vs source repos and task.worktree_path == position 0.
+        let p0 = match batch.entries[0].location {
+            .LocalWorktree { path, dir_identity } => {
+                assert !dir_identity.is_empty()
+                assert ws_directory_identity(r0) != .Some(dir_identity.clone())
+                path.clone()
+            },
+            _ => { assert false; return },
+        }
+        let p1 = match batch.entries[1].location {
+            .LocalWorktree { path, dir_identity } => {
+                assert !dir_identity.is_empty()
+                assert ws_directory_identity(r1) != .Some(dir_identity.clone())
+                path.clone()
+            },
+            _ => { assert false; return },
+        }
+        let p2 = match batch.entries[2].location {
+            .LocalWorktree { path, dir_identity } => {
+                assert !dir_identity.is_empty()
+                assert ws_directory_identity(r2) != .Some(dir_identity.clone())
+                path.clone()
+            },
+            _ => { assert false; return },
+        }
+        assert batch.primary_path == p0 && p0 != p1 && p1 != p2 && p0 != p2
+        assert w1309_git(p0, ["branch", "--show-current"])? == "yuki/multi-feat-2"
+        assert w1309_git(p1, ["branch", "--show-current"])? == "yuki/multi-feat-2"
+        assert w1309_git(p2, ["branch", "--show-current"])? == "yuki/multi-feat"
+
+        // Re-running task_checkout_prepare resumes all 3 repos cleanly with `resumed == true`.
+        let again = task_checkout_prepare(db, "t-multi", wt_root)?
+        assert again.entries.len() == 3u64
+        assert again.entries[0].resumed && again.entries[1].resumed && again.entries[2].resumed
+        assert again.primary_path == p0
+
+        // Commit distinct changes on t-multi's repo0 & repo1, then verify stacked child resolves
+        // each repo's upstream branch independently (`mine.directory_id = ?2`).
+        std.sys.Fs.write(std.path.join(p0, "api.txt"), std.bytes.of_str("from-parent-api\n"))?
+        let _ = w1309_git(p0, ["add", "."])?
+        let _ = w1309_git(p0, ["commit", "-qm", "parent api"])?
+        let p0_tip = w1309_git(p0, ["rev-parse", "HEAD"])?
+
+        std.sys.Fs.write(std.path.join(p1, "web.txt"), std.bytes.of_str("from-parent-web\n"))?
+        let _ = w1309_git(p1, ["add", "."])?
+        let _ = w1309_git(p1, ["commit", "-qm", "parent web"])?
+        let p1_tip = w1309_git(p1, ["rev-parse", "HEAD"])?
+
+        let child = task_checkout_prepare(db, "t-child", wt_root)?
+        assert child.entries.len() == 2u64
+        assert child.entries[0].base_ref == "yuki/multi-feat-2" && child.entries[0].base_commit == p0_tip
+        assert child.entries[1].base_ref == "yuki/multi-feat-2" && child.entries[1].base_commit == p1_tip
+    }
+}
+
+test "W13-09 partial preparation resume preserves repo 0 checkout & user files when repo 1 fails and resumes cleanly on retry" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1309-resume")?
+        defer tmp.close_quiet()
+
+        let r0 = std.path.join(tmp.path(), "repo-0")
+        let r1 = std.path.join(tmp.path(), "repo-1")
+        let wt_root = std.path.join(tmp.path(), "trees")
+        let _ = w1309_init_repo(r0, "r0.txt")?
+        let _ = w1309_init_repo(r1, "r1.txt")?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        // repo 0 has valid default_branch 'main'; repo 1 has missing default_branch 'missing-ref'.
+        db.exec(
+            "INSERT INTO machine(id,kind,name,status,created_at) VALUES('primary','primary','Local','online',1);
+             INSERT INTO project(id,machine_id,name,created_at,updated_at) VALUES('p','primary','ResumeDemo',1,1);
+             INSERT INTO directory(id,machine_id,path,git,git_default_branch,created_at,updated_at) VALUES
+               ('d0','primary','$r0',1,'main',1,1),
+               ('d1','primary','$r1',1,'missing-ref',1,1);
+             INSERT INTO project_directory(project_id,directory_id,position,default_branch) VALUES
+               ('p','d0',0,'main'),('p','d1',1,'missing-ref');
+             INSERT INTO task(number,id,title,status,project_id,workspace_mode,branch_slug,created_at,updated_at)
+               VALUES (7,'t-res','Partial Prep','in_progress','p','worktree','partial-prep',1,1);
+             INSERT INTO task_workspace(task_id,directory_id,position) VALUES
+               ('t-res','d0',0),('t-res','d1',1);",
+        )?
+
+        // Attempt 1: repo 0 succeeds & commits; repo 1 fails on missing base ref.
+        let first_attempt = try task_checkout_prepare(db, "t-res", wt_root)
+        assert first_attempt is .Err(_)
+
+        // Repo 0 MUST be durably confirmed in DB and on disk; repo 1 MUST stay NULL with zero leaked dir.
+        let r0_saved_path = {
+            let s = db.prepare("SELECT path FROM task_workspace WHERE task_id='t-res' AND directory_id='d0';")?
+            defer s.finalize_quiet()
+            assert s.step()? is .Row
+            s.column_text_opt(0)? ?? ""
+        }
+        assert !r0_saved_path.is_empty() && std.sys.Fs.exists(r0_saved_path)?
+        let r0_id_before = ws_directory_identity(r0_saved_path)
+        assert r0_id_before.is_some()
+        assert db.query_i64("SELECT count(*) FROM task_workspace WHERE task_id='t-res' AND directory_id='d1' AND path IS NULL;")? == 1
+
+        // Plant a user file inside confirmed repo 0 to verify retry never wipes or duplicates repo 0.
+        let sentinel = std.path.join(r0_saved_path, "confirmed-repo0-work.txt")
+        std.sys.Fs.write(sentinel, std.bytes.of_str("preserve-me\n"))?
+
+        // Fix repo 1's default branch, then retry.
+        db.exec("UPDATE directory SET git_default_branch='main' WHERE id='d1'; UPDATE project_directory SET default_branch='main' WHERE directory_id='d1';")?
+        let retry = task_checkout_prepare(db, "t-res", wt_root)?
+        assert retry.entries.len() == 2u64
+        assert retry.entries[0].resumed
+        assert !retry.entries[1].resumed
+        assert retry.entries[0].branch == "yuki/partial-prep"
+        assert retry.entries[1].branch == "yuki/partial-prep"
+
+        // Repo 0 kept exact same path, exact same dev:ino, sentinel file intact, and ZERO duplicate worktrees!
+        match retry.entries[0].location {
+            .LocalWorktree { path, dir_identity } => {
+                assert path == r0_saved_path
+                assert r0_id_before == .Some(dir_identity.clone())
+            },
+            _ => assert false,
+        }
+        assert std.sys.Fs.exists(sentinel)?
+        assert ws_discover_worktrees(r0, 15_000)?.len() == 2u64
+        assert ws_discover_worktrees(r1, 15_000)?.len() == 2u64
+    }
+}
+
+test "W13-09 remote machine workspace descriptors validate SSH identity and never fall back on offline or identity_mismatch" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1309-remote")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        db.exec(
+            "INSERT INTO machine(id,kind,name,status,fingerprint,home,created_at) VALUES
+               ('primary','primary','Local','online',NULL,'/home/local',1),
+               ('m-ok','ssh','Devbox OK','online','SHA256:devbox-ok','/home/devbox',1),
+               ('m-off','ssh','Devbox Offline','offline','SHA256:devbox-off','/home/devbox',1);
+             INSERT INTO ssh_host(id,machine_id,host,source,last_test_ok,created_at,updated_at) VALUES
+               ('sh-ok','m-ok','devbox.internal','manual',1,1,1),
+               ('sh-off','m-off','off.internal','manual',0,1,1);
+             INSERT INTO ssh_connection(host_id,status,stage,attempts,at,kept) VALUES
+               ('sh-ok','connected',NULL,1,1,0);
+             INSERT INTO ssh_host_runtime(host_id,conn_gen,log_text,updated_at) VALUES
+               ('sh-ok',1,'',1);
+             INSERT INTO project(id,machine_id,name,created_at,updated_at) VALUES
+               ('p-ok','m-ok','RemoteProj',1,1),
+               ('p-off','m-off','OffProj',1,1);
+             INSERT INTO directory(id,machine_id,path,git,git_default_branch,created_at,updated_at) VALUES
+               ('rd0','m-ok','/srv/code/api',1,'main',1,1),
+               ('rd1','m-ok','/srv/code/ui',1,'develop',1,1),
+               ('rd-off','m-off','/srv/code/off',1,'main',1,1);
+             INSERT INTO project_directory(project_id,directory_id,position,default_branch) VALUES
+               ('p-ok','rd0',0,'main'),('p-ok','rd1',1,'develop'),
+               ('p-off','rd-off',0,'main');
+             INSERT INTO task(number,id,title,status,project_id,machine_id,workspace_mode,branch_slug,created_at,updated_at) VALUES
+               (10,'t-rem-ok','Remote Multi','in_progress','p-ok','m-ok','worktree','rem-feat',1,1),
+               (11,'t-rem-col','Collision','in_progress','p-ok','m-ok','worktree','other',1,1),
+               (12,'t-rem-off','Remote Off','in_progress','p-off','m-off','worktree','off-feat',1,1);
+             INSERT INTO task_workspace(task_id,directory_id,position,allocated_branch) VALUES
+               ('t-rem-ok','rd0',0,NULL),
+               ('t-rem-ok','rd1',1,NULL),
+               ('t-rem-col','rd0',0,'yuki/rem-feat'),
+               ('t-rem-off','rd-off',0,NULL);",
+        )?
+
+        let wt_root = std.path.join(tmp.path(), "unused-local-root")
+        let batch = task_checkout_prepare(db, "t-rem-ok", wt_root)?
+        assert batch.entries.len() == 2u64
+        // Local root was NEVER created for remote descriptors.
+        assert !(std.sys.Fs.exists(wt_root)?)
+        // repo 0 collided with DB-reserved `t-rem-col` -> `yuki/rem-feat-2`; repo 1 -> `yuki/rem-feat`.
+        assert batch.entries[0].branch == "yuki/rem-feat-2"
+        assert batch.entries[1].branch == "yuki/rem-feat"
+        match batch.entries[0].location {
+            .RemoteDescriptor { machine_id, host_fingerprint, worktree_root, expected_worktree_path, base_ref, allocated_branch, .. } => {
+                assert machine_id == "m-ok"
+                assert host_fingerprint == "SHA256:devbox-ok"
+                assert worktree_root == "/home/devbox/.yuki/worktrees"
+                assert expected_worktree_path == "/home/devbox/.yuki/worktrees/task-10"
+                assert base_ref == "main"
+                assert allocated_branch == "yuki/rem-feat-2"
+            },
+            _ => assert false,
+        }
+        match batch.entries[1].location {
+            .RemoteDescriptor { expected_worktree_path, base_ref, allocated_branch, .. } => {
+                assert expected_worktree_path == "/home/devbox/.yuki/worktrees/task-10-rd1"
+                assert base_ref == "develop"
+                assert allocated_branch == "yuki/rem-feat"
+            },
+            _ => assert false,
+        }
+
+        // Idempotent retry produces the exact same branch & expected path (never bumps to -3!).
+        let batch2 = task_checkout_prepare(db, "t-rem-ok", wt_root)?
+        assert batch2.entries[0].branch == "yuki/rem-feat-2"
+        assert batch2.entries[1].branch == "yuki/rem-feat"
+
+        // Offline remote machine MUST fail with machine_offline (NEVER fallback to local!).
+        match try task_checkout_prepare(db, "t-rem-off", wt_root) {
+            .Err(err) => assert err.format().contains("machine_offline"),
+            .Ok(_) => assert false,
+        }
+        // Identity-mismatched remote machine (host fingerprint changed after pinning!) MUST fail with machine_identity_mismatch!
+        db.exec("UPDATE machine SET fingerprint='SHA256:rogue-swapped' WHERE id='m-ok';")?
+        match try task_checkout_prepare(db, "t-rem-ok", wt_root) {
+            .Err(err) => assert err.format().contains("machine_identity_mismatch"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "W13-09 cleanup refuses an unreadable live claim table" {
+    provide { std.sys.Host, SqliteFfi } {
+        let db = SqliteDb.open(":memory:", 5000)?
+        defer db.close_quiet()
+        assert (try dws_read_live_ws_claims_for_mode(db, true)) is .Err(_)
+    }
+}
+
+test "W13-09 cached LayerFS slots cannot prove an unmount" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1309-layerfs")?
+        defer tmp.close_quiet()
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt_root = std.path.join(tmp.path(), "trees")
+        let _ = w1309_init_repo(repo, "app.txt")?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let p_busy = std.path.join(wt_root, "slot-busy")
+        let p_run = std.path.join(wt_root, "slot-running")
+        let p_ret = std.path.join(wt_root, "slot-retained")
+        let p_old = std.path.join(wt_root, "slot-idle-old")
+        let p_new = std.path.join(wt_root, "slot-idle-new")
+
+        db.exec(
+            "INSERT INTO machine(id,kind,name,status,created_at) VALUES('primary','primary','Local','online',1);
+             INSERT INTO project(id,machine_id,name,created_at,updated_at) VALUES('p','primary','LayerDemo',1,1);
+             INSERT INTO directory(id,machine_id,path,git,git_default_branch,created_at,updated_at) VALUES('d0','primary','$repo',1,'main',1,1);
+             INSERT INTO project_directory(project_id,directory_id,position) VALUES('p','d0',0);
+             INSERT INTO task(number,id,title,status,project_id,workspace_mode,branch_slug,created_at,updated_at) VALUES
+               (1,'t-busy','Busy Done','done','p','worktree','b1',1,10),
+               (2,'t-run','Running Done','done','p','worktree','b2',1,20),
+               (3,'t-ret','Retained Done','done','p','worktree','b3',1,30),
+               (4,'t-old','Old Idle','done','p','worktree','b4',1,40),
+               (5,'t-new','New Idle','done','p','worktree','b5',1,50),
+               (6,'t-fresh','Fresh Task','in_progress','p','worktree','fresh',1,60);
+             INSERT INTO task_workspace(task_id,directory_id,position,path,branch) VALUES
+               ('t-busy','d0',0,'$p_busy','yuki/b1'),
+               ('t-run','d0',0,'$p_run','yuki/b2'),
+               ('t-ret','d0',0,'$p_ret','yuki/b3'),
+               ('t-old','d0',0,'$p_old','yuki/b4'),
+               ('t-new','d0',0,'$p_new','yuki/b5'),
+               ('t-fresh','d0',0,NULL,NULL);
+             INSERT INTO task_run(id,task_id,status,created_at) VALUES('tr-run','t-run','running',100);",
+        )?
+
+        let slots_buf = std.bytes.Bytes.with_capacity(512)
+        slots_buf.push_str("[{\"workspace\":\"w1\",\"path\":${std.json.encode<str>(p_busy)},\"directoryId\":\"d0\",\"claimedPath\":${std.json.encode<str>(p_busy)},\"ghost\":false,\"retained\":false,\"busy\":true,\"mounted\":true},")
+        slots_buf.push_str("{\"workspace\":\"w2\",\"path\":${std.json.encode<str>(p_run)},\"directoryId\":\"d0\",\"claimedPath\":${std.json.encode<str>(p_run)},\"ghost\":false,\"retained\":false,\"busy\":false,\"mounted\":true},")
+        slots_buf.push_str("{\"workspace\":\"w3\",\"path\":${std.json.encode<str>(p_ret)},\"directoryId\":\"d0\",\"claimedPath\":${std.json.encode<str>(p_ret)},\"ghost\":false,\"retained\":true,\"busy\":false,\"mounted\":true},")
+        slots_buf.push_str("{\"workspace\":\"w4\",\"path\":${std.json.encode<str>(p_old)},\"directoryId\":\"d0\",\"claimedPath\":${std.json.encode<str>(p_old)},\"ghost\":false,\"retained\":false,\"busy\":false,\"mounted\":true},")
+        slots_buf.push_str("{\"workspace\":\"w5\",\"path\":${std.json.encode<str>(p_new)},\"directoryId\":\"d0\",\"claimedPath\":${std.json.encode<str>(p_new)},\"ghost\":false,\"retained\":false,\"busy\":false,\"mounted\":true}]")
+        let slots_json = slots_buf.into_str_lossy()
+        let _ = host_db_set_setting(db, "workspaces.layerfs.slots.primary", slots_json, 100i64)?
+
+        let _ = task_checkout_prepare(db, "t-fresh", wt_root)?
+        let .Some(after) = host_db_get_setting(db, "workspaces.layerfs.slots.primary")? else { assert false; return }
+        assert after.value == slots_json
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 500i64)
+        let r_run = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 500i64)
+        assert r_run is .Some(.Ok { .. })
+        let after2 = match host_db_get_setting(db, "workspaces.layerfs.slots.primary")? {
+            .Some(r) => r.value,
+            .None => { assert false; return },
+        }
+        assert after2 == slots_json
+    }
+}
+
+test "W13-09 PM 131 pre-delete live safety re-check blocks on late untracked/hidden files, late ignored files, active session/dispatch, and live PTY" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1309-safety")?
+        defer tmp.close_quiet()
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt_untracked = std.path.join(tmp.path(), "wt-untracked")
+        let wt_ignored = std.path.join(tmp.path(), "wt-ignored")
+        let wt_occ = std.path.join(tmp.path(), "wt-occupied")
+        let _ = w1309_init_repo(repo, "base.txt")?
+        let _ = w1309_git(repo, ["worktree", "add", "-qb", "yuki/u1", wt_untracked.clone()])?
+        let _ = w1309_git(repo, ["worktree", "add", "-qb", "yuki/i1", wt_ignored.clone()])?
+        let _ = w1309_git(repo, ["worktree", "add", "-qb", "yuki/o1", wt_occ.clone()])?
+
+        let guard = WsCleanupGuard.new()
+
+        // 1. Late untracked hidden nested file created AFTER initial clean status (during read_live):
+        //    MUST abort with KeptUncommitted and NEVER delete user's file!
+        let calls_u: u64 = 0
+        let hidden_dir = std.path.join(wt_untracked, ".user-notes")
+        let late_hidden = std.path.join(hidden_dir, "draft.txt")
+        let req_u = WsTakeRequest {
+            task_id: "t-u",
+            directory_id: "d0",
+            worktree_path: wt_untracked.clone(),
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: ws_directory_identity(wt_untracked),
+            discard_changes: false,
+            keep_ignored_files: true,
+            delete_branch: false,
+            branch: .Some("yuki/u1"),
+        }
+        let out_u = ws_safe_take_away_worktree_live(
+            mut guard,
+            req_u,
+            { =>
+                calls_u += 1
+                if calls_u == 2 {
+                    std.sys.Fs.make_dir_all(hidden_dir) ?? ()
+                    std.sys.Fs.write(late_hidden, std.bytes.of_str("do-not-delete\n")) ?? ()
+                }
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: true, discard_changes: false }
+            },
+            15_000,
+        )?
+        assert out_u == .KeptUncommitted
+        assert std.sys.Fs.exists(late_hidden)?
+
+        // 2. Late ignored `.env.secret` created AFTER pass-1 ignored scan (during read_live while keepIgnoredFiles=true):
+        //    Final pre-delete ignored re-scan MUST catch it and NEVER delete `.env.secret`!
+        let calls_i: u64 = 0
+        let late_env = std.path.join(wt_ignored, ".env.secret")
+        let req_i = WsTakeRequest {
+            task_id: "t-i",
+            directory_id: "d0",
+            worktree_path: wt_ignored.clone(),
+            project_path: .Some(repo.clone()),
+            expected_dir_identity: ws_directory_identity(wt_ignored),
+            discard_changes: true,
+            keep_ignored_files: true,
+            delete_branch: false,
+            branch: .Some("yuki/i1"),
+        }
+        let out_i = ws_safe_take_away_worktree_live(
+            mut guard,
+            req_i,
+            { =>
+                calls_i += 1
+                if calls_i == 2 {
+                    std.sys.Fs.write(late_env, std.bytes.of_str("SECRET=live-race\n")) ?? ()
+                }
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: true, discard_changes: true }
+            },
+            15_000,
+        )?
+        assert out_i is .KeptIgnoredFiles { count: 1, .. }
+        assert std.sys.Fs.exists(late_env)?
+
+        // 3. Live occupancy checks in `domain_workspace.blood`: active agent reply, active dispatch ledger,
+        //    and live PTY terminal during automatic `workspaces.runNow`!
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine(id,kind,name,status,created_at) VALUES('primary','primary','Local','online',1);
+             INSERT INTO agent(id,name,runtime,machine_id,created_at,updated_at) VALUES('a1','Dev','claude','primary',1,1);
+             INSERT INTO project(id,machine_id,name,created_at,updated_at) VALUES('p','primary','OccDemo',1,1);
+             INSERT INTO directory(id,machine_id,path,git,git_default_branch,created_at,updated_at) VALUES('d0','primary','$repo',1,'main',1,1);
+             INSERT INTO project_directory(project_id,directory_id,position) VALUES('p','d0',0);
+             INSERT INTO task(number,id,title,status,assignee_agent,project_id,workspace_mode,created_at,updated_at)
+               VALUES (1,'t-occ','Done But Occupied','done','a1','p','worktree',1,1);
+             INSERT INTO task_workspace(task_id,directory_id,position,path,branch)
+               VALUES ('t-occ','d0',0,'$wt_occ','yuki/o1');
+             INSERT INTO conversation(id,project_id,kind,name,scope,task_id,created_at,updated_at)
+               VALUES ('c-occ','p','group','Task Chat','task','t-occ',1,1);
+             INSERT INTO session(id,agent_id,conversation_id,task_id,runtime,cwd,created_at,updated_at)
+               VALUES ('s-occ','a1','c-occ','t-occ','claude','$wt_occ',1,1);
+             INSERT INTO message(id,conversation_id,seq,kind,author,agent_id,status,text,created_at,updated_at)
+               VALUES ('m-working','c-occ',1,'message','agent','a1','working','still thinking',1,1);",
+        )?
+
+        // 3a. Active working agent reply blocks BOTH runNow and manual remove (`cause: "run-going"`).
+        let r_rn_msg = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 1001i64)
+        let .Some(.Ok { result_json: rn_msg_j, .. }) = r_rn_msg else { assert false; return }
+        assert rn_msg_j.contains("\"cause\":\"run-going\"") && std.sys.Fs.exists(wt_occ)?
+
+        let r_rm_msg = domain_workspace_dispatch(
+            db, mut rt, "workspaces", "remove",
+            "{\"keys\":[\"task:t-occ:d0\"],\"discardChanges\":true,\"discardIgnoredFiles\":true}",
+            caller, 1002i64,
+        )
+        let .Some(.Ok { result_json: rm_msg_j, .. }) = r_rm_msg else { assert false; return }
+        assert rm_msg_j.contains("\"cause\":\"run-going\"") && std.sys.Fs.exists(wt_occ)?
+
+        // Finish agent message, then add active `execution_dispatch` row (`delivered`) -> STILL blocked!
+        db.exec(
+            "UPDATE message SET status='done' WHERE id='m-working';
+             INSERT INTO execution_dispatch (
+               dispatch_key, session_id, source_kind, source_id, turn_id,
+               machine_id, agent_id, runtime_id, profile_id, model, role, config_version,
+               phase, host_epoch, turn_gen, run_token, conn_gen,
+               native_id, committed_remote_seq, committed_entry_seq, ack_json,
+               delivery_attempts, updated_at
+             ) VALUES (
+               'disp-occ-1', 's-occ', 'task', 'tr-1', 'turn-1',
+               'primary', 'a1', 'claude', NULL, 'claude-sonnet', 'task', 1,
+               'delivered', 1, 1, 'tok-1', 1,
+               NULL, NULL, 0, NULL,
+               1, 1000
+             );",
+        )?
+
+        let r_rm_disp = domain_workspace_dispatch(
+            db, mut rt, "workspaces", "remove",
+            "{\"keys\":[\"task:t-occ:d0\"],\"discardChanges\":true,\"discardIgnoredFiles\":true}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: rm_disp_j, .. }) = r_rm_disp else { assert false; return }
+        assert rm_disp_j.contains("\"cause\":\"run-going\"") && std.sys.Fs.exists(wt_occ)?
+
+        // Commit dispatch ledger, then open a live PTY terminal -> automatic `workspaces.runNow` MUST keep worktree!
+        db.exec("UPDATE execution_dispatch SET phase='committed', updated_at=1004 WHERE dispatch_key='disp-occ-1';")?
+        let r_pty = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"t-occ\"}", caller, 1005i64)
+        assert r_pty is .Some(.Ok { .. })
+
+        let r_rn_pty = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 1006i64)
+        let .Some(.Ok { result_json: rn_pty_j, .. }) = r_rn_pty else { assert false; return }
+        assert rn_pty_j.contains("\"cause\":\"run-going\"") && std.sys.Fs.exists(wt_occ)? && rt.subs.has_active_ptys()
+    }
+}
+
+test "W13-09 D-05 domain_places resolves UUID primary machine via machine.kind == 'primary' and refuses offline SSH / unknown" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w1309-d05")?
+        defer tmp.close_quiet()
+
+        let base_dir = std.path.join(tmp.path(), "workspace-root")
+        std.sys.Fs.create_dir(base_dir)?
+        let proj_dir = std.path.join(base_dir, "my-project")
+        std.sys.Fs.create_dir(proj_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+
+        // Seed Node-created UUID primary machine (kind = 'primary') + an SSH machine (kind = 'ssh').
+        db.exec(
+            "INSERT INTO machine(id,kind,name,status,created_at) VALUES
+               ('mach-primary-uuid','primary','MacBook','online',100),
+               ('mach-ssh-remote','ssh','Devbox','online',100);
+             INSERT INTO project(id,machine_id,name,project_mode,created_at,updated_at)
+               VALUES ('proj-uuid','mach-primary-uuid','UUID Proj','local',100,100);
+             INSERT INTO directory(id,machine_id,path,git,created_at,updated_at)
+               VALUES ('dir-uuid','mach-primary-uuid','$proj_dir',0,100,100);
+             INSERT INTO project_directory(project_id,directory_id,position)
+               VALUES ('proj-uuid','dir-uuid',0);",
+        )?
+
+        // 1. places.capabilities with UUID primary machineId MUST succeed (revert-fails D-05!).
+        let caps = domain_places_dispatch(
+            db, mut rt, "places", "capabilities",
+            "{\"machineId\":\"mach-primary-uuid\"}",
+            caller, 2001i64,
+        )
+        let .Some(.Ok { result_json: caps_j, .. }) = caps else { assert false; return }
+        assert caps_j.contains("\"flavor\":\"posix\"")
+
+        // 2. places.resolve, places.mkdir, places.list, places.remember, places.search all work with UUID primary machineId.
+        let mk = domain_places_dispatch(
+            db, mut rt, "places", "mkdir",
+            "{\"machineId\":\"mach-primary-uuid\",\"parent\":${std.json.encode<str>(base_dir)},\"name\":\"uuid-sub\"}",
+            caller, 2002i64,
+        )
+        assert mk is .Some(.Ok { .. })
+
+        let lst = domain_places_dispatch(
+            db, mut rt, "places", "list",
+            "{\"machineId\":\"mach-primary-uuid\",\"path\":${std.json.encode<str>(base_dir)}}",
+            caller, 2003i64,
+        )
+        let .Some(.Ok { result_json: lst_j, .. }) = lst else { assert false; return }
+        assert lst_j.contains("\"projectId\":\"proj-uuid\"") && lst_j.contains("uuid-sub")
+
+        let rem = domain_places_dispatch(
+            db, mut rt, "places", "remember",
+            "{\"machineId\":\"mach-primary-uuid\",\"path\":${std.json.encode<str>(proj_dir)}}",
+            caller, 2004i64,
+        )
+        assert rem is .Some(.Ok { .. })
+
+        // 3. `places` state projection uses `mach-primary-uuid` (NOT literal `"primary"`!) and links `proj-uuid`.
+        let snap_opt = domain_places_project_state(db, rt, "places", false, 2005i64)
+        let .Some(snap) = snap_opt else { assert false; return }
+        assert snap.sections[0].name == "recent"
+        assert snap.sections[0].json.contains("\"machineId\":\"mach-primary-uuid\"")
+        assert snap.sections[0].json.contains("\"projectId\":\"proj-uuid\"")
+
+        // 4. Non-primary SSH machine still returns `offline`, and unknown machine returns `unknown_machine`.
+        let ssh_caps = domain_places_dispatch(
+            db, mut rt, "places", "capabilities",
+            "{\"machineId\":\"mach-ssh-remote\"}",
+            caller, 2006i64,
+        )
+        assert ssh_caps is .Some(.Err { problem_code: .Some("offline"), .. })
+
+        let unk_caps = domain_places_dispatch(
+            db, mut rt, "places", "capabilities",
+            "{\"machineId\":\"does-not-exist\"}",
+            caller, 2007i64,
+        )
+        assert unk_caps is .Some(.Err { problem_code: .Some("unknown_machine"), .. })
+    }
+}

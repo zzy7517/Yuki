@@ -13,6 +13,20 @@ export function readLines(
   consume: (bytes: Buffer, status: number, payload: number) => void,
 ): void;
 
+export function mcpToolPrefix(
+  bridgeId: string,
+  shimEpoch: number,
+  method: string,
+  id: unknown,
+): string | null;
+export function mcpToolReplay<
+  T extends readonly string[] | Promise<readonly string[]> | undefined,
+>(cached: string | undefined, reply: T): readonly string[] | T | undefined;
+export function mcpToolCacheLine(
+  ok: boolean | undefined,
+  lines: readonly string[],
+): string | undefined;
+
 export type McpFrameEvent =
   | {
       readonly kind: "payload-slice";
@@ -978,3 +992,348 @@ export function taskGraphCheckMutation(input: {
   readonly subjectIndex: number;
   readonly targetIndex: number;
 }): TaskGraphMutationCheck;
+
+// Machine Library L1 (MCP) rules
+export interface NativeMcpDef {
+  readonly transport: string;
+  readonly command: string | null;
+  readonly args: readonly string[];
+  readonly url: string | null;
+  readonly env?: Readonly<Record<string, string>> | undefined;
+  readonly headers?: Readonly<Record<string, string>> | undefined;
+}
+
+export function mcpStripJsonc(source: string): string;
+export function mcpCanonicalStdio(
+  command: string | null,
+  args: readonly string[],
+): { command: string | null; args: string[] };
+export function mcpCompareDefs(
+  defs: readonly NativeMcpDef[],
+  pairs: readonly (readonly [number, number])[],
+): { readonly sameLaunch: boolean; readonly sameDefinition: boolean }[];
+export function mcpSameLaunch(left: NativeMcpDef, right: NativeMcpDef): boolean;
+export function mcpSameDefinition(
+  left: NativeMcpDef,
+  right: NativeMcpDef,
+): boolean;
+
+export interface NativeMcpClusterInput {
+  readonly name: string;
+  readonly runtime: string;
+  readonly def: NativeMcpDef;
+  readonly skip?: boolean | undefined;
+}
+export interface NativeMcpClusterGroup {
+  readonly primaryIndex: number;
+  readonly fromIndices: number[];
+  readonly otherIndices: number[];
+}
+export function mcpClusterFound(
+  entries: readonly NativeMcpClusterInput[],
+): NativeMcpClusterGroup[];
+
+export interface NativeMcpCatalogRowInput {
+  readonly name: string;
+  readonly def: NativeMcpDef;
+}
+export interface NativeMcpFoundInput {
+  readonly name: string;
+  readonly def: NativeMcpDef;
+  readonly from: readonly { readonly runtime: string }[];
+  readonly others: readonly {
+    readonly runtime: string;
+    readonly def: NativeMcpDef;
+  }[];
+}
+export interface NativeMcpMatchRef {
+  readonly foundIndex: number;
+  readonly isOther: boolean;
+  readonly localIndex: number;
+}
+export interface NativeMcpCatalogMatchResult {
+  readonly rowMatches: {
+    readonly nativeOrigins: NativeMcpMatchRef[];
+    readonly diffOrigins: NativeMcpMatchRef[];
+  }[];
+  readonly consumedFrom: boolean[][];
+  readonly consumedOthers: boolean[][];
+}
+export function mcpMatchCatalog(
+  rows: readonly NativeMcpCatalogRowInput[],
+  found: readonly NativeMcpFoundInput[],
+): NativeMcpCatalogMatchResult;
+
+export function mcpTomlIncompleteFilter(input: {
+  readonly isArray: boolean;
+  readonly openHeader: readonly string[] | undefined;
+  readonly rowNames: readonly string[];
+}): {
+  readonly keep: boolean[];
+  readonly unread: boolean;
+  readonly refuseOverwrite: boolean;
+};
+
+export function mcpTomlStripServer(
+  raw: string,
+  serverName: string,
+): { readonly text: string; readonly removed: boolean };
+
+export function mcpOwnsFile(
+  fileExists: boolean,
+  fileWritable: boolean,
+  runtimeEq: boolean,
+  pathEq: boolean,
+): boolean;
+
+export function mcpResolveTargets(
+  targets: readonly {
+    readonly isRuntimePrefix: boolean;
+    readonly onPrimaryMachine: boolean;
+    readonly runtime: string | undefined;
+  }[],
+): string[];
+
+export type NativeMcpWithdrawAction =
+  | "keep"
+  | "delete_and_forget"
+  | "error_location_changed";
+
+export type NativeMcpApplyAction =
+  | "skip_disabled"
+  | "skip_native_owned"
+  | "skip_readonly"
+  | "write_and_record"
+  | "error_location_changed"
+  | "check_disk_then_write";
+
+export function mcpPlanSync(input: {
+  readonly rowEnabled: boolean;
+  readonly existing: readonly {
+    readonly runtime: string;
+    readonly nameMatchesRow: boolean;
+    readonly primaryExists: boolean;
+    readonly primaryWritable: boolean;
+    readonly fileMatchesPrimary: boolean;
+  }[];
+  readonly wanted: readonly {
+    readonly runtime: string;
+    readonly nativeOwned: boolean;
+    readonly hasOwnershipRecord: boolean;
+    readonly ownerSameServer: boolean;
+    readonly ownerFileMatchesPrimary: boolean;
+    readonly primaryExists: boolean;
+    readonly primaryWritable: boolean;
+  }[];
+}): {
+  readonly withdraw: NativeMcpWithdrawAction[];
+  readonly apply: NativeMcpApplyAction[];
+};
+
+export function mcpPlanRemove(
+  existing: readonly {
+    readonly primaryExists: boolean;
+    readonly primaryWritable: boolean;
+    readonly fileMatchesPrimary: boolean;
+  }[],
+): NativeMcpWithdrawAction[];
+
+export function mcpDiskWriteDecision(
+  unread: boolean,
+  hasMatch: boolean,
+  sameDef: boolean,
+): "write" | "preserve_user_owned" | "conflict" | "unreadable";
+
+export function mcpIsManagedKey(
+  key: string,
+  format: string,
+  transport: string,
+): boolean;
+
+// Machine Library L2 (Skills) rules
+export function skillReadFrontMatter(text: string): {
+  readable: boolean;
+  name: string | undefined;
+  description: string | undefined;
+};
+export function skillAsFolderName(name: string): string;
+export function skillIdentityOf(
+  text: string,
+  folder: string,
+):
+  | { name: string; description: string; frontmatter: "ok" | "unreadable" }
+  | undefined;
+export function skillSameFolder(
+  left: string,
+  right: string,
+  isWindows?: boolean,
+): boolean;
+
+export type NativeSkillStanding =
+  | { readonly state: "absent" }
+  | { readonly state: "linked" }
+  | { readonly state: "copied" }
+  | {
+      readonly state: "conflict";
+      readonly conflict: "link" | "file" | "folder";
+    }
+  | {
+      readonly state: "error";
+      readonly source?: "lstat" | "readlink" | "marker" | undefined;
+    };
+
+export function skillClassifyStanding(input: {
+  readonly lstatKind: "enoent" | "error" | "symlink" | "dir" | "file";
+  readonly linkReadOk?: boolean | undefined;
+  readonly linkMatchesLibrary?: boolean | undefined;
+  readonly markerState?:
+    | "unchecked"
+    | "enoent"
+    | "error"
+    | "ok"
+    | "invalid"
+    | undefined;
+  readonly markerIdMatches?: boolean | undefined;
+}): NativeSkillStanding;
+
+export function skillPlacementViewState(
+  standing: NativeSkillStanding,
+  kept: boolean,
+): {
+  readonly state: "linked" | "copied" | "conflict" | "kept" | "error";
+  readonly conflict: "link" | "file" | "folder" | null;
+  readonly detailKind: "none" | "error" | "nothing_there";
+};
+
+export type NativeSkillPlaceAction =
+  | "return_standing"
+  | "error_lib_gone"
+  | "error_within_gone"
+  | "error_backup_required"
+  | "backup_and_recheck"
+  | "proceed_link"
+  | "recheck_standing"
+  | "retry_junction"
+  | "stage_copy"
+  | "publish_rename";
+
+export function skillPlaceStep(input: {
+  readonly phase:
+    | "preflight"
+    | "after_backup"
+    | "after_symlink_error"
+    | "pre_publish";
+  readonly standing: NativeSkillStanding;
+  readonly rewrite?: boolean | undefined;
+  readonly libraryOk?: boolean | undefined;
+  readonly hasWithin?: boolean | undefined;
+  readonly withinOk?: boolean | undefined;
+  readonly hasAside?: boolean | undefined;
+  readonly isWindows?: boolean | undefined;
+  readonly errKind?: "eexist" | "eperm" | "other" | undefined;
+}): NativeSkillPlaceAction;
+
+export function skillRetractAction(
+  standing: NativeSkillStanding,
+): "noop" | "unlink" | "backup_copy";
+
+export interface NativeSkillDiskEntryInput {
+  readonly where: string;
+  readonly targetPathKey: string;
+  readonly realPathKey: string;
+  readonly isWithinShared: boolean;
+  readonly skipAppliedOurs: boolean;
+  readonly skipCatalogTaken: boolean;
+  readonly skipLibraryOrCatalogCopy: boolean;
+}
+export interface NativeSkillDedupGroup {
+  readonly firstEntryIndex: number;
+  readonly inShared: boolean;
+  readonly placeIndices: number[];
+  readonly nativeRuntimes: string[];
+  readonly sharedRuntimes: string[];
+}
+export function skillDedupNative(
+  entries: readonly NativeSkillDiskEntryInput[],
+  roots: readonly { readonly runtime: string; readonly readsShared: boolean }[],
+): NativeSkillDedupGroup[];
+
+export function skillPlanNativeSync(input: {
+  readonly nativeRuntimes: readonly string[];
+  readonly sharedRuntimes: readonly string[];
+  readonly wantedRuntimes: readonly string[];
+  readonly rootRuntimes: readonly string[];
+  readonly appliedRuntimes: readonly string[];
+}): { readonly retractIndices: number[]; readonly placeRuntimes: string[] };
+
+export function skillPlanPlacements(input: {
+  readonly agents: readonly {
+    readonly isRuntimePrefix: boolean;
+    readonly exists: boolean;
+    readonly onPrimaryMachine: boolean;
+    readonly runtime: string | undefined;
+  }[];
+  readonly roots: readonly {
+    readonly runtime: string;
+    readonly readsShared: boolean;
+  }[];
+  readonly inShared: boolean;
+  readonly projects: readonly {
+    readonly exists: boolean;
+    readonly localDirCount: number;
+  }[];
+}): {
+  readonly liveAgentMask: boolean[];
+  readonly userPlacements: {
+    readonly rootIndex: number;
+    readonly agentIndices: number[];
+  }[];
+  readonly projectMask: boolean[];
+};
+
+export function skillKeptSurvivors(
+  libraryPresent: boolean,
+  standings: readonly NativeSkillStanding[],
+): boolean[];
+
+export function skillExcludePattern(path: string): string;
+export function skillExcludeBlock(
+  text: string,
+  prefix: string,
+  entries: readonly string[],
+): string;
+
+export function skillPreviewPathCheck(
+  path: string,
+  allowEmpty?: boolean,
+): "ok" | "empty" | "bad_path";
+
+export function skillPreviewEntryCheck(input: {
+  readonly isLeaf: boolean;
+  readonly exists: boolean;
+  readonly isSymlink: boolean;
+  readonly isDirectory: boolean;
+  readonly isFile: boolean;
+  readonly sizeBytes?: number | undefined;
+  readonly maxBytes?: number | undefined;
+  readonly hasNul?: boolean | undefined;
+}): "ok" | "not_a_file" | "too_large" | "not_text";
+
+export function skillUpdateDecision(input: {
+  readonly mode: "look";
+  readonly hasSkillFile: boolean;
+  readonly hashMatches: boolean;
+}): "gone" | "current_advance_commit" | "available";
+export function skillUpdateDecision(input: {
+  readonly mode: "bring";
+  readonly isGit: boolean;
+  readonly edited: boolean;
+  readonly replaceEdited: boolean;
+  readonly hasHead: boolean;
+  readonly headMatchesCommit: boolean;
+}):
+  | "refuse_not_git"
+  | "refuse_edited"
+  | "refuse_no_ref"
+  | "current_noop"
+  | "fetch_and_apply";

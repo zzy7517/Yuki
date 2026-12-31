@@ -1,0 +1,1209 @@
+namespace yuki_server
+
+// ============================================================================
+// Mega-Wave Track 6 (`w3b-5-conversations`) Revert-Fails Unit Tests
+// Covers M-053 (proj), M-054 (ops), M-057..M-064, M-084 (conv side)
+// ============================================================================
+
+priv fn w3b5_snap_json(snap: WireTargetSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    for i in 0..snap.sections.len() {
+        out.push_str(snap.sections[i].name)
+        out.push_str(":")
+        out.push_str(snap.sections[i].json)
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+priv fn w3b5_make_pcm16_wav_b64(sample_rate: u32, channels: u16, bits_per_sample: u16, data_bytes: u64) -> str {
+    let total = 44u64 + data_bytes
+    let buf = std.bytes.Bytes.with_capacity(total)
+    // "RIFF"
+    buf.push_byte(0x52u8)
+    buf.push_byte(0x49u8)
+    buf.push_byte(0x46u8)
+    buf.push_byte(0x46u8)
+    let riff_sz = (total - 8u64)
+    buf.push_byte((riff_sz & 0xFFu64).to_u8())
+    buf.push_byte(((riff_sz >> 8u64) & 0xFFu64).to_u8())
+    buf.push_byte(((riff_sz >> 16u64) & 0xFFu64).to_u8())
+    buf.push_byte(((riff_sz >> 24u64) & 0xFFu64).to_u8())
+    // "WAVEfmt "
+    buf.push_byte(0x57u8)
+    buf.push_byte(0x41u8)
+    buf.push_byte(0x56u8)
+    buf.push_byte(0x45u8)
+    buf.push_byte(0x66u8)
+    buf.push_byte(0x6Du8)
+    buf.push_byte(0x74u8)
+    buf.push_byte(0x20u8)
+    // fmt chunk size = 16
+    buf.push_byte(16u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    // audio format = 1 (PCM)
+    buf.push_byte(1u8)
+    buf.push_byte(0u8)
+    // channels (LE16)
+    buf.push_byte((channels & 0xFFu16).to_u8())
+    buf.push_byte(((channels >> 8u16) & 0xFFu16).to_u8())
+    // sample rate (LE32)
+    buf.push_byte((sample_rate & 0xFFu32).to_u8())
+    buf.push_byte(((sample_rate >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((sample_rate >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((sample_rate >> 24u32) & 0xFFu32).to_u8())
+    // byte rate = sample_rate * channels * (bits_per_sample / 8)
+    let block_align = channels * (bits_per_sample / 8u16)
+    let byte_rate = sample_rate * (block_align.to_u32())
+    buf.push_byte((byte_rate & 0xFFu32).to_u8())
+    buf.push_byte(((byte_rate >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((byte_rate >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((byte_rate >> 24u32) & 0xFFu32).to_u8())
+    // block align (LE16)
+    buf.push_byte((block_align & 0xFFu16).to_u8())
+    buf.push_byte(((block_align >> 8u16) & 0xFFu16).to_u8())
+    // bits per sample (LE16)
+    buf.push_byte((bits_per_sample & 0xFFu16).to_u8())
+    buf.push_byte(((bits_per_sample >> 8u16) & 0xFFu16).to_u8())
+    // "data"
+    buf.push_byte(0x64u8)
+    buf.push_byte(0x61u8)
+    buf.push_byte(0x74u8)
+    buf.push_byte(0x61u8)
+    // data size (LE32)
+    buf.push_byte((data_bytes & 0xFFu64).to_u8())
+    buf.push_byte(((data_bytes >> 8u64) & 0xFFu64).to_u8())
+    buf.push_byte(((data_bytes >> 16u64) & 0xFFu64).to_u8())
+    buf.push_byte(((data_bytes >> 24u64) & 0xFFu64).to_u8())
+    for _ in 0..data_bytes {
+        buf.push_byte(0u8)
+    }
+    host_base64_encode(buf.view_of())
+}
+
+// ============================================================================
+// 1. M-057: Canonical SQLite setting keys + read-only legacy `chat.*` fallback
+// ============================================================================
+
+test "W3B-5 M-057 canonical setting keys and legacy chat.* fallback" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-m057")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100);
+             INSERT INTO setting (key, value, updated_at) VALUES
+               ('chat.naming', '{\"mode\":\"derived\",\"agentId\":\"a1\"}', 100),
+               ('chat.adhdMode', 'true', 100),
+               ('chat.replySuggestions', 'true', 100);",
+        )?
+
+        // Read-only fallback to legacy chat.* keys works when canonical keys are absent.
+        assert conv_read_adhd_mode(db)?
+        assert conv_read_reply_suggestions_enabled(db)?
+        let (ln_mode, ln_aid, _, _) = conv_read_naming_raw(db)?
+        assert ln_mode == "derived"
+        assert ln_aid == .Some("a1")
+
+        let snap_legacy = domain_conversations_project_state(db, rt, "conversations", false, 200i64)
+        let .Some(sl) = snap_legacy else { assert false; return }
+        let sl_j = w3b5_snap_json(sl)
+        assert sl_j.contains("\"adhdMode\":true")
+        assert sl_j.contains("\"mode\":\"derived\"")
+        assert sl_j.contains("replySuggestions:true")
+
+        // Writing via setSettings / setReplySuggestions writes canonical keys and overrides legacy keys.
+        let r_set = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSettings",
+            "{\"adhdMode\":false,\"mode\":\"session\",\"agentId\":\"a1\"}",
+            caller, 300i64,
+        )
+        assert r_set is .Some(.Ok { .. })
+        let r_rs = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setReplySuggestions",
+            "{\"enabled\":false}",
+            caller, 310i64,
+        )
+        assert r_rs is .Some(.Ok { .. })
+
+        assert db.query_text("SELECT value FROM setting WHERE key = 'reply.adhdMode';")? == "false"
+        assert db.query_text("SELECT value FROM setting WHERE key = 'conversations.replySuggestions';")? == "false"
+        let canon_naming = db.query_text("SELECT value FROM setting WHERE key = 'conversation.naming';")?
+        assert canon_naming.contains("\"mode\":\"session\"")
+
+        // Canonical keys take precedence over still-present legacy keys.
+        assert !conv_read_adhd_mode(db)?
+        assert !conv_read_reply_suggestions_enabled(db)?
+        assert conv_get_setting_with_fallback(db, CONV_SETTING_ADHD_MODE, "chat.adhdMode")? == .Some("false")
+    }
+}
+
+// ============================================================================
+// 2. M-061: Security fixes (strip data.channel.replyTo + attachment IDOR/draft)
+// ============================================================================
+
+test "W3B-5 M-061 security fixes strip data.channel.replyTo and enforce attachment ownership" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-m061-sec")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'SecProj', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-a', 'p1', 'group', 'ConvA', 'project', 'a1', 1, 100, 100),
+                      ('c-b', 'p1', 'group', 'ConvB', 'project', 'a1', 0, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-a', 'a1', 0, 100), ('c-b', 'a1', 0, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at)
+               VALUES ('m-ch', 'c-a', 1, 'message', 'user', 'hi from tg', 'done',
+                 '{\"channel\":{\"channelId\":\"ch-1\",\"platform\":\"telegram\",\"senderId\":\"u-99\",\"messageId\":\"ext-1\",\"replyTo\":{\"chatId\":\"secret-chat-42\",\"botToken\":\"SUPER_SECRET\"}}}',
+                 150, 150);",
+        )?
+
+        // 1. Strip data.channel.replyTo on both conversations.<id> projection AND conversations.history!
+        let stripped_direct = conv_strip_channel_reply_to(
+            "{\"channel\":{\"channelId\":\"ch-1\",\"platform\":\"telegram\",\"replyTo\":{\"token\":\"leak\"}},\"extra\":1}",
+        )
+        assert !stripped_direct.contains("replyTo")
+        assert !stripped_direct.contains("leak")
+        assert stripped_direct.contains("\"channelId\":\"ch-1\"")
+        assert stripped_direct.contains("\"extra\":1")
+
+        let snap = domain_conversations_project_state(db, rt, "conversations.c-a", false, 200i64)
+        let .Some(sc) = snap else { assert false; return }
+        let sc_j = w3b5_snap_json(sc)
+        assert !sc_j.contains("\"replyTo\":{")
+        assert !sc_j.contains("SUPER_SECRET")
+        assert !sc_j.contains("secret-chat-42")
+        assert sc_j.contains("\"channelId\":\"ch-1\"")
+        assert sc_j.contains("\"platform\":\"telegram\"")
+
+        let hist = domain_conversations_dispatch(
+            db, mut rt, "conversations", "history",
+            "{\"conversationId\":\"c-a\",\"limit\":10}",
+            caller, 210i64,
+        )
+        let .Some(.Ok { result_json: hj, .. }) = hist else { assert false; return }
+        assert !hj.contains("\"replyTo\":{")
+        assert !hj.contains("SUPER_SECRET")
+        assert hj.contains("\"channelId\":\"ch-1\"")
+
+        // 2. Attachment IDOR fix: c-a's attachment MUST NOT be readable via c-b!
+        let payload_b64 = host_base64_encode(host_str_bytes("top-secret-file-body").view_of())
+        let att_a = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attach",
+            "{\"conversationId\":\"c-a\",\"uploadId\":\"up-a\",\"index\":0,\"last\":true,\"name\":\"secret.txt\",\"contentType\":\"text/plain\",\"data\":${std.json.encode<str>(payload_b64)}}",
+            caller, 220i64,
+        )
+        let .Some(.Ok { result_json: att_a_j, .. }) = att_a else { assert false; return }
+        let att_a_id = db.query_text("SELECT id FROM attachment WHERE conversation_id = 'c-a' LIMIT 1;")?
+        assert att_a_j.contains(att_a_id)
+
+        // Cross-conversation fetch -> MUST fail with not_found (IDOR blocked)!
+        let idor = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attachment",
+            "{\"conversationId\":\"c-b\",\"attachmentId\":${std.json.encode<str>(att_a_id)}}",
+            caller, 230i64,
+        )
+        assert idor is .Some(.Err { problem_code: .Some("not_found"), .. })
+
+        // Owning conversation fetch -> succeeds with exact payload!
+        let ok_att = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attachment",
+            "{\"conversationId\":\"c-a\",\"attachmentId\":${std.json.encode<str>(att_a_id)}}",
+            caller, 240i64,
+        )
+        let .Some(.Ok { result_json: ok_att_j, .. }) = ok_att else { assert false; return }
+        assert ok_att_j.contains(payload_b64)
+
+        // 3. Draft attachment support + ownership check!
+        let cr = domain_conversations_dispatch(
+            db, mut rt, "conversations", "create",
+            "{\"projectId\":\"p1\",\"stewardId\":\"a1\",\"draft\":true}",
+            caller, 250i64,
+        )
+        let .Some(.Ok { result_json: cr_j, .. }) = cr else { assert false; return }
+        let draft_id = db.query_text("SELECT id FROM _conv_drafts LIMIT 1;")?
+        assert cr_j.contains(draft_id)
+
+        let draft_att = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attach",
+            "{\"conversationId\":${std.json.encode<str>(draft_id)},\"uploadId\":\"up-d\",\"index\":0,\"last\":true,\"name\":\"note.txt\",\"contentType\":\"text/plain\",\"data\":${std.json.encode<str>(payload_b64)}}",
+            caller, 260i64,
+        )
+        assert draft_att is .Some(.Ok { .. })
+        let draft_att_id = db.query_text("SELECT id FROM _conv_draft_attachments WHERE conversation_id = '${draft_id}' LIMIT 1;")?
+
+        let draft_get_ok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attachment",
+            "{\"conversationId\":${std.json.encode<str>(draft_id)},\"attachmentId\":${std.json.encode<str>(draft_att_id)}}",
+            caller, 270i64,
+        )
+        let .Some(.Ok { result_json: dg_j, .. }) = draft_get_ok else { assert false; return }
+        assert dg_j.contains(payload_b64)
+
+        let draft_get_idor = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attachment",
+            "{\"conversationId\":\"c-a\",\"attachmentId\":${std.json.encode<str>(draft_att_id)}}",
+            caller, 280i64,
+        )
+        assert draft_get_idor is .Some(.Err { problem_code: .Some("not_found"), .. })
+    }
+}
+
+// ============================================================================
+// 3. M-061: foldTaskProcess/includeProcess, byte budgets, usage.members,
+//    pendingMemberStatus, ownContext, retract guards & capSeen
+// ============================================================================
+
+test "W3B-5 M-061 projection foldTaskProcess, budgets, usage.members, pendingMemberStatus, retract capSeen" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-m061-proj")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        assert conv_history_page_budget(false) == 524_288u64
+        assert conv_history_page_budget(true) == 2_097_152u64
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj', 'project', 100, 100);
+             INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)
+               VALUES ('t1', 'p1', 'Fold task', '', 'in_progress', 'a1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, task_id, steward_id, own_context, last_seq, created_at, updated_at)
+               VALUES ('c-task', 'p1', 'group', 'TaskChat', 'task', 't1', 'a1', 1, 2, 100, 100),
+                      ('c-proj', 'p1', 'group', 'ProjChat', 'project', NULL, 'a1', 1, 0, 100, 100),
+                      ('c-free', 'p1', 'group', 'FreeChat', 'free', NULL, 'a1', 0, 4, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-task', 'a1', 0, 100), ('c-task', 'a2', 0, 100), ('c-proj', 'a1', 0, 100), ('c-free', 'a1', 4, 100);
+             INSERT INTO task_run (id, task_id, machine_id, agent_id, status, role, created_at)
+               VALUES ('tr-1', 't1', 'm1', NULL, 'queued', 'executor', 100);
+             INSERT INTO session (id, conversation_id, agent_id, runtime, cwd, purpose, created_at, updated_at)
+               VALUES ('s1', 'c-task', 'a1', 'claude', '/tmp', 'task', 100, 100),
+                      ('s2', 'c-task', 'a2', 'codex', '/tmp', 'task', 100, 100);
+             INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model, input, output, cache_read, cache_write, total, cost, status)
+               VALUES (100, 's1', 'a1', 'c-task', 'anthropic', 'claude-sonnet', 100, 50, 0, 0, 150, 0.01, 'ok'),
+                      (100, 's2', 'a2', 'c-task', 'openai', 'gpt-5', 200, 80, 0, 0, 280, 0.02, 'ok');
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, data, created_at, updated_at)
+               VALUES ('tm-1', 'c-task', 1, 'message', 'user', NULL, 'Run diagnostics', '', 'done', '{}', 110, 110),
+                      ('tm-2', 'c-task', 2, 'message', 'agent', 'a1', 'All green', 'deep chain of thought reasoning here', 'done',
+                        '{\"taskRunId\":\"tr-1\",\"activity\":[{\"id\":\"tc1\",\"name\":\"show_widget\",\"status\":\"done\",\"input\":{\"title\":\"dash\"},\"details\":{\"html\":\"<b>ok</b>\"}},{\"id\":\"tc2\",\"name\":\"bash\",\"status\":\"done\",\"input\":{\"command\":\"ls\"},\"details\":{\"stdout\":\"huge\"}}],\"process\":[{\"type\":\"thinking\",\"text\":\"hidden-step-thought\"}]}',
+                        120, 120);",
+        )?
+
+        // 1. Default history on task chat folds thinking -> "…", strips non-widget details, sets processDeferred:true, preserves show_widget details!
+        let h_folded = domain_conversations_dispatch(
+            db, mut rt, "conversations", "history",
+            "{\"conversationId\":\"c-task\",\"limit\":10}",
+            caller, 200i64,
+        )
+        let .Some(.Ok { result_json: hf_j, .. }) = h_folded else { assert false; return }
+        assert hf_j.contains("\"processDeferred\":true")
+        assert !hf_j.contains("deep chain of thought reasoning here")
+        assert !hf_j.contains("hidden-step-thought")
+        assert !hf_j.contains("\"stdout\":\"huge\"")
+        assert hf_j.contains("<b>ok</b>")
+
+        // 2. includeProcess:true with aroundMessageId & limit:1 returns full thinking + process + activity!
+        let h_full = domain_conversations_dispatch(
+            db, mut rt, "conversations", "history",
+            "{\"conversationId\":\"c-task\",\"aroundMessageId\":\"tm-2\",\"limit\":1,\"includeProcess\":true}",
+            caller, 210i64,
+        )
+        let .Some(.Ok { result_json: hfull_j, .. }) = h_full else { assert false; return }
+        assert hfull_j.contains("deep chain of thought reasoning here")
+        assert hfull_j.contains("\"stdout\":\"huge\"")
+        assert !hfull_j.contains("\"processDeferred\":true")
+
+        // 3. Projection includes usage.members (a1 & a2) and pendingMemberStatus ("queued" for a1)!
+        let proj_task = domain_conversations_project_state(db, rt, "conversations.c-task", false, 220i64)
+        let .Some(pt) = proj_task else { assert false; return }
+        let pt_j = w3b5_snap_json(pt)
+        assert pt_j.contains("\"members\":[")
+        assert pt_j.contains("\"agentId\":\"a1\"")
+        assert pt_j.contains("\"agentId\":\"a2\"")
+        assert pt_j.contains("\"status\":\"queued\"")
+
+        let proj_p = domain_conversations_project_state(db, rt, "conversations.c-proj", false, 220i64)
+        let .Some(pp) = proj_p else { assert false; return }
+        assert w3b5_snap_json(pp).contains("\"ownContext\":true")
+
+        let proj_free = domain_conversations_project_state(db, rt, "conversations.c-free", false, 220i64)
+        let .Some(pf) = proj_free else { assert false; return }
+        assert w3b5_snap_json(pf).contains("\"ownContext\":false")
+
+        // 4. retract guards: channel_message refused, non-steer process reply refused, empty stopped reply allowed + capSeen!
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, root_message_id, reply_to_id, data, created_at, updated_at)
+               VALUES ('fm-ch', 'c-free', 1, 'message', 'user', NULL, 'from tg', 'done', NULL, NULL, '{\"channel\":{\"channelId\":\"ch-1\"}}', 100, 100),
+                      ('fm-u2', 'c-free', 2, 'message', 'user', NULL, 'with work', 'done', NULL, NULL, '{}', 110, 110),
+                      ('fm-r2', 'c-free', 3, 'message', 'agent', 'a1', '', 'stopped', 'fm-u2', 'fm-u2', '{\"process\":[{\"kind\":\"tool\"}]}', 120, 120),
+                      ('fm-u3', 'c-free', 4, 'message', 'user', NULL, 'empty stop', 'done', NULL, NULL, '{}', 130, 130),
+                      ('fm-r3', 'c-free', 5, 'message', 'agent', 'a1', '', 'stopped', 'fm-u3', 'fm-u3', '{}', 140, 140);
+             UPDATE conversation SET last_seq = 5 WHERE id = 'c-free';
+             UPDATE participant SET last_seq = 5 WHERE conversation_id = 'c-free' AND agent_id = 'a1';",
+        )?
+
+        let ret_ch = domain_conversations_dispatch(
+            db, mut rt, "conversations", "retract",
+            "{\"conversationId\":\"c-free\",\"messageId\":\"fm-ch\"}",
+            caller, 230i64,
+        )
+        let .Some(.Ok { result_json: rch_j, .. }) = ret_ch else { assert false; return }
+        assert rch_j == "{\"retracted\":false}"
+
+        let ret_busy = domain_conversations_dispatch(
+            db, mut rt, "conversations", "retract",
+            "{\"conversationId\":\"c-free\",\"messageId\":\"fm-u2\"}",
+            caller, 240i64,
+        )
+        let .Some(.Ok { result_json: rbusy_j, .. }) = ret_busy else { assert false; return }
+        assert rbusy_j == "{\"retracted\":false}"
+
+        let ret_ok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "retract",
+            "{\"conversationId\":\"c-free\",\"messageId\":\"fm-u3\"}",
+            caller, 250i64,
+        )
+        let .Some(.Ok { result_json: rok_j, .. }) = ret_ok else { assert false; return }
+        assert rok_j.contains("\"retracted\":true")
+        // capSeen lowered participant.last_seq below retracted seq 4 (to <= 3)!
+        assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id = 'c-free' AND agent_id = 'a1';")? <= 3i64
+    }
+}
+
+// ============================================================================
+// 4. M-054 & M-059: artifactRefs-only send, TurnQueue, Two-Phase Steer +
+//    Steers.recover(), TaskSchedule interception & graceful stop
+// ============================================================================
+
+test "W3B-5 M-054 & M-059 TurnQueue, two-phase SteerDeliveries recover, TaskSchedule lane & stop" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-m059")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'LaneProj', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-chat', 'p1', 'group', 'Chat', 'project', 'a1', 0, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-chat', 'a1', 0, 100);",
+        )?
+
+        // 1. Empty send -> 'empty'; invalid blocks -> 'bad_blocks'; artifactRefs-only -> succeeds!
+        let r_empty = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-chat\",\"text\":\"   \"}",
+            caller, 200i64,
+        )
+        assert r_empty is .Some(.Err { problem_code: .Some("empty"), .. })
+
+        let r_bad_blk = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-chat\",\"text\":\"hi\",\"blocks\":\"not-an-array\"}",
+            caller, 205i64,
+        )
+        assert r_bad_blk is .Some(.Err { problem_code: .Some("bad_blocks"), .. })
+
+        let r_art = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-chat\",\"text\":\"\",\"artifactRefs\":[{\"artifactId\":\"art-42\",\"title\":\"Spec\"}]}",
+            caller, 210i64,
+        )
+        let .Some(.Ok { result_json: art_j, .. }) = r_art else { assert false; return }
+        assert art_j.contains("\"artifactId\":\"art-42\"")
+        let art_uid = db.query_text("SELECT id FROM message WHERE conversation_id = 'c-chat' AND author = 'user' LIMIT 1;")?
+        assert !art_uid.is_empty()
+        let art_rid = db.query_text("SELECT id FROM message WHERE conversation_id = 'c-chat' AND author = 'agent' LIMIT 1;")?
+
+        // Mark `art_rid` as working, then send a queued follow-up so it is held for editQueuedLock (5m = 300_000 ms)!
+        db.exec("UPDATE message SET status = 'working' WHERE id = '${art_rid}';")?
+        let r_held = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-chat\",\"text\":\"queued followup\",\"deliveryMode\":\"queue\"}",
+            caller, 215i64,
+        )
+        assert r_held is .Some(.Ok { .. })
+        let held_uid = db.query_text("SELECT id FROM message WHERE conversation_id = 'c-chat' AND text = 'queued followup' LIMIT 1;")?
+        let held_rid = db.query_text("SELECT id FROM message WHERE conversation_id = 'c-chat' AND reply_to_id = '${held_uid}' LIMIT 1;")?
+
+        // 5-minute editQueuedLock lease (300_000 ms) + editQueuedUnlock re-enqueues reply!
+        let lk = domain_conversations_dispatch(
+            db, mut rt, "conversations", "editQueuedLock",
+            "{\"conversationId\":\"c-chat\",\"messageId\":${std.json.encode<str>(held_uid)}}",
+            caller, 220i64,
+        )
+        assert lk is .Some(.Ok { .. })
+        let lease_dur = db.query_i64("SELECT expires_at - started_at FROM _conv_queued_edit_leases WHERE message_id = '${held_uid}';")?
+        assert lease_dur == 300_000i64
+
+        rt.pending_replies = []
+        let unlk = domain_conversations_dispatch(
+            db, mut rt, "conversations", "editQueuedUnlock",
+            "{\"conversationId\":\"c-chat\",\"messageId\":${std.json.encode<str>(held_uid)}}",
+            caller, 230i64,
+        )
+        assert unlk is .Some(.Ok { .. })
+        assert host_vec_contains_str(rt.pending_replies, held_rid)
+
+        // Idempotent retry: settle held_rid & fail art_rid, retry twice -> only 1 new reply created!
+        db.exec("UPDATE message SET status = 'done' WHERE id = '${held_rid}'; UPDATE message SET status = 'failed' WHERE id = '${art_rid}';")?
+        let before_cnt = db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-chat' AND author = 'agent';")?
+        let rt1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "retry",
+            "{\"conversationId\":\"c-chat\",\"messageId\":${std.json.encode<str>(art_rid)}}",
+            caller, 240i64,
+        )
+        assert rt1 is .Some(.Ok { .. })
+        let after_one = db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-chat' AND author = 'agent';")?
+        assert after_one == before_cnt + 1i64
+        // Second retry on the same failed reply is idempotent (no duplicate row)!
+        let rt2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "retry",
+            "{\"conversationId\":\"c-chat\",\"messageId\":${std.json.encode<str>(art_rid)}}",
+            caller, 245i64,
+        )
+        assert rt2 is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-chat' AND author = 'agent';")? == after_one
+
+        // 2. Two-phase SteerDeliveries + Steers.recover() covering all 3 crash states!
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+               VALUES ('st-u1', 'c-chat', 10, 'message', 'user', NULL, 'steer accepted', 'done', '{}', 300, 300),
+                      ('st-u2', 'c-chat', 11, 'message', 'user', NULL, 'steer pending', 'done', '{}', 301, 301),
+                      ('st-u3', 'c-chat', 12, 'message', 'user', NULL, 'steer lost', 'done', '{}', 302, 302),
+                      ('live-r1', 'c-chat', 13, 'message', 'agent', 'a1', '', 'working', '{}', 303, 303),
+                      ('live-r2', 'c-chat', 14, 'message', 'agent', 'a1', '', 'working', '{}', 304, 304),
+                      ('live-r3', 'c-chat', 15, 'message', 'agent', 'a1', '', 'working', '{}', 305, 305);
+             UPDATE conversation SET last_seq = 15 WHERE id = 'c-chat';",
+        )?
+        db.with_transaction() {
+            conv_steer_plan_tx(db, "st-u1", "a1", "live-r1")?
+            conv_steer_plan_tx(db, "st-u2", "a1", "live-r2")?
+            conv_steer_plan_tx(db, "st-u3", "a1", "live-r3")?
+        }?
+        assert conv_steer_begin_sending(db, "st-u1", "a1", "inp-1", 10i64)?
+        assert conv_steer_begin_sending(db, "st-u3", "a1", "inp-3", 12i64)?
+        db.exec("UPDATE steer_intent SET request_id = 'req-1', outcome = 'accepted' WHERE message_id = 'st-u1' AND agent_id = 'a1';")?
+
+        let rec_replies = domain_conv_steers_recover(db, 400i64)?
+        // All 3 intents resolved & deleted from steer_intent!
+        assert db.query_i64("SELECT COUNT(*) FROM steer_intent;")? == 0i64
+        // st-u1 confirmed: joinedReplies + joined + participant.last_seq >= 10!
+        let d_u1 = db.query_text("SELECT data FROM message WHERE id = 'st-u1';")?
+        assert d_u1.contains("\"joined\":[\"a1\"]")
+        assert d_u1.contains("\"a1\":\"live-r1\"")
+        assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id = 'c-chat' AND agent_id = 'a1';")? >= 10i64
+        // st-u2 (input_id IS NULL) fell back to queued reply returned in rec_replies!
+        assert rec_replies.len() == 1u64
+        let d_u2 = db.query_text("SELECT data FROM message WHERE id = 'st-u2';")?
+        assert d_u2.contains("\"woke\":[\"a1\"]")
+        // st-u3 (input_id IS NOT NULL, outcome IS NULL) stamped failed delivery_unknown reply!
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE reply_to_id = 'st-u3' AND status = 'failed' AND data LIKE '%delivery_unknown%';")? == 1i64
+
+        // 3. TaskSchedule lane interception (task execution chat + bug-review chat + stop)!
+        db.exec(
+            "INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)
+               VALUES ('t-exec', 'p1', 'Exec task', '', 'in_progress', 'a1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, task_id, bug_review_task_id, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-texec', 'p1', 'group', 'Exec', 'task', 't-exec', NULL, 'a1', 0, 100, 100),
+                      ('c-bugrev', 'p1', 'group', 'BugRev', 'task', NULL, 't-exec', 'a2', 0, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-texec', 'a1', 0, 100), ('c-bugrev', 'a2', 0, 100);
+             INSERT INTO task_run (id, task_id, machine_id, agent_id, status, role, created_at)
+               VALUES ('tr-bug', 't-exec', 'm1', 'a2', 'running', 'bug_review', 100);",
+        )?
+
+        // Mentioning non-executor @Bob in task exec chat -> task_executor_only!
+        let r_wrong_m = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-texec\",\"text\":\"@Bob please take over\",\"mentions\":[\"a2\"]}",
+            caller, 500i64,
+        )
+        assert r_wrong_m is .Some(.Err { problem_code: .Some("task_executor_only"), .. })
+
+        // Sending to bug-review conversation -> task_executor_only!
+        let r_bug = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-bugrev\",\"text\":\"hello reviewer\"}",
+            caller, 505i64,
+        )
+        assert r_bug is .Some(.Err { problem_code: .Some("task_executor_only"), .. })
+
+        // Sending to task execution conversation queues conversation_input(reply_id=NULL) + executor task_run,
+        // preempts open bug_review run, and NEVER spawns a duplicate chat agent reply row!
+        let r_tsend = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-texec\",\"text\":\"Please ship the fix\"}",
+            caller, 510i64,
+        )
+        assert r_tsend is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-texec' AND author = 'agent';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_input WHERE conversation_id = 'c-texec' AND reply_id IS NULL;")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = 't-exec' AND role = 'executor' AND status = 'queued';")? == 1i64
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'tr-bug';")? == "interrupted"
+
+        // conversations.stop on task chat cancels open task_runs & clears pending conversation_input!
+        let r_tstop = domain_conversations_dispatch(
+            db, mut rt, "conversations", "stop",
+            "{\"conversationId\":\"c-texec\"}",
+            caller, 520i64,
+        )
+        assert r_tstop is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = 't-exec' AND status IN ('queued', 'starting', 'running');")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_input WHERE conversation_id = 'c-texec';")? == 0i64
+    }
+}
+
+// ============================================================================
+// 5. M-058 & M-063: Participant/Project/Session Invariants & switchTaskAgent
+// ============================================================================
+
+test "W3B-5 M-058 participant/leader invariants and M-063 switchTaskAgent 6 guards" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-m058")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('m1', 'primary', 'local', 'online', 100),
+                      ('m2', 'ssh', 'remote', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a-cursor', 'CursorOnly', 'cursor', 'm1', 100, 100);",
+        )?
+
+        // 1. ensureGlobalLeader requires canLead (refuses implicit pick when only non-lead cursor agent exists)!
+        let r_nolead = domain_conversations_dispatch(
+            db, mut rt, "conversations", "ensureGlobalLeader",
+            "{}",
+            caller, 200i64,
+        )
+        assert r_nolead is .Some(.Err { .. })
+
+        // Add lead-capable agents on m1 and remote m2 -> ensureGlobalLeader succeeds & writes conversation_project!
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100),
+                      ('a-rem', 'Remote', 'claude', 'm2', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-a1', 'm1', 'Alice Home', 'agent_home', 100, 100),
+                      ('p-a2', 'm1', 'Bob Home', 'agent_home', 100, 100),
+                      ('p1', 'm1', 'MainProj', 'project', 100, 100),
+                      ('p-arch', 'm1', 'ArchProj', 'project', 100, 100);
+             UPDATE project SET owner_agent_id = 'a1' WHERE id = 'p-a1';
+             UPDATE project SET owner_agent_id = 'a2' WHERE id = 'p-a2';
+             UPDATE project SET archived = 1 WHERE id = 'p-arch';",
+        )?
+
+        let r_gl = domain_conversations_dispatch(
+            db, mut rt, "conversations", "ensureGlobalLeader",
+            "{\"agentId\":\"a1\"}",
+            caller, 210i64,
+        )
+        let .Some(.Ok { result_json: gl_j, .. }) = r_gl else { assert false; return }
+        assert gl_j.contains("\"agentId\":\"a1\"")
+        let gl_cid = db.query_text("SELECT id FROM conversation WHERE id LIKE 'conv-leader-%' LIMIT 1;")?
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_project WHERE conversation_id = '${gl_cid}' AND project_id = 'p-a1';")? == 1i64
+
+        // switchGlobalLeader migrates conversation_project & retires bound session!
+        db.exec(
+            "INSERT INTO session (id, conversation_id, agent_id, runtime, cwd, purpose, retired, created_at, updated_at)
+               VALUES ('s-gl', '${gl_cid}', 'a1', 'claude', '/tmp/home-a1', 'chat', 0, 215, 215);",
+        )?
+        let r_swgl = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchGlobalLeader",
+            "{\"conversationId\":${std.json.encode<str>(gl_cid)},\"previousAgentId\":\"a1\",\"agentId\":\"a2\"}",
+            caller, 220i64,
+        )
+        assert r_swgl is .Some(.Ok { .. })
+        assert db.query_text("SELECT steward_id FROM conversation WHERE id = '${gl_cid}';")? == "a2"
+        assert db.query_i64("SELECT retired FROM session WHERE id = 's-gl';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_project WHERE conversation_id = '${gl_cid}' AND project_id = 'p-a2';")? == 1i64
+
+        // 2. switchProjectAgent replaces old participant + appends agent_switched + guards archived & remote machine!
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, direct_agent_id, last_seq, created_at, updated_at)
+               VALUES ('c-p1', 'p1', 'group', 'P1Chat', 'project', 'a1', 'a1', 1, 100, 100),
+                      ('c-pa', 'p-arch', 'group', 'ArchChat', 'project', 'a1', 'a1', 0, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-p1', 'a1', 0, 100), ('c-pa', 'a1', 0, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, status, created_at, updated_at)
+               VALUES ('p1-m1', 'c-p1', 1, 'message', 'user', 'hello project', 'done', 110, 110);",
+        )?
+        let r_pa = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchProjectAgent",
+            "{\"conversationId\":\"c-pa\",\"previousAgentId\":\"a1\",\"agentId\":\"a2\"}",
+            caller, 230i64,
+        )
+        assert r_pa is .Some(.Err { problem_code: .Some("not_addressable_here"), .. })
+
+        let r_prem = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchProjectAgent",
+            "{\"conversationId\":\"c-p1\",\"previousAgentId\":\"a1\",\"agentId\":\"a-rem\"}",
+            caller, 235i64,
+        )
+        assert r_prem is .Some(.Err { problem_code: .Some("agent_other_machine"), .. })
+
+        let r_pok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchProjectAgent",
+            "{\"conversationId\":\"c-p1\",\"previousAgentId\":\"a1\",\"agentId\":\"a2\"}",
+            caller, 240i64,
+        )
+        assert r_pok is .Some(.Ok { .. })
+        // Participant replaced (count stays 1, only a2 remains) + agent_switched system row inserted!
+        assert db.query_i64("SELECT COUNT(*) FROM participant WHERE conversation_id = 'c-p1';")? == 1i64
+        assert db.query_text("SELECT agent_id FROM participant WHERE conversation_id = 'c-p1';")? == "a2"
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-p1' AND kind = 'system' AND data LIKE '%agent_switched%';")? == 1i64
+
+        // 3. switchTaskAgent 6 guards + clean switch!
+        db.exec(
+            "INSERT INTO task (id, project_id, title, description, status, assignee_agent, execution_mode, runs_with_children, created_at, updated_at)
+               VALUES ('t-sw', 'p1', 'Switchable', '', 'in_progress', 'a1', 'single', 0, 100, 100),
+                      ('t-plan', 'p1', 'PlanTask', '', 'in_progress', 'a1', 'single', 0, 100, 100),
+                      ('t-plan-child', 'p1', 'ChildStep', '', 'todo', 'a1', 'single', 0, 100, 100);
+             UPDATE task SET parent_id = 't-plan' WHERE id = 't-plan-child';
+             INSERT INTO conversation (id, project_id, kind, name, scope, task_id, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-tsw', 'p1', 'group', 'Tsw', 'task', 't-sw', 'a1', 0, 100, 100),
+                      ('c-tplan', 'p1', 'group', 'Tplan', 'task', 't-plan', 'a1', 0, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-tsw', 'a1', 0, 100), ('c-tplan', 'a1', 0, 100);",
+        )?
+
+        // Guard 1: plan task -> task_unavailable
+        let g1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"c-tplan\",\"previousAgentId\":\"a1\",\"agentId\":\"a2\"}",
+            caller, 300i64,
+        )
+        assert g1 is .Some(.Err { problem_code: .Some("task_unavailable"), .. })
+
+        // Guard 2: mismatched previousAgentId -> leader_changed
+        let g2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"c-tsw\",\"previousAgentId\":\"a2\",\"agentId\":\"a2\"}",
+            caller, 305i64,
+        )
+        assert g2 is .Some(.Err { problem_code: .Some("leader_changed"), .. })
+
+        // Guard 3: pending task_question -> leader_busy
+        db.exec("INSERT INTO task_question (id, task_id, agent_id, prompt, status, created_at, updated_at) VALUES ('tq-1', 't-sw', 'a1', 'Pick?', 'pending', 100, 100);")?
+        let g3 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"c-tsw\",\"previousAgentId\":\"a1\",\"agentId\":\"a2\"}",
+            caller, 310i64,
+        )
+        assert g3 is .Some(.Err { problem_code: .Some("leader_busy"), .. })
+        db.exec("UPDATE task_question SET status = 'answered' WHERE id = 'tq-1';")?
+
+        // Guard 4: active swarm -> swarm_active
+        db.exec("UPDATE task SET execution_mode = 'swarm' WHERE id = 't-sw';")?
+        let g4 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"c-tsw\",\"previousAgentId\":\"a1\",\"agentId\":\"a2\"}",
+            caller, 315i64,
+        )
+        assert g4 is .Some(.Err { problem_code: .Some("swarm_active"), .. })
+        db.exec("UPDATE task SET execution_mode = 'single' WHERE id = 't-sw';")?
+
+        // Guard 5: unknown agent -> unknown_agent
+        let g5 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"c-tsw\",\"previousAgentId\":\"a1\",\"agentId\":\"no-such\"}",
+            caller, 320i64,
+        )
+        assert g5 is .Some(.Err { problem_code: .Some("unknown_agent"), .. })
+
+        // Guard 6: remote machine agent -> agent_other_machine
+        let g6 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"c-tsw\",\"previousAgentId\":\"a1\",\"agentId\":\"a-rem\"}",
+            caller, 325i64,
+        )
+        assert g6 is .Some(.Err { problem_code: .Some("agent_other_machine"), .. })
+
+        // Clean switch succeeds, updates task.assignee_agent & replaces participant!
+        let g_ok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"c-tsw\",\"previousAgentId\":\"a1\",\"agentId\":\"a2\",\"modelOverride\":\"codex:gpt-5\"}",
+            caller, 330i64,
+        )
+        assert g_ok is .Some(.Ok { .. })
+        assert db.query_text("SELECT assignee_agent FROM task WHERE id = 't-sw';")? == "a2"
+        assert db.query_text("SELECT model_override FROM task WHERE id = 't-sw';")? == "codex:gpt-5"
+        assert db.query_i64("SELECT COUNT(*) FROM participant WHERE conversation_id = 'c-tsw';")? == 1i64
+        assert db.query_text("SELECT agent_id FROM participant WHERE conversation_id = 'c-tsw';")? == "a2"
+    }
+}
+
+// ============================================================================
+// 6. M-060, M-062, M-063, M-064, M-084: dictation, UTF-8 naming/title,
+//    ReplySuggestions, live commands/inventory, native asks, Mentions.wake,
+//    workspace drafts, AVIF validation & resetContext
+// ============================================================================
+
+test "W3B-5 M-060/M-062/M-063/M-064/M-084 dictation, naming, commands, asks, mentions, workspace drafts, AVIF" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-m062")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. M-060 Dictation WAV validation (16 kHz mono PCM16 WAV)
+        let good_wav = w3b5_make_pcm16_wav_b64(16000u32, 1u16, 16u16, 32u64)
+        let bad_rate_wav = w3b5_make_pcm16_wav_b64(44100u32, 1u16, 16u16, 32u64)
+        let bad_ch_wav = w3b5_make_pcm16_wav_b64(16000u32, 2u16, 16u16, 32u64)
+        assert conv_valid_dictation_wav(good_wav)
+        assert !conv_valid_dictation_wav(bad_rate_wav)
+        assert !conv_valid_dictation_wav(bad_ch_wav)
+        assert !conv_valid_dictation_wav("bm90LWEtd2F2")
+
+        // 2. M-062 UTF-8 codepoint-safe naming & title helpers (CJK + emoji!)
+        let long_cjk = "修复登录页面侧边栏点击无响应并且需要同步更新所有测试和文档以及发布说明"
+        let derived_cjk = conv_derive_title(long_cjk)
+        let .Some(dc) = derived_cjk else { assert false; return }
+        assert dc.ends_with("…")
+        assert conv_strip_channel_mark("[Telegram] alice (123)\nFix auth") == "Fix auth"
+        assert conv_unmarkdown("## **Ship** `v2` [docs](https://example.com)") == "Ship v2 docs"
+        assert conv_tidy_title("标题: 「修复登录」") == .Some("修复登录")
+        assert conv_clean_session_title("  Fix\t\nsidebar  ") == .Some("Fix sidebar")
+        assert conv_derive_title("```\nignored\n```\nFix sidebar") == .Some("Fix sidebar")
+        assert conv_derive_from_message("", "{\"attachments\":[{\"name\":\"design-spec.pdf\",\"contentType\":\"application/pdf\"}]}", CONV_DERIVED_TITLE_MAX) == .Some("design-spec.pdf")
+
+        // ReplySuggestions cleaner (reply-suggestions.ts:cleanSuggestion)
+        assert conv_clean_suggestion("  Ship it now  ") == .Some("Ship it now")
+        assert conv_clean_suggestion("#123 looks good") == .Some("#123 looks good")
+        assert conv_clean_suggestion("none.") == .None
+        assert conv_clean_suggestion("/clear") == .None
+        assert conv_clean_suggestion("@Alice ping") == .None
+        assert conv_clean_suggestion("# Heading") == .None
+        assert conv_clean_suggestion("```code```") == .None
+
+        // Seed base entities for live ops tests
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100),
+                      ('a3', 'Bob Jr', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'MiscProj', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-grp', 'p1', 'group', 'GroupChat', 'free', 'a1', 1, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-grp', 'a1', 0, 100), ('c-grp', 'a2', 0, 100), ('c-grp', 'a3', 0, 100);
+             INSERT INTO prompt_shortcut (id, name, slug, prompt, project_id, created_at, updated_at)
+               VALUES ('ps-1', 'Human Display Name', 'deploy-staging', 'Deploy to staging', 'p1', 100, 100),
+                      ('ps-2', 'Clear Cmd', 'clear', 'should be filtered', NULL, 100, 100);",
+        )?
+
+        // 3. M-062 Live commands uses prompt_shortcut.slug (NOT name!) and filters /clear!
+        let r_cmds = domain_conversations_dispatch(
+            db, mut rt, "conversations", "commands",
+            "{\"conversationId\":\"c-grp\"}",
+            caller, 200i64,
+        )
+        let .Some(.Ok { result_json: cj, .. }) = r_cmds else { assert false; return }
+        assert cj.contains("\"name\":\"deploy-staging\"")
+        assert !cj.contains("Human Display Name")
+        assert !cj.contains("\"name\":\"clear\"")
+
+        // 4. M-062 Native asks bridge (observe + inbox mirror + answerAsk preserves option + freeform text + clear)!
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+               VALUES ('ask-r1', 'c-grp', 1, 'message', 'agent', 'a1', '', 'waiting_for_input',
+                 '{\"ask\":{\"requestId\":\"req-1\",\"questions\":[{\"id\":\"q1\",\"question\":\"Which env?\",\"options\":[{\"label\":\"prod\"}]}]}}',
+                 210, 210);",
+        )?
+        let ask_obs = conv_observe_native_ask(
+            db, "c-grp", "ask-r1",
+            .Some("{\"requestId\":\"req-1\",\"questions\":[{\"id\":\"q1\",\"question\":\"Which env?\",\"options\":[{\"label\":\"prod\"}]}]}"),
+            215i64,
+        )?
+        assert ask_obs
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE id = 'ask:ask-r1:req-1' AND archived = 0;")? == 1i64
+
+        // Without a live fenced session, answerAsk safely returns answered:false; conv_clear_native_ask clears ask & archives inbox!
+        let r_ans = domain_conversations_dispatch(
+            db, mut rt, "conversations", "answerAsk",
+            "{\"conversationId\":\"c-grp\",\"messageId\":\"ask-r1\",\"requestId\":\"req-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"selected\":[\"prod\"],\"text\":\"after smoke test\"}}}}",
+            caller, 220i64,
+        )
+        let .Some(.Ok { result_json: ans_j, .. }) = r_ans else { assert false; return }
+        assert ans_j == "{\"answered\":false}"
+
+        let cleared = conv_clear_native_ask(db, "ask-r1", .Some("req-1"), 225i64)?
+        assert cleared
+        assert db.query_text("SELECT status FROM message WHERE id = 'ask-r1';")? == "working"
+        assert db.query_i64("SELECT archived FROM inbox_item WHERE id = 'ask:ask-r1:req-1';")? == 1i64
+
+        // 5. M-063 Mentions.wake: start-of-line @Name, longest-name-first + no self-wake + WAKE_BUDGET = 5!
+        let members: Vec<(str, str)> = [("a1", "Alice"), ("a2", "Bob"), ("a3", "Bob Jr")]
+        let hit = conv_named_in("@Bob Jr please check\n@Alice self mention\nmid-line @Bob ignored", members, "a1")
+        assert hit.len() == 1u64
+        assert hit[0] == "a3"
+        assert conv_judge_mention(1i64) == "wake"
+        assert conv_judge_mention(5i64) == "wake_last"
+        assert conv_judge_mention(6i64) == "capped"
+
+        // Drive 5 wakes on root message 'mr-0' -> 5th emits wake_budget notice, 6th is capped!
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, root_message_id, created_at, updated_at)
+               VALUES ('mr-0', 'c-grp', 2, 'message', 'user', NULL, 'Start chain', 'done', NULL, 230, 230),
+                      ('mr-1', 'c-grp', 3, 'message', 'agent', 'a1', '@Bob handing off', 'done', 'mr-0', 231, 231),
+                      ('mr-2', 'c-grp', 4, 'message', 'agent', 'a2', '@Alice back to you', 'done', 'mr-0', 232, 232),
+                      ('mr-3', 'c-grp', 5, 'message', 'agent', 'a1', '@Bob again', 'done', 'mr-0', 233, 233),
+                      ('mr-4', 'c-grp', 6, 'message', 'agent', 'a2', '@Alice again', 'done', 'mr-0', 234, 234),
+                      ('mr-5', 'c-grp', 7, 'message', 'agent', 'a1', '@Bob fifth wake', 'done', 'mr-0', 235, 235),
+                      ('mr-6', 'c-grp', 8, 'message', 'agent', 'a2', '@Alice sixth capped', 'done', 'mr-0', 236, 236);
+             UPDATE conversation SET last_seq = 8 WHERE id = 'c-grp';",
+        )?
+        let w1 = domain_conv_mentions_wake(db, "mr-1", 241i64)?
+        let w2 = domain_conv_mentions_wake(db, "mr-2", 242i64)?
+        let w3 = domain_conv_mentions_wake(db, "mr-3", 243i64)?
+        let w4 = domain_conv_mentions_wake(db, "mr-4", 244i64)?
+        let w5 = domain_conv_mentions_wake(db, "mr-5", 245i64)?
+        let w6 = domain_conv_mentions_wake(db, "mr-6", 246i64)?
+        assert w1.len() == 1u64
+        assert w2.len() == 1u64
+        assert w3.len() == 1u64
+        assert w4.len() == 1u64
+        assert w5.len() == 1u64
+        assert w6.len() == 0u64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-grp' AND kind = 'system' AND data LIKE '%wake_budget%';")? == 1i64
+
+        // 6. M-063 Workspace draft (_domain_workspace_drafts) projection, setSteward, and promotion on first send!
+        db.exec(
+            "INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)
+               VALUES ('t-ws', 'p1', 'WS Task', '', 'in_progress', 'a1', 100, 100);
+             CREATE TEMP TABLE IF NOT EXISTS _domain_workspace_drafts (
+                conversation_id TEXT PRIMARY KEY,
+                task_id TEXT,
+                directory_id TEXT,
+                machine_id TEXT,
+                agent_id TEXT,
+                name TEXT,
+                name_source TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             INSERT INTO _domain_workspace_drafts (conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at)
+               VALUES ('ws-draft-1', 't-ws', '', 'm1', 'a1', 'Workspace Draft', 'agent', 250, 250);",
+        )?
+        let ws_proj = domain_conversations_project_state(db, rt, "conversations.ws-draft-1", false, 255i64)
+        let .Some(wsp) = ws_proj else { assert false; return }
+        let wsp_j = w3b5_snap_json(wsp)
+        assert wsp_j.contains("\"id\":\"ws-draft-1\"")
+        assert wsp_j.contains("\"name\":\"Workspace Draft\"")
+        assert wsp_j.contains("\"stewardId\":\"a1\"")
+
+        let ws_st = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"ws-draft-1\",\"agentId\":\"a2\"}",
+            caller, 260i64,
+        )
+        assert ws_st is .Some(.Ok { .. })
+        assert db.query_text("SELECT agent_id FROM _domain_workspace_drafts WHERE conversation_id = 'ws-draft-1';")? == "a2"
+
+        let ws_send = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"ws-draft-1\",\"text\":\"Promote workspace draft!\"}",
+            caller, 270i64,
+        )
+        assert ws_send is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM _domain_workspace_drafts WHERE conversation_id = 'ws-draft-1';")? == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM conversation WHERE id = 'ws-draft-1';")? == 1i64
+
+        // 7. M-064 AVIF ftyp validation + no-op suppression in setLeaderProfile, and resetContext text + last_seq!
+        // Fake 12-byte AVIF without 'ftyp' at bytes 4..7 MUST be rejected!
+        let fake_avif_b64 = host_base64_encode(host_str_bytes("0000XXXXavif").view_of())
+        let r_bad_avif = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setLeaderProfile",
+            "{\"name\":\"Leader\",\"avatarSeed\":\"image:data:image/avif;base64,${fake_avif_b64}\"}",
+            caller, 280i64,
+        )
+        assert r_bad_avif is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        // Real ISO-BMFF ftypavif header MUST be accepted, and repeating identical profile suppresses events!
+        let good_avif_buf = std.bytes.Bytes.with_capacity(12)
+        good_avif_buf.push_byte(0u8)
+        good_avif_buf.push_byte(0u8)
+        good_avif_buf.push_byte(0u8)
+        good_avif_buf.push_byte(28u8)
+        good_avif_buf.push_str("ftypavif")
+        let good_avif_b64 = host_base64_encode(good_avif_buf.view_of())
+        let r_good_avif = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setLeaderProfile",
+            "{\"name\":\"Leader\",\"avatarSeed\":\"image:data:image/avif;base64,${good_avif_b64}\"}",
+            caller, 285i64,
+        )
+        let .Some(.Ok { events: ev1, .. }) = r_good_avif else { assert false; return }
+        assert ev1.len() == 1u64
+
+        let r_noop_prof = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setLeaderProfile",
+            "{\"name\":\"Leader\",\"avatarSeed\":\"image:data:image/avif;base64,${good_avif_b64}\"}",
+            caller, 290i64,
+        )
+        let .Some(.Ok { events: ev2, .. }) = r_noop_prof else { assert false; return }
+        assert ev2.len() == 0u64
+
+        // resetContext inserts "Context cleared. New session." and advances participant.last_seq!
+        db.exec("UPDATE message SET status = 'done' WHERE conversation_id = 'c-grp' AND status IN ('queued', 'working');")?
+        let r_rc = domain_conversations_dispatch(
+            db, mut rt, "conversations", "resetContext",
+            "{\"conversationId\":\"c-grp\"}",
+            caller, 300i64,
+        )
+        assert r_rc is .Some(.Ok { .. })
+        let rc_seq = db.query_i64("SELECT seq FROM message WHERE conversation_id = 'c-grp' AND text = 'Context cleared. New session.' LIMIT 1;")?
+        assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id = 'c-grp' AND agent_id = 'a1';")? >= rc_seq
+    }
+}
+
+// ============================================================================
+// 7. #1058 Regressions: Live Local Graceful Cancel & withdraw_hold, No
+//    Retroactive Mention Wake, Real Oneshot tryTitle/suggestReply + Dedup,
+//    and scope.ts:251 isSoloChat Parity
+// ============================================================================
+
+test "W3B-5 #1058 regressions live graceful cancel, no retroactive wake, real oneshot tryTitle/suggestReply, isSoloChat" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-1058")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let cancel_log = std.path.join(tmp.path(), "cancel.log")
+        let oneshot_count = std.path.join(tmp.path(), "oneshot.count")
+        let mock_acp_body = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-live-1"}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' "$line" >> "$CANCEL_LOG"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CANCEL_ACK"}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '1\n' >> "$COUNT_FILE"
+      case "$line" in
+        *'Predict the next message'*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Run the integration suite"}}}}\n'
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Auth Sidebar Fix"}}}}\n'
+          ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let mock_acp = "CANCEL_LOG='${cancel_log}'\nCOUNT_FILE='${oneshot_count}'\n${mock_acp_body}"
+        let rt = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", mock_acp], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'RegProj', 'project', 100, 100);
+             INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)
+               VALUES ('t1', 'p1', 'Task1', '', 'in_progress', 'a1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, task_id, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-live', 'p1', 'group', 'LiveChat', 'free', NULL, 'a1', 2, 100, 100),
+                      ('c-multi', 'p1', 'group', 'MultiChat', 'free', NULL, 'a1', 2, 100, 100),
+                      ('c-sug', 'p1', 'group', 'SugChat', 'free', NULL, 'a1', 2, 100, 100),
+                      ('c-task', 'p1', 'group', 'TaskChat', 'task', 't1', 'a1', 0, 100, 100),
+                      ('c-proj', 'p1', 'group', 'ProjChat', 'project', NULL, 'a1', 0, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-live', 'a1', 0, 100),
+                      ('c-multi', 'a1', 0, 100), ('c-multi', 'a2', 0, 100),
+                      ('c-sug', 'a1', 0, 100),
+                      ('c-task', 'a1', 0, 100), ('c-task', 'a2', 0, 100),
+                      ('c-proj', 'a1', 0, 100), ('c-proj', 'a2', 0, 100);
+             INSERT INTO session (id, conversation_id, agent_id, runtime, cwd, purpose, retired, created_at, updated_at)
+               VALUES ('s-sug', 'c-sug', 'a1', 'claude', '${tmp.path()}', 'chat', 0, 100, 100);
+             UPDATE participant SET session_id = 's-sug' WHERE conversation_id = 'c-sug' AND agent_id = 'a1';
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, revision, root_message_id, reply_to_id, created_at, updated_at)
+               VALUES ('live-u1', 'c-live', 1, 'message', 'user', NULL, 'Start work', 'done', 1, NULL, NULL, 100, 100),
+                      ('live-r1', 'c-live', 2, 'message', 'agent', 'a1', '', 'working', 1, 'live-u1', 'live-u1', 101, 101),
+                      ('multi-u1', 'c-multi', 1, 'message', 'user', NULL, 'Old turn', 'done', 1, NULL, NULL, 100, 100),
+                      ('multi-r1', 'c-multi', 2, 'message', 'agent', 'a1', '@Bob historical mention', 'done', 1, 'multi-u1', 'multi-u1', 101, 101),
+                      ('sug-u1', 'c-sug', 1, 'message', 'user', NULL, 'Fixed the parser bug', 'done', 1, NULL, NULL, 100, 100),
+                      ('sug-r1', 'c-sug', 2, 'message', 'agent', 'a1', 'Great, all unit tests pass now.', 'done', 1, 'sug-u1', 'sug-u1', 101, 101);",
+        )?
+
+        // 1. Live local AcpClient graceful cancel sends `session/cancel` without killing child & queued withdraw calls `engine.withdraw_hold`!
+        let live_row = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "s-live", agent_id: .Some("a1"), conversation_id: .Some("c-live"),
+            project_id: .Some("p1"), task_id: .None, runtime: "claude", cwd: tmp.path(),
+            model: "", purpose: "chat", at: 150i64,
+        })?
+        let live_sess = api_open_live_session(db, mut rt, live_row, .Chat, .None, .None, .None, 150i64)?
+        live_sess.active_turn_id = .Some("live-r1")
+        live_sess.engine.capabilities.withdraw = true
+        assert live_sess.engine.enqueue_hold("hold-r2", "queued prompt", 155i64)
+        rt.sessions.push(move live_sess)
+
+        // Queued withdraw calls engine.withdraw_hold (NOT client.control)!
+        assert conv_graceful_cancel_live_turn(mut rt, "c-live", "hold-r2", true)
+        assert rt.sessions[0].engine.holds.is_empty()
+
+        // Active turn stop sends real JSON-RPC `session/cancel` and keeps child alive, marking row `'stopping'`!
+        let r_stop = domain_conversations_dispatch(
+            db, mut rt, "conversations", "stop",
+            "{\"conversationId\":\"c-live\"}",
+            caller, 160i64,
+        )
+        let .Some(.Ok { result_json: stop_j, .. }) = r_stop else { assert false; return }
+        assert stop_j.contains("\"status\":\"stopping\"")
+        assert host_api_session_is_live(rt.sessions[0])
+        // Wait event-driven via AcpClient.poll_events for the mock ACP's CANCEL_ACK after `session/cancel`!
+        let saw_cancel_ack = false
+        for _attempt in 0u64..40u64 {
+            let b = std.mem.replace(mut rt.sessions[0].backend, .Closed)
+            let got: Vec<DriverEvent> = match move b {
+                .Local { client } => {
+                    let evs = client.poll_events(50u64)
+                    api_restore_backend(mut rt.sessions[0], .Local { client: move client })
+                    move evs
+                },
+                other => { api_restore_backend(mut rt.sessions[0], move other); [] },
+            }
+            for ev in move got {
+                if ev.payload is .TextDelta { text } && text.contains("CANCEL_ACK") {
+                    saw_cancel_ack = true
+                }
+            }
+            if saw_cancel_ack { break }
+        }
+        assert saw_cancel_ack
+        let log_buf = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(cancel_log, mut log_buf)?
+        assert log_buf.into_str_lossy().contains("\"method\":\"session/cancel\"")
+
+        // 2. User `conversations.send` in a multi-agent chat MUST NOT retroactively wake older agent reply `@Bob`!
+        let r_send = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-multi\",\"text\":\"Fresh unrelated user message\"}",
+            caller, 200i64,
+        )
+        assert r_send is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-multi' AND json_extract(data, '$.wokeBy') = 'mention';")? == 0i64
+        assert db.query_text("SELECT mentions FROM message WHERE id = 'multi-r1';")? == "[]"
+        // Direct call on the now-superseded historical reply must also refuse to wake!
+        assert domain_conv_mentions_wake(db, "multi-r1", 205i64)?.is_empty()
+
+        // 3. Real oneshot `tryTitle` + `suggestReply` + `(cid, last_seq)` cache dedup!
+        let r_try = domain_conversations_dispatch(
+            db, mut rt, "conversations", "tryTitle",
+            "{\"agentId\":\"a1\",\"text\":\"Completely different raw input text\"}",
+            caller, 250i64,
+        )
+        let .Some(.Ok { result_json: try_j, .. }) = r_try else { assert false; return }
+        assert try_j.contains("\"title\":\"Auth Sidebar Fix\"")
+        assert !try_j.contains("Completely different raw input text")
+
+        let r_en = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setReplySuggestions",
+            "{\"enabled\":true}",
+            caller, 260i64,
+        )
+        assert r_en is .Some(.Ok { .. })
+
+        let r_sug1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "suggestReply",
+            "{\"conversationId\":\"c-sug\",\"messageId\":\"sug-r1\",\"revision\":1}",
+            caller, 270i64,
+        )
+        let .Some(.Ok { result_json: sug1_j, .. }) = r_sug1 else { assert false; return }
+        assert sug1_j == "{\"text\":\"Run the integration suite\"}"
+
+        // Second identical suggestReply MUST serve from `(cid, last_seq)` cache without invoking oneshot again!
+        let r_sug2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "suggestReply",
+            "{\"conversationId\":\"c-sug\",\"messageId\":\"sug-r1\",\"revision\":1}",
+            caller, 280i64,
+        )
+        let .Some(.Ok { result_json: sug2_j, .. }) = r_sug2 else { assert false; return }
+        assert sug2_j == "{\"text\":\"Run the integration suite\"}"
+        let cnt_buf = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(oneshot_count, mut cnt_buf)?
+        let cnt_text = cnt_buf.into_str_lossy()
+        // Exactly 2 oneshot turns total: 1 for tryTitle + 1 for suggestReply (2nd suggestReply hit cache)!
+        let oneshot_lines: u64 = 0
+        for ci in 0..cnt_text.len() {
+            if cnt_text.byte(ci) == '\n' { oneshot_lines += 1u64 }
+        }
+        assert oneshot_lines == 2u64
+
+        // 4. `conv_is_solo_chat` parity with `scope.ts:251`!
+        let .Some(c_free2) = domain_conv_load_persisted(db, "c-multi")? else { assert false; return }
+        let .Some(c_proj2) = domain_conv_load_persisted(db, "c-proj")? else { assert false; return }
+        let .Some(c_task2) = domain_conv_load_persisted(db, "c-task")? else { assert false; return }
+        assert conv_is_solo_chat(c_free2, 2u64)
+        assert conv_is_solo_chat(c_proj2, 2u64)
+        assert conv_is_solo_chat(c_task2, 1u64)
+        assert !conv_is_solo_chat(c_task2, 2u64)
+    }
+}

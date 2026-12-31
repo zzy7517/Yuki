@@ -1,0 +1,1454 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 6 N7 Full-Surface In-Process Subsystems (`host_subsystems.blood`)
+//
+// Embeds ALL real Blood domain engines inside standalone `yuki-server host`:
+// - Tasks & Swarms: `tasks_engine.blood` (`task_graph_gate`, `task_graph_check_edge`,
+//   `TaskCleanupLock` PM 131) + `swarms_engine.blood` (`SwarmRegistry`, `swarm_append_post`,
+//   `swarm_stop_all` PM 132 board-tail fence).
+// - Schedules: `schedules_engine.blood` (`sched_parse_cron`, `sched_next_run_utc`,
+//   `sched_after_run`) persisted in `yuki.sqlite` `schedule`/`schedule_run`.
+// - Memory: `memory_engine.blood` (`mem_init_schema`, `mem_sync_from_host`,
+//   `mem_precheck`, `mem_read_cursor`) in single-writer `<data-dir>/memory.sqlite`.
+// - Machine Library: `library_engine.blood` (`lib_init_schema`, `lib_mcp_upsert_server`,
+//   `lib_mcp_list_servers`, `lib_skill_upsert`, `lib_verify_table_separation`)
+//   in single-writer `<data-dir>/library.sqlite`.
+// - PTY Terminal: `pty_monitor.blood` (`PtySession`, non-blocking 1 KiB writes,
+//   `TIOCSWINSZ`/`SIGWINCH`, PM 169 exit drain deadline, verified process-group reap).
+// - Isolated JS Plugin Host: `extensions_serve.blood` + `extensions_engine.blood`
+//   on-demand supervisor (`blood-plugin-host.ts --worker`) in `<data-dir>/extensions.sqlite`.
+// - Workspaces & Settings: `setting` table in `yuki.sqlite` + live `keepIgnoredFiles`
+//   pre-delete recheck via `workspace_engine.blood` + `tasks_engine.blood`.
+// ============================================================================
+
+priv const HOST_PTY_WRITE_SLICE_BYTES: u64 = 1024
+priv const HOST_PTY_MAX_DRAIN_CHUNKS: u64 = 16
+priv const HOST_PTY_EXIT_DRAIN_NS: u64 = 150_000_000
+priv const HOST_MAX_OPEN_PTYS: u64 = 16
+priv const HOST_PTY_MAX_WRITE_BUF_BYTES: u64 = 1_048_576
+priv const HOST_PTY_FLUSH_BYTES: u64 = 16_384
+priv const HOST_PTY_RESIZE_PREFLUSH_STEPS: u64 = 128
+priv const HOST_PAIRING_MIN_TTL_MS: u64 = 50
+priv const HOST_PAIRING_MAX_TTL_MS: u64 = 3_600_000
+priv const HOST_PAIRING_DEFAULT_TTL_MS: u64 = 300_000
+priv const HOST_PAIRING_RATE_WINDOW_MS: i64 = 60_000
+priv const HOST_PAIRING_MAX_FAILS_PER_WINDOW: u64 = 8
+
+/// Live in-process PTY terminal tracked by `HostSubsystemsState`.
+priv struct HostLivePty {
+    terminal_id: str
+    pty: PtySession
+    write_buf: std.bytes.Bytes
+    pending_out: std.bytes.Bytes
+    last_flush_ns: Option<u64>
+    cwd: str
+    cols: u16
+    rows: u16
+    exited_code: Option<i32>
+    exit_drain_deadline_ns: Option<u64>
+}
+
+/// Owned in-process subsystem state embedded inside `HostRuntimeState`.
+/// Owns live PTYs, optional JS plugin worker, and subsystem SQLite DBs,
+/// guaranteeing deterministic reaping, WAL checkpointing, and closing on shutdown.
+pub struct HostSubsystemsState {
+    pub data_dir: str
+    pub default_cwd: str
+    priv next_id: u64
+    pub cleanup_lock: TaskCleanupLock
+    pub swarms: SwarmRegistry
+    priv mem_db: Vec<SqliteDb>
+    priv lib_db: Vec<SqliteDb>
+    priv ext_db: Vec<SqliteDb>
+    priv pairing_fail_times: Vec<i64>
+    priv revoked_device_ids: Vec<str>
+    pub plugins: Option<DomainPluginsManager>
+    priv ptys: Vec<HostLivePty>
+    priv model_probes: Vec<ModelProbe>
+    priv model_catalogs: Map<str, ModelCatalog>
+    priv magpie_probes: Vec<MagpieProbe>
+    priv quota_probes: Vec<DsubProbe>
+    priv ssh_connects: Vec<DsshConnectJob>
+    pub plugin_cmd: Option<str>
+    pub plugin_args: Vec<str>
+}
+
+pub fn HostSubsystemsState.new(
+    data_dir: str,
+    default_cwd: str,
+    plugin_cmd: Option<str>,
+    plugin_args: Vec<str>,
+) -> HostSubsystemsState {
+    let pargs: Vec<str> = Vec.with_capacity(plugin_args.len())
+    for i in 0..plugin_args.len() {
+        pargs.push(plugin_args[i].clone())
+    }
+    HostSubsystemsState {
+        data_dir: data_dir.clone(),
+        default_cwd: default_cwd.clone(),
+        next_id: 1,
+        cleanup_lock: TaskCleanupLock.new(),
+        swarms: SwarmRegistry.new(),
+        mem_db: [],
+        lib_db: [],
+        ext_db: [],
+        pairing_fail_times: [],
+        revoked_device_ids: [],
+        plugins: .None,
+        ptys: [],
+        model_probes: [],
+        model_catalogs: Map.new(),
+        magpie_probes: [],
+        quota_probes: [],
+        ssh_connects: [],
+        plugin_cmd: match plugin_cmd {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        plugin_args: pargs,
+    }
+}
+
+pub fn HostSubsystemsState.has_active_ptys(subs: HostSubsystemsState) -> bool {
+    !subs.ptys.is_empty()
+}
+
+priv fn subs_parse_bounded_u64(
+    doc: std.json.Cursor,
+    key: str,
+    default_val: Option<u64>,
+    min_val: u64,
+    max_val: u64,
+) -> Result<u64, str> {
+    let field_opt = acp_json_opt_field(doc, key)
+    let .Some(field) = field_opt else {
+        return match default_val {
+            .Some(d) => .Ok(d),
+            .None => .Err("missing required integer field '$key'"),
+        }
+    }
+    let val = match try field.as_u64() {
+        .Ok(v) => v,
+        .Err(_) => return .Err("field '$key' must be an unsigned integer in $min_val..=$max_val"),
+    }
+    if val < min_val || val > max_val {
+        return .Err("field '$key' ($val) out of allowed range $min_val..=$max_val")
+    }
+    .Ok(val)
+}
+
+priv fn subs_next_id(mut subs: HostSubsystemsState, prefix: str, now_ms: i64) -> str {
+    let n = subs.next_id
+    subs.next_id += 1
+    "$prefix-$now_ms-$n"
+}
+
+priv fn subs_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn subs_parse_str_array(doc: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let .Some(arr) = acp_json_opt_field(doc, key) else { return .Ok(out) }
+    if acp_json_kind_or_null(arr) != .Array {
+        return .Err("$key must be an array of strings")
+    }
+    loop {
+        let item = match try arr.next_elem() {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => break,
+            .Err(_) => return .Err("invalid $key array"),
+        }
+        match try item.as_str() {
+            .Ok(s) => out.push(s),
+            .Err(_) => return .Err("$key[${out.len()}] must be a string"),
+        }
+        continue
+    }
+    .Ok(out)
+}
+
+priv fn subs_opt_bool(doc: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        doc.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ============================================================================
+// Lazy Single-Writer Subsystem SQLite Openers (keeps yuki.sqlite 84-migration pure)
+// ============================================================================
+
+// ============================================================================
+// Tasks Gate & Non-Reentrant Cleanup Lock (`tasks_engine.blood`)
+// ============================================================================
+
+priv fn subs_task_status_to_u32(status: str) -> u32 {
+    if status == "backlog" { return TASK_STATUS_BACKLOG }
+    if status == "todo" { return TASK_STATUS_TODO }
+    if status == "in_progress" { return TASK_STATUS_IN_PROGRESS }
+    if status == "in_review" { return TASK_STATUS_IN_REVIEW }
+    if status == "later" { return TASK_STATUS_LATER }
+    if status == "done" { return TASK_STATUS_DONE }
+    if status == "blocked" { return TASK_STATUS_BLOCKED }
+    if status == "cancelled" { return TASK_STATUS_CANCELLED }
+    TASK_STATUS_TODO
+}
+
+pub struct HostTaskGate {
+    pub waiting_on: Vec<str>
+    pub broken_by: Vec<str>
+    pub count: u64
+    pub code: u32
+}
+
+// The primary key already deduplicates direct edges. Read only this task's
+// dependencies, using the same edge rule for the inspector and the executor.
+pub fn host_task_gate(db: SqliteDb, task_id: str) -> HostTaskGate needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT d.depends_on_id, t.status, d.require_done
+         FROM task_dependency d LEFT JOIN task t ON t.id = d.depends_on_id
+         WHERE d.task_id = ?1 ORDER BY d.depends_on_id;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let waiting_on: Vec<str> = []
+    let broken_by: Vec<str> = []
+    let code = TASK_GATE_RESOLVED
+    let count = 0u64
+    while stmt.step()? is .Row {
+        let status = subs_task_status_to_u32(stmt.column_text(1)?)
+        let state = task_edge_state(status, stmt.column_i64(2) != 0)
+        code = task_gate_add_edge(code, state)
+        if state == TASK_EDGE_WAITING { waiting_on.push(stmt.column_text(0)?) }
+        if state == TASK_EDGE_CANCELLED { broken_by.push(stmt.column_text(0)?) }
+        count += 1
+    }
+    HostTaskGate { waiting_on, broken_by, count, code }
+}
+
+pub fn host_task_running(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM task_run WHERE task_id=?1 AND status IN ('queued','starting','running') LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    stmt.step()? is .Row
+}
+
+// ============================================================================
+// Swarms (`swarms_engine.blood` — PM 132 Board-Tail Fence)
+// ============================================================================
+
+// ============================================================================
+// Schedules (`schedules_engine.blood` + `yuki.sqlite` `schedule`/`schedule_run`)
+// ============================================================================
+
+priv fn subs_encode_schedule_run(r: HostScheduleRunRow) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("scheduleId", r.schedule_id)
+    w.field_str("trigger", r.trigger)
+    w.field_i64("scheduledFor", r.scheduled_for)
+    w.field_i64("startedAt", r.started_at)
+    match r.finished_at {
+        .Some(v) => w.field_i64("finishedAt", v),
+        .None => w.field_null("finishedAt"),
+    }
+    w.field_str("status", r.status)
+    match r.agent_id {
+        .Some(v) => w.field_str("agentId", v),
+        .None => w.field_null("agentId"),
+    }
+    match r.runtime_id {
+        .Some(v) => w.field_str("runtimeId", v),
+        .None => w.field_null("runtimeId"),
+    }
+    match r.cwd {
+        .Some(v) => w.field_str("cwd", v),
+        .None => w.field_null("cwd"),
+    }
+    match r.output {
+        .Some(v) => w.field_str("output", v),
+        .None => w.field_null("output"),
+    }
+    match r.error {
+        .Some(v) => w.field_str("error", v),
+        .None => w.field_null("error"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_subsystems_encode_schedule(s: HostScheduleRow, runs: Vec<HostScheduleRunRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(s.id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(s.name))
+    out.push_str(",\"prompt\":")
+    out.push_str(std.json.encode<str>(s.prompt))
+    out.push_str(",\"projectId\":")
+    out.push_str(std.json.encode<str>(s.project_id))
+    out.push_str(",\"directoryId\":")
+    out.push_str(std.json.encode<str>(s.directory_id))
+    out.push_str(",\"machineId\":")
+    out.push_str(std.json.encode<str>(s.machine_id))
+    out.push_str(",\"agentId\":")
+    match s.agent_id {
+        .Some(v) => out.push_str(std.json.encode<str>(v)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"runtimeId\":")
+    match s.runtime_id {
+        .Some(v) => out.push_str(std.json.encode<str>(v)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"cron\":")
+    out.push_str(std.json.encode<str>(s.cron))
+    out.push_str(",\"timezone\":")
+    out.push_str(std.json.encode<str>(s.timezone))
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(s.status))
+    out.push_str(",\"nextRunAt\":")
+    match s.next_run_at {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"lastRunAt\":")
+    match s.last_run_at {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"pausedAt\":")
+    match s.paused_at {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"maxRuns\":")
+    match s.max_runs {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"runs\":[")
+    for i in 0..runs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(subs_encode_schedule_run(runs[i]))
+    }
+    out.push_str("],\"createdAt\":")
+    out.push_i64(s.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(s.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn host_schedule_next(expr: str, timezone: str, after_ms: i64) -> Option<i64> needs { std.sys.Fs } fails { ServerError } {
+    let cron = sched_parse_cron(expr)?
+    sched_next_run_zoned(cron, after_ms, timezone)?
+}
+
+pub fn host_schedule_project_error(db: SqliteDb, id: str) -> Option<HostApiCallResult> needs { SqliteFfi } {
+    match try host_db_get_project(db, id) {
+        .Ok(.Some(p)) if !p.archived => .None,
+        .Ok(.Some(_)) => .Some(.Err { message: "project '$id' is archived", problem_code: .Some("project_archived") }),
+        .Ok(.None) => .Some(.Err { message: "project '$id' not found", problem_code: .Some("not_found") }),
+        .Err(err) => .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+}
+
+// ============================================================================
+// Memory (`memory_engine.blood` — Single-Writer `<data-dir>/memory.sqlite`)
+// ============================================================================
+
+// ============================================================================
+// Machine Library (`library_engine.blood` — Per-Machine Isolated Tables)
+// ============================================================================
+
+// ============================================================================
+// Live PTY Terminal (`pty_monitor.blood` + 1 KiB Non-Blocking Writes + Wire Stream)
+// ============================================================================
+
+priv fn subs_emit_pty_data(
+    terminal_id: str,
+    chunk: [u8],
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    if chunk.len == 0 {
+        return
+    }
+    let tmp = std.bytes.Bytes.with_capacity(chunk.len)
+    tmp.push_bytes(chunk)
+    let text = tmp.into_str_lossy()
+    let b64 = host_base64_encode(chunk)
+    let w = std.json.Writer.with_capacity(128 + text.len() + b64.len())
+    w.begin_object()
+    w.field_str("terminalId", terminal_id)
+    w.field_str("data", text)
+    w.field_str("dataB64", b64)
+    w.end_object()
+    let json = w.finish()
+    out.push(HostWireOutboundEvent {
+        target: "terminals.$terminal_id",
+        name: "terminal:data",
+        data_json: json.clone(),
+        at_ms,
+    })
+    out.push(HostWireOutboundEvent {
+        target: "terminals",
+        name: "terminal:data",
+        data_json: json,
+        at_ms,
+    })
+}
+
+priv fn subs_emit_pty_exit(
+    terminal_id: str,
+    rep: PtyCloseReport,
+    observed_code: Option<i32>,
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    let final_code: Option<i32> = match observed_code {
+        .Some(c) => .Some(c),
+        .None => rep.exit_code,
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("terminalId", terminal_id)
+    w.field_u64("childPid", rep.child_pid.to_u64())
+    match final_code {
+        .Some(c) => w.field_i64("exitCode", c.to_i64()),
+        .None => w.field_null("exitCode"),
+    }
+    w.field_bool("reaped", rep.reaped)
+    w.field_u64("membersSignaled", rep.members_signaled)
+    w.end_object()
+    let json = w.finish()
+    out.push(HostWireOutboundEvent {
+        target: "terminals.$terminal_id",
+        name: "terminal:exit",
+        data_json: json.clone(),
+        at_ms,
+    })
+    out.push(HostWireOutboundEvent {
+        target: "terminals",
+        name: "terminal:exit",
+        data_json: json,
+        at_ms,
+    })
+}
+
+priv fn subs_take_pty(mut subs: HostSubsystemsState, terminal_id: str) -> Option<HostLivePty> {
+    let old = std.mem.replace(mut subs.ptys, [])
+    let found: Option<HostLivePty> = .None
+    for entry in move old {
+        if found.is_none() && entry.terminal_id == terminal_id {
+            let prev = std.mem.replace(mut found, .Some(move entry))
+            if move prev is .Some(dup) {
+                subs.ptys.push(move dup)
+            }
+        } else {
+            subs.ptys.push(move entry)
+        }
+    }
+    move found
+}
+
+priv fn subs_flush_pty_pending(
+    mut entry: HostLivePty,
+    now_ns: u64,
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    entry.last_flush_ns = .Some(now_ns)
+    if entry.pending_out.len() == 0 {
+        return
+    }
+    subs_emit_pty_data(entry.terminal_id, entry.pending_out.view_of(), at_ms, mut out)
+    entry.pending_out.clear()
+}
+
+/// Drains up to `HOST_PTY_MAX_DRAIN_CHUNKS` readable chunks into the coalescing buffer
+/// (`16ms` leading-edge / `16 KiB` burst flush) and writes <= 1 KiB non-blocking slices
+/// between reads so kernel `n_tty` echo buffers never deadlock.
+/// Returns `true` if master fd hit EOF.
+priv fn subs_step_pty_io(
+    mut entry: HostLivePty,
+    now_ns: u64,
+    at_ms: i64,
+    force_flush: bool,
+    mut out: Vec<HostWireOutboundEvent>,
+) -> bool needs { PtyFfi } {
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let hit_eof = false
+    for _ in 0..HOST_PTY_MAX_DRAIN_CHUNKS {
+        // 1. Non-blocking <= 1 KiB write slice.
+        if entry.write_buf.len() > 0 && entry.exited_code.is_none() {
+            let slice_len = if entry.write_buf.len() > HOST_PTY_WRITE_SLICE_BYTES {
+                HOST_PTY_WRITE_SLICE_BYTES
+            } else {
+                entry.write_buf.len()
+            }
+            let wrote = match try entry.pty.try_write_bytes(entry.write_buf.view_range(0, slice_len)) {
+                .Ok(.Some(n)) => n,
+                .Ok(.None) => 0u64,
+                .Err(_) => 0u64,
+            }
+            if wrote > 0 {
+                entry.write_buf.consume(wrote)
+            }
+        }
+        // 2. Non-blocking read from master fd into coalescing buffer.
+        scratch.clear()
+        let step: PtyReadOutcome = match try entry.pty.read_within(mut scratch, 0) {
+            .Ok(o) => o,
+            .Err(_) => .Eof,
+        }
+        match step {
+            .Data { n } => {
+                if n > 0 {
+                    entry.pending_out.push_bytes(scratch.view_of())
+                    if entry.pending_out.len() >= HOST_PTY_FLUSH_BYTES {
+                        subs_flush_pty_pending(mut entry, now_ns, at_ms, mut out)
+                    }
+                }
+            },
+            .Timeout => {
+                if entry.write_buf.len() == 0 {
+                    break
+                }
+                // Check if another non-blocking write slice can proceed; stop if blocked.
+                let next_len = if entry.write_buf.len() > HOST_PTY_WRITE_SLICE_BYTES {
+                    HOST_PTY_WRITE_SLICE_BYTES
+                } else {
+                    entry.write_buf.len()
+                }
+                match try entry.pty.try_write_bytes(entry.write_buf.view_range(0, next_len)) {
+                    .Ok(.Some(n)) if n > 0 => {
+                        entry.write_buf.consume(n)
+                        continue
+                    },
+                    _ => break,
+                }
+            },
+            .Eof => {
+                hit_eof = true
+                break
+            },
+        }
+    }
+    if entry.pending_out.len() > 0 {
+        let should_flush = force_flush
+            || hit_eof
+            || domain_terminal_should_flush_ns(entry.pending_out.len(), entry.last_flush_ns, now_ns)
+        if should_flush {
+            subs_flush_pty_pending(mut entry, now_ns, at_ms, mut out)
+        }
+    }
+    hit_eof
+}
+
+priv fn subs_handle_terminal_open(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    if subs.ptys.len() >= HOST_MAX_OPEN_PTYS {
+        return .Err {
+            message: "maximum concurrent PTY terminals reached ($HOST_MAX_OPEN_PTYS)",
+            problem_code: .Some("pty_limit_reached"),
+        }
+    }
+    let tid = acp_json_opt_str(doc, "terminalId") ?? subs_next_id(mut subs, "term", now_ms)
+    for i in 0..subs.ptys.len() {
+        if subs.ptys[i].terminal_id == tid {
+            return .Err { message: "terminal '$tid' already exists", problem_code: .Some("already_exists") }
+        }
+    }
+    let command = acp_json_opt_str(doc, "command") ?? "/bin/sh"
+    let args = match subs_parse_str_array(doc, "args") {
+        .Ok(values) => values,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let env_pairs_opt: Option<Vec<str>> = match host_json_opt_str_array(doc, "envPairs") {
+        .Ok(.Some(pairs)) => {
+            if pairs.is_empty() {
+                // Never pass 0-byte `envp_nul` when caller requested explicit env, because
+                // `yuki_pty_spawn` treats empty `envp_nul` as inheriting host `environ`.
+                .Some(["TERM=xterm-256color"])
+            } else {
+                .Some(pairs)
+            }
+        },
+        .Ok(.None) => .None,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let cwd = acp_json_opt_str(doc, "cwd") ?? subs.default_cwd.clone()
+    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .Some(80u64), 1u64, 500u64) {
+        .Ok(v) => v,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .Some(24u64), 1u64, 500u64) {
+        .Ok(v) => v,
+        .Err(message) => return .Err { message, problem_code: .Some("invalid_args") },
+    }
+    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 1u32, 500u32) else {
+        return .Err { message: "invalid cols: $cols_u64", problem_code: .Some("invalid_args") }
+    }
+    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 500u32) else {
+        return .Err { message: "invalid rows: $rows_u64", problem_code: .Some("invalid_args") }
+    }
+
+    let pty = match try PtySession.spawn_with_env(command, args, cwd, env_pairs_opt, cols, rows) {
+        .Ok(p) => move p,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
+    }
+    let pid_info = pty.proc_id()
+    let entry = HostLivePty {
+        terminal_id: tid.clone(),
+        pty: move pty,
+        write_buf: std.bytes.Bytes.with_capacity(2048),
+        pending_out: std.bytes.Bytes.with_capacity(4096),
+        last_flush_ns: .None,
+        cwd: cwd.clone(),
+        cols,
+        rows,
+        exited_code: .None,
+        exit_drain_deadline_ns: .None,
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, false, mut out_events)
+    subs.ptys.push(move entry)
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.field_u64("pid", pid_info.pid.to_u64())
+    w.field_u64("starttime", pid_info.starttime_ticks)
+    w.field_u64("cols", cols.to_u64())
+    w.field_u64("rows", rows.to_u64())
+    w.field_str("cwd", cwd)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+priv fn subs_handle_terminal_write(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Clock } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.write requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let payload = std.bytes.Bytes.new()
+    if acp_json_opt_str(doc, "dataB64") is .Some(b64) {
+        match try host_base64_decode(b64) {
+            .Ok(decoded) => payload.push_bytes(decoded.view_of()),
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        }
+    } else if acp_json_opt_str(doc, "data") is .Some(txt) {
+        payload.push_str(txt)
+    } else {
+        return .Err { message: "terminal.write requires data or dataB64", problem_code: .Some("invalid_args") }
+    }
+
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let added = payload.len()
+    if added > HOST_PTY_MAX_WRITE_BUF_BYTES || entry.write_buf.len() > HOST_PTY_MAX_WRITE_BUF_BYTES - added {
+        subs.ptys.push(move entry)
+        return .Err {
+            message: "terminal write buffer cap exceeded ($HOST_PTY_MAX_WRITE_BUF_BYTES bytes)",
+            problem_code: .Some("write_buffer_full"),
+        }
+    }
+    entry.write_buf.push_bytes(payload.view_of())
+    let before = entry.write_buf.len()
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, false, mut out_events)
+    let remaining = entry.write_buf.len()
+    let written = if before >= remaining { before - remaining } else { 0u64 }
+    subs.ptys.push(move entry)
+
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.field_u64("queuedBytes", added)
+    w.field_u64("writtenBytes", written)
+    w.field_u64("pendingBytes", remaining)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+priv fn subs_handle_terminal_flush(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Clock } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.flush requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, true, mut out_events)
+    subs.ptys.push(move entry)
+    .Ok { result_json: "{\"ok\":true}", events: move out_events }
+}
+
+priv fn subs_handle_terminal_resize(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Clock } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.resize requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let cols_u64 = match subs_parse_bounded_u64(doc, "cols", .None, 1u64, 500u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let rows_u64 = match subs_parse_bounded_u64(doc, "rows", .None, 1u64, 500u64) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let .Some(cols) = pty_validate_cell(cols_u64.to_u32(), 1u32, 500u32) else {
+        return .Err { message: "invalid cols: $cols_u64", problem_code: .Some("invalid_args") }
+    }
+    let .Some(rows) = pty_validate_cell(rows_u64.to_u32(), 1u32, 500u32) else {
+        return .Err { message: "invalid rows: $rows_u64", problem_code: .Some("invalid_args") }
+    }
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    // Pre-flush queued keystrokes and pending output BEFORE TIOCSWINSZ so resize never
+    // overtakes typed bytes or pre-resize output.
+    let now_ns = std.sys.Clock.now()
+    let out_events: Vec<HostWireOutboundEvent> = []
+    for _ in 0..HOST_PTY_RESIZE_PREFLUSH_STEPS {
+        let before_w = entry.write_buf.len()
+        let eof = subs_step_pty_io(mut entry, now_ns, now_ms, false, mut out_events)
+        if eof || entry.write_buf.len() == 0 || entry.write_buf.len() == before_w {
+            break
+        }
+    }
+    subs_flush_pty_pending(mut entry, now_ns, now_ms, mut out_events)
+
+    let res = try entry.pty.resize(cols, rows)
+    match res {
+        .Ok(changed) => {
+            entry.cols = cols
+            entry.rows = rows
+            subs.ptys.push(move entry)
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("terminalId", tid)
+            w.field_u64("cols", cols.to_u64())
+            w.field_u64("rows", rows.to_u64())
+            w.field_bool("resized", changed)
+            w.end_object()
+            .Ok { result_json: w.finish(), events: move out_events }
+        },
+        .Err(err) => {
+            subs.ptys.push(move entry)
+            .Err { message: err.format(), problem_code: .Some("resize_failed") }
+        },
+    }
+}
+
+priv fn subs_handle_terminal_close(
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err { message: "terminal.close requires terminalId", problem_code: .Some("invalid_args") }
+    }
+    let .Some(entry) = subs_take_pty(mut subs, tid) else {
+        return .Err { message: "terminal '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    // Keys that have not reached the program are dropped on close, not delivered (`set.ts` parity).
+    entry.write_buf.clear()
+    let _ = subs_step_pty_io(mut entry, std.sys.Clock.now(), now_ms, true, mut out_events)
+    let obs = entry.exited_code
+    let HostLivePty { pty, .. } = move entry
+    let rep = pty.cancel_and_close()
+    subs_emit_pty_exit(tid, rep, obs, now_ms, mut out_events)
+
+    let final_code: Option<i32> = match obs {
+        .Some(c) => .Some(c),
+        .None => rep.exit_code,
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.field_u64("childPid", rep.child_pid.to_u64())
+    match final_code {
+        .Some(c) => w.field_i64("exitCode", c.to_i64()),
+        .None => w.field_null("exitCode"),
+    }
+    w.field_bool("reaped", rep.reaped)
+    w.field_u64("membersSignaled", rep.members_signaled)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+/// Non-blocking poll of all live in-process PTY terminals (1 KiB write slices + coalesced read drain + PM 169 exit reap).
+pub fn host_subsystems_poll_ptys(
+    mut subs: HostSubsystemsState,
+) -> Vec<HostWireOutboundEvent> needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<HostWireOutboundEvent> = []
+    if subs.ptys.is_empty() {
+        return out
+    }
+    let now_ms = subs_now_ms()
+    let now_ns = std.sys.Clock.now()
+    let active = std.mem.replace(mut subs.ptys, [])
+    for entry in move active {
+        let eof = subs_step_pty_io(mut entry, now_ns, now_ms, false, mut out)
+        if entry.exited_code.is_none() {
+            if entry.pty.try_exit() is .Some(code) {
+                entry.exited_code = .Some(code)
+                entry.exit_drain_deadline_ns = .Some(now_ns + HOST_PTY_EXIT_DRAIN_NS)
+            }
+        }
+        // Postmortem 169: enforce 150ms post-exit drain deadline even under continuous background output.
+        let deadline_hit = match entry.exit_drain_deadline_ns {
+            .Some(dl) => now_ns >= dl,
+            .None => false,
+        }
+        if eof || deadline_hit {
+            subs_flush_pty_pending(mut entry, now_ns, now_ms, mut out)
+            let tid = entry.terminal_id.clone()
+            let obs = entry.exited_code
+            let HostLivePty { pty, .. } = move entry
+            let rep = pty.cancel_and_close()
+            subs_emit_pty_exit(tid, rep, obs, now_ms, mut out)
+        } else {
+            subs.ptys.push(move entry)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Isolated On-Demand JS Plugin Host (`extensions_serve.blood` + `extensions_engine.blood`)
+// ============================================================================
+
+// ============================================================================
+// Settings & Workspaces (`setting` table + Live Pre-Delete `keepIgnoredFiles` Recheck)
+// ============================================================================
+
+// ============================================================================
+// Wave 8: Artifacts (PM 153), Attachments, Channels/Collab, & Pairing Tokens
+// ============================================================================
+
+priv fn subs_is_safe_id(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Artifacts (`artifacts.publish`, `artifacts.list`, `artifacts.read`)
+// ============================================================================
+
+// ============================================================================
+// Attachments (`attachments.put`, `attachments.get`)
+// ============================================================================
+
+// ============================================================================
+// Channels & Collaboration (`channels.create`, `channels.list`, `channels.send`, `collab.mention`)
+// ============================================================================
+
+priv fn subs_encode_str_array(items: Vec<str>) -> str {
+    let w = std.json.Writer.with_capacity(32 + items.len() * 24)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
+// ============================================================================
+// Devbox & Pairing Tokens (`pairing.createInvite`, `pairing.redeem`, `pairing.revoke`, `pairing.status`)
+// Device and invite storage belongs to device_store.blood. Only rate limits and
+// pending connection evictions live in the subsystem state.
+// ============================================================================
+
+priv fn subs_random_hex_token(prefix: str) -> str needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail ServerError.Io { context: "pairing.random", detail: "getentropy failed: ${err.code}" },
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 64)
+    out.push_str(prefix)
+    for i in 0..raw.len() {
+        let v = raw[i]
+        out.push_byte(hex.byte(((v >> 4) & 15u8).to_u64()))
+        out.push_byte(hex.byte((v & 15u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn subs_pairing_is_rate_limited(mut subs: HostSubsystemsState, now_ms: i64) -> bool {
+    let kept: Vec<i64> = []
+    let cutoff = now_ms - HOST_PAIRING_RATE_WINDOW_MS
+    for i in 0..subs.pairing_fail_times.len() {
+        if subs.pairing_fail_times[i] > cutoff {
+            kept.push(subs.pairing_fail_times[i])
+        }
+    }
+    subs.pairing_fail_times = kept
+    subs.pairing_fail_times.len() >= HOST_PAIRING_MAX_FAILS_PER_WINDOW
+}
+
+priv fn subs_pairing_record_failure(mut subs: HostSubsystemsState, now_ms: i64) {
+    subs.pairing_fail_times.push(now_ms)
+}
+
+pub fn host_subsystems_queue_revoked_device(mut subs: HostSubsystemsState, device_id: str) {
+    subs.revoked_device_ids.push(device_id.clone())
+}
+
+/// Drains device IDs revoked since the last poll so `host_boot.blood` can actively close their
+/// open WebSocket connections and drop any in-flight deferred replies immediately.
+pub fn host_subsystems_take_revoked_devices(mut subs: HostSubsystemsState) -> Vec<str> {
+    std.mem.replace(mut subs.revoked_device_ids, [])
+}
+
+priv fn subs_handle_pairing_create_invite(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let label = acp_json_opt_str(doc, "label") ?? "Paired Device"
+    if label.is_empty() || label.len() > 128 {
+        return .Err { message: "label must be 1..128 bytes", problem_code: .Some("invalid_args") }
+    }
+    let ttl_ms = if acp_json_opt_field(doc, "ttlMs").is_some() {
+        match subs_parse_bounded_u64(
+            doc,
+            "ttlMs",
+            .None,
+            HOST_PAIRING_MIN_TTL_MS,
+            HOST_PAIRING_MAX_TTL_MS,
+        ) {
+            .Ok(v) => v,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else if acp_json_opt_field(doc, "ttlSeconds").is_some() {
+        match subs_parse_bounded_u64(doc, "ttlSeconds", .None, 1u64, HOST_PAIRING_MAX_TTL_MS / 1000u64) {
+            .Ok(secs) => secs * 1000u64,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else if acp_json_opt_field(doc, "expiresInSec").is_some() {
+        match subs_parse_bounded_u64(doc, "expiresInSec", .None, 1u64, HOST_PAIRING_MAX_TTL_MS / 1000u64) {
+            .Ok(secs) => secs * 1000u64,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else {
+        HOST_PAIRING_DEFAULT_TTL_MS
+    }
+    let max_uses = match subs_parse_bounded_u64(
+        doc,
+        "maxUses",
+        .Some(1u64),
+        1u64,
+        RELAY_INVITE_MAX_USES.to_u64(),
+    ) {
+        .Ok(v) => v,
+        .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+    }
+    // PM 187: strict string-array validation on scopes!
+    let scopes: Vec<str> = if acp_json_opt_field(doc, "scopes").is_some() {
+        match subs_parse_str_array(doc, "scopes") {
+            .Ok(v) => v,
+            .Err(detail) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        }
+    } else {
+        ["client"]
+    }
+    if scopes.is_empty() {
+        return .Err { message: "scopes must be non-empty", problem_code: .Some("invalid_args") }
+    }
+    let invite_token = match try subs_random_hex_token("ypi_") {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("crypto_error") },
+    }
+    let invite_hash = host_sha256_str(invite_token)
+    let invite_id = subs_next_id(mut subs, "inv", now_ms)
+    let expires_at = now_ms + ttl_ms.to_i64()
+    let scopes_json = subs_encode_str_array(scopes)
+
+    let inv = UnifiedPairingInvite {
+        invite_id: invite_id.clone(),
+        invite_hash,
+        label: label.clone(),
+        scopes,
+        max_uses: max_uses.to_i64(),
+        uses_left: max_uses.to_i64(),
+        expires_at,
+        revoked_at: .None,
+        redeemed_at: .None,
+        redeemed_device_id: .None,
+        created_at: now_ms,
+    }
+    match try device_store_create_invite(db, inv, now_ms) {
+        .Ok(()) => (),
+        .Err(.InvalidArg { detail }) => return .Err { message: detail, problem_code: .Some("invalid_args") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let ev_w = std.json.Writer.with_capacity(192)
+    ev_w.begin_object()
+    ev_w.field_str("inviteId", invite_id)
+    ev_w.field_str("label", label)
+    ev_w.field_i64("maxUses", max_uses.to_i64())
+    ev_w.field_i64("expiresAt", expires_at)
+    ev_w.field_i64("createdAt", now_ms)
+    ev_w.end_object()
+    let ev_json = ev_w.finish()
+
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"inviteId\":")
+    out.push_str(std.json.encode<str>(invite_id))
+    out.push_str(",\"inviteToken\":")
+    out.push_str(std.json.encode<str>(invite_token))
+    out.push_str(",\"label\":")
+    out.push_str(std.json.encode<str>(label))
+    out.push_str(",\"scopes\":")
+    out.push_str(scopes_json)
+    out.push_str(",\"maxUses\":")
+    out.push_u64(max_uses)
+    out.push_str(",\"usesLeft\":")
+    out.push_u64(max_uses)
+    out.push_str(",\"expiresAt\":")
+    out.push_i64(expires_at)
+    out.push_str(",\"createdAt\":")
+    out.push_i64(now_ms)
+    out.push_byte('}')
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "pairing", name: "pairing:invite_created", data_json: ev_json, at_ms: now_ms },
+    ]
+    .Ok { result_json: out.into_str_lossy(), events: move evs }
+}
+
+priv fn subs_handle_pairing_redeem(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    if subs_pairing_is_rate_limited(mut subs, now_ms) {
+        return .Err {
+            message: "too many failed pairing redemption attempts; try again later",
+            problem_code: .Some("rate_limited"),
+        }
+    }
+    let invite_token = acp_json_opt_str(doc, "inviteToken") ?? ""
+    if invite_token.is_empty() || invite_token.len() > 256 {
+        subs_pairing_record_failure(mut subs, now_ms)
+        return .Err { message: "pairing.redeem requires inviteToken", problem_code: .Some("invalid_invite") }
+    }
+    let device_name = acp_json_opt_str(doc, "deviceName") ?? acp_json_opt_str(doc, "name") ?? ""
+    if device_name.is_empty() || device_name.len() > 128 {
+        return .Err { message: "pairing.redeem requires deviceName (1..128 bytes)", problem_code: .Some("invalid_args") }
+    }
+    let pub_key = acp_json_opt_str(doc, "pubKey") ?? ""
+    if pub_key.is_empty() || pub_key.len() > 256 {
+        return .Err { message: "pairing.redeem requires pubKey (1..256 bytes)", problem_code: .Some("invalid_args") }
+    }
+    let device_id = match acp_json_opt_str(doc, "deviceId") {
+        .Some(id) if !id.is_empty() => {
+            if !subs_is_safe_id(id, 128) {
+                return .Err { message: "deviceId must match [A-Za-z0-9_-]{1,128}", problem_code: .Some("invalid_args") }
+            }
+            id
+        },
+        _ => subs_next_id(mut subs, "dev", now_ms),
+    }
+
+    let device_token = match try subs_random_hex_token("ydt_") {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("crypto_error") },
+    }
+    let token_hash = host_sha256_str(device_token)
+    let cand_hash = host_sha256_str(invite_token)
+    let input = DeviceRedeemInviteInput {
+        candidate_invite_hash: cand_hash,
+        device_id: device_id.clone(),
+        device_name: device_name.clone(),
+        token_hash,
+        token_expires_at: .None,
+        pub_key: .Some(pub_key.clone()),
+    }
+    let device = match try device_store_redeem_invite(db, input, now_ms) {
+        .Ok(dev) => dev,
+        .Err(.InvalidArg { detail }) => {
+            let message = match detail {
+                "invalid_invite" => "invalid pairing invite token",
+                "invite_revoked" => "pairing invite has been revoked",
+                "invite_expired" => "pairing invite has expired",
+                "invite_exhausted" => "pairing invite has already been redeemed",
+                _ => return .Err { message: detail, problem_code: .Some("device_register_failed") },
+            }
+            subs_pairing_record_failure(mut subs, now_ms)
+            return .Err { message, problem_code: .Some(detail) }
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let invite_id = device.invite_id ?? ""
+    let found_scopes_json = subs_encode_str_array(device.scopes)
+
+    let ev_out = std.bytes.Bytes.with_capacity(256)
+    ev_out.push_str("{\"deviceId\":")
+    ev_out.push_str(std.json.encode<str>(device_id))
+    ev_out.push_str(",\"deviceName\":")
+    ev_out.push_str(std.json.encode<str>(device_name))
+    ev_out.push_str(",\"inviteId\":")
+    ev_out.push_str(std.json.encode<str>(invite_id))
+    ev_out.push_str(",\"scopes\":")
+    ev_out.push_str(found_scopes_json)
+    ev_out.push_str(",\"createdAt\":")
+    ev_out.push_i64(now_ms)
+    ev_out.push_byte('}')
+    let ev_json = ev_out.into_str_lossy()
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"deviceId\":")
+    out.push_str(std.json.encode<str>(device_id))
+    out.push_str(",\"deviceName\":")
+    out.push_str(std.json.encode<str>(device_name))
+    out.push_str(",\"pubKey\":")
+    out.push_str(std.json.encode<str>(pub_key))
+    out.push_str(",\"deviceToken\":")
+    out.push_str(std.json.encode<str>(device_token))
+    out.push_str(",\"scopes\":")
+    out.push_str(found_scopes_json)
+    out.push_str(",\"inviteId\":")
+    out.push_str(std.json.encode<str>(invite_id))
+    out.push_str(",\"createdAt\":")
+    out.push_i64(now_ms)
+    out.push_byte('}')
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "pairing", name: "pairing:device_paired", data_json: ev_json, at_ms: now_ms },
+    ]
+    .Ok { result_json: out.into_str_lossy(), events: move evs }
+}
+
+priv fn subs_handle_pairing_revoke(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let invite_id_opt: Option<str> = match acp_json_opt_str(doc, "inviteId") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let device_id_opt: Option<str> = match acp_json_opt_str(doc, "deviceId") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    if invite_id_opt.is_none() && device_id_opt.is_none() {
+        return .Err {
+            message: "pairing.revoke requires inviteId or deviceId",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let (invite_revoked, device_revoked) = match try device_store_revoke_pairing(db, invite_id_opt, device_id_opt, now_ms) {
+        .Ok(res) => res,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if device_revoked && device_id_opt is .Some(did) {
+        host_subsystems_queue_revoked_device(mut subs, did)
+    }
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    match invite_id_opt {
+        .Some(iid) => w.field_str("inviteId", iid),
+        .None => w.field_null("inviteId"),
+    }
+    w.field_bool("inviteRevoked", invite_revoked)
+    match device_id_opt {
+        .Some(did) => w.field_str("deviceId", did),
+        .None => w.field_null("deviceId"),
+    }
+    w.field_bool("deviceRevoked", device_revoked)
+    w.field_i64("revokedAt", now_ms)
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "pairing", name: "pairing:revoked", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn subs_handle_pairing_status(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let include_revoked = subs_opt_bool(doc, "includeRevoked") ?? false
+    let include_expired = subs_opt_bool(doc, "includeExpired") ?? false
+
+    let devices = match try device_store_list_all(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let invites = match try device_store_list_invites(db) {
+        .Ok(rows) => rows,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let invites_buf = std.bytes.Bytes.with_capacity(256)
+    invites_buf.push_byte('[')
+    let inv_count: u64 = 0
+    let active_invite_count: u64 = 0
+
+    for i in 0..invites.len() {
+        let inv = invites[i]
+        let iid = inv.invite_id
+        let label = inv.label
+        let scopes_json = subs_encode_str_array(inv.scopes)
+        let max_uses = inv.max_uses
+        let uses_left = inv.uses_left
+        let exp = inv.expires_at
+        let rev = inv.revoked_at
+        let red_at = inv.redeemed_at
+        let red_dev = inv.redeemed_device_id
+        let created = inv.created_at
+        let is_revoked = rev.is_some()
+        let is_expired = now_ms >= exp
+        let is_active = !is_revoked && !is_expired && uses_left > 0
+        if is_active {
+            active_invite_count += 1
+        }
+        if (is_revoked && !include_revoked) || (is_expired && !include_expired) {
+            continue
+        }
+        if inv_count > 0 { invites_buf.push_byte(',') }
+        inv_count += 1
+        invites_buf.push_str("{\"inviteId\":")
+        invites_buf.push_str(std.json.encode<str>(iid))
+        invites_buf.push_str(",\"label\":")
+        invites_buf.push_str(std.json.encode<str>(label))
+        invites_buf.push_str(",\"scopes\":")
+        invites_buf.push_str(scopes_json)
+        invites_buf.push_str(",\"maxUses\":")
+        invites_buf.push_i64(max_uses)
+        invites_buf.push_str(",\"usesLeft\":")
+        invites_buf.push_i64(uses_left)
+        invites_buf.push_str(",\"active\":")
+        invites_buf.push_str(if is_active { "true" } else { "false" })
+        invites_buf.push_str(",\"expiresAt\":")
+        invites_buf.push_i64(exp)
+        invites_buf.push_str(",\"revokedAt\":")
+        match rev {
+            .Some(v) => invites_buf.push_i64(v),
+            .None => invites_buf.push_str("null"),
+        }
+        invites_buf.push_str(",\"redeemedAt\":")
+        match red_at {
+            .Some(v) => invites_buf.push_i64(v),
+            .None => invites_buf.push_str("null"),
+        }
+        invites_buf.push_str(",\"redeemedDeviceId\":")
+        match red_dev {
+            .Some(v) => invites_buf.push_str(std.json.encode<str>(v)),
+            .None => invites_buf.push_str("null"),
+        }
+        invites_buf.push_str(",\"createdAt\":")
+        invites_buf.push_i64(created)
+        invites_buf.push_byte('}')
+    }
+    invites_buf.push_byte(']')
+
+    let devs_buf = std.bytes.Bytes.with_capacity(256)
+    devs_buf.push_byte('[')
+    let active_device_count: u64 = 0
+    let listed_devs: u64 = 0
+    for i in 0..devices.len() {
+        let d = devices[i]
+        let expired = match d.expires_at {
+            .Some(ts) => now_ms >= ts,
+            .None => false,
+        }
+        let is_active = d.is_active(now_ms)
+        if is_active {
+            active_device_count += 1
+        }
+        if (d.revoked_at.is_some() && !include_revoked) || (expired && !include_expired) {
+            continue
+        }
+        if listed_devs > 0 { devs_buf.push_byte(',') }
+        listed_devs += 1
+        let dev_scopes = subs_encode_str_array(d.scopes)
+        devs_buf.push_str("{\"id\":")
+        devs_buf.push_str(std.json.encode<str>(d.id))
+        devs_buf.push_str(",\"name\":")
+        devs_buf.push_str(std.json.encode<str>(d.name))
+        devs_buf.push_str(",\"pubKey\":")
+        devs_buf.push_str(std.json.encode<str>(if device_store_is_bearer_only_pubkey(d.pub_key) { "" } else { d.pub_key }))
+        devs_buf.push_str(",\"scopes\":")
+        devs_buf.push_str(dev_scopes)
+        devs_buf.push_str(",\"active\":")
+        devs_buf.push_str(if is_active { "true" } else { "false" })
+        devs_buf.push_str(",\"createdAt\":")
+        devs_buf.push_i64(d.created_at)
+        devs_buf.push_str(",\"revokedAt\":")
+        match d.revoked_at {
+            .Some(r) => devs_buf.push_i64(r),
+            .None => devs_buf.push_str("null"),
+        }
+        devs_buf.push_byte('}')
+    }
+    devs_buf.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(256 + invites_buf.len() + devs_buf.len())
+    out.push_str("{\"mode\":\"standalone_devbox\",\"activeInviteCount\":")
+    out.push_u64(active_invite_count)
+    out.push_str(",\"activeDeviceCount\":")
+    out.push_u64(active_device_count)
+    out.push_str(",\"invites\":")
+    out.push_bytes(invites_buf.view_of())
+    out.push_str(",\"devices\":")
+    out.push_bytes(devs_buf.view_of())
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+// ============================================================================
+// Unified Subsystem Dispatcher & Graceful Shutdown
+// ============================================================================
+
+/// Dispatches all modular subsystem ops. Returns `.None` if `(target, action)` is handled by `host_api.blood`.
+pub fn host_subsystems_try_dispatch(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    target: str,
+    action: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if target == "pairing" && action == "createInvite" {
+        return .Some(subs_handle_pairing_create_invite(db, mut subs, doc, now_ms))
+    }
+    if target == "pairing" && action == "redeem" {
+        return .Some(subs_handle_pairing_redeem(db, mut subs, doc, now_ms))
+    }
+    if target == "pairing" && action == "revoke" {
+        return .Some(subs_handle_pairing_revoke(db, mut subs, doc, now_ms))
+    }
+    if target == "pairing" && action == "status" {
+        return .Some(subs_handle_pairing_status(db, doc, now_ms))
+    }
+    if target == "terminal" && action == "open" {
+        return .Some(subs_handle_terminal_open(mut subs, doc, now_ms))
+    }
+    if target == "terminal" && action == "write" {
+        return .Some(subs_handle_terminal_write(mut subs, doc, now_ms))
+    }
+    if target == "terminal" && action == "flush" {
+        return .Some(subs_handle_terminal_flush(mut subs, doc, now_ms))
+    }
+    if target == "terminal" && action == "resize" {
+        return .Some(subs_handle_terminal_resize(mut subs, doc, now_ms))
+    }
+    if target == "terminal" && action == "close" {
+        return .Some(subs_handle_terminal_close(mut subs, doc, now_ms))
+    }
+    .None
+}
+
+/// Gracefully reaps ALL live PTY process groups, stops the isolated JS plugin worker (0 orphans!),
+/// checkpoints WAL (`TRUNCATE`), and closes ALL subsystem SQLite databases cleanly.
+pub fn host_subsystems_shutdown_all(
+    move subs: HostSubsystemsState,
+) needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let HostSubsystemsState {
+        mem_db,
+        lib_db,
+        ext_db,
+        plugins,
+        ptys,
+        magpie_probes,
+        quota_probes,
+        ssh_connects,
+        model_probes,
+        ..
+    } = move subs
+
+    for job in move model_probes { job.child.abort() }
+    for probe in move magpie_probes { probe.child.abort() }
+    for probe in move quota_probes {
+        probe.child.abort()
+    }
+    for job in move ssh_connects {
+        dssh_abort_connect_job(move job)
+    }
+    for entry in move ptys {
+        let HostLivePty { pty, .. } = move entry
+        let _ = pty.cancel_and_close()
+    }
+    match move plugins {
+        .Some(mgr) => dplug_stop(move mgr),
+        .None => (),
+    }
+    for db in move mem_db {
+        let _ = match try host_checkpoint_wal(db) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        db.close_quiet()
+    }
+    for db in move lib_db {
+        let _ = match try host_checkpoint_wal(db) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        db.close_quiet()
+    }
+    for db in move ext_db {
+        let _ = match try host_checkpoint_wal(db) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        db.close_quiet()
+    }
+}

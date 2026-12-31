@@ -1,0 +1,1374 @@
+namespace yuki_server
+
+// ============================================================================
+// N6 / T09: Per-Machine Native Blood Machine Library Service (`Lib*` / `lib_*`)
+//
+// Strictly separates MCP vs Skills ownership models and isolates every machine
+// by `machine_id` (both SQLite primary keys and filesystem roots) with zero
+// Wasm FFI marshaling.
+//
+// Preserves all L1/L2 & Postmortem invariants:
+// - Postmortem 075: MCP path-identity ownership, never claim after path switch,
+//   preserve user-owned entries, retain failed retract records for retry.
+// - Postmortem 086: Skill preview walks every intermediate directory component
+//   with `lstat` to reject symlink escapes.
+// - Postmortem 103: Skill copy fallback stages in an isolated temp dir with
+//   `.yuki-skill.json` marker, rechecks standing before publish, requires backup
+//   before replacing own copy, and never touches user files or swapped symlinks.
+// ============================================================================
+
+pub const LIB_SKILL_MARKER: str = ".yuki-skill.json"
+
+// ----------------------------------------------------------------------------
+// Part 1: Per-Machine SQLite Schema (Strictly Separated MCP vs Skills Tables)
+// ----------------------------------------------------------------------------
+
+/// Initializes per-machine MCP (`lib_mcp_*`) and Skills (`lib_skill_*`) tables
+/// as strictly separate SQLite schemas keyed by `machine_id`.
+pub fn lib_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS lib_mcp_servers (
+            machine_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            transport TEXT NOT NULL,
+            command TEXT,
+            args_json TEXT NOT NULL DEFAULT '[]',
+            env_json TEXT NOT NULL DEFAULT '[]',
+            url TEXT,
+            headers_json TEXT NOT NULL DEFAULT '[]',
+            targets_json TEXT NOT NULL DEFAULT '[]',
+            disabled_tools_json TEXT NOT NULL DEFAULT '[]',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, server_id),
+            UNIQUE (machine_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS lib_mcp_applied (
+            machine_id TEXT NOT NULL,
+            runtime TEXT NOT NULL,
+            server_name TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, runtime, server_name)
+        );
+        CREATE TABLE IF NOT EXISTS lib_mcp_tools (
+            machine_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (machine_id, server_id, tool_name),
+            FOREIGN KEY (machine_id, server_id) REFERENCES lib_mcp_servers(machine_id, server_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS lib_mcp_tool_sync (
+            machine_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            synced_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, server_id),
+            FOREIGN KEY (machine_id, server_id) REFERENCES lib_mcp_servers(machine_id, server_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS lib_skills (
+            machine_id TEXT NOT NULL,
+            skill_id TEXT NOT NULL,
+            folder_name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            source_kind TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            edited INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, skill_id),
+            UNIQUE (machine_id, folder_name)
+        );
+        CREATE TABLE IF NOT EXISTS lib_skill_placements (
+            machine_id TEXT NOT NULL,
+            skill_id TEXT NOT NULL,
+            placement_key TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            runtime TEXT,
+            target_dir TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, skill_id, placement_key),
+            FOREIGN KEY (machine_id, skill_id) REFERENCES lib_skills(machine_id, skill_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS lib_skill_kept (
+            machine_id TEXT NOT NULL,
+            skill_id TEXT NOT NULL,
+            placement_key TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (machine_id, skill_id, placement_key)
+        );
+        CREATE TABLE IF NOT EXISTS mcp_tool_idempotency (
+            key TEXT PRIMARY KEY,
+            response TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_tool_idempotency_created_at
+            ON mcp_tool_idempotency (created_at);",
+    )?
+}
+
+/// Verifies via `sqlite_master` that MCP and Skills tables are strictly separated.
+pub fn lib_verify_table_separation(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    let mcp_tables = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('lib_mcp_servers', 'lib_mcp_applied', 'lib_mcp_tools');",
+    )?
+    let skill_tables = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('lib_skills', 'lib_skill_placements', 'lib_skill_kept');",
+    )?
+    mcp_tables == 3 && skill_tables == 3
+}
+
+// ----------------------------------------------------------------------------
+// Shared ASCII / UTF-8 String & JSON Encoding Helpers
+// ----------------------------------------------------------------------------
+
+priv fn lib_is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn lib_trim_str(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && lib_is_ws_byte(s.byte(start)) {
+        start += 1
+    }
+    let end = n
+    while end > start && lib_is_ws_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn lib_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if std.text.ascii_lower(s.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lib_decode_str_vec(raw: str) -> Vec<str> {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<str> = []
+    loop {
+        match acp_json_next_elem(mut cur) {
+            .Some(el) => {
+                let s: Option<str> = try {
+                    .Some(el.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if s is .Some(v) {
+                    out.push(v)
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn lib_split_lines(src: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = src.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while true {
+        let is_end = i >= n
+        let is_lf = !is_end && src.byte(i) == 10
+        let is_crlf = !is_end && src.byte(i) == 13 && i + 1 < n && src.byte(i + 1) == 10
+        if is_end || is_lf || is_crlf {
+            lines.push(src[start..i].clone())
+            if is_end {
+                break
+            }
+            i += if is_crlf { 2 } else { 1 }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    lines
+}
+
+priv fn lib_has_crlf(src: str) -> bool {
+    let n = src.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if src.byte(i) == 13 && src.byte(i + 1) == 10 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lib_sort_str_vec(mut items: Vec<str>) {
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0 && items[j - 1] > key {
+            items[j] = items[j - 1].clone()
+            j -= 1
+        }
+        items[j] = key
+        i += 1
+    }
+}
+
+// ============================================================================
+// Part 4: Unified N6 Machine Library Probe & CLI Entrypoint (`library-probe`)
+// ============================================================================
+
+@derive(Copy)
+pub struct LibProbeReport {
+    pub tables_separated: bool
+    pub machine_isolation_ok: bool
+    pub mcp_discovery_cluster_ok: bool
+    pub mcp_pm075_path_retry_ok: bool
+    pub mcp_effective_tools_ok: bool
+    pub skill_identity_dedup_ok: bool
+    pub skill_placements_exclude_ok: bool
+    pub skill_pm086_symlink_blocked: bool
+    pub skill_pm103_copy_retract_ok: bool
+    pub ext_serve_crash_isolated: bool
+}
+
+/// Runs the complete N6 Machine Library + Isolated Plugin Host proof suite in `work_dir`
+/// (strictly temp-dir isolated, NEVER touches `~/.yuki`).
+pub fn lib_run_probe(work_dir: str) -> LibProbeReport needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { ServerError } {
+    let db_path = std.path.join(work_dir, "n6-library.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    defer db.close_quiet()
+    lib_init_schema(db)?
+
+    let tables_separated = lib_verify_table_separation(db)?
+    if !tables_separated {
+        fail ServerError.Assertion { detail: "MCP and Skills tables must be strictly separated" }
+    }
+
+    // 1. MCP Discovery (JSONC + truncated TOML), Clustering & Catalog Matching
+    let ma_dir = std.path.join(work_dir, "machine-a")
+    let mb_dir = std.path.join(work_dir, "machine-b")
+    try {
+        std.sys.Fs.make_dir_all(ma_dir)?
+        std.sys.Fs.make_dir_all(mb_dir)?
+    } catch {
+        err => fail io_err("lib_probe.mkdir", err),
+    }
+
+    let jsonc_path = std.path.join(ma_dir, "claude.json")
+    let jsonc_raw = "{\n  // user comment\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"alpha\": { \"command\": \"npx\", \"args\": [\"-y\", \"pkg-a\",], \"env\": {\"A\": \"1\", \"B\": \"2\"} },\n    \"user-only\": { \"command\": \"node\", \"args\": [\"keep.js\"], \"customTag\": \"preserve-me\" },\n  },\n}\n"
+    try {
+        std.sys.Fs.write(jsonc_path, std.bytes.of_str(jsonc_raw))?
+    } catch {
+        err => fail io_err("lib_probe.write_jsonc", err),
+    }
+
+    let trunc_toml_path = std.path.join(ma_dir, "codex-truncated.toml")
+    let trunc_toml_raw = "# keep comment\n[mcp_servers.alpha]\ncommand = \"cmd.exe\"\nargs = [\"/C\", \"npx.cmd\", \"-y\", \"pkg-a\"]\n[mcp_servers.alpha.env]\nB = \"2\"\nA = \"1\"\n[mcp_servers.broken]\ncommand = \"unterminated\n"
+    try {
+        std.sys.Fs.write(trunc_toml_path, std.bytes.of_str(trunc_toml_raw))?
+    } catch {
+        err => fail io_err("lib_probe.write_toml", err),
+    }
+
+    let d_json = lib_mcp_discover_file("claude", jsonc_path, "jsonc")
+    let d_toml = lib_mcp_discover_file("codex", trunc_toml_path, "toml")
+    let all_found: Vec<LibMcpDiscoveredEntry> = []
+    for e in d_json.entries { all_found.push(lib_mcp_clone_entry(e)) }
+    for e in d_toml.entries { all_found.push(lib_mcp_clone_entry(e)) }
+    let clusters = lib_mcp_cluster_found(all_found)
+
+    let alpha_def_a = LibMcpDef {
+        transport: .Stdio,
+        command: .Some("npx"),
+        args: ["-y", "pkg-a"],
+        url: .None,
+        env: [LibMcpKv { key: "A", value: "1" }, LibMcpKv { key: "B", value: "2" }],
+        headers: [],
+    }
+    let srv_a = LibMcpServerRec {
+        machine_id: "machine-a",
+        server_id: "srv-shared",
+        name: "shared-mcp",
+        enabled: true,
+        def: lib_mcp_clone_def(alpha_def_a),
+        targets: ["runtime:claude", "agent-a1"],
+        disabled_tools: ["secret_tool"],
+    }
+    let (cat_matches, unmatched) = lib_mcp_match_catalog([srv_a], clusters)
+    // `shared-mcp` has a different name from `alpha`, yet IDENTICAL full definition -> merges `alpha` places!
+    // `user-only` has different name AND different definition -> stays in `unmatched`!
+    let mcp_discovery_cluster_ok = !d_json.unread
+        && d_toml.unread
+        && d_toml.refuse_overwrite
+        && d_toml.entries.len() == 1
+        && cat_matches.len() == 1
+        && cat_matches[0].native_runtimes.len() == 2
+        && unmatched.len() == 1
+        && unmatched[0].name == "user-only"
+
+    // 2. Per-Machine Isolation + Postmortem 075 (path switch, user-owned preservation, failed retract retry)
+    lib_mcp_upsert_server(
+        db,
+        LibMcpServerRec {
+            machine_id: "machine-a",
+            server_id: "srv-shared",
+            name: "shared-mcp",
+            enabled: true,
+            def: lib_mcp_clone_def(alpha_def_a),
+            targets: ["runtime:claude"],
+            disabled_tools: ["disabled_a"],
+        },
+        1000,
+    )?
+    lib_mcp_set_server_tools(db, "machine-a", "srv-shared", ["read_a", "disabled_a", "write_a"])?
+
+    // Machine B has SAME server name ("shared-mcp") with different command & different tools!
+    let beta_def_b = LibMcpDef {
+        transport: .Http,
+        command: .None,
+        args: [],
+        url: .Some("https://machine-b.local/mcp"),
+        env: [],
+        headers: [LibMcpKv { key: "X-Machine", value: "B" }],
+    }
+    lib_mcp_upsert_server(
+        db,
+        LibMcpServerRec {
+            machine_id: "machine-b",
+            server_id: "srv-shared",
+            name: "shared-mcp",
+            enabled: true,
+            def: lib_mcp_clone_def(beta_def_b),
+            targets: ["runtime:claude"],
+            disabled_tools: [],
+        },
+        1000,
+    )?
+    lib_mcp_set_server_tools(db, "machine-b", "srv-shared", ["only_b"])?
+
+    let ma_cfg_1 = std.path.join(ma_dir, "cfg-v1.json")
+    let ma_cfg_2 = std.path.join(ma_dir, "cfg-v2.json")
+    let mb_cfg_1 = std.path.join(mb_dir, "cfg-b.json")
+    // Seed cfg-v2 with a USER-OWNED server named "shared-mcp" (PM 075!)
+    try {
+        std.sys.Fs.write(
+            ma_cfg_2,
+            std.bytes.of_str("{\"mcpServers\":{\"shared-mcp\":{\"command\":\"user-custom\",\"args\":[]}}}\n"),
+        )?
+    } catch {
+        err => fail io_err("lib_probe.seed_v2", err),
+    }
+
+    let targets_a_v1: Vec<LibMcpRuntimeTarget> = [
+        LibMcpRuntimeTarget { runtime: "claude", file_path: ma_cfg_1, format: "json", writable: true },
+        LibMcpRuntimeTarget { runtime: "codex", file_path: trunc_toml_path, format: "toml", writable: true },
+    ]
+    let targets_b_v1: Vec<LibMcpRuntimeTarget> = [
+        LibMcpRuntimeTarget { runtime: "claude", file_path: mb_cfg_1.clone(), format: "json", writable: true },
+    ]
+    let sync_a1 = lib_mcp_sync_server(db, "machine-a", "srv-shared", targets_a_v1, [], 1010)?
+    let sync_b1 = lib_mcp_sync_server(db, "machine-b", "srv-shared", targets_b_v1, [], 1010)?
+
+    // Switch Machine A config path to cfg-v2 -> sync MUST NOT claim/overwrite user entry,
+    // and remove MUST RETAIN failed retract record so switchback to cfg-v1 succeeds!
+    let targets_a_v2: Vec<LibMcpRuntimeTarget> = [
+        LibMcpRuntimeTarget { runtime: "claude", file_path: ma_cfg_2.clone(), format: "json", writable: true },
+    ]
+    let sync_a_switched = lib_mcp_sync_server(db, "machine-a", "srv-shared", targets_a_v2, [], 1020)?
+    let remove_switched = lib_mcp_remove_server(db, "machine-a", "srv-shared", targets_a_v2)?
+    let v2_after = try {
+        std.sys.Fs.read_text(ma_cfg_2)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: "lib_probe.read_v2", detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.Assertion { detail: "invalid utf-8 in v2" },
+    }
+    let applied_retained = lib_mcp_list_applied(db, "machine-a")?.len() == 1
+
+    // Switch back to cfg-v1 -> retry remove succeeds and cleans up cfg-v1 AND applied row!
+    let remove_retry = lib_mcp_remove_server(db, "machine-a", "srv-shared", targets_a_v1)?
+    let applied_after_retry = lib_mcp_list_applied(db, "machine-a")?.len() == 0
+    // Machine B's applied row and config file MUST remain completely untouched!
+    let mb_still_applied = lib_mcp_list_applied(db, "machine-b")?.len() == 1
+    let mb_disk_after = lib_mcp_discover_file("claude", mb_cfg_1, "json")
+
+    let mcp_pm075_path_retry_ok = sync_a1.written_runtimes.len() == 1
+        && sync_b1.written_runtimes.len() == 1
+        && sync_a_switched.written_runtimes.len() == 0
+        && sync_a_switched.errors.len() == 1
+        && remove_switched.retained_failed_retracts.len() == 1
+        && applied_retained
+        && v2_after.contains("user-custom")
+        && remove_retry.retracted_runtimes.len() == 1
+        && applied_after_retry
+
+    // Re-insert Machine A server to verify per-machine effective tools isolation
+    lib_mcp_upsert_server(
+        db,
+        LibMcpServerRec {
+            machine_id: "machine-a",
+            server_id: "srv-shared",
+            name: "shared-mcp",
+            enabled: true,
+            def: lib_mcp_clone_def(alpha_def_a),
+            targets: ["runtime:claude"],
+            disabled_tools: ["disabled_a"],
+        },
+        1030,
+    )?
+    lib_mcp_set_server_tools(db, "machine-a", "srv-shared", ["read_a", "disabled_a", "write_a"])?
+    let tools_a = lib_mcp_effective_tools(db, "machine-a", "claude", "agent-a1")?
+    let tools_b = lib_mcp_effective_tools(db, "machine-b", "claude", "agent-b1")?
+    let mcp_effective_tools_ok = tools_a.len() == 2
+        && tools_a[0] == "shared-mcp/read_a"
+        && tools_a[1] == "shared-mcp/write_a"
+        && tools_b.len() == 1
+        && tools_b[0] == "shared-mcp/only_b"
+
+    // 3. Skills: SKILL.md frontmatter + Unicode fallback + realpath dedup
+    let fm_cjk = lib_skill_parse_frontmatter("---\nname: CTF•密码学\ndescription: >\n  Line one\n  line two.\n---\n# body\n")
+    let id_cjk = lib_skill_resolve_identity(fm_cjk, "ctf-tools")?
+    let fm_bad = lib_skill_parse_frontmatter("---\nname:\tbad-tab\n---\n")
+
+    let skill_src_a = std.path.join(ma_dir, "lib-skill-a")
+    let skill_src_b = std.path.join(mb_dir, "lib-skill-b")
+    let shared_skills = std.path.join(ma_dir, "shared-skills")
+    let claude_skills = std.path.join(ma_dir, "claude-skills")
+    let codex_skills = std.path.join(ma_dir, "codex-skills")
+    let backups_a = std.path.join(ma_dir, "backups")
+    try {
+        std.sys.Fs.make_dir_all(skill_src_a)?
+        std.sys.Fs.make_dir_all(skill_src_b)?
+        std.sys.Fs.make_dir_all(shared_skills)?
+        std.sys.Fs.make_dir_all(claude_skills)?
+        std.sys.Fs.make_dir_all(codex_skills)?
+        std.sys.Fs.write(std.path.join(skill_src_a, "SKILL.md"), std.bytes.of_str("---\nname: shared-skill\ndescription: A\n---\n"))?
+        std.sys.Fs.write(std.path.join(skill_src_b, "SKILL.md"), std.bytes.of_str("---\nname: shared-skill\ndescription: B\n---\n"))?
+        std.sys.Fs.symlink(skill_src_a, std.path.join(shared_skills, "shared-skill"))?
+        std.sys.Fs.symlink(skill_src_a, std.path.join(claude_skills, "shared-skill"))?
+    } catch {
+        err => fail io_err("lib_probe.setup_skills", err),
+    }
+
+    let scan_roots: Vec<LibSkillRuntimeRoot> = [
+        LibSkillRuntimeRoot { runtime: "claude", dir: claude_skills.clone(), reads_shared: false },
+        LibSkillRuntimeRoot { runtime: "codex", dir: codex_skills.clone(), reads_shared: true },
+    ]
+    let deduped = lib_skill_scan_native(scan_roots, .Some(shared_skills))
+    let skill_identity_dedup_ok = id_cjk == "ctf-tools"
+        && fm_bad.status == 2
+        && deduped.len() == 1
+        && deduped[0].in_shared
+
+    // 4. Multi-agent single placement, shared-dir skip, cross-machine no-disk-write, .git/info/exclude
+    let plan = lib_skill_plan_placements(
+        [
+            LibSkillAgentTarget { target: "ag-1", runtime: "claude", on_this_machine: true, exists: true },
+            LibSkillAgentTarget { target: "ag-2", runtime: "claude", on_this_machine: true, exists: true },
+            LibSkillAgentTarget { target: "ag-3", runtime: "codex", on_this_machine: true, exists: true },
+            LibSkillAgentTarget { target: "ag-remote", runtime: "cursor", on_this_machine: false, exists: true },
+        ],
+        [
+            LibSkillRuntimeRoot { runtime: "claude", dir: claude_skills, reads_shared: false },
+            LibSkillRuntimeRoot { runtime: "codex", dir: codex_skills, reads_shared: true },
+            LibSkillRuntimeRoot { runtime: "cursor", dir: std.path.join(ma_dir, "cursor-skills"), reads_shared: false },
+        ],
+        true,
+        [
+            LibSkillProjectTarget { project_id: "proj-local", on_this_machine: true, work_dirs: [std.path.join(ma_dir, "repo")] },
+            LibSkillProjectTarget { project_id: "proj-remote", on_this_machine: false, work_dirs: [std.path.join(mb_dir, "repo")] },
+        ],
+    )
+    let repo_dir = std.path.join(ma_dir, "repo")
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, ".git"))?
+    } catch {
+        err => fail io_err("lib_probe.mkdir_repo", err),
+    }
+    lib_skill_sync_project_exclude(repo_dir, [".claude/skills/shared-skill", ".agents/skills/shared-skill"])?
+    let gitignore_exists = try {
+        std.sys.Fs.exists(std.path.join(repo_dir, ".gitignore"))?
+    } catch {
+        err => fail io_err("lib_probe.check_gitignore", err),
+    }
+    let gitignore_untouched = !gitignore_exists
+    let exclude_content = try {
+        std.sys.Fs.read_text(std.path.join(std.path.join(repo_dir, ".git"), "info/exclude"))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: "lib_probe.read_exclude", detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.Assertion { detail: "invalid utf-8 in exclude" },
+    }
+    let skill_placements_exclude_ok = plan.user_roots.len() == 1
+        && plan.user_roots[0].runtime == "claude"
+        && plan.skipped_shared_runtimes.len() == 1
+        && plan.skipped_shared_runtimes[0] == "codex"
+        && plan.skipped_cross_machine_targets.len() == 2
+        && plan.project_dirs.len() == 1
+        && gitignore_untouched
+        && exclude_content.contains("# yuki:skills:begin")
+
+    // 5. Postmortem 086: intermediate symlink dir blocked in skill preview
+    let outside_dir = std.path.join(work_dir, "outside-secret")
+    let sub_dir = std.path.join(skill_src_a, "sub")
+    try {
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.write(std.path.join(outside_dir, "secret.txt"), std.bytes.of_str("TOP_SECRET"))?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.symlink(outside_dir, std.path.join(sub_dir, "escape"))?
+    } catch {
+        err => fail io_err("lib_probe.setup_pm086", err),
+    }
+    let pm086_res = lib_skill_preview_file(skill_src_a, "sub/escape/secret.txt", 65536)
+    let ok_preview = lib_skill_preview_file(skill_src_a, "SKILL.md", 65536)
+    let skill_pm086_symlink_blocked = match (pm086_res, ok_preview) {
+        (.Rejected { reason }, .Ok { content }) => reason == "symlink_blocked" && content.contains("shared-skill"),
+        _ => false,
+    }
+
+    // 6. Postmortem 103 + Per-Machine Skill Isolation (copy-marker, conflict protection, swapped link retract)
+    lib_skill_upsert(
+        db,
+        LibSkillUpsertReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            folder_name: "shared-skill",
+            description: "A",
+            source_kind: "local",
+            source_path: skill_src_a.clone(),
+            now_ms: 2000,
+        },
+    )?
+    lib_skill_upsert(
+        db,
+        LibSkillUpsertReq {
+            machine_id: "machine-b",
+            skill_id: "sk-shared",
+            folder_name: "shared-skill",
+            description: "B",
+            source_kind: "local",
+            source_path: skill_src_b.clone(),
+            now_ms: 2000,
+        },
+    )?
+
+    let copy_target = std.path.join(ma_dir, "placed-copy")
+    let copy_res = lib_skill_place(
+        db,
+        LibSkillPlaceReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:copy",
+            scope: "user",
+            runtime: .Some("claude"),
+            library_dir: skill_src_a.clone(),
+            target_path: copy_target.clone(),
+            backup_dir: .Some(backups_a.clone()),
+            strategy: .CopyFallback,
+            rewrite: false,
+            now_ms: 2010,
+        },
+    )?
+    // Replacing own copy WITHOUT backup_dir MUST fail cleanly without touching target!
+    let no_backup_res = lib_skill_place(
+        db,
+        LibSkillPlaceReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:copy",
+            scope: "user",
+            runtime: .Some("claude"),
+            library_dir: skill_src_a.clone(),
+            target_path: copy_target.clone(),
+            backup_dir: .None,
+            strategy: .CopyFallback,
+            rewrite: true,
+            now_ms: 2011,
+        },
+    )?
+    // Retract own copy moves it to backup_dir cleanly!
+    let retract_copy = lib_skill_retract(
+        db,
+        LibSkillRetractReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:copy",
+            library_dir: skill_src_a.clone(),
+            target_path: copy_target.clone(),
+            backup_dir: backups_a.clone(),
+            now_ms: 2012,
+        },
+    )?
+    // User-owned folder at target MUST be preserved as ConflictFolder and NEVER deleted on retract!
+    let user_folder = std.path.join(ma_dir, "user-folder")
+    try {
+        std.sys.Fs.make_dir_all(user_folder)?
+        std.sys.Fs.write(std.path.join(user_folder, "keep.txt"), std.bytes.of_str("user-owned"))?
+    } catch {
+        err => fail io_err("lib_probe.setup_pm103", err),
+    }
+    let conflict_place = lib_skill_place(
+        db,
+        LibSkillPlaceReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:conflict",
+            scope: "user",
+            runtime: .Some("claude"),
+            library_dir: skill_src_a.clone(),
+            target_path: user_folder.clone(),
+            backup_dir: .Some(backups_a.clone()),
+            strategy: .CopyFallback,
+            rewrite: false,
+            now_ms: 2020,
+        },
+    )?
+    let conflict_retract = lib_skill_retract(
+        db,
+        LibSkillRetractReq {
+            machine_id: "machine-a",
+            skill_id: "sk-shared",
+            placement_key: "user:conflict",
+            library_dir: skill_src_a.clone(),
+            target_path: user_folder.clone(),
+            backup_dir: backups_a.clone(),
+            now_ms: 2021,
+        },
+    )?
+    let user_file_text = try {
+        std.sys.Fs.read_text(std.path.join(user_folder, "keep.txt"))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServerError.Io { context: "lib_probe.read_keep", detail: kind.message() },
+        std.Malformed { .. } => fail ServerError.Assertion { detail: "invalid utf-8 in user keep.txt" },
+    }
+    let user_file_intact = user_file_text == "user-owned"
+    let skill_pm103_copy_retract_ok = (copy_res.standing is .Copied)
+        && (no_backup_res.standing is .Error { .. })
+        && (retract_copy.standing is .Absent)
+        && (retract_copy.backed_up_to is .Some(_))
+        && (conflict_place.standing is .ConflictFolder)
+        && (conflict_retract.standing is .ConflictFolder)
+        && user_file_intact
+
+    let machine_isolation_ok = mb_still_applied
+        && mb_disk_after.entries.len() == 1
+        && mb_disk_after.entries[0].name == "shared-mcp"
+        && lib_skill_count_for_machine(db, "machine-a")? == 1
+        && lib_skill_count_for_machine(db, "machine-b")? == 1
+
+    // 7. Isolated Plugin Host self-check (exercises `ext_serve_*` from `yuki_server.main`)
+    let ext_rep = ext_serve_self_check(work_dir)?
+    let ext_serve_crash_isolated = ext_rep.lazy_before_start
+        && ext_rep.echo_ok
+        && ext_rep.throw_fault_isolated
+        && ext_rep.sibling_ok_after_throw
+        && ext_rep.sigkill_fault_isolated
+        && ext_rep.respawn_after_sigkill_ok
+        && ext_rep.uninstall_residual_subs == 0
+        && ext_rep.stale_token_rejected_after_reinstall
+
+    if !tables_separated || !machine_isolation_ok || !mcp_discovery_cluster_ok
+        || !mcp_pm075_path_retry_ok || !mcp_effective_tools_ok
+        || !skill_identity_dedup_ok || !skill_placements_exclude_ok
+        || !skill_pm086_symlink_blocked || !skill_pm103_copy_retract_ok
+        || !ext_serve_crash_isolated
+    {
+        fail ServerError.Assertion { detail: "library-probe invariant failed" }
+    }
+
+    LibProbeReport {
+        tables_separated,
+        machine_isolation_ok,
+        mcp_discovery_cluster_ok,
+        mcp_pm075_path_retry_ok,
+        mcp_effective_tools_ok,
+        skill_identity_dedup_ok,
+        skill_placements_exclude_ok,
+        skill_pm086_symlink_blocked,
+        skill_pm103_copy_retract_ok,
+        ext_serve_crash_isolated,
+    }
+}
+
+/// CLI entrypoint for `yuki-server library-probe [--dir <dir>]` and
+/// `yuki-server library-probe --ext-serve --cmd <bin> [--arg <arg>...] [--dir <dir>]`.
+pub fn lib_run_cli(args: Vec<str>) -> u8 needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let dir_override: Option<str> = .None
+    let ext_serve_mode = false
+    let ext_cmd: Option<str> = .None
+    let ext_args: Vec<str> = []
+    let idx: u64 = 1
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--dir" && idx + 1 < args.len() {
+            dir_override = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--ext-serve" {
+            ext_serve_mode = true
+            idx += 1
+        } else if a == "--cmd" && idx + 1 < args.len() {
+            ext_cmd = .Some(args[idx + 1].clone())
+            idx += 2
+        } else if a == "--arg" && idx + 1 < args.len() {
+            ext_args.push(args[idx + 1].clone())
+            idx += 2
+        } else {
+            idx += 1
+        }
+    }
+
+    let tmp = match dir_override {
+        .Some(base) => {
+            try {
+                std.r#test.TempDir.new_in(base, "ys-n6")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir in $base: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+        .None => {
+            try {
+                std.r#test.TempDir.with_prefix("ys-n6")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+    }
+
+    let outcome: u8 = if ext_serve_mode {
+        try {
+            let r = match ext_cmd {
+                .Some(cmd) => ext_serve_probe(tmp.path(), cmd, ext_args)?,
+                .None => ext_serve_self_check(tmp.path())?,
+            }
+            let summary = "lazy=${r.lazy_before_start} echo=${r.echo_ok} throw_iso=${r.throw_fault_isolated} sibling=${r.sibling_ok_after_throw} sigkill_iso=${r.sigkill_fault_isolated} respawn=${r.respawn_after_sigkill_ok} residual=${r.uninstall_residual_subs} stale_rej=${r.stale_token_rejected_after_reinstall} crashes=${r.crash_count}"
+            if !r.lazy_before_start || !r.echo_ok || !r.throw_fault_isolated
+                || !r.sibling_ok_after_throw || !r.sigkill_fault_isolated
+                || !r.respawn_after_sigkill_ok || r.uninstall_residual_subs != 0
+                || !r.stale_token_rejected_after_reinstall
+            {
+                fail ServerError.Assertion { detail: "ext-serve probe invariant failed: $summary" }
+            }
+            write_line("ok ext-serve-probe $summary")
+            0
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: ext-serve probe failed: ${err.format()}")
+                1
+            },
+        }
+    } else {
+        try {
+            let r = lib_run_probe(tmp.path())?
+            write_line(
+                "ok library-probe tables_sep=${r.tables_separated} machine_iso=${r.machine_isolation_ok} mcp_cluster=${r.mcp_discovery_cluster_ok} pm075=${r.mcp_pm075_path_retry_ok} tools=${r.mcp_effective_tools_ok} skill_dedup=${r.skill_identity_dedup_ok} exclude=${r.skill_placements_exclude_ok} pm086=${r.skill_pm086_symlink_blocked} pm103=${r.skill_pm103_copy_retract_ok} ext_serve=${r.ext_serve_crash_isolated}",
+            )
+            0
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server: library-probe failed: ${err.format()}")
+                1
+            },
+        }
+    }
+    tmp.close_quiet()
+    outcome
+}
+
+
+// ============================================================================
+// Part 5: Shared HTTP/1.1 + HTTPS Client for Library OAuth, MCP Probing & Market
+// (`std.sys.Net` for loopback/IPv4 HTTP, `curl -K -` with TLS 1.2+ for HTTPS/DNS,
+//  strictly offline-guarded for non-loopback hosts when `BLOOD_OFFLINE=1`).
+// ============================================================================
+
+priv const LIB_HTTP_MAX_BODY_BYTES: u64 = 4_194_304
+priv const LIB_HTTP_DEFAULT_TIMEOUT_MS: u64 = 15_000
+
+pub struct LibHttpUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub origin: str
+    pub path: str
+    pub path_and_query: str
+}
+
+pub struct LibHttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+pub fn lib_http_is_offline_env() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_OFFLINE") == .Some("1")
+}
+
+pub fn lib_http_is_loopback_host(host: str) -> bool {
+    let low = host_ascii_lower(host.trim().clone())
+    low == "127.0.0.1" || low == "localhost" || low == "::1" || low == "[::1]"
+}
+
+pub fn lib_http_parse_url(raw: str) -> Result<LibHttpUrl, str> {
+    let t = raw.trim().clone()
+    let (scheme, default_port, rest_start): (str, u16, u64) = if host_starts_with_ci(t, "https://") {
+        ("https", 443u16, 8u64)
+    } else if host_starts_with_ci(t, "http://") {
+        ("http", 80u16, 7u64)
+    } else {
+        return .Err("URL must start with http:// or https://")
+    }
+    if t.len() <= rest_start {
+        return .Err("URL is missing host")
+    }
+    for i in rest_start..t.len() {
+        let c = t.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return .Err("URL contains invalid control or whitespace characters")
+        }
+    }
+    let auth_end = for i in rest_start..t.len() {
+        let c = t.byte(i)
+        if c == '/' || c == '?' || c == '#' { break i }
+    } else { t.len() }
+    let authority = host_str_slice(t, rest_start, auth_end)
+    if authority.is_empty() {
+        return .Err("URL is missing host")
+    }
+    let (host, port): (str, u16) = if authority.starts_with("[") {
+        let .Some(cb) = host_str_find_byte(authority, ']', 1u64) else {
+            return .Err("malformed IPv6 host")
+        }
+        let h = host_str_slice(authority, 0u64, cb + 1)
+        if cb + 1 < authority.len() {
+            if authority.byte(cb + 1) != ':' { return .Err("malformed port after IPv6 host") }
+            let pstr = host_str_slice(authority, cb + 2, authority.len())
+            let parsed: Option<u64> = try std.num.parse_u64(pstr)
+            let .Some(pv) = parsed else { return .Err("invalid port") }
+            if pv == 0 || pv > 65535 { return .Err("port out of range") }
+            (h, pv.to_u16())
+        } else {
+            (h, default_port)
+        }
+    } else {
+        match host_str_find_byte(authority, ':', 0u64) {
+            .Some(ci) => {
+                let h = host_str_slice(authority, 0u64, ci)
+                let pstr = host_str_slice(authority, ci + 1, authority.len())
+                let parsed: Option<u64> = try std.num.parse_u64(pstr)
+                let .Some(pv) = parsed else { return .Err("invalid port") }
+                if pv == 0 || pv > 65535 { return .Err("port out of range") }
+                (h, pv.to_u16())
+            },
+            .None => (authority.clone(), default_port),
+        }
+    }
+    if host.is_empty() {
+        return .Err("URL is missing host")
+    }
+    let origin = "$scheme://$authority"
+    let frag_pos = host_str_find_byte(t, '#', auth_end) ?? t.len()
+    let raw_pq = host_str_slice(t, auth_end, frag_pos)
+    let path_and_query = if raw_pq.is_empty() {
+        "/"
+    } else if raw_pq.starts_with("?") {
+        "/$raw_pq"
+    } else {
+        raw_pq
+    }
+    let q_pos = host_str_find_byte(path_and_query, '?', 0u64) ?? path_and_query.len()
+    let path = host_str_slice(path_and_query, 0u64, q_pos)
+    .Ok(LibHttpUrl { scheme, host, port, origin, path, path_and_query })
+}
+
+pub fn lib_http_is_loopback_url(url: str) -> bool {
+    match lib_http_parse_url(url) {
+        .Ok(u) => lib_http_is_loopback_host(u.host),
+        .Err(_) => false,
+    }
+}
+
+pub fn lib_http_resolve_url(base_url: str, target: str) -> Result<str, str> {
+    let t = target.trim().clone()
+    if host_starts_with_ci(t, "http://") || host_starts_with_ci(t, "https://") {
+        return .Ok(t)
+    }
+    let base = lib_http_parse_url(base_url)?
+    if t.starts_with("//") {
+        return .Ok("${base.scheme}:$t")
+    }
+    if t.starts_with("/") {
+        return .Ok("${base.origin}$t")
+    }
+    let slash: Option<u64> = .None
+    for i in 0..base.path.len() {
+        if base.path.byte(i) == '/' { slash = .Some(i) }
+    }
+    let dir = match slash {
+        .Some(idx) => host_str_slice(base.path, 0u64, idx + 1),
+        .None => "/",
+    }
+    .Ok("${base.origin}$dir$t")
+}
+
+pub fn lib_http_header_get(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if host_eq_ci(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+pub fn lib_http_find_hdr_sep(buf: std.bytes.Bytes) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 3 < n && buf.byte(i) == '\r' && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r' && buf.byte(i + 3) == '\n'
+        {
+            return .Some((i, 4u64))
+        }
+        if i + 1 < n && buf.byte(i) == '\n' && buf.byte(i + 1) == '\n' {
+            return .Some((i, 2u64))
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn lib_http_parse_head_block(raw_head: str) -> Result<(u16, Vec<(str, str)>), str> {
+    let lines = lib_split_lines(raw_head)
+    if lines.is_empty() {
+        return .Err("empty HTTP response")
+    }
+    let status_line = lines[0]
+    if !host_starts_with_ci(status_line, "HTTP/") {
+        return .Err("malformed HTTP status line")
+    }
+    let .Some(sp1) = host_str_find_byte(status_line, ' ', 0u64) else {
+        return .Err("malformed HTTP status line")
+    }
+    let p = sp1 + 1
+    while p < status_line.len() && status_line.byte(p) == ' ' { p += 1 }
+    let p_end = p
+    while p_end < status_line.len() && host_is_ascii_digit(status_line.byte(p_end)) {
+        p_end += 1
+    }
+    let code_opt: Option<u64> = try std.num.parse_u64(host_str_slice(status_line, p, p_end))
+    let .Some(code) = code_opt else { return .Err("non-numeric HTTP status code") }
+    if code < 100 || code > 599 {
+        return .Err("HTTP status code out of range")
+    }
+    let hdrs: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let ln = lines[i]
+        if ln.is_empty() { continue }
+        if host_str_find_byte(ln, ':', 0u64) is .Some(ci) {
+            let k = host_ascii_lower(lib_trim_str(host_str_slice(ln, 0u64, ci)))
+            let v = lib_trim_str(host_str_slice(ln, ci + 1, ln.len()))
+            if !k.is_empty() {
+                hdrs.push((k, v))
+            }
+        }
+    }
+    .Ok((code.to_u16(), hdrs))
+}
+
+priv fn lib_http_parse_hex_u64(raw: str) -> Option<u64> {
+    let s = lib_trim_str(raw)
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ';' { break }
+        let .Some(nib) = lib_dom_hex_nibble(c) else { return .None }
+        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn lib_http_decode_chunked(raw_body: [u8]) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(raw_body.len)
+    let pos: u64 = 0
+    let n = raw_body.len
+    while pos < n {
+        let line_end: Option<u64> = for i in pos..n {
+            if raw_body[i] == '\n' { break .Some(i) }
+        } else { .None }
+        let .Some(le) = line_end else { break }
+        let sz_end = if le > pos && raw_body[le - 1] == '\r' { le - 1 } else { le }
+        let sz_b = std.bytes.Bytes.with_capacity(sz_end - pos)
+        for k in pos..sz_end { sz_b.push_byte(raw_body[k]) }
+        let .Some(chunk_len) = lib_http_parse_hex_u64(sz_b.into_str_lossy()) else {
+            return .Err("malformed chunked size")
+        }
+        pos = le + 1
+        if chunk_len == 0u64 { break }
+        if pos + chunk_len > n || out.len() + chunk_len > LIB_HTTP_MAX_BODY_BYTES {
+            return .Err("truncated or oversized chunked body")
+        }
+        for k in 0..chunk_len { out.push_byte(raw_body[pos + k]) }
+        pos += chunk_len
+        if pos < n && raw_body[pos] == '\r' { pos += 1 }
+        if pos < n && raw_body[pos] == '\n' { pos += 1 }
+    }
+    .Ok(out.into_str_lossy())
+}
+
+pub fn lib_http_write_all(raw_fd: i32, data: std.bytes.Bytes, deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        match host_fd_write(raw_fd, data, sent) {
+            .Done { n } => {
+                if n == 0u64 { return .Err("socket closed while writing") }
+                sent += n
+            },
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns { return .Err("timed out writing HTTP request") }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            },
+            .Eof => return .Err("socket closed while writing"),
+            .Err { msg } => return .Err(msg),
+        }
+    }
+    .Ok(())
+}
+
+pub fn lib_http_connect_addr(u: LibHttpUrl) -> Result<std.sys.SocketAddr, str> {
+    if lib_http_is_loopback_host(u.host) {
+        return .Ok(std.sys.SocketAddr.localhost(u.port))
+    }
+    match try std.sys.SocketAddr.parse_ip(u.host, u.port) {
+        .Ok(addr) => .Ok(addr),
+        .Err(_) => .Err("cannot directly resolve non-IP host"),
+    }
+}
+
+pub fn lib_http_classify_connect_err(err: std.sys.IoError) -> (str, str) {
+    let msg = err.kind.message()
+    if err.kind is .TimedOut {
+        return ("timeout", "the server did not answer in time")
+    }
+    if lib_dom_contains_str(host_ascii_lower(msg), "refused") {
+        return ("refused", "nothing is listening at that address")
+    }
+    ("unreachable", msg)
+}
+
+priv fn lib_http_request_tcp(
+    method: str,
+    u: LibHttpUrl,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Net, std.sys.Clock } {
+    let addr = match lib_http_connect_addr(u) {
+        .Ok(a) => a,
+        .Err(m) => return .Err(("unreachable", m)),
+    }
+    let eff_ms = if timeout_ms == 0 { LIB_HTTP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + eff_ms * 1_000_000u64
+    let conn_sec = ((eff_ms + 999u64) / 1000u64).to_i64()
+    let sock = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: conn_sec, nsec: 0i64 })) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(lib_http_classify_connect_err(err)),
+    }
+    let raw_fd = std.os.into_raw(move sock)
+    defer host_fd_close(raw_fd)
+    let sf = std.os.from_raw(raw_fd)
+    std.sys.Net.set_nonblocking(sf, true) ?? ()
+    let _ = std.os.into_raw(move sf)
+
+    let body_str = body ?? ""
+    let host_hdr = if (u.scheme == "http" && u.port == 80u16) || (u.scheme == "https" && u.port == 443u16) {
+        u.host.clone()
+    } else {
+        "${u.host}:${u.port}"
+    }
+    let req = std.bytes.Bytes.with_capacity(256 + body_str.len())
+    req.push_str("$method ${u.path_and_query} HTTP/1.1\r\n")
+    req.push_str("Host: $host_hdr\r\n")
+    req.push_str("Connection: close\r\n")
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if host_eq_ci(k, "host") || host_eq_ci(k, "connection") || host_eq_ci(k, "content-length") {
+            continue
+        }
+        req.push_str("$k: $v\r\n")
+    }
+    if body.is_some() || method == "POST" || method == "PUT" {
+        req.push_str("Content-Length: ${body_str.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    if !body_str.is_empty() {
+        req.push_str(body_str)
+    }
+    if lib_http_write_all(raw_fd, req, deadline_ns) is .Err(m) {
+        return .Err(("unreachable", m))
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if rx.len() > LIB_HTTP_MAX_BODY_BYTES + 65_536 {
+            return .Err(("http", "HTTP response exceeded 4 MiB cap"))
+        }
+        match host_fd_read(raw_fd, mut rx) {
+            .Done { .. } => continue,
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .Err(("timeout", "the server did not answer in time"))
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            },
+            .Eof => break,
+            .Err { msg } => {
+                if rx.len() > 0 { break }
+                return .Err(("unreachable", msg))
+            },
+        }
+    }
+    let .Some((sep_at, sep_len)) = lib_http_find_hdr_sep(rx) else {
+        return .Err(("protocol", "incomplete HTTP response"))
+    }
+    let head_b = std.bytes.Bytes.with_capacity(sep_at)
+    for k in 0..sep_at { head_b.push_byte(rx.byte(k)) }
+    let (status, resp_hdrs) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+        .Ok(p) => p,
+        .Err(m) => return .Err(("protocol", m)),
+    }
+    let body_start = sep_at + sep_len
+    let body_len = if rx.len() > body_start { rx.len() - body_start } else { 0u64 }
+    let raw_body = rx.view_range(body_start, rx.len())
+    let is_chunked = match lib_http_header_get(resp_hdrs, "transfer-encoding") {
+        .Some(te) => lib_dom_contains_str(host_ascii_lower(te), "chunked"),
+        .None => false,
+    }
+    let final_body = if is_chunked {
+        match lib_http_decode_chunked(raw_body) {
+            .Ok(b) => b,
+            .Err(m) => return .Err(("protocol", m)),
+        }
+    } else {
+        let bb = std.bytes.Bytes.with_capacity(body_len)
+        bb.push_bytes(raw_body)
+        bb.into_str_lossy()
+    }
+    .Ok(LibHttpResponse { status, headers: resp_hdrs, body: final_body })
+}
+
+/// Validates an HTTP/1.1 header name (RFC 9110 tchar) and value (no CR, LF, NUL, or control bytes),
+/// preventing HTTP request splitting / CRLF header injection across TCP and `curl -K -`.
+pub fn lib_http_validate_header(name: str, val: str) -> Result<(), str> {
+    if name.is_empty() {
+        return .Err("HTTP header name cannot be empty")
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '!' || c == '#' || c == '$' || c == '%' || c == '&'
+            || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.'
+            || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !ok {
+            return .Err("invalid character in HTTP header name")
+        }
+    }
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 || (c < 0x20u8 && c != '\t') || c == 0x7Fu8 {
+            return .Err("invalid control or CRLF byte in HTTP header value")
+        }
+    }
+    .Ok(())
+}
+
+pub fn lib_http_validate_headers(headers: Vec<(str, str)>) -> Result<(), str> {
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        lib_http_validate_header(k, v)?
+    }
+    .Ok(())
+}
+
+pub fn lib_http_curl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\r' || c == '\n' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn lib_http_request_curl(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return .Err(("unreachable", "curl is unavailable for HTTPS request"))
+    }
+    let eff_ms = if timeout_ms == 0 { LIB_HTTP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let max_sec = ((eff_ms + 999u64) / 1000u64).to_i64()
+    let cmd = std.sys.command(curl_bin)
+    for arg in [
+        "-q", "--silent", "--show-error", "--tlsv1.2",
+        "--include", "--max-filesize", "4194304",
+        "--max-time", "$max_sec",
+        "-X", method.clone(),
+        "-K", "-",
+    ] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err(("unreachable", err.kind.message())),
+    }
+    let cfg = std.bytes.Bytes.with_capacity(256)
+    cfg.push_str("url = ${lib_http_curl_quote(url)}\n")
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        cfg.push_str("header = ${lib_http_curl_quote("$k: $v")}\n")
+    }
+    if body is .Some(b) {
+        cfg.push_str("data-raw = ${lib_http_curl_quote(b)}\n")
+    }
+    if (try child.write_all(cfg.view_of())) is .Err(err) {
+        child.abort()
+        return .Err(("unreachable", err.kind.message()))
+    }
+    child.close_stdin()
+
+    let out_buf = std.bytes.Bytes.with_capacity(4096)
+    let err_buf = BoundedStderr.new(1024)
+    let deadline_ns = std.sys.Clock.now() + (eff_ms + 2_000u64) * 1_000_000u64
+    loop {
+        drain_stderr_nonblocking(mut child, mut err_buf)
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            return .Err(("timeout", "the server did not answer in time"))
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let got: i64 = try {
+            child.read_stdout_within(mut out_buf, step)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            err => {
+                child.abort()
+                return .Err(("unreachable", err.kind.message()))
+            },
+        }
+        if out_buf.len() > LIB_HTTP_MAX_BODY_BYTES + 65_536 {
+            child.abort()
+            return .Err(("http", "HTTP response exceeded 4 MiB cap"))
+        }
+        if got == 0i64 { break }
+    }
+    drain_stderr_nonblocking(mut child, mut err_buf)
+    let exit_code = lib_mcp_reap_child(move child)
+    if exit_code != .Some(0u8) && out_buf.len() == 0 {
+        let eb = std.bytes.Bytes.with_capacity(err_buf.retained.len())
+        eb.push_bytes(err_buf.retained.view_of())
+        let msg = lib_trim_str(eb.into_str_lossy())
+        let why = if exit_code == .Some(7u8) {
+            "refused"
+        } else if exit_code == .Some(28u8) {
+            "timeout"
+        } else {
+            "unreachable"
+        }
+        return .Err((why, if msg.is_empty() { "HTTP request failed" } else { msg }))
+    }
+    let parsed_resp: Option<LibHttpResponse> = .None
+    loop {
+        let .Some((sep_at, sep_len)) = lib_http_find_hdr_sep(out_buf) else {
+            return .Err(("protocol", "incomplete HTTP response"))
+        }
+        let head_b = std.bytes.Bytes.with_capacity(sep_at)
+        for k in 0..sep_at { head_b.push_byte(out_buf.byte(k)) }
+        let (st, hdrs) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+            .Ok(p) => p,
+            .Err(m) => return .Err(("protocol", m)),
+        }
+        out_buf.consume(sep_at + sep_len)
+        if st >= 100u16 && st < 200u16 { continue }
+        parsed_resp = .Some(LibHttpResponse { status: st, headers: hdrs, body: out_buf.into_str_lossy() })
+        break
+    }
+    match parsed_resp {
+        .Some(r) => .Ok(r),
+        .None => .Err(("protocol", "empty HTTP response")),
+    }
+}
+
+pub fn lib_http_request(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if lib_http_validate_headers(headers) is .Err(m) {
+        return .Err(("protocol", m))
+    }
+    let parsed = match lib_http_parse_url(url) {
+        .Ok(u) => u,
+        .Err(m) => return .Err(("unreachable", m)),
+    }
+    let is_lo = lib_http_is_loopback_host(parsed.host)
+    if !is_lo && lib_http_is_offline_env() {
+        return .Err(("unreachable", "offline mode blocks non-loopback network request"))
+    }
+    if parsed.scheme == "http" && (is_lo || (try std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)) is .Ok(_)) {
+        return lib_http_request_tcp(method, parsed, headers, body, timeout_ms)
+    }
+    lib_http_request_curl(method, url, headers, body, timeout_ms)
+}

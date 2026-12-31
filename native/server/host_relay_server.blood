@@ -1,0 +1,1778 @@
+namespace yuki_server
+
+// ============================================================================
+// Native Blood Relay HTTP/WS Splice Server & LAN IPv4 Picker (`host_relay_server.blood`)
+// ============================================================================
+//
+// Implements M-028:
+// - Physical LAN IPv4 picker & `lanDirectOrigins` (`apps/host/src/relay/lan.ts`).
+// - Single-node zero-trust HTTP/WebSocket splice Relay (`apps/relay/src/{main,server,store}.ts`
+//   and `packages/relay-core/src/{engine,control,splice,pending-attaches}.ts`) backed by
+//   `relay_pairing.blood` (`relay.sqlite`):
+//     * GET /up, GET /version
+//     * WS  /v1/host/control       (host-hello -> host-challenge -> host-proof -> hello-ack)
+//     * WS  /v1/connect/:hostId    (header OR relay-auth first-frame -> conn-open)
+//     * WS  /v1/host/data/:connId  (header OR host-data-attach -> relay-hello -> splice)
+// - Reusable non-blocking `HostRelayServer` state machine embedded in BOTH standalone
+//   `yuki-server relay` CLI (`main.blood`) AND in-process `relay.startLocal` (`host_relay.blood`).
+
+pub const HOST_RELAY_SERVER_VERSION: str = "0.1.0"
+pub const HOST_RELAY_DEFAULT_PORT: u16 = 8799u16
+pub const HOST_RELAY_SRV_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_850u64
+pub const HOST_RELAY_SRV_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_851u64
+pub const HOST_RELAY_SRV_TOKEN_WAKE: u64 = 9_223_372_036_854_775_852u64
+pub const HOST_RELAY_SRV_TOKEN_FD_BASE: u64 = 1_000_000_000u64
+priv const HOST_RELAY_SRV_TOKEN_FD_MAX: u64 = 9_000_000_000_000_000_000u64
+priv const HOST_RELAY_SRV_MAX_HTTP_HDR: u64 = 16_384u64
+priv const HOST_RELAY_SRV_MAX_OUTBOX: u64 = 16_777_216u64
+
+// ============================================================================
+// Relay Server Configuration & State Types
+// ============================================================================
+
+/// Configuration for the native Blood HTTP/WebSocket Relay server.
+pub struct HostRelayServerConfig {
+    pub hostname: str = "0.0.0.0"
+    pub port: u16 = HOST_RELAY_DEFAULT_PORT
+    pub fallback_ephemeral_on_in_use: bool = false
+    pub db_path: str
+    pub join_secret: Option<str> = .None
+    pub max_conns_per_host: u64 = HOST_RELAY_MAX_CONNS
+    pub ping_interval_ms: u64 = HOST_RELAY_PING_INTERVAL_MS
+    pub silent_timeout_ms: u64 = HOST_RELAY_SILENT_TIMEOUT_MS
+    pub first_frame_ms: u64 = 5_000u64
+    pub challenge_timeout_ms: u64 = HOST_RELAY_CHALLENGE_TIMEOUT_MS
+    pub attach_deadline_ms: u64 = 10_000u64
+    pub detached_host_ttl_ms: u64 = 30_000u64
+    pub invite_cooldown_ms: i64 = RELAY_INVITE_COOLDOWN_MS
+    pub ready_file: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+priv enum RelaySrvConnRole {
+    Http
+    HostControlWaitHello
+    HostControlWaitProof
+    HostControlAuthed
+    ClientWaitAuth
+    ClientPendingAttach
+    HostDataWaitAttach
+    SplicedClient
+    SplicedHost
+}
+
+priv struct RelaySrvChallenge {
+    challenge_id: str
+    nonce_b64: str
+    relay_host_id: str
+    relay_epoch: i64
+    x25519_pub_b64: str
+    ed25519_pub_b64: str
+    control_resume_secret: Option<str>
+    expires_at_ms: i64
+}
+
+priv struct RelaySrvConn {
+    fd: i32
+    role: RelaySrvConnRole
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    frag: RelayWsFragmenter
+    handled: bool
+    closing: bool
+    opened_at_ms: i64
+    last_heard_ms: i64
+    last_ping_ms: i64
+    expected_host_id: Option<str>
+    relay_host_id: str
+    conn_id: str
+    device_id: Option<str>
+    peer_fd: i32
+    challenge: Option<RelaySrvChallenge>
+}
+
+priv struct RelaySrvHostEntry {
+    relay_host_id: str
+    control_fd: i32
+    generation: i64
+    relay_epoch: i64
+    control_resume_hash: str
+    detached_at_ms: Option<i64>
+    active_conn_ids: Vec<str>
+}
+
+priv struct RelaySrvPendingAttach {
+    conn_id: str
+    relay_host_id: str
+    conn_ticket_hash: str
+    generation: i64
+    client_fd: i32
+    credential_kind: str
+    accepted_as: Option<str>
+    resume_expires_at: Option<i64>
+    device_id: Option<str>
+    relay_epoch: i64
+    expires_at_ms: i64
+}
+
+priv struct RelaySrvSplice {
+    conn_id: str
+    relay_host_id: str
+    client_fd: i32
+    host_fd: i32
+    device_id: Option<str>
+    c2h_state: RelaySpliceState
+    h2c_state: RelaySpliceState
+}
+
+/// Reusable non-blocking HTTP/WebSocket Relay server state machine.
+pub struct HostRelayServer {
+    pub config: HostRelayServerConfig
+    pub bound_port: u16
+    pub ws_url: str
+    pub http_url: str
+    priv listener_fd: i32
+    priv db: SqliteDb
+    priv conns: Map<i32, RelaySrvConn>
+    priv hosts: Map<str, RelaySrvHostEntry>
+    priv pending_attaches: Map<str, RelaySrvPendingAttach>
+    priv splices: Map<str, RelaySrvSplice>
+    priv next_generation: i64
+    priv last_sweep_ms: i64
+    pub draining: bool
+}
+
+// ============================================================================
+// Relay Server WebSocket Outbox & Watch Helpers
+// ============================================================================
+
+priv fn relay_srv_queue_ws_binary(mut outbox: std.bytes.Bytes, data: [u8]) -> bool {
+    if outbox.len() + data.len + 14u64 > HOST_RELAY_SRV_MAX_OUTBOX {
+        return false
+    }
+    host_ws_encode_frame(mut outbox, HOST_WS_OP_BIN, data)
+    true
+}
+
+priv fn relay_srv_queue_ws_text(mut outbox: std.bytes.Bytes, text: str) -> bool {
+    host_ws_queue_text(mut outbox, text, HOST_RELAY_SRV_MAX_OUTBOX)
+}
+
+priv fn relay_srv_watch_conn(mut poll: std.sys.Poller, conn: RelaySrvConn) -> bool needs { std.sys.Poll } {
+    let want_w = conn.outbox.len() > 0u64
+    let want_r = if conn.role == .Http { !conn.handled } else { !conn.closing }
+    let interest = if want_w && want_r {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_w {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let tok = HOST_RELAY_SRV_TOKEN_FD_BASE + conn.fd.to_u64()
+    relay_watch_token(mut poll, conn.fd, tok, interest)
+}
+
+priv fn relay_srv_close_conn_with(
+    mut poll: std.sys.Poller,
+    mut conns: Map<i32, RelaySrvConn>,
+    fd: i32,
+    code: u16,
+    reason: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    if conns.remove(fd) is .Some(conn) {
+        if conn.role != .Http && !conn.closing {
+            host_ws_encode_close(mut conn.outbox, code, reason)
+            conn.closing = true
+            let _ = relay_flush_outbox(conn.fd, mut conn.outbox)
+        }
+        if conn.outbox.len() > 0u64 && relay_srv_watch_conn(mut poll, conn) {
+            conns.insert(conn.fd, move conn)
+        } else {
+            std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+            host_fd_close(conn.fd)
+        }
+    }
+}
+
+// ============================================================================
+// HostRelayServer Lifecycle: start, register, handle_event, tick, stop
+// ============================================================================
+
+/// Binds the Relay TCP listener and opens/initializes `<config.db_path>` with `relay_pairing.blood`.
+pub fn HostRelayServer.start(
+    config: HostRelayServerConfig,
+) -> HostRelayServer needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { ServerError } {
+    if config.db_path != ":memory:" {
+        if (try std.path.parent(config.db_path)) is .Ok(parent) {
+            if !parent.is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    err => fail io_err("relay_server.mkdir", err),
+                }
+            }
+        }
+    }
+    let db = SqliteDb.open(config.db_path, 5000)?
+    let init_res: Result<(), ServerError> = try {
+        relay_init_schema(db)?
+        relay_sweep_expired(db, host_now_ms())?
+    }
+    if init_res is .Err(err) {
+        db.close_quiet()
+        fail err
+    }
+
+    let bound = try {
+        relay_srv_bind_tcp(config.hostname, config.port, config.fallback_ephemeral_on_in_use)?
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    let (listener_fd, bound_port) = bound
+    let shown_host = if config.hostname == "0.0.0.0" || config.hostname == "::" || config.hostname.is_empty() {
+        "127.0.0.1"
+    } else {
+        config.hostname.clone()
+    }
+    let fmt_host = if host_str_contains_byte(shown_host, ':') && !host_starts_with(shown_host, "[") {
+        "[$shown_host]"
+    } else {
+        shown_host
+    }
+    let http_url = "http://$fmt_host:$bound_port"
+    let ws_url = "ws://$fmt_host:$bound_port"
+    if config.ready_file is .Some(rf) {
+        if (try relay_srv_write_ready_file(rf, config.hostname, bound_port, http_url, ws_url)) is .Err(err) {
+            host_fd_close(listener_fd)
+            db.close_quiet()
+            fail err
+        }
+    }
+    HostRelayServer {
+        config: HostRelayServerConfig {
+            hostname: config.hostname.clone(),
+            port: config.port,
+            fallback_ephemeral_on_in_use: config.fallback_ephemeral_on_in_use,
+            db_path: config.db_path.clone(),
+            join_secret: match config.join_secret { .Some(s) => .Some(s.clone()), .None => .None },
+            max_conns_per_host: config.max_conns_per_host,
+            ping_interval_ms: config.ping_interval_ms,
+            silent_timeout_ms: config.silent_timeout_ms,
+            first_frame_ms: config.first_frame_ms,
+            challenge_timeout_ms: config.challenge_timeout_ms,
+            attach_deadline_ms: config.attach_deadline_ms,
+            detached_host_ttl_ms: config.detached_host_ttl_ms,
+            invite_cooldown_ms: config.invite_cooldown_ms,
+            ready_file: match config.ready_file { .Some(s) => .Some(s.clone()), .None => .None },
+        },
+        bound_port,
+        ws_url,
+        http_url,
+        listener_fd,
+        db,
+        conns: Map.new(),
+        hosts: Map.new(),
+        pending_attaches: Map.new(),
+        splices: Map.new(),
+        next_generation: 1i64,
+        last_sweep_ms: host_now_ms(),
+        draining: false,
+    }
+}
+
+/// Registers the Relay server's listener FD in `poll`.
+pub fn HostRelayServer.register_in_poller(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+) -> bool needs { std.sys.Poll } {
+    relay_watch_token(mut poll, srv.listener_fd, HOST_RELAY_SRV_TOKEN_LISTENER, std.sys.Interest.of(.Readable))
+}
+
+/// Returns `true` iff `raw_token` belongs to this `HostRelayServer`.
+pub fn HostRelayServer.owns_token(srv: HostRelayServer, raw_token: u64) -> bool {
+    let _ = srv
+    raw_token == HOST_RELAY_SRV_TOKEN_LISTENER
+        || (raw_token >= HOST_RELAY_SRV_TOKEN_FD_BASE && raw_token < HOST_RELAY_SRV_TOKEN_FD_MAX)
+}
+
+priv fn relay_srv_count_pending_for_host(
+    pending: Map<str, RelaySrvPendingAttach>,
+    relay_host_id: str,
+) -> u64 {
+    let keys = pending.keys()
+    let count: u64 = 0u64
+    for i in 0..keys.len() {
+        if pending.get_view(keys[i]) is .Some(p) {
+            if p.relay_host_id == relay_host_id {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn relay_srv_remove_conn_from_host(
+    mut hosts: Map<str, RelaySrvHostEntry>,
+    relay_host_id: str,
+    conn_id: str,
+) {
+    if hosts.remove(relay_host_id) is .Some(h) {
+        let next_ids: Vec<str> = []
+        for i in 0..h.active_conn_ids.len() {
+            if h.active_conn_ids[i] != conn_id {
+                next_ids.push(h.active_conn_ids[i].clone())
+            }
+        }
+        h.active_conn_ids = next_ids
+        hosts.insert(h.relay_host_id.clone(), move h)
+    }
+}
+
+priv fn relay_srv_end_splice(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    conn_id: str,
+    code: u16,
+    reason: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    if srv.splices.remove(conn_id) is .Some(sp) {
+        relay_srv_remove_conn_from_host(mut srv.hosts, sp.relay_host_id, sp.conn_id)
+        relay_srv_close_conn_with(mut poll, mut srv.conns, sp.client_fd, code, reason)
+        relay_srv_close_conn_with(mut poll, mut srv.conns, sp.host_fd, code, reason)
+    }
+}
+
+priv fn relay_srv_disconnect_host_splices(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    conn_ids: Vec<str>,
+    code: u16,
+    reason: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..conn_ids.len() {
+        relay_srv_end_splice(mut srv, mut poll, conn_ids[i], code, reason)
+    }
+}
+
+priv fn relay_srv_send_host_json(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    host_fd: i32,
+    json: str,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if srv.conns.remove(host_fd) is .Some(hconn) {
+        let ok = relay_srv_queue_ws_text(mut hconn.outbox, json)
+            && relay_flush_outbox(hconn.fd, mut hconn.outbox)
+            && relay_srv_watch_conn(mut poll, hconn)
+        if ok {
+            srv.conns.insert(hconn.fd, move hconn)
+            return true
+        }
+        std.sys.Poll.deregister(mut poll, hconn.fd) ?? ()
+        host_fd_close(hconn.fd)
+    }
+    false
+}
+
+priv fn relay_srv_authorize_client(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    mut conn: RelaySrvConn,
+    credential: str,
+    e2ee_hello: HostRelayE2eeHello,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let host_id = conn.relay_host_id.clone()
+    if relay_srv_check_client_admit(srv, host_id) is .Some((code, reason)) {
+        host_ws_encode_close(mut conn.outbox, code, reason)
+        conn.closing = true
+        return true
+    }
+    let (host_fd, host_gen, host_epoch) = match srv.hosts.get_view(host_id) {
+        .Some(h) if h.control_fd >= 0 && h.detached_at_ms.is_none() => (h.control_fd, h.generation, h.relay_epoch),
+        _ => {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_offline")
+            conn.closing = true
+            return true
+        },
+    }
+
+    let cred_b = host_str_bytes(credential)
+    let cred_hash = host_relay_sha256_b64url(cred_b.view_of())
+
+    let cred_kind = ""
+    let accepted_as: Option<str> = .None
+    let resume_exp: Option<i64> = .None
+    let dev_id_opt: Option<str> = .None
+
+    let acc_res = match try relay_verify_device_access(srv.db, host_id, cred_hash, now_ms) {
+        .Ok(d) => d,
+        .Err(_) => {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "connect_error")
+            conn.closing = true
+            return true
+        },
+    }
+    match acc_res {
+        .AllowedCurrent { device_id } => {
+            cred_kind = "resume"
+            accepted_as = .Some("current")
+            dev_id_opt = .Some(device_id.clone())
+            resume_exp = match try relay_get_device_expiry(srv.db, host_id, device_id) {
+                .Ok(e) => e,
+                .Err(_) => .None,
+            }
+        },
+        .AllowedGrace { device_id } => {
+            cred_kind = "resume"
+            accepted_as = .Some("grace")
+            dev_id_opt = .Some(device_id.clone())
+            resume_exp = match try relay_get_device_grace_expiry(srv.db, host_id, device_id) {
+                .Ok(e) => e,
+                .Err(_) => .None,
+            }
+        },
+        .DeviceRevoked => {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+            conn.closing = true
+            return true
+        },
+        .CredentialExpired => {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_expired")
+            conn.closing = true
+            return true
+        },
+        .HostOffline => {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_offline")
+            conn.closing = true
+            return true
+        },
+        .UnknownCredential => {
+            let inv_res = match try relay_redeem_invite(srv.db, host_id, cred_hash, srv.config.invite_cooldown_ms, now_ms) {
+                .Ok(d) => d,
+                .Err(_) => {
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "connect_error")
+                    conn.closing = true
+                    return true
+                },
+            }
+            match inv_res {
+                .Accepted => {
+                    cred_kind = "invite"
+                },
+                .Expired => {
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invite_expired")
+                    conn.closing = true
+                    return true
+                },
+                .Exhausted => {
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invite_exhausted")
+                    conn.closing = true
+                    return true
+                },
+                .Cooldown => {
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invite_cooldown")
+                    conn.closing = true
+                    return true
+                },
+                .HostOffline => {
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_offline")
+                    conn.closing = true
+                    return true
+                },
+                .UnknownCredential => {
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_credential")
+                    conn.closing = true
+                    return true
+                },
+            }
+        },
+    }
+
+    let suffix = match try host_relay_random_token(12u64) {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    let ticket = match try host_relay_random_token(32u64) {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    let tb = host_str_bytes(ticket)
+    let ticket_hash = host_relay_sha256_b64url(tb.view_of())
+    let conn_id = "$host_id.$suffix"
+
+    conn.role = .ClientPendingAttach
+    conn.conn_id = conn_id.clone()
+    conn.device_id = match dev_id_opt {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    srv.pending_attaches.insert(conn_id.clone(), RelaySrvPendingAttach {
+        conn_id: conn_id.clone(),
+        relay_host_id: host_id,
+        conn_ticket_hash: ticket_hash,
+        generation: host_gen,
+        client_fd: conn.fd,
+        credential_kind: cred_kind.clone(),
+        accepted_as,
+        resume_expires_at: resume_exp,
+        device_id: match dev_id_opt {
+            .Some(d) => .Some(d.clone()),
+            .None => .None,
+        },
+        relay_epoch: host_epoch,
+        expires_at_ms: now_ms + srv.config.attach_deadline_ms.to_i64(),
+    })
+
+    let cw = std.json.Writer.with_capacity(384)
+    cw.begin_object()
+    cw.field_str("type", "conn-open")
+    cw.field_str("connId", conn_id)
+    cw.field_str("connTicket", ticket)
+    cw.field_str("credentialKind", cred_kind)
+    if dev_id_opt is .Some(did) {
+        cw.field_str("deviceId", did)
+    }
+    cw.field_u64("attachDeadlineMs", srv.config.attach_deadline_ms)
+    cw.key("e2eeHello")
+    cw.begin_object()
+    cw.field_i64("v", HOST_RELAY_E2EE_VERSION)
+    cw.field_str("clientEphemeralPubB64", e2ee_hello.client_ephemeral_pub_b64)
+    cw.field_str("clientNonceB64", e2ee_hello.client_nonce_b64)
+    cw.end_object()
+    cw.end_object()
+    let _ = relay_srv_send_host_json(mut srv, mut poll, host_fd, cw.finish())
+    true
+}
+
+priv fn relay_srv_complete_host_attach(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    mut conn: RelaySrvConn,
+    conn_ticket: str,
+    generation: i64,
+    e2ee_ready: HostRelayE2eeReady,
+    now_ms: i64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let conn_id = conn.conn_id.clone()
+    let tb = host_str_bytes(conn_ticket)
+    let ticket_hash = host_relay_sha256_b64url(tb.view_of())
+
+    let .Some(pending) = srv.pending_attaches.remove(conn_id) else {
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "unknown_conn")
+        conn.closing = true
+        return true
+    }
+    if !relay_safe_equal(ticket_hash, pending.conn_ticket_hash) {
+        srv.pending_attaches.insert(pending.conn_id.clone(), move pending)
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_conn_ticket")
+        conn.closing = true
+        return true
+    }
+    if now_ms > pending.expires_at_ms {
+        relay_srv_close_conn_with(mut poll, mut srv.conns, pending.client_fd, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "attach-timeout")
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "unknown_conn")
+        conn.closing = true
+        return true
+    }
+    let host_ok = match srv.hosts.get_view(pending.relay_host_id) {
+        .Some(h) => h.control_fd >= 0 && h.detached_at_ms.is_none() && h.generation == generation && generation == pending.generation,
+        .None => false,
+    }
+    if !host_ok {
+        relay_srv_close_conn_with(mut poll, mut srv.conns, pending.client_fd, RELAY_CLOSE_PEER_GONE.to_u16(), "peer_gone")
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "peer_gone")
+        conn.closing = true
+        return true
+    }
+    let .Some(client_conn) = srv.conns.remove(pending.client_fd) else {
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "peer_gone")
+        conn.closing = true
+        return true
+    }
+    if client_conn.closing {
+        srv.conns.insert(client_conn.fd, move client_conn)
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "peer_gone")
+        conn.closing = true
+        return true
+    }
+
+    // Send `relay-hello` to client before switching both legs into raw frame splice.
+    let hw = std.json.Writer.with_capacity(384)
+    hw.begin_object()
+    hw.field_str("type", "relay-hello")
+    hw.field_bool("ok", true)
+    hw.field_str("connId", conn_id)
+    hw.field_str("credentialKind", pending.credential_kind)
+    if pending.accepted_as is .Some(aa) {
+        hw.field_str("acceptedAs", aa)
+    }
+    if pending.resume_expires_at is .Some(re) {
+        hw.field_i64("resumeExpiresAt", re)
+    }
+    hw.field_i64("relayEpoch", pending.relay_epoch)
+    hw.key("e2eeReady")
+    hw.begin_object()
+    hw.field_i64("v", HOST_RELAY_E2EE_VERSION)
+    hw.field_str("sessionIdB64", e2ee_ready.session_id_b64)
+    hw.field_str("hostEphemeralPubB64", e2ee_ready.host_ephemeral_pub_b64)
+    hw.field_str("hostNonceB64", e2ee_ready.host_nonce_b64)
+    hw.end_object()
+    hw.end_object()
+
+    if !relay_srv_queue_ws_text(mut client_conn.outbox, hw.finish())
+        || !relay_flush_outbox(client_conn.fd, mut client_conn.outbox)
+    {
+        std.sys.Poll.deregister(mut poll, client_conn.fd) ?? ()
+        host_fd_close(client_conn.fd)
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "peer_gone")
+        conn.closing = true
+        return true
+    }
+
+    client_conn.role = .SplicedClient
+    client_conn.peer_fd = conn.fd
+    client_conn.conn_id = conn_id.clone()
+    conn.role = .SplicedHost
+    conn.peer_fd = client_conn.fd
+    conn.relay_host_id = pending.relay_host_id.clone()
+    conn.device_id = match pending.device_id {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+
+    let _ = relay_srv_watch_conn(mut poll, client_conn)
+    srv.conns.insert(client_conn.fd, move client_conn)
+
+    let sp = RelaySrvSplice {
+        conn_id: conn_id.clone(),
+        relay_host_id: pending.relay_host_id.clone(),
+        client_fd: pending.client_fd,
+        host_fd: conn.fd,
+        device_id: pending.device_id,
+        c2h_state: relay_splice_state_new(
+            RELAY_SPLICE_LOW_WATER,
+            RELAY_SPLICE_HIGH_WATER,
+            RELAY_SPLICE_MAX_QUEUE_BYTES,
+            RELAY_SPLICE_MAX_QUEUE_FRAMES,
+            67_108_864u64,
+        ),
+        h2c_state: relay_splice_state_new(
+            RELAY_SPLICE_LOW_WATER,
+            RELAY_SPLICE_HIGH_WATER,
+            RELAY_SPLICE_MAX_QUEUE_BYTES,
+            RELAY_SPLICE_MAX_QUEUE_FRAMES,
+            67_108_864u64,
+        ),
+    }
+    srv.splices.insert(conn_id.clone(), move sp)
+    if srv.hosts.remove(pending.relay_host_id) is .Some(h) {
+        h.active_conn_ids.push(conn_id)
+        srv.hosts.insert(h.relay_host_id.clone(), move h)
+    }
+    true
+}
+
+priv fn relay_srv_handle_control_frame(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    mut conn: RelaySrvConn,
+    text: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let rb = host_str_bytes(text)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_control_frame")
+            conn.closing = true
+            return true
+        },
+    }
+    let mtype = acp_json_opt_str(doc, "type") ?? ""
+
+    if conn.role == .HostControlWaitHello {
+        if mtype != "host-hello" {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_frame")
+            conn.closing = true
+            return true
+        }
+        if (acp_json_opt_i64(doc, "v") ?? 0i64) != HOST_RELAY_PROTOCOL_VERSION {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_version")
+            conn.closing = true
+            return true
+        }
+        if srv.config.join_secret is .Some(req_sec) {
+            if !req_sec.is_empty() {
+                let got_sec = acp_json_opt_str(doc, "joinSecret") ?? ""
+                if !relay_safe_equal(got_sec, req_sec) {
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_join_secret")
+                    conn.closing = true
+                    return true
+                }
+            }
+        }
+        let relay_host_id = acp_json_opt_str(doc, "relayHostId") ?? ""
+        let x25519_pub = acp_json_opt_str(doc, "hostX25519PubB64") ?? ""
+        let ed25519_pub = acp_json_opt_str(doc, "hostEd25519PubB64") ?? ""
+        let req_epoch = acp_json_opt_i64(doc, "relayEpoch") ?? 1i64
+        let resume_sec = acp_json_opt_str(doc, "controlResumeSecret")
+        let derived = match try host_relay_derive_host_id(x25519_pub) {
+            .Ok(d) => d,
+            .Err(_) => "",
+        }
+        let id_ok = !derived.is_empty() && derived == relay_host_id && match conn.expected_host_id {
+            .Some(exp) => exp == derived,
+            .None => true,
+        }
+        if !id_ok || ed25519_pub.is_empty() {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "relay_host_id_mismatch")
+            conn.closing = true
+            return true
+        }
+        let stored_epoch = match try relay_get_host_epoch(srv.db, relay_host_id) {
+            .Ok(.Some(e)) => e,
+            _ => 0i64,
+        }
+        let eff_epoch = if stored_epoch > req_epoch {
+            stored_epoch
+        } else if req_epoch >= 1i64 {
+            req_epoch
+        } else {
+            1i64
+        }
+        let ch_id = match try host_relay_random_token(16u64) {
+            .Ok(t) => t,
+            .Err(_) => return false,
+        }
+        let nonce_b64 = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => return false,
+        }
+        let exp_ms = now_ms + srv.config.challenge_timeout_ms.to_i64()
+        conn.role = .HostControlWaitProof
+        conn.relay_host_id = relay_host_id.clone()
+        conn.challenge = .Some(RelaySrvChallenge {
+            challenge_id: ch_id.clone(),
+            nonce_b64: nonce_b64.clone(),
+            relay_host_id,
+            relay_epoch: eff_epoch,
+            x25519_pub_b64: x25519_pub,
+            ed25519_pub_b64: ed25519_pub,
+            control_resume_secret: resume_sec,
+            expires_at_ms: exp_ms,
+        })
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("type", "host-challenge")
+        w.field_str("challengeId", ch_id)
+        w.field_str("nonceB64", nonce_b64)
+        w.field_i64("relayEpoch", eff_epoch)
+        w.field_i64("expiresAt", exp_ms)
+        w.end_object()
+        return relay_srv_queue_ws_text(mut conn.outbox, w.finish())
+    }
+
+    if conn.role == .HostControlWaitProof {
+        let .Some(ch) = std.mem.replace(mut conn.challenge, .None) else {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_frame")
+            conn.closing = true
+            return true
+        }
+        if mtype != "host-proof" {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_frame")
+            conn.closing = true
+            return true
+        }
+        let ch_id = acp_json_opt_str(doc, "challengeId") ?? ""
+        let sig_b64 = acp_json_opt_str(doc, "signatureB64") ?? ""
+        if ch_id != ch.challenge_id {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_challenge_id")
+            conn.closing = true
+            return true
+        }
+        let transcript = host_relay_build_proof_transcript(HostRelayProofInputs {
+            relay_host_id: ch.relay_host_id.clone(),
+            relay_epoch: ch.relay_epoch,
+            challenge_id: ch.challenge_id.clone(),
+            nonce_b64: ch.nonce_b64.clone(),
+            x25519_pub_b64: ch.x25519_pub_b64.clone(),
+            ed25519_pub_b64: ch.ed25519_pub_b64.clone(),
+        })
+        if !host_relay_verify_ed25519(ch.ed25519_pub_b64, sig_b64, transcript) {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_proof")
+            conn.closing = true
+            return true
+        }
+        if srv.draining {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_DRAINING.to_u16(), "draining")
+            conn.closing = true
+            return true
+        }
+        // Compute monotonic online epoch compatible with `relay_register_host`.
+        let online_now = match try relay_is_host_online(srv.db, ch.relay_host_id) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        let stored_ep = match try relay_get_host_epoch(srv.db, ch.relay_host_id) {
+            .Ok(.Some(e)) => e,
+            _ => 0i64,
+        }
+        let reg_epoch = if stored_ep > 0i64 && !online_now && ch.relay_epoch <= stored_ep {
+            stored_ep + 1i64
+        } else if ch.relay_epoch > stored_ep {
+            ch.relay_epoch
+        } else {
+            stored_ep
+        }
+        if (try relay_register_host(
+            srv.db,
+            ch.relay_host_id,
+            ch.x25519_pub_b64,
+            ch.ed25519_pub_b64,
+            .StandaloneDevbox,
+            reg_epoch,
+            now_ms,
+        )) is .Err(_) {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "host_key_mismatch")
+            conn.closing = true
+            return true
+        }
+
+        let new_resume_sec = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => return false,
+        }
+        let rsb = host_str_bytes(new_resume_sec)
+        let new_resume_hash = host_relay_sha256_b64url(rsb.view_of())
+
+        let incoming_hash: Option<str> = match ch.control_resume_secret {
+            .Some(s) if !s.is_empty() => {
+                let sb = host_str_bytes(s)
+                .Some(host_relay_sha256_b64url(sb.view_of()))
+            },
+            _ => .None,
+        }
+        let resumed = false
+        let generation = srv.next_generation
+        let active_ids: Vec<str> = []
+        let old_ctrl_fd: i32 = -1
+        let drop_conns: Vec<str> = []
+
+        if srv.hosts.remove(ch.relay_host_id) is .Some(prior) {
+            let can_resume = match incoming_hash {
+                .Some(ih) => relay_safe_equal(ih, prior.control_resume_hash),
+                .None => false,
+            }
+            let within_ttl = match prior.detached_at_ms {
+                .Some(dt) => now_ms - dt <= srv.config.detached_host_ttl_ms.to_i64(),
+                .None => true,
+            }
+            old_ctrl_fd = prior.control_fd
+            if can_resume && within_ttl {
+                resumed = true
+                generation = prior.generation
+                active_ids = prior.active_conn_ids
+            } else {
+                srv.next_generation += 1i64
+                drop_conns = prior.active_conn_ids
+            }
+        } else {
+            srv.next_generation += 1i64
+        }
+
+        if !drop_conns.is_empty() {
+            relay_srv_disconnect_host_splices(mut srv, mut poll, drop_conns, RELAY_CLOSE_PEER_GONE.to_u16(), "host_replaced")
+        }
+        if old_ctrl_fd >= 0 && old_ctrl_fd != conn.fd {
+            let close_reason = if resumed { "control_rebound" } else { "control_replaced" }
+            relay_srv_close_conn_with(mut poll, mut srv.conns, old_ctrl_fd, RELAY_CLOSE_PEER_GONE.to_u16(), close_reason)
+        }
+
+        let ack_ids: Vec<str> = Vec.with_capacity(active_ids.len())
+        for ai in 0..active_ids.len() {
+            ack_ids.push(active_ids[ai].clone())
+        }
+        srv.hosts.insert(ch.relay_host_id.clone(), RelaySrvHostEntry {
+            relay_host_id: ch.relay_host_id.clone(),
+            control_fd: conn.fd,
+            generation,
+            relay_epoch: reg_epoch,
+            control_resume_hash: new_resume_hash,
+            detached_at_ms: .None,
+            active_conn_ids: active_ids,
+        })
+        conn.role = .HostControlAuthed
+        conn.last_heard_ms = now_ms
+        conn.last_ping_ms = now_ms
+
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("type", "hello-ack")
+        w.field_i64("generation", generation)
+        w.field_i64("relayEpoch", reg_epoch)
+        w.field_str("controlResumeSecret", new_resume_sec)
+        w.field_u64("pingIntervalMs", srv.config.ping_interval_ms)
+        w.field_u64("silentTimeoutMs", srv.config.silent_timeout_ms)
+        host_json_write_str_array(mut w, "activeConnIds", ack_ids)
+        w.end_object()
+        return relay_srv_queue_ws_text(mut conn.outbox, w.finish())
+    }
+
+    // Authenticated control plane message.
+    let is_owner = match srv.hosts.get_view(conn.relay_host_id) {
+        .Some(h) => h.control_fd == conn.fd && h.detached_at_ms.is_none(),
+        .None => false,
+    }
+    if !is_owner {
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "control_superseded")
+        conn.closing = true
+        return true
+    }
+    conn.last_heard_ms = now_ms
+
+    if mtype == "pong" {
+        return true
+    }
+    if mtype == "ping" {
+        let ts = acp_json_opt_i64(doc, "ts") ?? now_ms
+        let w = std.json.Writer.with_capacity(64)
+        w.begin_object()
+        w.field_str("type", "pong")
+        w.field_i64("ts", ts)
+        w.end_object()
+        return relay_srv_queue_ws_text(mut conn.outbox, w.finish())
+    }
+    if mtype == "invite-create" {
+        let req_id = acp_json_opt_str(doc, "reqId") ?? ""
+        let inv_hash = acp_json_opt_str(doc, "inviteTokenHash") ?? ""
+        let exp_at = acp_json_opt_i64(doc, "expiresAt") ?? 0i64
+        let max_uses = acp_json_opt_i64(doc, "maxUses") ?? RELAY_INVITE_MAX_USES
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("type", "invite-created")
+        w.field_str("reqId", req_id)
+        match try relay_issue_invite(srv.db, conn.relay_host_id, inv_hash, exp_at, max_uses, now_ms) {
+            .Ok(()) => {
+                w.field_bool("ok", true)
+            },
+            .Err(err) => {
+                w.field_bool("ok", false)
+                w.field_str("error", err.format())
+            },
+        }
+        w.end_object()
+        return relay_srv_queue_ws_text(mut conn.outbox, w.finish())
+    }
+    if mtype == "credential-install" {
+        let req_id = acp_json_opt_str(doc, "reqId") ?? ""
+        let device_id = acp_json_opt_str(doc, "deviceId") ?? ""
+        let resume_hash = acp_json_opt_str(doc, "resumeTokenHash") ?? ""
+        let exp_at = acp_json_opt_i64(doc, "expiresAt") ?? 0i64
+        let grace_ms = acp_json_opt_i64(doc, "graceMs") ?? RELAY_GRACE_TTL_MS
+        let opt_conn_id = acp_json_opt_str(doc, "connId")
+
+        let auth_res = try {
+            relay_authorize_device(srv.db, RelayAuthorizeRequest {
+                relay_host_id: conn.relay_host_id.clone(),
+                device_id: device_id.clone(),
+                device_name: "",
+                device_pub_key: "",
+                req_id: req_id.clone(),
+                resume_hash,
+                expires_at: exp_at,
+                grace_ms,
+                now_ms,
+            })?
+        }
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_str("type", "credential-installed")
+        w.field_str("reqId", req_id)
+        w.field_str("deviceId", device_id)
+        match auth_res {
+            .Ok(.Committed { expires_at }) => {
+                // Tag the active splice with `device_id` so subsequent `device-revoke` evicts it.
+                relay_srv_tag_splice_device(mut srv.splices, conn.relay_host_id, opt_conn_id, device_id)
+                w.field_bool("committed", true)
+                w.field_i64("expiresAt", expires_at)
+            },
+            .Ok(.DeviceRevoked) => {
+                w.field_bool("committed", false)
+                w.field_i64("expiresAt", 0i64)
+                w.field_str("error", "device_revoked")
+            },
+            .Ok(.HostNotFound) | .Ok(.HostOffline) => {
+                w.field_bool("committed", false)
+                w.field_i64("expiresAt", 0i64)
+                w.field_str("error", "host_offline")
+            },
+            .Err(err) => {
+                w.field_bool("committed", false)
+                w.field_i64("expiresAt", 0i64)
+                w.field_str("error", err.format())
+            },
+        }
+        w.end_object()
+        return relay_srv_queue_ws_text(mut conn.outbox, w.finish())
+    }
+    if mtype == "device-revoke" {
+        let req_id = acp_json_opt_str(doc, "reqId") ?? ""
+        let device_id = acp_json_opt_str(doc, "deviceId") ?? ""
+        let revoked_ok = match try relay_revoke_device(srv.db, conn.relay_host_id, device_id, now_ms) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let _ = revoked_ok
+
+        // Postmortem 122: evict BOTH pending attaches AND active splices for `(relay_host_id, device_id)`!
+        let pkeys = srv.pending_attaches.keys()
+        for pi in 0..pkeys.len() {
+            let pk = pkeys[pi]
+            if srv.pending_attaches.remove(pk) is .Some(pa) {
+                let matched = pa.relay_host_id == conn.relay_host_id && match pa.device_id {
+                    .Some(did) => did == device_id,
+                    .None => false,
+                }
+                if matched {
+                    relay_srv_close_conn_with(mut poll, mut srv.conns, pa.client_fd, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                } else {
+                    srv.pending_attaches.insert(pa.conn_id.clone(), move pa)
+                }
+            }
+        }
+        let skeys = srv.splices.keys()
+        for si in 0..skeys.len() {
+            let sk = skeys[si]
+            let is_match = match srv.splices.get_view(sk) {
+                .Some(sp) => sp.relay_host_id == conn.relay_host_id && match sp.device_id {
+                    .Some(did) => did == device_id,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if is_match {
+                relay_srv_end_splice(mut srv, mut poll, sk, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+            }
+        }
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("type", "device-revoked")
+        w.field_str("reqId", req_id)
+        w.field_str("deviceId", device_id)
+        w.field_bool("ok", true)
+        w.end_object()
+        return relay_srv_queue_ws_text(mut conn.outbox, w.finish())
+    }
+    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_frame")
+    conn.closing = true
+    true
+}
+
+priv fn relay_srv_forward_splice_frame(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    conn_id: str,
+    from_host: bool,
+    is_binary: bool,
+    data: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(sp) = srv.splices.remove(conn_id) else {
+        return false
+    }
+    let peer_fd = if from_host { sp.client_fd } else { sp.host_fd }
+    let .Some(peer) = srv.conns.remove(peer_fd) else {
+        relay_srv_remove_conn_from_host(mut srv.hosts, sp.relay_host_id, sp.conn_id)
+        return false
+    }
+    let target_open = !peer.closing
+    let decision = if from_host {
+        relay_splice_push(mut sp.h2c_state, target_open, peer.outbox.len(), data.len)
+    } else {
+        relay_splice_push(mut sp.c2h_state, target_open, peer.outbox.len(), data.len)
+    }
+    if decision == .RejectBackpressure {
+        srv.conns.insert(peer.fd, move peer)
+        srv.splices.insert(sp.conn_id.clone(), move sp)
+        relay_srv_end_splice(mut srv, mut poll, conn_id, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "backpressure_limit")
+        return false
+    }
+    let queued = if is_binary {
+        relay_srv_queue_ws_binary(mut peer.outbox, data)
+    } else {
+        let tb = std.bytes.Bytes.with_capacity(data.len)
+        tb.push_bytes(data)
+        relay_srv_queue_ws_text(mut peer.outbox, tb.into_str_lossy())
+    }
+    let before_flush = peer.outbox.len()
+    let flushed = queued && relay_flush_outbox(peer.fd, mut peer.outbox)
+    let after_flush = peer.outbox.len()
+    let ok = flushed && relay_srv_watch_conn(mut poll, peer)
+    if !ok {
+        std.sys.Poll.deregister(mut poll, peer.fd) ?? ()
+        host_fd_close(peer.fd)
+        relay_srv_remove_conn_from_host(mut srv.hosts, sp.relay_host_id, sp.conn_id)
+        return false
+    }
+    let drained = if before_flush > after_flush { before_flush - after_flush } else { 0u64 }
+    if from_host {
+        relay_splice_on_drain(mut sp.h2c_state, drained, after_flush)
+    } else {
+        relay_splice_on_drain(mut sp.c2h_state, drained, after_flush)
+    }
+    srv.conns.insert(peer.fd, move peer)
+    srv.splices.insert(sp.conn_id.clone(), move sp)
+    true
+}
+
+priv fn relay_srv_process_ws(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    mut conn: RelaySrvConn,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let max_frame = if conn.role == .HostControlWaitHello
+        || conn.role == .HostControlWaitProof
+        || conn.role == .HostControlAuthed
+    {
+        HOST_RELAY_MAX_CONTROL_FRAME_BYTES
+    } else {
+        HOST_RELAY_MAX_DATA_FRAME_BYTES
+    }
+    loop {
+        if conn.closing {
+            return true
+        }
+        match host_ws_decode_frame(conn.inbox, max_frame) {
+            .Incomplete => return true,
+            .Error { close_code, reason } => {
+                host_ws_encode_close(mut conn.outbox, close_code, reason)
+                conn.closing = true
+                return true
+            },
+            .Frame { fin, opcode, payload, consumed } => {
+                conn.inbox.consume(consumed)
+                match conn.frag.feed(fin, opcode, move payload, max_frame) {
+                    .NeedMore => continue,
+                    .Ping { payload: p } => {
+                        if !host_ws_queue_pong(mut conn.outbox, p.view_of(), HOST_RELAY_SRV_MAX_OUTBOX) {
+                            return false
+                        }
+                        continue
+                    },
+                    .Pong => continue,
+                    .Error { close_code, reason } => {
+                        host_ws_encode_close(mut conn.outbox, close_code, reason)
+                        conn.closing = true
+                        return true
+                    },
+                    .Close { code, reason } => {
+                        if conn.role == .SplicedClient || conn.role == .SplicedHost {
+                            let resolved = relay_resolve_splice_close(conn.role == .SplicedHost, code.to_i32(), reason)
+                            if srv.splices.remove(conn.conn_id) is .Some(sp) {
+                                relay_srv_remove_conn_from_host(mut srv.hosts, sp.relay_host_id, sp.conn_id)
+                                let peer_fd = if conn.role == .SplicedHost { sp.client_fd } else { sp.host_fd }
+                                relay_srv_close_conn_with(mut poll, mut srv.conns, peer_fd, resolved.code.to_u16(), resolved.reason)
+                            }
+                            host_ws_encode_close(mut conn.outbox, code, "")
+                            conn.closing = true
+                            return true
+                        }
+                        host_ws_encode_close(mut conn.outbox, code, "")
+                        conn.closing = true
+                        return true
+                    },
+                    .Text { text } => {
+                        if conn.role == .HostControlWaitHello
+                            || conn.role == .HostControlWaitProof
+                            || conn.role == .HostControlAuthed
+                        {
+                            if !relay_srv_handle_control_frame(mut srv, mut poll, mut conn, text, now_ms) {
+                                return false
+                            }
+                            continue
+                        }
+                        if conn.role == .ClientWaitAuth {
+                            let rb = host_str_bytes(text)
+                            let cur = std.json.Cursor.new(rb.view_of())
+                            let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+                                .Ok(d) => d,
+                                .Err(_) => .None,
+                            }
+                            let parsed_ok: Option<(str, HostRelayE2eeHello)> = match doc_opt {
+                                .Some(doc) => {
+                                    let t = acp_json_opt_str(doc, "type") ?? ""
+                                    let v = acp_json_opt_i64(doc, "v") ?? 0i64
+                                    let cred = acp_json_opt_str(doc, "credential") ?? ""
+                                    let hello_opt: Option<HostRelayE2eeHello> = match acp_json_opt_field(doc, "e2eeHello") {
+                                        .Some(hf) => host_relay_parse_e2ee_hello_cursor(hf),
+                                        .None => .None,
+                                    }
+                                    if t == "relay-auth" && v == HOST_RELAY_PROTOCOL_VERSION && !cred.is_empty() {
+                                        match hello_opt {
+                                            .Some(hello) => .Some((cred, hello)),
+                                            .None => .None,
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                .None => .None,
+                            }
+                            match parsed_ok {
+                                .Some((cred, hello)) => {
+                                    if !relay_srv_authorize_client(mut srv, mut poll, mut conn, cred, hello, now_ms) {
+                                        return false
+                                    }
+                                },
+                                .None => {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_relay_auth")
+                                    conn.closing = true
+                                    return true
+                                },
+                            }
+                            continue
+                        }
+                        if conn.role == .HostDataWaitAttach {
+                            let rb = host_str_bytes(text)
+                            let cur = std.json.Cursor.new(rb.view_of())
+                            let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+                                .Ok(d) => d,
+                                .Err(_) => .None,
+                            }
+                            let parsed_attach: Option<(str, i64, HostRelayE2eeReady)> = match doc_opt {
+                                .Some(doc) => {
+                                    let t = acp_json_opt_str(doc, "type") ?? ""
+                                    let cid = acp_json_opt_str(doc, "connId") ?? ""
+                                    let ticket = acp_json_opt_str(doc, "connTicket") ?? ""
+                                    let gen_opt = acp_json_opt_i64(doc, "generation")
+                                    let ready_opt: Option<HostRelayE2eeReady> = match acp_json_opt_field(doc, "e2eeReady") {
+                                        .Some(rf) => relay_srv_parse_e2ee_ready_cursor(rf),
+                                        .None => .None,
+                                    }
+                                    if t == "host-data-attach" && cid == conn.conn_id && !ticket.is_empty() {
+                                        match (gen_opt, ready_opt) {
+                                            (.Some(gen), .Some(ready)) => .Some((ticket, gen, ready)),
+                                            _ => .None,
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                .None => .None,
+                            }
+                            match parsed_attach {
+                                .Some((ticket, gen, ready)) => {
+                                    if !relay_srv_complete_host_attach(mut srv, mut poll, mut conn, ticket, gen, ready, now_ms) {
+                                        return false
+                                    }
+                                },
+                                .None => {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_host_data_frame")
+                                    conn.closing = true
+                                    return true
+                                },
+                            }
+                            continue
+                        }
+                        if conn.role == .SplicedClient || conn.role == .SplicedHost {
+                            let tb = host_str_bytes(text)
+                            if !relay_srv_forward_splice_frame(mut srv, mut poll, conn.conn_id, conn.role == .SplicedHost, false, tb.view_of()) {
+                                conn.closing = true
+                                return true
+                            }
+                        }
+                        continue
+                    },
+                    .Binary { data } => {
+                        if conn.role == .SplicedClient || conn.role == .SplicedHost {
+                            if !relay_srv_forward_splice_frame(mut srv, mut poll, conn.conn_id, conn.role == .SplicedHost, true, data.view_of()) {
+                                conn.closing = true
+                                return true
+                            }
+                        }
+                        continue
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn relay_srv_try_handle_http(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    mut conn: RelaySrvConn,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if conn.role != .Http {
+        return relay_srv_process_ws(mut srv, mut poll, mut conn, now_ms)
+    }
+    if conn.handled {
+        return true
+    }
+    let hdr_end = match relay_find_hdr_end(conn.inbox) {
+        .None => {
+            if conn.inbox.len() > HOST_RELAY_SRV_MAX_HTTP_HDR {
+                relay_srv_write_http(mut conn.outbox, 413u16, "Payload Too Large", "text/plain; charset=utf-8", "request too large\n")
+                conn.handled = true
+            }
+            return true
+        },
+        .Some(pos) => pos,
+    }
+    let body_start = hdr_end + 4u64
+    let hb = std.bytes.Bytes.with_capacity(hdr_end)
+    hb.push_bytes(conn.inbox.view_range(0u64, hdr_end))
+    let headers_text = hb.into_str_lossy()
+
+    let (method, path, query) = match relay_srv_parse_request_line(headers_text) {
+        .Some(t) => t,
+        .None => {
+            relay_srv_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain; charset=utf-8", "bad request\n")
+            conn.handled = true
+            return true
+        },
+    }
+
+    // Check WebSocket upgrade routes first.
+    if host_ws_server_check_upgrade(method, headers_text) is .Some(accept_key) {
+        if path == "/v1/host/control" {
+            conn.inbox.consume(body_start)
+            host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+            conn.role = .HostControlWaitHello
+            conn.expected_host_id = relay_srv_query_param(query, "hostId")
+            if srv.draining {
+                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_DRAINING.to_u16(), "draining")
+                conn.closing = true
+                return true
+            }
+            return relay_srv_process_ws(mut srv, mut poll, mut conn, now_ms)
+        }
+        if host_starts_with(path, "/v1/connect/") {
+            let host_id = host_str_slice(path, 12u64, path.len())
+            if !relay_srv_valid_host_id_seg(host_id) {
+                relay_srv_write_http(mut conn.outbox, 404u16, "Not Found", "text/plain; charset=utf-8", "not found\n")
+                conn.handled = true
+                return true
+            }
+            conn.inbox.consume(body_start)
+            host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+            conn.role = .ClientWaitAuth
+            conn.relay_host_id = host_id.clone()
+            if relay_srv_check_client_admit(srv, host_id) is .Some((code, reason)) {
+                host_ws_encode_close(mut conn.outbox, code, reason)
+                conn.closing = true
+                return true
+            }
+            // Fast path: `Authorization: Bearer <cred>` + `X-Yuki-E2ee-Hello` headers.
+            if host_header_get(headers_text, "authorization") is .Some(auth_hdr) {
+                if host_header_get(headers_text, "x-yuki-e2ee-hello") is .Some(hello_hdr) {
+                    if host_starts_with(auth_hdr, "Bearer ") && auth_hdr.len() > 7u64 {
+                        let cred = host_str_slice(auth_hdr, 7u64, auth_hdr.len()).trim()
+                        let parsed_hello: Option<HostRelayE2eeHello> = match try host_relay_b64url_decode(hello_hdr) {
+                            .Ok(dec) => {
+                                let hc = std.json.Cursor.new(dec.view_of())
+                                let h_opt: Option<HostRelayE2eeHello> = match try hc.next_doc() {
+                                    .Ok(.Some(hd)) => host_relay_parse_e2ee_hello_cursor(hd),
+                                    _ => .None,
+                                }
+                                h_opt
+                            },
+                            .Err(_) => .None,
+                        }
+                        match parsed_hello {
+                            .Some(hello) => {
+                                if !relay_srv_authorize_client(mut srv, mut poll, mut conn, cred, hello, now_ms) {
+                                    return false
+                                }
+                                return relay_srv_process_ws(mut srv, mut poll, mut conn, now_ms)
+                            },
+                            .None => {
+                                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_e2ee_hello")
+                                conn.closing = true
+                                return true
+                            },
+                        }
+                    }
+                }
+            }
+            return relay_srv_process_ws(mut srv, mut poll, mut conn, now_ms)
+        }
+        if host_starts_with(path, "/v1/host/data/") {
+            let conn_id = host_str_slice(path, 14u64, path.len())
+            if !relay_srv_valid_conn_id_seg(conn_id) {
+                relay_srv_write_http(mut conn.outbox, 404u16, "Not Found", "text/plain; charset=utf-8", "not found\n")
+                conn.handled = true
+                return true
+            }
+            conn.inbox.consume(body_start)
+            host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+            conn.role = .HostDataWaitAttach
+            conn.conn_id = conn_id
+            // Fast path: `X-Yuki-Conn-Ticket`, `X-Yuki-Generation`, `X-Yuki-E2ee-Ready`.
+            if host_header_get(headers_text, "x-yuki-conn-ticket") is .Some(ticket_hdr) {
+                if host_header_get(headers_text, "x-yuki-generation") is .Some(gen_hdr) {
+                    if host_header_get(headers_text, "x-yuki-e2ee-ready") is .Some(ready_hdr) {
+                        let gen_opt: Option<i64> = try {
+                            .Some(std.num.parse_i64(gen_hdr)?)
+                        } catch {
+                            std.Malformed { .. } | std.Overflow { .. } => .None,
+                        }
+                        let ready_opt: Option<HostRelayE2eeReady> = match try host_relay_b64url_decode(ready_hdr) {
+                            .Ok(dec) => {
+                                let rc = std.json.Cursor.new(dec.view_of())
+                                let r_opt: Option<HostRelayE2eeReady> = match try rc.next_doc() {
+                                    .Ok(.Some(rd)) => relay_srv_parse_e2ee_ready_cursor(rd),
+                                    _ => .None,
+                                }
+                                r_opt
+                            },
+                            .Err(_) => .None,
+                        }
+                        match (gen_opt, ready_opt) {
+                            (.Some(gen), .Some(ready)) => {
+                                if !relay_srv_complete_host_attach(mut srv, mut poll, mut conn, ticket_hdr, gen, ready, now_ms) {
+                                    return false
+                                }
+                                return relay_srv_process_ws(mut srv, mut poll, mut conn, now_ms)
+                            },
+                            _ => {
+                                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_host_data_headers")
+                                conn.closing = true
+                                return true
+                            },
+                        }
+                    }
+                }
+            }
+            return relay_srv_process_ws(mut srv, mut poll, mut conn, now_ms)
+        }
+        relay_srv_write_http(mut conn.outbox, 404u16, "Not Found", "text/plain; charset=utf-8", "not found\n")
+        conn.handled = true
+        return true
+    }
+
+    // Plain HTTP endpoints: `/up` and `/version`.
+    if path == "/up" {
+        relay_srv_write_http(mut conn.outbox, 200u16, "OK", "text/plain; charset=utf-8", "ok\n")
+        conn.handled = true
+        return true
+    }
+    if path == "/version" {
+        let vw = std.json.Writer.with_capacity(128)
+        vw.begin_object()
+        vw.field_str("name", "yuki-relay")
+        vw.field_str("version", HOST_RELAY_SERVER_VERSION)
+        vw.field_i64("protocol", HOST_RELAY_PROTOCOL_VERSION)
+        vw.end_object()
+        relay_srv_write_http(mut conn.outbox, 200u16, "OK", "application/json; charset=utf-8", vw.finish())
+        conn.handled = true
+        return true
+    }
+    if path == "/stats" && host_relay_is_loopback_host(srv.config.hostname) {
+        relay_srv_write_stats(srv, mut conn.outbox)
+        conn.handled = true
+        return true
+    }
+    relay_srv_write_http(mut conn.outbox, 404u16, "Not Found", "text/plain; charset=utf-8", "not found\n")
+    conn.handled = true
+    true
+}
+
+priv fn relay_srv_on_conn_drop(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    conn: RelaySrvConn,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
+    if conn.role == .HostControlAuthed {
+        if srv.hosts.remove(conn.relay_host_id) is .Some(h) {
+            if h.control_fd == conn.fd {
+                if srv.draining {
+                    match try relay_disconnect_host(srv.db, h.relay_host_id, h.relay_epoch, now_ms) {
+                        .Ok(()) => (),
+                        .Err(_) => (),
+                    }
+                    relay_srv_disconnect_host_splices(mut srv, mut poll, h.active_conn_ids, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_disconnected")
+                } else {
+                    h.control_fd = -1
+                    h.detached_at_ms = .Some(now_ms)
+                    srv.hosts.insert(h.relay_host_id.clone(), move h)
+                }
+            } else {
+                srv.hosts.insert(h.relay_host_id.clone(), move h)
+            }
+        }
+    } else if conn.role == .ClientPendingAttach {
+        let _ = srv.pending_attaches.remove(conn.conn_id)
+    } else if conn.role == .SplicedClient || conn.role == .SplicedHost {
+        if srv.splices.remove(conn.conn_id) is .Some(sp) {
+            relay_srv_remove_conn_from_host(mut srv.hosts, sp.relay_host_id, sp.conn_id)
+            let peer_fd = if conn.role == .SplicedHost { sp.client_fd } else { sp.host_fd }
+            relay_srv_close_conn_with(mut poll, mut srv.conns, peer_fd, RELAY_CLOSE_PEER_GONE.to_u16(), "peer_closed")
+        }
+    }
+}
+
+/// Processes one `PollEvent` owned by this `HostRelayServer`.
+pub fn HostRelayServer.handle_event(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    ev: std.sys.PollEvent,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if ev.token.raw == HOST_RELAY_SRV_TOKEN_LISTENER {
+        loop {
+            let l = std.os.from_raw(srv.listener_fd)
+            let accepted: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept_nonblocking(l)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let _ = std.os.into_raw(move l)
+            match accepted {
+                .None => break,
+                .Some(cfd) => {
+                    let nb_ok = try {
+                        std.sys.Net.set_nonblocking(cfd, true)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    let raw = std.os.into_raw(move cfd)
+                    if !nb_ok {
+                        host_fd_close(raw)
+                        continue
+                    }
+                    let conn = RelaySrvConn {
+                        fd: raw,
+                        role: .Http,
+                        inbox: std.bytes.Bytes.with_capacity(4096),
+                        outbox: std.bytes.Bytes.with_capacity(4096),
+                        frag: RelayWsFragmenter.new(),
+                        handled: false,
+                        closing: false,
+                        opened_at_ms: now_ms,
+                        last_heard_ms: now_ms,
+                        last_ping_ms: now_ms,
+                        expected_host_id: .None,
+                        relay_host_id: "",
+                        conn_id: "",
+                        device_id: .None,
+                        peer_fd: -1,
+                        challenge: .None,
+                    }
+                    if relay_srv_watch_conn(mut poll, conn) {
+                        srv.conns.insert(raw, move conn)
+                    } else {
+                        host_fd_close(raw)
+                    }
+                    continue
+                },
+            }
+        }
+        return
+    }
+
+    if ev.token.raw < HOST_RELAY_SRV_TOKEN_FD_BASE || ev.token.raw >= HOST_RELAY_SRV_TOKEN_FD_MAX {
+        return
+    }
+    let fd = (ev.token.raw - HOST_RELAY_SRV_TOKEN_FD_BASE).to_i32()
+    let .Some(conn) = srv.conns.remove(fd) else { return }
+    let keep = !ev.error || ev.readable
+    let can_read = if conn.role == .Http { !conn.handled } else { !conn.closing }
+    if keep && can_read && (ev.readable || ev.hangup) {
+        loop {
+            match host_fd_read(conn.fd, mut conn.inbox) {
+                .Done { n } => {
+                    if n > 0u64 {
+                        conn.last_heard_ms = now_ms
+                    }
+                    if !relay_srv_try_handle_http(mut srv, mut poll, mut conn, now_ms) {
+                        keep = false
+                        break
+                    }
+                    if (conn.role == .Http && conn.handled) || conn.closing {
+                        break
+                    }
+                    continue
+                },
+                .WouldBlock => break,
+                .Eof | .Err { .. } => {
+                    keep = false
+                    break
+                },
+            }
+        }
+    }
+    if keep && conn.outbox.len() > 0u64 {
+        let before_flush = conn.outbox.len()
+        keep = relay_flush_outbox(conn.fd, mut conn.outbox)
+        if keep && (conn.role == .SplicedClient || conn.role == .SplicedHost) {
+            let after_flush = conn.outbox.len()
+            let drained = if before_flush > after_flush { before_flush - after_flush } else { 0u64 }
+            if srv.splices.remove(conn.conn_id) is .Some(sp) {
+                if conn.role == .SplicedClient {
+                    relay_splice_on_drain(mut sp.h2c_state, drained, after_flush)
+                } else {
+                    relay_splice_on_drain(mut sp.c2h_state, drained, after_flush)
+                }
+                srv.splices.insert(sp.conn_id.clone(), move sp)
+            }
+        }
+    }
+    if keep && ((conn.role == .Http && conn.handled) || conn.closing) && conn.outbox.len() == 0u64 {
+        keep = false
+    }
+    if keep && !relay_srv_watch_conn(mut poll, conn) {
+        keep = false
+    }
+    if keep {
+        srv.conns.insert(conn.fd, move conn)
+    } else {
+        std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+        host_fd_close(conn.fd)
+        relay_srv_on_conn_drop(mut srv, mut poll, conn, now_ms)
+    }
+}
+
+/// Runs periodic timers: first-frame/challenge/attach/detached timeouts, control pings, and ledger sweeps.
+pub fn HostRelayServer.tick(
+    mut srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
+    if now_ms - srv.last_sweep_ms >= 60_000i64 {
+        srv.last_sweep_ms = now_ms
+        match try relay_sweep_expired(srv.db, now_ms) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+    }
+
+    // 1. Pending attach deadlines.
+    let pkeys = srv.pending_attaches.keys()
+    for pi in 0..pkeys.len() {
+        let pk = pkeys[pi]
+        if srv.pending_attaches.remove(pk) is .Some(pa) {
+            if now_ms >= pa.expires_at_ms {
+                relay_srv_close_conn_with(mut poll, mut srv.conns, pa.client_fd, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "attach-timeout")
+            } else {
+                srv.pending_attaches.insert(pa.conn_id.clone(), move pa)
+            }
+        }
+    }
+
+    // 2. Detached host TTL expiry.
+    let hkeys = srv.hosts.keys()
+    for hi in 0..hkeys.len() {
+        let hk = hkeys[hi]
+        if srv.hosts.remove(hk) is .Some(h) {
+            let expired = match h.detached_at_ms {
+                .Some(dt) => now_ms - dt >= srv.config.detached_host_ttl_ms.to_i64(),
+                .None => false,
+            }
+            if expired {
+                match try relay_disconnect_host(srv.db, h.relay_host_id, h.relay_epoch, now_ms) {
+                    .Ok(()) => (),
+                    .Err(_) => (),
+                }
+                relay_srv_disconnect_host_splices(mut srv, mut poll, h.active_conn_ids, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_control_timeout")
+            } else {
+                srv.hosts.insert(h.relay_host_id.clone(), move h)
+            }
+        }
+    }
+
+    // 3. Per-connection handshake/first-frame timeouts and host control pings/silence.
+    let ckeys = srv.conns.keys()
+    for ci in 0..ckeys.len() {
+        let cfd = ckeys[ci]
+        if srv.conns.remove(cfd) is .Some(conn) {
+            let drop_reason: Option<(u16, str)> = match conn.role {
+                .Http => {
+                    if now_ms - conn.opened_at_ms >= srv.config.first_frame_ms.to_i64() {
+                        .Some((1000u16, ""))
+                    } else {
+                        .None
+                    }
+                },
+                .HostControlWaitHello => {
+                    if now_ms - conn.opened_at_ms >= srv.config.first_frame_ms.to_i64() {
+                        .Some((RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "hello_timeout"))
+                    } else {
+                        .None
+                    }
+                },
+                .HostControlWaitProof => {
+                    let ch_exp = match conn.challenge {
+                        .Some(ch) => now_ms >= ch.expires_at_ms,
+                        .None => true,
+                    }
+                    if ch_exp {
+                        .Some((RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "challenge_timeout"))
+                    } else {
+                        .None
+                    }
+                },
+                .ClientWaitAuth => {
+                    if now_ms - conn.opened_at_ms >= srv.config.first_frame_ms.to_i64() {
+                        .Some((RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "auth_timeout"))
+                    } else {
+                        .None
+                    }
+                },
+                .HostDataWaitAttach => {
+                    if now_ms - conn.opened_at_ms >= srv.config.first_frame_ms.to_i64() {
+                        .Some((RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "attach_frame_timeout"))
+                    } else {
+                        .None
+                    }
+                },
+                .HostControlAuthed => {
+                    if now_ms - conn.last_heard_ms > srv.config.silent_timeout_ms.to_i64() {
+                        .Some((RELAY_CLOSE_PEER_GONE.to_u16(), "control_silent"))
+                    } else {
+                        if now_ms - conn.last_ping_ms >= srv.config.ping_interval_ms.to_i64() {
+                            conn.last_ping_ms = now_ms
+                            let pw = std.json.Writer.with_capacity(64)
+                            pw.begin_object()
+                            pw.field_str("type", "ping")
+                            pw.field_i64("ts", now_ms)
+                            pw.end_object()
+                            let _ = relay_srv_queue_ws_text(mut conn.outbox, pw.finish())
+                            let _ = relay_flush_outbox(conn.fd, mut conn.outbox)
+                        }
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+            match drop_reason {
+                .Some((code, reason)) => {
+                    if conn.role != .Http && !conn.closing {
+                        host_ws_encode_close(mut conn.outbox, code, reason)
+                        let _ = relay_flush_outbox(conn.fd, mut conn.outbox)
+                    }
+                    std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+                    host_fd_close(conn.fd)
+                    relay_srv_on_conn_drop(mut srv, mut poll, conn, now_ms)
+                },
+                .None => {
+                    if relay_srv_watch_conn(mut poll, conn) {
+                        srv.conns.insert(conn.fd, move conn)
+                    } else {
+                        std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+                        host_fd_close(conn.fd)
+                        relay_srv_on_conn_drop(mut srv, mut poll, conn, now_ms)
+                    }
+                },
+            }
+        }
+    }
+}

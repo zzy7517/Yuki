@@ -1,0 +1,1434 @@
+namespace yuki_server
+
+/// Broker name advertised in `hello.name` (Contract A.2).
+pub const BROKER_NAME: str = "yuki-broker-blood"
+/// Per-client write buffer high-water mark before pausing record pumping (2 MiB, Contract A.6).
+pub const BROKER_CLIENT_WRITE_HIGH_WATER: u64 = 2_097_152
+/// Default per-client unacknowledged record window (Contract A.6: 128 records or 8 MiB in flight).
+pub const BROKER_DEFAULT_ACK_WINDOW: u64 = 128
+/// Default per-client unacknowledged in-flight byte cap (8 MiB, Contract A.6).
+pub const BROKER_DEFAULT_ACK_WINDOW_BYTES: u64 = 8_388_608
+/// Default idle timeout before exiting with no sessions/clients (15 minutes).
+pub const BROKER_DEFAULT_IDLE_MS: u64 = 900_000
+/// Default unattended open-session timeout with no host connected (10 minutes).
+pub const BROKER_DEFAULT_UNATTENDED_MS: u64 = 600_000
+/// Maximum remembered idempotent `session.control` operations per session (Contract A.4).
+pub const BROKER_MAX_REMEMBERED_OPS: u64 = 256
+
+/// JSON-RPC 2.0 ErrorCode catalog matching `packages/remote-protocol/src/index.ts`.
+pub const BROKER_ERR_GAP: i64 = -32_001
+pub const BROKER_ERR_UNKNOWN_SESSION: i64 = -32_002
+pub const BROKER_ERR_UNKNOWN_BRIDGE: i64 = -32_003
+pub const BROKER_ERR_UNKNOWN_RUNTIME: i64 = -32_004
+pub const BROKER_ERR_RUNTIME_ERROR: i64 = -32_005
+pub const BROKER_ERR_ALREADY_EXISTS: i64 = -32_006
+pub const BROKER_ERR_BUSY: i64 = -32_007
+pub const BROKER_ERR_BAD_REQUEST: i64 = -32_008
+pub const BROKER_ERR_BRIDGE_DISCONNECTED: i64 = -32_009
+pub const BROKER_ERR_UNKNOWN_BROWSER: i64 = -32_010
+pub const BROKER_ERR_BROWSER_UNAVAILABLE: i64 = -32_011
+pub const BROKER_ERR_BROWSER_POLICY_DENIED: i64 = -32_012
+pub const BROKER_ERR_BROWSER_CONTROL_CONFLICT: i64 = -32_013
+pub const BROKER_ERR_BROWSER_LIMIT_REACHED: i64 = -32_014
+pub const BROKER_ERR_BROWSER_TIMEOUT: i64 = -32_015
+pub const BROKER_ERR_LEADER_MCP_PRELOAD: i64 = -32_016
+
+/// Runtime configuration for a `yuki-server broker` instance.
+pub struct BrokerConfig {
+    pub root: str
+    pub fingerprint: str
+    pub idle_ms: u64
+    pub unattended_ms: u64
+    pub retain_bytes: u64
+    pub journal_bytes: u64
+    pub segment_bytes: u64
+    pub ack_window: u64
+    pub ack_window_bytes: u64
+    pub mcp_hold_ms: u64
+    pub exec_path: str
+    pub home: str
+    pub expected_peer_uid: Option<u32>
+}
+
+pub fn BrokerConfig.default_for(root: str, fingerprint: str) -> BrokerConfig {
+    BrokerConfig {
+        root: root.clone(),
+        fingerprint: fingerprint.clone(),
+        idle_ms: BROKER_DEFAULT_IDLE_MS,
+        unattended_ms: BROKER_DEFAULT_UNATTENDED_MS,
+        retain_bytes: BROKER_DEFAULT_RETAIN_BYTES,
+        journal_bytes: BROKER_DEFAULT_JOURNAL_BYTES,
+        segment_bytes: BROKER_DEFAULT_SEGMENT_BYTES,
+        ack_window: BROKER_DEFAULT_ACK_WINDOW,
+        ack_window_bytes: BROKER_DEFAULT_ACK_WINDOW_BYTES,
+        mcp_hold_ms: BROKER_DEFAULT_MCP_HOLD_MS,
+        exec_path: "yuki-server",
+        home: "",
+        expected_peer_uid: .None,
+    }
+}
+
+/// Structured JSON-RPC refusal error with optional pre-encoded JSON `data`.
+pub struct BrokerRpcError {
+    pub code: i64
+    pub message: str
+    pub data_json: Option<str>
+}
+
+/// One cached idempotent control operation (`clientOperationId` + `payloadFingerprint` -> result).
+pub struct BrokerOpCacheEntry {
+    pub op_id: str
+    pub fingerprint: str
+    pub result_json: str
+}
+
+/// A JSON-RPC response deferred until `target_seq` of `session_id` has been pumped to the client.
+pub struct BrokerDeferredReply {
+    pub session_id: str
+    pub target_seq: i64
+    pub req_id: i64
+    pub result_json: str
+}
+
+/// A `session.closed` notification deferred until `last_seq` has been pumped to the client.
+pub struct BrokerPendingClosed {
+    pub session_id: str
+    pub reason: str
+    pub last_seq: i64
+}
+
+/// A delayed streaming output chunk scheduled on the broker timer heap so concurrent sessions
+/// can emit interleaved `session.record` frames over live sockets.
+pub struct BrokerScheduledChunk {
+    pub session_id: str
+    pub emit_at_ns: u64
+    pub text: str
+    pub final_turn: bool
+    pub oversized_bytes: u64
+}
+
+/// One broker-hosted session with its independent `BrokerRing`, 256-entry control op LRU,
+/// optional Blood `SessionEngine` (N3), and optional live `AcpClient` (N2).
+pub struct BrokerSession {
+    pub session_id: str
+    pub host_id: str
+    pub runtime_id: str
+    pub driver_kind: BrokerDriverKind
+    pub cwd: Option<str>
+    pub profile_id: Option<str>
+    pub restricted: bool
+    pub additional_directories: Vec<str>
+    pub rust_signature: str
+    pub started_at_ms: i64
+    pub next_seq: i64
+    pub next_req_seq: u64
+    pub ring: BrokerRing
+    pub ops: Vec<BrokerOpCacheEntry>
+    pub pending_requests: Map<str, str>
+    pub gaps: Map<u64, BrokerRpcError>
+    pub running: bool
+    pub goal: Option<str>
+    pub dead: bool
+    pub died_at_ms: Option<i64>
+    pub reason: Option<str>
+    pub quiet_since_ms: Option<i64>
+    pub read_to: i64
+    pub acp_child: Option<SysmonProcId>
+    pub engine: Option<SessionEngine>
+    pub pending_final_end: Option<SessionRunEnd>
+    pub in_flight_final: bool
+}
+
+/// One connected AF_UNIX client with independent non-blocking buffers, cursors, and backpressure.
+pub struct BrokerClient {
+    pub id: u64
+    pub fd: i32
+    pub conn_gen: u64
+    pub kind: str
+    pub pid: Option<i64>
+    pub ppid: Option<i64>
+    pub inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+    pub attached: Map<str, i64>
+    pub deferred: Vec<BrokerDeferredReply>
+    pub pending_closed: Vec<BrokerPendingClosed>
+    pub sent_records: u64
+    pub acked: u64
+    unacked_sizes: Vec<u64>
+    unacked_head: u64
+    pub unacked_bytes: u64
+    pub closed: bool
+    pub peer_eof: bool
+    pub connected_at_ms: i64
+    pub frames_in: u64
+    pub bytes_in: u64
+    pub frames_out: u64
+    pub bytes_out: u64
+}
+
+pub fn BrokerClient.new(id: u64, fd: i32, now_ms: i64) -> BrokerClient {
+    BrokerClient {
+        id,
+        fd,
+        conn_gen: 0,
+        kind: "host",
+        pid: .None,
+        ppid: .None,
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        attached: Map.new(),
+        deferred: [],
+        pending_closed: [],
+        sent_records: 0,
+        acked: 0,
+        unacked_sizes: [],
+        unacked_head: 0,
+        unacked_bytes: 0,
+        closed: false,
+        peer_eof: false,
+        connected_at_ms: now_ms,
+        frames_in: 0,
+        bytes_in: 0,
+        frames_out: 0,
+        bytes_out: 0,
+    }
+}
+
+/// Per-dispatch tracking entry recorded ONLY upon actual prompt delivery (W13-00 §二).
+/// Opening a session via `session.start` NEVER creates a delivered entry here.
+pub struct BrokerDispatchRecord {
+    pub dispatch_key: str
+    pub run_token: str
+    pub session_id: str
+    pub host_id: str
+    pub runtime_id: str
+    pub turn_id: str
+    pub conn_gen: u64
+    pub instance_id: u64
+    pub delivered: bool
+    pub replay_from_seq: i64
+    pub accepted_result_json: str
+    pub finished_status: Option<str>
+    pub finished_error: Option<str>
+    pub finished_last_seq: Option<i64>
+}
+
+/// Shared mutable state of one broker process across all connected clients and sessions.
+pub struct BrokerState {
+    pub config: BrokerConfig
+    pub paths: BrokerPaths
+    pub pid: u32
+    pub started_at_ms: i64
+    pub started_at_ns: u64
+    pub last_now_ms: i64
+    pub conn_gen: u64
+    pub next_frame_id: u32
+    pub next_client_id: u64
+    pub next_instance_id: u64
+    pub sessions: Map<str, BrokerSession>
+    pub starting_host_ids: Set<str>
+    pub clients: Map<i32, BrokerClient>
+    pub mcp_bridges: BrokerMcpBridges
+    pub session_efforts: Map<str, str>
+    pub session_native_files: Map<str, str>
+    pub scheduled: Vec<BrokerScheduledChunk>
+    pub dispatches: Map<str, BrokerDispatchRecord>
+    pub sealed_run_tokens: Set<str>
+    pub driver_registry: DriverRegistry
+    pub resources: BrokerResourceBaseline
+    pub command_cache: SessionCommandCache
+    pub starting_or_controlling: u64
+    pub idle_since_ms: Option<i64>
+    pub stopping: bool
+    pub stop_reason: str
+}
+
+pub fn BrokerState.new(
+    move config: BrokerConfig,
+    move paths: BrokerPaths,
+    pid: u32,
+    now_ms: i64,
+    now_ns: u64,
+) -> BrokerState {
+    let hold_ms = config.mcp_hold_ms
+    BrokerState {
+        config,
+        paths,
+        pid,
+        started_at_ms: now_ms,
+        started_at_ns: now_ns,
+        last_now_ms: now_ms,
+        conn_gen: 0,
+        next_frame_id: 0,
+        next_client_id: 1,
+        next_instance_id: 1,
+        sessions: Map.new(),
+        starting_host_ids: Set.new(),
+        clients: Map.new(),
+        mcp_bridges: BrokerMcpBridges.new(hold_ms),
+        session_efforts: Map.new(),
+        session_native_files: Map.new(),
+        scheduled: [],
+        dispatches: Map.new(),
+        sealed_run_tokens: Set.new(),
+        driver_registry: DriverRegistry.new(),
+        resources: BrokerResourceBaseline.new(),
+        command_cache: SessionCommandCache.new(),
+        starting_or_controlling: 0,
+        idle_since_ms: .None,
+        stopping: false,
+        stop_reason: "",
+    }
+}
+
+pub fn broker_next_frame_id(mut state: BrokerState) -> u32 {
+    state.next_frame_id = state.next_frame_id + 1u32
+    if state.next_frame_id == 0 {
+        state.next_frame_id = 1u32
+    }
+    state.next_frame_id
+}
+
+/// Encodes one Regular JSON-RPC payload onto `client.outbox`.
+pub fn broker_queue_json_frame(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    json_payload: str,
+) -> bool {
+    if client.closed {
+        return false
+    }
+    let body = std.bytes.Bytes.with_capacity(json_payload.len())
+    body.push_str(json_payload)
+    let fid = broker_next_frame_id(mut state)
+    let before = client.outbox.len()
+    let ok = try {
+        encode_wire_frame(mut client.outbox, FRAME_TYPE_REGULAR, fid, 0, body.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        true
+    } catch {
+        ServerError.Framing { .. }
+        | ServerError.Sqlite { .. }
+        | ServerError.Io { .. }
+        | ServerError.Timeout { .. }
+        | ServerError.Cancelled { .. }
+        | ServerError.Process { .. }
+        | ServerError.InvalidArg { .. }
+        | ServerError.Assertion { .. } => false,
+    }
+    if ok {
+        client.frames_out += 1
+        client.bytes_out += client.outbox.len() - before
+    }
+    ok
+}
+
+/// Encodes an empty KeepAlive frame onto `client.outbox`.
+pub fn broker_queue_keepalive(mut state: BrokerState, mut client: BrokerClient) {
+    if client.closed {
+        return
+    }
+    let fid = broker_next_frame_id(mut state)
+    let empty = std.bytes.Bytes.new()
+    let before = client.outbox.len()
+    let ok = try {
+        encode_wire_frame(mut client.outbox, FRAME_TYPE_KEEPALIVE, fid, 0, empty.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        true
+    } catch {
+        ServerError.Framing { .. }
+        | ServerError.Sqlite { .. }
+        | ServerError.Io { .. }
+        | ServerError.Timeout { .. }
+        | ServerError.Cancelled { .. }
+        | ServerError.Process { .. }
+        | ServerError.InvalidArg { .. }
+        | ServerError.Assertion { .. } => false,
+    }
+    if ok {
+        client.frames_out += 1
+        client.bytes_out += client.outbox.len() - before
+    }
+}
+
+priv fn broker_result_envelope(req_id: i64, result_json: str) -> str {
+    let w = std.json.Writer.with_capacity(result_json.len() + 48)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_i64("id", req_id)
+    w.field_raw("result", result_json) ?? w.field_null("result")
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_is_known_error_code(code: i64) -> bool {
+    code == BROKER_ERR_GAP
+        || code == BROKER_ERR_UNKNOWN_SESSION
+        || code == BROKER_ERR_UNKNOWN_BRIDGE
+        || code == BROKER_ERR_UNKNOWN_RUNTIME
+        || code == BROKER_ERR_RUNTIME_ERROR
+        || code == BROKER_ERR_ALREADY_EXISTS
+        || code == BROKER_ERR_BUSY
+        || code == BROKER_ERR_BAD_REQUEST
+        || code == BROKER_ERR_BRIDGE_DISCONNECTED
+        || code == BROKER_ERR_UNKNOWN_BROWSER
+        || code == BROKER_ERR_BROWSER_UNAVAILABLE
+        || code == BROKER_ERR_BROWSER_POLICY_DENIED
+        || code == BROKER_ERR_BROWSER_CONTROL_CONFLICT
+        || code == BROKER_ERR_BROWSER_LIMIT_REACHED
+        || code == BROKER_ERR_BROWSER_TIMEOUT
+        || code == BROKER_ERR_LEADER_MCP_PRELOAD
+}
+
+priv fn broker_error_envelope(req_id: i64, err: BrokerRpcError) -> str {
+    let code = if broker_is_known_error_code(err.code) { err.code } else { BROKER_ERR_RUNTIME_ERROR }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_i64("id", req_id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", err.message)
+    if err.data_json is .Some(dj) {
+        w.field_raw("data", dj) ?? ()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn broker_notify_envelope(method: str, params_json: str) -> str {
+    let w = std.json.Writer.with_capacity(params_json.len() + 64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", method)
+    w.field_raw("params", params_json) ?? w.field_raw("params", "{}") ?? ()
+    w.end_object()
+    w.finish()
+}
+
+/// Advances `client.acked` to `new_ack` and releases the corresponding in-flight record bytes.
+pub fn broker_client_advance_ack(mut client: BrokerClient, new_ack: u64) {
+    if new_ack <= client.acked {
+        return
+    }
+    let delta = new_ack - client.acked
+    client.acked = new_ack
+    let drained: u64 = 0
+    while drained < delta && client.unacked_head < client.unacked_sizes.len() {
+        let sz = client.unacked_sizes[client.unacked_head]
+        client.unacked_head += 1
+        if client.unacked_bytes >= sz {
+            client.unacked_bytes -= sz
+        } else {
+            client.unacked_bytes = 0
+        }
+        drained += 1
+    }
+    if client.unacked_head == client.unacked_sizes.len() {
+        client.unacked_sizes = []
+        client.unacked_head = 0
+        client.unacked_bytes = 0
+    } else if client.unacked_head >= 64 && client.unacked_head * 2 >= client.unacked_sizes.len() {
+        let live = client.unacked_sizes.len() - client.unacked_head
+        let next: Vec<u64> = Vec.with_capacity(live)
+        for i in client.unacked_head..client.unacked_sizes.len() {
+            next.push(client.unacked_sizes[i])
+        }
+        client.unacked_sizes = next
+        client.unacked_head = 0
+    }
+}
+
+/// Removes a disconnected client's gap entries across all sessions so maps stay bounded.
+pub fn broker_cleanup_disconnected_client(mut state: BrokerState, client_id: u64) {
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        if state.sessions.remove(sid) is .Some(s) {
+            let _ = s.gaps.remove(client_id)
+            state.sessions.insert(sid.clone(), move s)
+        }
+    }
+}
+
+/// Delivers outbound MCP bridge notifications to connected clients in `state.clients`.
+pub fn broker_deliver_mcp_notifies(mut state: BrokerState, notifies: Vec<BrokerMcpNotify>) {
+    for i in 0..notifies.len() {
+        let n = notifies[i]
+        if state.clients.remove(n.target_fd) is .Some(cli) {
+            if !cli.closed && cli.id == n.target_client_id {
+                broker_send_notify(mut state, mut cli, n.method, n.params_json)
+            }
+            state.clients.insert(n.target_fd, move cli)
+        }
+    }
+}
+
+/// Delivers outbound MCP bridge notifications to either the active caller `client` or a peer in `state.clients`.
+pub fn broker_deliver_mcp_notifies_with_active(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    notifies: Vec<BrokerMcpNotify>,
+) {
+    for i in 0..notifies.len() {
+        let n = notifies[i]
+        if n.target_fd == client.fd && n.target_client_id == client.id {
+            if !client.closed {
+                broker_send_notify(mut state, mut client, n.method, n.params_json)
+            }
+        } else if state.clients.remove(n.target_fd) is .Some(peer) {
+            if !peer.closed && peer.id == n.target_client_id {
+                broker_send_notify(mut state, mut peer, n.method, n.params_json)
+            }
+            state.clients.insert(n.target_fd, move peer)
+        }
+    }
+}
+
+/// Expires held MCP bridge requests past `now_ms` and delivers error notifications to waiting shims.
+pub fn broker_expire_mcp_held(mut state: BrokerState, now_ms: i64) {
+    let notifies = state.mcp_bridges.expire_held(now_ms)
+    if !notifies.is_empty() {
+        broker_deliver_mcp_notifies(mut state, notifies)
+    }
+}
+
+/// Cleans up a disconnected client AND freezes unacknowledged `SessionEngine` commit batches
+/// owned by `client_conn_gen` so host reconnect replays cleanly (Postmortem 130).
+/// Also notifies peer MCP shims (`mcp.hostLost`) or hosts (`mcp.close`) via `BrokerMcpBridges`.
+pub fn broker_on_client_disconnected(mut state: BrokerState, client_id: u64, client_conn_gen: u64) {
+    broker_cleanup_disconnected_client(mut state, client_id)
+    let mcp_notifies = state.mcp_bridges.disconnect_client(client_id, state.last_now_ms)
+    if !mcp_notifies.is_empty() {
+        broker_deliver_mcp_notifies(mut state, mcp_notifies)
+    }
+    if client_conn_gen == 0 {
+        return
+    }
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        if state.sessions.remove(sid) is .Some(s) {
+            if std.mem.take(mut s.engine) is .Some(eng) {
+                if eng.identity.conn_gen == client_conn_gen {
+                    eng.on_host_disconnect()
+                    s.in_flight_final = false
+                }
+                s.engine = .Some(move eng)
+            }
+            state.sessions.insert(sid.clone(), move s)
+        }
+    }
+}
+
+priv fn broker_cancel_scheduled(mut state: BrokerState, session_id: str) {
+    if state.scheduled.len() == 0 {
+        return
+    }
+    let kept: Vec<BrokerScheduledChunk> = []
+    for i in 0..state.scheduled.len() {
+        if state.scheduled[i].session_id != session_id {
+            kept.push(BrokerScheduledChunk {
+                session_id: state.scheduled[i].session_id.clone(),
+                emit_at_ns: state.scheduled[i].emit_at_ns,
+                text: state.scheduled[i].text.clone(),
+                final_turn: state.scheduled[i].final_turn,
+                oversized_bytes: state.scheduled[i].oversized_bytes,
+            })
+        }
+    }
+    state.scheduled = kept
+}
+
+priv fn broker_send_result(mut state: BrokerState, mut client: BrokerClient, req_id: i64, result_json: str) {
+    let ok = broker_queue_json_frame(mut state, mut client, broker_result_envelope(req_id, result_json))
+    if !ok {
+        broker_send_error(
+            mut state,
+            mut client,
+            req_id,
+            BrokerRpcError {
+                code: BROKER_ERR_RUNTIME_ERROR,
+                message: "response exceeds max wire frame size",
+                data_json: .None,
+            },
+        )
+    }
+}
+
+priv fn broker_send_error(mut state: BrokerState, mut client: BrokerClient, req_id: i64, err: BrokerRpcError) {
+    let _ = broker_queue_json_frame(mut state, mut client, broker_error_envelope(req_id, err))
+}
+
+pub fn broker_send_notify(mut state: BrokerState, mut client: BrokerClient, method: str, params_json: str) {
+    let _ = broker_queue_json_frame(mut state, mut client, broker_notify_envelope(method, params_json))
+}
+
+priv fn broker_raw_frame_json(
+    session_id: str,
+    seq: i64,
+    received_at: i64,
+    frame_type: str,
+    events_json: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(events_json.len() + 128)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("agentPath")
+    w.begin_array()
+    w.end_array()
+    w.field_i64("seq", seq)
+    w.field_i64("receivedAt", received_at)
+    w.field_str("kind", "frame")
+    w.key("body")
+    w.begin_object()
+    w.field_str("type", frame_type)
+    w.field_raw("events", events_json) ?? w.field_raw("events", "[]") ?? ()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_raw_request_json(
+    session_id: str,
+    seq: i64,
+    received_at: i64,
+    req_id: str,
+    direction: str,
+    body_kind: str,
+    text_opt: Option<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("agentPath")
+    w.begin_array()
+    w.end_array()
+    w.field_i64("seq", seq)
+    w.field_i64("receivedAt", received_at)
+    w.field_str("kind", "request")
+    w.field_str("id", req_id)
+    w.field_str("direction", direction)
+    w.key("body")
+    w.begin_object()
+    w.field_str("kind", body_kind)
+    if text_opt is .Some(t) {
+        w.field_str("text", t)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_raw_response_json(
+    session_id: str,
+    seq: i64,
+    received_at: i64,
+    request_id: str,
+    body_kind: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("agentPath")
+    w.begin_array()
+    w.end_array()
+    w.field_i64("seq", seq)
+    w.field_i64("receivedAt", received_at)
+    w.field_str("kind", "response")
+    w.field_str("requestId", request_id)
+    w.key("body")
+    w.begin_object()
+    w.field_str("kind", body_kind)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_text_delta_events(text: str) -> str {
+    let w = std.json.Writer.with_capacity(text.len() + 64)
+    w.begin_array()
+    w.begin_object()
+    w.field_str("kind", "text_delta")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.finish()
+}
+
+priv fn broker_turn_ended_events() -> str {
+    "[{\"kind\":\"turn_ended\",\"outcome\":{\"status\":\"completed\"}}]"
+}
+
+priv fn broker_oversized_frame_json(
+    session_id: str,
+    seq: i64,
+    received_at: i64,
+    pad_bytes: u64,
+) -> str {
+    let payload = std.bytes.Bytes.with_capacity(pad_bytes)
+    for _ in 0..pad_bytes {
+        payload.push_byte('X')
+    }
+    let big = payload.into_str_lossy()
+    let w = std.json.Writer.with_capacity(pad_bytes + 160)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("agentPath")
+    w.begin_array()
+    w.end_array()
+    w.field_i64("seq", seq)
+    w.field_i64("receivedAt", received_at)
+    w.field_str("kind", "frame")
+    w.key("body")
+    w.begin_object()
+    w.field_str("type", "blood/oversized")
+    w.field_str("blob", big)
+    w.key("events")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_gap_data_json(session_id: str, sent_seq: i64, earliest_seq: i64, last_seq: i64) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_i64("sentSeq", sent_seq)
+    w.field_i64("earliestSeq", earliest_seq)
+    w.field_i64("lastSeq", last_seq)
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_attach_gap_data_json(session_id: str, after_seq: i64, earliest_seq: i64, last_seq: i64) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_i64("afterSeq", after_seq)
+    w.field_i64("earliestSeq", earliest_seq)
+    w.field_i64("lastSeq", last_seq)
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_session_record_params_json(session_id: str, seq: i64, record_json: str) -> str {
+    let w = std.json.Writer.with_capacity(record_json.len() + 96)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_i64("seq", seq)
+    w.field_raw("record", record_json) ?? w.field_null("record")
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_record_left_out_params_json(session_id: str, seq: i64, bytes: u64, kind: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_i64("seq", seq)
+    w.field_u64("bytes", bytes)
+    w.field_str("kind", kind)
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_session_closed_params_json(session_id: str, reason: str, last_seq: i64) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_str("reason", reason)
+    w.field_i64("lastSeq", last_seq)
+    w.end_object()
+    w.finish()
+}
+
+/// Broadcasts `session.record_left_out` to all attached host clients for an oversized record.
+pub fn broker_broadcast_left_out(
+    mut state: BrokerState,
+    session_id: str,
+    seq: i64,
+    bytes: u64,
+    kind: str,
+) {
+    let params = broker_record_left_out_params_json(session_id, seq, bytes, kind)
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if !cli.closed && cli.kind == "host" && cli.attached.contains(session_id) {
+                broker_send_notify(mut state, mut cli, "session.record_left_out", params)
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
+/// Pushes a record into `session_id`'s ring, notifying attached host clients if `left_out` occurred.
+pub fn broker_push_session_record(
+    mut state: BrokerState,
+    session_id: str,
+    record_json: str,
+) -> i64 needs { std.sys.Fs } {
+    let seq: i64 = -1
+    let left_out_info: Option<(i64, u64, str)> = .None
+    if state.sessions.remove(session_id) is .Some(session) {
+        seq = session.next_seq
+        session.next_seq += 1
+        let push_res = session.ring.push(seq, record_json)
+        if push_res.left_out {
+            left_out_info = .Some((seq, push_res.left_out_bytes, push_res.left_out_kind))
+        }
+        state.sessions.insert(session_id.clone(), move session)
+    }
+    if left_out_info is .Some((lseq, lbytes, lkind)) {
+        broker_broadcast_left_out(mut state, session_id, lseq, lbytes, lkind)
+    }
+    seq
+}
+
+/// Flushes deferred replies whose `target_seq` has been sent (or fails replies for a gapped session).
+priv fn broker_flush_deferred(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    failed_session: Option<(str, BrokerRpcError)>,
+) -> bool {
+    let progress = false
+    let remaining: Vec<BrokerDeferredReply> = []
+    for i in 0..client.deferred.len() {
+        let item = BrokerDeferredReply {
+            session_id: client.deferred[i].session_id.clone(),
+            target_seq: client.deferred[i].target_seq,
+            req_id: client.deferred[i].req_id,
+            result_json: client.deferred[i].result_json.clone(),
+        }
+        let ready = match failed_session {
+            .Some((fsid, _)) => item.session_id == fsid,
+            .None => match client.attached.lookup(item.session_id) {
+                .None => true,
+                .Some(sent) => sent >= item.target_seq,
+            },
+        }
+        if !ready {
+            remaining.push(move item)
+            continue
+        }
+        progress = true
+        match failed_session {
+            .Some((_, ferr)) => {
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    item.req_id,
+                    BrokerRpcError {
+                        code: ferr.code,
+                        message: ferr.message.clone(),
+                        data_json: ferr.data_json.clone(),
+                    },
+                )
+            },
+            .None => {
+                broker_send_result(mut state, mut client, item.req_id, item.result_json)
+            },
+        }
+    }
+    client.deferred = remaining
+    progress
+}
+
+/// Flushes `session.closed` notifications once `last_seq` has been delivered to this client.
+priv fn broker_flush_pending_closed(mut state: BrokerState, mut client: BrokerClient) -> bool {
+    let progress = false
+    let remaining: Vec<BrokerPendingClosed> = []
+    for i in 0..client.pending_closed.len() {
+        let item = BrokerPendingClosed {
+            session_id: client.pending_closed[i].session_id.clone(),
+            reason: client.pending_closed[i].reason.clone(),
+            last_seq: client.pending_closed[i].last_seq,
+        }
+        let sent_opt = client.attached.lookup(item.session_id)
+        let ready = match sent_opt {
+            .None => true,
+            .Some(sent) => sent >= item.last_seq,
+        }
+        if !ready {
+            remaining.push(move item)
+            continue
+        }
+        let _ = client.attached.remove(item.session_id)
+        let params = broker_session_closed_params_json(item.session_id, item.reason, item.last_seq)
+        broker_send_notify(mut state, mut client, "session.closed", params)
+        progress = true
+    }
+    client.pending_closed = remaining
+    progress
+}
+
+/// Pumps retained `session.record` frames to one client while honoring its independent
+/// `BROKER_CLIENT_WRITE_HIGH_WATER` (2 MiB) and `ack_window` backpressure limits.
+/// A slow or stalled client NEVER blocks sibling clients or sessions (Contract A.6).
+pub fn broker_pump_client(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+) needs { std.sys.Fs } {
+    if client.closed {
+        return
+    }
+    let ack_window = state.config.ack_window
+    let ack_window_bytes = state.config.ack_window_bytes
+    loop {
+        let progress = false
+        let attached_ids = client.attached.keys()
+        for i in 0..attached_ids.len() {
+            let sid = attached_ids[i]
+            if client.outbox.len() >= BROKER_CLIENT_WRITE_HIGH_WATER {
+                // High-water mark reached for THIS client only; pause pumping until flushed.
+                break
+            }
+            if (ack_window > 0 && client.sent_records >= client.acked + ack_window)
+                || (ack_window_bytes > 0 && client.unacked_bytes >= ack_window_bytes)
+            {
+                // Unacknowledged record count or 8 MiB in-flight byte window full for THIS client only.
+                break
+            }
+            let sent = match client.attached.lookup(sid) {
+                .Some(s) => s,
+                .None => continue,
+            }
+            if state.sessions.remove(sid) is .Some(session) {
+                if sent + 1 > session.ring.last_seq {
+                    state.sessions.insert(sid.clone(), move session)
+                    continue
+                }
+                if !session.ring.has(sent) {
+                    let _ = client.attached.remove(sid)
+                    let data = broker_gap_data_json(sid, sent, session.ring.first_seq, session.ring.last_seq)
+                    let gap_err = BrokerRpcError {
+                        code: BROKER_ERR_GAP,
+                        message: "The session advanced past the replay window. Attach again from the available records.",
+                        data_json: .Some(data.clone()),
+                    }
+                    session.gaps.insert(
+                        client.id,
+                        BrokerRpcError {
+                            code: gap_err.code,
+                            message: gap_err.message.clone(),
+                            data_json: gap_err.data_json.clone(),
+                        },
+                    )
+                    state.sessions.insert(sid.clone(), move session)
+                    broker_send_notify(mut state, mut client, "session.gap", data)
+                    let _ = broker_flush_deferred(mut state, mut client, .Some((sid.clone(), gap_err)))
+                    progress = true
+                    continue
+                }
+                let next_rec = session.ring.next(sent)
+                match next_rec {
+                    .None => {
+                        state.sessions.insert(sid.clone(), move session)
+                        continue
+                    },
+                    .Some(rec) => {
+                        let params = broker_session_record_params_json(sid, rec.seq, rec.json)
+                        let env = broker_notify_envelope("session.record", params)
+                        let before_out = client.outbox.len()
+                        let ok = broker_queue_json_frame(mut state, mut client, env)
+                        if !ok {
+                            // Defensive fallback if an oversized record somehow slipped past push().
+                            let (lo_json, _) = broker_left_out_json(rec.json, rec.seq, rec.size)
+                            let lo_params = broker_session_record_params_json(sid, rec.seq, lo_json)
+                            let _ = broker_queue_json_frame(mut state, mut client, broker_notify_envelope("session.record", lo_params))
+                        }
+                        let frame_bytes = client.outbox.len() - before_out
+                        client.unacked_sizes.push(frame_bytes)
+                        client.unacked_bytes += frame_bytes
+                        client.attached.insert(sid.clone(), rec.seq)
+                        if rec.seq > session.read_to {
+                            session.read_to = rec.seq
+                        }
+                        client.sent_records += 1
+                        progress = true
+                        state.sessions.insert(sid.clone(), move session)
+                    },
+                }
+            }
+        }
+        let deferred_prog = broker_flush_deferred(mut state, mut client, .None)
+        let closed_prog = broker_flush_pending_closed(mut state, mut client)
+        if !progress && !deferred_prog && !closed_prog {
+            break
+        }
+        continue
+    }
+}
+
+/// Pumps all connected clients.
+pub fn broker_pump_all(mut state: BrokerState) needs { std.sys.Fs } {
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            broker_pump_client(mut state, mut cli)
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
+/// Defers a JSON-RPC reply until `target_seq` of `session_id` has been pumped to `client`.
+priv fn broker_respond_after(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    req_id: i64,
+    result_json: str,
+    session_id: str,
+    target_seq: i64,
+) needs { std.sys.Fs } {
+    if client.closed {
+        return
+    }
+    let existing_gap: Option<BrokerRpcError> = if state.sessions.remove(session_id) is .Some(s) {
+        let g = match s.gaps.get_view(client.id) {
+            .Some(v) => .Some(BrokerRpcError {
+                code: v.code,
+                message: v.message.clone(),
+                data_json: v.data_json.clone(),
+            }),
+            .None => .None,
+        }
+        state.sessions.insert(session_id.clone(), move s)
+        g
+    } else {
+        .None
+    }
+    if existing_gap is .Some(g) {
+        broker_send_error(mut state, mut client, req_id, g)
+        return
+    }
+    let sent_opt = client.attached.lookup(session_id)
+    let send_now = match sent_opt {
+        .None => true,
+        .Some(sent) => sent >= target_seq,
+    }
+    if send_now {
+        broker_send_result(mut state, mut client, req_id, result_json)
+    } else {
+        client.deferred.push(BrokerDeferredReply {
+            session_id: session_id.clone(),
+            target_seq,
+            req_id,
+            result_json: result_json.clone(),
+        })
+    }
+    broker_pump_client(mut state, mut client)
+}
+
+/// Looks up `op_id` in the session's 256-entry LRU cache (promoting on hit).
+pub fn broker_op_cache_get(mut session: BrokerSession, op_id: str) -> Option<(str, str)> {
+    let found_idx: Option<u64> = .None
+    for i in 0..session.ops.len() {
+        if session.ops[i].op_id == op_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let idx = match found_idx {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let fp = session.ops[idx].fingerprint.clone()
+    let res = session.ops[idx].result_json.clone()
+    // Promote hit to MRU end.
+    if idx + 1 < session.ops.len() {
+        let next_ops: Vec<BrokerOpCacheEntry> = Vec.with_capacity(session.ops.len())
+        for i in 0..session.ops.len() {
+            if i != idx {
+                next_ops.push(BrokerOpCacheEntry {
+                    op_id: session.ops[i].op_id.clone(),
+                    fingerprint: session.ops[i].fingerprint.clone(),
+                    result_json: session.ops[i].result_json.clone(),
+                })
+            }
+        }
+        next_ops.push(BrokerOpCacheEntry {
+            op_id: op_id.clone(),
+            fingerprint: fp.clone(),
+            result_json: res.clone(),
+        })
+        session.ops = next_ops
+    }
+    .Some((fp, res))
+}
+
+/// Records `(op_id, fingerprint, result_json)` in the session's 256-entry LRU cache.
+pub fn broker_op_cache_put(
+    mut session: BrokerSession,
+    op_id: str,
+    fingerprint: str,
+    result_json: str,
+) {
+    let next_ops: Vec<BrokerOpCacheEntry> = Vec.with_capacity(BROKER_MAX_REMEMBERED_OPS)
+    let skip_oldest = session.ops.len() >= BROKER_MAX_REMEMBERED_OPS
+    let already_present = for i in 0..session.ops.len() {
+        if session.ops[i].op_id == op_id {
+            break true
+        }
+    } else {
+        false
+    }
+    let start: u64 = if skip_oldest && !already_present { 1 } else { 0 }
+    for i in start..session.ops.len() {
+        if session.ops[i].op_id != op_id {
+            next_ops.push(BrokerOpCacheEntry {
+                op_id: session.ops[i].op_id.clone(),
+                fingerprint: session.ops[i].fingerprint.clone(),
+                result_json: session.ops[i].result_json.clone(),
+            })
+        }
+    }
+    next_ops.push(BrokerOpCacheEntry {
+        op_id: op_id.clone(),
+        fingerprint: fingerprint.clone(),
+        result_json: result_json.clone(),
+    })
+    session.ops = next_ops
+}
+
+pub fn broker_arch_str() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "x64",
+        .Aarch64 => "arm64",
+    }
+}
+
+priv fn broker_libc_str() -> Option<str> {
+    if std.os.macos() {
+        .Some("darwin")
+    } else if std.os.linux() {
+        .Some("glibc")
+    } else {
+        .None
+    }
+}
+
+priv fn broker_supported_runtime(runtime_id: str) -> bool {
+    runtime_id == "blood-echo"
+        || runtime_id == "blood-script"
+        || runtime_id == "acp"
+        || runtime_id.starts_with("acp.")
+}
+
+priv fn broker_capabilities_json(mut w: std.json.Writer) {
+    w.begin_array()
+    w.str("hello")
+    w.str("ping")
+    w.str("daemon.status")
+    w.str("daemon.stop")
+    w.str("session.start")
+    w.str("session.attach")
+    w.str("session.control")
+    w.str("session.members")
+    w.str("session.contextBreakdown")
+    w.str("session.nativeUsage")
+    w.str("session.records")
+    if std.os.target() is .Linux { w.str("machine.resources") }
+    w.str("session.engineV1")
+    w.str("session.driverConfigV1")
+    w.str("session.acpEnvV1")
+    w.str("session.taskMcpV1")
+    w.str("session.acpTaskMcpV1")
+    w.str("session.commitBatchV1")
+    w.str("session.commitAck")
+    w.str("session.planRecovery")
+    w.str("session.queryDispatch")
+    w.str(BROKER_CAP_QUERY_DISPATCH_V1)
+    w.str("session.commands")
+    w.str("mcp.open")
+    w.str("mcp.write")
+    w.str("mcp.claim")
+    w.str("mcp.close")
+    w.end_array()
+}
+
+priv fn broker_runtimes_json(mut w: std.json.Writer) {
+    w.begin_array()
+    w.str("blood-echo")
+    w.str("blood-script")
+    w.str("acp")
+    w.end_array()
+}
+
+priv fn broker_engine_capabilities_json(
+    mut w: std.json.Writer,
+    caps: SessionCapabilities,
+    supports_compact: bool,
+    supports_goal: bool,
+) {
+    w.begin_object()
+    w.field_bool("images", caps.images == .Some(true))
+    w.field_bool("steer", caps.steer)
+    w.field_bool("queue", caps.queue)
+    w.field_bool("withdraw", caps.withdraw)
+    w.field_bool("stopTask", caps.stop_task)
+    w.field_bool("compact", supports_compact)
+    w.field_bool("answerQuestion", true)
+    w.field_bool("goal", supports_goal)
+    w.field_bool("resume", caps.resume)
+    w.end_object()
+}
+
+priv fn broker_engine_members_flags_json(
+    mut w: std.json.Writer,
+    caps: SessionCapabilities,
+    supports_compact: bool,
+    supports_goal: bool,
+) {
+    w.begin_object()
+    w.field_bool("steer", caps.steer)
+    w.field_bool("withdraw", caps.withdraw)
+    w.field_bool("stopTask", caps.stop_task)
+    w.field_bool("compact", supports_compact)
+    w.field_bool("compactControl", supports_compact)
+    w.field_bool("answerQuestion", true)
+    w.field_bool("goal", supports_goal)
+    w.field_bool("goalControl", supports_goal)
+    w.field_bool("nativeSessionFile", false)
+    w.field_bool("contextBreakdown", true)
+    w.field_bool("resources", std.os.target() is .Linux)
+    w.end_object()
+}
+
+priv fn broker_session_capabilities_json(mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_bool("images", false)
+    w.field_bool("steer", true)
+    w.field_bool("queue", true)
+    w.field_bool("withdraw", true)
+    w.field_bool("stopTask", true)
+    w.field_bool("compact", true)
+    w.field_bool("answerQuestion", true)
+    w.field_bool("goal", true)
+    w.end_object()
+}
+
+priv fn broker_session_members_flags_json(mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_bool("steer", true)
+    w.field_bool("withdraw", true)
+    w.field_bool("stopTask", true)
+    w.field_bool("compact", true)
+    w.field_bool("compactControl", true)
+    w.field_bool("answerQuestion", true)
+    w.field_bool("goal", true)
+    w.field_bool("goalControl", true)
+    w.field_bool("resources", false)
+    w.field_bool("contextBreakdown", false)
+    w.field_bool("nativeSessionFile", false)
+    w.field_bool("lastModelRequest", false)
+    w.end_object()
+}
+
+priv fn broker_hello_result_json(state: BrokerState, conn_gen: u64) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("name", BROKER_NAME)
+    w.field_str("version", SERVER_VERSION)
+    w.field_i64("protocol", BROKER_PROTOCOL)
+    w.field_str("oar", "blood-native")
+    w.field_str("node", "blood-0.0.25")
+    w.field_str("execPath", state.config.exec_path)
+    w.field_str("bundle", "")
+    w.field_str("sha256", state.config.fingerprint)
+    w.field_str("platform", server_platform())
+    w.field_str("arch", broker_arch_str())
+    match broker_libc_str() {
+        .Some(l) => w.field_str("libc", l),
+        .None => w.field_null("libc"),
+    }
+    w.field_u64("pid", state.pid.to_u64())
+    w.field_u64("connGen", conn_gen)
+    w.key("capabilities")
+    broker_capabilities_json(mut w)
+    w.key("runtimes")
+    broker_runtimes_json(mut w)
+    w.key("loginShell")
+    w.begin_object()
+    w.field_str("status", "skipped")
+    w.field_str("shell", "")
+    w.field_u64("ms", 0)
+    w.field_bool("timedOut", false)
+    w.field_u64("pathSegments", 0)
+    w.end_object()
+    w.field_u64("idleMs", state.config.idle_ms)
+    w.field_u64("unattendedMs", state.config.unattended_ms)
+    w.field_u64("retainBytes", state.config.retain_bytes)
+    w.field_str("home", state.config.home)
+    w.key("own")
+    w.begin_object()
+    w.field_u64("pid", state.pid.to_u64())
+    w.field_null("ppid")
+    w.field_null("pgrp")
+    w.field_null("session")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn broker_ping_result_json(state: BrokerState, now_ms: i64) -> str {
+    let uptime = if now_ms > state.started_at_ms { (now_ms - state.started_at_ms).to_u64() } else { 0u64 }
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_i64("pong", now_ms)
+    w.field_u64("pid", state.pid.to_u64())
+    w.field_u64("uptimeMs", uptime)
+    w.end_object()
+    w.finish()
+}
+
+/// Returns true when `s` still holds uncommitted, in-flight, or frozen Blood `SessionEngine`
+/// rows/billing deltas awaiting `session.commitAck(ok: true)` (Contract A.5).
+priv fn broker_session_has_uncommitted_engine(s: BrokerSession) -> bool {
+    if s.pending_final_end.is_some() {
+        return true
+    }
+    match s.engine {
+        .Some(eng) => {
+            if eng.uncommitted_turn {
+                return true
+            }
+            match eng.fold {
+                .Some(f) => f.has_in_flight() || f.has_pending(),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Counts `(live_sessions, unread_sessions, pending_requests)` across all sessions.
+pub fn broker_work_counts(state: BrokerState) -> (u64, u64, u64) {
+    let live: u64 = 0
+    let unread: u64 = 0
+    let pending: u64 = 0
+    state.sessions.for_each { _, s =>
+        if !s.dead {
+            live += 1
+        }
+        if s.read_to < s.ring.last_seq || broker_session_has_uncommitted_engine(s) {
+            unread += 1
+        }
+        pending += s.pending_requests.len()
+    }
+    (live, unread, pending)
+}
+
+priv fn broker_status_result_json(state: BrokerState, active_client: BrokerClient, now_ms: i64) -> str {
+    let uptime = if now_ms > state.started_at_ms { (now_ms - state.started_at_ms).to_u64() } else { 0u64 }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("name", BROKER_NAME)
+    w.field_str("version", SERVER_VERSION)
+    w.field_i64("protocol", BROKER_PROTOCOL)
+    w.field_str("sha256", state.config.fingerprint)
+    w.field_u64("pid", state.pid.to_u64())
+    w.field_u64("connGen", state.conn_gen)
+    w.field_u64("uptimeMs", uptime)
+    w.field_u64("idleMs", state.config.idle_ms)
+    match state.idle_since_ms {
+        .Some(since) => {
+            let idle_for = if now_ms > since { (now_ms - since).to_u64() } else { 0u64 }
+            w.field_u64("idleForMs", idle_for)
+        },
+        .None => w.field_null("idleForMs"),
+    }
+    w.field_u64("unattendedMs", state.config.unattended_ms)
+    w.key("sessions")
+    w.begin_array()
+    state.sessions.for_each { _, s =>
+        w.begin_object()
+        w.field_str("sessionId", s.session_id)
+        w.field_str("hostId", s.host_id)
+        w.field_str("runtimeId", s.runtime_id)
+        w.field_str("driverKind", s.driver_kind.as_str())
+        w.field_bool("restricted", s.restricted)
+        if s.acp_child is .Some(cpid) {
+            w.field_u64("childPid", cpid.pid.to_u64())
+        }
+        let s_bids = state.mcp_bridges.bridge_ids_for_host(s.host_id)
+        let (shim_pid, shim_ppid) = state.mcp_bridges.shim_process(s_bids)
+        if shim_pid is .Some(spid) {
+            w.field_i64("shimPid", spid)
+        }
+        if shim_ppid is .Some(sppid) {
+            w.field_i64("shimPpid", sppid)
+        }
+        if s.engine is .Some(eng) {
+            if eng.cursors.committed_seq is .Some(cs) {
+                w.field_i64("committedSeq", cs)
+            }
+        }
+        match s.cwd {
+            .Some(c) => w.field_str("cwd", c),
+            .None => w.field_null("cwd"),
+        }
+        w.field_bool("live", !s.dead)
+        w.field_bool("running", !s.dead && s.running)
+        if !s.dead && s.pending_requests.len() > 0 {
+            w.field_u64("pendingRequests", s.pending_requests.len())
+        }
+        w.field_bool("unread", s.read_to < s.ring.last_seq || broker_session_has_uncommitted_engine(s))
+        match s.reason {
+            .Some(r) => w.field_str("reason", r),
+            .None => w.field_null("reason"),
+        }
+        w.field_i64("startedAt", s.started_at_ms)
+        w.field_u64("records", s.ring.len())
+        w.field_u64("bytes", s.ring.mem_bytes)
+        w.field_u64("diskBytes", s.ring.disk_bytes)
+        w.field_i64("firstSeq", s.ring.first_seq)
+        w.field_i64("lastSeq", s.ring.last_seq)
+        let age = if now_ms > s.started_at_ms { (now_ms - s.started_at_ms).to_u64() } else { 0u64 }
+        w.field_u64("ageMs", age)
+        w.field_u64("operations", s.ops.len())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("bridges")
+    state.mcp_bridges.write_status_json(mut w)
+    w.key("clients")
+    w.begin_array()
+    // Active caller client (currently removed from state.clients map while dispatching).
+    w.begin_object()
+    w.field_u64("id", active_client.id)
+    w.field_str("kind", active_client.kind)
+    w.field_u64("connGen", active_client.conn_gen)
+    w.field_u64("sentRecords", active_client.sent_records)
+    w.field_u64("acked", active_client.acked)
+    w.field_u64("framesIn", active_client.frames_in)
+    w.field_u64("bytesIn", active_client.bytes_in)
+    w.field_u64("framesOut", active_client.frames_out)
+    w.field_u64("bytesOut", active_client.bytes_out)
+    w.field_u64("deferred", active_client.deferred.len())
+    w.end_object()
+    state.clients.for_each { _, c =>
+        w.begin_object()
+        w.field_u64("id", c.id)
+        w.field_str("kind", c.kind)
+        w.field_u64("connGen", c.conn_gen)
+        w.field_u64("sentRecords", c.sent_records)
+        w.field_u64("acked", c.acked)
+        w.field_u64("framesIn", c.frames_in)
+        w.field_u64("bytesIn", c.bytes_in)
+        w.field_u64("framesOut", c.frames_out)
+        w.field_u64("bytesOut", c.bytes_out)
+        w.field_u64("deferred", c.deferred.len())
+        w.end_object()
+    }
+    w.end_array()
+    w.key("runtimes")
+    broker_runtimes_json(mut w)
+    w.end_object()
+    w.finish()
+}
+

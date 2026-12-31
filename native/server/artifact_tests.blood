@@ -1,0 +1,944 @@
+namespace yuki_server
+
+test "T13: attachment publishes a snapshot, rejects a stale writer and survives an entry update" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-art")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "art.sqlite")
+        let db = SqliteDb.open(path, 5000)?
+        defer db.close_quiet()
+        art_init_schema(db)?
+        let worker = ArtScopeCaller {
+            role: .Worker, agent_id: "worker", task_id: .Some("task"),
+            project_id: .None, conversation_id: .None,
+        }
+        let v1 = art_create(db, ArtCreateRequest {
+            artifact_id: "page", title: "Page", kind: "html", filename: "index.html",
+            content_type: "text/html", content: "one", content_sha256: "h1", summary: "",
+            project_id: .None, task_id: .Some("task"), conversation_id: .None,
+            owner_agent_id: .Some("worker"), archived_project: false, now_ms: 1,
+        })?
+        let peer = SqliteDb.open(path, 5000)?
+        defer peer.close_quiet()
+        let base = art_read_version(peer, worker, "page", .None, false)?
+        art_add_attachment(db, worker, ArtAddAttachmentRequest {
+            artifact_id: "page", version: v1, task_is_open: true, attachment_id: "a",
+            rel_path: "Café.js", content_type: "text/javascript", size_bytes: 1,
+            content_sha256: "ha", now_ms: 2,
+        })?
+        assert art_list_attachments(peer, worker, "page", v1, false)?.len() == 0
+        let current = art_read_version(peer, worker, "page", .None, false)?
+        assert current.version == 2 && current.content == base.content
+        let other = ArtAddAttachmentRequest {
+            artifact_id: "page", version: base.version, task_is_open: true, attachment_id: "b",
+            rel_path: "other.js", content_type: "text/javascript", size_bytes: 1,
+            content_sha256: "hb", now_ms: 3,
+        }
+        let stale = try {
+            art_add_attachment(peer, worker, other)?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("version_conflict"),
+            err => fail err,
+        }
+        assert stale
+
+        // Fail the second INSERT after the entry and inherited file were staged.
+        other.version = current.version
+        other.attachment_id = "a"
+        let rolled_back = try {
+            art_add_attachment(peer, worker, other)?
+            false
+        } catch {
+            ServerError.Sqlite { .. } => true,
+            err => fail err,
+        }
+        assert rolled_back
+        assert db.query_i64("SELECT count(*) FROM artifact_versions")? == 2
+        assert db.query_i64("SELECT count(*) FROM artifact_attachments")? == 1
+        let update = ArtPublishRequest {
+            artifact_id: "page", expected_version: .Some(2), task_is_open: true,
+            filename: "CAFÉ.js", content_type: "text/html", content: "three",
+            content_sha256: "h3", summary: "", now_ms: 4,
+        }
+        let conflict = try {
+            let _ = art_publish_version(db, worker, update)?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("invalid_artifact_layout"),
+            err => fail err,
+        }
+        assert conflict
+        update.filename = "index.html"
+        assert art_publish_version(db, worker, update)? == 3
+        for version in 2..4 {
+            let files = art_list_attachments(peer, worker, "page", version.to_i64(), false)?
+            assert files.len() == 1 && files[0].version == version.to_i64()
+            assert files[0].rel_path == "Café.js" && files[0].content_sha256 == "ha"
+        }
+        assert art_read_version(peer, worker, "page", .Some(2), false)?.content == "one"
+        assert art_read_version(peer, worker, "page", .None, false)?.content == "three"
+
+        other.version = 3
+        other.attachment_id = "b"
+        other.size_bytes = 64 * 1024 * 1024 - 5
+        let oversized = try {
+            art_add_attachment(peer, worker, other)?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("artifact_too_large"),
+            err => fail err,
+        }
+        assert oversized
+        other.size_bytes -= 1
+        art_add_attachment(peer, worker, other)?
+        assert art_list_attachments(db, worker, "page", 4, false)?.len() == 2
+        assert art_list_attachments(db, worker, "page", 3, false)?.len() == 1
+    }
+}
+
+test "T13: publication checks portable entry paths and Unicode case collisions" {
+    assert art_validate_layout("con.html", []) == .InvalidPartPath
+    assert art_validate_layout("Café.js", ["CAFÉ.js"]) == .ConflictingPaths
+    assert art_validate_layout("Café", ["CAFÉ.js"]) == .Ok
+    assert art_validate_layout("Café", ["CAFÉ/app.js"]) == .FileAsFolder
+}
+
+
+// ============================================================================
+// Wave 12 S3 Artifact Preview Listener Helpers & Security Tests
+// ============================================================================
+
+
+/// Live isolated preview or LAN listener bound on its own ephemeral TCP port.
+pub struct ArtPreviewListener {
+    pub listener_fd: i32
+    pub host: str
+    pub port: u16
+    pub token: str
+    pub artifact_id: str
+    pub version: i64
+    pub data_dir: str
+    pub is_lan: bool
+}
+
+
+priv fn art_dom_is_proxy_header(lower_name: str) -> bool {
+    lower_name == "forwarded"
+        || lower_name.starts_with("x-forwarded")
+        || lower_name.starts_with("x-original-")
+        || lower_name == "x-real-ip"
+        || lower_name == "via"
+        || lower_name.starts_with("cf-")
+        || lower_name == "cdn-loop"
+        || lower_name == "true-client-ip"
+        || lower_name == "fly-client-ip"
+        || lower_name.starts_with("tailscale-")
+        || lower_name.starts_with("x-proxy-")
+        || lower_name.starts_with("x-tunnel-")
+}
+
+priv fn art_dom_url_decode_path(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' {
+            if i + 2 >= raw.len() { return .None }
+            let h1 = raw.byte(i + 1)
+            let h2 = raw.byte(i + 2)
+            let hi: u8 = if h1 >= '0' && h1 <= '9' { h1 - '0' }
+                else if h1 >= 'a' && h1 <= 'f' { h1 - 'a' + 10u8 }
+                else if h1 >= 'A' && h1 <= 'F' { h1 - 'A' + 10u8 }
+                else { return .None }
+            let lo: u8 = if h2 >= '0' && h2 <= '9' { h2 - '0' }
+                else if h2 >= 'a' && h2 <= 'f' { h2 - 'a' + 10u8 }
+                else if h2 >= 'A' && h2 <= 'F' { h2 - 'A' + 10u8 }
+                else { return .None }
+            let decoded = (hi << 4u8) | lo
+            if decoded == 0u8 { return .None }
+            out.push_byte(decoded)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn art_dom_http_reject(status: u16, reason: str) -> std.bytes.Bytes {
+    let resp = std.bytes.Bytes.with_capacity(192)
+    resp.push_str("HTTP/1.1 ")
+    resp.push_u64(status.to_u64())
+    resp.push_byte(' ')
+    resp.push_str(reason)
+    resp.push_str("\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    move resp
+}
+
+priv fn art_dom_http_ok(content_type: str, csp: str, body: [u8], is_head: bool) -> std.bytes.Bytes {
+    let resp = std.bytes.Bytes.with_capacity(384 + (if is_head { 0u64 } else { body.len }))
+    resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    resp.push_str(content_type)
+    resp.push_str("\r\nContent-Security-Policy: ")
+    resp.push_str(csp)
+    resp.push_str("\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex\r\nContent-Length: ")
+    resp.push_u64(body.len)
+    resp.push_str("\r\nConnection: close\r\n\r\n")
+    if !is_head {
+        resp.push_bytes(body)
+    }
+    move resp
+}
+
+/// Evaluates a single raw HTTP/1.1 request against an isolated `ArtPreviewListener`
+/// enforcing loopback/private-IPv4 peer check, strict proxy-header rejection
+/// (`X-Forwarded-*`, `CF-*`, etc.), exact single `Host` check, 48-hex capability token,
+/// and immutable version file serving (PM 153 / S3 §4.1.1).
+pub fn domain_artifacts_preview_handle_http(
+    db: SqliteDb,
+    srv: ArtPreviewListener,
+    req_bytes: [u8],
+    peer_ip_bits: u32,
+) -> std.bytes.Bytes needs { SqliteFfi, std.sys.Fs } {
+    // 1. Peer address check (handle both host-order and network-order 127.0.0.1 cleanly:
+    //    `0x7f00_0001` host order on little-endian; `peer_ip_bits` normalized to host order by caller).
+    if srv.is_lan {
+        if !domain_artifacts_is_private_ipv4_bits(peer_ip_bits) {
+            return art_dom_http_reject(403u16, "Forbidden")
+        }
+    } else {
+        if peer_ip_bits != 0x7f00_0001u32 {
+            return art_dom_http_reject(403u16, "Forbidden")
+        }
+    }
+
+    // 2. Parse HTTP/1.1 request line and headers (reject malformed, truncated, or oversized headers).
+    if req_bytes.len == 0u64 {
+        return art_dom_http_reject(400u16, "Bad Request")
+    }
+    if req_bytes.len > 16_384u64 {
+        return art_dom_http_reject(431u16, "Request Header Fields Too Large")
+    }
+    let tmp_b = std.bytes.Bytes.with_capacity(req_bytes.len)
+    tmp_b.push_bytes(req_bytes)
+    let raw = tmp_b.into_str_lossy()
+    let header_end: Option<u64> = for i in 0..raw.len() {
+        if i + 4 <= raw.len() && raw[i..(i + 4)] == "\r\n\r\n" { break .Some(i) }
+    } else { .None }
+    let .Some(head_end) = header_end else {
+        if req_bytes.len >= 16_384u64 {
+            return art_dom_http_reject(431u16, "Request Header Fields Too Large")
+        }
+        return art_dom_http_reject(400u16, "Bad Request")
+    }
+    let head_str = raw[0..head_end].clone()
+
+    let line_end = for i in 0..head_str.len() {
+        if i + 2 <= head_str.len() && head_str[i..(i + 2)] == "\r\n" { break i }
+    } else { head_str.len() }
+    let req_line = head_str[0..line_end].clone()
+    for i in 0..req_line.len() {
+        let rc = req_line.byte(i)
+        if rc == 13u8 || rc == 10u8 || rc == 0u8 {
+            return art_dom_http_reject(400u16, "Bad Request")
+        }
+    }
+    let sp1: Option<u64> = for i in 0..req_line.len() {
+        if req_line.byte(i) == ' ' { break .Some(i) }
+    } else { .None }
+    let .Some(s1) = sp1 else { return art_dom_http_reject(400u16, "Bad Request") }
+    let sp2: Option<u64> = for i in (s1 + 1)..req_line.len() {
+        if req_line.byte(i) == ' ' { break .Some(i) }
+    } else { .None }
+    let .Some(s2) = sp2 else { return art_dom_http_reject(400u16, "Bad Request") }
+    let method = req_line[0..s1].clone()
+    let target_url = req_line[(s1 + 1)..s2].clone()
+    if method != "GET" && method != "HEAD" {
+        return art_dom_http_reject(405u16, "Method Not Allowed")
+    }
+
+    // 3. Scan headers: reject bare CR/LF smuggling, reject ANY proxy header (`X-Forwarded-*`, `CF-*`, etc.),
+    //    verify single exact Host, and verify Origin (absent, same-origin, or "null" sandbox)!
+    let expected_host = "${srv.host}:${srv.port}"
+    let expected_origin = "http://$expected_host"
+    let host_count: u64 = 0
+    let host_ok = false
+    let origin_count: u64 = 0
+    let origin_ok = true
+    let pos = if line_end + 2 <= head_str.len() { line_end + 2 } else { head_str.len() }
+    while pos < head_str.len() {
+        let next_rn = for i in pos..head_str.len() {
+            if i + 2 <= head_str.len() && head_str[i..(i + 2)] == "\r\n" { break i }
+        } else { head_str.len() }
+        let hline = head_str[pos..next_rn].clone()
+        pos = if next_rn + 2 <= head_str.len() { next_rn + 2 } else { head_str.len() }
+        if hline.is_empty() { continue }
+        // Reject bare `\r`, bare `\n`, or NUL inside any header line (blocks bare-LF header smuggling!).
+        for i in 0..hline.len() {
+            let hc = hline.byte(i)
+            if hc == 13u8 || hc == 10u8 || hc == 0u8 {
+                return art_dom_http_reject(400u16, "Bad Request")
+            }
+        }
+        let colon: Option<u64> = for i in 0..hline.len() {
+            if hline.byte(i) == ':' { break .Some(i) }
+        } else { .None }
+        let .Some(ci) = colon else { return art_dom_http_reject(400u16, "Bad Request") }
+        let hname = host_ascii_lower(hline[0..ci].trim().clone())
+        let hval = hline[(ci + 1)..hline.len()].trim().clone()
+        if art_dom_is_proxy_header(hname) {
+            return art_dom_http_reject(403u16, "Forbidden")
+        }
+        if hname == "host" {
+            host_count += 1
+            host_ok = hval == expected_host
+        } else if hname == "origin" {
+            origin_count += 1
+            origin_ok = hval == expected_origin || (!srv.is_lan && hval == "null")
+        }
+    }
+    if host_count != 1u64 || !host_ok || origin_count > 1u64 || !origin_ok {
+        return art_dom_http_reject(403u16, "Forbidden")
+    }
+
+    // 4. Verify capability-addressed prefix `/p/<48-hex-token>/` (or `/s/<48-hex-token>/` for LAN).
+    let path_only = for i in 0..target_url.len() {
+        let c = target_url.byte(i)
+        if c == '?' || c == '#' { break target_url[0..i].clone() }
+    } else { target_url.clone() }
+    let prefix = if srv.is_lan { "/s/${srv.token}/" } else { "/p/${srv.token}/" }
+    if !path_only.starts_with(prefix) {
+        return art_dom_http_reject(404u16, "Not Found")
+    }
+    let rel_encoded = path_only[prefix.len()..path_only.len()].clone()
+    let .Some(rel_decoded) = art_dom_url_decode_path(rel_encoded) else {
+        return art_dom_http_reject(404u16, "Not Found")
+    }
+
+    // 5. Re-verify artifact is still active (not soft-deleted) and serve immutable version file!
+    let row_opt = match try art_dom_db_get(db, srv.artifact_id, false) {
+        .Ok(r) => r,
+        .Err(_) => return art_dom_http_reject(404u16, "Not Found"),
+    }
+    let .Some(a) = row_opt else { return art_dom_http_reject(404u16, "Not Found") }
+    if srv.is_lan && a.current_version != srv.version {
+        return art_dom_http_reject(404u16, "Not Found")
+    }
+    let ver_opt = match try art_dom_db_get_version(db, srv.artifact_id, srv.version) {
+        .Ok(v) => v,
+        .Err(_) => return art_dom_http_reject(404u16, "Not Found"),
+    }
+    let .Some(v) = ver_opt else { return art_dom_http_reject(404u16, "Not Found") }
+
+    let (file_rel, ctype, is_entry) = if rel_decoded.is_empty() {
+        ("artifacts/${srv.artifact_id}/v${v.version}/${v.filename}", v.content_type.clone(), true)
+    } else {
+        if !art_dom_valid_part_path(rel_decoded) {
+            return art_dom_http_reject(404u16, "Not Found")
+        }
+        let ct: Option<str> = if rel_decoded == v.filename {
+            .Some(v.content_type.clone())
+        } else {
+            let comps = art_dom_parse_companions(v.files_json)
+            let f: Option<str> = .None
+            for i in 0..comps.len() {
+                if comps[i].path == rel_decoded { f = .Some(comps[i].content_type.clone()); break }
+            }
+            f
+        }
+        let .Some(found_ct) = ct else { return art_dom_http_reject(404u16, "Not Found") }
+        ("artifacts/${srv.artifact_id}/v${v.version}/$rel_decoded", found_ct, false)
+    }
+
+    let file_bytes = match art_dom_read_safe_file(srv.data_dir, file_rel, ART_DOM_MAX_BINARY_BYTES) {
+        .Ok(b) => move b,
+        .Err(_) => return art_dom_http_reject(404u16, "Not Found"),
+    }
+    let base_url = "http://${srv.host}:${srv.port}$prefix"
+    let csp = if is_entry {
+        "default-src 'none'; base-uri $base_url; form-action 'none'; frame-ancestors 'none'; frame-src 'none'; sandbox allow-scripts allow-forms; object-src 'none'; worker-src 'none'; script-src 'unsafe-inline' $base_url; style-src 'unsafe-inline' $base_url; font-src data: $base_url; img-src data: blob: $base_url; connect-src $base_url"
+    } else {
+        "default-src 'none'; sandbox"
+    }
+    art_dom_http_ok(ctype, csp, file_bytes.view_of(), method == "HEAD")
+}
+
+/// Binds an isolated ephemeral loopback preview listener `http://127.0.0.1:<ephemeral>/p/<48-hex-token>/`
+/// for an HTML artifact version (S3 §4.1.1 — NEVER on Yuki's main Origin).
+pub fn domain_artifacts_preview_start(
+    db: SqliteDb,
+    data_dir: str,
+    artifact_id: str,
+    version_opt: Option<i64>,
+) -> Result<(ArtPreviewListener, str), HostApiCallResult> needs { SqliteFfi, std.sys.Net, std.sys.Random } {
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if a.kind != "html" {
+        return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") })
+    }
+    let ver = version_opt ?? a.current_version
+    match try art_dom_db_get_version(db, artifact_id, ver) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let token = match try host_random_id("", 24u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("io_error") }),
+    }
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) {
+        .Ok(fd) => fd,
+        .Err(err) => return .Err(.Err { message: "preview listen failed: ${err.kind.message()}", problem_code: .Some("io_error") }),
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err(.Err { message: "preview local_port failed: ${err.kind.message()}", problem_code: .Some("io_error") })
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.Err { message: "preview set_nonblocking failed: ${err.kind.message()}", problem_code: .Some("io_error") })
+    }
+    let raw_fd = std.os.into_raw(move listener)
+    let url = "http://127.0.0.1:$port/p/$token/"
+    let srv = ArtPreviewListener {
+        listener_fd: raw_fd,
+        host: "127.0.0.1",
+        port,
+        token,
+        artifact_id: artifact_id.clone(),
+        version: ver,
+        data_dir: data_dir.clone(),
+        is_lan: false,
+    }
+    .Ok((srv, url))
+}
+
+priv fn art_dom_bytes_has_crlf2(buf: [u8]) -> bool {
+    if buf.len < 4u64 { return false }
+    let lim = buf.len - 3u64
+    for i in 0u64..lim {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Accepts and serves one HTTP request on `srv` within `timeout_ms` using real TCP sockets
+/// and kernel `peer_addr` loopback verification. Returns `true` if a connection was served.
+pub fn domain_artifacts_preview_serve_one(
+    db: SqliteDb,
+    srv: ArtPreviewListener,
+    timeout_ms: u64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
+    if srv.listener_fd < 0 { return false }
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_ok = match try std.sys.Poll.register(mut poll, srv.listener_fd, tok, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !reg_ok { return false }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let wait_ns = timeout_ms * 1_000_000u64
+    let n = match try std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns)) {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    if n == 0u64 { return false }
+
+    let lfd2 = std.os.from_raw(srv.listener_fd)
+    let client_opt: Option<std.os.Fd> = match try std.sys.Net.accept_nonblocking(lfd2) {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+    let _ = std.os.into_raw(move lfd2)
+    let .Some(client) = move client_opt else { return false }
+    defer std.sys.Net.close_quiet(move client)
+
+    // Normalize peer IPv4 address from network byte order (sin_addr.s_addr) if needed.
+    let raw_peer = match try std.os.peer_addr(client) {
+        .Ok(b) => b,
+        .Err(_) => 0u32,
+    }
+    // `std.os.peer_addr` returns host-order u32 (`0x7f00_0001` for 127.0.0.1);
+    // guard explicitly against network-order `0x0100_007f` on little-endian if ever encountered.
+    let peer_bits = if raw_peer == 0x0100_007fu32 { 0x7f00_0001u32 } else { raw_peer }
+
+    // Read complete HTTP/1.1 request headers (up to 16 KiB) waiting for client send to arrive!
+    let client_poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    defer { std.sys.Poll.close(mut client_poll) ?? () }
+    let client_raw = std.os.into_raw(move client)
+    let c_reg = match try std.sys.Poll.register(mut client_poll, client_raw, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    client = std.os.from_raw(client_raw)
+    if !c_reg { return false }
+
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let cevs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let step_ns = 250_000_000u64
+    for _ in 0u64..16u64 {
+        if rx.len() >= 16_384u64 || art_dom_bytes_has_crlf2(rx.view_of()) { break }
+        let ready_n = match try std.sys.Poll.wait(mut client_poll, mut cevs, .Some(step_ns)) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        if ready_n == 0u64 { break }
+        let got = match try std.sys.Net.recv_upto(client, mut rx, 16_384u64 - rx.len()) {
+            .Ok(c) => c,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(_) => break,
+        }
+        if got == 0u64 { break }
+    }
+    let resp = if !art_dom_bytes_has_crlf2(rx.view_of()) {
+        if rx.len() >= 16_384u64 {
+            art_dom_http_reject(431u16, "Request Header Fields Too Large")
+        } else {
+            art_dom_http_reject(400u16, "Bad Request")
+        }
+    } else {
+        domain_artifacts_preview_handle_http(db, srv, rx.view_of(), peer_bits)
+    }
+    match try std.sys.Net.send(client, resp.view_of()) { .Ok(_) | .Err(_) => () }
+    true
+}
+
+/// Cleanly closes an isolated preview/LAN listener socket.
+pub fn domain_artifacts_preview_close(mut srv: ArtPreviewListener) needs { std.sys.Net } {
+    if srv.listener_fd >= 0 {
+        let fd = std.os.from_raw(srv.listener_fd)
+        std.sys.Net.close_quiet(move fd)
+        srv.listener_fd = -1
+    }
+}
+
+priv fn art_p1_send_http(port: u16, req_str: str) -> str needs { std.sys.Net } {
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) {
+        .Ok(f) => f,
+        .Err(_) => return "",
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.with_capacity(req_str.len())
+    tx.push_str(req_str)
+    match try std.sys.Net.send(fd, tx.view_of()) { .Ok(_) | .Err(_) => () }
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n = match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        if n == 0u64 { break }
+    }
+    rx.into_str_lossy()
+}
+
+
+test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, proxy-header & peer rejection, and LAN share" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-art-p1-prev")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let created = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Preview Demo\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><h1>Isolated Preview v1</h1>\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
+
+        // 1. Wire `artifacts.openBrowser` returns capability URL on 127.0.0.1 with 48-hex shell token (`/s/<48hex>/`)
+        let ob = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "openBrowser",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: ob_json, .. }) = ob else { assert false; return }
+        let ob_url = std.json.Value.parse(ob_json)?.get("url")?.as_str() ?? ""
+        assert ob_url.starts_with("http://127.0.0.1:")
+        assert art_dom_str_contains_ci(ob_url, "/s/")
+
+        // 2. Real live TCP loopback preview listener (`domain_artifacts_preview_start` + `serve_one`)!
+        let start_res = domain_artifacts_preview_start(db, tmp.path(), aid, .Some(1i64))
+        let .Ok((srv, live_url)) = start_res else { assert false; return }
+        defer domain_artifacts_preview_close(mut srv)
+        assert live_url == "http://127.0.0.1:${srv.port}/p/${srv.token}/"
+        assert art_dom_is_hex_len(srv.token, 48u64)
+
+        let port = srv.port
+        let token = srv.token.clone()
+
+        // 2a. Valid loopback GET /p/<48-hex-token>/ returns 200 OK + immutable HTML + sandbox CSP!
+        let resp_ok = ""
+        scope {
+            let cli = fork {
+                art_p1_send_http(port, "GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            let served = domain_artifacts_preview_serve_one(db, srv, 2000u64)
+            assert served
+            resp_ok = cli.join_ok()
+        }
+        assert resp_ok.starts_with("HTTP/1.1 200 OK")
+        assert art_dom_str_contains_ci(resp_ok, "sandbox allow-scripts")
+        assert art_dom_str_contains_ci(resp_ok, "Isolated Preview v1")
+
+        // 2b. X-Forwarded-For header MUST be rejected (403 Forbidden)!
+        let resp_xff = ""
+        scope {
+            let cli = fork {
+                art_p1_send_http(port, "GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Forwarded-For: 203.0.113.5\r\nConnection: close\r\n\r\n")
+            }
+            let served = domain_artifacts_preview_serve_one(db, srv, 2000u64)
+            assert served
+            resp_xff = cli.join_ok()
+        }
+        assert resp_xff.starts_with("HTTP/1.1 403 Forbidden")
+
+        // 2c. CF-Connecting-IP header MUST be rejected (403 Forbidden)!
+        let resp_cf = ""
+        scope {
+            let cli = fork {
+                art_p1_send_http(port, "GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nCF-Connecting-IP: 198.51.100.7\r\nConnection: close\r\n\r\n")
+            }
+            let served = domain_artifacts_preview_serve_one(db, srv, 2000u64)
+            assert served
+            resp_cf = cli.join_ok()
+        }
+        assert resp_cf.starts_with("HTTP/1.1 403 Forbidden")
+
+        // 2d. Wrong capability token MUST be rejected (404 Not Found)!
+        let resp_tok = ""
+        scope {
+            let cli = fork {
+                art_p1_send_http(port, "GET /p/000000000000000000000000000000000000000000000000/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            let served = domain_artifacts_preview_serve_one(db, srv, 2000u64)
+            assert served
+            resp_tok = cli.join_ok()
+        }
+        assert resp_tok.starts_with("HTTP/1.1 404 Not Found")
+
+        // 2e. Non-loopback peer IP (`8.8.8.8`) and cross-origin `Origin` MUST be rejected (403 Forbidden)!
+        let req_raw = std.bytes.Bytes.with_capacity(128)
+        req_raw.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+        let non_lo = domain_artifacts_preview_handle_http(db, srv, req_raw.view_of(), 0x0808_0808u32)
+        assert non_lo.into_str_lossy().starts_with("HTTP/1.1 403 Forbidden")
+
+        let evil_orig = std.bytes.Bytes.with_capacity(160)
+        evil_orig.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n")
+        let bad_orig = domain_artifacts_preview_handle_http(db, srv, evil_orig.view_of(), 0x7f00_0001u32)
+        assert bad_orig.into_str_lossy().starts_with("HTTP/1.1 403 Forbidden")
+
+        // 2f. Truncated / >16 KiB padded headers (missing `\r\n\r\n`) and bare-LF header smuggling MUST be rejected!
+        let pad_req = std.bytes.Bytes.with_capacity(16_600)
+        pad_req.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Pad: ")
+        for _ in 0u64..16_360u64 { pad_req.push_byte('a') }
+        pad_req.push_str("\r\nX-Forwarded-For: 203.0.113.5\r\nOrigin: https://evil.example\r\n\r\n")
+        let pad_str = pad_req.into_str_lossy()
+        let resp_pad = ""
+        scope {
+            let cli = fork { art_p1_send_http(port, pad_str) }
+            let served = domain_artifacts_preview_serve_one(db, srv, 2000u64)
+            assert served
+            resp_pad = cli.join_ok()
+        }
+        assert resp_pad.starts_with("HTTP/1.1 431 ")
+
+        let no_term = std.bytes.Bytes.with_capacity(128)
+        no_term.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Incomplete: 1")
+        let resp_noterm = domain_artifacts_preview_handle_http(db, srv, no_term.view_of(), 0x7f00_0001u32)
+        assert resp_noterm.into_str_lossy().starts_with("HTTP/1.1 400 Bad Request")
+
+        let bare_lf = std.bytes.Bytes.with_capacity(160)
+        bare_lf.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Foo: 1\nX-Forwarded-For: 203.0.113.5\r\n\r\n")
+        let resp_barelf = domain_artifacts_preview_handle_http(db, srv, bare_lf.view_of(), 0x7f00_0001u32)
+        assert resp_barelf.into_str_lossy().starts_with("HTTP/1.1 400 Bad Request")
+
+        // 3. Private IPv4 validator + LAN start / status / stop teardown
+        assert domain_artifacts_is_private_ipv4_bits(0x0A00_0001u32)     // 10.0.0.1
+        assert domain_artifacts_is_private_ipv4_bits(0xAC10_0001u32)     // 172.16.0.1
+        assert domain_artifacts_is_private_ipv4_bits(0xC0A8_0105u32)     // 192.168.1.5
+        assert !domain_artifacts_is_private_ipv4_bits(0x0808_0808u32)    // 8.8.8.8
+        assert !domain_artifacts_is_private_ipv4_bits(0x7F00_0001u32)    // 127.0.0.1
+
+        let lan_b = std.bytes.Bytes.with_capacity(64)
+        lan_b.push_str("{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"start\"}")
+        let lan_c = std.json.Cursor.new(lan_b.view_of())
+        let .Some(lan_doc) = (try lan_c.next_doc())? else { assert false; return }
+        let lan_start = art_dom_handle_lan_core(db, tmp.path(), lan_doc, .Some("192.168.1.42"), .Some(54321u16))
+        let .Ok { result_json: lan_s_json, .. } = lan_start else { assert false; return }
+        let lan_url = std.json.Value.parse(lan_s_json)?.get("url")?.as_str() ?? ""
+        assert lan_url.starts_with("http://192.168.1.42:54321/s/")
+
+        let lan_st = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "lan",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"status\"}",
+            caller, 1002i64,
+        )
+        let .Some(.Ok { result_json: lan_st_json, .. }) = lan_st else { assert false; return }
+        assert (std.json.Value.parse(lan_st_json)?.get("url")?.as_str() ?? "") == lan_url
+
+        let lan_stop = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "lan",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"stop\"}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: lan_stop_json, .. }) = lan_stop else { assert false; return }
+        assert lan_stop_json == "{\"url\":null}"
+    }
+}
+
+// ============================================================================
+// Unit Tests (`D18 Artifacts: Wave 12 P1 Ops`) — isolated TempDir, never touches ~/.yuki
+// Tests ALL 14 new P1 ops: kvGet/kvSet/kvDelete/kvClear/kvList (incl. PM 008 version
+// conflict & bounds), createFromTemplate, resource, runtime, page, data, storage,
+// comments, openBrowser (real isolated loopback TCP listener + X-Forwarded-For/CF-*
+// & non-loopback peer rejection), and lan!
+// ============================================================================
+
+test "domain_artifacts_p1: 29 total ops, KV CRUD/bounds/PM008, createFromTemplate, resource, runtime, page, data, storage, comments" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        assert domain_artifacts_ops().len() == 29u64
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-art-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. createFromTemplate (docs -> capabilities=["db"], safe title escaping; 3d -> capabilities=[])
+        let tpl_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "createFromTemplate",
+            "{\"type\":\"docs\",\"title\":\"Brief </script><img src=x>\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: tpl_json, .. }) = tpl_res else { assert false; return }
+        let tpl_val = std.json.Value.parse(tpl_json)?
+        let aid = tpl_val.get("artifact")?.get("id")?.as_str() ?? ""
+        assert !aid.is_empty()
+        assert tpl_val.get("version")?.get("capabilities")?.len() == 1
+        assert (tpl_val.get("version")?.get("capabilities")?.at(0)?.as_str() ?? "") == "db"
+
+        // Verify HTML escaping prevented script tag injection
+        let rt_read = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readText",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: rtext_json, .. }) = rt_read else { assert false; return }
+        assert !art_dom_str_contains_ci(rtext_json, "<img src=x>")
+
+        let tpl_3d = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "createFromTemplate",
+            "{\"type\":\"3d\"}",
+            caller, 1002i64,
+        )
+        let .Some(.Ok { result_json: tpl3d_json, .. }) = tpl_3d else { assert false; return }
+        assert std.json.Value.parse(tpl3d_json)?.get("version")?.get("capabilities")?.len() == 0
+
+        // Reject unknown template
+        assert domain_artifacts_dispatch(db, mut rt, "artifacts", "createFromTemplate", "{\"type\":\"bogus\"}", caller, 1003i64)
+            is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        // 2. KV CRUD + bounds + isolated data.sqlite + PM 008 version conflict!
+        let kv0 = domain_artifacts_dispatch(db, mut rt, "artifacts", "kvGet", "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\"}", caller, 1010i64)
+        let .Some(.Ok { result_json: kv0_json, .. }) = kv0 else { assert false; return }
+        assert kv0_json == "{\"found\":false}"
+
+        let kvs = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"value\":{\"mode\":\"dark\"},\"expectedVersion\":1}",
+            caller, 1011i64,
+        )
+        let .Some(.Ok { result_json: kvs_json, .. }) = kvs else { assert false; return }
+        assert (std.json.Value.parse(kvs_json)?.get("kvBytes")?.as_i64() ?? 0i64) > 10i64
+
+        // Verify isolated `<dataDir>/artifacts/<id>/data.sqlite` was created!
+        let isolated_path = art_dom_data_sqlite_path(tmp.path(), aid)
+        assert (try std.sys.Fs.lstat(isolated_path)) is .Ok(_)
+
+        // Reject key > 128 chars
+        let long_key = std.bytes.Bytes.with_capacity(140)
+        for _ in 0u64..130u64 { long_key.push_byte('k') }
+        let lk_str = long_key.into_str_lossy()
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":${std.json.encode<str>(lk_str)},\"value\":1}",
+            caller, 1012i64,
+        ) is .Some(.Err { problem_code: .Some("bad_kv_key"), .. })
+
+        // Reject value > 64 KiB
+        let big_val = std.bytes.Bytes.with_capacity(70_000)
+        for _ in 0u64..66_000u64 { big_val.push_byte('x') }
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"big\",\"value\":${std.json.encode<str>(big_val.into_str_lossy())}}",
+            caller, 1013i64,
+        ) is .Some(.Err { problem_code: .Some("kv_value_too_large"), .. })
+
+        let kvg = domain_artifacts_dispatch(db, mut rt, "artifacts", "kvGet", "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\"}", caller, 1014i64)
+        let .Some(.Ok { result_json: kvg_json, .. }) = kvg else { assert false; return }
+        assert (std.json.Value.parse(kvg_json)?.get("found")?.as_bool() ?? false)
+        assert (std.json.Value.parse(kvg_json)?.get("value")?.get("mode")?.as_str() ?? "") == "dark"
+
+        let kvl = domain_artifacts_dispatch(db, mut rt, "artifacts", "kvList", "{\"artifactId\":${std.json.encode<str>(aid)}}", caller, 1015i64)
+        let .Some(.Ok { result_json: kvl_json, .. }) = kvl else { assert false; return }
+        assert (std.json.Value.parse(kvl_json)?.get("entries")?.get("theme")?.get("mode")?.as_str() ?? "") == "dark"
+
+        // Publish v2 -> stale v1 kvSet/kvDelete/kvClear MUST fail with version_conflict (PM 008)!
+        let pub_v2 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":1,\"content\":\"<!doctype html><h1>v2</h1>\"}",
+            caller, 1016i64,
+        )
+        assert pub_v2 is .Some(.Ok { .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"value\":\"stale\",\"expectedVersion\":1}",
+            caller, 1017i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvDelete",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"expectedVersion\":1}",
+            caller, 1018i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvClear",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":1}",
+            caller, 1019i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+
+        // Current v2 kvDelete + kvClear succeed
+        let kvd = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvDelete",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"expectedVersion\":2}",
+            caller, 1020i64,
+        )
+        let .Some(.Ok { result_json: kvd_json, .. }) = kvd else { assert false; return }
+        assert kvd_json == "{\"kvBytes\":2}"
+
+        let kvc = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvClear",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":2}",
+            caller, 1021i64,
+        )
+        let .Some(.Ok { result_json: kvc_json, .. }) = kvc else { assert false; return }
+        assert kvc_json == "{\"kvBytes\":2}"
+
+        // 3. artifacts.runtime + artifacts.resource
+        let run_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "runtime",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2}",
+            caller, 1022i64,
+        )
+        let .Some(.Ok { result_json: run_json, .. }) = run_res else { assert false; return }
+        let run_val = std.json.Value.parse(run_json)?
+        assert !(run_val.get("script")?.as_str() ?? "").is_empty()
+        assert (run_val.get("capabilities")?.at(0)?.as_str() ?? "") == "db"
+
+        let res_chunk = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "resource",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"path\":\"index.html\",\"offset\":0}",
+            caller, 1023i64,
+        )
+        let .Some(.Ok { result_json: resc_json, .. }) = res_chunk else { assert false; return }
+        let resc_val = std.json.Value.parse(resc_json)?
+        assert (resc_val.get("done")?.as_bool() ?? false)
+        assert (resc_val.get("name")?.as_str() ?? "") == "index.html"
+
+        // 4. artifacts.data + artifacts.page (with PM 008 stale version & not_granted guards) + artifacts.storage
+        let d_set = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"set\",\"path\":\"notes/first\",\"data\":{\"title\":\"Hello\",\"tags\":[\"a\",\"b\"],\"score\":10}}}",
+            caller, 1024i64,
+        )
+        let .Some(.Ok { result_json: dset_json, .. }) = d_set else { assert false; return }
+        assert (std.json.Value.parse(dset_json)?.get("revision")?.as_i64() ?? 0i64) == 1i64
+
+        // Merge update via artifacts.page on current v2 (granted "db")
+        let p_upd = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"call\":{\"capability\":\"db\",\"request\":{\"action\":\"update\",\"path\":\"notes/first\",\"data\":{\"score\":42}}}}",
+            caller, 1025i64,
+        )
+        let .Some(.Ok { result_json: pupd_json, .. }) = p_upd else { assert false; return }
+        assert (std.json.Value.parse(pupd_json)?.get("revision")?.as_i64() ?? 0i64) == 2i64
+
+        // Page calling ungranted "assets" -> not_granted; page on stale v1 -> version_conflict!
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"call\":{\"capability\":\"assets\",\"request\":{\"action\":\"list\"}}}",
+            caller, 1026i64,
+        ) is .Some(.Err { problem_code: .Some("not_granted"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"call\":{\"capability\":\"db\",\"request\":{\"action\":\"stats\"}}}",
+            caller, 1027i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+
+        // Query + storage
+        let d_qry = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"query\",\"path\":\"notes\",\"where\":[{\"field\":\"score\",\"op\":\">=\",\"value\":40}]}}",
+            caller, 1028i64,
+        )
+        let .Some(.Ok { result_json: dqry_json, .. }) = d_qry else { assert false; return }
+        assert std.json.Value.parse(dqry_json)?.get("documents")?.len() == 1
+
+        let st_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "storage",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1029i64,
+        )
+        let .Some(.Ok { result_json: st_json, .. }) = st_res else { assert false; return }
+        let st_val = std.json.Value.parse(st_json)?
+        assert (st_val.get("documents")?.as_i64() ?? 0i64) == 1i64
+        assert (st_val.get("dbBytes")?.as_i64() ?? 0i64) > 0i64
+        assert (st_val.get("versionBytes")?.as_i64() ?? 0i64) > 0i64
+
+        // 5. artifacts.comments (valid anchor + rejected invalid anchor)
+        let c_bad = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "comments",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"add\":{\"anchor\":{\"selector\":\"<script>\",\"tag\":\"div\",\"excerpt\":\"x\",\"x\":0.5,\"y\":0.5},\"body\":\"bad\"}}",
+            caller, 1030i64,
+        )
+        assert c_bad is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        let c_ok = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "comments",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"add\":{\"anchor\":{\"selector\":\"main h1\",\"tag\":\"h1\",\"excerpt\":\"v2\",\"x\":0.25,\"y\":0.5,\"width\":0.5,\"height\":0.1},\"body\":\"Looks clean!\"}}",
+            caller, 1031i64,
+        )
+        let .Some(.Ok { result_json: cok_json, .. }) = c_ok else { assert false; return }
+        let cok_list = std.json.Value.parse(cok_json)?.get("comments")?
+        assert cok_list.len() == 1
+        assert (cok_list.at(0)?.get("body")?.as_str() ?? "") == "Looks clean!"
+    }
+}

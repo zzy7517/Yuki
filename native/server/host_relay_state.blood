@@ -1,0 +1,1755 @@
+namespace yuki_server
+
+// ============================================================================
+// Relay Live State, `0085` DB Coordination & Bridge State Helpers (`host_relay_state.blood`)
+// ============================================================================
+//
+// - Live `RelayLiveSnapshot` publishing (in-process `host_boot.blood` coordination).
+// - Normalized `0085` table persistence & sync:
+//   `relay_live_state`, `relay_pending_invite`, `relay_pending_revoke`, `paired_device_meta`.
+// - Fail-closed E2EE device scope enforcement (`host_relay_check_wire_frame_scope`) and
+//   atomic pair finalization (`host_relay_finalize_e2ee_pair_device`).
+// - Bridge control/data-leg state structs, liveness evaluation, upstream event handling,
+//   leg sweeping, and graceful teardown helpers.
+
+// ============================================================================
+// Live Relay Bridge Snapshot (for in-process `host_boot.blood` integration)
+// ============================================================================
+
+/// Live connection & paired-device snapshot of the native outbound Relay bridge.
+/// Shared with `host_boot.blood` via `Shared<Mutex<RelayLiveSnapshot>>`.
+pub struct RelayLiveSnapshot {
+    pub connected: bool
+    pub relay_url: str
+    pub relay_host_id: str
+    pub host_x25519_pub_b64: str
+    pub host_ed25519_pub_b64: str
+    pub relay_epoch: i64
+    pub generation: i64
+    pub reconnect_count: u64
+    pub active_legs: u64
+    pub active_devices: u64
+    pub connected_since_ms: i64
+    pub last_close_code: u16
+    pub updated_at_ms: i64
+}
+
+pub fn RelayLiveSnapshot.initial(relay_url: str) -> RelayLiveSnapshot {
+    RelayLiveSnapshot {
+        connected: false,
+        relay_url: relay_url.clone(),
+        relay_host_id: "",
+        host_x25519_pub_b64: "",
+        host_ed25519_pub_b64: "",
+        relay_epoch: 0,
+        generation: 0,
+        reconnect_count: 0u64,
+        active_legs: 0u64,
+        active_devices: 0u64,
+        connected_since_ms: 0,
+        last_close_code: 0u16,
+        updated_at_ms: 0,
+    }
+}
+
+priv fn relay_count_active_devices(db: SqliteDb, now_ms: i64) -> u64 needs { SqliteFfi } {
+    let devs = match try device_store_list_all(db) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let count: u64 = 0u64
+    for i in 0..devs.len() {
+        if devs[i].is_active(now_ms) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn relay_publish_snapshot(
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
+    connected: bool,
+    relay_url: str,
+    identity: HostRelayIdentity,
+    relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+    active_legs: u64,
+    active_devices: u64,
+    connected_since_ms: i64,
+    last_close_code: u16,
+    now_ms: i64,
+) {
+    if snapshot_slot is .Some(slot) {
+        slot.with_mutex({ mut s =>
+            s.connected = connected
+            s.relay_url = relay_url.clone()
+            s.relay_host_id = identity.relay_host_id.clone()
+            s.host_x25519_pub_b64 = identity.x25519_pub_b64.clone()
+            s.host_ed25519_pub_b64 = identity.ed25519_pub_b64.clone()
+            s.relay_epoch = relay_epoch
+            s.generation = generation
+            s.reconnect_count = reconnect_count
+            s.active_legs = active_legs
+            s.active_devices = active_devices
+            s.connected_since_ms = connected_since_ms
+            s.last_close_code = last_close_code
+            s.updated_at_ms = now_ms
+        })
+    }
+}
+
+priv fn relay_drain_wake_fd(fd: i32) needs { std.sys.Fs } {
+    let f = std.os.from_raw(fd)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    loop {
+        buf.clear()
+        let got = try {
+            let n = std.sys.Fs.read_some(f, mut buf)?
+            n > 0
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !got {
+            break
+        }
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+// ============================================================================
+// Normalized `0085` DB Persistence (`relay_live_state`, `relay_pending_invite`,
+// `relay_pending_revoke`, `paired_device_meta`)
+// ============================================================================
+
+/// Live relay status persisted in `relay_live_state` so `host_devbox` (`POST /phone`,
+/// `POST /pair`) and `domain_relay_devbox` (`relay.createPairingCode`, `relay.devices`) observe
+/// real-time connection state and active paired device IDs across threads/processes.
+pub struct HostRelayLiveStateInfo {
+    pub connected: bool
+    pub url: str
+    pub relay_epoch: i64
+    pub relay_host_id: str
+    pub connected_device_ids: Vec<str>
+}
+
+priv fn relay_parse_str_array_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return out,
+    }
+    if !(acp_json_kind_or_null(doc) is .Array) {
+        return out
+    }
+    let it = doc
+    loop {
+        match acp_json_next_elem(mut it) {
+            .None => break,
+            .Some(elem) => {
+                if acp_json_as_str_opt(elem) is .Some(s) {
+                    if !s.is_empty() {
+                        out.push(s)
+                    }
+                }
+                continue
+            },
+        }
+    }
+    out
+}
+
+/// Reads the singleton row (`id = 1`) from `relay_live_state` in `yuki.sqlite` if present.
+pub fn host_relay_read_live_state(db: SqliteDb) -> Option<HostRelayLiveStateInfo> needs { SqliteFfi } {
+    let stmt = match try db.prepare(
+        "SELECT connected, url, relay_epoch, relay_host_id, connected_device_ids_json
+         FROM relay_live_state
+         WHERE id = 1
+         LIMIT 1;",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    defer stmt.finalize_quiet()
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let connected = stmt.column_bool(0)
+            let url = match try stmt.column_text(1) { .Ok(v) => v, .Err(_) => "" }
+            let relay_epoch = stmt.column_i64(2)
+            let relay_host_id = match try stmt.column_text(3) { .Ok(v) => v, .Err(_) => "" }
+            let ids_raw = match try stmt.column_text(4) { .Ok(v) => v, .Err(_) => "[]" }
+            .Some(HostRelayLiveStateInfo {
+                connected,
+                url,
+                relay_epoch: if relay_epoch > 0i64 { relay_epoch } else { 1i64 },
+                relay_host_id,
+                connected_device_ids: relay_parse_str_array_json(ids_raw),
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn relay_persist_live_state(
+    db: SqliteDb,
+    connected: bool,
+    relay_url: str,
+    relay_epoch: i64,
+    relay_host_id: str,
+    connected_devices: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Stdio } {
+    let ids_json = host_json_encode_str_array(connected_devices)
+    let epoch = if relay_epoch > 0i64 { relay_epoch } else { 1i64 }
+    match try db.with_transaction({ =>
+        let stmt = db.prepare(
+            "INSERT INTO relay_live_state (
+               id, connected, url, relay_epoch, relay_host_id, connected_device_ids_json, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               connected = excluded.connected,
+               url = excluded.url,
+               relay_epoch = excluded.relay_epoch,
+               relay_host_id = excluded.relay_host_id,
+               connected_device_ids_json = excluded.connected_device_ids_json,
+               updated_at = excluded.updated_at;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_bool(1, connected)?
+        stmt.bind_text(2, relay_url)?
+        stmt.bind_i64(3, epoch)?
+        stmt.bind_text(4, relay_host_id)?
+        stmt.bind_text(5, ids_json)?
+        stmt.bind_i64(6, now_ms)?
+        let _ = stmt.step()?
+    }) {
+        .Ok(()) => (),
+        .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: persist live_state failed: ${err.format()}"),
+    }
+}
+
+/// Queues a pairing invite registration (`invite-create` + `pairNonce` + granted `scopes`)
+/// in `yuki.sqlite:relay_pending_invite` for live pickup by `host_relay_run_bridge`.
+pub fn host_relay_queue_pending_invite(
+    db: SqliteDb,
+    req_id: str,
+    invite_hash: str,
+    pair_nonce: str,
+    expires_at: i64,
+    max_uses: i64,
+    scopes: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let scopes_json = host_json_encode_str_array(scopes)
+    db.with_transaction({ =>
+        let stmt = db.prepare(
+            "INSERT INTO relay_pending_invite (
+               req_id, invite_hash, pair_nonce, expires_at, max_uses, scopes_json, registered, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+             ON CONFLICT(req_id) DO UPDATE SET
+               invite_hash = excluded.invite_hash,
+               pair_nonce = excluded.pair_nonce,
+               expires_at = excluded.expires_at,
+               max_uses = excluded.max_uses,
+               scopes_json = excluded.scopes_json,
+               registered = 0,
+               updated_at = excluded.updated_at;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, req_id)?
+        stmt.bind_text(2, invite_hash)?
+        stmt.bind_text(3, pair_nonce)?
+        stmt.bind_i64(4, expires_at)?
+        stmt.bind_i64(5, max_uses)?
+        stmt.bind_text(6, scopes_json)?
+        stmt.bind_i64(7, now_ms)?
+        let _ = stmt.step()?
+    })?
+}
+
+/// Queues a `device-revoke` control-plane command in `yuki.sqlite:relay_pending_revoke`
+/// so `host_relay_run_bridge` immediately evicts live connections and invalidates resume credentials on Relay.
+pub fn host_relay_queue_pending_revoke(
+    db: SqliteDb,
+    device_id: str,
+    req_id: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction({ =>
+        let stmt = db.prepare(
+            "INSERT INTO relay_pending_revoke (device_id, req_id, revoked_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET
+               req_id = excluded.req_id,
+               revoked_at = excluded.revoked_at,
+               updated_at = excluded.updated_at;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, device_id)?
+        stmt.bind_text(2, req_id)?
+        stmt.bind_i64(3, now_ms)?
+        let _ = stmt.step()?
+    })?
+}
+
+/// Updates granted `scopes` in `paired_device_meta` while preserving
+/// existing transport, tokenHash, expiresAt, and inviteId metadata.
+pub fn host_relay_set_device_scopes(
+    db: SqliteDb,
+    device_id: str,
+    scopes: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if scopes.is_empty() {
+        fail ServerError.InvalidArg { detail: "device scopes must not be empty" }
+    }
+    let .Some(dev) = device_store_get(db, device_id)? else {
+        fail ServerError.InvalidArg { detail: "paired device '$device_id' not found" }
+    }
+    let meta = PairedDeviceMeta {
+        scopes: ds_clone_str_vec(scopes),
+        transport: dev.transport,
+        token_hash: dev.token_hash,
+        expires_at: dev.expires_at,
+        invite_id: dev.invite_id,
+    }
+    db.with_transaction({ =>
+        ds_upsert_device_meta(db, device_id, meta, now_ms)?
+    })?
+}
+
+/// Atomically registers an E2EE paired device and applies its granted `scopes` fail-closed.
+/// If applying non-default `scopes` fails for any reason, immediately revokes `device_id`
+/// in `yuki.sqlite` and queues `relay_pending_revoke` so the device is NEVER
+/// left active with escalated `["*"]` admin permissions!
+pub fn host_relay_finalize_e2ee_pair_device(
+    db: SqliteDb,
+    input: DeviceRegisterE2eeInput,
+    granted_scopes: Option<Vec<str>>,
+    now_ms: i64,
+) -> Result<(), ServerError> needs { SqliteFfi } {
+    let dev_id = input.device_id.clone()
+    if (try device_store_register_e2ee(db, input, now_ms)) is .Err(err) {
+        return .Err(err)
+    }
+    if granted_scopes is .Some(scopes) {
+        if (try host_relay_set_device_scopes(db, dev_id, scopes, now_ms)) is .Err(err) {
+            let rollback_detail = ""
+            if (try device_store_revoke(db, dev_id, now_ms)) is .Err(rev_err) {
+                rollback_detail = "rollback revoke failed: ${rev_err.format()}"
+            }
+            if (try host_relay_queue_pending_revoke(db, dev_id, "rev-scope-$dev_id-$now_ms", now_ms)) is .Err(q_err) {
+                let q_msg = "queue revoke failed: ${q_err.format()}"
+                rollback_detail = if rollback_detail == "" { q_msg } else { "$rollback_detail; $q_msg" }
+            }
+            if rollback_detail != "" {
+                return .Err(ServerError.Io {
+                    context: "relay.pair_scope_rollback",
+                    detail: "${err.format()}; $rollback_detail",
+                })
+            }
+            return .Err(err)
+        }
+    }
+    .Ok(())
+}
+
+priv fn relay_encode_wire_call_error(request_id: str, code: str, message: str) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("type", "reply")
+    w.field_str("requestId", request_id)
+    w.field_bool("ok", false)
+    w.key("problem")
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Enforces `CallerContext` scopes (`read` / `client` / admin restrictions), `local_only`
+/// guards, strict JSON validity, and canonical Wire op allowlisting on incoming Wire JSON
+/// frames sent by a paired Relay or Devbox device BEFORE forwarding upstream.
+/// Returns `.Some(error_reply_json)` when denied, or `.None` when permitted.
+pub fn host_relay_check_wire_frame_scope(
+    db: SqliteDb,
+    device_id: str,
+    transport: CallerTransport,
+    wire_text: str,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } {
+    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
+        .Ok(d) => d,
+        .Err(_) => .None,
+    }
+    let .Some(dev) = dev_opt else {
+        return .Some("{\"type\":\"error\",\"code\":\"device_revoked\",\"message\":\"device is not active\"}")
+    }
+    if !dev.is_active(now_ms) {
+        return .Some("{\"type\":\"error\",\"code\":\"device_revoked\",\"message\":\"device is revoked or expired\"}")
+    }
+    let b = host_str_bytes(wire_text)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .Some("{\"type\":\"error\",\"code\":\"invalid_frame\",\"message\":\"malformed Wire JSON frame\"}"),
+    }
+    if !(acp_json_kind_or_null(doc) is .Object) {
+        return .Some("{\"type\":\"error\",\"code\":\"invalid_frame\",\"message\":\"Wire frame must be a JSON object\"}")
+    }
+    let op_name = acp_json_opt_str(doc, "op") ?? ""
+    let caller = CallerContext.paired(0u64, dev.id, transport, .Some(dev.scopes), .None, now_ms)
+    if op_name == "call" {
+        let target = acp_json_opt_str(doc, "target") ?? ""
+        let action = acp_json_opt_str(doc, "action") ?? ""
+        let req_id = acp_json_opt_str(doc, "requestId") ?? ""
+        if !caller_permits_op(caller, target, action) {
+            return .Some(relay_encode_wire_call_error(
+                req_id,
+                "insufficient_scope",
+                "device token scope does not permit $target.$action",
+            ))
+        }
+        if target == "relay" && (action == "devbox" || action == "devboxPair") {
+            return .Some(relay_encode_wire_call_error(
+                req_id,
+                "local_only",
+                "local desktop required for $target.$action",
+            ))
+        }
+        return .None
+    }
+    if op_name == "subscribe" {
+        let target = acp_json_opt_str(doc, "target") ?? ""
+        if !caller_permits_target_read(caller, target) {
+            let w = std.json.Writer.with_capacity(160)
+            w.begin_object()
+            w.field_str("type", "error")
+            w.field_str("code", "insufficient_scope")
+            w.field_str("message", "device token scope does not permit subscribing to $target")
+            w.end_object()
+            return .Some(w.finish())
+        }
+        return .None
+    }
+    if op_name == "hello" || op_name == "unsubscribe" || op_name == "ping" || op_name == "pong" {
+        return .None
+    }
+    let ew = std.json.Writer.with_capacity(160)
+    ew.begin_object()
+    ew.field_str("type", "error")
+    ew.field_str("code", "unknown_op")
+    ew.field_str("message", "unsupported Wire op '$op_name'")
+    ew.end_object()
+    .Some(ew.finish())
+}
+
+// ============================================================================
+// Persisted Boot Relay Config Loader (`M-027` — `host_relay_boot_load_config`)
+// ============================================================================
+
+/// Resolved persisted relay configuration loaded from `yuki.sqlite` (`setting('relay.config')`
+/// with read-only fallback to legacy `relay.mode`/`relay.url`/`relay.joinSecret`).
+pub struct HostRelayBootConfig {
+    pub configured: bool
+    pub mode: str
+    pub url: Option<str>
+    pub connect_url: Option<str>
+    pub join_secret: Option<str>
+    pub managed_local: bool
+    pub status: str
+    pub relay_epoch: i64
+    pub error: Option<str>
+    pub updated_at: i64
+}
+
+pub fn HostRelayBootConfig.disabled() -> HostRelayBootConfig {
+    HostRelayBootConfig {
+        configured: false,
+        mode: "disabled",
+        url: .None,
+        connect_url: .None,
+        join_secret: .None,
+        managed_local: false,
+        status: "disabled",
+        relay_epoch: 1i64,
+        error: .None,
+        updated_at: 0i64,
+    }
+}
+
+/// Loads persisted relay configuration from `yuki.sqlite` at host boot (when `--relay` is omitted)
+/// and on dynamic bridge reconfigure ticks. Never mutates the database.
+pub fn host_relay_boot_load_config(
+    db: SqliteDb,
+) -> HostRelayBootConfig needs { SqliteFfi } fails { ServerError } {
+    if host_db_get_setting(db, "relay.config")? is .Some(row) {
+        let b = host_str_bytes(row.value)
+        let cur = std.json.Cursor.new(b.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(doc)) {
+            let mode = acp_json_opt_str(doc, "mode") ?? "disabled"
+            let url = acp_json_opt_str(doc, "url")
+            let connect_url = acp_json_opt_str(doc, "connectUrl")
+            let join_secret = acp_json_opt_str(doc, "joinSecret")
+            let managed_local = acp_json_opt_bool(doc, "managedLocal") ?? (mode == "local")
+            let status_raw = acp_json_opt_str(doc, "status") ?? "disabled"
+            let epoch = acp_json_opt_i64(doc, "relayEpoch") ?? 1i64
+            let err = acp_json_opt_str(doc, "error")
+            let configured = mode == "local" || url.is_some()
+            let status = if !configured {
+                "disabled"
+            } else if status_raw == "connected" || status_raw == "connecting" || status_raw == "reconnecting" || status_raw == "error" {
+                status_raw
+            } else {
+                "connecting"
+            }
+            return HostRelayBootConfig {
+                configured,
+                mode,
+                url,
+                connect_url,
+                join_secret,
+                managed_local,
+                status,
+                relay_epoch: if epoch > 0i64 { epoch } else { 1i64 },
+                error: err,
+                updated_at: row.updated_at,
+            }
+        }
+    }
+    let leg_mode = match host_db_get_setting(db, "relay.mode")? {
+        .Some(r) => r.value.trim(),
+        .None => "",
+    }
+    let leg_url_row = host_db_get_setting(db, "relay.url")?
+    let leg_url: Option<str> = match leg_url_row {
+        .Some(r) if !r.value.trim().is_empty() => match drelay_normalize_url(r.value.trim()) {
+            .Ok(norm) => .Some(norm),
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+    let leg_updated = match leg_url_row {
+        .Some(r) => r.updated_at,
+        .None => 0i64,
+    }
+    let leg_secret: Option<str> = match host_db_get_setting(db, "relay.joinSecret")? {
+        .Some(r) if !r.value.is_empty() => .Some(r.value),
+        _ => .None,
+    }
+    if leg_mode == "local" {
+        return HostRelayBootConfig {
+            configured: true,
+            mode: "local",
+            url: leg_url,
+            connect_url: .None,
+            join_secret: leg_secret,
+            managed_local: true,
+            status: "connecting",
+            relay_epoch: 1i64,
+            error: .None,
+            updated_at: leg_updated,
+        }
+    }
+    if leg_url is .Some(u) {
+        return match try host_relay_parse_url(u, true) {
+            .Ok(parsed) => HostRelayBootConfig {
+                configured: true,
+                mode: "external",
+                url: .Some(parsed.origin),
+                connect_url: .None,
+                join_secret: leg_secret,
+                managed_local: false,
+                status: "connecting",
+                relay_epoch: 1i64,
+                error: .None,
+                updated_at: leg_updated,
+            },
+            .Err(err) => HostRelayBootConfig {
+                configured: false,
+                mode: "external",
+                url: .None,
+                connect_url: .None,
+                join_secret: .None,
+                managed_local: false,
+                status: "error",
+                relay_epoch: 1i64,
+                error: .Some(err.format()),
+                updated_at: leg_updated,
+            },
+        }
+    }
+    HostRelayBootConfig.disabled()
+}
+
+// ============================================================================
+// Bridge Config, Liveness & Runtime State Structs
+// ============================================================================
+
+/// Configuration for the native Blood outbound Relay bridge (`yuki-server relay-bridge`).
+pub struct HostRelayBridgeConfig {
+    pub relay_url: str
+    pub join_secret: Option<str> = .None
+    pub data_dir: str
+    pub host_ws_url: str
+    pub host_auth_token: Option<str> = .None
+    pub host_name: str = "yuki-blood-host"
+    pub ready_file: Option<str> = .None
+    pub pair_offer_file: Option<str> = .None
+    pub max_conns: u64 = HOST_RELAY_MAX_CONNS
+    pub max_frame_bytes: u64 = HOST_RELAY_MAX_DATA_FRAME_BYTES
+    pub max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
+    pub reconnect_base_ms: u64 = 0
+    pub handshake_timeout_ms: u64 = HOST_RELAY_CHALLENGE_TIMEOUT_MS
+    pub silent_timeout_ms_override: u64 = 0
+    pub local_relay_port: u16 = HOST_RELAY_DEFAULT_PORT
+    pub lan_ip_override: Option<str> = .None
+}
+
+/// Control-plane liveness action evaluated on every poll tick.
+@derive(Copy, Eq)
+pub enum HostRelayLivenessAction {
+    KeepWaiting
+    SendPing
+    DropHandshakeTimeout
+    DropSilentTimeout
+}
+
+/// Evaluates whether the outbound Relay control socket must drop for handshake stall,
+/// drop for silence timeout, send a periodic keepalive ping, or keep waiting.
+priv fn host_relay_control_liveness_action(
+    authed: bool,
+    is_open: bool,
+    started_at_ms: i64,
+    last_heard_ms: i64,
+    last_ping_ms: i64,
+    now_ms: i64,
+    handshake_timeout_ms: u64,
+    ping_interval_ms: u64,
+    silent_timeout_ms: u64,
+) -> HostRelayLivenessAction {
+    if !authed {
+        let elapsed = if now_ms > started_at_ms { (now_ms - started_at_ms).to_u64() } else { 0u64 }
+        return if elapsed >= handshake_timeout_ms { .DropHandshakeTimeout } else { .KeepWaiting }
+    }
+    if !is_open {
+        return .KeepWaiting
+    }
+    let silent_elapsed = if now_ms > last_heard_ms { (now_ms - last_heard_ms).to_u64() } else { 0u64 }
+    if silent_elapsed > silent_timeout_ms {
+        return .DropSilentTimeout
+    }
+    let ping_elapsed = if now_ms > last_ping_ms { (now_ms - last_ping_ms).to_u64() } else { 0u64 }
+    if ping_elapsed >= ping_interval_ms {
+        return .SendPing
+    }
+    .KeepWaiting
+}
+
+/// Verifies that a `credential-installed` reply still matches the exact originating data leg
+/// (same `conn_id`, same E2EE `transcript_hash_b64`, and expected auth/upstream state) so
+/// recycled POSIX FDs or concurrent auth frames can never authenticate the wrong leg or leak FDs.
+priv fn host_relay_pending_install_matches(
+    leg_conn_id: str,
+    leg_transcript_hash_b64: str,
+    leg_authenticated: bool,
+    leg_auth_in_flight: bool,
+    leg_upstream_fd: i32,
+    pending_conn_id: str,
+    pending_transcript_hash_b64: str,
+    pending_is_rotation: bool,
+) -> bool {
+    if leg_conn_id != pending_conn_id || leg_transcript_hash_b64 != pending_transcript_hash_b64 {
+        return false
+    }
+    if pending_is_rotation {
+        return leg_authenticated
+    }
+    !leg_authenticated && leg_auth_in_flight && leg_upstream_fd < 0
+}
+
+priv struct RelayControlSock {
+    fd: i32
+    tls_handle: u64
+    tls_hs_want_read: bool
+    tls_hs_want_write: bool
+    tls_read_want_write: bool
+    tls_write_want_read: bool
+    stage: RelaySockStage
+    expected_accept: str
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    frag: RelayWsFragmenter
+    authed: bool
+    started_at_ms: i64
+    last_heard_ms: i64
+    last_ping_ms: i64
+    connected_since_ms: i64
+    close_code: u16
+}
+
+priv struct PendingPairInstall {
+    req_id: str
+    leg_fd: i32
+    conn_id: str
+    transcript_hash_b64: str
+    device_id: str
+    device_name: str
+    device_pub_key_b64: str
+    pair_nonce: str
+    nonce_expires_at: i64
+    is_rotation: bool
+}
+
+priv struct PendingInviteFile {
+    req_id: str
+    invite_token: str
+    pair_nonce: str
+    expires_at: i64
+    output_path: str
+}
+
+priv struct RelayDataLeg {
+    conn_id: str
+    data_fd: i32
+    data_tls_handle: u64
+    data_tls_hs_want_read: bool
+    data_tls_hs_want_write: bool
+    data_tls_read_want_write: bool
+    data_tls_write_want_read: bool
+    data_stage: RelaySockStage
+    data_expected_accept: str
+    data_inbox: std.bytes.Bytes
+    data_outbox: std.bytes.Bytes
+    data_frag: RelayWsFragmenter
+    e2ee: HostRelayE2eeSession
+    authenticated: bool
+    auth_in_flight: bool
+    device_id: Option<str>
+    opened_at_ms: i64
+    upstream_fd: i32
+    upstream_stage: RelaySockStage
+    upstream_expected_accept: str
+    upstream_inbox: std.bytes.Bytes
+    upstream_outbox: std.bytes.Bytes
+    upstream_frag: RelayWsFragmenter
+    early_wire_frames: Vec<str>
+}
+
+priv struct PendingDbInvite {
+    req_id: str
+    pair_nonce: str
+    expires_at: i64
+}
+
+priv struct PendingInviteRow {
+    req_id: str
+    invite_hash: str
+    pair_nonce: str
+    expires_at: i64
+    max_uses: i64
+    scopes_json: str
+    registered: bool
+}
+
+// ============================================================================
+// Bridge Coordination, File Writers & Lifecycle Helpers
+// ============================================================================
+
+priv fn relay_purge_pending_for_leg(
+    mut pending_installs: Map<str, PendingPairInstall>,
+    leg_fd: i32,
+    conn_id: str,
+) {
+    if pending_installs.is_empty() {
+        return
+    }
+    let keys = pending_installs.keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if pending_installs.remove(k) is .Some(pi) {
+            if pi.leg_fd != leg_fd && pi.conn_id != conn_id {
+                pending_installs.insert(k.clone(), move pi)
+            }
+        }
+    }
+}
+
+priv fn relay_close_leg_fds(
+    mut poll: std.sys.Poller,
+    move leg: RelayDataLeg,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+) needs { TlsFfi, std.sys.Poll, std.sys.Net } {
+    relay_purge_pending_for_leg(mut pending_installs, leg.data_fd, leg.conn_id)
+    std.sys.Poll.deregister(mut poll, leg.data_fd) ?? ()
+    relay_close_sock(leg.data_fd, leg.data_tls_handle)
+    if leg.upstream_fd >= 0 {
+        let _ = upstream_to_leg.remove(leg.upstream_fd)
+        std.sys.Poll.deregister(mut poll, leg.upstream_fd) ?? ()
+        host_fd_close(leg.upstream_fd)
+    }
+}
+
+priv fn relay_collect_connected_devices(legs: Map<i32, RelayDataLeg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = legs.keys()
+    for i in 0..keys.len() {
+        if legs.get_view(keys[i]) is .Some(leg) {
+            if leg.authenticated {
+                if leg.device_id is .Some(did) {
+                    if !host_vec_contains_str(out, did) {
+                        out.push(did.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn relay_delete_pending_invite(db: SqliteDb, req_id: str) needs { SqliteFfi, std.sys.Stdio } {
+    match try host_sql_exec_1_text(db, "DELETE FROM relay_pending_invite WHERE req_id = ?1;", req_id) {
+        .Ok(()) => (),
+        .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete pending invite '$req_id' failed: ${err.format()}"),
+    }
+}
+
+priv fn relay_delete_pending_revoke(db: SqliteDb, device_id: str) needs { SqliteFfi, std.sys.Stdio } {
+    match try host_sql_exec_1_text(db, "DELETE FROM relay_pending_revoke WHERE device_id = ?1;", device_id) {
+        .Ok(()) => (),
+        .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete pending revoke '$device_id' failed: ${err.format()}"),
+    }
+}
+
+priv fn relay_sync_db_commands(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut ctrl: Vec<RelayControlSock>,
+    mut nonces: RelayPairNonceStore,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
+    mut nonce_scopes: Map<str, Vec<str>>,
+    max_outbox_bytes: u64,
+    tick_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    if ctrl.len() == 0 || !ctrl[0].authed || ctrl[0].stage != .Open {
+        return
+    }
+    let queued_any = false
+
+    // 1. Sync pending pairing invites queued in `relay_pending_invite`.
+    let inv_rows: Vec<PendingInviteRow> = []
+    if (try db.prepare(
+        "SELECT req_id, invite_hash, pair_nonce, expires_at, max_uses, scopes_json, registered
+         FROM relay_pending_invite;",
+    )) is .Ok(stmt) {
+        defer stmt.finalize_quiet()
+        loop {
+            match try stmt.step() {
+                .Ok(.Row) => {
+                    if (try stmt.column_text(0)) is .Ok(rid) {
+                        if (try stmt.column_text(1)) is .Ok(ihash) {
+                            if (try stmt.column_text(2)) is .Ok(pnonce) {
+                                let exp_at = stmt.column_i64(3)
+                                let max_uses = stmt.column_i64(4)
+                                let scopes_json = match try stmt.column_text(5) { .Ok(v) => v, .Err(_) => "[]" }
+                                let registered = stmt.column_bool(6)
+                                inv_rows.push(PendingInviteRow {
+                                    req_id: rid,
+                                    invite_hash: ihash,
+                                    pair_nonce: pnonce,
+                                    expires_at: exp_at,
+                                    max_uses,
+                                    scopes_json,
+                                    registered,
+                                })
+                            }
+                        }
+                    }
+                    continue
+                },
+                _ => break,
+            }
+        }
+    }
+    for i in 0..inv_rows.len() {
+        let row = inv_rows[i]
+        if row.expires_at <= tick_ms {
+            if !row.pair_nonce.is_empty() {
+                let _ = nonce_scopes.remove(row.pair_nonce)
+            }
+            relay_delete_pending_invite(db, row.req_id)
+            continue
+        }
+        if row.req_id.is_empty() || row.invite_hash.is_empty() || row.pair_nonce.is_empty() {
+            relay_delete_pending_invite(db, row.req_id)
+            continue
+        }
+        if row.registered || pending_db_invites.lookup(row.req_id).is_some() {
+            continue
+        }
+        let scopes = relay_parse_str_array_json(row.scopes_json)
+        if !scopes.is_empty() {
+            nonce_scopes.insert(row.pair_nonce.clone(), scopes)
+        }
+        match try relay_nonce_issue(mut nonces, row.pair_nonce, .Relay, row.expires_at, tick_ms) {
+            .Ok(()) => (),
+            .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: nonce issue failed: ${err.format()}"),
+        }
+        let iw = std.json.Writer.with_capacity(256)
+        iw.begin_object()
+        iw.field_str("type", "invite-create")
+        iw.field_str("reqId", row.req_id)
+        iw.field_str("inviteTokenHash", row.invite_hash)
+        iw.field_i64("expiresAt", row.expires_at)
+        iw.field_i64("maxUses", row.max_uses)
+        iw.end_object()
+        if host_ws_client_queue_text(mut ctrl[0].outbox, iw.finish(), max_outbox_bytes) {
+            pending_db_invites.insert(row.req_id.clone(), PendingDbInvite {
+                req_id: row.req_id.clone(),
+                pair_nonce: row.pair_nonce.clone(),
+                expires_at: row.expires_at,
+            })
+            queued_any = true
+        }
+    }
+
+    // 2. Sync pending device revocations queued in `relay_pending_revoke`.
+    let rev_rows: Vec<(str, str)> = []
+    if (try db.prepare("SELECT device_id, req_id FROM relay_pending_revoke;")) is .Ok(stmt) {
+        defer stmt.finalize_quiet()
+        loop {
+            match try stmt.step() {
+                .Ok(.Row) => {
+                    if (try stmt.column_text(0)) is .Ok(dev_id) {
+                        if (try stmt.column_text(1)) is .Ok(rid) {
+                            rev_rows.push((dev_id, rid))
+                        }
+                    }
+                    continue
+                },
+                _ => break,
+            }
+        }
+    }
+    for i in 0..rev_rows.len() {
+        let (dev_id, req_id) = rev_rows[i]
+        if req_id.is_empty() || dev_id.is_empty() {
+            relay_delete_pending_revoke(db, dev_id)
+            continue
+        }
+        if pending_db_revokes.lookup(req_id).is_some() {
+            continue
+        }
+        let rw = std.json.Writer.with_capacity(160)
+        rw.begin_object()
+        rw.field_str("type", "device-revoke")
+        rw.field_str("reqId", req_id)
+        rw.field_str("deviceId", dev_id)
+        rw.end_object()
+        if host_ws_client_queue_text(mut ctrl[0].outbox, rw.finish(), max_outbox_bytes) {
+            pending_db_revokes.insert(req_id.clone(), dev_id.clone())
+            queued_any = true
+        }
+    }
+
+    if queued_any {
+        if host_relay_sock_should_flush(
+            ctrl[0].stage,
+            ctrl[0].outbox.len(),
+            false,
+            false,
+            ctrl[0].tls_write_want_read,
+        ) {
+            let _ = relay_flush_sock(
+                ctrl[0].fd,
+                ctrl[0].tls_handle,
+                mut ctrl[0].outbox,
+                mut ctrl[0].tls_write_want_read,
+            )
+        }
+        let _ = relay_watch_sock(
+            mut poll,
+            ctrl[0].fd,
+            ctrl[0].stage,
+            ctrl[0].outbox.len(),
+            ctrl[0].tls_hs_want_read,
+            ctrl[0].tls_hs_want_write,
+            ctrl[0].tls_read_want_write,
+            ctrl[0].tls_write_want_read,
+        )
+    }
+}
+
+priv fn relay_drop_control_and_schedule_reconnect(
+    mut poll: std.sys.Poller,
+    move cs: RelayControlSock,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    mut pending_invite: Option<PendingInviteFile>,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
+    mut last_close_code: u16,
+    mut reconnect_attempts: u32,
+    mut next_connect_at_ms: i64,
+    tick_ms: i64,
+    reconnect_base_ms: u64,
+) needs { TlsFfi, std.sys.Poll, std.sys.Net, std.sys.Random } {
+    last_close_code = cs.close_code
+    std.sys.Poll.deregister(mut poll, cs.fd) ?? ()
+    relay_close_sock(cs.fd, cs.tls_handle)
+    // Fail any pending installs waiting on the closed control socket.
+    let pkeys = pending_installs.keys()
+    for pk_i in 0..pkeys.len() {
+        if pending_installs.remove(pkeys[pk_i]) is .Some(pi) {
+            if legs.remove(pi.leg_fd) is .Some(leg) {
+                if leg.conn_id == pi.conn_id {
+                    relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                } else {
+                    legs.insert(leg.data_fd, move leg)
+                }
+            }
+        }
+    }
+    pending_invite = .None
+    pending_db_invites.clear()
+    pending_db_revokes.clear()
+    if cs.connected_since_ms > 0 && (tick_ms - cs.connected_since_ms) >= 60_000 {
+        reconnect_attempts = 0u32
+    }
+    reconnect_attempts += 1u32
+    let jit = relay_jitter_or_half()
+    let delay = host_relay_backoff_ms(reconnect_attempts, last_close_code, jit, reconnect_base_ms)
+    next_connect_at_ms = tick_ms + delay.to_i64()
+}
+
+priv fn relay_write_ready_file(
+    path: str,
+    identity: HostRelayIdentity,
+    relay_origin: str,
+    relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+) needs { std.sys.Fs } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ready", true)
+    w.field_str("status", "connected")
+    w.field_str("engine", "blood")
+    w.field_u64("pid", std.os.current_pid().to_u64())
+    w.field_str("relayUrl", relay_origin)
+    w.field_str("relayHostId", identity.relay_host_id)
+    w.field_str("hostX25519PubB64", identity.x25519_pub_b64)
+    w.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+    w.field_i64("relayEpoch", relay_epoch)
+    w.field_i64("generation", generation)
+    w.field_u64("reconnectCount", reconnect_count)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    bytes.push_byte('\n')
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        err => fail io_err("relay.write_ready", err),
+    }
+}
+
+priv fn relay_write_pair_offer_file(
+    path: str,
+    uri: str,
+    identity: HostRelayIdentity,
+    pair_nonce: str,
+    invite_token: str,
+    expires_at: i64,
+    relay_url: str,
+    relay_epoch: i64,
+) needs { std.sys.Fs } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("uri", uri)
+    w.field_str("relayHostId", identity.relay_host_id)
+    w.field_str("hostX25519PubB64", identity.x25519_pub_b64)
+    w.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+    w.field_str("pairNonce", pair_nonce)
+    w.field_str("inviteToken", invite_token)
+    w.field_i64("expiresAt", expires_at)
+    w.field_str("relayUrl", relay_url)
+    w.field_i64("relayEpoch", relay_epoch)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    bytes.push_byte('\n')
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp_path = std.path.OsPath.from_str("$path.tmp-$pid-$nonce")
+    try {
+        let fd = std.sys.Fs.open_mode_os(tmp_path, .CreateNew, 384)?
+        {
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+        }
+        std.sys.Fs.rename_os(tmp_path, std.path.OsPath.from_str(path))?
+    } catch {
+        err => {
+            std.sys.Fs.remove_os(tmp_path) ?? ()
+            fail io_err("relay.write_pair_offer", err)
+        },
+    }
+}
+
+priv fn relay_start_upstream_for_leg(
+    mut poll: std.sys.Poller,
+    mut leg: RelayDataLeg,
+    mut upstream_to_leg: Map<i32, i32>,
+    host_addr: std.sys.SocketAddr,
+    host_ws_path: str,
+    host_header: str,
+    host_auth_token: Option<str>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let extra: Vec<(str, str)> = []
+    if host_auth_token is .Some(tok) {
+        if !tok.is_empty() {
+            extra.push(("Authorization", "Bearer $tok"))
+        }
+    }
+    let dialed = match try relay_dial_ws_nonblocking(host_addr, host_ws_path, host_header, extra) {
+        .Ok(res) => res,
+        .Err(_) => return false,
+    }
+    let (ufd, ustage, uaccept, uout) = move dialed
+    leg.upstream_fd = ufd
+    leg.upstream_stage = ustage
+    leg.upstream_expected_accept = uaccept
+    leg.upstream_outbox = move uout
+    if ustage == .WsHandshaking {
+        if !relay_flush_outbox(ufd, mut leg.upstream_outbox) {
+            host_fd_close(ufd)
+            leg.upstream_fd = -1
+            return false
+        }
+    }
+    let want_w = leg.upstream_stage == .TcpConnecting || leg.upstream_outbox.len() > 0
+    let want_r = leg.upstream_stage != .TcpConnecting
+    if !relay_watch_fd(mut poll, ufd, want_w, want_r) {
+        host_fd_close(ufd)
+        leg.upstream_fd = -1
+        return false
+    }
+    upstream_to_leg.insert(ufd, leg.data_fd)
+    true
+}
+
+priv fn relay_send_e2ee_text(
+    mut leg: RelayDataLeg,
+    payload_type: u8,
+    text: str,
+    max_outbox: u64,
+) -> bool needs { std.sys.Random } {
+    let tb = host_str_bytes(text)
+    let sealed = match try leg.e2ee.encrypt(payload_type, tb.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    host_ws_client_queue_binary(mut leg.data_outbox, sealed.view_of(), max_outbox)
+}
+
+priv fn relay_fail_leg(
+    mut leg: RelayDataLeg,
+    code: u16,
+    reason: str,
+) needs { std.sys.Random } {
+    host_ws_client_encode_close(mut leg.data_outbox, code, reason)
+    leg.data_stage = .Closing
+}
+
+// ============================================================================
+// Extracted Event-Loop Helpers (Upstream Events, Liveness, Leg Sweep, Shutdown)
+// ============================================================================
+
+priv fn relay_handle_upstream_event(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    ev: std.sys.PollEvent,
+    fd: i32,
+    ctrl: Vec<RelayControlSock>,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
+    relay_origin: str,
+    identity: HostRelayIdentity,
+    relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+    last_close_code: u16,
+    config: HostRelayBridgeConfig,
+    tick_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    let .Some(leg_fd) = upstream_to_leg.lookup(fd) else { return }
+    let .Some(leg) = legs.remove(leg_fd) else { return }
+    let keep = !ev.error || ev.readable
+    if keep && leg.upstream_stage == .TcpConnecting {
+        if ev.writable {
+            if relay_finish_tcp_connect(leg.upstream_fd) {
+                leg.upstream_stage = .WsHandshaking
+                keep = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
+            } else {
+                keep = false
+            }
+        } else if ev.error || ev.hangup {
+            keep = false
+        }
+    }
+    if keep && leg.upstream_stage != .TcpConnecting && (ev.readable || ev.hangup) {
+        loop {
+            match host_fd_read(leg.upstream_fd, mut leg.upstream_inbox) {
+                .Done { .. } => {
+                    if leg.upstream_stage == .WsHandshaking {
+                        match host_ws_client_check_response(leg.upstream_inbox, leg.upstream_expected_accept) {
+                            .Incomplete => continue,
+                            .Failed { .. } => {
+                                keep = false
+                                break
+                            },
+                            .Ready { consumed } => {
+                                leg.upstream_inbox.consume(consumed)
+                                leg.upstream_stage = .Open
+                                for ef_i in 0..leg.early_wire_frames.len() {
+                                    if !host_ws_client_queue_text(
+                                        mut leg.upstream_outbox,
+                                        leg.early_wire_frames[ef_i],
+                                        config.max_outbox_bytes,
+                                    ) {
+                                        keep = false
+                                        break
+                                    }
+                                }
+                                leg.early_wire_frames.clear()
+                            },
+                        }
+                    }
+                    if keep && leg.upstream_stage == .Open {
+                        loop {
+                            match host_ws_client_decode_frame(leg.upstream_inbox, config.max_frame_bytes) {
+                                .Incomplete => break,
+                                .Error { .. } => {
+                                    keep = false
+                                    break
+                                },
+                                .Frame { fin, opcode, payload, consumed } => {
+                                    leg.upstream_inbox.consume(consumed)
+                                    match leg.upstream_frag.feed(fin, opcode, move payload, config.max_frame_bytes) {
+                                        .NeedMore => continue,
+                                        .Ping { payload: p } => {
+                                            if !host_ws_client_queue_pong(mut leg.upstream_outbox, p.view_of(), config.max_outbox_bytes) {
+                                                keep = false
+                                                break
+                                            }
+                                            continue
+                                        },
+                                        .Pong => continue,
+                                        .Close { code, reason } => {
+                                            relay_fail_leg(mut leg, code, reason)
+                                            break
+                                        },
+                                        .Error { .. } => {
+                                            keep = false
+                                            break
+                                        },
+                                        .Binary { .. } => continue,
+                                        .Text { text } => {
+                                            if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, text, config.max_outbox_bytes) {
+                                                keep = false
+                                                break
+                                            }
+                                            continue
+                                        },
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    if !keep || leg.data_stage == .Closing {
+                        break
+                    }
+                    continue
+                },
+                .WouldBlock => break,
+                .Eof | .Err { .. } => {
+                    keep = false
+                    break
+                },
+            }
+        }
+    }
+    if keep && leg.upstream_stage != .TcpConnecting && leg.upstream_outbox.len() > 0 {
+        keep = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
+    }
+    if keep && host_relay_sock_should_flush(
+        leg.data_stage,
+        leg.data_outbox.len(),
+        false,
+        false,
+        leg.data_tls_write_want_read,
+    ) {
+        keep = relay_flush_sock(
+            leg.data_fd,
+            leg.data_tls_handle,
+            mut leg.data_outbox,
+            mut leg.data_tls_write_want_read,
+        )
+    }
+    if keep && leg.data_stage == .Closing && leg.data_outbox.len() == 0 {
+        keep = false
+    }
+    if keep {
+        let uw = leg.upstream_stage == .TcpConnecting || leg.upstream_outbox.len() > 0
+        let ur = leg.upstream_stage != .TcpConnecting
+        keep = relay_watch_fd(mut poll, leg.upstream_fd, uw, ur)
+            && relay_watch_sock(
+                mut poll,
+                leg.data_fd,
+                leg.data_stage,
+                leg.data_outbox.len(),
+                leg.data_tls_hs_want_read,
+                leg.data_tls_hs_want_write,
+                leg.data_tls_read_want_write,
+                leg.data_tls_write_want_read,
+            )
+    }
+    if keep {
+        legs.insert(leg.data_fd, move leg)
+    } else {
+        let was_authed = leg.authenticated
+        relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+        if was_authed {
+            let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+            let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+            relay_persist_live_state(
+                db,
+                ctrl_authed_now,
+                relay_origin,
+                relay_epoch,
+                identity.relay_host_id,
+                relay_collect_connected_devices(legs),
+                tick_ms,
+            )
+            relay_publish_snapshot(
+                snapshot_slot,
+                ctrl_authed_now,
+                relay_origin,
+                identity,
+                relay_epoch,
+                generation,
+                reconnect_count,
+                legs.len(),
+                relay_count_active_devices(db, tick_ms),
+                ctrl_since_now,
+                last_close_code,
+                tick_ms,
+            )
+        }
+    }
+}
+
+priv fn relay_handle_control_liveness(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut ctrl: Vec<RelayControlSock>,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    mut pending_invite: Option<PendingInviteFile>,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
+    mut last_close_code: u16,
+    mut reconnect_attempts: u32,
+    mut next_connect_at_ms: i64,
+    relay_origin: str,
+    identity: HostRelayIdentity,
+    relay_epoch: i64,
+    config: HostRelayBridgeConfig,
+    ping_interval_ms: u64,
+    silent_timeout_ms: u64,
+    tick_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    if ctrl.len() == 0 {
+        return
+    }
+    let action = host_relay_control_liveness_action(
+        ctrl[0].authed,
+        ctrl[0].stage == .Open,
+        ctrl[0].started_at_ms,
+        ctrl[0].last_heard_ms,
+        ctrl[0].last_ping_ms,
+        tick_ms,
+        config.handshake_timeout_ms,
+        ping_interval_ms,
+        silent_timeout_ms,
+    )
+    match action {
+        .KeepWaiting => (),
+        .SendPing => {
+            ctrl[0].last_ping_ms = tick_ms
+            let pw = std.json.Writer.with_capacity(64)
+            pw.begin_object()
+            pw.field_str("type", "ping")
+            pw.field_i64("ts", tick_ms)
+            pw.end_object()
+            if host_ws_client_queue_text(mut ctrl[0].outbox, pw.finish(), config.max_outbox_bytes) {
+                if host_relay_sock_should_flush(
+                    ctrl[0].stage,
+                    ctrl[0].outbox.len(),
+                    false,
+                    false,
+                    ctrl[0].tls_write_want_read,
+                ) {
+                    let _ = relay_flush_sock(
+                        ctrl[0].fd,
+                        ctrl[0].tls_handle,
+                        mut ctrl[0].outbox,
+                        mut ctrl[0].tls_write_want_read,
+                    )
+                }
+                let _ = relay_watch_sock(
+                    mut poll,
+                    ctrl[0].fd,
+                    ctrl[0].stage,
+                    ctrl[0].outbox.len(),
+                    ctrl[0].tls_hs_want_read,
+                    ctrl[0].tls_hs_want_write,
+                    ctrl[0].tls_read_want_write,
+                    ctrl[0].tls_write_want_read,
+                )
+            }
+        },
+        .DropHandshakeTimeout | .DropSilentTimeout => {
+            let cs_opt: Option<RelayControlSock> = try {
+                .Some(ctrl.swap_remove(0)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            if cs_opt is .Some(cs_val) {
+                let cs = move cs_val
+                cs.close_code = RELAY_CLOSE_PEER_GONE.to_u16()
+                if cs.stage == .Open {
+                    let reason = if action == .DropSilentTimeout { "relay_silent" } else { "handshake_timeout" }
+                    host_ws_client_encode_close(mut cs.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), reason)
+                    let _ = relay_flush_sock(
+                        cs.fd,
+                        cs.tls_handle,
+                        mut cs.outbox,
+                        mut cs.tls_write_want_read,
+                    )
+                }
+                relay_drop_control_and_schedule_reconnect(
+                    mut poll,
+                    move cs,
+                    mut legs,
+                    mut upstream_to_leg,
+                    mut pending_installs,
+                    mut pending_invite,
+                    mut pending_db_invites,
+                    mut pending_db_revokes,
+                    mut last_close_code,
+                    mut reconnect_attempts,
+                    mut next_connect_at_ms,
+                    tick_ms,
+                    config.reconnect_base_ms,
+                )
+                relay_persist_live_state(
+                    db,
+                    false,
+                    relay_origin,
+                    relay_epoch,
+                    identity.relay_host_id,
+                    [],
+                    tick_ms,
+                )
+            }
+        },
+    }
+}
+
+priv fn relay_sweep_legs(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    ctrl: Vec<RelayControlSock>,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
+    relay_origin: str,
+    identity: HostRelayIdentity,
+    relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+    last_close_code: u16,
+    tick_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    let leg_fds = legs.keys()
+    let evicted_any = false
+    for li in 0..leg_fds.len() {
+        let lfd = leg_fds[li]
+        if legs.remove(lfd) is .Some(leg) {
+            let age = if tick_ms > leg.opened_at_ms { (tick_ms - leg.opened_at_ms).to_u64() } else { 0u64 }
+            let revoked_live = if leg.authenticated {
+                match leg.device_id {
+                    .Some(did) => !device_store_is_active(db, did, tick_ms),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            if revoked_live {
+                relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                let _ = relay_flush_sock(
+                    leg.data_fd,
+                    leg.data_tls_handle,
+                    mut leg.data_outbox,
+                    mut leg.data_tls_write_want_read,
+                )
+                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                evicted_any = true
+            } else if !leg.authenticated && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
+                relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "e2ee_auth_timeout")
+                let _ = relay_flush_sock(
+                    leg.data_fd,
+                    leg.data_tls_handle,
+                    mut leg.data_outbox,
+                    mut leg.data_tls_write_want_read,
+                )
+                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+            } else {
+                legs.insert(lfd, move leg)
+            }
+        }
+    }
+    if evicted_any {
+        let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+        let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+        relay_persist_live_state(
+            db,
+            ctrl_authed_now,
+            relay_origin,
+            relay_epoch,
+            identity.relay_host_id,
+            relay_collect_connected_devices(legs),
+            tick_ms,
+        )
+        relay_publish_snapshot(
+            snapshot_slot,
+            ctrl_authed_now,
+            relay_origin,
+            identity,
+            relay_epoch,
+            generation,
+            reconnect_count,
+            legs.len(),
+            relay_count_active_devices(db, tick_ms),
+            ctrl_since_now,
+            last_close_code,
+            tick_ms,
+        )
+    }
+}
+
+priv fn relay_open_data_leg(
+    mut poll: std.sys.Poller,
+    mut legs: Map<i32, RelayDataLeg>,
+    doc: std.json.Cursor,
+    identity: HostRelayIdentity,
+    relay_parsed: HostRelayUrl,
+    relay_addr: std.sys.SocketAddr,
+    generation: i64,
+    max_conns: u64,
+    tick_ms: i64,
+) needs { TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if legs.len() >= max_conns {
+        return
+    }
+    let conn_id = acp_json_opt_str(doc, "connId") ?? ""
+    let conn_ticket = acp_json_opt_str(doc, "connTicket") ?? ""
+    let opt_dev = acp_json_opt_str(doc, "deviceId")
+    if conn_id.is_empty() || conn_ticket.is_empty() || relay_has_ws_path_bad_char(conn_id) || relay_has_crlf_or_nul(conn_ticket) {
+        return
+    }
+    // M-030: Reject duplicate `connId` in `conn-open` (matching `apps/host/src/relay/data-legs.ts`).
+    let existing_fds = legs.keys()
+    for ei in 0..existing_fds.len() {
+        if legs.get_view(existing_fds[ei]) is .Some(existing) {
+            if existing.conn_id == conn_id {
+                return
+            }
+        }
+    }
+    let .Some(hc) = acp_json_opt_field(doc, "e2eeHello") else { return }
+    let .Some(hello) = host_relay_parse_e2ee_hello_cursor(hc) else { return }
+    let .Ok((e2ee_sess, e2ee_ready)) = try host_relay_e2ee_prepare(identity, hello) else { return }
+    let ready_json = host_relay_encode_e2ee_ready_json(e2ee_ready)
+    let rjb = host_str_bytes(ready_json)
+    let ready_b64 = host_relay_b64url_encode(rjb.view_of())
+    let dpath = "${relay_parsed.path_prefix}/v1/host/data/$conn_id"
+    let dhdrs: Vec<(str, str)> = [
+        ("X-Yuki-Conn-Ticket", conn_ticket),
+        ("X-Yuki-Generation", "$generation"),
+        ("X-Yuki-E2ee-Ready", ready_b64),
+    ]
+    let .Ok((dfd, dstage, daccept, dout)) = try relay_dial_ws_nonblocking(relay_addr, dpath, relay_parsed.host_header, dhdrs) else { return }
+    let leg = RelayDataLeg {
+        conn_id: conn_id.clone(),
+        data_fd: dfd,
+        data_tls_handle: 0u64,
+        data_tls_hs_want_read: false,
+        data_tls_hs_want_write: false,
+        data_tls_read_want_write: false,
+        data_tls_write_want_read: false,
+        data_stage: dstage,
+        data_expected_accept: daccept,
+        data_inbox: std.bytes.Bytes.with_capacity(4096),
+        data_outbox: move dout,
+        data_frag: RelayWsFragmenter.new(),
+        e2ee: move e2ee_sess,
+        authenticated: false,
+        auth_in_flight: false,
+        device_id: opt_dev,
+        opened_at_ms: tick_ms,
+        upstream_fd: -1,
+        upstream_stage: .TcpConnecting,
+        upstream_expected_accept: "",
+        upstream_inbox: std.bytes.Bytes.with_capacity(4096),
+        upstream_outbox: std.bytes.Bytes.with_capacity(4096),
+        upstream_frag: RelayWsFragmenter.new(),
+        early_wire_frames: [],
+    }
+    let dfl_ok = if leg.data_stage == .WsHandshaking {
+        if relay_parsed.use_tls {
+            relay_begin_or_step_tls(
+                leg.data_fd,
+                relay_parsed.host,
+                mut leg.data_tls_handle,
+                mut leg.data_stage,
+                mut leg.data_tls_hs_want_read,
+                mut leg.data_tls_hs_want_write,
+                mut leg.data_tls_read_want_write,
+                mut leg.data_tls_write_want_read,
+                mut leg.data_outbox,
+            )
+        } else {
+            relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+        }
+    } else {
+        true
+    }
+    if dfl_ok && relay_watch_sock(
+        mut poll,
+        leg.data_fd,
+        leg.data_stage,
+        leg.data_outbox.len(),
+        leg.data_tls_hs_want_read,
+        leg.data_tls_hs_want_write,
+        leg.data_tls_read_want_write,
+        leg.data_tls_write_want_read,
+    ) {
+        legs.insert(leg.data_fd, move leg)
+    } else {
+        relay_close_sock(leg.data_fd, leg.data_tls_handle)
+    }
+}
+
+/// Closes all active non-direct relay data legs with WS `close_code` & `reason`.
+priv fn relay_close_all_legs(
+    mut poll: std.sys.Poller,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    close_code: u16,
+    reason: str,
+) needs { TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let lf = legs.keys()
+    for i in 0..lf.len() {
+        if legs.remove(lf[i]) is .Some(leg) {
+            if leg.data_stage == .Open {
+                host_ws_client_encode_close(mut leg.data_outbox, close_code, reason)
+                let _ = relay_flush_sock(
+                    leg.data_fd,
+                    leg.data_tls_handle,
+                    mut leg.data_outbox,
+                    mut leg.data_tls_write_want_read,
+                )
+            }
+            if leg.upstream_fd >= 0 && leg.upstream_stage == .Open {
+                host_ws_client_encode_close(mut leg.upstream_outbox, HOST_WS_CLOSE_GOING_AWAY, reason)
+                let _ = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
+            }
+            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+        }
+    }
+}
+
+priv fn relay_shutdown_bridge(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut ctrl: Vec<RelayControlSock>,
+    mut legs: Map<i32, RelayDataLeg>,
+    mut upstream_to_leg: Map<i32, i32>,
+    mut pending_installs: Map<str, PendingPairInstall>,
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
+    relay_origin: str,
+    identity: HostRelayIdentity,
+    relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+    last_close_code: u16,
+    stop_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    if ctrl.len() > 0 {
+        if ctrl[0].stage == .Open {
+            host_ws_client_encode_close(mut ctrl[0].outbox, HOST_WS_CLOSE_GOING_AWAY, "host_stopping")
+            let _ = relay_flush_sock(
+                ctrl[0].fd,
+                ctrl[0].tls_handle,
+                mut ctrl[0].outbox,
+                mut ctrl[0].tls_write_want_read,
+            )
+        }
+        std.sys.Poll.deregister(mut poll, ctrl[0].fd) ?? ()
+        relay_close_sock(ctrl[0].fd, ctrl[0].tls_handle)
+    }
+    // M-030: Close all data legs with WS `4408` `"host_stopping"` on shutdown.
+    relay_close_all_legs(
+        mut poll,
+        mut legs,
+        mut upstream_to_leg,
+        mut pending_installs,
+        RELAY_CLOSE_PEER_GONE.to_u16(),
+        "host_stopping",
+    )
+    relay_persist_live_state(
+        db,
+        false,
+        relay_origin,
+        relay_epoch,
+        identity.relay_host_id,
+        [],
+        stop_ms,
+    )
+    relay_publish_snapshot(
+        snapshot_slot,
+        false,
+        relay_origin,
+        identity,
+        relay_epoch,
+        generation,
+        reconnect_count,
+        0u64,
+        relay_count_active_devices(db, stop_ms),
+        0,
+        last_close_code,
+        stop_ms,
+    )
+}

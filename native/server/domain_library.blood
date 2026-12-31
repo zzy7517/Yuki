@@ -1,0 +1,1157 @@
+namespace yuki_server
+
+// ============================================================================
+// D08 Library — MCP & Skills (`domain_library.blood`)
+//
+// Canonical `@yuki/client-contracts` implementation for ALL 17 P0 Library ops:
+//   - `mcp.*` (6/10 P0): add, update, remove, check, tools, reconnect
+//   - `skills.*` (11/18 P0): add, remove, read, save, create, files, readFile,
+//     setAgents, addToProject, removeFromProject, resolve
+// and BOTH state target families:
+//   - `mcp` -> `list` (`McpServerView[]`), `unread` (`McpUnreadFile[]`)
+//   - `skills` -> `list` (`SkillView[]`), `roots` (`SkillRootsView`),
+//     `projects` (`Record<string, ProjectSkillView[]>`)
+//
+// Backed by `yuki.sqlite` tables `mcp_server` (0025/0034), `mcp_applied` (0062),
+// `skill` / `skill_kept` / `project_skill` (0026), `skill_applied` (0062),
+// reusing `library_engine.blood` frontmatter parsing, PM 086 intermediate symlink
+// containment (`lib_skill_preview_file`), and PM 165 exclusive staging.
+// ============================================================================
+
+priv const LIB_DOM_NATIVE_PREFIX: str = "native:"
+priv const LIB_DOM_MCP_ABOUT_MAX: u64 = 200
+priv const LIB_DOM_SKILL_MAX_FILES: u64 = 500
+priv const LIB_DOM_SKILL_MAX_TEXT_BYTES: u64 = 256 * 1024
+
+// ============================================================================
+// Shared JSON / String Utilities
+// ============================================================================
+
+priv fn lib_dom_parse_json_str_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() || raw == "[]" { return out }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = doc_opt else { return out }
+    if acp_json_kind_or_null(arr) != .Array { return out }
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_as_str_opt(el) is .Some(s) {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+priv fn lib_dom_parse_json_str_map(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if raw.is_empty() || raw == "{}" { return out }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(obj) = doc_opt else { return out }
+    if acp_json_kind_or_null(obj) != .Object { return out }
+    loop {
+        let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let k = match try f.key_str() { .Ok(ks) => ks, .Err(_) => continue }
+        if acp_json_as_str_opt(f.value) is .Some(v) {
+            out.push((k, v))
+        }
+        continue
+    }
+    out
+}
+
+priv fn lib_dom_encode_str_map(pairs: Vec<(str, str)>) -> str {
+    let w = std.json.Writer.with_capacity(16 + pairs.len() * 48)
+    w.begin_object()
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        w.field_str(k, v)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn lib_dom_dedup_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let cur = items[i]
+        let seen = for j in 0..out.len() { if out[j] == cur { break true } } else { false }
+        if !seen { out.push(cur.clone()) }
+    }
+    out
+}
+
+priv fn lib_dom_map_lookup(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+// ============================================================================
+// PART A: MCP Catalog (`mcp.*` — 6 P0 Ops + `mcp` State Target)
+// ============================================================================
+
+priv struct LibDomMcpRow {
+    id: str
+    name: str
+    enabled: bool
+    direct: bool
+    transport: str
+    command: Option<str>
+    args: Vec<str>
+    env: Vec<(str, str)>
+    url: Option<str>
+    headers: Vec<(str, str)>
+    agents: Vec<str>
+    disabled_tools: Vec<str>
+    auth_required: bool
+    has_auth: bool
+    about: Option<str>
+    created_at: i64
+    updated_at: i64
+}
+
+priv fn lib_dom_mcp_valid_name(name: str) -> Result<(), str> {
+    let n = name.len()
+    if n == 0 || n > 64 {
+        return .Err("a server's name starts with a letter or a digit, and then only those, _ or -")
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'A' && first <= 'Z')
+        || (first >= 'a' && first <= 'z')
+        || (first >= '0' && first <= '9')
+    if !first_ok {
+        return .Err("a server's name starts with a letter or a digit, and then only those, _ or -")
+    }
+    for i in 1..n {
+        let c = name.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return .Err("a server's name starts with a letter or a digit, and then only those, _ or -")
+        }
+    }
+    if name == "yuki"
+        || name == "yuki-mcp"
+        || name == "__proto__"
+        || name == "__defineGetter__"
+        || name == "__defineSetter__"
+        || name == "__lookupGetter__"
+        || name == "__lookupSetter__"
+    {
+        return .Err("$name is reserved")
+    }
+    .Ok(())
+}
+
+priv fn lib_dom_mcp_valid_url(url: str) -> Result<(), str> {
+    let t = url.trim()
+    if !(t.starts_with("http://") || t.starts_with("https://")) {
+        return .Err("the URL must be http or https")
+    }
+    let host_start: u64 = if t.starts_with("https://") { 8u64 } else { 7u64 }
+    if t.len() <= host_start {
+        return .Err("the URL is not one")
+    }
+    for i in host_start..t.len() {
+        let c = t.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return .Err("the URL is not one")
+        }
+    }
+    .Ok(())
+}
+
+priv fn lib_dom_mcp_clean_about(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_sp = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+            if !prev_sp {
+                out.push_byte(' ')
+                prev_sp = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_sp = false
+        }
+    }
+    let line = out.into_str_lossy().trim().clone()
+    if line.is_empty() { return .None }
+    if line.len() <= LIB_DOM_MCP_ABOUT_MAX {
+        return .Some(line)
+    }
+    let cut = LIB_DOM_MCP_ABOUT_MAX
+    // Trim incomplete UTF-8 at cut boundary
+    while cut > 0 && (line.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    .Some(line[0..cut].trim().clone())
+}
+
+priv fn lib_dom_mcp_merge_secret_map(
+    saved: Vec<(str, str)>,
+    doc: std.json.Cursor,
+    key: str,
+    creating: bool,
+) -> Result<Vec<(str, str)>, str> {
+    let .Some(field) = acp_json_opt_field(doc, key) else {
+        return .Ok(if creating { [] } else { saved })
+    }
+    if acp_json_kind_or_null(field) != .Object {
+        return .Err("$key must be an object of strings")
+    }
+    let obj = field
+    let out: Vec<(str, str)> = []
+    loop {
+        let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Err("$key must be an object of strings") }
+        let .Some(f) = f_opt else { break }
+        let k = match try f.key_str() { .Ok(ks) => ks, .Err(_) => return .Err("$key must be an object of strings") }
+        let vkind = acp_json_kind_or_null(f.value)
+        if vkind == .Str {
+            match try f.value.as_str() {
+                .Ok(s) => out.push((k, s)),
+                .Err(_) => return .Err("$key $k must be a string"),
+            }
+        } else if vkind == .Null {
+            if creating {
+                return .Err("$key $k must be a string when a server is added")
+            }
+            if lib_dom_map_lookup(saved, k) is .Some(prev) {
+                out.push((k, prev))
+            }
+        } else {
+            return .Err("$key $k must be a string")
+        }
+        continue
+    }
+    .Ok(out)
+}
+
+priv fn lib_dom_mcp_row_from_stmt(stmt: SqliteStmt) -> LibDomMcpRow needs { SqliteFfi } fails { ServerError } {
+    let auth_opt = stmt.column_text_opt(13)?
+    let has_auth = match auth_opt {
+        .Some(a) if !a.is_empty() => true,
+        _ => false,
+    }
+    LibDomMcpRow {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        enabled: stmt.column_i64(2) != 0,
+        direct: stmt.column_i64(3) != 0,
+        transport: stmt.column_text(4)?,
+        command: stmt.column_text_opt(5)?,
+        args: lib_dom_parse_json_str_array(stmt.column_text(6)?),
+        env: lib_dom_parse_json_str_map(stmt.column_text(7)?),
+        url: stmt.column_text_opt(8)?,
+        headers: lib_dom_parse_json_str_map(stmt.column_text(9)?),
+        agents: lib_dom_parse_json_str_array(stmt.column_text(10)?),
+        disabled_tools: lib_dom_parse_json_str_array(stmt.column_text(11)?),
+        auth_required: stmt.column_i64(12) != 0,
+        has_auth,
+        about: stmt.column_text_opt(14)?,
+        created_at: stmt.column_i64(15),
+        updated_at: stmt.column_i64(16),
+    }
+}
+
+priv fn lib_dom_mcp_list_rows(db: SqliteDb) -> Vec<LibDomMcpRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, enabled, direct, transport, command, args, env, url, headers,
+                agents, disabled_tools, auth_required, auth, about, created_at, updated_at
+         FROM mcp_server
+         ORDER BY created_at ASC, name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<LibDomMcpRow> = []
+    while stmt.step()? is .Row {
+        out.push(lib_dom_mcp_row_from_stmt(stmt)?)
+    }
+    out
+}
+
+priv fn lib_dom_mcp_get_row(db: SqliteDb, id: str) -> Option<LibDomMcpRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, name, enabled, direct, transport, command, args, env, url, headers,
+                agents, disabled_tools, auth_required, auth, about, created_at, updated_at
+         FROM mcp_server
+         WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Row => .Some(lib_dom_mcp_row_from_stmt(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv struct LibDomMcpAppliedRow {
+    runtime: str
+    server_name: str
+    server_id: str
+    file_path: str
+    updated_at: i64
+}
+
+priv struct LibDomFileUndo {
+    file_path: str
+    existed: bool
+    content: std.bytes.Bytes
+}
+
+priv fn lib_dom_mcp_native_targets(db: SqliteDb) -> Vec<LibMcpRuntimeTarget> needs { SqliteFfi, std.sys.Env } {
+    lib_dom_all_mcp_targets(lib_dom_effective_home(db))
+}
+
+priv fn lib_dom_mcp_find_native_target(
+    targets: Vec<LibMcpRuntimeTarget>,
+    runtime: str,
+) -> Option<LibMcpRuntimeTarget> {
+    for t in targets {
+        if t.runtime == runtime && t.writable {
+            return .Some(LibMcpRuntimeTarget {
+                runtime: t.runtime.clone(),
+                file_path: t.file_path.clone(),
+                format: t.format.clone(),
+                writable: t.writable,
+            })
+        }
+    }
+    .None
+}
+
+priv fn lib_dom_mcp_list_applied_for_server(
+    db: SqliteDb,
+    server_id: str,
+) -> Vec<LibDomMcpAppliedRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT runtime, server_name, server_id, file_path, updated_at
+         FROM mcp_applied WHERE server_id = ?1 ORDER BY runtime ASC, server_name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, server_id)?
+    let out: Vec<LibDomMcpAppliedRow> = []
+    while stmt.step()? is .Row {
+        out.push(LibDomMcpAppliedRow {
+            runtime: stmt.column_text(0)?,
+            server_name: stmt.column_text(1)?,
+            server_id: stmt.column_text(2)?,
+            file_path: stmt.column_text(3)?,
+            updated_at: stmt.column_i64(4),
+        })
+    }
+    out
+}
+
+priv fn lib_dom_mcp_snapshot_file(
+    file_path: str,
+    mut undos: Vec<LibDomFileUndo>,
+) needs { std.sys.Fs } fails { ServerError } {
+    for u in undos {
+        if u.file_path == file_path { return }
+    }
+    lib_mcp_reject_symlink_path(file_path)?
+    let read_res = try std.sys.Fs.read(file_path)
+    match read_res {
+        .Ok(bytes) => {
+            let copy = std.bytes.Bytes.with_capacity(bytes.len())
+            copy.push_bytes(bytes.slice(0, bytes.len()))
+            undos.push(LibDomFileUndo { file_path: file_path.clone(), existed: true, content: copy })
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            undos.push(LibDomFileUndo { file_path: file_path.clone(), existed: false, content: std.bytes.Bytes.new() })
+        },
+        .Err(err) => fail io_err("lib_dom_mcp.snapshot", err),
+    }
+}
+
+priv fn lib_dom_mcp_restore_undos(undos: Vec<LibDomFileUndo>) needs { std.sys.Fs } {
+    let i = undos.len()
+    while i > 0 {
+        i -= 1
+        let u = undos[i]
+        // Re-check symlink safety before touching the filesystem on rollback so a symlink swap
+        // race during failure recovery cannot overwrite or unlink an arbitrary target.
+        if (try lib_mcp_reject_symlink_path(u.file_path)) is .Err(_) {
+            continue
+        }
+        if u.existed {
+            match try std.sys.Fs.write_atomic(u.file_path, u.content.view_of()) {
+                .Ok(_) | .Err(_) => (),
+            }
+        } else {
+            match try std.sys.Fs.remove(u.file_path) {
+                .Ok(_) | .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn lib_dom_mcp_pairs_to_kvs(pairs: Vec<(str, str)>) -> Vec<LibMcpKv> {
+    let out: Vec<LibMcpKv> = []
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        out.push(LibMcpKv { key: k.clone(), value: v.clone() })
+    }
+    out
+}
+
+priv fn lib_dom_mcp_build_def(
+    transport: str,
+    command: Option<str>,
+    args: Vec<str>,
+    env: Vec<(str, str)>,
+    url: Option<str>,
+    headers: Vec<(str, str)>,
+) -> LibMcpDef {
+    let tr = if transport == "http" {
+        LibMcpTransport.Http
+    } else if transport == "sse" {
+        LibMcpTransport.Sse
+    } else {
+        LibMcpTransport.Stdio
+    }
+    let a_copy: Vec<str> = []
+    for a in args { a_copy.push(a.clone()) }
+    LibMcpDef {
+        transport: tr,
+        command: match command { .Some(c) => .Some(c.clone()), .None => .None },
+        args: a_copy,
+        url: match url { .Some(u) => .Some(u.clone()), .None => .None },
+        env: lib_dom_mcp_pairs_to_kvs(env),
+        headers: lib_dom_mcp_pairs_to_kvs(headers),
+    }
+}
+
+priv fn lib_dom_mcp_synced_runtimes(db: SqliteDb, server_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT runtime FROM mcp_applied WHERE server_id = ?1 ORDER BY runtime ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, server_id)?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row {
+        out.push(stmt.column_text(0)?)
+    }
+    out
+}
+
+priv fn lib_dom_mcp_check_command_exists(cmd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if cmd.is_empty() { return false }
+    let has_slash = for i in 0..cmd.len() { if cmd.byte(i) == '/' { break true } } else { false }
+    if has_slash {
+        return match try std.sys.Fs.lstat(cmd) {
+            .Ok(st) => st.kind is .File || st.kind is .Symlink,
+            .Err(_) => false,
+        }
+    }
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return false }
+    let start: u64 = 0
+    for i in 0..(path_env.len() + 1) {
+        if i == path_env.len() || path_env.byte(i) == ':' {
+            if i > start {
+                let dir = path_env[start..i].clone()
+                let cand = std.path.join(dir, cmd)
+                if (try std.sys.Fs.lstat(cand)) is .Ok(st) {
+                    if st.kind is .File || st.kind is .Symlink {
+                        return true
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// Evaluates real `McpHealth` + discovered `LibMcpRemoteTool[]` for a catalog server.
+/// Executes real MCP `initialize` + `tools/list` probing for stdio, Streamable HTTP, and Legacy SSE
+/// transports, with OAuth token refresh and 401 `auth_required` detection.
+priv fn lib_dom_mcp_probe_server(
+    db: SqliteDb,
+    row: LibDomMcpRow,
+    now_ms: i64,
+) -> (str, Vec<LibMcpRemoteTool>) needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if !row.enabled {
+        w.field_str("state", "error")
+        w.field_str("why", "stopped")
+        w.field_str("detail", "server is disabled")
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return (w.finish(), [])
+    }
+    if row.transport == "stdio" {
+        let cmd = row.command ?? ""
+        if !lib_dom_mcp_check_command_exists(cmd) {
+            w.field_str("state", "error")
+            w.field_str("why", "notfound")
+            w.field_str("detail", "command not found: $cmd")
+            w.field_str("step", "initialize")
+            w.field_i64("at", now_ms)
+            w.end_object()
+            return (w.finish(), [])
+        }
+        let probe = lib_mcp_stdio_probe_and_list(
+            cmd,
+            row.args,
+            lib_dom_mcp_pairs_to_kvs(row.env),
+            .None,
+            3_000u64,
+        )
+        if probe.ok {
+            w.field_str("state", "ok")
+            w.field_i64("tools", probe.tools.len().to_i64())
+            w.field_i64("ms", probe.elapsed_ms)
+            match probe.server_name {
+                .Some(sn) => w.field_str("name", sn),
+                .None => w.field_str("name", row.name),
+            }
+            match probe.server_version {
+                .Some(sv) => w.field_str("version", sv),
+                .None => w.field_null("version"),
+            }
+            w.field_i64("at", now_ms)
+            w.end_object()
+            return (w.finish(), probe.tools)
+        }
+        if probe.silent_clean_exit {
+            w.field_str("state", "ok")
+            w.field_i64("tools", 0i64)
+            w.field_i64("ms", probe.elapsed_ms)
+            w.field_str("name", row.name)
+            w.field_null("version")
+            w.field_i64("at", now_ms)
+            w.end_object()
+            return (w.finish(), [])
+        }
+        w.field_str("state", "error")
+        w.field_str("why", if probe.why.is_empty() { "exited" } else { probe.why })
+        w.field_str("detail", probe.detail)
+        if !probe.step.is_empty() {
+            w.field_str("step", probe.step)
+        }
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return (w.finish(), [])
+    }
+    // Real Streamable HTTP / Legacy SSE MCP probing (M-107)
+    let url = row.url ?? ""
+    if url.is_empty() {
+        w.field_str("state", "error")
+        w.field_str("why", "http")
+        w.field_str("detail", "the server has no URL")
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return (w.finish(), [])
+    }
+    let bearer_opt = lib_mcp_oauth_get_token(db, row.id, now_ms)
+    let probe = if row.transport == "sse" {
+        lib_mcp_sse_probe_and_list(url, row.headers, bearer_opt, 10_000u64)
+    } else {
+        lib_mcp_http_probe_and_list(url, row.headers, bearer_opt, 10_000u64)
+    }
+    if probe.ok {
+        w.field_str("state", "ok")
+        w.field_i64("tools", probe.tools.len().to_i64())
+        w.field_i64("ms", probe.elapsed_ms)
+        match probe.server_name {
+            .Some(sn) => w.field_str("name", sn),
+            .None => w.field_str("name", row.name),
+        }
+        match probe.server_version {
+            .Some(sv) => w.field_str("version", sv),
+            .None => w.field_null("version"),
+        }
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return (w.finish(), probe.tools)
+    }
+    if probe.why == "auth" {
+        lib_mcp_oauth_mark_rejected(db, row.id, now_ms)
+        w.field_str("state", "auth")
+        w.field_str("detail", if probe.detail.is_empty() { "the server asked for a sign-in" } else { probe.detail })
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return (w.finish(), [])
+    }
+    w.field_str("state", "error")
+    w.field_str("why", if probe.why.is_empty() { "unreachable" } else { probe.why })
+    w.field_str("detail", probe.detail)
+    if !probe.step.is_empty() {
+        w.field_str("step", probe.step)
+    }
+    w.field_i64("at", now_ms)
+    w.end_object()
+    (w.finish(), [])
+}
+
+priv fn lib_dom_mcp_encode_tool_views(
+    tools: Vec<LibMcpRemoteTool>,
+    disabled_tools: Vec<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(64 + tools.len() * 96)
+    w.begin_array()
+    for t in tools {
+        let is_off = for d in disabled_tools {
+            if d == t.name { break true }
+        } else { false }
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        w.field_bool("off", is_off)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Encodes an exact `McpServerView` — NEVER emits env values, header values, or OAuth tokens!
+priv fn lib_dom_mcp_encode_view_with_errors(
+    db: SqliteDb,
+    row: LibDomMcpRow,
+    health_json_opt: Option<str>,
+    sync_errors: Vec<(str, str)>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let synced = lib_dom_mcp_synced_runtimes(db, row.id)?
+    let auth_state = if row.transport == "stdio" {
+        "none"
+    } else if row.has_auth {
+        "signed_in"
+    } else if row.auth_required {
+        "needs_login"
+    } else {
+        "none"
+    }
+    let is_stdio = row.transport == "stdio"
+    let env_names: Vec<str> = []
+    if is_stdio {
+        for i in 0..row.env.len() {
+            let (k, _) = row.env[i]
+            env_names.push(k.clone())
+        }
+    }
+    let header_names: Vec<str> = []
+    if !is_stdio {
+        for i in 0..row.headers.len() {
+            let (k, _) = row.headers[i]
+            header_names.push(k.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(row.id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(row.name))
+    out.push_str(",\"enabled\":")
+    out.push_str(if row.enabled { "true" } else { "false" })
+    out.push_str(",\"direct\":")
+    out.push_str(if row.direct { "true" } else { "false" })
+    out.push_str(",\"transport\":")
+    out.push_str(std.json.encode<str>(row.transport))
+    out.push_str(",\"command\":")
+    if is_stdio {
+        match row.command {
+            .Some(c) => out.push_str(std.json.encode<str>(c)),
+            .None => out.push_str("null"),
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"args\":")
+    out.push_str(if is_stdio { host_json_encode_str_array(row.args) } else { "[]" })
+    out.push_str(",\"hasEnv\":")
+    out.push_str(if is_stdio && !env_names.is_empty() { "true" } else { "false" })
+    out.push_str(",\"envNames\":")
+    out.push_str(host_json_encode_str_array(env_names))
+    out.push_str(",\"url\":")
+    if !is_stdio {
+        match row.url {
+            .Some(u) => out.push_str(std.json.encode<str>(u)),
+            .None => out.push_str("null"),
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"headerNames\":")
+    out.push_str(host_json_encode_str_array(header_names))
+    out.push_str(",\"agents\":")
+    out.push_str(host_json_encode_str_array(row.agents))
+    out.push_str(",\"disabledTools\":")
+    out.push_str(host_json_encode_str_array(row.disabled_tools))
+    out.push_str(",\"auth\":")
+    out.push_str(std.json.encode<str>(auth_state))
+    out.push_str(",\"about\":")
+    match row.about {
+        .Some(ab) => out.push_str(std.json.encode<str>(ab)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"health\":")
+    match health_json_opt {
+        .Some(hj) => out.push_str(hj),
+        .None => out.push_str("null"),
+    }
+    let sign_in_json = match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;",
+        row.id,
+    ) {
+        .Ok(true) => "{\"state\":\"waiting\"}",
+        _ => "null",
+    }
+    out.push_str(",\"checking\":false,\"running\":false,\"retryAt\":null,\"signIn\":")
+    out.push_str(sign_in_json)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(row.updated_at)
+    out.push_str(",\"origin\":\"catalog\",\"nativeRuntimes\":[],\"diffRuntimes\":[],\"syncedRuntimes\":")
+    out.push_str(host_json_encode_str_array(synced))
+    out.push_str(",\"syncErrors\":")
+    out.push_str(lib_dom_encode_str_map(sync_errors))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn lib_dom_mcp_encode_view_plain(
+    db: SqliteDb,
+    row: LibDomMcpRow,
+    health_json_opt: Option<str>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    lib_dom_mcp_encode_view_with_errors(db, row, health_json_opt, [])?
+}
+
+// A path alone does not establish ownership after a user edits a managed entry.
+priv fn lib_dom_mcp_check_applied(db: SqliteDb, row: LibDomMcpRow) needs { SqliteFfi, std.sys.Fs, std.sys.Env } fails { ServerError } {
+    let targets = lib_dom_mcp_native_targets(db)
+    let expected = lib_dom_mcp_build_def(row.transport, row.command, row.args, row.env, row.url, row.headers)
+    let applied = lib_dom_mcp_list_applied_for_server(db, row.id)?
+    for rec in applied {
+        if rec.file_path.is_empty() { continue }
+        let .Some(t) = lib_dom_mcp_find_native_target(targets, rec.runtime) else { continue }
+        if t.file_path != rec.file_path { continue }
+        lib_mcp_reject_symlink_path(t.file_path)?
+        let disk = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
+        if disk.refuse_overwrite {
+            fail ServerError.InvalidArg { detail: "unreadable_config" }
+        }
+        for entry in disk.entries {
+            if entry.name == rec.server_name && !lib_mcp_same_definition(expected, entry.def) {
+                fail ServerError.InvalidArg { detail: "conflict: MCP entry changed in ${rec.runtime}" }
+            }
+        }
+    }
+}
+
+/// Syncs catalog MCP server `server_id` to any explicitly configured native runtime configs
+/// (`CLAUDE_CONFIG_DIR/.claude.json`, `CODEX_HOME/config.toml`), preserving user hand-edited
+/// entries/comments/top-level keys, blocking symlink escapes, retaining failed retracts (PM 075),
+/// and recording undo snapshots so any DB rollback cleanly restores native files.
+priv fn lib_dom_mcp_sync_applied_rows(
+    db: SqliteDb,
+    server_id: str,
+    server_name: str,
+    enabled: bool,
+    agents: Vec<str>,
+    def: LibMcpDef,
+    now_ms: i64,
+    mut undos: Vec<LibDomFileUndo>,
+) -> Vec<(str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let native_targets = lib_dom_mcp_native_targets(db)
+    let sync_errors: Vec<(str, str)> = []
+    let existing_applied = lib_dom_mcp_list_applied_for_server(db, server_id)?
+
+    let wanted_rts: Vec<str> = []
+    if enabled {
+        for i in 0..agents.len() {
+            let a = agents[i]
+            if a.starts_with("runtime:") && a.len() > 8 {
+                let rt_name = a[8..a.len()].clone()
+                let seen = for w in wanted_rts { if w == rt_name { break true } } else { false }
+                if !seen { wanted_rts.push(rt_name) }
+            }
+        }
+    }
+
+    // Phase 1: Retract applied entries no longer wanted, disabled, or renamed.
+    for rec in existing_applied {
+        let still_wanted = enabled
+            && rec.server_name == server_name
+            && (for w in wanted_rts { if w == rec.runtime { break true } } else { false })
+        if still_wanted {
+            continue
+        }
+        if rec.file_path.is_empty() {
+            let del = db.prepare("DELETE FROM mcp_applied WHERE runtime = ?1 AND server_name = ?2;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, rec.runtime)?
+            del.bind_text(2, rec.server_name)?
+            let _ = del.step()?
+            continue
+        }
+        let cur_target = lib_dom_mcp_find_native_target(native_targets, rec.runtime)
+        let applied_rec = LibMcpAppliedRec {
+            machine_id: "primary",
+            runtime: rec.runtime.clone(),
+            server_name: rec.server_name.clone(),
+            server_id: rec.server_id.clone(),
+            file_path: rec.file_path.clone(),
+            updated_at: rec.updated_at,
+        }
+        if !lib_mcp_owns_file(applied_rec, cur_target) {
+            // PM 075: config directory switched or unwritable -> RETAIN row for switchback retry!
+            sync_errors.push((rec.runtime.clone(), "location_changed"))
+            continue
+        }
+        if cur_target is .Some(t) {
+            let retract_err: Option<ServerError> = try {
+                lib_dom_mcp_snapshot_file(t.file_path, mut undos)?
+                if t.format == "toml" {
+                    lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
+                } else {
+                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                }
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if retract_err is .Some(err) {
+                sync_errors.push((rec.runtime.clone(), err.format()))
+                continue
+            }
+            let del = db.prepare("DELETE FROM mcp_applied WHERE runtime = ?1 AND server_name = ?2;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, rec.runtime)?
+            del.bind_text(2, rec.server_name)?
+            let _ = del.step()?
+        }
+    }
+
+    if !enabled {
+        return sync_errors
+    }
+
+    // Phase 2: Sync wanted runtimes.
+    let fresh_applied = lib_dom_mcp_list_applied_for_server(db, server_id)?
+    for rt_name in wanted_rts {
+        let cur_target = lib_dom_mcp_find_native_target(native_targets, rt_name)
+        match cur_target {
+            .None => {
+                // No explicit native config env var set (e.g. unit tests without CLAUDE_CONFIG_DIR/CODEX_HOME):
+                // track runtime assignment in SQLite without touching live user home configs!
+                let ins = db.prepare(
+                    "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
+                     VALUES (?1, ?2, ?3, '', ?4)
+                     ON CONFLICT(runtime, server_name) DO UPDATE SET
+                       server_id = excluded.server_id, updated_at = excluded.updated_at;",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, rt_name)?
+                ins.bind_text(2, server_name)?
+                ins.bind_text(3, server_id)?
+                ins.bind_i64(4, now_ms)?
+                let _ = ins.step()?
+            },
+            .Some(t) => {
+                let owner_opt: Option<LibDomMcpAppliedRow> = for fa in fresh_applied {
+                    if fa.runtime == rt_name && fa.server_name == server_name {
+                        break .Some(LibDomMcpAppliedRow {
+                            runtime: fa.runtime.clone(),
+                            server_name: fa.server_name.clone(),
+                            server_id: fa.server_id.clone(),
+                            file_path: fa.file_path.clone(),
+                            updated_at: fa.updated_at,
+                        })
+                    }
+                } else { .None }
+                let owns_on_disk = if owner_opt is .Some(own) { !own.file_path.is_empty() } else { false }
+                if owner_opt is .Some(own) && !own.file_path.is_empty() && own.file_path != t.file_path {
+                    // PM 075: never claim a new file after path switch!
+                    sync_errors.push((rt_name.clone(), "location_changed"))
+                    continue
+                }
+                if !owns_on_disk {
+                    let disk = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
+                    if disk.refuse_overwrite {
+                        sync_errors.push((rt_name.clone(), "unreadable_config"))
+                        continue
+                    }
+                    let disk_match: Option<LibMcpDef> = for de in disk.entries {
+                        if de.name == server_name { break .Some(lib_mcp_clone_def(de.def)) }
+                    } else { .None }
+                    if disk_match is .Some(ddef) {
+                        if !lib_mcp_same_definition(def, ddef) {
+                            sync_errors.push((rt_name.clone(), "conflict"))
+                        }
+                        // Either identical (user-owned) or conflict: never overwrite or claim!
+                        continue
+                    }
+                }
+                let write_err: Option<ServerError> = try {
+                    lib_dom_mcp_snapshot_file(t.file_path, mut undos)?
+                    if t.format == "toml" {
+                        lib_mcp_mutate_toml_file(t.runtime, t.file_path, server_name, .Some(lib_mcp_clone_def(def)))?
+                    } else {
+                        lib_mcp_mutate_json_file(t.file_path, server_name, .Some(lib_mcp_clone_def(def)))?
+                    }
+                    .None
+                } catch {
+                    err => .Some(err),
+                }
+                if write_err is .Some(err) {
+                    sync_errors.push((rt_name.clone(), err.format()))
+                    continue
+                }
+                let ins = db.prepare(
+                    "INSERT INTO mcp_applied (runtime, server_name, server_id, file_path, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(runtime, server_name) DO UPDATE SET
+                       server_id = excluded.server_id,
+                       file_path = excluded.file_path,
+                       updated_at = excluded.updated_at;",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, rt_name)?
+                ins.bind_text(2, server_name)?
+                ins.bind_text(3, server_id)?
+                ins.bind_text(4, t.file_path)?
+                ins.bind_i64(5, now_ms)?
+                let _ = ins.step()?
+            },
+        }
+    }
+    sync_errors
+}
+
+// ============================================================================
+// State Projection Helpers (`mcp` & `skills`)
+// ============================================================================
+
+priv fn lib_dom_encode_skills_roots(db: SqliteDb, data_dir: str) -> str needs { SqliteFfi, std.sys.Env } {
+    let home = match lib_dom_effective_home(db) {
+        .Some(h) => h,
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) if !h.is_empty() => h,
+            _ => data_dir.clone(),
+        },
+    }
+    let machine_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(_) => "primary",
+    }
+    let shared_dir = std.path.join(home, ".agents/skills")
+    let roots = lib_dom_all_skill_roots(home)
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("machineId", machine_id)
+    w.key("runtimes")
+    w.begin_array()
+    for r in roots {
+        w.begin_object()
+        w.field_str("runtime", r.runtime)
+        w.field_str("directory", r.directory)
+        w.field_bool("readsShared", r.reads_shared)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("sharedDirectory", shared_dir)
+    w.end_object()
+    w.finish()
+}
+
+priv fn lib_dom_encode_skills_projects(db: SqliteDb, data_dir: str) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    lib_dom_skill_encode_projects_full(db, data_dir)?
+}
+
+// ============================================================================
+// Standard Wave 12 Domain Exports (`D08 Library: MCP & Skills` — 28/28 Ops)
+// ============================================================================
+
+/// Returns all 28 canonical Wire operations (10 `mcp.*` + 18 `skills.*`).
+pub fn domain_library_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(28)
+    // 10/10 mcp.* (6 P0 + 4 P1)
+    ops.push(HostWireOpDesc { name: "mcp.add", target: "mcp", action: "add", description: "Add an MCP server to the catalog" })
+    ops.push(HostWireOpDesc { name: "mcp.update", target: "mcp", action: "update", description: "Update an MCP server preserving omitted secrets" })
+    ops.push(HostWireOpDesc { name: "mcp.remove", target: "mcp", action: "remove", description: "Remove a catalog MCP server and its applied tracking rows" })
+    ops.push(HostWireOpDesc { name: "mcp.check", target: "mcp", action: "check", description: "Check health of enabled or selected MCP servers" })
+    ops.push(HostWireOpDesc { name: "mcp.tools", target: "mcp", action: "tools", description: "Inspect tools and health of a catalog MCP server" })
+    ops.push(HostWireOpDesc { name: "mcp.reconnect", target: "mcp", action: "reconnect", description: "Reconnect and re-probe a catalog MCP server" })
+    ops.push(HostWireOpDesc { name: "mcp.login", target: "mcp", action: "login", description: "Begin OAuth 2.1 PKCE sign-in for a URL MCP server" })
+    ops.push(HostWireOpDesc { name: "mcp.completeLogin", target: "mcp", action: "completeLogin", description: "Complete an MCP OAuth sign-in from its callback URL" })
+    ops.push(HostWireOpDesc { name: "mcp.logout", target: "mcp", action: "logout", description: "Clear stored OAuth credentials and pending sign-in for an MCP server" })
+    ops.push(HostWireOpDesc { name: "mcp.market", target: "mcp", action: "market", description: "List featured or matching MCP servers from the market catalog" })
+    // 18/18 skills.* (11 P0 + 7 P1)
+    ops.push(HostWireOpDesc { name: "skills.add", target: "skills", action: "add", description: "Import a skill from a folder or git source with exclusive staging" })
+    ops.push(HostWireOpDesc { name: "skills.remove", target: "skills", action: "remove", description: "Remove a catalog skill and its disk folder" })
+    ops.push(HostWireOpDesc { name: "skills.read", target: "skills", action: "read", description: "Read a skill's SKILL.md safely without following symlinks" })
+    ops.push(HostWireOpDesc { name: "skills.save", target: "skills", action: "save", description: "Save edited SKILL.md and refresh frontmatter metadata" })
+    ops.push(HostWireOpDesc { name: "skills.create", target: "skills", action: "create", description: "Create a new catalog skill with SKILL.md template" })
+    ops.push(HostWireOpDesc { name: "skills.files", target: "skills", action: "files", description: "List regular files inside a skill folder skipping symlinks" })
+    ops.push(HostWireOpDesc { name: "skills.readFile", target: "skills", action: "readFile", description: "Read a text file inside a skill folder with PM 086 symlink containment" })
+    ops.push(HostWireOpDesc { name: "skills.setAgents", target: "skills", action: "setAgents", description: "Set runtime and agent assignments for a skill" })
+    ops.push(HostWireOpDesc { name: "skills.addToProject", target: "skills", action: "addToProject", description: "Attach a skill to a project" })
+    ops.push(HostWireOpDesc { name: "skills.removeFromProject", target: "skills", action: "removeFromProject", description: "Detach a skill from a project" })
+    ops.push(HostWireOpDesc { name: "skills.resolve", target: "skills", action: "resolve", description: "Resolve a skill placement conflict ('library' or 'keep')" })
+    ops.push(HostWireOpDesc { name: "skills.probe", target: "skills", action: "probe", description: "Probe a local folder or validated git repository for skill candidates" })
+    ops.push(HostWireOpDesc { name: "skills.install", target: "skills", action: "install", description: "Install selected probed skills from a folder or validated git repository" })
+    ops.push(HostWireOpDesc { name: "skills.checkUpdate", target: "skills", action: "checkUpdate", description: "Check whether a git skill has upstream commits available" })
+    ops.push(HostWireOpDesc { name: "skills.applyUpdate", target: "skills", action: "applyUpdate", description: "Apply upstream git updates to a skill honoring local edit guards" })
+    ops.push(HostWireOpDesc { name: "skills.checkUpdates", target: "skills", action: "checkUpdates", description: "Check all git skills for upstream updates" })
+    ops.push(HostWireOpDesc { name: "skills.updateAll", target: "skills", action: "updateAll", description: "Update all git skills with available upstream commits" })
+    ops.push(HostWireOpDesc { name: "skills.market", target: "skills", action: "market", description: "Discover popular or matching skills from the skills market" })
+    ops
+}
+
+/// Dispatches all 28 canonical `mcp.*` (10) and `skills.*` (18) operations.
+pub fn domain_library_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    _caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if target != "mcp" && target != "skills" {
+        return .None
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    let data_dir = rt.subs.data_dir.clone()
+    if target == "mcp" {
+        if action == "add" { return .Some(lib_dom_mcp_handle_add(db, doc, now_ms)) }
+        if action == "update" { return .Some(lib_dom_mcp_handle_update(db, doc, now_ms)) }
+        if action == "remove" { return .Some(lib_dom_mcp_handle_remove(db, doc, now_ms)) }
+        if action == "check" { return .Some(lib_dom_mcp_handle_check(db, doc, now_ms)) }
+        if action == "tools" { return .Some(lib_dom_mcp_handle_tools(db, doc, now_ms)) }
+        if action == "reconnect" { return .Some(lib_dom_mcp_handle_reconnect(db, doc, now_ms)) }
+        if action == "login" { return .Some(lib_dom_mcp_handle_login(db, doc, now_ms)) }
+        if action == "completeLogin" { return .Some(lib_dom_mcp_handle_complete_login(db, doc, now_ms)) }
+        if action == "logout" { return .Some(lib_dom_mcp_handle_logout(db, doc, now_ms)) }
+        if action == "market" { return .Some(lib_dom_mcp_handle_market(db, data_dir, doc, now_ms)) }
+        return .None
+    }
+    if target == "skills" {
+        if action == "add" { return .Some(lib_dom_skill_handle_add(db, data_dir, doc, now_ms)) }
+        if action == "remove" { return .Some(lib_dom_skill_handle_remove(db, data_dir, doc, now_ms)) }
+        if action == "read" { return .Some(lib_dom_skill_handle_read(db, data_dir, doc)) }
+        if action == "save" { return .Some(lib_dom_skill_handle_save(db, data_dir, doc, now_ms)) }
+        if action == "create" { return .Some(lib_dom_skill_handle_create(db, data_dir, doc, now_ms)) }
+        if action == "files" { return .Some(lib_dom_skill_handle_files(db, data_dir, doc)) }
+        if action == "readFile" { return .Some(lib_dom_skill_handle_read_file(db, data_dir, doc)) }
+        if action == "setAgents" { return .Some(lib_dom_skill_handle_set_agents(db, data_dir, doc, now_ms)) }
+        if action == "addToProject" { return .Some(lib_dom_skill_handle_add_to_project(db, data_dir, doc, now_ms)) }
+        if action == "removeFromProject" { return .Some(lib_dom_skill_handle_remove_from_project(db, data_dir, doc, now_ms)) }
+        if action == "resolve" { return .Some(lib_dom_skill_handle_resolve(db, data_dir, doc, now_ms)) }
+        if action == "probe" { return .Some(lib_dom_skill_handle_probe(db, data_dir, doc, now_ms)) }
+        if action == "install" { return .Some(lib_dom_skill_handle_install(db, data_dir, doc, now_ms)) }
+        if action == "checkUpdate" { return .Some(lib_dom_skill_handle_check_update(db, data_dir, doc, now_ms)) }
+        if action == "applyUpdate" { return .Some(lib_dom_skill_handle_apply_update(db, data_dir, doc, now_ms)) }
+        if action == "checkUpdates" { return .Some(lib_dom_skill_handle_check_updates(db, data_dir, now_ms)) }
+        if action == "updateAll" { return .Some(lib_dom_skill_handle_update_all(db, data_dir, doc, now_ms)) }
+        if action == "market" { return .Some(lib_dom_skill_handle_market(db, data_dir, doc, now_ms)) }
+        return .None
+    }
+    .None
+}
+
+/// Projects state targets:
+/// - `mcp` -> `{ list, unread }` (catalog enriched + `native:*` discovered servers)
+/// - `skills` -> `{ list, roots, projects }` (catalog with live disk placements + `native:*` skills)
+pub fn domain_library_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    if target == "mcp" {
+        let (list_json, unread_json) = match try lib_dom_mcp_project_full_state(db) {
+            .Ok(p) => p,
+            .Err(_) => return .None,
+        }
+        let pairs: Vec<(str, str)> = [("list", list_json), ("unread", unread_json)]
+        return .Some(WireTargetSnapshot.from_pairs(pairs))
+    }
+    if target == "skills" {
+        let rows = match try lib_dom_skill_list_rows(db) {
+            .Ok(r) => r,
+            .Err(_) => return .None,
+        }
+        let data_dir = rt.subs.data_dir.clone()
+        let natives = lib_dom_skill_discover_native(db, data_dir)
+        // Collect (name, json) pairs and sort by name for unified deterministic list.
+        let items: Vec<(str, str)> = Vec.with_capacity(rows.len() + natives.len())
+        for i in 0..rows.len() {
+            let vj = match try lib_dom_skill_encode_view(db, data_dir, rows[i]) {
+                .Ok(j) => j,
+                .Err(_) => return .None,
+            }
+            items.push((rows[i].name.clone(), vj))
+        }
+        for n in natives {
+            let nj = lib_dom_skill_encode_native_view(db, n)
+            items.push((n.name.clone(), nj))
+        }
+        // Sort by name ascending
+        let n_items = items.len()
+        for i in 0..n_items {
+            let best = i
+            for j in (i + 1)..n_items {
+                if items[j].0 < items[best].0 { best = j }
+            }
+            if best != i {
+                let a = (items[i].0.clone(), items[i].1.clone())
+                let b = (items[best].0.clone(), items[best].1.clone())
+                items[i] = b
+                items[best] = a
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(64 + items.len() * 384)
+        out.push_byte('[')
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(items[i].1)
+        }
+        out.push_byte(']')
+        let roots_json = lib_dom_encode_skills_roots(db, data_dir)
+        let projects_json = match try lib_dom_encode_skills_projects(db, data_dir) {
+            .Ok(p) => p,
+            .Err(_) => return .None,
+        }
+        let pairs: Vec<(str, str)> = [
+            ("list", out.into_str_lossy()),
+            ("roots", roots_json),
+            ("projects", projects_json),
+        ]
+        return .Some(WireTargetSnapshot.from_pairs(pairs))
+    }
+    .None
+}
+

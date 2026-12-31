@@ -1,4 +1,7 @@
-import type { RefusedSessionOptions, SessionOptions } from "@botiverse/oar";
+import type {
+  RefusedSessionOptions,
+  RuntimeSessionOptionsPatch,
+} from "./contracts";
 import { AGENT_RUNTIMES } from "@yuki/client-contracts";
 
 type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
@@ -121,7 +124,7 @@ export function leaderOptions(
   runtime: string,
   refused: RefusedSessionOptions,
   asks: boolean,
-): Partial<SessionOptions> {
+): RuntimeSessionOptionsPatch {
   const refusal = leaderRefusal(runtime, refused);
   if (refusal !== undefined) {
     throw new Error(refusal);
@@ -136,7 +139,7 @@ export function leaderOptions(
       };
     case "codex":
       return {
-        // OAR also sends this sandbox explicitly in thread/resume and thread/fork.
+        // The driver also requires a read-only receipt before sending prompts.
         env: { OAR_CODEX_SANDBOX: "read-only" },
         disallowedTools: [leaderDeny],
         launchArgs: [
@@ -183,10 +186,40 @@ export function leaderOptions(
 }
 
 /** Recognize only the per-process switches sent by the host over session.start. */
-export function isLeaderLaunch(options: SessionOptions): boolean {
+export function isLeaderLaunch(
+  options: RuntimeSessionOptionsPatch & { readonly cwd?: string },
+): boolean {
   return (
     options.launchArgs?.includes("--restricted") === true ||
     options.disallowedTools?.includes(leaderDeny) === true ||
     options.env?.[leaderEnv] === "1"
   );
+}
+
+/** The Blood broker and the portable SSH daemon start the same restricted CLIs. */
+export function leaderCliArgs(
+  runtime: "codex" | "claude",
+  asks: boolean,
+): string[] {
+  const policy = leaderOptions(runtime, {}, asks);
+  const argv =
+    runtime === "codex"
+      ? [
+          "app-server",
+          "-c",
+          'sandbox_mode="read-only"',
+          "-c",
+          'approval_policy="never"',
+        ]
+      : [
+          "-p",
+          "--verbose",
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
+          "--disallowedTools",
+          ...(policy.disallowedTools ?? []),
+        ];
+  return [...argv, ...(policy.launchArgs ?? [])];
 }

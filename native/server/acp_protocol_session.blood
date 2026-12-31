@@ -1,0 +1,658 @@
+namespace yuki_server
+
+// ============================================================================
+// ACP session state machine & event projection
+// ============================================================================
+
+/// Stateful ACP protocol projection & turn/approval/form machine.
+pub struct AcpSessionMachine {
+    pub session_id: str
+    pub native_id: str
+    pub capabilities: DriverCapabilities
+    pub next_seq: u64
+    pub approval_gate: DriverApprovalGate
+    pub form_gate: DriverFormGate
+    priv tool_inputs: Map<str, str>
+    priv tool_progress: Map<str, str>
+    priv tool_ended: Set<str>
+    pub early_notifications: Vec<(str,str)>
+    pub meters: Map<str,AcpMeter>
+    pub meter_totals: SessionTokenTotals
+    pub runs: Set<str>
+    pub apps: Set<str>
+    pub forms: Map<str,str>
+    pub steers: Map<str,(str,str)>
+}
+
+pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilities) -> AcpSessionMachine {
+    AcpSessionMachine {
+        session_id: session_id.clone(),
+        native_id: "",
+        capabilities,
+        next_seq: 1,
+        approval_gate: DriverApprovalGate.new(session_id),
+        form_gate: DriverFormGate.new(session_id),
+        tool_inputs: Map.new(),
+        tool_progress: Map.new(),
+        tool_ended: Set.new(),
+        early_notifications: Vec.new(),
+        meters: Map.new(), meter_totals: acp_empty_counts(),
+        runs: Set.new(), apps: Set.new(), steers: Map.new(), forms: Map.new(),
+    }
+}
+
+/// Binds the active owner connection generation onto BOTH `approval_gate` and `form_gate`.
+pub fn AcpSessionMachine.bind_conn_gen(mut m: AcpSessionMachine, conn_gen: u64) {
+    m.approval_gate.set_conn_gen(conn_gen)
+    m.form_gate.set_conn_gen(conn_gen)
+}
+
+/// Open a fresh session, resume/load an existing one, or bind a new fork.
+pub fn AcpSessionMachine.plan_open_request(
+    m: AcpSessionMachine, rpc_id: u64, req: DriverOpenRequest,
+) -> str fails { ServerError } {
+    let opts = std.json.Cursor.new(req.open_options)
+    let method = "session/new"
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("cwd",req.cwd)
+    let servers = match acp_json_opt_field(opts,"mcpServers") {
+        .Some(entries) => ext_raw(entries),
+        .None => "[]",
+    }
+    w.field_raw("mcpServers",servers) ?? ()
+    if acp_json_opt_str(opts,"forkNativeId") is .Some(source) {
+        if !m.capabilities.fork || source.is_empty() || req.resume_native_id.is_some() {
+            fail ServerError.InvalidArg { detail: "invalid or unsupported fork" }
+        }
+        method = match m.capabilities.selected_transport("fork") {
+            .Some(tx) => tx.method,
+            .None => "session/fork",
+        }
+        w.field_str("sessionId",source)
+    } else if req.resume_native_id is .Some(resume_id) {
+        if resume_id.is_empty() { fail ServerError.InvalidArg { detail: "resumeNativeId must not be empty" } }
+        if m.capabilities.selected_transport("resume") is .Some(tx) {
+            method = tx.method
+        } else if m.capabilities.features.contains("load") {
+            method = "session/load"
+        } else if m.capabilities.features.contains("resume") {
+            method = "session/resume"
+        } else {
+            fail ServerError.InvalidArg { detail: "agent did not advertise loadSession or resume" }
+        }
+        w.field_str("sessionId",resume_id)
+    } else {
+        if req.model is .Some(model) { w.field_str("model",model) }
+        if req.effort is .Some(effort) { w.field_str("effort",effort) }
+        if req.append_system_prompt is .Some(text) { w.field_str("appendSystemPrompt",text) }
+        if !req.additional_directories.is_empty() {
+            w.key("additionalDirectories")
+            w.begin_array()
+            for dir in req.additional_directories { w.str(dir) }
+            w.end_array()
+        }
+    }
+    acp_open_metadata(mut w,m.capabilities,opts,req.model)?
+    w.end_object()
+    acp_rpc(rpc_id,method,w.finish())
+}
+
+pub fn AcpSessionMachine.bind_native_id(
+    mut m: AcpSessionMachine,
+    native_id: str,
+    move init_commands: Option<Vec<str>>,
+    now_ms: u64,
+) -> Vec<DriverEvent> fails { ServerError } {
+    if native_id.is_empty() {
+        fail ServerError.Framing { detail: "ACP session open returned empty sessionId" }
+    }
+    m.native_id = native_id.clone()
+    let flushed: Vec<DriverEvent> = Vec.new()
+    if move init_commands is .Some(icmds) {
+        flushed.push(m.emit(.CommandsUpdated { commands: icmds }, now_ms))
+    }
+    let buffered = std.mem.replace(mut m.early_notifications, [])
+    for (method,raw) in move buffered {
+        let evs = m.on_notification(method,raw,now_ms)?
+        for ev in move evs {
+            flushed.push(move ev)
+        }
+    }
+    flushed
+}
+
+pub fn AcpSessionMachine.emit(
+    mut m: AcpSessionMachine,
+    move payload: DriverEventPayload,
+    now_ms: u64,
+) -> DriverEvent {
+    let seq = m.next_seq
+    m.next_seq += 1
+    DriverEvent {
+        session_id: m.session_id.clone(),
+        native_id: m.native_id.clone(),
+        seq,
+        received_at_ms: now_ms,
+        payload,
+    }
+}
+
+pub fn AcpSessionMachine.begin_turn(
+    mut m: AcpSessionMachine,
+    turn_id: str,
+    now_ms: u64,
+) -> Vec<DriverEvent> {
+    let events: Vec<DriverEvent> = Vec.new()
+    m.forms = Map.new()
+    m.steers = Map.new()
+    let cancelled = m.approval_gate.begin_turn(turn_id)
+    for i in 0..cancelled.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
+    }
+    let cancelled_forms = m.form_gate.begin_turn(turn_id)
+    for i in 0..cancelled_forms.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled_forms[i].clone() }, now_ms))
+    }
+    events.push(m.emit(.TurnStarted { turn_id: turn_id.clone() }, now_ms))
+    events
+}
+
+pub fn AcpSessionMachine.finish_turn(
+    mut m: AcpSessionMachine,
+    turn_id: str,
+    status: str,
+    error: Option<str>,
+    now_ms: u64,
+) -> Vec<DriverEvent> {
+    let events: Vec<DriverEvent> = Vec.new()
+    m.forms = Map.new()
+    m.steers = Map.new()
+    let cancelled = m.approval_gate.end_turn()
+    for i in 0..cancelled.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
+    }
+    let cancelled_forms = m.form_gate.end_turn()
+    for i in 0..cancelled_forms.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled_forms[i].clone() }, now_ms))
+    }
+    let err_owned: Option<str> = match error {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+    events.push(m.emit(.TurnEnded { turn_id: turn_id.clone(), status: status.clone(), error: err_owned }, now_ms))
+    events
+}
+
+/// Withdraws an agent-initiated pending approval or input form (e.g., on `$/cancelRequest`).
+pub fn AcpSessionMachine.withdraw_agent_request(
+    mut m: AcpSessionMachine,
+    rpc_id_raw: str,
+    now_ms: u64,
+) -> Vec<DriverEvent> {
+    let events: Vec<DriverEvent> = Vec.new()
+    if m.approval_gate.withdraw_by_rpc_id(rpc_id_raw) is .Some(req_id) {
+        events.push(m.emit(.AppRequestCancelled { request_id: req_id }, now_ms))
+    }
+    if m.form_gate.withdraw_by_rpc_id(rpc_id_raw) is .Some(req_id) {
+        let _ = m.forms.remove(req_id)
+        events.push(m.emit(.AppRequestCancelled { request_id: req_id }, now_ms))
+    }
+    events
+}
+
+/// Expires timed-out pending approvals and input forms, returning wire cancel frames for the
+/// agent and normalized `AppAnswered { outcome: "timeout" }` driver events.
+pub fn AcpSessionMachine.expire_pending_requests(
+    mut m: AcpSessionMachine,
+    now_ms: u64,
+) -> (Vec<str>, Vec<DriverEvent>) {
+    let replies: Vec<str> = Vec.new()
+    let events: Vec<DriverEvent> = Vec.new()
+    let exp_approvals = m.approval_gate.expire(now_ms)
+    for i in 0..exp_approvals.len() {
+        let (req_id, rpc_id_raw) = exp_approvals[i]
+        replies.push(acp_encode_permission_reply(rpc_id_raw, true, .None))
+        events.push(m.emit(.AppAnswered { request_id: req_id.clone(), outcome: "timeout" }, now_ms))
+    }
+    let exp_forms = m.form_gate.expire(now_ms)
+    for i in 0..exp_forms.len() {
+        let (req_id, rpc_id_raw) = exp_forms[i]
+        let _ = m.forms.remove(req_id)
+        replies.push("{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":{\"action\":\"cancel\"}}")
+        events.push(m.emit(.AppAnswered { request_id: req_id.clone(), outcome: "timeout" }, now_ms))
+    }
+    (replies, events)
+}
+
+/// Projects an ACP `session/update` notification into normalized Contract B `DriverEvent`s.
+/// Buffers early notifications arriving before `native_id` is bound, and synthesizes
+/// `ToolCallStarted` if `tool_call_update` arrives out-of-order before `tool_call`.
+pub fn AcpSessionMachine.handle_update_params(
+    mut m: AcpSessionMachine,
+    params_raw: str,
+    now_ms: u64,
+) -> Vec<DriverEvent> fails { ServerError } {
+    if m.native_id.is_empty() {
+        m.early_notifications.push(("session/update",params_raw.clone()))
+        return Vec.new()
+    }
+    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
+    bytes.push_str(params_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid session/update params: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else { return Vec.new() }
+
+    if acp_json_opt_str(doc, "sessionId") is .Some(sid) {
+        if !sid.is_empty() && sid != m.native_id {
+            return Vec.new()
+        }
+    }
+    let update = match acp_json_opt_field(doc, "update") {
+        .Some(u) => u,
+        .None => doc,
+    }
+    let .Some(kind) = acp_json_opt_str(update, "sessionUpdate") else {
+        return Vec.new()
+    }
+
+    let events: Vec<DriverEvent> = Vec.new()
+    m.project_metadata(update,now_ms,mut events)
+    if kind == "agent_message_chunk" {
+        if acp_json_opt_field(update, "content") is .Some(content) {
+            if acp_extract_content_text(content) is .Some(txt) {
+                if !txt.is_empty() {
+                    events.push(m.emit(.TextDelta { text: txt }, now_ms))
+                }
+            }
+        }
+    } else if kind == "agent_thought_chunk" {
+        if acp_json_opt_field(update, "content") is .Some(content) {
+            if acp_extract_content_text(content) is .Some(txt) {
+                if !txt.is_empty() {
+                    events.push(m.emit(.ThinkingDelta { text: txt }, now_ms))
+                }
+            }
+        }
+    } else if kind == "tool_call" || kind == "tool_call_update" {
+        if acp_json_opt_str(update, "toolCallId") is .Some(call_id) {
+            let subagent_meta = acp_extract_subagent_meta(update)
+            let raw_in = match acp_json_opt_field(update, "rawInput") {
+                .Some(ri) => acp_cursor_raw_str(ri)?,
+                .None => "",
+            }
+            let bounded_in = acp_merge_tool_payload(raw_in, subagent_meta)
+            match m.tool_inputs.lookup(call_id) {
+                .None => {
+                    let tname = match acp_json_opt_str(update, "name") {
+                        .Some(n) => n,
+                        .None => match acp_json_opt_str(update, "title") {
+                            .Some(t) => t,
+                            .None => match acp_json_opt_str(update, "kind") {
+                                .Some(k) => k,
+                                .None => if subagent_meta.is_some() { "subagent" } else { "tool" },
+                            },
+                        },
+                    }
+                    m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
+                    events.push(m.emit(.ToolCallStarted {
+                        call_id: call_id.clone(),
+                        name: tname,
+                        raw_input: bounded_in.clone(),
+                    }, now_ms))
+                },
+                .Some(prev) => {
+                    if !m.tool_ended.contains(call_id) && !bounded_in.is_empty() && prev != bounded_in {
+                        m.tool_inputs.insert(call_id.clone(), bounded_in.clone())
+                        events.push(m.emit(.ToolCallInput {
+                            call_id: call_id.clone(),
+                            delta: bounded_in.clone(),
+                        }, now_ms))
+                    }
+                },
+            }
+            let status_opt = acp_json_opt_str(update, "status")
+            let is_terminal = match status_opt {
+                .Some(st) => st == "completed" || st == "failed" || st == "cancelled",
+                .None => false,
+            }
+            if is_terminal {
+                if status_opt is .Some(st) && !m.tool_ended.contains(call_id) {
+                    m.tool_ended.insert(call_id.clone())
+                    let res_text = match acp_json_opt_field(update, "content") {
+                        .Some(cf) => match acp_extract_content_text(cf) {
+                            .Some(t) => t,
+                            .None => acp_cursor_raw_str(cf)?,
+                        },
+                        .None => match acp_json_opt_field(update, "rawOutput") {
+                            .Some(ro) => match acp_extract_content_text(ro) {
+                                .Some(t) => t,
+                                .None => acp_cursor_raw_str(ro)?,
+                            },
+                            .None => st.clone(),
+                        },
+                    }
+                    let bounded_res = acp_bound_redacted_payload(res_text, ACP_TOOL_PAYLOAD_CAP_BYTES)
+                    events.push(m.emit(.ToolCallFinished {
+                        call_id: call_id.clone(),
+                        result: bounded_res,
+                        is_error: st == "failed" || st == "cancelled",
+                    }, now_ms))
+                }
+            } else if !m.tool_ended.contains(call_id) {
+                let progress_raw = match acp_json_opt_field(update, "content") {
+                    .Some(cf) => match acp_extract_content_text(cf) {
+                        .Some(t) => t,
+                        .None => acp_cursor_raw_str(cf)?,
+                    },
+                    .None => match acp_json_opt_field(update, "rawOutput") {
+                        .Some(ro) => match acp_extract_content_text(ro) {
+                            .Some(t) => t,
+                            .None => acp_cursor_raw_str(ro)?,
+                        },
+                        .None => "",
+                    },
+                }
+                if !progress_raw.is_empty() {
+                    let bounded_prog = acp_bound_redacted_payload(progress_raw, ACP_TOOL_PAYLOAD_CAP_BYTES)
+                    let changed = match m.tool_progress.lookup(call_id) {
+                        .Some(prev_p) => prev_p != bounded_prog,
+                        .None => true,
+                    }
+                    if changed {
+                        m.tool_progress.insert(call_id.clone(), bounded_prog.clone())
+                        events.push(m.emit(.ToolCallInput {
+                            call_id: call_id.clone(),
+                            delta: bounded_prog,
+                        }, now_ms))
+                    }
+                }
+            }
+        }
+    } else if kind == "subagent_update"
+        || kind == "task_started"
+        || kind == "task_progress"
+        || kind == "task_completed"
+        || kind == "task_failed"
+        || kind == "task_cancelled"
+    {
+        let call_id_opt: Option<str> = match acp_json_opt_str(update, "taskId") {
+            .Some(v) => .Some(v),
+            .None => match acp_json_opt_str(update, "subagentId") {
+                .Some(v) => .Some(v),
+                .None => match acp_json_opt_str(update, "toolCallId") {
+                    .Some(v) => .Some(v),
+                    .None => acp_json_opt_str(update, "childSessionId"),
+                },
+            },
+        }
+        if call_id_opt is .Some(call_id) && !call_id.is_empty() {
+            let subagent_meta = acp_extract_subagent_meta(update)
+            let summary_raw = match acp_json_opt_str(update, "summary") {
+                .Some(s) => s,
+                .None => match acp_json_opt_field(update, "content") {
+                    .Some(cf) => match acp_extract_content_text(cf) {
+                        .Some(t) => t,
+                        .None => acp_cursor_raw_str(cf)?,
+                    },
+                    .None => match acp_json_opt_str(update, "message") {
+                        .Some(msg) => msg,
+                        .None => "",
+                    },
+                },
+            }
+            let bounded_summary = acp_bound_redacted_payload(summary_raw, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            let started_input = acp_merge_subagent_summary_payload(summary_raw, subagent_meta)
+            let status_str = match acp_json_opt_str(update, "status") {
+                .Some(st) => st,
+                .None => if kind == "task_completed" {
+                    "completed"
+                } else if kind == "task_failed" {
+                    "failed"
+                } else if kind == "task_cancelled" {
+                    "cancelled"
+                } else {
+                    ""
+                },
+            }
+            let terminal = status_str == "completed" || status_str == "failed" || status_str == "cancelled"
+            if m.tool_inputs.lookup(call_id).is_none() {
+                let sname = match acp_json_opt_str(update, "title") {
+                    .Some(t) => t,
+                    .None => match acp_json_opt_str(update, "role") {
+                        .Some(r) => "subagent:$r",
+                        .None => "subagent",
+                    },
+                }
+                m.tool_inputs.insert(call_id.clone(), started_input.clone())
+                events.push(m.emit(.ToolCallStarted {
+                    call_id: call_id.clone(),
+                    name: sname,
+                    raw_input: started_input,
+                }, now_ms))
+            } else if !terminal && !m.tool_ended.contains(call_id) && !bounded_summary.is_empty() {
+                let changed = match m.tool_progress.lookup(call_id) {
+                    .Some(prev_p) => prev_p != bounded_summary,
+                    .None => true,
+                }
+                if changed {
+                    m.tool_progress.insert(call_id.clone(), bounded_summary.clone())
+                    events.push(m.emit(.ToolCallInput {
+                        call_id: call_id.clone(),
+                        delta: bounded_summary.clone(),
+                    }, now_ms))
+                }
+            }
+            if terminal && !m.tool_ended.contains(call_id) {
+                m.tool_ended.insert(call_id.clone())
+                let res_raw = if !summary_raw.is_empty() {
+                    summary_raw
+                } else {
+                    match acp_json_opt_str(update, "error") {
+                        .Some(err_s) => err_s,
+                        .None => status_str.clone(),
+                    }
+                }
+                events.push(m.emit(.ToolCallFinished {
+                    call_id: call_id.clone(),
+                    result: acp_bound_redacted_payload(res_raw, ACP_TOOL_PAYLOAD_CAP_BYTES),
+                    is_error: status_str == "failed" || status_str == "cancelled",
+                }, now_ms))
+            }
+        }
+    } else if kind == "usage_update" {
+        let used = acp_json_opt_u64(update, "used")
+        let size = acp_json_opt_u64(update, "size")
+        if used is .Some(u) {
+            let s = match size {
+                .Some(sz) => sz,
+                .None => 0u64,
+            }
+            events.push(m.emit(.ContextUsage { used: u, size: s }, now_ms))
+        }
+        let in_tok = acp_json_opt_i64(update, "inputTokens")
+        let out_tok = acp_json_opt_i64(update, "outputTokens")
+        let cr_tok = acp_json_opt_i64(update, "cacheReadTokens")
+        let cw_tok = acp_json_opt_i64(update, "cacheWriteTokens")
+        if m.capabilities.features.contains("usage") && ext_field(update,"modelUsage").is_some() {
+            m.meter_usage(update,now_ms,mut events)
+        } else if !m.capabilities.features.contains("usage") && (in_tok.is_some() || out_tok.is_some()) {
+            events.push(m.emit(.UsageReported {
+                input: in_tok ?? 0,
+                output: out_tok ?? 0,
+                cache_read: cr_tok,
+                cache_write: cw_tok,
+            }, now_ms))
+        }
+    } else if kind == "available_commands_update" {
+        if acp_extract_available_commands(update) is .Some(cmds) {
+            events.push(m.emit(.CommandsUpdated { commands: cmds }, now_ms))
+        }
+    } else if kind == "session_info_update" {
+        if acp_json_opt_str(update, "title") is .Some(title) {
+            if m.capabilities.features.contains("sessionTitle") && ext_meta(update) is .Some(meta)
+                && ext_member(meta,"titleSource",["fallback","unset"]) { return events }
+            if !title.is_empty() {
+                events.push(m.emit(.TitleUpdated { title }, now_ms))
+            }
+        }
+    } else if kind == "config_option_update" {
+        m.config_options(update)
+        if acp_json_opt_field(update, "configOptions") is .Some(arr_c) {
+            let arr = arr_c
+            loop {
+                let .Some(item) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_opt_str(item, "id") is .Some(id_s) {
+                    if id_s == "model" {
+                        if acp_json_opt_str(item, "currentValue") is .Some(mv) {
+                            events.push(m.emit(.ModelChanged { model: mv }, now_ms))
+                        }
+                    }
+                }
+                continue
+            }
+        }
+    }
+    events
+}
+
+/// Handles an incoming ACP `session/request_permission` agent request, binding it to the
+/// active `(sessionId, turnId, requestId)` approval gate.
+pub fn AcpSessionMachine.handle_permission_request(
+    mut m: AcpSessionMachine,
+    rpc_id_raw: str,
+    params_raw: str,
+    now_ms: u64,
+) -> Option<DriverEvent> fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
+    bytes.push_str(params_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid permission request params: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty permission request params" }
+    }
+    // Reject permission requests explicitly addressed to a different native session.
+    if acp_json_opt_str(doc, "sessionId") is .Some(sid) {
+        if !sid.is_empty() && sid != m.native_id {
+            return .None
+        }
+    }
+    let call_id = ""
+    let title = ""
+    if acp_json_opt_field(doc, "toolCall") is .Some(tc) {
+        if acp_json_opt_str(tc, "toolCallId") is .Some(cid) {
+            call_id = cid
+        }
+        if acp_json_opt_str(tc, "title") is .Some(t) {
+            title = t
+        }
+    }
+
+    let allow_opt: Option<str> = .None
+    let reject_opt: Option<str> = .None
+    let all_opts: Vec<str> = Vec.new()
+    if acp_json_opt_field(doc, "options") is .Some(opts_c) {
+        let arr = opts_c
+        loop {
+            let .Some(item) = acp_json_next_elem(mut arr) else { break }
+            let oid = acp_json_opt_str(item, "optionId")
+            let okind = acp_json_opt_str(item, "kind")
+            if oid is .Some(id_s) {
+                all_opts.push(id_s.clone())
+                if okind is .Some(k_s) {
+                    if k_s == "allow_once" && allow_opt.is_none() {
+                        allow_opt = .Some(id_s.clone())
+                    } else if k_s == "reject_once" && reject_opt.is_none() {
+                        reject_opt = .Some(id_s.clone())
+                    }
+                }
+            }
+            continue
+        }
+    }
+
+    let base_req_id = if rpc_id_raw.len() >= 2 && rpc_id_raw.byte(0) == '"' && rpc_id_raw.byte(rpc_id_raw.len() - 1) == '"' {
+        rpc_id_raw[1..rpc_id_raw.len() - 1].clone()
+    } else {
+        rpc_id_raw.clone()
+    }
+    // Disambiguate reused JSON-RPC request IDs so a duplicate reply for an older
+    // request can NEVER close a newer request (W13-03 / PM 180).
+    let req_id = if m.approval_gate.has_seen(base_req_id) || m.form_gate.contains_pending(base_req_id) {
+        "$base_req_id#${m.next_seq}"
+    } else {
+        base_req_id
+    }
+
+    let timeout_ms = acp_json_u64_or(doc, "timeoutMs", 0u64)
+    let deadline_ms = if timeout_ms > 0u64 { now_ms + timeout_ms } else { 0u64 }
+
+    let turn_id = match m.approval_gate.active_turn_id {
+        .Some(t) => t.clone(),
+        .None => return .None,
+    }
+    let registered = if deadline_ms == 0u64 {
+        m.approval_gate.register(
+            req_id,
+            rpc_id_raw,
+            call_id,
+            move allow_opt,
+            move reject_opt,
+            move all_opts,
+        )
+    } else {
+        m.approval_gate.register_with_deadline(
+            req_id,
+            rpc_id_raw,
+            call_id,
+            move allow_opt,
+            move reject_opt,
+            move all_opts,
+            deadline_ms,
+        )
+    }
+    if !registered {
+        return .None
+    }
+    .Some(m.emit(.AppRequest {
+        turn_id,
+        request_id: req_id,
+        kind: "approval",
+        call_id,
+        title,
+        raw_payload: acp_bound_redacted_payload(params_raw, ACP_TOOL_PAYLOAD_CAP_BYTES),
+    }, now_ms))
+}
+
+/// Parses `session/prompt` response stopReason into `(status, optional_error)`.
+pub fn acp_parse_prompt_stop_reason(result_raw: str) -> (str, Option<str>) {
+    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
+    bytes.push_str(result_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return ("completed", .None),
+    }
+    let .Some(doc) = doc_opt else { return ("completed", .None) }
+    match acp_json_opt_str(doc, "stopReason") {
+        .Some(r) => {
+            if r == "cancelled" {
+                ("aborted", .None)
+            } else if r == "refusal" {
+                ("failed", .Some("model_refused"))
+            } else {
+                ("completed", .None)
+            }
+        },
+        .None => ("completed", .None),
+    }
+}

@@ -1,3 +1,4 @@
+import { writeCatalog } from "../catalog-store";
 /*
  * Native cross-runtime skill discovery, symlink sharing, `~/.agents/skills` deduplication,
  * and ownership tracking (`skill_applied`), aligned with Magpie's `skills.go` & `skills_shared.go`.
@@ -20,6 +21,11 @@ import { join, resolve, sep } from "node:path";
 import type { SkillNativePlace } from "@yuki/client-contracts";
 import type { ResolvedSkillRoot } from "@yuki/runtimes";
 import {
+  skillDedupNative,
+  skillPlanNativeSync,
+  type NativeSkillDiskEntryInput,
+} from "@yuki/native";
+import {
   messageOf,
   type Store,
   sqlText,
@@ -32,7 +38,6 @@ import {
   ensurePlaced,
   isOurs,
   MARKER,
-  sameFolder,
   sharedSkillsDir,
   standingAt,
   takeAway,
@@ -74,6 +79,10 @@ export class SkillAppliedStore {
     private readonly store: Store,
     private readonly now: () => number = Date.now,
   ) {}
+
+  async change(work: () => void): Promise<void> {
+    await writeCatalog(this.store, work);
+  }
 
   list(): AppliedSkillRecord[] {
     return this.store
@@ -169,6 +178,26 @@ function isWithin(path: string, root: string): boolean {
   return a === b || a.startsWith(`${b}${sep}`);
 }
 
+/** Whether `real` holds a `.yuki-skill.json` marker belonging to a catalog skill. */
+function isCatalogMarkedCopy(real: string): boolean {
+  try {
+    const markerPath = join(real, MARKER);
+    if (!statSync(markerPath).isFile()) {
+      return false;
+    }
+    const parsed: unknown = JSON.parse(readFileSync(markerPath, "utf8"));
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "id" in parsed &&
+      typeof parsed.id === "string" &&
+      !parsed.id.startsWith(NATIVE_SKILL_PREFIX)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Scan every runtime's skills directory and `~/.agents/skills` for user-owned skills that are
  * not managed inside Yuki's `<dataDir>/skills/` library.
@@ -197,15 +226,13 @@ export function discoverNativeSkills(options: {
     { where: "agents", directory: sharedDir },
   ];
 
-  const byReal = new Map<
-    string,
-    {
-      name: string;
-      description: string;
-      frontmatter: "ok" | "unreadable";
-      places: SkillNativePlace[];
-    }
-  >();
+  const scanned: {
+    where: string;
+    targetPath: string;
+    realPath: string;
+    entryName: string;
+    fact: NativeSkillDiskEntryInput;
+  }[] = [];
 
   for (const scan of placesToScan) {
     let entries;
@@ -216,21 +243,24 @@ export function discoverNativeSkills(options: {
     }
     for (const entry of entries) {
       const targetPath = join(scan.directory, entry.name);
-      // Skip links/copies that Yuki itself created when sharing a native skill.
       const appliedRec = appliedByTarget.get(
         `${scan.where}\u0000${resolve(targetPath)}`,
       );
-      if (appliedRec !== undefined) {
-        const standing = standingAt(
-          nativeSkillId(appliedRec.sourcePath),
-          appliedRec.sourcePath,
-          targetPath,
+      const skipAppliedOurs =
+        appliedRec !== undefined &&
+        isOurs(
+          standingAt(
+            nativeSkillId(appliedRec.sourcePath),
+            appliedRec.sourcePath,
+            targetPath,
+          ),
         );
-        if (isOurs(standing)) {
-          continue;
-        }
-      }
-      if (catalogTaken(entry.name) || skillFile(targetPath) === undefined) {
+      const skipCatalogTaken = catalogTaken(entry.name);
+      if (
+        skipAppliedOurs ||
+        skipCatalogTaken ||
+        skillFile(targetPath) === undefined
+      ) {
         continue;
       }
       let real: string;
@@ -239,80 +269,63 @@ export function discoverNativeSkills(options: {
       } catch {
         continue;
       }
-      // Skip links into Yuki's own catalog directory.
-      if (isWithin(real, libraryDir)) {
-        continue;
-      }
-      // Skip marked copies that belong to a catalog skill.
-      try {
-        if (statSync(join(real, MARKER)).isFile()) {
-          const parsed = JSON.parse(
-            readFileSync(join(real, MARKER), "utf8"),
-          ) as { id?: unknown };
-          if (
-            typeof parsed.id === "string" &&
-            !parsed.id.startsWith(NATIVE_SKILL_PREFIX)
-          ) {
-            continue;
-          }
-        }
-      } catch {
-        // Not a marked copy.
-      }
-      const existing = byReal.get(real);
-      if (existing !== undefined) {
-        if (
-          !existing.places.some(
-            (p) => p.where === scan.where && sameFolder(p.path, targetPath),
-          )
-        ) {
-          existing.places.push({ where: scan.where, path: targetPath });
-        }
-        continue;
-      }
-      let about;
-      try {
-        about = identityOf(
-          readFileSync(skillFile(real) ?? "", "utf8"),
-          entry.name,
-        );
-      } catch {
-        about = undefined;
-      }
-      byReal.set(real, {
-        name: about?.name ?? entry.name,
-        description: about?.description ?? "",
-        frontmatter: about?.frontmatter ?? "ok",
-        places: [{ where: scan.where, path: targetPath }],
+      const skipLibraryOrCatalogCopy =
+        isWithin(real, libraryDir) || isCatalogMarkedCopy(real);
+      const targetKey = norm(targetPath).replace(/^\\\\\?\\/u, "");
+      scanned.push({
+        where: scan.where,
+        targetPath,
+        realPath: real,
+        entryName: entry.name,
+        fact: {
+          where: scan.where,
+          targetPathKey: targetKey,
+          realPathKey: real,
+          isWithinShared: isWithin(real, sharedDir),
+          skipAppliedOurs,
+          skipCatalogTaken,
+          skipLibraryOrCatalogCopy,
+        },
       });
     }
   }
 
+  const groups = skillDedupNative(
+    scanned.map((item) => item.fact),
+    roots,
+  );
   const result: NativeSkill[] = [];
-  for (const [realPath, info] of byReal) {
-    const inShared =
-      info.places.some((place) => place.where === "agents") ||
-      isWithin(realPath, sharedDir);
-    const nativeRuntimes = [
-      ...new Set(
-        info.places
-          .filter((place) => place.where !== "agents")
-          .map((place) => place.where),
-      ),
-    ];
-    const sharedRuntimes = inShared
-      ? roots.filter((root) => root.readsShared).map((root) => root.runtime)
-      : [];
+  for (const group of groups) {
+    const first = scanned[group.firstEntryIndex];
+    if (first === undefined) {
+      continue;
+    }
+    let about: ReturnType<typeof identityOf> = undefined;
+    try {
+      about = identityOf(
+        readFileSync(skillFile(first.realPath) ?? "", "utf8"),
+        first.entryName,
+      );
+    } catch {
+      about = undefined;
+    }
+    const places: SkillNativePlace[] = [];
+    for (const idx of group.placeIndices) {
+      const item = scanned[idx];
+      if (item !== undefined) {
+        places.push({ where: item.where, path: item.targetPath });
+      }
+    }
     result.push({
-      id: nativeSkillId(realPath),
-      name: info.name,
-      description: info.description,
-      frontmatter: info.frontmatter,
-      realPath,
-      places: info.places,
-      inShared,
-      nativeRuntimes,
-      sharedRuntimes,
+      id: nativeSkillId(first.realPath),
+      name: about?.name ?? first.entryName,
+      description: about?.description ?? "",
+      frontmatter: about?.frontmatter ?? "ok",
+      realPath: first.realPath,
+      places,
+      inShared: group.inShared,
+      nativeRuntimes: group.nativeRuntimes,
+      sharedRuntimes: group.sharedRuntimes,
     });
   }
   return result.sort((a, b) => a.name.localeCompare(b.name));
@@ -346,17 +359,21 @@ export async function syncNativeSkill(options: {
   const { skill, wantedRuntimes, roots, applied, symlink, toBackups, warn } =
     options;
   const errors: Record<string, string> = {};
-  const covered = new Set<string>([
-    ...skill.nativeRuntimes,
-    ...skill.sharedRuntimes,
-  ]);
   const rootByRuntime = new Map(roots.map((root) => [root.runtime, root]));
+  const existingApplied = applied.forSource(skill.realPath);
+  const wantedList = [...wantedRuntimes];
+  const plan = skillPlanNativeSync({
+    nativeRuntimes: skill.nativeRuntimes,
+    sharedRuntimes: skill.sharedRuntimes,
+    wantedRuntimes: wantedList,
+    rootRuntimes: roots.map((root) => root.runtime),
+    appliedRuntimes: existingApplied.map((rec) => rec.runtime),
+  });
 
   // 1. Remove Yuki-applied links/copies for runtimes no longer wanted (or now natively covered).
-  for (const rec of applied.forSource(skill.realPath)) {
-    const stillNeeded =
-      wantedRuntimes.has(rec.runtime) && !covered.has(rec.runtime);
-    if (stillNeeded) {
+  for (const idx of plan.retractIndices) {
+    const rec = existingApplied[idx];
+    if (rec === undefined) {
       continue;
     }
     try {
@@ -366,7 +383,9 @@ export async function syncNativeSkill(options: {
         rec.targetPath,
         toBackups(`${rec.runtime}-${skill.name}`),
       );
-      applied.forget(rec.runtime, rec.targetPath);
+      await applied.change(() => {
+        applied.forget(rec.runtime, rec.targetPath);
+      });
     } catch (error) {
       const detail = messageOf(error);
       errors[rec.runtime] = detail;
@@ -377,10 +396,7 @@ export async function syncNativeSkill(options: {
   }
 
   // 2. Place symlinks/copies for wanted runtimes that do not already own/share the skill.
-  for (const runtime of wantedRuntimes) {
-    if (covered.has(runtime)) {
-      continue;
-    }
+  for (const runtime of plan.placeRuntimes) {
     const root = rootByRuntime.get(runtime);
     if (root === undefined) {
       continue;
@@ -394,12 +410,14 @@ export async function syncNativeSkill(options: {
       aside: toBackups(`${runtime}-${skill.name}`),
     });
     if (standing.state === "linked" || standing.state === "copied") {
-      applied.record({
-        sourcePath: skill.realPath,
-        skillName: skill.name,
-        runtime,
-        targetPath,
-        mode: standing.state === "copied" ? "copy" : "link",
+      await applied.change(() => {
+        applied.record({
+          sourcePath: skill.realPath,
+          skillName: skill.name,
+          runtime,
+          targetPath,
+          mode: standing.state === "copied" ? "copy" : "link",
+        });
       });
     } else if (standing.state === "error") {
       errors[runtime] = standing.detail;

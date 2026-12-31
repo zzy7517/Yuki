@@ -1,0 +1,281 @@
+namespace yuki_server
+
+// ============================================================================
+// Unit Tests (`D07 Places` — Wave 12 P1 Ops & 0085 `places_clone` Table Cutover)
+// ============================================================================
+
+test "D07 domain_places_ops exports exact 10 canonical ops (6 P0 + 4 P1)" {
+    let ops = domain_places_ops()
+    assert ops.len() == 10u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        assert ops[i].target == "places"
+        assert ops[i].name == "places.${ops[i].action}"
+        assert seen.lookup(ops[i].name).is_none()
+        seen.insert(ops[i].name.clone(), true)
+    }
+    assert seen.lookup("places.mkdir").is_some()
+    assert seen.lookup("places.search").is_some()
+    assert seen.lookup("places.repos").is_some()
+    assert seen.lookup("places.importRecent").is_some()
+}
+
+priv layer DplListFailure(code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        fail std.sys.io_of(code, dir)
+    }
+    ..
+}
+
+test "D07 domain_places: directory access, mkdir safety, bounded search, repos, and importRecent" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d07-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let base_dir = std.path.join(tmp.path(), "root")
+        std.sys.Fs.create_dir(base_dir)?
+        let args = "{\"path\":${std.json.encode<str>(base_dir)}}"
+        for (code, expected) in [(std.os.EPERM, "denied"), (std.os.EACCES, "denied"), (std.os.EIO, "other")] {
+            let result = provide { DplListFailure(code) } {
+                domain_places_dispatch(db, mut rt, "places", "list", args, caller, now)
+            }
+            let .Some(.Err { problem_code: .Some(problem), .. }) = result else { assert false; continue }
+            assert problem == expected
+        }
+
+        // 1. places.mkdir: rejects `..` traversal, invalid folder names, `.git`, symlink parent escape.
+        let outside_dir = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.create_dir(outside_dir)?
+        let sym_parent = std.path.join(base_dir, "sym-escape")
+        std.sys.Fs.symlink(outside_dir, sym_parent)?
+
+        let bad_dotdot = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":\"${base_dir}/../outside\",\"name\":\"x\"}",
+            caller,
+            now,
+        )
+        assert bad_dotdot is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        let bad_name = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\"../escape\"}",
+            caller,
+            now,
+        )
+        assert bad_name is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        let bad_git = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\".git\"}",
+            caller,
+            now,
+        )
+        assert bad_git is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        // M-047: Existing symlink parents & symlink ancestors resolve via `realpath` (e.g. `/var`, `/tmp`).
+        let ok_sym = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(sym_parent)},\"name\":\"sub\"}",
+            caller,
+            now,
+        )
+        assert ok_sym is .Some(.Ok { .. })
+        let outside_sub = std.path.join(outside_dir, "sub")
+        assert std.sys.Fs.exists(outside_sub) ?? false
+
+        let ancestor_sym_parent = std.path.join(sym_parent, "sub")
+        let ok_ancestor_sym = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(ancestor_sym_parent)},\"name\":\"via-ancestor\"}",
+            caller,
+            now,
+        )
+        assert ok_ancestor_sym is .Some(.Ok { .. })
+        assert std.sys.Fs.exists(std.path.join(outside_sub, "via-ancestor")) ?? false
+
+        // Trailing and leading spaces in folder names MUST be rejected (not silently trimmed).
+        let bad_trailing_ws = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\"trailing \"}",
+            caller,
+            now,
+        )
+        assert bad_trailing_ws is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        let bad_leading_ws = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\" leading\"}",
+            caller,
+            now,
+        )
+        assert bad_leading_ws is .Some(.Err { problem_code: .Some("invalid"), .. })
+
+        // Valid mkdir creates directory and returns PlaceRef; second call refuses `exists`.
+        let mk_ok = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\"alpha-app\"}",
+            caller,
+            now,
+        )
+        let .Some(.Ok { result_json: mk_json, .. }) = mk_ok else { assert false; return }
+        assert mk_json.contains("alpha-app")
+        let alpha_path = std.path.join(base_dir, "alpha-app")
+        assert std.sys.Fs.exists(alpha_path) ?? false
+        let mk_dup = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "mkdir",
+            "{\"parent\":${std.json.encode<str>(base_dir)},\"name\":\"alpha-app\"}",
+            caller,
+            now,
+        )
+        assert mk_dup is .Some(.Err { problem_code: .Some("exists"), .. })
+
+        // 2. places.search: bounded depth, skips node_modules & symlinks, enforces result limit.
+        let nm_dir = std.path.join(base_dir, "node_modules")
+        std.sys.Fs.create_dir(nm_dir)?
+        std.sys.Fs.create_dir(std.path.join(nm_dir, "alpha-hidden"))?
+        std.sys.Fs.create_dir(std.path.join(base_dir, "alpha-two"))?
+        std.sys.Fs.create_dir(std.path.join(alpha_path, ".git"))?
+        // Search under isolated temp `base_dir` via helper + via dispatch with typed path.
+        let sr_res = dpl_search_dir_root(db, "primary", base_dir, "alpha", 1u64)
+        let .Ok { result_json: sr_json, .. } = sr_res else { assert false; return }
+        assert sr_json.contains("alpha-app")
+        assert !sr_json.contains("alpha-hidden")
+        assert sr_json.contains("\"truncated\":true")
+        assert sr_json.contains("\"git\":true")
+
+        let typed_sr = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "search",
+            "{\"query\":${std.json.encode<str>("$base_dir/alpha")},\"limit\":10}",
+            caller,
+            now,
+        )
+        let .Some(.Ok { result_json: tsr_json, .. }) = typed_sr else { assert false; return }
+        assert tsr_json.contains("alpha-app")
+        assert tsr_json.contains("alpha-two")
+        assert !tsr_json.contains("sym-escape")
+
+        // Traversal query returns empty matches safely.
+        let bad_sr = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "search",
+            "{\"query\":\"${base_dir}/../outside\"}",
+            caller,
+            now,
+        )
+        let .Some(.Ok { result_json: bsr_json, .. }) = bad_sr else { assert false; return }
+        assert bsr_json.contains("\"matches\":[]")
+
+        // 3. places.repos: returns valid ReposResult (available: false or true) cleanly.
+        let rp_res = domain_places_dispatch(db, mut rt, "places", "repos", "{\"query\":\"\"}", caller, now)
+        let .Some(.Ok { result_json: rp_json, .. }) = rp_res else { assert false; return }
+        assert rp_json.contains("\"available\":")
+
+        // 4. places.importRecent: returns `{ "added": 0 }`.
+        let ir_res = domain_places_dispatch(db, mut rt, "places", "importRecent", "{}", caller, now)
+        assert ir_res is .Some(.Ok { result_json: "{\"added\":0}", .. })
+    }
+}
+
+test "D07 0085 places_clone table stores clone lifecycle & PIDs without touching setting('places.clones')" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d07-0085")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 5_000i64)
+
+        let partial = std.path.join(tmp.path(), "partial")
+        std.sys.Fs.create_dir(partial)?
+
+        let rec = DplCloneRecord {
+            id: "clone-norm-1",
+            machine_id: "primary",
+            repo: "org/repo",
+            target_path: partial.clone(),
+            target_display: "~/partial",
+            status: "running",
+            failure_code: .None,
+            failure_detail: .None,
+            started_at: 5_000i64,
+            ended_at: .None,
+        }
+        dpl_upsert_clone_record(db, move rec, 5_000i64)?
+        dpl_track_clone_pid(db, "clone-norm-1", 999_999i64, partial, 5_000i64)?
+
+        // Persisted in `places_clone`, NEVER in `setting('places.clones')` or `setting('places.clone_pids')`.
+        assert host_db_get_setting(db, "places.clones")?.is_none()
+        assert host_db_get_setting(db, "places.clone_pids")?.is_none()
+        assert db.query_i64("SELECT count(*) FROM places_clone WHERE id='clone-norm-1' AND pid=999999 AND status='running';")? == 1i64
+        assert !dpl_clone_was_cancelled(db, "clone-norm-1")
+
+        // State projection reads `places_clone` directly.
+        let .Some(snap) = domain_places_project_state(db, rt, "places", false, 5_010i64) else { assert false; return }
+        assert snap.sections[1].name == "clones"
+        assert snap.sections[1].json.contains("clone-norm-1")
+
+        // Untrack clears pid column only.
+        let untracked = dpl_untrack_clone_pid(db, "clone-norm-1", 5_020i64)?
+        assert untracked is .Some(DplTrackedClonePid { clone_id: "clone-norm-1", pid: 999_999i64, .. })
+        assert db.query_i64("SELECT count(*) FROM places_clone WHERE id='clone-norm-1' AND pid IS NULL;")? == 1i64
+
+        // Cancel transitions status='cancelled', sets ended_at, and is reflected by `dpl_clone_was_cancelled`.
+        let cancel_res = domain_places_dispatch(
+            db,
+            mut rt,
+            "places",
+            "cancelClone",
+            "{\"cloneId\":\"clone-norm-1\"}",
+            caller,
+            5_030i64,
+        )
+        assert cancel_res is .Some(.Ok { result_json: "{\"cancelled\":true}", .. })
+        assert dpl_clone_was_cancelled(db, "clone-norm-1")
+
+        // Expired completed clones are filtered out after PLACES_CLONE_SHOWN_MS.
+        assert dpl_load_clones(db, 5_030i64 + PLACES_CLONE_SHOWN_MS)?.len() == 1u64
+        assert dpl_load_clones(db, 5_030i64 + PLACES_CLONE_SHOWN_MS + 1i64)?.is_empty()
+    }
+}

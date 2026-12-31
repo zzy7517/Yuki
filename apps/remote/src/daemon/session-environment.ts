@@ -1,4 +1,3 @@
-import type { SessionOptions } from "@botiverse/oar";
 import {
   isIsolatedProfileRuntime,
   type RustSessionActivation,
@@ -11,6 +10,7 @@ import {
   ProfileRemovedError,
   ProfileStorageError,
   type ProfileEnvOverlay,
+  type SessionOptions,
 } from "@yuki/runtimes";
 import {
   resolveRustSessionEnv,

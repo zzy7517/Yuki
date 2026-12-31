@@ -1,0 +1,1054 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 5 Track 4: Long-lived NDJSON JSON-RPC 2.0 service for N5 Workspaces &
+// LayerFS (`yuki-server workspace-serve`).
+//
+// Wraps `workspace_engine.blood` (pre-delete live `dev:ino` + `keepIgnoredFiles`
+// + `claim` recheck + EIO fail-closed + LayerFS ghost live recheck + Git
+// comparison/status + safe rollback) behind strict 4 MiB line framing with
+// `\n` boundary resync (`discard_until_newline`) and clean SIGTERM/SIGINT/EOF
+// exit 0.
+// ============================================================================
+
+priv const WS_SERVE_MAX_LINE_BYTES: u64 = 4_194_304
+priv const WS_SERVE_DEFAULT_TIMEOUT_MS: u64 = 15_000
+priv const WS_SERVE_TOKEN_STDIN: u64 = 1
+priv const WS_SERVE_TOKEN_SIGNAL: u64 = 2
+
+priv struct WsServeState {
+    cleanup_guard: WsCleanupGuard
+}
+
+priv struct WsServeDispatchOutcome {
+    reply_json: str
+    should_shutdown: bool
+}
+
+priv struct WsServeDrainResult {
+    replies: Vec<str>
+    should_shutdown: bool
+    discard_until_newline: bool
+}
+
+priv fn ws_serve_write_line(line: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn ws_serve_ok_json(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+priv fn ws_serve_err_json(id_raw: str, code: i64, message: str) -> str {
+    let msg_json = std.json.encode<str>(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg_json}}"
+}
+
+priv fn ws_serve_extract_id_raw(doc: std.json.Cursor) -> str {
+    let .Some(id_cur) = acp_json_opt_field(doc, "id") else { return "null" }
+    let kind = try {
+        id_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return "null",
+    }
+    match kind {
+        .Str => match try id_cur.as_str() {
+            .Ok(s) => std.json.encode<str>(s),
+            .Err(_) => "null",
+        },
+        .Number => match try id_cur.as_i64() {
+            .Ok(n) => "$n",
+            .Err(_) => match try id_cur.as_u64() {
+                .Ok(u) => "$u",
+                .Err(_) => "null",
+            },
+        },
+        _ => "null",
+    }
+}
+
+priv fn ws_serve_opt_nonempty_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match acp_json_opt_str(c, key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn ws_serve_require_params(params_opt: Option<std.json.Cursor>, method: str) -> std.json.Cursor fails { ServerError } {
+    match params_opt {
+        .Some(p) => {
+            let k = try {
+                p.kind()?
+            } catch {
+                err => fail ServerError.InvalidArg { detail: "$method params invalid: ${err.format()}" },
+            }
+            if !(k is .Object) {
+                fail ServerError.InvalidArg { detail: "$method params must be a JSON object" }
+            }
+            p
+        },
+        .None => fail ServerError.InvalidArg { detail: "$method requires params object" },
+    }
+}
+
+priv fn ws_serve_parse_str_array(arr_cur: std.json.Cursor) -> Vec<str> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected string array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of strings" }
+    }
+    let out: Vec<str> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let s = try {
+            item.as_str()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "array element must be string: ${err.format()}" },
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn ws_serve_parse_u64_set(arr_cur: std.json.Cursor) -> Set<u64> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected u64 array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of integers" }
+    }
+    let out: Set<u64> = Set.new()
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let v = try {
+            item.as_u64()?
+        } catch {
+            err => fail ServerError.InvalidArg { detail: "array element must be non-negative integer: ${err.format()}" },
+        }
+        let _ = out.insert(v)
+    }
+    out
+}
+
+priv fn ws_serve_parse_claims(arr_cur: std.json.Cursor) -> Vec<WsClaim> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected claims array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of claims" }
+    }
+    let out: Vec<WsClaim> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        out.push(WsClaim {
+            task_id: acp_json_opt_str(item, "taskId") ?? "",
+            directory_id: acp_json_opt_str(item, "directoryId") ?? "",
+            path: acp_json_opt_str(item, "path") ?? "",
+            finished: acp_json_bool_or(item, "finished", false),
+            running: acp_json_bool_or(item, "running", false),
+        })
+    }
+    out
+}
+
+priv fn ws_serve_parse_snapshots(arr_cur: std.json.Cursor) -> Vec<WsLivePreDeleteSnapshot> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected liveSnapshots array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of liveSnapshots" }
+    }
+    let out: Vec<WsLivePreDeleteSnapshot> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let claims = match acp_json_opt_field(item, "claims") {
+            .Some(c) => ws_serve_parse_claims(c)?,
+            .None => [],
+        }
+        out.push(WsLivePreDeleteSnapshot {
+            claims,
+            keep_ignored_files: acp_json_bool_or(item, "keepIgnoredFiles", true),
+            discard_changes: acp_json_bool_or(item, "discardChanges", false),
+        })
+    }
+    out
+}
+
+priv fn ws_serve_compare_state_str(st: WsCompareState) -> str {
+    match st {
+        .Error => "error",
+        .Missing => "missing",
+        .Unborn => "unborn",
+        .Unrelated => "unrelated",
+        .Crossed => "crossed",
+        .Detached => "detached",
+        .Same => "same",
+        .Merged => "merged",
+        .Ahead => "ahead",
+        .Equivalent => "equivalent",
+        .Diverged => "diverged",
+    }
+}
+
+priv fn ws_serve_handle_dir_identity(params_opt: Option<std.json.Cursor>) -> str needs { std.sys.Fs } fails { ServerError } {
+    let p = ws_serve_require_params(params_opt, "workspace.dirIdentity")?
+    let .Some(path) = acp_json_opt_str(p, "path") else {
+        fail ServerError.InvalidArg { detail: "workspace.dirIdentity requires path" }
+    }
+    match ws_directory_identity(path) {
+        .Some(id) => "{\"identity\":${std.json.encode<str>(id)}}",
+        .None => "{\"identity\":null}",
+    }
+}
+
+priv fn ws_serve_handle_at_risk(
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let p = ws_serve_require_params(params_opt, "workspace.atRiskIgnoredFiles")?
+    let .Some(wt_path) = ws_serve_opt_nonempty_str(p, "worktreePath") else {
+        fail ServerError.InvalidArg { detail: "workspace.atRiskIgnoredFiles requires worktreePath" }
+    }
+    let checkout_path = ws_serve_opt_nonempty_str(p, "checkoutPath")
+    let timeout_ms = acp_json_u64_or(p, "timeoutMs", WS_SERVE_DEFAULT_TIMEOUT_MS)
+    let risk = ws_at_risk_ignored_files(wt_path, checkout_path, timeout_ms)?
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_u64("count", risk.count)
+    w.field_bool("complete", risk.complete)
+    w.key("samplePaths")
+    w.begin_array()
+    for i in 0..risk.sample_paths.len() {
+        w.str(risk.sample_paths[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn ws_serve_handle_discover(
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let p = ws_serve_require_params(params_opt, "workspace.discoverWorktrees")?
+    let .Some(repo_path) = ws_serve_opt_nonempty_str(p, "repoPath") else {
+        fail ServerError.InvalidArg { detail: "workspace.discoverWorktrees requires repoPath" }
+    }
+    let timeout_ms = acp_json_u64_or(p, "timeoutMs", WS_SERVE_DEFAULT_TIMEOUT_MS)
+    let entries = ws_discover_worktrees(repo_path, timeout_ms)?
+    let w = std.json.Writer.with_capacity(128 + entries.len() * 96)
+    w.begin_object()
+    w.key("worktrees")
+    w.begin_array()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        w.begin_object()
+        w.field_str("path", e.path)
+        w.field_str("head", e.head)
+        match e.branch {
+            .Some(b) => w.field_str("branch", b),
+            .None => w.field_null("branch"),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn ws_serve_handle_compare(
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let p = ws_serve_require_params(params_opt, "workspace.compareRepo")?
+    let .Some(repo_path) = ws_serve_opt_nonempty_str(p, "repoPath") else {
+        fail ServerError.InvalidArg { detail: "workspace.compareRepo requires repoPath" }
+    }
+    let timeout_ms = acp_json_u64_or(p, "timeoutMs", WS_SERVE_DEFAULT_TIMEOUT_MS)
+    let fresh_str = acp_json_opt_str(p, "freshness") ?? "cached"
+    let freshness = if fresh_str == "fetched" {
+        WsFreshness.Fetched
+    } else if fresh_str == "failed" {
+        WsFreshness.Failed
+    } else {
+        WsFreshness.Cached
+    }
+    let opts = WsCompareOptions {
+        remote_name: ws_serve_opt_nonempty_str(p, "remoteName"),
+        default_branch: acp_json_opt_str(p, "defaultBranch") ?? "",
+        base: acp_json_opt_str(p, "base") ?? "",
+        explicit_base: acp_json_bool_or(p, "explicitBase", false),
+        task_branch_prefix: acp_json_opt_str(p, "taskBranchPrefix") ?? "",
+        saved_comparison: ws_serve_opt_nonempty_str(p, "savedComparison"),
+    }
+    let cmp = ws_compare_repo(repo_path, opts, freshness, timeout_ms)?
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("branches")
+    w.begin_array()
+    for i in 0..cmp.branches.len() {
+        w.str(cmp.branches[i])
+    }
+    w.end_array()
+    match cmp.target {
+        .Some(t) => w.field_str("target", t),
+        .None => w.field_null("target"),
+    }
+    match cmp.target_oid {
+        .Some(o) => w.field_str("targetOid", o),
+        .None => w.field_null("targetOid"),
+    }
+    match cmp.branch {
+        .Some(b) => w.field_str("branch", b),
+        .None => w.field_null("branch"),
+    }
+    w.field_str("state", ws_serve_compare_state_str(cmp.state))
+    w.key("counts")
+    w.begin_object()
+    w.field_u64("staged", cmp.counts.staged.to_u64())
+    w.field_u64("unstaged", cmp.counts.unstaged.to_u64())
+    w.field_u64("untracked", cmp.counts.untracked.to_u64())
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn ws_serve_handle_safe_take_away(
+    mut state: WsServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let p = ws_serve_require_params(params_opt, "workspace.safeTakeAway")?
+    let .Some(task_id) = ws_serve_opt_nonempty_str(p, "taskId") else {
+        fail ServerError.InvalidArg { detail: "workspace.safeTakeAway requires taskId" }
+    }
+    let .Some(directory_id) = ws_serve_opt_nonempty_str(p, "directoryId") else {
+        fail ServerError.InvalidArg { detail: "workspace.safeTakeAway requires directoryId" }
+    }
+    let .Some(worktree_path) = ws_serve_opt_nonempty_str(p, "worktreePath") else {
+        fail ServerError.InvalidArg { detail: "workspace.safeTakeAway requires worktreePath" }
+    }
+    let discard_changes = acp_json_bool_or(p, "discardChanges", false)
+    let keep_ignored_files = acp_json_bool_or(p, "keepIgnoredFiles", true)
+    let delete_branch = acp_json_bool_or(p, "deleteBranch", false)
+    let timeout_ms = acp_json_u64_or(p, "timeoutMs", WS_SERVE_DEFAULT_TIMEOUT_MS)
+
+    let req = WsTakeRequest {
+        task_id,
+        directory_id,
+        worktree_path,
+        project_path: ws_serve_opt_nonempty_str(p, "projectPath"),
+        expected_dir_identity: ws_serve_opt_nonempty_str(p, "expectedDirIdentity"),
+        discard_changes,
+        keep_ignored_files,
+        delete_branch,
+        branch: ws_serve_opt_nonempty_str(p, "branch"),
+    }
+
+    let snapshots: Vec<WsLivePreDeleteSnapshot> = match acp_json_opt_field(p, "liveSnapshots") {
+        .Some(arr) => ws_serve_parse_snapshots(arr)?,
+        .None => {
+            let claims = match acp_json_opt_field(p, "liveClaims") {
+                .Some(c) => ws_serve_parse_claims(c)?,
+                .None => [],
+            }
+            let live_keep = acp_json_bool_or(p, "liveKeepIgnoredFiles", keep_ignored_files)
+            let live_discard = acp_json_bool_or(p, "liveDiscardChanges", discard_changes)
+            [
+                WsLivePreDeleteSnapshot {
+                    claims,
+                    keep_ignored_files: live_keep,
+                    discard_changes: live_discard,
+                },
+            ]
+        },
+    }
+    if snapshots.len() == 0 {
+        snapshots.push(WsLivePreDeleteSnapshot {
+            claims: [],
+            keep_ignored_files,
+            discard_changes,
+        })
+    }
+
+    let snap_cursor: u64 = 0
+    let out = ws_safe_take_away_worktree_live(
+        mut state.cleanup_guard,
+        req,
+        { =>
+            let idx = if snap_cursor < snapshots.len() { snap_cursor } else { snapshots.len() - 1 }
+            snap_cursor += 1
+            snapshots[idx].clone()
+        },
+        timeout_ms,
+    )?
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    match out {
+        .Removed { branch_deleted } => {
+            w.field_str("outcome", "removed")
+            w.field_bool("branchDeleted", branch_deleted)
+        },
+        .Absent => w.field_str("outcome", "absent"),
+        .SkippedBusy => w.field_str("outcome", "skipped_busy"),
+        .AbortedReclaimed => w.field_str("outcome", "aborted_reclaimed"),
+        .AbortedRunning => w.field_str("outcome", "aborted_running"),
+        .AbortedIdentityChanged => w.field_str("outcome", "aborted_identity_changed"),
+        .AbortedProjectRoot => w.field_str("outcome", "aborted_project_root"),
+        .KeptUncommitted => w.field_str("outcome", "kept_uncommitted"),
+        .KeptUnreadable => w.field_str("outcome", "kept_unreadable"),
+        .KeptIgnoredFiles { count, sample_paths, complete } => {
+            w.field_str("outcome", "kept_ignored_files")
+            w.field_u64("count", count)
+            w.field_bool("complete", complete)
+            w.key("samplePaths")
+            w.begin_array()
+            for i in 0..sample_paths.len() {
+                w.str(sample_paths[i])
+            }
+            w.end_array()
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn ws_serve_handle_safe_rollback(
+    params_opt: Option<std.json.Cursor>,
+) -> str needs { std.sys.Fs } fails { ServerError } {
+    let p = ws_serve_require_params(params_opt, "workspace.safeRollbackDir")?
+    let .Some(path) = acp_json_opt_str(p, "path") else {
+        fail ServerError.InvalidArg { detail: "workspace.safeRollbackDir requires path" }
+    }
+    let .Some(expected) = acp_json_opt_str(p, "expectedIdentity") else {
+        fail ServerError.InvalidArg { detail: "workspace.safeRollbackDir requires expectedIdentity" }
+    }
+    let res = ws_safe_rollback_directory(path, expected)?
+    let label = match res {
+        .Removed => "removed",
+        .Absent => "absent",
+        .AbortedIdentityChanged => "aborted_identity_changed",
+    }
+    "{\"outcome\":${std.json.encode<str>(label)}}"
+}
+
+priv fn ws_serve_parse_layer_slots(
+    arr_cur: std.json.Cursor,
+    skip_indices: Set<u64>,
+) -> Vec<WsLayerSlot> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected slots array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of layer slots" }
+    }
+    let out: Vec<WsLayerSlot> = []
+    let arr = arr_cur
+    let idx: u64 = 0
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let cur_idx = idx
+        idx += 1
+        if skip_indices.contains(cur_idx) {
+            continue
+        }
+        out.push(WsLayerSlot {
+            workspace: acp_json_opt_str(item, "workspace") ?? "",
+            path: acp_json_opt_str(item, "path") ?? "",
+            directory_id: ws_serve_opt_nonempty_str(item, "directoryId"),
+            claimed_path: ws_serve_opt_nonempty_str(item, "claimedPath"),
+            ghost: acp_json_bool_or(item, "ghost", false),
+            retained: acp_json_bool_or(item, "retained", false),
+        })
+    }
+    out
+}
+
+priv fn ws_serve_parse_layer_tasks(arr_cur: std.json.Cursor) -> Vec<WsLayerTask> fails { ServerError } {
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "expected liveTasks array: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail ServerError.InvalidArg { detail: "expected JSON array of liveTasks" }
+    }
+    let out: Vec<WsLayerTask> = []
+    let arr = arr_cur
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        out.push(WsLayerTask {
+            task_id: acp_json_opt_str(item, "taskId") ?? "",
+            number: acp_json_u64_or(item, "number", 0),
+            directory_id: acp_json_opt_str(item, "directoryId") ?? "",
+            path: ws_serve_opt_nonempty_str(item, "path"),
+            finished: acp_json_bool_or(item, "finished", false),
+            running: acp_json_bool_or(item, "running", false),
+            updated_at: acp_json_u64_or(item, "updatedAt", 0),
+        })
+    }
+    out
+}
+
+priv fn ws_serve_skip_reason(out: WsLayerUnmountOutcome) -> str {
+    match out {
+        .SkippedRunning => "running",
+        .SkippedBusy => "busy",
+        .SkippedRetained => "retained",
+        .SkippedNotMounted => "not-mounted",
+        .Failed { .. } => "broken",
+        .Unmounted => "unmounted",
+    }
+}
+
+/// Evaluates the next LayerFS slot reclamation decision using `ws_reclaim_layer_slots`
+/// with live tasks, claims, and locks so callers re-query live state after EVERY `await`.
+priv fn ws_serve_handle_reclaim_layer_step(
+    state: WsServeState,
+    params_opt: Option<std.json.Cursor>,
+) -> str fails { ServerError } {
+    let p = ws_serve_require_params(params_opt, "workspace.reclaimLayerStep")?
+    let .Some(machine_id) = ws_serve_opt_nonempty_str(p, "machineId") else {
+        fail ServerError.InvalidArg { detail: "workspace.reclaimLayerStep requires machineId" }
+    }
+    let skip_slot_indices = match acp_json_opt_field(p, "handledSlotIndices") {
+        .Some(c) => ws_serve_parse_u64_set(c)?,
+        .None => Set.new(),
+    }
+    let handled_claimed_keys: Set<str> = Set.new()
+    if acp_json_opt_field(p, "handledClaimedKeys") is .Some(c) {
+        let list = ws_serve_parse_str_array(c)?
+        for i in 0..list.len() {
+            let _ = handled_claimed_keys.insert(list[i].clone())
+        }
+    }
+    let slots = match acp_json_opt_field(p, "slots") {
+        .Some(c) => ws_serve_parse_layer_slots(c, skip_slot_indices)?,
+        .None => [],
+    }
+    let initial_claims = match acp_json_opt_field(p, "initialClaims") {
+        .Some(c) => ws_serve_parse_claims(c)?,
+        .None => [],
+    }
+    let live_tasks = match acp_json_opt_field(p, "liveTasks") {
+        .Some(c) => ws_serve_parse_layer_tasks(c)?,
+        .None => [],
+    }
+    let mounted_paths: Set<str> = Set.new()
+    if acp_json_opt_field(p, "mountedPaths") is .Some(c) {
+        let list = ws_serve_parse_str_array(c)?
+        for i in 0..list.len() {
+            let _ = mounted_paths.insert(list[i].clone())
+        }
+    }
+    // Remove already-handled finished task paths from `mounted_paths` AND strip any remaining
+    // slot sharing a handled claimed path so Priority 1/3 never re-emits an already-handled task
+    // across steps (even when multiple slots share the same `claimedPath`), while preserving
+    // `live_tasks` intact for Priority 1/2 live ownership & orphan checks.
+    let handled_claimed_paths: Set<str> = Set.new()
+    for i in 0..live_tasks.len() {
+        let t = live_tasks[i]
+        let key = "task:${t.task_id}:${t.directory_id}"
+        if handled_claimed_keys.contains(key) {
+            if t.path is .Some(tp) {
+                let _ = mounted_paths.remove(tp)
+                let _ = handled_claimed_paths.insert(tp.clone())
+            }
+        }
+    }
+    let filtered_slots: Vec<WsLayerSlot> = []
+    for i in 0..slots.len() {
+        let s = slots[i]
+        let already_handled_claim = match s.claimed_path {
+            .Some(cp) => handled_claimed_paths.contains(cp),
+            .None => !s.path.is_empty() && handled_claimed_paths.contains(s.path),
+        }
+        if !already_handled_claim {
+            filtered_slots.push(s.clone())
+        }
+    }
+    let owned_dirs: Set<str> = Set.new()
+    if acp_json_opt_field(p, "ownedDirs") is .Some(c) {
+        let list = ws_serve_parse_str_array(c)?
+        for i in 0..list.len() {
+            let _ = owned_dirs.insert(list[i].clone())
+        }
+    }
+
+    let step_guard = WsCleanupGuard { taking: state.cleanup_guard.taking.clone() }
+    if acp_json_opt_field(p, "busyTaskIds") is .Some(c) {
+        let list = ws_serve_parse_str_array(c)?
+        for i in 0..list.len() {
+            let _ = step_guard.taking.insert(list[i].clone())
+        }
+    }
+
+    let live = WsLayerLiveState { tasks: live_tasks, cleanup_guard: step_guard }
+    let rep = ws_reclaim_layer_slots(
+        machine_id,
+        filtered_slots,
+        initial_claims,
+        mounted_paths,
+        owned_dirs,
+        true,
+        mut live,
+        { mut _st, _path => WsLayerUnmountOutcome.Unmounted },
+    )
+
+    let w = std.json.Writer.with_capacity(256 + rep.rows.len() * 96)
+    w.begin_object()
+    w.key("skippedRows")
+    w.begin_array()
+    let cand_idx: Option<u64> = .None
+    for i in 0..rep.rows.len() {
+        let row = rep.rows[i]
+        if row.outcome == .Unmounted {
+            cand_idx = .Some(i)
+        } else {
+            w.begin_object()
+            w.field_str("key", row.key)
+            w.field_str("path", row.path)
+            w.field_str("reason", ws_serve_skip_reason(row.outcome))
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.key("candidate")
+    match cand_idx {
+        .Some(ci) => {
+            let row = rep.rows[ci]
+            let is_claimed = row.key.starts_with("task:")
+            w.begin_object()
+            w.field_str("key", row.key)
+            w.field_str("path", row.path)
+            w.field_str("kind", if is_claimed { "claimed" } else { "leftover" })
+            w.end_object()
+        },
+        .None => w.null(),
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Dispatcher & Line-Boundary Resync Framing
+// ============================================================================
+
+priv fn ws_serve_dispatch_line(
+    mut state: WsServeState,
+    line: str,
+) -> WsServeDispatchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = match try cur.next_doc() {
+        .Ok(d) => d,
+        .Err(err) => {
+            return WsServeDispatchOutcome {
+                reply_json: ws_serve_err_json("null", -32700, "invalid JSON: ${err.format()}"),
+                should_shutdown: false,
+            }
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        return WsServeDispatchOutcome {
+            reply_json: ws_serve_err_json("null", -32700, "empty JSON document"),
+            should_shutdown: false,
+        }
+    }
+    let id_raw = ws_serve_extract_id_raw(doc)
+    let .Some(method) = ws_serve_opt_nonempty_str(doc, "method") else {
+        return WsServeDispatchOutcome {
+            reply_json: ws_serve_err_json(id_raw, -32600, "missing method"),
+            should_shutdown: false,
+        }
+    }
+    let params_opt = acp_json_opt_field(doc, "params")
+
+    if method == "shutdown" {
+        return WsServeDispatchOutcome {
+            reply_json: ws_serve_ok_json(id_raw, "{\"ok\":true}"),
+            should_shutdown: true,
+        }
+    }
+    if method == "status" {
+        let locks = state.cleanup_guard.taking.len()
+        return WsServeDispatchOutcome {
+            reply_json: ws_serve_ok_json(
+                id_raw,
+                "{\"ok\":true,\"serverVersion\":${std.json.encode<str>(SERVER_VERSION)},\"activeLocks\":$locks}",
+            ),
+            should_shutdown: false,
+        }
+    }
+
+    let result: Result<str, ServerError> = if method == "workspace.lockTryAcquire" {
+        try {
+            let p = ws_serve_require_params(params_opt, "workspace.lockTryAcquire")?
+            let .Some(tid) = ws_serve_opt_nonempty_str(p, "taskId") else {
+                fail ServerError.InvalidArg { detail: "workspace.lockTryAcquire requires taskId" }
+            }
+            let ok = ws_try_acquire_cleanup_lock(mut state.cleanup_guard, tid)
+            let b = if ok { "true" } else { "false" }
+            "{\"acquired\":$b}"
+        }
+    } else if method == "workspace.lockRelease" {
+        try {
+            let p = ws_serve_require_params(params_opt, "workspace.lockRelease")?
+            let .Some(tid) = ws_serve_opt_nonempty_str(p, "taskId") else {
+                fail ServerError.InvalidArg { detail: "workspace.lockRelease requires taskId" }
+            }
+            let was = state.cleanup_guard.taking.contains(tid)
+            ws_release_cleanup_lock(mut state.cleanup_guard, tid)
+            let b = if was { "true" } else { "false" }
+            "{\"released\":$b}"
+        }
+    } else if method == "workspace.lockIsTaking" {
+        try {
+            let p = ws_serve_require_params(params_opt, "workspace.lockIsTaking")?
+            let .Some(tid) = ws_serve_opt_nonempty_str(p, "taskId") else {
+                fail ServerError.InvalidArg { detail: "workspace.lockIsTaking requires taskId" }
+            }
+            let b = if state.cleanup_guard.taking.contains(tid) { "true" } else { "false" }
+            "{\"taking\":$b}"
+        }
+    } else if method == "workspace.dirIdentity" {
+        try ws_serve_handle_dir_identity(params_opt)
+    } else if method == "workspace.atRiskIgnoredFiles" {
+        try ws_serve_handle_at_risk(params_opt)
+    } else if method == "workspace.discoverWorktrees" {
+        try ws_serve_handle_discover(params_opt)
+    } else if method == "workspace.compareRepo" {
+        try ws_serve_handle_compare(params_opt)
+    } else if method == "workspace.safeTakeAway" {
+        try ws_serve_handle_safe_take_away(mut state, params_opt)
+    } else if method == "workspace.safeRollbackDir" {
+        try ws_serve_handle_safe_rollback(params_opt)
+    } else if method == "workspace.reclaimLayerStep" {
+        try ws_serve_handle_reclaim_layer_step(state, params_opt)
+    } else {
+        return WsServeDispatchOutcome {
+            reply_json: ws_serve_err_json(id_raw, -32601, "unknown method '$method'"),
+            should_shutdown: false,
+        }
+    }
+
+    match result {
+        .Ok(result_json) => WsServeDispatchOutcome {
+            reply_json: ws_serve_ok_json(id_raw, result_json),
+            should_shutdown: false,
+        },
+        .Err(err) => {
+            let code: i64 = match err {
+                ServerError.InvalidArg { .. } => -32602,
+                _ => -32000,
+            }
+            WsServeDispatchOutcome {
+                reply_json: ws_serve_err_json(id_raw, code, err.format()),
+                should_shutdown: false,
+            }
+        },
+    }
+}
+
+priv fn ws_serve_drain_buffer(
+    mut state: WsServeState,
+    mut stdin_buf: std.bytes.Bytes,
+    discard_in: bool,
+) -> WsServeDrainResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let replies: Vec<str> = []
+    let discard_until_newline = discard_in
+    let should_shutdown = false
+
+    loop {
+        if discard_until_newline {
+            let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+            if nl == stdin_buf.len() {
+                stdin_buf.clear()
+                break
+            }
+            stdin_buf.consume(nl + 1)
+            discard_until_newline = false
+            continue
+        }
+
+        let dec = try {
+            decode_line_frame(stdin_buf, WS_SERVE_MAX_LINE_BYTES)?
+        } catch {
+            err => {
+                replies.push(ws_serve_err_json("null", -32700, err.format()))
+                let nl = std.bytes.find_byte(stdin_buf, 0, stdin_buf.len(), '\n')
+                if nl < stdin_buf.len() {
+                    stdin_buf.consume(nl + 1)
+                    continue
+                }
+                stdin_buf.clear()
+                discard_until_newline = true
+                break
+            },
+        }
+        let .Ready { line, consumed } = dec else { break }
+        stdin_buf.consume(consumed)
+        if line.trim().is_empty() {
+            continue
+        }
+        let outcome = ws_serve_dispatch_line(mut state, line)
+        replies.push(outcome.reply_json)
+        if outcome.should_shutdown {
+            should_shutdown = true
+            break
+        }
+    }
+
+    WsServeDrainResult {
+        replies: move replies,
+        should_shutdown,
+        discard_until_newline,
+    }
+}
+
+priv fn ws_serve_watch(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw_token: u64,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ws_serve_run_loop() needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let state = WsServeState {
+        cleanup_guard: WsCleanupGuard.new(),
+    }
+
+    let stdin_watched = false
+    let poll_opt: Option<std.sys.Poller> = try {
+        let p = std.sys.Poll.open()?
+        stdin_watched = ws_serve_watch(mut p, 0i32, WS_SERVE_TOKEN_STDIN)
+        .Some(move p)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        let sigs: Vec<std.sys.Signal> = [.Term, .Int]
+        let sw = std.sys.Signals.open(sigs)?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            if move poll_opt is .Some(p) {
+                let _ = ws_serve_watch(mut p, sfd.raw_fd(), WS_SERVE_TOKEN_SIGNAL)
+                poll_opt = .Some(move p)
+            } else {
+                poll_opt = .None
+            }
+        }
+        .Some(move sw)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    let stdin_buf = std.bytes.Bytes.with_capacity(4096)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let shutdown_requested = false
+    let discard_until_newline = false
+
+    while !shutdown_requested {
+        let drained = ws_serve_drain_buffer(
+            mut state,
+            mut stdin_buf,
+            discard_until_newline,
+        )
+        discard_until_newline = drained.discard_until_newline
+        for i in 0..drained.replies.len() {
+            ws_serve_write_line(drained.replies[i])
+        }
+        if drained.should_shutdown {
+            shutdown_requested = true
+            break
+        }
+
+        let read_stdin_now = false
+        let sig_stop = false
+        match move poll_opt {
+            .Some(p) => {
+                ready.clear()
+                let n = try {
+                    std.sys.Poll.wait(mut p, mut ready, .Some(50_000_000u64))?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                poll_opt = .Some(move p)
+                for i in 0..n {
+                    let tok = ready[i].token.raw
+                    if tok == WS_SERVE_TOKEN_SIGNAL {
+                        if sig_watcher_opt is .Some(sw) {
+                            loop {
+                                let got_sig = try {
+                                    std.sys.Signals.try_recv(sw)?
+                                } catch {
+                                    std.sys.IoError { .. } => .None,
+                                }
+                                match got_sig {
+                                    .None => break,
+                                    .Some(.Term) | .Some(.Int) => {
+                                        sig_stop = true
+                                        break
+                                    },
+                                    .Some(_) => continue,
+                                }
+                            }
+                        }
+                    } else if tok == WS_SERVE_TOKEN_STDIN {
+                        read_stdin_now = true
+                    }
+                }
+                if !stdin_watched {
+                    read_stdin_now = true
+                }
+            },
+            .None => {
+                poll_opt = .None
+                read_stdin_now = true
+            },
+        }
+
+        if sig_stop {
+            break
+        }
+        if !read_stdin_now {
+            continue
+        }
+        let got = try {
+            std.sys.Stdio.read_in(mut stdin_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0 {
+            break
+        }
+    }
+
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    match move poll_opt {
+        .Some(p) => std.sys.Poll.close(mut p) ?? (),
+        .None => (),
+    }
+}
+
+/// Persistent NDJSON JSON-RPC 2.0 stdio service entrypoint (`yuki-server workspace-serve`).
+pub fn ws_serve_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    if args.len() > 1 {
+        std.sys.Stdio.eprintln("yuki-server workspace-serve: unexpected argument '${args[1]}'")
+        return 2
+    }
+    ws_serve_run_loop()
+    0
+}
+
+test "workspace-serve RPC enforces PM-147 pre-delete live recheck, PM-131 LayerFS ghost step, and line resync" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yw-srv")?
+        defer tmp.close_quiet()
+        let repo = std.path.join(tmp.path(), "repo")
+        let wt = std.path.join(tmp.path(), "wt-1")
+        std.sys.Fs.make_dir_all(repo)?
+        assert ws_git_run(repo, ["init", "-q", "-b", "main"], 15_000)?.ok
+        assert ws_git_run(repo, ["config", "user.name", "Test"], 15_000)?.ok
+        assert ws_git_run(repo, ["config", "user.email", "test@yuki.local"], 15_000)?.ok
+        std.sys.Fs.write(std.path.join(repo, ".gitignore"), std.bytes.of_str(".env\n.env.*\n"))?
+        std.sys.Fs.write(std.path.join(repo, "README.md"), std.bytes.of_str("base\n"))?
+        assert ws_git_run(repo, ["add", "."], 15_000)?.ok
+        assert ws_git_run(repo, ["commit", "-qm", "init"], 15_000)?.ok
+        assert ws_git_run(repo, ["worktree", "add", "-qb", "yuki/task-1", wt.clone()], 15_000)?.ok
+        std.sys.Fs.write(std.path.join(wt, ".env.local"), std.bytes.of_str("SECRET=1\n"))?
+
+        let state = WsServeState {
+            cleanup_guard: WsCleanupGuard.new(),
+        }
+
+        let st = ws_serve_dispatch_line(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\"}")
+        assert st.reply_json.contains("\"ok\":true") && st.reply_json.contains("\"activeLocks\":0")
+
+        let id_rep = ws_serve_dispatch_line(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace.dirIdentity\",\"params\":{\"path\":${std.json.encode<str>(wt)}}}",
+        )
+        assert id_rep.reply_json.contains("\"identity\":\"")
+
+        let take_keep = ws_serve_dispatch_line(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace.safeTakeAway\",\"params\":{\"taskId\":\"t-1\",\"directoryId\":\"d-1\",\"worktreePath\":${std.json.encode<str>(wt)},\"projectPath\":${std.json.encode<str>(repo)},\"keepIgnoredFiles\":true,\"discardChanges\":false}}",
+        )
+        assert take_keep.reply_json.contains("\"outcome\":\"kept_ignored_files\"")
+        assert take_keep.reply_json.contains(".env.local")
+        assert std.sys.Fs.exists(std.path.join(wt, ".env.local"))?
+
+        // LayerFS ghost step sees live running task claiming ghost path and skips as running.
+        let step_rep = ws_serve_dispatch_line(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace.reclaimLayerStep\",\"params\":{\"machineId\":\"m1\",\"slots\":[{\"workspace\":\"g1\",\"path\":\"/layer/g1\",\"directoryId\":\"d1\",\"ghost\":true,\"retained\":false}],\"initialClaims\":[],\"liveTasks\":[{\"taskId\":\"t-new\",\"number\":1,\"directoryId\":\"d1\",\"path\":\"/layer/g1\",\"finished\":false,\"running\":true,\"updatedAt\":100}],\"mountedPaths\":[],\"ownedDirs\":[\"d1\"],\"handledSlotIndices\":[],\"handledClaimedKeys\":[],\"busyTaskIds\":[]}}",
+        )
+        assert step_rep.reply_json.contains("\"reason\":\"running\"")
+        assert step_rep.reply_json.contains("\"candidate\":null")
+
+        // Line-boundary resync after invalid UTF-8 and chunked oversized lines.
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(0xFF)
+        buf.push_byte('\n')
+        buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"status\"}\n")
+        let d1 = ws_serve_drain_buffer(mut state, mut buf, false)
+        assert d1.replies.len() == 2
+        assert d1.replies[0].contains("-32700")
+        assert d1.replies[1].contains("\"id\":5")
+
+        let big = std.bytes.Bytes.with_capacity(WS_SERVE_MAX_LINE_BYTES + 64)
+        for _ in 0..(WS_SERVE_MAX_LINE_BYTES + 32) {
+            big.push_byte('z')
+        }
+        let d2a = ws_serve_drain_buffer(mut state, mut big, false)
+        assert d2a.replies.len() == 1 && d2a.replies[0].contains("-32700") && d2a.discard_until_newline
+        big.push_str("tail\n{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\"}\n")
+        let d2b = ws_serve_drain_buffer(mut state, mut big, d2a.discard_until_newline)
+        assert d2b.replies.len() == 1 && d2b.replies[0].contains("\"id\":6") && d2b.should_shutdown
+    }
+}

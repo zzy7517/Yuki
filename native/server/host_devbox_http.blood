@@ -1,0 +1,1196 @@
+namespace yuki_server
+
+// ============================================================================
+// Devbox Private Unix Socket HTTP & WebSocket Frame Handlers (`host_devbox_http.blood`)
+// ============================================================================
+//
+// Request parsing, RFC 6455 upgrade verification, E2EE direct WebSocket frame
+// handling (`/connect/<relayHostId>`), Wire bridge (`/ws`, `/wire`), and local
+// Devbox control routes (`GET /devices`, `POST /devices/revoke`, `POST /invites`,
+// `POST /invites/redeem`, `POST /pair`, `POST /phone`, `POST /relay`).
+
+// ============================================================================
+// HTTP Request Parsing & Upgrade Helpers
+// ============================================================================
+
+priv fn devbox_find_hdr_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 0..(n - 3) {
+        if buf.byte(i) == '\r'
+            && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r'
+            && buf.byte(i + 3) == '\n'
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn devbox_parse_request_line(headers_text: str) -> Option<(str, str)> {
+    let first_end: u64 = 0
+    while first_end < headers_text.len()
+        && headers_text.byte(first_end) != '\r'
+        && headers_text.byte(first_end) != '\n'
+    {
+        first_end += 1
+    }
+    let line = host_str_slice(headers_text, 0, first_end)
+    let sp1: u64 = 0
+    while sp1 < line.len() && line.byte(sp1) != ' ' {
+        sp1 += 1
+    }
+    if sp1 == 0 || sp1 >= line.len() {
+        return .None
+    }
+    let method = host_str_slice(line, 0, sp1)
+    let sp2 = sp1 + 1
+    while sp2 < line.len() && line.byte(sp2) != ' ' {
+        sp2 += 1
+    }
+    if sp2 == sp1 + 1 || sp2 >= line.len() {
+        return .None
+    }
+    let raw_target = host_str_slice(line, sp1 + 1, sp2)
+    if raw_target.is_empty() || raw_target.byte(0) != '/' {
+        return .None
+    }
+    let version = host_str_slice(line, sp2 + 1, line.len())
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .None
+    }
+    let qpos = host_str_find_byte(raw_target, '?', 0u64) ?? raw_target.len()
+    .Some((method, host_str_slice(raw_target, 0, qpos)))
+}
+
+priv fn devbox_header_has_token_ci(val: str, token: str) -> bool {
+    let len = val.len()
+    let pos: u64 = 0
+    while pos < len {
+        let end = pos
+        while end < len && val.byte(end) != ',' {
+            end += 1
+        }
+        if host_eq_ci(host_str_slice(val, pos, end).trim(), token) {
+            return true
+        }
+        pos = end + 1
+    }
+    false
+}
+
+priv fn devbox_check_connect_ws_upgrade(method: str, headers_text: str) -> Option<str> {
+    if method != "GET" {
+        return .None
+    }
+    let upg = match host_header_get(headers_text, "upgrade") {
+        .Some(u) if host_eq_ci(u, "websocket") => u,
+        _ => return .None,
+    }
+    let _ = upg
+    let conn = match host_header_get(headers_text, "connection") {
+        .Some(c) if devbox_header_has_token_ci(c, "upgrade") => c,
+        _ => return .None,
+    }
+    let _ = conn
+    let ver = match host_header_get(headers_text, "sec-websocket-version") {
+        .Some(v) if v == "13" => v,
+        _ => return .None,
+    }
+    let _ = ver
+    let key = match host_header_get(headers_text, "sec-websocket-key") {
+        .Some(k) if !k.is_empty() && k.len() <= 128 => k,
+        _ => return .None,
+    }
+    .Some(host_ws_accept_key(key))
+}
+
+priv fn devbox_parse_hello_header(headers_text: str) -> Option<HostRelayE2eeHello> {
+    let raw_hdr = match host_header_get(headers_text, "x-yuki-e2ee-hello") {
+        .Some(h) if !h.is_empty() && h.len() <= 2048 => h,
+        _ => return .None,
+    }
+    let decoded = match try host_relay_b64url_decode(raw_hdr) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let cur = std.json.Cursor.new(decoded.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    }
+    host_relay_parse_e2ee_hello_cursor(doc)
+}
+
+priv fn devbox_write_http(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+) {
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    if !content_type.is_empty() {
+        out.push_str("Content-Type: $content_type\r\n")
+    }
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+}
+
+priv fn devbox_ws_queue_server_binary(
+    mut outbox: std.bytes.Bytes,
+    data: [u8],
+    max_outbox: u64,
+) -> bool {
+    if outbox.len() + data.len + 14u64 > max_outbox {
+        return false
+    }
+    host_ws_encode_frame(mut outbox, HOST_WS_OP_BIN, data)
+    true
+}
+
+// ============================================================================
+// Client WebSocket & HTTP Dispatch
+// ============================================================================
+
+priv fn devbox_process_client_ws(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    identity: HostRelayIdentity,
+    mut nonces: RelayPairNonceStore,
+    mut conn: DevboxClientConn,
+    mut upstream_to_client: Map<i32, i32>,
+    host_addr: std.sys.SocketAddr,
+    host_ws_path: str,
+    host_header: str,
+    config: HostDevboxConfig,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        if conn.closing {
+            return true
+        }
+        match host_ws_decode_frame(conn.inbox, config.max_frame_bytes) {
+            .Incomplete => return true,
+            .Error { close_code, reason } => {
+                host_ws_encode_close(mut conn.outbox, close_code, reason)
+                conn.closing = true
+                return true
+            },
+            .Frame { fin, opcode, payload, consumed } => {
+                conn.inbox.consume(consumed)
+                match conn.frag.feed(fin, opcode, move payload, config.max_frame_bytes) {
+                    .NeedMore => continue,
+                    .Ping { payload: p } => {
+                        if !host_ws_queue_pong(mut conn.outbox, p.view_of(), config.max_outbox_bytes) {
+                            return false
+                        }
+                        continue
+                    },
+                    .Pong => continue,
+                    .Close { code, .. } => {
+                        host_ws_encode_close(mut conn.outbox, code, "")
+                        conn.closing = true
+                        return true
+                    },
+                    .Error { close_code, reason } => {
+                        host_ws_encode_close(mut conn.outbox, close_code, reason)
+                        conn.closing = true
+                        return true
+                    },
+                    .Text { text } => {
+                        if conn.mode == .WireBridge {
+                            if conn.device_id is .Some(dev_id) {
+                                if !device_store_is_active(db, dev_id, now_ms) {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                    conn.closing = true
+                                    return true
+                                }
+                                if host_relay_check_wire_frame_scope(db, dev_id, .ScopedBearer, text, now_ms) is .Some(err_reply) {
+                                    if !host_ws_queue_text(mut conn.outbox, err_reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    continue
+                                }
+                            }
+                            if !devbox_queue_wire_to_upstream(mut poll, mut conn, text, config.max_outbox_bytes) {
+                                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "upstream_backpressure")
+                                conn.closing = true
+                                return true
+                            }
+                        }
+                        continue
+                    },
+                    .Binary { data } => {
+                        if conn.mode == .WireBridge {
+                            host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_UNSUPPORTED, "binary not supported on Wire")
+                            conn.closing = true
+                            return true
+                        }
+                        // E2EE Direct mode
+                        if conn.e2ee.len() == 0 {
+                            return false
+                        }
+                        let dec = match try conn.e2ee[0].decrypt(data.view_of()) {
+                            .Ok(pair) => pair,
+                            .Err(_) => {
+                                if conn.e2ee[0].locked_out {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "decrypt_lockout")
+                                    conn.closing = true
+                                    return true
+                                }
+                                continue
+                            },
+                        }
+                        let (ptype, plain) = move dec
+                        if ptype == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
+                            if !host_is_valid_utf8(plain.view_of()) {
+                                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_auth_json")
+                                conn.closing = true
+                                return true
+                            }
+                            let parsed = match host_relay_parse_client_auth(plain.into_str_lossy()) {
+                                .Some(a) => a,
+                                .None => {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_auth_json")
+                                    conn.closing = true
+                                    return true
+                                },
+                            }
+                            let expected_th = conn.e2ee[0].transcript_hash_b64.clone()
+                            match parsed {
+                                .Pair {
+                                    transcript_hash_b64,
+                                    pair_nonce,
+                                    device_id,
+                                    device_name,
+                                    device_pub_key_b64,
+                                    signature_b64,
+                                    ..
+                                } => {
+                                    if conn.e2ee_authed {
+                                        continue
+                                    }
+                                    if transcript_hash_b64 != expected_th {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    if !host_relay_valid_device_id(device_id) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    // Direct transport isolation (Postmortem 128).
+                                    if !(relay_nonce_precheck(nonces, pair_nonce, .Direct, now_ms) is .Valid) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let exists = match try device_store_get(db, device_id) {
+                                        .Ok(.Some(_)) => true,
+                                        _ => false,
+                                    }
+                                    if exists {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let msg = host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                                        transcript_hash_b64: expected_th.clone(),
+                                        device_id: device_id.clone(),
+                                        mode: "pair",
+                                        pair_nonce: pair_nonce.clone(),
+                                    })
+                                    if !host_relay_verify_ed25519(device_pub_key_b64, signature_b64, msg) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    if !(relay_nonce_claim(mut nonces, pair_nonce, .Direct, now_ms) is .Valid) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let cname = device_name.trim()
+                                    let reg_ok = (try device_store_register_e2ee(
+                                        db,
+                                        DeviceRegisterE2eeInput {
+                                            device_id: device_id.clone(),
+                                            device_name: if cname.is_empty() { "Desktop" } else { cname },
+                                            pub_key: device_pub_key_b64.clone(),
+                                            transport: "devbox",
+                                        },
+                                        now_ms,
+                                    )) is .Ok(_)
+                                    if !reg_ok {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    conn.e2ee_authed = true
+                                    conn.device_id = .Some(device_id.clone())
+                                    let reply = host_relay_encode_authenticated_json(
+                                        identity,
+                                        expected_th,
+                                        device_id,
+                                        .Some(false),
+                                        .None,
+                                    )
+                                    if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    // M-029: Push `e2ee-relay-available` immediately if relay is connected.
+                                    if host_relay_read_live_state(db) is .Some(ls) {
+                                        if ls.connected && !ls.url.is_empty() {
+                                            let nw = std.json.Writer.with_capacity(128)
+                                            nw.begin_object()
+                                            nw.field_str("type", "e2ee-relay-available")
+                                            nw.field_str("url", ls.url)
+                                            nw.end_object()
+                                            if devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, nw.finish(), config.max_outbox_bytes) {
+                                                conn.last_notified_relay_url = ls.url
+                                            }
+                                        }
+                                    }
+                                    if !devbox_dial_upstream(
+                                        mut poll,
+                                        mut conn,
+                                        mut upstream_to_client,
+                                        host_addr,
+                                        host_ws_path,
+                                        host_header,
+                                        config.host_auth_token,
+                                    ) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "host_upstream_failed")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                },
+                                .Device {
+                                    transcript_hash_b64,
+                                    device_id,
+                                    signature_b64,
+                                } => {
+                                    if conn.e2ee_authed {
+                                        continue
+                                    }
+                                    if transcript_hash_b64 != expected_th {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    if !host_relay_valid_device_id(device_id) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
+                                        .Ok(d) => d,
+                                        .Err(_) => .None,
+                                    }
+                                    let .Some(dev) = dev_opt else {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unknown_direct_device")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let dev_expired = match dev.expires_at {
+                                        .Some(exp) => now_ms >= exp,
+                                        .None => false,
+                                    }
+                                    if dev.revoked_at.is_some() || dev_expired || dev.scopes.is_empty() || !device_store_is_ed25519_pubkey(dev.pub_key) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let msg = host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                                        transcript_hash_b64: expected_th.clone(),
+                                        device_id: device_id.clone(),
+                                        mode: "device",
+                                        pair_nonce: "",
+                                    })
+                                    if !host_relay_verify_ed25519(dev.pub_key, signature_b64, msg) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    match try device_store_touch_last_seen(db, dev.id, now_ms) {
+                                        .Ok(()) => (),
+                                        .Err(_) => (),
+                                    }
+                                    conn.e2ee_authed = true
+                                    conn.device_id = .Some(dev.id.clone())
+                                    let reply = host_relay_encode_authenticated_json(
+                                        identity,
+                                        expected_th,
+                                        dev.id,
+                                        .None,
+                                        .None,
+                                    )
+                                    if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    // M-029: Push `e2ee-relay-available` immediately if relay is connected.
+                                    if host_relay_read_live_state(db) is .Some(ls) {
+                                        if ls.connected && !ls.url.is_empty() {
+                                            let nw = std.json.Writer.with_capacity(128)
+                                            nw.begin_object()
+                                            nw.field_str("type", "e2ee-relay-available")
+                                            nw.field_str("url", ls.url)
+                                            nw.end_object()
+                                            if devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, nw.finish(), config.max_outbox_bytes) {
+                                                conn.last_notified_relay_url = ls.url
+                                            }
+                                        }
+                                    }
+                                    if !devbox_dial_upstream(
+                                        mut poll,
+                                        mut conn,
+                                        mut upstream_to_client,
+                                        host_addr,
+                                        host_ws_path,
+                                        host_header,
+                                        config.host_auth_token,
+                                    ) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "host_upstream_failed")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                },
+                                .Rotate { req_id, resume_token_hash } => {
+                                    // M-029: Forward `.Rotate` `credential-install` over live Relay bridge control plane!
+                                    if !conn.e2ee_authed {
+                                        continue
+                                    }
+                                    let .Some(dev_id) = conn.device_id else { continue }
+                                    if !device_store_is_active(db, dev_id, now_ms) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let exp_at = now_ms + HOST_RELAY_RESUME_TTL_MS
+                                    let body_parts = std.bytes.Bytes.with_capacity(256)
+                                    body_parts.push_str("\"op\":\"credential-install\",\"reqId\":")
+                                    body_parts.push_str(std.json.encode<str>(req_id))
+                                    body_parts.push_str(",\"deviceId\":")
+                                    body_parts.push_str(std.json.encode<str>(dev_id))
+                                    body_parts.push_str(",\"connId\":")
+                                    body_parts.push_str(std.json.encode<str>(conn.conn_id))
+                                    body_parts.push_str(",\"resumeTokenHash\":")
+                                    body_parts.push_str(std.json.encode<str>(resume_token_hash))
+                                    body_parts.push_str(",\"expiresAt\":")
+                                    body_parts.push_i64(exp_at)
+                                    let rw = std.json.Writer.with_capacity(256)
+                                    rw.begin_object()
+                                    rw.field_str("type", "e2ee-rotate-credential-result")
+                                    rw.field_str("reqId", req_id)
+                                    match host_relay_ctl_call(config.data_dir, body_parts.into_str_lossy(), 8_000u64) {
+                                        .Some(resp_json) => {
+                                            let rb = host_str_bytes(resp_json)
+                                            let rc = std.json.Cursor.new(rb.view_of())
+                                            let rdoc_opt: Option<std.json.Cursor> = match try rc.next_doc() {
+                                                .Ok(d) => d,
+                                                .Err(_) => .None,
+                                            }
+                                            match rdoc_opt {
+                                                .Some(rdoc) => {
+                                                    let committed = acp_json_bool_or(rdoc, "committed", false)
+                                                    let res_exp = acp_json_opt_i64(rdoc, "expiresAt") ?? 0i64
+                                                    let res_err = acp_json_opt_str(rdoc, "error") ?? "relay did not commit rotation"
+                                                    rw.field_bool("ok", committed)
+                                                    rw.field_bool("committed", committed)
+                                                    if committed {
+                                                        rw.field_i64("expiresAt", res_exp)
+                                                    } else {
+                                                        rw.field_str("error", res_err)
+                                                    }
+                                                },
+                                                .None => {
+                                                    rw.field_bool("ok", false)
+                                                    rw.field_str("error", "malformed relay control response")
+                                                },
+                                            }
+                                        },
+                                        .None => {
+                                            rw.field_bool("ok", false)
+                                            rw.field_str("error", "relay control is not connected")
+                                        },
+                                    }
+                                    rw.end_object()
+                                    let _ = devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), config.max_outbox_bytes)
+                                },
+                            }
+                        } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT && conn.e2ee_authed {
+                            if !host_is_valid_utf8(plain.view_of()) {
+                                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_INVALID_PAYLOAD, "invalid_utf8")
+                                conn.closing = true
+                                return true
+                            }
+                            let wire_text = plain.into_str_lossy()
+                            if conn.device_id is .Some(dev_id) {
+                                if !device_store_is_active(db, dev_id, now_ms) {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                    conn.closing = true
+                                    return true
+                                }
+                                if host_relay_check_wire_frame_scope(db, dev_id, .DevboxUnixE2ee, wire_text, now_ms) is .Some(err_reply) {
+                                    if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, err_reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    continue
+                                }
+                            }
+                            if !devbox_queue_wire_to_upstream(mut poll, mut conn, wire_text, config.max_outbox_bytes) {
+                                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "queue_overflow")
+                                conn.closing = true
+                                return true
+                            }
+                        }
+                        continue
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn devbox_try_handle_http(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    identity: HostRelayIdentity,
+    mut nonces: RelayPairNonceStore,
+    mut conn: DevboxClientConn,
+    mut upstream_to_client: Map<i32, i32>,
+    host_addr: std.sys.SocketAddr,
+    host_ws_path: str,
+    host_header: str,
+    config: HostDevboxConfig,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if conn.mode != .Http {
+        return devbox_process_client_ws(
+            db,
+            mut poll,
+            identity,
+            mut nonces,
+            mut conn,
+            mut upstream_to_client,
+            host_addr,
+            host_ws_path,
+            host_header,
+            config,
+            now_ms,
+        )
+    }
+    if conn.handled {
+        return true
+    }
+    if conn.inbox.len() > HOST_DEVBOX_MAX_HTTP_BYTES {
+        devbox_write_http(mut conn.outbox, 413u16, "Payload Too Large", "text/plain", "request too large\n")
+        conn.handled = true
+        return true
+    }
+    let hdr_end = match devbox_find_hdr_end(conn.inbox) {
+        .None => return true,
+        .Some(pos) => pos,
+    }
+    let body_start = hdr_end + 4
+    let hb = std.bytes.Bytes.with_capacity(hdr_end)
+    hb.push_bytes(conn.inbox.view_range(0, hdr_end))
+    let headers_text = hb.into_str_lossy()
+    let (method, path) = match devbox_parse_request_line(headers_text) {
+        .Some(pair) => pair,
+        .None => {
+            devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "bad request\n")
+            conn.handled = true
+            return true
+        },
+    }
+
+    // 1. Direct E2EE WebSocket upgrade on `/connect/<relayHostId>` (matching `apps/host/src/devbox/socket.ts`).
+    if host_starts_with(path, "/connect/") {
+        let .Some(hello) = devbox_parse_hello_header(headers_text) else {
+            return false
+        }
+        let .Some(accept_key) = devbox_check_connect_ws_upgrade(method, headers_text) else {
+            return false
+        }
+        conn.inbox.consume(body_start)
+        host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+        conn.mode = .E2eeDirect
+        if path != "/connect/${identity.relay_host_id}" {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "host_key_mismatch")
+            conn.closing = true
+            return true
+        }
+        let prepared = match try host_relay_e2ee_prepare(identity, hello) {
+            .Ok(p) => p,
+            .Err(_) => {
+                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_e2ee_hello")
+                conn.closing = true
+                return true
+            },
+        }
+        let (e2ee_sess, e2ee_ready) = move prepared
+        let conn_id = match try host_relay_random_token(24u64) {
+            .Ok(t) => t,
+            .Err(_) => "direct-conn",
+        }
+        conn.conn_id = conn_id.clone()
+        conn.e2ee.push(move e2ee_sess)
+
+        // M-029: Read live `relay_epoch` from `relay_live_state` instead of hardcoded `1`.
+        let live_epoch = match host_relay_read_live_state(db) {
+            .Some(ls) if ls.relay_epoch > 0i64 => ls.relay_epoch,
+            _ => 1i64,
+        }
+        let rw = std.json.Writer.with_capacity(384)
+        rw.begin_object()
+        rw.field_str("type", "relay-hello")
+        rw.field_bool("ok", true)
+        rw.field_str("connId", conn_id)
+        rw.field_str("credentialKind", "resume")
+        rw.field_i64("relayEpoch", live_epoch)
+        rw.key("e2eeReady")
+        rw.begin_object()
+        rw.field_i64("v", HOST_RELAY_E2EE_VERSION)
+        rw.field_str("sessionIdB64", e2ee_ready.session_id_b64)
+        rw.field_str("hostEphemeralPubB64", e2ee_ready.host_ephemeral_pub_b64)
+        rw.field_str("hostNonceB64", e2ee_ready.host_nonce_b64)
+        rw.end_object()
+        rw.end_object()
+        if !host_ws_queue_text(mut conn.outbox, rw.finish(), config.max_outbox_bytes) {
+            return false
+        }
+        return devbox_process_client_ws(
+            db,
+            mut poll,
+            identity,
+            mut nonces,
+            mut conn,
+            mut upstream_to_client,
+            host_addr,
+            host_ws_path,
+            host_header,
+            config,
+            now_ms,
+        )
+    }
+
+    // 2. Direct Wire WebSocket upgrade on `/ws` or `/wire` with fail-closed token auth gate
+    //    (master `--auth-token` OR an active scoped bearer token stored in `yuki.sqlite`).
+    if path == "/ws" || path == "/wire" {
+        let authed = host_auth_check(headers_text, config.auth_token, path)
+        if !authed {
+            if host_header_get(headers_text, "authorization") is .Some(auth_hdr) {
+                if host_starts_with(auth_hdr, "Bearer ") && auth_hdr.len() > 7 {
+                    let cand_tok = host_str_slice(auth_hdr, 7, auth_hdr.len())
+                    let cand_hash = host_sha256_str(cand_tok)
+                    if device_store_lookup_by_bearer_hash(db, cand_hash, now_ms) is .Some(bdev) {
+                        match try device_store_touch_last_seen(db, bdev.id, now_ms) {
+                            .Ok(()) => (),
+                            .Err(_) => (),
+                        }
+                        conn.device_id = .Some(bdev.id)
+                        authed = true
+                    }
+                }
+            }
+        }
+        if !authed {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        match host_ws_check_upgrade(method, path, headers_text) {
+            .Valid { accept_key } => {
+                conn.inbox.consume(body_start)
+                host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+                conn.mode = .WireBridge
+                if !devbox_dial_upstream(
+                    mut poll,
+                    mut conn,
+                    mut upstream_to_client,
+                    host_addr,
+                    host_ws_path,
+                    host_header,
+                    config.host_auth_token,
+                ) {
+                    host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "host_upstream_failed")
+                    conn.closing = true
+                    return true
+                }
+                return devbox_process_client_ws(
+                    db,
+                    mut poll,
+                    identity,
+                    mut nonces,
+                    mut conn,
+                    mut upstream_to_client,
+                    host_addr,
+                    host_ws_path,
+                    host_header,
+                    config,
+                    now_ms,
+                )
+            },
+            .BadRequest { detail } => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "$detail\n")
+                conn.handled = true
+                return true
+            },
+            .NotUpgrade => (),
+        }
+    }
+
+    // 3. Devbox local control HTTP routes (`GET /devices`, `POST /pair`, `POST /devices/revoke`,
+    //    `POST /invites`, `POST /invites/redeem`, `POST /phone`, `POST /relay`).
+    if method == "GET" && path == "/devices" {
+        if !host_auth_check(headers_text, config.auth_token, path) {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        let devs = match try device_store_list_all(db) {
+            .Ok(v) => v,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false}")
+                conn.handled = true
+                return true
+            },
+        }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.key("devices")
+        w.begin_array()
+        for i in 0..devs.len() {
+            let d = devs[i]
+            w.begin_object()
+            w.field_str("id", d.id)
+            w.field_str("name", d.name)
+            w.field_str("transport", d.transport)
+            w.field_i64("createdAt", d.created_at)
+            host_json_write_opt_i64(mut w, "lastSeenAt", d.last_seen_at)
+            host_json_write_opt_i64(mut w, "revokedAt", d.revoked_at)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+        conn.handled = true
+        return true
+    }
+    if method != "POST" {
+        devbox_write_http(mut conn.outbox, 405u16, "Method Not Allowed", "text/plain", "")
+        conn.handled = true
+        return true
+    }
+    if path == "/devices/revoke" {
+        if !host_auth_check(headers_text, config.auth_token, path) {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        let dev_id = match host_header_get(headers_text, "x-yuki-device-id") {
+            .Some(v) if !v.is_empty() => v,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_device_id\"}")
+                conn.handled = true
+                return true
+            },
+        }
+        let revoked = match try device_store_revoke(db, dev_id, now_ms) {
+            .Ok(v) => v,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false}")
+                conn.handled = true
+                return true
+            },
+        }
+        if revoked {
+            let rev_req_id = match try host_relay_random_token(12u64) {
+                .Ok(tok) => "rev-$tok",
+                .Err(_) => "rev-$dev_id-$now_ms",
+            }
+            match try host_relay_queue_pending_revoke(db, dev_id, rev_req_id, now_ms) {
+                .Ok(()) => (),
+                .Err(_) => {
+                    devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"revoke_queue_failed\"}")
+                    conn.handled = true
+                    return true
+                },
+            }
+        }
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("revoked", revoked)
+        w.end_object()
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+        conn.handled = true
+        return true
+    }
+    if path == "/invites" {
+        if !host_auth_check(headers_text, config.auth_token, path) {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        let inv_tok = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_id = match try host_relay_random_token(12u64) {
+            .Ok(t) => "inv_$t",
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_hash = host_sha256_str(inv_tok)
+        let label = host_header_get(headers_text, "x-yuki-invite-label") ?? "Devbox invite"
+        let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+        let inv = UnifiedPairingInvite {
+            invite_id: inv_id.clone(),
+            invite_hash: inv_hash,
+            label,
+            scopes: ["client"],
+            max_uses: 1,
+            uses_left: 1,
+            expires_at,
+            revoked_at: .None,
+            redeemed_at: .None,
+            redeemed_device_id: .None,
+            created_at: now_ms,
+        }
+        if (try device_store_create_invite(db, inv, now_ms)) is .Err(_) {
+            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false}")
+            conn.handled = true
+            return true
+        }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("inviteId", inv_id)
+        w.field_str("inviteToken", inv_tok)
+        w.field_i64("expiresAt", expires_at)
+        w.end_object()
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+        conn.handled = true
+        return true
+    }
+    if path == "/invites/redeem" {
+        let inv_tok = match host_header_get(headers_text, "x-yuki-invite-token") {
+            .Some(v) if !v.is_empty() => v,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_invite_token\"}")
+                conn.handled = true
+                return true
+            },
+        }
+        let dev_id = match host_header_get(headers_text, "x-yuki-device-id") {
+            .Some(v) if !v.is_empty() => v,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_device_id\"}")
+                conn.handled = true
+                return true
+            },
+        }
+        let dev_name = host_header_get(headers_text, "x-yuki-device-name") ?? "Paired device"
+        let dev_tok = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_hash = host_sha256_str(inv_tok)
+        let tok_hash = host_sha256_str(dev_tok)
+        match try device_store_redeem_invite(
+            db,
+            DeviceRedeemInviteInput {
+                candidate_invite_hash: inv_hash,
+                device_id: dev_id,
+                device_name: dev_name,
+                token_hash: tok_hash,
+                token_expires_at: .None,
+            },
+            now_ms,
+        ) {
+            .Ok(dev) => {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("deviceId", dev.id)
+                w.field_str("deviceToken", dev_tok)
+                w.end_object()
+                devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+                conn.handled = true
+                return true
+            },
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 403u16, "Forbidden", "application/json", "{\"ok\":false,\"error\":\"invalid_or_expired_invite\"}")
+                conn.handled = true
+                return true
+            },
+        }
+    }
+    if path == "/pair" {
+        let pnonce = match try host_relay_random_token(24u64) {
+            .Ok(n) => n,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+        if (try relay_nonce_issue(mut nonces, pnonce, .Direct, expires_at, now_ms)) is .Err(_) {
+            devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+            conn.handled = true
+            return true
+        }
+        let (live_epoch, live_url) = match host_relay_read_live_state(db) {
+            .Some(ls) => (if ls.relay_epoch > 0i64 { ls.relay_epoch } else { 1i64 }, if ls.connected { ls.url } else { "" }),
+            .None => (1i64, ""),
+        }
+        let offer_json = host_devbox_encode_offer_json(
+            identity,
+            config.host_name,
+            pnonce,
+            expires_at,
+            live_epoch,
+            live_url,
+        )
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", offer_json)
+        conn.handled = true
+        return true
+    }
+    if path == "/phone" {
+        let live_opt = host_relay_read_live_state(db)
+        let (live_url, live_epoch) = match live_opt {
+            .Some(ls) if ls.connected && !ls.url.is_empty() => (ls.url, ls.relay_epoch),
+            _ => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "relay not connected\n")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_tok = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let pnonce = match try host_relay_random_token(24u64) {
+            .Ok(n) => n,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let req_id_tok = match try host_relay_random_token(12u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_id_tok = match try host_relay_random_token(9u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let ttl_ms = match host_header_get(headers_text, "x-yuki-ttl-ms") {
+            .Some(raw_ttl) => {
+                let parsed: Option<i64> = try {
+                    .Some(std.num.parse_i64(raw_ttl)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None,
+                }
+                match parsed {
+                    .Some(v) if v >= 1_000i64 && v <= HOST_RELAY_INVITE_TTL_MS => v,
+                    _ => HOST_RELAY_INVITE_TTL_MS,
+                }
+            },
+            .None => HOST_RELAY_INVITE_TTL_MS,
+        }
+        let expires_at = now_ms + ttl_ms
+        let inv_b = host_str_bytes(inv_tok)
+        let inv_hash = host_relay_sha256_b64url(inv_b.view_of())
+        let inv_scopes: Vec<str> = match host_header_get(headers_text, "x-yuki-scope") {
+            .Some(sc) if sc == "read" || sc == "client" || sc == "*" => [sc],
+            _ => ["*"],
+        }
+        let inv = UnifiedPairingInvite {
+            invite_id: "inv-$inv_id_tok",
+            invite_hash: inv_hash.clone(),
+            label: "devbox-phone-pairing",
+            scopes: inv_scopes,
+            max_uses: RELAY_INVITE_MAX_USES,
+            uses_left: RELAY_INVITE_MAX_USES,
+            expires_at,
+            revoked_at: .None,
+            redeemed_at: .None,
+            redeemed_device_id: .None,
+            created_at: now_ms,
+        }
+        let q_scopes: Vec<str> = match host_header_get(headers_text, "x-yuki-scope") {
+            .Some(sc) if sc == "read" || sc == "client" || sc == "*" => [sc],
+            _ => ["*"],
+        }
+        let req_id_full = "dbx-$req_id_tok"
+        let acked_via_ctl = false
+        let ctl_body = std.bytes.Bytes.with_capacity(256)
+        ctl_body.push_str("\"op\":\"invite-create\",\"reqId\":")
+        ctl_body.push_str(std.json.encode<str>(req_id_full))
+        ctl_body.push_str(",\"inviteTokenHash\":")
+        ctl_body.push_str(std.json.encode<str>(inv_hash))
+        ctl_body.push_str(",\"pairNonce\":")
+        ctl_body.push_str(std.json.encode<str>(pnonce))
+        ctl_body.push_str(",\"expiresAt\":")
+        ctl_body.push_i64(expires_at)
+        ctl_body.push_str(",\"maxUses\":")
+        ctl_body.push_i64(RELAY_INVITE_MAX_USES)
+        ctl_body.push_str(",\"scopes\":")
+        ctl_body.push_str(host_json_encode_str_array(q_scopes))
+        if host_relay_ctl_call(config.data_dir, ctl_body.into_str_lossy(), 8_000u64) is .Some(resp_json) {
+            let rb = host_str_bytes(resp_json)
+            let rc = std.json.Cursor.new(rb.view_of())
+            let ok_ack = match try rc.next_doc() {
+                .Ok(.Some(rdoc)) => {
+                    if acp_json_bool_or(rdoc, "ok", false) {
+                        if acp_json_opt_str(rdoc, "url") is .Some(u) {
+                            if !u.is_empty() { live_url = u }
+                        }
+                        if acp_json_opt_i64(rdoc, "relayEpoch") is .Some(ep) {
+                            if ep > 0i64 { live_epoch = ep }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                },
+                _ => false,
+            }
+            if !ok_ack {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "relay invite failed\n")
+                conn.handled = true
+                return true
+            }
+            acked_via_ctl = true
+        }
+        if (try device_store_create_invite(db, inv, now_ms)) is .Err(_) {
+            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite persist failed\n")
+            conn.handled = true
+            return true
+        }
+        if !acked_via_ctl {
+            if (try host_relay_queue_pending_invite(
+                db,
+                req_id_full,
+                inv_hash,
+                pnonce.clone(),
+                expires_at,
+                RELAY_INVITE_MAX_USES,
+                q_scopes,
+                now_ms,
+            )) is .Err(_) {
+                devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite queue failed\n")
+                conn.handled = true
+                return true
+            }
+        }
+        let uri = host_relay_encode_pairing_uri(
+            identity,
+            config.host_name,
+            pnonce,
+            expires_at,
+            live_url,
+            live_epoch,
+            inv_tok,
+        )
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "text/plain", "$uri\n")
+        conn.handled = true
+        return true
+    }
+    if path == "/relay" {
+        let url_opt = host_header_get(headers_text, "x-yuki-relay")
+        let auth_opt = host_header_get(headers_text, "authorization")
+        // M-030: Enforce `wss://` on non-test `POST /relay` (matching `apps/host/src/devbox/socket.ts`).
+        let relay_url = match url_opt {
+            .Some(u) if host_starts_with(u, "wss://") => u,
+            .Some(u) if config.allow_insecure_loopback_relay
+                && (host_starts_with(u, "ws://127.0.0.1:")
+                    || host_starts_with(u, "ws://localhost:")
+                    || host_starts_with(u, "ws://[::1]:")) => u,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let join_secret = match auth_opt {
+            .Some(a) if host_starts_with(a, "Bearer ") && a.len() > 7 => host_str_slice(a, 7, a.len()),
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let cw = std.json.Writer.with_capacity(256)
+        cw.begin_object()
+        cw.field_str("mode", "external")
+        cw.field_str("url", relay_url)
+        cw.field_str("joinSecret", join_secret)
+        cw.field_bool("managedLocal", false)
+        cw.field_str("status", "connecting")
+        cw.field_i64("relayEpoch", 1i64)
+        cw.field_null("error")
+        cw.end_object()
+        let cfg_json = cw.finish()
+        let saved = try {
+            db.with_transaction({ =>
+                let _ = host_db_set_setting(db, "relay.config", cfg_json, now_ms)?
+            })?
+        }
+        if saved is .Err(_) {
+            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "relay config persist failed\n")
+            conn.handled = true
+            return true
+        }
+        // M-027: Notify live relay bridge to dynamically reconfigure immediately.
+        let _ = host_relay_ctl_call(config.data_dir, "\"op\":\"reconfigure\"", 1_500u64)
+        devbox_write_http(
+            mut conn.outbox,
+            200u16,
+            "OK",
+            "text/plain",
+            "Relay configured. Run yuki-devbox pair once connected.\n",
+        )
+        conn.handled = true
+        return true
+    }
+    devbox_write_http(mut conn.outbox, 404u16, "Not Found", "text/plain", "")
+    conn.handled = true
+    true
+}

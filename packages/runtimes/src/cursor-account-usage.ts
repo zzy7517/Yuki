@@ -5,13 +5,13 @@
  * credentials alone and never attempts to renew an expired token.
  */
 import {
+  utcInstantFromDate,
   type AccountUsageReadOptions,
   type AccountUsageReader,
   type AccountUsageSnapshot,
   type AccountUsageWindow,
   type AvailableInstallation,
-  utcInstantFromDate,
-} from "@botiverse/oar";
+} from "./contracts";
 import {
   usedRatioFromCounts,
   usedRatioFromPercent,
@@ -58,7 +58,7 @@ function count(value: unknown): number | undefined {
 const text = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 
-/** The inherited environment with a read's overlay applied, as oar's sessions do. */
+/** The inherited environment with a read's overlay applied, as Yuki sessions do. */
 export function cursorEnvironment(
   overlay?: AccountUsageReadOptions["env"],
   inherited: NodeJS.ProcessEnv = process.env,

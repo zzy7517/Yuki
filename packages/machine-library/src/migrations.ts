@@ -21,3 +21,5 @@ export function loadLibraryMigrations(): readonly {
     ),
   }));
 }
+
+export { CatalogProjection } from "./catalog-store";

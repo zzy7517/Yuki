@@ -1,0 +1,1656 @@
+namespace yuki_server
+
+// ============================================================================
+// Part 2: MCP Machine Library Engine (Discovery, Clustering, Ownership PM 075)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum LibMcpTransport {
+    Stdio
+    Http
+    Sse
+}
+
+pub struct LibMcpKv {
+    pub key: str
+    pub value: str
+}
+
+pub struct LibMcpDef {
+    pub transport: LibMcpTransport
+    pub command: Option<str>
+    pub args: Vec<str>
+    pub url: Option<str>
+    pub env: Vec<LibMcpKv>
+    pub headers: Vec<LibMcpKv>
+}
+
+pub struct LibMcpDiscoveredEntry {
+    pub runtime: str
+    pub file_path: str
+    pub name: str
+    pub def: LibMcpDef
+}
+
+pub struct LibMcpDiscoverResult {
+    pub entries: Vec<LibMcpDiscoveredEntry>
+    pub unread: bool
+    pub refuse_overwrite: bool
+}
+
+pub struct LibMcpCluster {
+    pub name: str
+    pub primary: LibMcpDiscoveredEntry
+    pub from_runtimes: Vec<str>
+    pub others: Vec<LibMcpDiscoveredEntry>
+}
+
+pub struct LibMcpCatalogMatch {
+    pub server_id: str
+    pub native_runtimes: Vec<str>
+    pub diff_runtimes: Vec<str>
+}
+
+pub struct LibMcpRuntimeTarget {
+    pub runtime: str
+    pub file_path: str
+    pub format: str
+    pub writable: bool
+}
+
+pub struct LibMcpServerRec {
+    pub machine_id: str
+    pub server_id: str
+    pub name: str
+    pub enabled: bool
+    pub def: LibMcpDef
+    pub targets: Vec<str>
+    pub disabled_tools: Vec<str>
+}
+
+pub struct LibMcpAppliedRec {
+    pub machine_id: str
+    pub runtime: str
+    pub server_name: str
+    pub server_id: str
+    pub file_path: str
+    pub updated_at: i64
+}
+
+pub struct LibMcpSyncOutcome {
+    pub written_runtimes: Vec<str>
+    pub retracted_runtimes: Vec<str>
+    pub preserved_user_runtimes: Vec<str>
+    pub retained_failed_retracts: Vec<str>
+    pub conflicts: Vec<str>
+    pub errors: Vec<str>
+}
+
+pub struct LibMcpAgentBinding {
+    pub agent_id: str
+    pub runtime: str
+    pub on_this_machine: bool
+}
+
+priv fn lib_mcp_transport_to_str(t: LibMcpTransport) -> str {
+    match t {
+        .Stdio => "stdio",
+        .Http => "http",
+        .Sse => "sse",
+    }
+}
+
+priv fn lib_mcp_transport_from_str(s: str) -> LibMcpTransport {
+    let low = host_ascii_lower(lib_trim_str(s))
+    if low == "http" || low == "streamable-http" || low == "streamable_http" || low == "remote" {
+        .Http
+    } else if low == "sse" {
+        .Sse
+    } else {
+        .Stdio
+    }
+}
+
+priv fn lib_mcp_encode_kv_vec(kvs: Vec<LibMcpKv>) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte('[')
+    for i in 0..kvs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"k\":")
+        out.push_str(std.json.encode<str>(kvs[i].key))
+        out.push_str(",\"v\":")
+        out.push_str(std.json.encode<str>(kvs[i].value))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_decode_kv_vec(raw: str) -> Vec<LibMcpKv> {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<LibMcpKv> = []
+    loop {
+        match acp_json_next_elem(mut cur) {
+            .Some(el) => {
+                if acp_json_opt_str(el, "k") is .Some(k) {
+                    let v = match acp_json_opt_str(el, "v") {
+                        .Some(sv) => sv,
+                        .None => "",
+                    }
+                    out.push(LibMcpKv { key: k, value: v })
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn lib_mcp_clone_kv(kvs: Vec<LibMcpKv>) -> Vec<LibMcpKv> {
+    let out: Vec<LibMcpKv> = []
+    for kv in kvs {
+        out.push(LibMcpKv { key: kv.key.clone(), value: kv.value.clone() })
+    }
+    out
+}
+
+priv fn lib_mcp_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+pub fn lib_mcp_clone_def(d: LibMcpDef) -> LibMcpDef {
+    LibMcpDef {
+        transport: d.transport,
+        command: match d.command {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        args: lib_mcp_clone_str_vec(d.args),
+        url: match d.url {
+            .Some(u) => .Some(u.clone()),
+            .None => .None,
+        },
+        env: lib_mcp_clone_kv(d.env),
+        headers: lib_mcp_clone_kv(d.headers),
+    }
+}
+
+priv fn lib_mcp_clone_entry(e: LibMcpDiscoveredEntry) -> LibMcpDiscoveredEntry {
+    LibMcpDiscoveredEntry {
+        runtime: e.runtime.clone(),
+        file_path: e.file_path.clone(),
+        name: e.name.clone(),
+        def: lib_mcp_clone_def(e.def),
+    }
+}
+
+// --- JSONC Comment & Trailing-Comma Stripping ---
+
+priv fn lib_mcp_skip_jsonc_comments(src: str, offset: u64) -> u64 {
+    let look = offset
+    let n = src.len()
+    while look < n {
+        while look < n && lib_is_ws_byte(src.byte(look)) {
+            look += 1
+        }
+        if look + 1 < n && src.byte(look) == 47 && src.byte(look + 1) == 47 {
+            while look < n && src.byte(look) != 10 {
+                look += 1
+            }
+        } else if look + 1 < n && src.byte(look) == 47 && src.byte(look + 1) == 42 {
+            let p = look + 2
+            let found = false
+            while p + 1 < n {
+                if src.byte(p) == 42 && src.byte(p + 1) == 47 {
+                    look = p + 2
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found {
+                return n
+            }
+        } else {
+            break
+        }
+    }
+    look
+}
+
+/// Strips `//`, `/* */` comments and trailing commas before `}` / `]` outside quoted strings.
+pub fn lib_mcp_strip_jsonc(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + 1)
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < n {
+        let ch = src.byte(at)
+        let has_next = at + 1 < n
+        let next: u8 = if has_next { src.byte(at + 1) } else { 0 }
+        if quote != 0 {
+            out.push_byte(ch)
+            if ch == 92 {
+                if has_next {
+                    out.push_byte(next)
+                }
+                at += 2
+            } else {
+                if ch == quote {
+                    quote = 0
+                }
+                at += 1
+            }
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            quote = ch
+            out.push_byte(ch)
+            at += 1
+        } else if ch == 47 && has_next && next == 47 {
+            while at < n && src.byte(at) != 10 {
+                at += 1
+            }
+            out.push_byte(10)
+            at += 1
+        } else if ch == 47 && has_next && next == 42 {
+            let p = at + 2
+            let found = false
+            while p + 1 < n {
+                if src.byte(p) == 42 && src.byte(p + 1) == 47 {
+                    at = p + 2
+                    found = true
+                    break
+                }
+                p += 1
+            }
+            if !found {
+                // Preserve the malformed suffix so the JSON parser refuses to overwrite.
+                out.push_str(src[at..n])
+                break
+            }
+            out.push_byte(32)
+        } else if ch == 44 {
+            let look = lib_mcp_skip_jsonc_comments(src, at + 1)
+            if look >= n || (src.byte(look) != 125 && src.byte(look) != 93) {
+                out.push_byte(ch)
+            }
+            at += 1
+        } else {
+            out.push_byte(ch)
+            at += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+// --- JSON / JSONC & Fault-Tolerant TOML Discovery ---
+
+priv fn lib_mcp_parse_kv_object(mut c: std.json.Cursor) -> Vec<LibMcpKv> {
+    let out: Vec<LibMcpKv> = []
+    loop {
+        let next_f: Option<std.json.Field> = try {
+            c.next_field()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next_f {
+            .Some(f) => {
+                let k_opt: Option<str> = try {
+                    .Some(f.key_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                let v_opt: Option<str> = try {
+                    .Some(f.value.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if k_opt is .Some(k) && v_opt is .Some(v) {
+                    out.push(LibMcpKv { key: k, value: v })
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn lib_mcp_parse_json_def(obj: std.json.Cursor) -> Option<LibMcpDef> {
+    let cmd = acp_json_opt_str(obj, "command")
+    let args: Vec<str> = []
+    if cmd is .None {
+        if acp_json_opt_field(obj, "command") is .Some(carr_init) {
+            if acp_json_kind_or_null(carr_init) == .Array {
+                let carr = carr_init
+                loop {
+                    match acp_json_next_elem(mut carr) {
+                        .Some(el) => {
+                            let s: Option<str> = try {
+                                .Some(el.as_str()?)
+                            } catch {
+                                std.json.Bad { .. } => .None,
+                            }
+                            if s is .Some(v) {
+                                if cmd is .None {
+                                    cmd = .Some(v)
+                                } else {
+                                    args.push(v)
+                                }
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+        }
+    }
+    if acp_json_opt_field(obj, "args") is .Some(arr_init) {
+        let arr = arr_init
+        loop {
+            match acp_json_next_elem(mut arr) {
+                .Some(el) => {
+                    let s: Option<str> = try {
+                        .Some(el.as_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if s is .Some(v) {
+                        args.push(v)
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    let url: Option<str> = match acp_json_opt_str(obj, "url") {
+        .Some(u) => .Some(u),
+        .None => match acp_json_opt_str(obj, "httpUrl") {
+            .Some(u) => .Some(u),
+            .None => acp_json_opt_str(obj, "serverUrl"),
+        },
+    }
+    let env: Vec<LibMcpKv> = match acp_json_opt_field(obj, "env") {
+        .Some(eo_init) => {
+            let eo = eo_init
+            lib_mcp_parse_kv_object(mut eo)
+        },
+        .None => match acp_json_opt_field(obj, "environment") {
+            .Some(eo_init) => {
+                let eo = eo_init
+                lib_mcp_parse_kv_object(mut eo)
+            },
+            .None => [],
+        },
+    }
+    let headers: Vec<LibMcpKv> = match acp_json_opt_field(obj, "headers") {
+        .Some(ho_init) => {
+            let ho = ho_init
+            lib_mcp_parse_kv_object(mut ho)
+        },
+        .None => match acp_json_opt_field(obj, "http_headers") {
+            .Some(ho_init) => {
+                let ho = ho_init
+                lib_mcp_parse_kv_object(mut ho)
+            },
+            .None => [],
+        },
+    }
+    let raw_type: Option<str> = match acp_json_opt_str(obj, "type") {
+        .Some(t) => .Some(t),
+        .None => acp_json_opt_str(obj, "transport"),
+    }
+    let transport: LibMcpTransport = match raw_type {
+        .Some(t) => lib_mcp_transport_from_str(t),
+        .None => if url is .Some(_) && cmd is .None { LibMcpTransport.Http } else { LibMcpTransport.Stdio },
+    }
+    if transport == .Stdio && cmd is .None {
+        return .None
+    }
+    if transport != .Stdio && url is .None {
+        return .None
+    }
+    .Some(LibMcpDef { transport, command: cmd, args, url, env, headers })
+}
+
+/// Discovers MCP server entries from a JSON or JSONC config string.
+/// Marks `unread = true, refuse_overwrite = true` on malformed input.
+pub fn lib_mcp_discover_json(runtime: str, file_path: str, raw: str) -> LibMcpDiscoverResult {
+    let stripped = lib_mcp_strip_jsonc(raw)
+    let trimmed = lib_trim_str(stripped)
+    if trimmed.is_empty() {
+        return LibMcpDiscoverResult { entries: [], unread: false, refuse_overwrite: false }
+    }
+    let bytes = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let root_ok: bool = try {
+        std.json.Value.parse(trimmed)?.is_object()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !root_ok {
+        return LibMcpDiscoverResult { entries: [], unread: true, refuse_overwrite: true }
+    }
+    let table_opt: Option<std.json.Cursor> = match acp_json_opt_field(cur, "mcpServers") {
+        .Some(t) => .Some(t),
+        .None => acp_json_opt_field(cur, "mcp"),
+    }
+    let entries: Vec<LibMcpDiscoveredEntry> = []
+    let unread = false
+    if table_opt is .Some(tbl_init) {
+        let tbl = tbl_init
+        loop {
+            let nf: Option<std.json.Field> = try {
+                tbl.next_field()?
+            } catch {
+                std.json.Bad { .. } => {
+                    unread = true
+                    .None
+                },
+            }
+            match nf {
+                .Some(f) => {
+                    let name_opt: Option<str> = try {
+                        .Some(f.key_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if name_opt is .Some(name) && !name.is_empty() {
+                        if lib_mcp_parse_json_def(f.value) is .Some(def) {
+                            entries.push(LibMcpDiscoveredEntry {
+                                runtime: runtime.clone(),
+                                file_path: file_path.clone(),
+                                name,
+                                def,
+                            })
+                            continue
+                        }
+                    }
+                    // An unknown launch format still occupies its name on disk.
+                    unread = true
+                },
+                .None => break,
+            }
+        }
+    }
+    LibMcpDiscoverResult { entries, unread, refuse_overwrite: unread }
+}
+
+priv fn lib_mcp_toml_unquote(raw: str) -> Option<str> {
+    let s = lib_trim_str(raw)
+    if s.len() < 2 {
+        return .None
+    }
+    let q = s.byte(0)
+    if q != 34 && q != 39 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 1
+    while i < s.len() {
+        let ch = s.byte(i)
+        if q == 34 && ch == 92 {
+            if i + 1 >= s.len() {
+                return .None
+            }
+            let nx = s.byte(i + 1)
+            if nx == 110 { out.push_byte(10) }
+            else if nx == 116 { out.push_byte(9) }
+            else if nx == 114 { out.push_byte(13) }
+            else { out.push_byte(nx) }
+            i += 2
+            continue
+        }
+        if ch == q {
+            // Trailing comment or whitespace allowed after closing quote.
+            let rest = lib_trim_str(s[i + 1..s.len()])
+            if rest.is_empty() || rest.byte(0) == 35 {
+                return .Some(out.into_str_lossy())
+            }
+            return .None
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    .None
+}
+
+priv fn lib_mcp_toml_parse_str_array(raw: str) -> Option<Vec<str>> {
+    let s = lib_trim_str(raw)
+    if s.len() < 2 || s.byte(0) != 91 {
+        return .None
+    }
+    let items: Vec<str> = []
+    let i: u64 = 1
+    let n = s.len()
+    let closed = false
+    while i < n {
+        while i < n && (lib_is_ws_byte(s.byte(i)) || s.byte(i) == 44) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        if s.byte(i) == 93 {
+            closed = true
+            break
+        }
+        let q = s.byte(i)
+        if q != 34 && q != 39 {
+            return .None
+        }
+        let item = std.bytes.Bytes.with_capacity(16)
+        i += 1
+        let item_closed = false
+        while i < n {
+            let ch = s.byte(i)
+            if q == 34 && ch == 92 {
+                if i + 1 >= n {
+                    return .None
+                }
+                item.push_byte(s.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == q {
+                item_closed = true
+                i += 1
+                break
+            }
+            item.push_byte(ch)
+            i += 1
+        }
+        if !item_closed {
+            return .None
+        }
+        items.push(item.into_str_lossy())
+    }
+    if !closed {
+        return .None
+    }
+    .Some(items)
+}
+
+priv fn lib_mcp_parse_toml_header_parts(line: str) -> Option<Vec<str>> {
+    let s = lib_trim_str(line)
+    if s.len() < 3 || s.byte(0) != 91 {
+        return .None
+    }
+    let many = s.byte(1) == 91
+    let start: u64 = if many { 2 } else { 1 }
+    let close_at = s.len()
+    let quote: u8 = 0
+    let i = start
+    while i < s.len() {
+        let ch = s.byte(i)
+        if quote != 0 {
+            if quote == 34 && ch == 92 {
+                i += 2
+            } else {
+                if ch == quote { quote = 0 }
+                i += 1
+            }
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            quote = ch
+            i += 1
+        } else if ch == 35 {
+            break
+        } else if ch == 93 {
+            if !many {
+                close_at = i
+                break
+            } else if i + 1 < s.len() && s.byte(i + 1) == 93 {
+                close_at = i
+                break
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if close_at >= s.len() {
+        return .None
+    }
+    let inner = lib_trim_str(s[start..close_at])
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < inner.len() {
+        while at < inner.len() && (inner.byte(at) == 32 || inner.byte(at) == 9) {
+            at += 1
+        }
+        if at >= inner.len() {
+            break
+        }
+        let ch = inner.byte(at)
+        let seg = std.bytes.Bytes.with_capacity(16)
+        if ch == 34 || ch == 39 {
+            at += 1
+            while at < inner.len() && inner.byte(at) != ch {
+                if ch == 34 && inner.byte(at) == 92 && at + 1 < inner.len() {
+                    at += 1
+                    seg.push_byte(inner.byte(at))
+                } else {
+                    seg.push_byte(inner.byte(at))
+                }
+                at += 1
+            }
+            if at >= inner.len() {
+                return .None
+            }
+            at += 1
+        } else {
+            let b0 = at
+            while at < inner.len() {
+                let c = inner.byte(at)
+                let bare = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                    || (c >= 48 && c <= 57) || c == 95 || c == 45
+                if !bare {
+                    break
+                }
+                seg.push_byte(c)
+                at += 1
+            }
+            if at == b0 {
+                return .None
+            }
+        }
+        parts.push(seg.into_str_lossy())
+        while at < inner.len() && (inner.byte(at) == 32 || inner.byte(at) == 9) {
+            at += 1
+        }
+        if at < inner.len() && inner.byte(at) == 46 {
+            at += 1
+        }
+    }
+    if parts.len() == 0 { .None } else { .Some(parts) }
+}
+
+priv fn lib_mcp_find_or_add_toml_entry(
+    mut entries: Vec<LibMcpDiscoveredEntry>,
+    runtime: str,
+    file_path: str,
+    name: str,
+) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return i
+        }
+    }
+    let idx = entries.len()
+    entries.push(LibMcpDiscoveredEntry {
+        runtime: runtime.clone(),
+        file_path: file_path.clone(),
+        name: name.clone(),
+        def: LibMcpDef {
+            transport: .Stdio,
+            command: .None,
+            args: [],
+            url: .None,
+            env: [],
+            headers: [],
+        },
+    })
+    idx
+}
+
+/// Fault-tolerant TOML discovery for `[mcp_servers.<name>]` configs.
+/// Truncated/malformed files keep all complete prior servers, drop ONLY the incomplete
+/// open `[mcp_servers.<name>]` section, and set `unread = true, refuse_overwrite = true`.
+pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDiscoverResult {
+    let lines = lib_split_lines(raw)
+    let entries: Vec<LibMcpDiscoveredEntry> = []
+    let cur_server: Option<str> = .None
+    let cur_array_idx: Option<u64> = .None
+    let cur_sub: str = ""
+    let unread = false
+    let open_truncated_server: Option<str> = .None
+
+    for line in lines {
+        let s = lib_trim_str(line)
+        if s.is_empty() || s.byte(0) == 35 {
+            continue
+        }
+        if s.byte(0) == 91 {
+            let is_array_tbl = s.len() >= 2 && s.byte(1) == 91
+            match lib_mcp_parse_toml_header_parts(s) {
+                .Some(parts) => {
+                    if is_array_tbl && parts.len() == 1 && parts[0] == "mcp_servers" {
+                        cur_server = .None
+                        cur_sub = ""
+                        let new_idx = entries.len()
+                        entries.push(LibMcpDiscoveredEntry {
+                            runtime: runtime.clone(),
+                            file_path: file_path.clone(),
+                            name: "",
+                            def: LibMcpDef {
+                                transport: .Stdio,
+                                command: .None,
+                                args: [],
+                                url: .None,
+                                env: [],
+                                headers: [],
+                            },
+                        })
+                        cur_array_idx = .Some(new_idx)
+                    } else if parts.len() >= 2 && parts[0] == "mcp_servers" {
+                        cur_array_idx = .None
+                        cur_server = .Some(parts[1].clone())
+                        cur_sub = if parts.len() >= 3 { parts[2].clone() } else { "" }
+                        let _ = lib_mcp_find_or_add_toml_entry(mut entries, runtime, file_path, parts[1])
+                    } else {
+                        cur_array_idx = .None
+                        cur_server = .None
+                        cur_sub = ""
+                    }
+                },
+                .None => {
+                    // Malformed/truncated header starts a NEW section; keep all prior completed sections!
+                    unread = true
+                    open_truncated_server = .None
+                    break
+                },
+            }
+            continue
+        }
+        // Key = value assignment
+        let eq: u64 = 0
+        let found_eq = false
+        while eq < s.len() {
+            if s.byte(eq) == 61 {
+                found_eq = true
+                break
+            }
+            eq += 1
+        }
+        if !found_eq || eq == 0 {
+            unread = true
+            open_truncated_server = cur_server
+            break
+        }
+        let key = lib_trim_str(s[0..eq])
+        let val_raw = lib_trim_str(s[eq + 1..s.len()])
+        if val_raw.is_empty() {
+            unread = true
+            open_truncated_server = cur_server
+            break
+        }
+        if cur_array_idx is .Some(aidx) {
+            if key == "name" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].name = v
+                }
+            } else if key == "command" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].def.command = .Some(v)
+                }
+            } else if key == "url" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].def.url = .Some(v)
+                    if entries[aidx].def.command is .None {
+                        entries[aidx].def.transport = .Http
+                    }
+                }
+            } else if key == "type" || key == "transport" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].def.transport = lib_mcp_transport_from_str(v)
+                }
+            } else if key == "args" {
+                if lib_mcp_toml_parse_str_array(val_raw) is .Some(arr) {
+                    entries[aidx].def.args = arr
+                }
+            }
+            continue
+        }
+        if cur_server is .Some(srv_name) {
+            let idx = lib_mcp_find_or_add_toml_entry(mut entries, runtime, file_path, srv_name)
+            if cur_sub == "env" {
+                match lib_mcp_toml_unquote(val_raw) {
+                    .Some(v) => entries[idx].def.env.push(LibMcpKv { key, value: v }),
+                    .None => {
+                        unread = true
+                        open_truncated_server = .Some(srv_name.clone())
+                        break
+                    },
+                }
+            } else if cur_sub == "http_headers" || cur_sub == "headers" {
+                match lib_mcp_toml_unquote(val_raw) {
+                    .Some(v) => entries[idx].def.headers.push(LibMcpKv { key, value: v }),
+                    .None => {
+                        unread = true
+                        open_truncated_server = .Some(srv_name.clone())
+                        break
+                    },
+                }
+            } else if cur_sub.is_empty() {
+                if key == "command" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => entries[idx].def.command = .Some(v),
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                } else if key == "url" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => {
+                            entries[idx].def.url = .Some(v)
+                            if entries[idx].def.command is .None {
+                                entries[idx].def.transport = .Http
+                            }
+                        },
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                } else if key == "type" || key == "transport" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => entries[idx].def.transport = lib_mcp_transport_from_str(v),
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                } else if key == "args" {
+                    match lib_mcp_toml_parse_str_array(val_raw) {
+                        .Some(arr) => entries[idx].def.args = arr,
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    let kept: Vec<LibMcpDiscoveredEntry> = []
+    for e in entries {
+        let drop_it = match open_truncated_server {
+            .Some(bad) => e.name == bad,
+            .None => false,
+        }
+        if drop_it {
+            continue
+        }
+        let valid = !e.name.is_empty() && if e.def.transport == .Stdio {
+            e.def.command is .Some(_)
+        } else {
+            e.def.url is .Some(_)
+        }
+        if valid {
+            kept.push(lib_mcp_clone_entry(e))
+        } else {
+            unread = true
+        }
+    }
+    LibMcpDiscoverResult {
+        entries: kept,
+        unread,
+        refuse_overwrite: unread,
+    }
+}
+
+/// Discovers MCP entries from a config file on disk (`"json"`, `"jsonc"`, or `"toml"`).
+pub fn lib_mcp_discover_file(
+    runtime: str,
+    file_path: str,
+    format: str,
+) -> LibMcpDiscoverResult needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(file_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return LibMcpDiscoverResult {
+            entries: [],
+            unread: false,
+            refuse_overwrite: false,
+        },
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .None => LibMcpDiscoverResult { entries: [], unread: true, refuse_overwrite: true },
+        .Some(raw) => {
+            if format == "toml" {
+                lib_mcp_discover_toml(runtime, file_path, raw)
+            } else {
+                lib_mcp_discover_json(runtime, file_path, raw)
+            }
+        },
+    }
+}
+
+// --- Canonical Launch vs Full-Definition Equivalence & Clustering ---
+
+/// Canonicalizes stdio `(command, args)`: unwraps `cmd[.exe] /c <real> ...`
+/// and strips `.exe`/`.cmd`/`.bat`/`.ps1` when command has no path separator.
+pub fn lib_mcp_canonical_stdio(command: str, args: Vec<str>) -> (str, Vec<str>) {
+    let cmd = lib_trim_str(command)
+    let start_arg: u64 = 0
+    let low_cmd = host_ascii_lower(cmd)
+    if args.len() >= 2 && (low_cmd == "cmd" || low_cmd == "cmd.exe") {
+        if host_ascii_lower(lib_trim_str(args[0])) == "/c" {
+            cmd = lib_trim_str(args[1])
+            start_arg = 2
+        }
+    }
+    let has_sep = for i in 0..cmd.len() {
+        let b = cmd.byte(i)
+        if b == 47 || b == 92 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_sep && cmd.len() >= 4 {
+        if lib_ends_with_ci(cmd, ".exe")
+            || lib_ends_with_ci(cmd, ".cmd")
+            || lib_ends_with_ci(cmd, ".bat")
+            || lib_ends_with_ci(cmd, ".ps1")
+        {
+            cmd = cmd[0..cmd.len() - 4].clone()
+        }
+    }
+    let rest: Vec<str> = []
+    let i = start_arg
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    (cmd, rest)
+}
+
+priv fn lib_mcp_kv_equal(a: Vec<LibMcpKv>, b: Vec<LibMcpKv>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for akv in a {
+        let matched = false
+        for bkv in b {
+            if akv.key == bkv.key {
+                if akv.value == bkv.value {
+                    matched = true
+                }
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether two MCP definitions share the same canonical launch (ignoring env/headers).
+pub fn lib_mcp_same_launch(a: LibMcpDef, b: LibMcpDef) -> bool {
+    if a.transport != b.transport {
+        return false
+    }
+    if a.transport == .Stdio {
+        match (a.command, b.command) {
+            (.None, .None) => a.args.len() == b.args.len(),
+            (.Some(ca), .Some(cb)) => {
+                let (ka, aa) = lib_mcp_canonical_stdio(ca, a.args)
+                let (kb, ab) = lib_mcp_canonical_stdio(cb, b.args)
+                if ka != kb || aa.len() != ab.len() {
+                    return false
+                }
+                for i in 0..aa.len() {
+                    if aa[i] != ab[i] {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        }
+    } else {
+        match (a.url, b.url) {
+            (.None, .None) => true,
+            (.Some(ua), .Some(ub)) => lib_trim_str(ua) == lib_trim_str(ub),
+            _ => false,
+        }
+    }
+}
+
+/// Checks full MCP definition equivalence: same launch AND order-independent env & headers.
+pub fn lib_mcp_same_definition(a: LibMcpDef, b: LibMcpDef) -> bool {
+    lib_mcp_same_launch(a, b)
+        && lib_mcp_kv_equal(a.env, b.env)
+        && lib_mcp_kv_equal(a.headers, b.headers)
+}
+
+/// Groups discovered entries by name (first-seen order), deduplicates same-runtime duplicates,
+/// clusters by `lib_mcp_same_definition`, and selects the majority cluster (tie-break first-seen).
+pub fn lib_mcp_cluster_found(entries: Vec<LibMcpDiscoveredEntry>) -> Vec<LibMcpCluster> {
+    let group_names: Vec<str> = []
+    let group_members: Vec<Vec<LibMcpDiscoveredEntry>> = []
+
+    for e in entries {
+        let g_idx: i64 = -1
+        for g in 0..group_names.len() {
+            if group_names[g] == e.name {
+                g_idx = g.to_i64()
+                break
+            }
+        }
+        if g_idx < 0 {
+            group_names.push(e.name.clone())
+            let members: Vec<LibMcpDiscoveredEntry> = [lib_mcp_clone_entry(e)]
+            group_members.push(members)
+        } else {
+            let gi = g_idx.to_u64()
+            let dup = for m in group_members[gi] {
+                if m.runtime == e.runtime {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                group_members[gi].push(lib_mcp_clone_entry(e))
+            }
+        }
+    }
+
+    let clusters: Vec<LibMcpCluster> = []
+    for g in 0..group_names.len() {
+        let members = group_members[g]
+        let rep_defs: Vec<LibMcpDef> = []
+        let sizes: Vec<u64> = []
+        let membership: Vec<u64> = []
+        for m in members {
+            let matched = for c in 0..rep_defs.len() {
+                if lib_mcp_same_definition(rep_defs[c], m.def) {
+                    sizes[c] = sizes[c] + 1
+                    membership.push(c)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                membership.push(rep_defs.len())
+                rep_defs.push(lib_mcp_clone_def(m.def))
+                sizes.push(1)
+            }
+        }
+        let best_c: u64 = 0
+        for c in 1..sizes.len() {
+            if sizes[c] > sizes[best_c] {
+                best_c = c
+            }
+        }
+        let from_runtimes: Vec<str> = []
+        let primary_opt: Option<LibMcpDiscoveredEntry> = .None
+        for i in 0..members.len() {
+            if membership[i] == best_c {
+                if primary_opt is .None {
+                    primary_opt = .Some(lib_mcp_clone_entry(members[i]))
+                }
+                from_runtimes.push(members[i].runtime.clone())
+            }
+        }
+        let others: Vec<LibMcpDiscoveredEntry> = []
+        for c in 0..sizes.len() {
+            if c != best_c {
+                for i in 0..members.len() {
+                    if membership[i] == c {
+                        others.push(lib_mcp_clone_entry(members[i]))
+                    }
+                }
+            }
+        }
+        if primary_opt is .Some(primary) {
+            clusters.push(LibMcpCluster {
+                name: group_names[g].clone(),
+                primary,
+                from_runtimes,
+                others,
+            })
+        }
+    }
+    clusters
+}
+
+/// Matches catalog servers against discovered clusters:
+/// - Same name: consumes all runtimes into `native_runtimes` (identical def) or `diff_runtimes`.
+/// - Different name: merges ONLY identical full definitions (`same_definition`), leaving differing
+///   runtimes visible in the returned unmatched clusters.
+pub fn lib_mcp_match_catalog(
+    servers: Vec<LibMcpServerRec>,
+    clusters: Vec<LibMcpCluster>,
+) -> (Vec<LibMcpCatalogMatch>, Vec<LibMcpCluster>) {
+    let consumed_from: Vec<Vec<bool>> = []
+    let consumed_other: Vec<Vec<bool>> = []
+    for cl in clusters {
+        let cf: Vec<bool> = []
+        for _ in cl.from_runtimes { cf.push(false) }
+        consumed_from.push(cf)
+        let co: Vec<bool> = []
+        for _ in cl.others { co.push(false) }
+        consumed_other.push(co)
+    }
+
+    let matches: Vec<LibMcpCatalogMatch> = []
+    for srv in servers {
+        let native_rts: Vec<str> = []
+        let diff_rts: Vec<str> = []
+        for ci in 0..clusters.len() {
+            let cl = clusters[ci]
+            let same_name = cl.name == srv.name
+            let primary_same = lib_mcp_same_definition(srv.def, cl.primary.def)
+            if same_name {
+                for pi in 0..cl.from_runtimes.len() {
+                    let rt = cl.from_runtimes[pi]
+                    consumed_from[ci][pi] = true
+                    if primary_same {
+                        if !host_vec_contains_str(native_rts, rt) {
+                            native_rts.push(rt.clone())
+                        }
+                    } else if !host_vec_contains_str(native_rts, rt) && !host_vec_contains_str(diff_rts, rt) {
+                        diff_rts.push(rt.clone())
+                    }
+                }
+                for oi in 0..cl.others.len() {
+                    let o = cl.others[oi]
+                    consumed_other[ci][oi] = true
+                    if lib_mcp_same_definition(srv.def, o.def) {
+                        if !host_vec_contains_str(native_rts, o.runtime) {
+                            native_rts.push(o.runtime.clone())
+                        }
+                    } else if !host_vec_contains_str(native_rts, o.runtime) && !host_vec_contains_str(diff_rts, o.runtime) {
+                        diff_rts.push(o.runtime.clone())
+                    }
+                }
+            } else {
+                if primary_same {
+                    for pi in 0..cl.from_runtimes.len() {
+                        let rt = cl.from_runtimes[pi]
+                        consumed_from[ci][pi] = true
+                        if !host_vec_contains_str(native_rts, rt) {
+                            native_rts.push(rt.clone())
+                        }
+                    }
+                }
+                for oi in 0..cl.others.len() {
+                    let o = cl.others[oi]
+                    if lib_mcp_same_definition(srv.def, o.def) {
+                        consumed_other[ci][oi] = true
+                        if !host_vec_contains_str(native_rts, o.runtime) {
+                            native_rts.push(o.runtime.clone())
+                        }
+                    }
+                }
+            }
+        }
+        matches.push(LibMcpCatalogMatch {
+            server_id: srv.server_id.clone(),
+            native_runtimes: native_rts,
+            diff_runtimes: diff_rts,
+        })
+    }
+
+    let remaining: Vec<LibMcpCluster> = []
+    for ci in 0..clusters.len() {
+        let cl = clusters[ci]
+        let rem_from: Vec<str> = []
+        for pi in 0..cl.from_runtimes.len() {
+            if !consumed_from[ci][pi] {
+                rem_from.push(cl.from_runtimes[pi].clone())
+            }
+        }
+        let rem_other: Vec<LibMcpDiscoveredEntry> = []
+        for oi in 0..cl.others.len() {
+            if !consumed_other[ci][oi] {
+                rem_other.push(lib_mcp_clone_entry(cl.others[oi]))
+            }
+        }
+        if rem_from.len() > 0 {
+            remaining.push(LibMcpCluster {
+                name: cl.name.clone(),
+                primary: lib_mcp_clone_entry(cl.primary),
+                from_runtimes: rem_from,
+                others: rem_other,
+            })
+        } else if rem_other.len() > 0 {
+            let first = lib_mcp_clone_entry(rem_other[0])
+            let promoted_from: Vec<str> = [first.runtime.clone()]
+            let rest_other: Vec<LibMcpDiscoveredEntry> = []
+            for k in 1..rem_other.len() {
+                rest_other.push(lib_mcp_clone_entry(rem_other[k]))
+            }
+            remaining.push(LibMcpCluster {
+                name: cl.name.clone(),
+                primary: first,
+                from_runtimes: promoted_from,
+                others: rest_other,
+            })
+        }
+    }
+    (matches, remaining)
+}
+
+// --- SQLite MCP Persistence & Path-Identity Ownership (Postmortem 075) ---
+
+/// Verifies path-identity ownership (Postmortem 075): runtime AND file_path must match
+/// AND the target must be writable.
+pub fn lib_mcp_owns_file(rec: LibMcpAppliedRec, target: Option<LibMcpRuntimeTarget>) -> bool {
+    match target {
+        .Some(t) => t.writable && t.runtime == rec.runtime && t.file_path == rec.file_path,
+        .None => false,
+    }
+}
+
+pub fn lib_mcp_upsert_server(
+    db: SqliteDb,
+    rec: LibMcpServerRec,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if rec.machine_id.is_empty() || rec.server_id.is_empty() || rec.name.is_empty() {
+        fail ServerError.InvalidArg { detail: "machine_id, server_id, and name must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO lib_mcp_servers (machine_id, server_id, name, enabled, transport, command, args_json, env_json, url, headers_json, targets_json, disabled_tools_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(machine_id, server_id) DO UPDATE SET
+           name = excluded.name,
+           enabled = excluded.enabled,
+           transport = excluded.transport,
+           command = excluded.command,
+           args_json = excluded.args_json,
+           env_json = excluded.env_json,
+           url = excluded.url,
+           headers_json = excluded.headers_json,
+           targets_json = excluded.targets_json,
+           disabled_tools_json = excluded.disabled_tools_json,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, rec.machine_id)?
+    stmt.bind_text(2, rec.server_id)?
+    stmt.bind_text(3, rec.name)?
+    stmt.bind_i64(4, if rec.enabled { 1 } else { 0 })?
+    stmt.bind_text(5, lib_mcp_transport_to_str(rec.def.transport))?
+    stmt.bind_opt_text(6, rec.def.command)?
+    stmt.bind_text(7, host_json_encode_str_array(rec.def.args))?
+    stmt.bind_text(8, lib_mcp_encode_kv_vec(rec.def.env))?
+    stmt.bind_opt_text(9, rec.def.url)?
+    stmt.bind_text(10, lib_mcp_encode_kv_vec(rec.def.headers))?
+    stmt.bind_text(11, host_json_encode_str_array(rec.targets))?
+    stmt.bind_text(12, host_json_encode_str_array(rec.disabled_tools))?
+    stmt.bind_i64(13, now_ms)?
+    let _ = stmt.step()?
+}
+
+pub fn lib_mcp_set_server_tools(
+    db: SqliteDb,
+    machine_id: str,
+    server_id: str,
+    tools: Vec<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let del = db.prepare("DELETE FROM lib_mcp_tools WHERE machine_id = ?1 AND server_id = ?2;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, machine_id)?
+        del.bind_text(2, server_id)?
+        let _ = del.step()?
+
+        let ins = db.prepare(
+            "INSERT OR REPLACE INTO lib_mcp_tools (machine_id, server_id, tool_name, enabled) VALUES (?1, ?2, ?3, 1);",
+        )?
+        defer ins.finalize_quiet()
+        for t in tools {
+            ins.bind_text(1, machine_id)?
+            ins.bind_text(2, server_id)?
+            ins.bind_text(3, t)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+
+        let mark = db.prepare(
+            "INSERT OR REPLACE INTO lib_mcp_tool_sync (machine_id, server_id, synced_at) VALUES (?1, ?2, 1);",
+        )?
+        defer mark.finalize_quiet()
+        mark.bind_text(1, machine_id)?
+        mark.bind_text(2, server_id)?
+        let _ = mark.step()?
+    }?
+}
+
+pub fn lib_mcp_list_servers(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<LibMcpServerRec> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT server_id, name, enabled, transport, command, args_json, env_json, url, headers_json, targets_json, disabled_tools_json
+         FROM lib_mcp_servers WHERE machine_id = ?1 ORDER BY name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    let out: Vec<LibMcpServerRec> = []
+    while stmt.step()? is .Row {
+        out.push(LibMcpServerRec {
+            machine_id: machine_id.clone(),
+            server_id: stmt.column_text(0)?,
+            name: stmt.column_text(1)?,
+            enabled: stmt.column_i64(2) != 0,
+            def: LibMcpDef {
+                transport: lib_mcp_transport_from_str(stmt.column_text(3)?),
+                command: stmt.column_text_opt(4)?,
+                args: lib_decode_str_vec(stmt.column_text(5)?),
+                url: stmt.column_text_opt(7)?,
+                env: lib_mcp_decode_kv_vec(stmt.column_text(6)?),
+                headers: lib_mcp_decode_kv_vec(stmt.column_text(8)?),
+            },
+            targets: lib_decode_str_vec(stmt.column_text(9)?),
+            disabled_tools: lib_decode_str_vec(stmt.column_text(10)?),
+        })
+    }
+    out
+}
+
+pub fn lib_mcp_list_applied(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<LibMcpAppliedRec> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT runtime, server_name, server_id, file_path, updated_at
+         FROM lib_mcp_applied WHERE machine_id = ?1 ORDER BY runtime ASC, server_name ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    let out: Vec<LibMcpAppliedRec> = []
+    while stmt.step()? is .Row {
+        out.push(LibMcpAppliedRec {
+            machine_id: machine_id.clone(),
+            runtime: stmt.column_text(0)?,
+            server_name: stmt.column_text(1)?,
+            server_id: stmt.column_text(2)?,
+            file_path: stmt.column_text(3)?,
+            updated_at: stmt.column_i64(4),
+        })
+    }
+    out
+}
+
+priv fn lib_mcp_find_server(
+    db: SqliteDb,
+    machine_id: str,
+    server_id: str,
+) -> Option<LibMcpServerRec> needs { SqliteFfi } fails { ServerError } {
+    for s in lib_mcp_list_servers(db, machine_id)? {
+        if s.server_id == server_id {
+            return .Some(LibMcpServerRec {
+                machine_id: s.machine_id.clone(),
+                server_id: s.server_id.clone(),
+                name: s.name.clone(),
+                enabled: s.enabled,
+                def: lib_mcp_clone_def(s.def),
+                targets: lib_mcp_clone_str_vec(s.targets),
+                disabled_tools: lib_mcp_clone_str_vec(s.disabled_tools),
+            })
+        }
+    }
+    .None
+}
+
+priv fn lib_mcp_record_applied(
+    db: SqliteDb,
+    rec: LibMcpAppliedRec,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO lib_mcp_applied (machine_id, runtime, server_name, server_id, file_path, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(machine_id, runtime, server_name) DO UPDATE SET
+           server_id = excluded.server_id,
+           file_path = excluded.file_path,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, rec.machine_id)?
+    stmt.bind_text(2, rec.runtime)?
+    stmt.bind_text(3, rec.server_name)?
+    stmt.bind_text(4, rec.server_id)?
+    stmt.bind_text(5, rec.file_path)?
+    stmt.bind_i64(6, rec.updated_at)?
+    let _ = stmt.step()?
+}
+
+priv fn lib_mcp_forget_applied(
+    db: SqliteDb,
+    machine_id: str,
+    runtime: str,
+    server_name: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "DELETE FROM lib_mcp_applied WHERE machine_id = ?1 AND runtime = ?2 AND server_name = ?3;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    stmt.bind_text(2, runtime)?
+    stmt.bind_text(3, server_name)?
+    let _ = stmt.step()?
+}
+
+priv fn lib_mcp_find_target(
+    targets: Vec<LibMcpRuntimeTarget>,
+    runtime: str,
+) -> Option<LibMcpRuntimeTarget> {
+    for t in targets {
+        if t.runtime == runtime {
+            return .Some(LibMcpRuntimeTarget {
+                runtime: t.runtime.clone(),
+                file_path: t.file_path.clone(),
+                format: t.format.clone(),
+                writable: t.writable,
+            })
+        }
+    }
+    .None
+}
+
+priv fn lib_mcp_encode_json_entry(def: LibMcpDef, preserved_extra: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let first = true
+    for kv in preserved_extra {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(std.json.encode<str>(kv.0))
+        out.push_byte(':')
+        out.push_str(kv.1)
+    }
+    if def.transport == .Stdio {
+        if def.command is .Some(cmd) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"command\":")
+            out.push_str(std.json.encode<str>(cmd))
+        }
+        if def.args.len() > 0 {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"args\":")
+            out.push_str(host_json_encode_str_array(def.args))
+        }
+        if def.env.len() > 0 {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"env\":{")
+            for i in 0..def.env.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(def.env[i].key))
+                out.push_byte(':')
+                out.push_str(std.json.encode<str>(def.env[i].value))
+            }
+            out.push_byte('}')
+        }
+    } else {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"type\":")
+        out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
+        if def.url is .Some(u) {
+            out.push_str(",\"url\":")
+            out.push_str(std.json.encode<str>(u))
+        }
+        if def.headers.len() > 0 {
+            out.push_str(",\"headers\":{")
+            for i in 0..def.headers.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(def.headers[i].key))
+                out.push_byte(':')
+                out.push_str(std.json.encode<str>(def.headers[i].value))
+            }
+            out.push_byte('}')
+        }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_is_managed_json_key(key: str) -> bool {
+    key == "type" || key == "transport" || key == "command" || key == "args"
+        || key == "env" || key == "environment" || key == "url"
+        || key == "httpUrl" || key == "serverUrl" || key == "headers" || key == "http_headers"
+}
+
+priv fn lib_mcp_collect_unmanaged_fields(mut obj: std.json.Cursor) -> Vec<(str, str)> {
+    let extras: Vec<(str, str)> = []
+    loop {
+        let nf: Option<std.json.Field> = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match nf {
+            .Some(f) => {
+                let k_opt: Option<str> = try {
+                    .Some(f.key_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if k_opt is .Some(k) && !lib_mcp_is_managed_json_key(k) {
+                    let raw_opt: Option<str> = try {
+                        let r = f.value.raw()?
+                        let b = std.bytes.Bytes.with_capacity(r.len)
+                        b.push_bytes(r)
+                        .Some(b.into_str_lossy())
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if raw_opt is .Some(rv) {
+                        extras.push((k, rv))
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    extras
+}
+
+/// Strips `[mcp_servers.<server_name>]` and `[mcp_servers.<server_name>.*]` from TOML while
+/// preserving comments and all other sections.
+pub fn lib_mcp_toml_strip_server(raw: str, server_name: str) -> str {
+    let crlf = lib_has_crlf(raw)
+    let lines = lib_split_lines(raw)
+    let kept: Vec<str> = []
+    let skipping = false
+    for line in lines {
+        let s = lib_trim_str(line)
+        if !s.is_empty() && s.byte(0) == 91 {
+            match lib_mcp_parse_toml_header_parts(s) {
+                .Some(parts) => {
+                    if parts.len() >= 2 && parts[0] == "mcp_servers" && parts[1] == server_name {
+                        skipping = true
+                        continue
+                    } else {
+                        skipping = false
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !skipping {
+            kept.push(line.clone())
+        }
+    }
+    while kept.len() > 1 && kept[kept.len() - 1].is_empty() && kept[kept.len() - 2].is_empty() {
+        let _ = kept.pop() ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..kept.len() {
+        if i > 0 {
+            if crlf { out.push_byte(13) }
+            out.push_byte(10)
+        }
+        out.push_str(kept[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_format_toml_entry(name: str, def: LibMcpDef) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("[mcp_servers.")
+    out.push_str(std.json.encode<str>(name))
+    out.push_str("]\n")
+    if def.transport == .Stdio {
+        if def.command is .Some(cmd) {
+            out.push_str("command = ")
+            out.push_str(std.json.encode<str>(cmd))
+            out.push_byte('\n')
+        }
+        if def.args.len() > 0 {
+            out.push_str("args = ")
+            out.push_str(host_json_encode_str_array(def.args))
+            out.push_byte('\n')
+        }
+        if def.env.len() > 0 {
+            out.push_str("[mcp_servers.")
+            out.push_str(std.json.encode<str>(name))
+            out.push_str(".env]\n")
+            for kv in def.env {
+                out.push_str(kv.key)
+                out.push_str(" = ")
+                out.push_str(std.json.encode<str>(kv.value))
+                out.push_byte('\n')
+            }
+        }
+    } else {
+        out.push_str("type = ")
+        out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
+        out.push_byte('\n')
+        if def.url is .Some(u) {
+            out.push_str("url = ")
+            out.push_str(std.json.encode<str>(u))
+            out.push_byte('\n')
+        }
+        if def.headers.len() > 0 {
+            out.push_str("[mcp_servers.")
+            out.push_str(std.json.encode<str>(name))
+            out.push_str(".http_headers]\n")
+            for kv in def.headers {
+                out.push_str(kv.key)
+                out.push_str(" = ")
+                out.push_str(std.json.encode<str>(kv.value))
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.into_str_lossy()
+}

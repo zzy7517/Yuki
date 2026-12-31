@@ -1,0 +1,1712 @@
+namespace yuki_server
+
+// ============================================================================
+// Native Blood Outbound Relay Bridge Event Loop & CLI (`host_relay.blood`)
+// ============================================================================
+//
+// Core outbound Relay bridge event loop (`host_relay_run_bridge`) and standalone
+// CLI entrypoint (`host_relay_run_cli`). Companion modules:
+// - `host_relay_crypto.blood`: identity, Base64URL/SHA-256, E2EE v1 cipher session.
+// - `host_relay_ws.blood`: URL/TLS parsing, RFC 6455 WS client, non-blocking socket I/O.
+// - `host_relay_state.blood`: `0085` DB state/sync, scope enforcement, bridge helpers.
+
+priv const HOST_RELAY_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_830
+priv const HOST_RELAY_TOKEN_WAKE: u64 = 9_223_372_036_854_775_831
+priv const HOST_RELAY_MAX_EARLY_WIRE_FRAMES: u64 = 64
+
+/// Runs the native Blood outbound Relay bridge event loop until `SIGTERM`/`SIGINT` or `stop_flag`.
+/// Supports dynamic start/stop/reconfigure (`M-027`), embedded local LAN relay (`M-028`),
+/// and synchronous `invite-create` / `credential-install` control forwarding (`M-029`).
+pub fn host_relay_run_bridge(
+    config: HostRelayBridgeConfig,
+    move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    wake_fd: Option<i32> = .None,
+    move snapshot_slot: Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>> = .None,
+) -> u8 needs {
+    SqliteFfi,
+    TlsFfi,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { ServerError } {
+    defer {
+        match move stop_flag {
+            .Some(sf) => std.sync.Shared.release_atomic(move sf),
+            .None => (),
+        }
+        match move snapshot_slot {
+            .Some(slot) => std.sync.Shared.release_mutex(move slot),
+            .None => (),
+        }
+    }
+    let host_parsed = host_relay_parse_url(config.host_ws_url)?
+    let host_ws_path = if host_parsed.path_prefix.is_empty() { "/ws" } else { host_parsed.path_prefix.clone() }
+    let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
+
+    let dyn = RelayBridgeDynState {
+        active_enabled: false,
+        active_managed_local: false,
+        active_advertise_url: "",
+        active_join_secret: match config.join_secret {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        relay_parsed: HostRelayUrl {
+            host: "127.0.0.1",
+            port: 8799u16,
+            use_tls: false,
+            path_prefix: "",
+            origin: "",
+            host_header: "127.0.0.1:8799",
+        },
+        relay_addr: std.sys.SocketAddr.localhost(8799u16),
+        control_resume_secret: .None,
+        reconnect_attempts: 0u32,
+        next_connect_at_ms: 0i64,
+        last_cfg_updated_at: 0i64,
+        last_db_sync_ms: 0i64,
+    }
+    let start_in_local_mode = false
+
+    let init_url_trimmed = config.relay_url.trim()
+    if init_url_trimmed == "local" {
+        start_in_local_mode = true
+    } else if !init_url_trimmed.is_empty() {
+        dyn.relay_parsed = host_relay_parse_url(init_url_trimmed, true)?
+        host_relay_require_tls_if_needed(dyn.relay_parsed)?
+        dyn.relay_addr = host_relay_resolve_addr(dyn.relay_parsed.host, dyn.relay_parsed.port)?
+        dyn.active_enabled = true
+        dyn.active_advertise_url = dyn.relay_parsed.origin.clone()
+    }
+
+    let identity = host_relay_load_or_create_identity(config.data_dir)?
+    let start_ms = host_now_ms()
+    let db = device_store_open_bridge(config.data_dir, stop_flag.is_none(), start_ms)?
+    defer db.close_quiet()
+
+    let boot_cfg_initial = match try host_relay_boot_load_config(db) {
+        .Ok(c) => c,
+        .Err(_) => HostRelayBootConfig.disabled(),
+    }
+    dyn.last_cfg_updated_at = boot_cfg_initial.updated_at
+
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail io_err("relay.poll_open", err),
+    }
+    defer {
+        if wake_fd is .Some(wfd) {
+            if wfd >= 0 {
+                std.sys.Poll.deregister(mut poll, wfd) ?? ()
+            }
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+
+    // Bind private loopback control listener (`<dataDir>/relay-bridge.ctl`, 0600).
+    let ctl_listener_fd: i32 = -1
+    let ctl_token = ""
+    if relay_ctl_bind_listener(config.data_dir) is .Some((cfd, _, ctok)) {
+        if relay_watch_token(mut poll, cfd, HOST_RELAY_CTL_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
+            ctl_listener_fd = cfd
+            ctl_token = ctok
+        } else {
+            host_fd_close(cfd)
+            host_relay_ctl_remove_if_owned(config.data_dir, ctok)
+        }
+    }
+
+    let local_srv: Vec<HostRelayServer> = []
+    defer relay_bridge_consume_local_srv(move local_srv, mut poll)
+    if start_in_local_mode {
+        let lan_ip = match config.lan_ip_override {
+            .Some(ip) if !ip.is_empty() => ip.clone(),
+            _ => match host_relay_pick_lan_ipv4_net() {
+                .Some(ip) => ip,
+                .None => "127.0.0.1",
+            },
+        }
+        let local_secret = match dyn.active_join_secret {
+            .Some(s) if !s.is_empty() => s.clone(),
+            _ => host_relay_random_token(24u64)?,
+        }
+        let srv = HostRelayServer.start(HostRelayServerConfig {
+            hostname: "0.0.0.0",
+            port: config.local_relay_port,
+            fallback_ephemeral_on_in_use: true,
+            db_path: std.path.join(config.data_dir, "relay.sqlite"),
+            join_secret: .Some(local_secret.clone()),
+        })?
+        let _ = srv.register_in_poller(mut poll)
+        let bp = srv.bound_port
+        local_srv.push(move srv)
+        let dial_u = "ws://127.0.0.1:$bp"
+        dyn.relay_parsed = host_relay_parse_url(dial_u, true)?
+        dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
+        dyn.active_enabled = true
+        dyn.active_managed_local = true
+        dyn.active_advertise_url = "ws://$lan_ip:$bp"
+        dyn.active_join_secret = .Some(local_secret)
+    }
+
+    // CRITICAL: Only install a process-wide SignalWatcher in standalone CLI mode (`stop_flag.is_none()`).
+    // In-process worker threads rely on `stop_flag` + `wake_fd` so `host_boot` owns SIGTERM/SIGINT!
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = if stop_flag.is_none() {
+        try {
+            let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
+            let sw = std.sys.Signals.open(sigs)?
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                let _ = relay_watch_token(mut poll, sfd.raw_fd(), HOST_RELAY_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+            }
+            .Some(move sw)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    } else {
+        .None
+    }
+
+    if wake_fd is .Some(wfd) {
+        if wfd >= 0 {
+            let wf = std.os.from_raw(wfd)
+            std.sys.Net.set_nonblocking(wf, true) ?? ()
+            let _ = std.os.into_raw(move wf)
+            let _ = relay_watch_token(mut poll, wfd, HOST_RELAY_TOKEN_WAKE, std.sys.Interest.of(.Readable))
+        }
+    }
+
+    let ctrl: Vec<RelayControlSock> = []
+    let relay_epoch: i64 = 1
+    let generation: i64 = 0
+    let ping_interval_ms: u64 = HOST_RELAY_PING_INTERVAL_MS
+    let silent_timeout_ms: u64 = if config.silent_timeout_ms_override > 0 {
+        config.silent_timeout_ms_override
+    } else {
+        HOST_RELAY_SILENT_TIMEOUT_MS
+    }
+    let reconnect_count: u64 = 0u64
+    let ever_connected = false
+    let last_close_code: u16 = 0u16
+
+    let nonces = relay_nonce_store_new()
+    let legs: Map<i32, RelayDataLeg> = Map.new()
+    let upstream_to_leg: Map<i32, i32> = Map.new()
+    let pending_installs: Map<str, PendingPairInstall> = Map.new()
+    let pending_invite: Option<PendingInviteFile> = .None
+    let pending_db_invites: Map<str, PendingDbInvite> = Map.new()
+    let pending_db_revokes: Map<str, str> = Map.new()
+    let nonce_scopes: Map<str, Vec<str>> = Map.new()
+    let ctl_conns: Map<i32, RelayCtlConn> = Map.new()
+    let pending_ctl_invites: Map<str, PendingCtlInvite> = Map.new()
+    let pending_ctl_installs: Map<str, i32> = Map.new()
+    let pending_start_local_fds: Vec<i32> = []
+    let pair_offer_written = false
+
+    relay_publish_snapshot(
+        snapshot_slot,
+        false,
+        dyn.active_advertise_url,
+        identity,
+        relay_epoch,
+        generation,
+        reconnect_count,
+        0u64,
+        relay_count_active_devices(db, start_ms),
+        0,
+        0u16,
+        start_ms,
+    )
+    relay_persist_live_state(
+        db,
+        false,
+        dyn.active_advertise_url,
+        relay_epoch,
+        identity.relay_host_id,
+        [],
+        start_ms,
+    )
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stopping = false
+
+    loop {
+        if stopping {
+            break
+        }
+        if stop_flag is .Some(sf) {
+            if sf.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                stopping = true
+                break
+            }
+        }
+
+        let now_ms = host_now_ms()
+
+        // Dial outbound control WebSocket when enabled, disconnected, and backoff elapsed.
+        if dyn.active_enabled && ctrl.len() == 0 && now_ms >= dyn.next_connect_at_ms {
+            let ctrl_path = "${dyn.relay_parsed.path_prefix}/v1/host/control?hostId=${identity.relay_host_id}"
+            let empty_hdrs: Vec<(str, str)> = []
+            match try relay_dial_ws_nonblocking(dyn.relay_addr, ctrl_path, dyn.relay_parsed.host_header, empty_hdrs) {
+                .Ok((cfd, cstage, caccept, cout)) => {
+                    let cs = RelayControlSock {
+                        fd: cfd,
+                        tls_handle: 0u64,
+                        tls_hs_want_read: false,
+                        tls_hs_want_write: false,
+                        tls_read_want_write: false,
+                        tls_write_want_read: false,
+                        stage: cstage,
+                        expected_accept: caccept,
+                        inbox: std.bytes.Bytes.with_capacity(4096),
+                        outbox: move cout,
+                        frag: RelayWsFragmenter.new(),
+                        authed: false,
+                        started_at_ms: now_ms,
+                        last_heard_ms: now_ms,
+                        last_ping_ms: now_ms,
+                        connected_since_ms: 0,
+                        close_code: 0u16,
+                    }
+                    let flush_ok = if cs.stage == .WsHandshaking {
+                        if dyn.relay_parsed.use_tls {
+                            relay_begin_or_step_tls(
+                                cs.fd,
+                                dyn.relay_parsed.host,
+                                mut cs.tls_handle,
+                                mut cs.stage,
+                                mut cs.tls_hs_want_read,
+                                mut cs.tls_hs_want_write,
+                                mut cs.tls_read_want_write,
+                                mut cs.tls_write_want_read,
+                                mut cs.outbox,
+                            )
+                        } else {
+                            relay_flush_outbox(cs.fd, mut cs.outbox)
+                        }
+                    } else {
+                        true
+                    }
+                    if flush_ok && relay_watch_sock(
+                        mut poll,
+                        cs.fd,
+                        cs.stage,
+                        cs.outbox.len(),
+                        cs.tls_hs_want_read,
+                        cs.tls_hs_want_write,
+                        cs.tls_read_want_write,
+                        cs.tls_write_want_read,
+                    ) {
+                        ctrl.push(move cs)
+                    } else {
+                        relay_close_sock(cs.fd, cs.tls_handle)
+                        dyn.reconnect_attempts += 1u32
+                        let jit = relay_jitter_or_half()
+                        let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                        dyn.next_connect_at_ms = now_ms + delay.to_i64()
+                    }
+                },
+                .Err(_) => {
+                    dyn.reconnect_attempts += 1u32
+                    let jit = relay_jitter_or_half()
+                    let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                    dyn.next_connect_at_ms = now_ms + delay.to_i64()
+                },
+            }
+        }
+
+        let poll_wait_ns: u64 = if ctrl.len() > 0 && ctrl[0].authed {
+            20_000_000u64
+        } else {
+            50_000_000u64
+        }
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            break
+        }
+        let tick_ms = host_now_ms()
+
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == HOST_RELAY_TOKEN_WAKE {
+                if wake_fd is .Some(wfd) {
+                    if wfd >= 0 {
+                        relay_drain_wake_fd(wfd)
+                    }
+                }
+                if stop_flag is .Some(sf) {
+                    if sf.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                        stopping = true
+                        break
+                    }
+                }
+                continue
+            }
+            if ev.token.raw == HOST_RELAY_TOKEN_SIGNAL {
+                if sig_watcher_opt is .Some(sw) {
+                    loop {
+                        let got = try {
+                            std.sys.Signals.try_recv(sw)?
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match got {
+                            .None => break,
+                            .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
+                                stopping = true
+                                break
+                            },
+                            .Some(_) => continue,
+                        }
+                    }
+                }
+                continue
+            }
+
+            // ---- Embedded local Relay server events (M-028) ----
+            if local_srv.len() > 0 && local_srv[0].owns_token(ev.token.raw) {
+                local_srv[0].handle_event(mut poll, ev, tick_ms)
+                continue
+            }
+
+            // ---- Loopback bridge control listener (`relay-bridge.ctl`) ----
+            if ev.token.raw == HOST_RELAY_CTL_TOKEN_LISTENER && ctl_listener_fd >= 0 {
+                relay_bridge_accept_ctl(ctl_listener_fd, mut poll, mut ctl_conns, tick_ms)
+                continue
+            }
+
+            // ---- Loopback bridge control client FD ----
+            if ev.token.raw >= HOST_RELAY_CTL_FD_BASE && ev.token.raw < HOST_RELAY_CTL_FD_MAX {
+                relay_bridge_handle_ctl_client(
+                    ev,
+                    ctl_token,
+                    config,
+                    relay_epoch,
+                    mut dyn,
+                    mut poll,
+                    mut ctrl,
+                    mut legs,
+                    mut upstream_to_leg,
+                    mut nonces,
+                    mut nonce_scopes,
+                    mut pending_installs,
+                    mut pending_invite,
+                    mut pending_db_invites,
+                    mut pending_db_revokes,
+                    mut local_srv,
+                    mut ctl_conns,
+                    mut pending_ctl_invites,
+                    mut pending_ctl_installs,
+                    mut pending_start_local_fds,
+                    tick_ms,
+                )
+                continue
+            }
+
+            let fd = (ev.token.raw - 1).to_i32()
+
+            // ---- Case 1: Control WebSocket FD ----
+            if ctrl.len() > 0 && ctrl[0].fd == fd {
+                let cs_opt: Option<RelayControlSock> = try {
+                    .Some(ctrl.swap_remove(0)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                if cs_opt is .Some(cs_val) {
+                    let cs = move cs_val
+                    let keep = !ev.error || ev.readable
+                    if keep && cs.stage == .TcpConnecting {
+                        if ev.writable {
+                            if relay_finish_tcp_connect(cs.fd) {
+                                if dyn.relay_parsed.use_tls {
+                                    keep = relay_begin_or_step_tls(
+                                        cs.fd,
+                                        dyn.relay_parsed.host,
+                                        mut cs.tls_handle,
+                                        mut cs.stage,
+                                        mut cs.tls_hs_want_read,
+                                        mut cs.tls_hs_want_write,
+                                        mut cs.tls_read_want_write,
+                                        mut cs.tls_write_want_read,
+                                        mut cs.outbox,
+                                    )
+                                } else {
+                                    cs.stage = .WsHandshaking
+                                    keep = relay_flush_outbox(cs.fd, mut cs.outbox)
+                                }
+                            } else {
+                                keep = false
+                            }
+                        } else if ev.error || ev.hangup {
+                            keep = false
+                        }
+                    } else if keep && cs.stage == .TlsHandshaking {
+                        if ev.readable || ev.writable {
+                            keep = relay_begin_or_step_tls(
+                                cs.fd,
+                                dyn.relay_parsed.host,
+                                mut cs.tls_handle,
+                                mut cs.stage,
+                                mut cs.tls_hs_want_read,
+                                mut cs.tls_hs_want_write,
+                                mut cs.tls_read_want_write,
+                                mut cs.tls_write_want_read,
+                                mut cs.outbox,
+                            )
+                        } else if ev.error || ev.hangup {
+                            keep = false
+                        }
+                    }
+                    if keep && cs.tls_write_want_read && host_relay_sock_should_flush(
+                        cs.stage,
+                        cs.outbox.len(),
+                        ev.readable,
+                        ev.hangup,
+                        cs.tls_write_want_read,
+                    ) {
+                        keep = relay_flush_sock(
+                            cs.fd,
+                            cs.tls_handle,
+                            mut cs.outbox,
+                            mut cs.tls_write_want_read,
+                        )
+                    }
+                    if keep && host_relay_sock_should_read(
+                        cs.stage,
+                        ev.readable,
+                        ev.writable,
+                        ev.hangup,
+                        cs.tls_read_want_write,
+                    ) {
+                        loop {
+                            match relay_read_sock(
+                                cs.fd,
+                                cs.tls_handle,
+                                mut cs.inbox,
+                                mut cs.tls_read_want_write,
+                            ) {
+                                .Done { n } => {
+                                    if n > 0 {
+                                        cs.last_heard_ms = tick_ms
+                                    }
+                                    if cs.stage == .WsHandshaking {
+                                        match host_ws_client_check_response(cs.inbox, cs.expected_accept) {
+                                            .Incomplete => continue,
+                                            .Failed { .. } => {
+                                                keep = false
+                                                break
+                                            },
+                                            .Ready { consumed } => {
+                                                cs.inbox.consume(consumed)
+                                                cs.stage = .Open
+                                                cs.last_heard_ms = tick_ms
+                                                let hw = std.json.Writer.with_capacity(512)
+                                                hw.begin_object()
+                                                hw.field_str("type", "host-hello")
+                                                hw.field_i64("v", HOST_RELAY_PROTOCOL_VERSION)
+                                                hw.field_str("relayHostId", identity.relay_host_id)
+                                                hw.field_i64("relayEpoch", relay_epoch)
+                                                hw.field_str("hostX25519PubB64", identity.x25519_pub_b64)
+                                                hw.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+                                                if dyn.control_resume_secret is .Some(crs) {
+                                                    hw.field_str("controlResumeSecret", crs)
+                                                }
+                                                if dyn.active_join_secret is .Some(js) {
+                                                    if !js.is_empty() {
+                                                        hw.field_str("joinSecret", js)
+                                                    }
+                                                }
+                                                hw.end_object()
+                                                if !host_ws_client_queue_text(mut cs.outbox, hw.finish(), config.max_outbox_bytes) {
+                                                    keep = false
+                                                    break
+                                                }
+                                            },
+                                        }
+                                    }
+                                    if cs.stage == .Open {
+                                        loop {
+                                            match host_ws_client_decode_frame(cs.inbox, HOST_RELAY_MAX_CONTROL_FRAME_BYTES) {
+                                                .Incomplete => break,
+                                                .Error { close_code, reason } => {
+                                                    host_ws_client_encode_close(mut cs.outbox, close_code, reason)
+                                                    cs.close_code = close_code
+                                                    cs.stage = .Closing
+                                                    break
+                                                },
+                                                .Frame { fin, opcode, payload, consumed } => {
+                                                    cs.inbox.consume(consumed)
+                                                    match cs.frag.feed(fin, opcode, move payload, HOST_RELAY_MAX_CONTROL_FRAME_BYTES) {
+                                                        .NeedMore => continue,
+                                                        .Ping { payload: p } => {
+                                                            if !host_ws_client_queue_pong(mut cs.outbox, p.view_of(), config.max_outbox_bytes) {
+                                                                keep = false
+                                                                break
+                                                            }
+                                                            continue
+                                                        },
+                                                        .Pong => continue,
+                                                        .Close { code, .. } => {
+                                                            cs.close_code = code
+                                                            host_ws_client_encode_close(mut cs.outbox, code, "")
+                                                            cs.stage = .Closing
+                                                            break
+                                                        },
+                                                        .Error { close_code, reason } => {
+                                                            cs.close_code = close_code
+                                                            host_ws_client_encode_close(mut cs.outbox, close_code, reason)
+                                                            cs.stage = .Closing
+                                                            break
+                                                        },
+                                                        .Binary { .. } => continue,
+                                                        .Text { text } => {
+                                                            let raw_b = host_str_bytes(text)
+                                                            let cur = std.json.Cursor.new(raw_b.view_of())
+                                                            let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+                                                                .Ok(d) => d,
+                                                                .Err(_) => .None,
+                                                            }
+                                                            let .Some(doc) = doc_opt else { continue }
+                                                            let mtype = acp_json_opt_str(doc, "type") ?? ""
+                                                            if mtype == "host-challenge" {
+                                                                let ch_id = acp_json_opt_str(doc, "challengeId") ?? ""
+                                                                let ch_nonce = acp_json_opt_str(doc, "nonceB64") ?? ""
+                                                                let ch_epoch = acp_json_opt_i64(doc, "relayEpoch") ?? relay_epoch
+                                                                let transcript = host_relay_build_proof_transcript(HostRelayProofInputs {
+                                                                    relay_host_id: identity.relay_host_id.clone(),
+                                                                    relay_epoch: ch_epoch,
+                                                                    challenge_id: ch_id.clone(),
+                                                                    nonce_b64: ch_nonce,
+                                                                    x25519_pub_b64: identity.x25519_pub_b64.clone(),
+                                                                    ed25519_pub_b64: identity.ed25519_pub_b64.clone(),
+                                                                })
+                                                                let sig = host_relay_sign_ed25519(identity, transcript)
+                                                                let pw = std.json.Writer.with_capacity(256)
+                                                                pw.begin_object()
+                                                                pw.field_str("type", "host-proof")
+                                                                pw.field_str("challengeId", ch_id)
+                                                                pw.field_str("signatureB64", sig)
+                                                                pw.end_object()
+                                                                if !host_ws_client_queue_text(mut cs.outbox, pw.finish(), config.max_outbox_bytes) {
+                                                                    keep = false
+                                                                    break
+                                                                }
+                                                            } else if mtype == "hello-ack" {
+                                                                generation = acp_json_opt_i64(doc, "generation") ?? 1
+                                                                let ack_epoch = acp_json_opt_i64(doc, "relayEpoch") ?? relay_epoch
+                                                                if ack_epoch > relay_epoch {
+                                                                    relay_epoch = ack_epoch
+                                                                }
+                                                                if acp_json_opt_str(doc, "controlResumeSecret") is .Some(sec) {
+                                                                    if !sec.is_empty() {
+                                                                        dyn.control_resume_secret = .Some(sec)
+                                                                    }
+                                                                }
+                                                                if acp_json_opt_u64(doc, "pingIntervalMs") is .Some(pi) {
+                                                                    if pi >= 1000u64 { ping_interval_ms = pi }
+                                                                }
+                                                                if config.silent_timeout_ms_override == 0 {
+                                                                    if acp_json_opt_u64(doc, "silentTimeoutMs") is .Some(st) {
+                                                                        if st >= 2000u64 { silent_timeout_ms = st }
+                                                                    }
+                                                                }
+                                                                cs.authed = true
+                                                                cs.connected_since_ms = tick_ms
+                                                                cs.last_ping_ms = tick_ms
+                                                                if ever_connected {
+                                                                    reconnect_count += 1u64
+                                                                }
+                                                                ever_connected = true
+                                                                dyn.reconnect_attempts = 0u32
+                                                                relay_publish_snapshot(
+                                                                    snapshot_slot,
+                                                                    true,
+                                                                    dyn.active_advertise_url,
+                                                                    identity,
+                                                                    relay_epoch,
+                                                                    generation,
+                                                                    reconnect_count,
+                                                                    legs.len(),
+                                                                    relay_count_active_devices(db, tick_ms),
+                                                                    cs.connected_since_ms,
+                                                                    last_close_code,
+                                                                    tick_ms,
+                                                                )
+                                                                relay_persist_live_state(
+                                                                    db,
+                                                                    true,
+                                                                    dyn.active_advertise_url,
+                                                                    relay_epoch,
+                                                                    identity.relay_host_id,
+                                                                    relay_collect_connected_devices(legs),
+                                                                    tick_ms,
+                                                                )
+                                                                if !pending_start_local_fds.is_empty() && local_srv.len() > 0 {
+                                                                    let slw = std.json.Writer.with_capacity(192)
+                                                                    slw.begin_object()
+                                                                    slw.field_bool("ok", true)
+                                                                    slw.field_str("url", dyn.active_advertise_url)
+                                                                    slw.field_str("connectUrl", local_srv[0].ws_url)
+                                                                    slw.field_u64("port", local_srv[0].bound_port.to_u64())
+                                                                    slw.field_i64("relayEpoch", relay_epoch)
+                                                                    slw.end_object()
+                                                                    let sl_reply = slw.finish()
+                                                                    for sli in 0..pending_start_local_fds.len() {
+                                                                        relay_ctl_finish_reply(mut poll, mut ctl_conns, pending_start_local_fds[sli], sl_reply)
+                                                                    }
+                                                                    pending_start_local_fds.clear()
+                                                                }
+                                                                dyn.last_db_sync_ms = 0i64
+                                                                if config.ready_file is .Some(rf) {
+                                                                    match try relay_write_ready_file(
+                                                                        rf,
+                                                                        identity,
+                                                                        dyn.active_advertise_url,
+                                                                        relay_epoch,
+                                                                        generation,
+                                                                        reconnect_count,
+                                                                    ) {
+                                                                        .Ok(()) => (),
+                                                                        .Err(_) => (),
+                                                                    }
+                                                                }
+                                                                if !pair_offer_written && pending_invite.is_none() {
+                                                                    if config.pair_offer_file is .Some(pof) {
+                                                                        if (try host_relay_random_token(32u64)) is .Ok(inv_tok) {
+                                                                            if (try host_relay_random_token(24u64)) is .Ok(pnonce) {
+                                                                                if (try host_relay_random_token(12u64)) is .Ok(req_id) {
+                                                                                    let inv_b = host_str_bytes(inv_tok)
+                                                                                    let inv_hash = host_relay_sha256_b64url(inv_b.view_of())
+                                                                                    let exp_at = tick_ms + HOST_RELAY_INVITE_TTL_MS
+                                                                                    if (try relay_nonce_issue(mut nonces, pnonce, .Relay, exp_at, tick_ms)) is .Ok(()) {
+                                                                                        let iw = std.json.Writer.with_capacity(256)
+                                                                                        iw.begin_object()
+                                                                                        iw.field_str("type", "invite-create")
+                                                                                        iw.field_str("reqId", req_id)
+                                                                                        iw.field_str("inviteTokenHash", inv_hash)
+                                                                                        iw.field_i64("expiresAt", exp_at)
+                                                                                        iw.field_i64("maxUses", RELAY_INVITE_MAX_USES)
+                                                                                        iw.end_object()
+                                                                                        if host_ws_client_queue_text(mut cs.outbox, iw.finish(), config.max_outbox_bytes) {
+                                                                                            pending_invite = .Some(PendingInviteFile {
+                                                                                                req_id,
+                                                                                                invite_token: inv_tok,
+                                                                                                pair_nonce: pnonce,
+                                                                                                expires_at: exp_at,
+                                                                                                output_path: pof.clone(),
+                                                                                            })
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            } else if mtype == "ping" {
+                                                                let ts = acp_json_opt_i64(doc, "ts") ?? tick_ms
+                                                                let pw = std.json.Writer.with_capacity(64)
+                                                                pw.begin_object()
+                                                                pw.field_str("type", "pong")
+                                                                pw.field_i64("ts", ts)
+                                                                pw.end_object()
+                                                                if !host_ws_client_queue_text(mut cs.outbox, pw.finish(), config.max_outbox_bytes) {
+                                                                    keep = false
+                                                                    break
+                                                                }
+                                                            } else if mtype == "pong" {
+                                                                // Liveness timestamp already refreshed.
+                                                            } else if mtype == "drain" {
+                                                                cs.close_code = RELAY_CLOSE_DRAINING.to_u16()
+                                                                host_ws_client_encode_close(mut cs.outbox, RELAY_CLOSE_DRAINING.to_u16(), "ack_drain")
+                                                                cs.stage = .Closing
+                                                                break
+                                                            } else if mtype == "invite-created" {
+                                                                let rid = acp_json_opt_str(doc, "reqId") ?? ""
+                                                                let ok = acp_json_bool_or(doc, "ok", false)
+                                                                let inv_err = acp_json_opt_str(doc, "error") ?? "Relay refused to create pairing invite"
+                                                                let clear_invite = false
+                                                                if pending_invite is .Some(pi) {
+                                                                    if pi.req_id == rid {
+                                                                        clear_invite = true
+                                                                        if ok {
+                                                                            let uri = host_relay_encode_pairing_uri(
+                                                                                identity,
+                                                                                config.host_name,
+                                                                                pi.pair_nonce,
+                                                                                pi.expires_at,
+                                                                                dyn.active_advertise_url,
+                                                                                relay_epoch,
+                                                                                pi.invite_token,
+                                                                            )
+                                                                            if (try relay_write_pair_offer_file(
+                                                                                pi.output_path,
+                                                                                uri,
+                                                                                identity,
+                                                                                pi.pair_nonce,
+                                                                                pi.invite_token,
+                                                                                pi.expires_at,
+                                                                                dyn.active_advertise_url,
+                                                                                relay_epoch,
+                                                                            )) is .Ok(()) {
+                                                                                pair_offer_written = true
+                                                                            }
+                                                                        } else {
+                                                                            let _ = relay_nonce_claim(mut nonces, pi.pair_nonce, .Relay, tick_ms)
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if clear_invite {
+                                                                    pending_invite = .None
+                                                                }
+                                                                if pending_ctl_invites.remove(rid) is .Some(pci) {
+                                                                    if ok && pci.expires_at > tick_ms {
+                                                                        let rw = std.json.Writer.with_capacity(192)
+                                                                        rw.begin_object()
+                                                                        rw.field_bool("ok", true)
+                                                                        rw.field_str("url", dyn.active_advertise_url)
+                                                                        rw.field_i64("relayEpoch", relay_epoch)
+                                                                        rw.end_object()
+                                                                        relay_ctl_finish_reply(mut poll, mut ctl_conns, pci.ctl_fd, rw.finish())
+                                                                    } else {
+                                                                        let _ = nonce_scopes.remove(pci.pair_nonce)
+                                                                        let _ = relay_nonce_claim(mut nonces, pci.pair_nonce, .Relay, tick_ms)
+                                                                        relay_ctl_finish_reply(mut poll, mut ctl_conns, pci.ctl_fd, relay_ctl_err_json("relay_invite_failed", inv_err))
+                                                                    }
+                                                                }
+                                                                if pending_db_invites.remove(rid) is .Some(dbi) {
+                                                                    if !ok || dbi.expires_at <= tick_ms {
+                                                                        let _ = nonce_scopes.remove(dbi.pair_nonce)
+                                                                        let _ = relay_nonce_claim(mut nonces, dbi.pair_nonce, .Relay, tick_ms)
+                                                                    }
+                                                                    relay_delete_pending_invite(db, dbi.req_id)
+                                                                }
+                                                            } else if mtype == "device-revoked" {
+                                                                let rid = acp_json_opt_str(doc, "reqId") ?? ""
+                                                                if pending_db_revokes.remove(rid) is .Some(rev_dev_id) {
+                                                                    relay_delete_pending_revoke(db, rev_dev_id)
+                                                                }
+                                                            } else if mtype == "credential-installed" {
+                                                                let rid = acp_json_opt_str(doc, "reqId") ?? ""
+                                                                let committed = acp_json_bool_or(doc, "committed", false)
+                                                                let exp_at = acp_json_opt_i64(doc, "expiresAt") ?? 0
+                                                                let err_txt = acp_json_opt_str(doc, "error")
+                                                                if pending_ctl_installs.remove(rid) is .Some(ctl_fd) {
+                                                                    let cw = std.json.Writer.with_capacity(256)
+                                                                    cw.begin_object()
+                                                                    cw.field_bool("ok", committed)
+                                                                    cw.field_bool("committed", committed)
+                                                                    cw.field_i64("expiresAt", exp_at)
+                                                                    if !committed {
+                                                                        cw.field_str("error", err_txt ?? "relay did not commit rotation")
+                                                                    }
+                                                                    cw.end_object()
+                                                                    relay_ctl_finish_reply(mut poll, mut ctl_conns, ctl_fd, cw.finish())
+                                                                }
+                                                                if pending_installs.remove(rid) is .Some(pi) {
+                                                                    if legs.remove(pi.leg_fd) is .Some(leg) {
+                                                                        if !host_relay_pending_install_matches(
+                                                                            leg.conn_id,
+                                                                            leg.e2ee.transcript_hash_b64,
+                                                                            leg.authenticated,
+                                                                            leg.auth_in_flight,
+                                                                            leg.upstream_fd,
+                                                                            pi.conn_id,
+                                                                            pi.transcript_hash_b64,
+                                                                            pi.is_rotation,
+                                                                        ) {
+                                                                            legs.insert(leg.data_fd, move leg)
+                                                                            continue
+                                                                        }
+                                                                        let keep_leg = true
+                                                                        if pi.is_rotation {
+                                                                            let rw = std.json.Writer.with_capacity(256)
+                                                                            rw.begin_object()
+                                                                            rw.field_str("type", "e2ee-rotate-credential-result")
+                                                                            rw.field_str("reqId", pi.req_id)
+                                                                            rw.field_bool("ok", committed)
+                                                                            rw.field_bool("committed", committed)
+                                                                            if committed {
+                                                                                rw.field_i64("expiresAt", exp_at)
+                                                                            } else if err_txt is .Some(em) {
+                                                                                rw.field_str("error", em)
+                                                                            }
+                                                                            rw.end_object()
+                                                                            if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), config.max_outbox_bytes) {
+                                                                                keep_leg = false
+                                                                            }
+                                                                        } else if !committed {
+                                                                            leg.auth_in_flight = false
+                                                                            if pi.nonce_expires_at > tick_ms {
+                                                                                match try relay_nonce_issue(mut nonces, pi.pair_nonce, .Relay, pi.nonce_expires_at, tick_ms) {
+                                                                                    .Ok(()) => (),
+                                                                                    .Err(_) => (),
+                                                                                }
+                                                                            }
+                                                                            relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
+                                                                        } else {
+                                                                            leg.auth_in_flight = false
+                                                                            let granted_scopes = nonce_scopes.remove(pi.pair_nonce)
+                                                                            let finalize_res = host_relay_finalize_e2ee_pair_device(
+                                                                                db,
+                                                                                DeviceRegisterE2eeInput {
+                                                                                    device_id: pi.device_id.clone(),
+                                                                                    device_name: pi.device_name.clone(),
+                                                                                    pub_key: pi.device_pub_key_b64.clone(),
+                                                                                    transport: "relay",
+                                                                                },
+                                                                                granted_scopes,
+                                                                                tick_ms,
+                                                                            )
+                                                                            if finalize_res is .Err(err) {
+                                                                                std.sys.Stdio.eprintln("yuki-server relay-bridge: finalize paired device '${pi.device_id}' failed: ${err.format()}")
+                                                                                relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_register_failed")
+                                                                            } else {
+                                                                                leg.authenticated = true
+                                                                                leg.device_id = .Some(pi.device_id.clone())
+                                                                                let conn_devs = relay_collect_connected_devices(legs)
+                                                                                conn_devs.push(pi.device_id.clone())
+                                                                                relay_persist_live_state(db, cs.authed, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, conn_devs, tick_ms)
+                                                                                relay_publish_snapshot(snapshot_slot, cs.authed, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len() + 1u64, relay_count_active_devices(db, tick_ms), cs.connected_since_ms, last_close_code, tick_ms)
+                                                                                let auth_reply = host_relay_encode_authenticated_json(
+                                                                                    identity,
+                                                                                    leg.e2ee.transcript_hash_b64,
+                                                                                    pi.device_id,
+                                                                                    .Some(true),
+                                                                                    .Some(exp_at),
+                                                                                )
+                                                                                if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_AUTH_JSON, auth_reply, config.max_outbox_bytes) {
+                                                                                    keep_leg = false
+                                                                                } else if !relay_start_upstream_for_leg(
+                                                                                    mut poll,
+                                                                                    mut leg,
+                                                                                    mut upstream_to_leg,
+                                                                                    host_addr,
+                                                                                    host_ws_path,
+                                                                                    host_parsed.host_header,
+                                                                                    config.host_auth_token,
+                                                                                ) {
+                                                                                    relay_fail_leg(mut leg, RELAY_CLOSE_PEER_GONE.to_u16(), "host_upstream_failed")
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        if keep_leg && host_relay_sock_should_flush(
+                                                                            leg.data_stage,
+                                                                            leg.data_outbox.len(),
+                                                                            false,
+                                                                            false,
+                                                                            leg.data_tls_write_want_read,
+                                                                        ) {
+                                                                            keep_leg = relay_flush_sock(
+                                                                                leg.data_fd,
+                                                                                leg.data_tls_handle,
+                                                                                mut leg.data_outbox,
+                                                                                mut leg.data_tls_write_want_read,
+                                                                            )
+                                                                        }
+                                                                        if keep_leg {
+                                                                            if leg.data_stage == .Closing && leg.data_outbox.len() == 0 {
+                                                                                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                                                                            } else if relay_watch_sock(
+                                                                                mut poll,
+                                                                                leg.data_fd,
+                                                                                leg.data_stage,
+                                                                                leg.data_outbox.len(),
+                                                                                leg.data_tls_hs_want_read,
+                                                                                leg.data_tls_hs_want_write,
+                                                                                leg.data_tls_read_want_write,
+                                                                                leg.data_tls_write_want_read,
+                                                                            ) {
+                                                                                legs.insert(leg.data_fd, move leg)
+                                                                            } else {
+                                                                                relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                                                                            }
+                                                                        } else {
+                                                                            relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                                                                        }
+                                                                    }
+                                                                }
+                                                            } else if mtype == "device-revoke" {
+                                                                if acp_json_opt_str(doc, "deviceId") is .Some(rev_dev_id) {
+                                                                    if !rev_dev_id.is_empty() {
+                                                                        match try device_store_revoke(db, rev_dev_id, tick_ms) {
+                                                                            .Ok(_) => (),
+                                                                            .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: revoke failed for $rev_dev_id: ${err.format()}"),
+                                                                        }
+                                                                        let lf_rev = legs.keys()
+                                                                        for ri in 0..lf_rev.len() {
+                                                                            let rfd = lf_rev[ri]
+                                                                            if legs.remove(rfd) is .Some(rleg) {
+                                                                                let is_rev_leg = match rleg.device_id {
+                                                                                    .Some(did) => did == rev_dev_id,
+                                                                                    .None => false,
+                                                                                }
+                                                                                if is_rev_leg {
+                                                                                    relay_fail_leg(mut rleg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                                                    let _ = relay_flush_sock(
+                                                                                        rleg.data_fd,
+                                                                                        rleg.data_tls_handle,
+                                                                                        mut rleg.data_outbox,
+                                                                                        mut rleg.data_tls_write_want_read,
+                                                                                    )
+                                                                                    relay_close_leg_fds(mut poll, move rleg, mut upstream_to_leg, mut pending_installs)
+                                                                                } else {
+                                                                                    legs.insert(rfd, move rleg)
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        relay_publish_snapshot(snapshot_slot, cs.authed, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len(), relay_count_active_devices(db, tick_ms), cs.connected_since_ms, last_close_code, tick_ms)
+                                                                    }
+                                                                }
+                                                            } else if mtype == "conn-open" {
+                                                                relay_open_data_leg(
+                                                                    mut poll,
+                                                                    mut legs,
+                                                                    doc,
+                                                                    identity,
+                                                                    dyn.relay_parsed,
+                                                                    dyn.relay_addr,
+                                                                    generation,
+                                                                    config.max_conns,
+                                                                    tick_ms,
+                                                                )
+                                                            }
+                                                            continue
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                    if !keep || cs.stage == .Closing {
+                                        break
+                                    }
+                                    continue
+                                },
+                                .WouldBlock => break,
+                                .Eof | .Err { .. } => {
+                                    keep = false
+                                    break
+                                },
+                            }
+                        }
+                    }
+                    if keep && host_relay_sock_should_flush(
+                        cs.stage,
+                        cs.outbox.len(),
+                        ev.readable,
+                        ev.hangup,
+                        cs.tls_write_want_read,
+                    ) {
+                        keep = relay_flush_sock(
+                            cs.fd,
+                            cs.tls_handle,
+                            mut cs.outbox,
+                            mut cs.tls_write_want_read,
+                        )
+                    }
+                    if keep && cs.stage == .Closing && cs.outbox.len() == 0 {
+                        keep = false
+                    }
+                    if keep {
+                        keep = relay_watch_sock(
+                            mut poll,
+                            cs.fd,
+                            cs.stage,
+                            cs.outbox.len(),
+                            cs.tls_hs_want_read,
+                            cs.tls_hs_want_write,
+                            cs.tls_read_want_write,
+                            cs.tls_write_want_read,
+                        )
+                    }
+                    if keep {
+                        ctrl.push(move cs)
+                    } else {
+                        relay_drop_control_and_schedule_reconnect(
+                            mut poll,
+                            move cs,
+                            mut legs,
+                            mut upstream_to_leg,
+                            mut pending_installs,
+                            mut pending_invite,
+                            mut pending_db_invites,
+                            mut pending_db_revokes,
+                            mut last_close_code,
+                            mut dyn.reconnect_attempts,
+                            mut dyn.next_connect_at_ms,
+                            tick_ms,
+                            config.reconnect_base_ms,
+                        )
+                        relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, "relay control closed")
+                        relay_persist_live_state(
+                            db,
+                            false,
+                            dyn.active_advertise_url,
+                            relay_epoch,
+                            identity.relay_host_id,
+                            [],
+                            tick_ms,
+                        )
+                        relay_publish_snapshot(
+                            snapshot_slot,
+                            false,
+                            dyn.active_advertise_url,
+                            identity,
+                            relay_epoch,
+                            generation,
+                            reconnect_count,
+                            0u64,
+                            relay_count_active_devices(db, tick_ms),
+                            0,
+                            last_close_code,
+                            tick_ms,
+                        )
+                    }
+                }
+                continue
+            }
+
+            // ---- Case 2: Relay Data Leg FD ----
+            if legs.remove(fd) is .Some(leg) {
+                let keep = !ev.error || ev.readable
+                if keep && leg.data_stage == .TcpConnecting {
+                    if ev.writable {
+                        if relay_finish_tcp_connect(leg.data_fd) {
+                            if dyn.relay_parsed.use_tls {
+                                keep = relay_begin_or_step_tls(
+                                    leg.data_fd,
+                                    dyn.relay_parsed.host,
+                                    mut leg.data_tls_handle,
+                                    mut leg.data_stage,
+                                    mut leg.data_tls_hs_want_read,
+                                    mut leg.data_tls_hs_want_write,
+                                    mut leg.data_tls_read_want_write,
+                                    mut leg.data_tls_write_want_read,
+                                    mut leg.data_outbox,
+                                )
+                            } else {
+                                leg.data_stage = .WsHandshaking
+                                keep = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                            }
+                        } else {
+                            keep = false
+                        }
+                    } else if ev.error || ev.hangup {
+                        keep = false
+                    }
+                } else if keep && leg.data_stage == .TlsHandshaking {
+                    if ev.readable || ev.writable {
+                        keep = relay_begin_or_step_tls(
+                            leg.data_fd,
+                            dyn.relay_parsed.host,
+                            mut leg.data_tls_handle,
+                            mut leg.data_stage,
+                            mut leg.data_tls_hs_want_read,
+                            mut leg.data_tls_hs_want_write,
+                            mut leg.data_tls_read_want_write,
+                            mut leg.data_tls_write_want_read,
+                            mut leg.data_outbox,
+                        )
+                    } else if ev.error || ev.hangup {
+                        keep = false
+                    }
+                }
+                if keep && leg.data_tls_write_want_read && host_relay_sock_should_flush(
+                    leg.data_stage,
+                    leg.data_outbox.len(),
+                    ev.readable,
+                    ev.hangup,
+                    leg.data_tls_write_want_read,
+                ) {
+                    keep = relay_flush_sock(
+                        leg.data_fd,
+                        leg.data_tls_handle,
+                        mut leg.data_outbox,
+                        mut leg.data_tls_write_want_read,
+                    )
+                }
+                if keep && host_relay_sock_should_read(
+                    leg.data_stage,
+                    ev.readable,
+                    ev.writable,
+                    ev.hangup,
+                    leg.data_tls_read_want_write,
+                ) {
+                    loop {
+                        match relay_read_sock(
+                            leg.data_fd,
+                            leg.data_tls_handle,
+                            mut leg.data_inbox,
+                            mut leg.data_tls_read_want_write,
+                        ) {
+                            .Done { .. } => {
+                                if leg.data_stage == .WsHandshaking {
+                                    match host_ws_client_check_response(leg.data_inbox, leg.data_expected_accept) {
+                                        .Incomplete => continue,
+                                        .Failed { .. } => {
+                                            keep = false
+                                            break
+                                        },
+                                        .Ready { consumed } => {
+                                            leg.data_inbox.consume(consumed)
+                                            leg.data_stage = .Open
+                                        },
+                                    }
+                                }
+                                if leg.data_stage == .Open {
+                                    loop {
+                                        match host_ws_client_decode_frame(leg.data_inbox, config.max_frame_bytes) {
+                                            .Incomplete => break,
+                                            .Error { close_code, reason } => {
+                                                relay_fail_leg(mut leg, close_code, reason)
+                                                break
+                                            },
+                                            .Frame { fin, opcode, payload, consumed } => {
+                                                leg.data_inbox.consume(consumed)
+                                                match leg.data_frag.feed(fin, opcode, move payload, config.max_frame_bytes) {
+                                                    .NeedMore => continue,
+                                                    .Ping { payload: p } => {
+                                                        if !host_ws_client_queue_pong(mut leg.data_outbox, p.view_of(), config.max_outbox_bytes) {
+                                                            keep = false
+                                                            break
+                                                        }
+                                                        continue
+                                                    },
+                                                    .Pong => continue,
+                                                    .Close { code, .. } => {
+                                                        relay_fail_leg(mut leg, code, "")
+                                                        break
+                                                    },
+                                                    .Error { close_code, reason } => {
+                                                        relay_fail_leg(mut leg, close_code, reason)
+                                                        break
+                                                    },
+                                                    .Text { .. } => continue,
+                                                    .Binary { data } => {
+                                                        let dec = match try leg.e2ee.decrypt(data.view_of()) {
+                                                            .Ok(pair) => pair,
+                                                            .Err(_) => {
+                                                                if leg.e2ee.locked_out {
+                                                                    relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "decrypt_lockout")
+                                                                    break
+                                                                }
+                                                                continue
+                                                            },
+                                                        }
+                                                        let (ptype, plain) = move dec
+                                                        if ptype == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
+                                                            if !host_is_valid_utf8(plain.view_of()) {
+                                                                relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_auth_json")
+                                                                break
+                                                            }
+                                                            let atext = plain.into_str_lossy()
+                                                            let parsed_auth = match host_relay_parse_client_auth(atext) {
+                                                                .Some(a) => a,
+                                                                .None => {
+                                                                    relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_auth_json")
+                                                                    break
+                                                                },
+                                                            }
+                                                            match parsed_auth {
+                                                                .Rotate { req_id, resume_token_hash } => {
+                                                                    if !leg.authenticated {
+                                                                        continue
+                                                                    }
+                                                                    if pending_installs.lookup(req_id).is_some() {
+                                                                        continue
+                                                                    }
+                                                                    let .Some(dev_id) = leg.device_id else { continue }
+                                                                    if !device_store_is_active(db, dev_id, tick_ms) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                                        break
+                                                                    }
+                                                                    if ctrl.len() > 0 && ctrl[0].authed && ctrl[0].stage == .Open {
+                                                                        let exp_at = tick_ms + HOST_RELAY_RESUME_TTL_MS
+                                                                        let cw = std.json.Writer.with_capacity(256)
+                                                                        cw.begin_object()
+                                                                        cw.field_str("type", "credential-install")
+                                                                        cw.field_str("reqId", req_id)
+                                                                        cw.field_str("deviceId", dev_id)
+                                                                        cw.field_str("connId", leg.conn_id)
+                                                                        cw.field_str("resumeTokenHash", resume_token_hash)
+                                                                        cw.field_i64("expiresAt", exp_at)
+                                                                        cw.end_object()
+                                                                        if host_ws_client_queue_text(mut ctrl[0].outbox, cw.finish(), config.max_outbox_bytes) {
+                                                                            if host_relay_sock_should_flush(
+                                                                                ctrl[0].stage,
+                                                                                ctrl[0].outbox.len(),
+                                                                                false,
+                                                                                false,
+                                                                                ctrl[0].tls_write_want_read,
+                                                                            ) {
+                                                                                let _ = relay_flush_sock(
+                                                                                    ctrl[0].fd,
+                                                                                    ctrl[0].tls_handle,
+                                                                                    mut ctrl[0].outbox,
+                                                                                    mut ctrl[0].tls_write_want_read,
+                                                                                )
+                                                                            }
+                                                                            let _ = relay_watch_sock(
+                                                                                mut poll,
+                                                                                ctrl[0].fd,
+                                                                                ctrl[0].stage,
+                                                                                ctrl[0].outbox.len(),
+                                                                                ctrl[0].tls_hs_want_read,
+                                                                                ctrl[0].tls_hs_want_write,
+                                                                                ctrl[0].tls_read_want_write,
+                                                                                ctrl[0].tls_write_want_read,
+                                                                            )
+                                                                            pending_installs.insert(req_id.clone(), PendingPairInstall {
+                                                                                req_id,
+                                                                                leg_fd: leg.data_fd,
+                                                                                conn_id: leg.conn_id.clone(),
+                                                                                transcript_hash_b64: leg.e2ee.transcript_hash_b64.clone(),
+                                                                                device_id: dev_id.clone(),
+                                                                                device_name: "",
+                                                                                device_pub_key_b64: "",
+                                                                                pair_nonce: "",
+                                                                                nonce_expires_at: 0,
+                                                                                is_rotation: true,
+                                                                            })
+                                                                        }
+                                                                    }
+                                                                },
+                                                                .Pair {
+                                                                    transcript_hash_b64,
+                                                                    pair_nonce,
+                                                                    device_id,
+                                                                    device_name,
+                                                                    device_pub_key_b64,
+                                                                    signature_b64,
+                                                                    resume_token_hash,
+                                                                    install_req_id,
+                                                                } => {
+                                                                    if leg.authenticated || leg.auth_in_flight {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_auth")
+                                                                        break
+                                                                    }
+                                                                    if pending_installs.lookup(install_req_id).is_some() {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "duplicate_req_id")
+                                                                        break
+                                                                    }
+                                                                    if transcript_hash_b64 != leg.e2ee.transcript_hash_b64 {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
+                                                                        break
+                                                                    }
+                                                                    if !host_relay_valid_device_id(device_id) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
+                                                                        break
+                                                                    }
+                                                                    if !(relay_nonce_precheck(nonces, pair_nonce, .Relay, tick_ms) is .Valid) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
+                                                                        break
+                                                                    }
+                                                                    let already = match try device_store_get(db, device_id) {
+                                                                        .Ok(.Some(_)) => true,
+                                                                        _ => false,
+                                                                    }
+                                                                    if already {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
+                                                                        break
+                                                                    }
+                                                                    let auth_msg = host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                                                                        transcript_hash_b64: leg.e2ee.transcript_hash_b64.clone(),
+                                                                        device_id: device_id.clone(),
+                                                                        mode: "pair",
+                                                                        pair_nonce: pair_nonce.clone(),
+                                                                    })
+                                                                    if !host_relay_verify_ed25519(device_pub_key_b64, signature_b64, auth_msg) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
+                                                                        break
+                                                                    }
+                                                                    if !(relay_nonce_claim(mut nonces, pair_nonce, .Relay, tick_ms) is .Valid) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
+                                                                        break
+                                                                    }
+                                                                    let ctrl_ready = ctrl.len() > 0 && ctrl[0].authed && ctrl[0].stage == .Open
+                                                                    if !ctrl_ready {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
+                                                                        break
+                                                                    }
+                                                                    let exp_at = tick_ms + HOST_RELAY_RESUME_TTL_MS
+                                                                    let cw = std.json.Writer.with_capacity(256)
+                                                                    cw.begin_object()
+                                                                    cw.field_str("type", "credential-install")
+                                                                    cw.field_str("reqId", install_req_id)
+                                                                    cw.field_str("deviceId", device_id)
+                                                                    cw.field_str("resumeTokenHash", resume_token_hash)
+                                                                    cw.field_i64("expiresAt", exp_at)
+                                                                    cw.field_str("connId", leg.conn_id)
+                                                                    cw.end_object()
+                                                                    if host_ws_client_queue_text(mut ctrl[0].outbox, cw.finish(), config.max_outbox_bytes) {
+                                                                        if host_relay_sock_should_flush(
+                                                                            ctrl[0].stage,
+                                                                            ctrl[0].outbox.len(),
+                                                                            false,
+                                                                            false,
+                                                                            ctrl[0].tls_write_want_read,
+                                                                        ) {
+                                                                            let _ = relay_flush_sock(
+                                                                                ctrl[0].fd,
+                                                                                ctrl[0].tls_handle,
+                                                                                mut ctrl[0].outbox,
+                                                                                mut ctrl[0].tls_write_want_read,
+                                                                            )
+                                                                        }
+                                                                        let _ = relay_watch_sock(
+                                                                            mut poll,
+                                                                            ctrl[0].fd,
+                                                                            ctrl[0].stage,
+                                                                            ctrl[0].outbox.len(),
+                                                                            ctrl[0].tls_hs_want_read,
+                                                                            ctrl[0].tls_hs_want_write,
+                                                                            ctrl[0].tls_read_want_write,
+                                                                            ctrl[0].tls_write_want_read,
+                                                                        )
+                                                                        let clean_name = device_name.trim()
+                                                                        leg.auth_in_flight = true
+                                                                        pending_installs.insert(install_req_id.clone(), PendingPairInstall {
+                                                                            req_id: install_req_id,
+                                                                            leg_fd: leg.data_fd,
+                                                                            conn_id: leg.conn_id.clone(),
+                                                                            transcript_hash_b64: leg.e2ee.transcript_hash_b64.clone(),
+                                                                            device_id,
+                                                                            device_name: if clean_name.is_empty() { "Mobile device" } else { clean_name },
+                                                                            device_pub_key_b64,
+                                                                            pair_nonce,
+                                                                            nonce_expires_at: tick_ms + HOST_RELAY_INVITE_TTL_MS,
+                                                                            is_rotation: false,
+                                                                        })
+                                                                    } else {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
+                                                                        break
+                                                                    }
+                                                                },
+                                                                .Device {
+                                                                    transcript_hash_b64,
+                                                                    device_id,
+                                                                    signature_b64,
+                                                                } => {
+                                                                    if leg.authenticated || leg.auth_in_flight {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_auth")
+                                                                        break
+                                                                    }
+                                                                    if transcript_hash_b64 != leg.e2ee.transcript_hash_b64 {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
+                                                                        break
+                                                                    }
+                                                                    if !host_relay_valid_device_id(device_id) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
+                                                                        break
+                                                                    }
+                                                                    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
+                                                                        .Ok(d) => d,
+                                                                        .Err(_) => .None,
+                                                                    }
+                                                                    let .Some(dev) = dev_opt else {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                                        break
+                                                                    }
+                                                                    if !dev.is_active(tick_ms) || !device_store_is_ed25519_pubkey(dev.pub_key) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                                        break
+                                                                    }
+                                                                    let auth_msg = host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                                                                        transcript_hash_b64: leg.e2ee.transcript_hash_b64.clone(),
+                                                                        device_id: device_id.clone(),
+                                                                        mode: "device",
+                                                                        pair_nonce: "",
+                                                                    })
+                                                                    if !host_relay_verify_ed25519(dev.pub_key, signature_b64, auth_msg) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
+                                                                        break
+                                                                    }
+                                                                    match try device_store_touch_last_seen(db, dev.id, tick_ms) {
+                                                                        .Ok(()) => (),
+                                                                        .Err(_) => (),
+                                                                    }
+                                                                    leg.authenticated = true
+                                                                    leg.device_id = .Some(dev.id.clone())
+                                                                    let dev_conns = relay_collect_connected_devices(legs)
+                                                                    dev_conns.push(dev.id.clone())
+                                                                    let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+                                                                    let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+                                                                    relay_persist_live_state(db, ctrl_authed_now, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, dev_conns, tick_ms)
+                                                                    relay_publish_snapshot(snapshot_slot, ctrl_authed_now, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len() + 1u64, relay_count_active_devices(db, tick_ms), ctrl_since_now, last_close_code, tick_ms)
+                                                                    let auth_reply = host_relay_encode_authenticated_json(
+                                                                        identity,
+                                                                        leg.e2ee.transcript_hash_b64,
+                                                                        dev.id,
+                                                                        .None,
+                                                                        .None,
+                                                                    )
+                                                                    if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_AUTH_JSON, auth_reply, config.max_outbox_bytes) {
+                                                                        keep = false
+                                                                        break
+                                                                    }
+                                                                    if !relay_start_upstream_for_leg(
+                                                                        mut poll,
+                                                                        mut leg,
+                                                                        mut upstream_to_leg,
+                                                                        host_addr,
+                                                                        host_ws_path,
+                                                                        host_parsed.host_header,
+                                                                        config.host_auth_token,
+                                                                    ) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_PEER_GONE.to_u16(), "host_upstream_failed")
+                                                                        break
+                                                                    }
+                                                                },
+                                                            }
+                                                        } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT && leg.authenticated {
+                                                            if !host_is_valid_utf8(plain.view_of()) {
+                                                                relay_fail_leg(mut leg, HOST_WS_CLOSE_INVALID_PAYLOAD, "invalid_utf8")
+                                                                break
+                                                            }
+                                                            let wire_text = plain.into_str_lossy()
+                                                            if leg.device_id is .Some(dev_id) {
+                                                                if !device_store_is_active(db, dev_id, tick_ms) {
+                                                                    relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                                    break
+                                                                }
+                                                                if host_relay_check_wire_frame_scope(db, dev_id, .RelayE2ee, wire_text, tick_ms) is .Some(err_reply) {
+                                                                    if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, err_reply, config.max_outbox_bytes) {
+                                                                        keep = false
+                                                                        break
+                                                                    }
+                                                                    continue
+                                                                }
+                                                            }
+                                                            if leg.upstream_fd >= 0 && leg.upstream_stage == .Open {
+                                                                if !host_ws_client_queue_text(mut leg.upstream_outbox, wire_text, config.max_outbox_bytes) {
+                                                                    keep = false
+                                                                    break
+                                                                }
+                                                                if !relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox) {
+                                                                    keep = false
+                                                                    break
+                                                                }
+                                                                if !relay_watch_fd(mut poll, leg.upstream_fd, leg.upstream_outbox.len() > 0, true) {
+                                                                    keep = false
+                                                                    break
+                                                                }
+                                                            } else if leg.early_wire_frames.len() < HOST_RELAY_MAX_EARLY_WIRE_FRAMES {
+                                                                leg.early_wire_frames.push(wire_text)
+                                                            } else {
+                                                                relay_fail_leg(mut leg, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "queue_overflow")
+                                                                break
+                                                            }
+                                                        }
+                                                        continue
+                                                    },
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if !keep || leg.data_stage == .Closing {
+                                    break
+                                }
+                                continue
+                            },
+                            .WouldBlock => break,
+                            .Eof | .Err { .. } => {
+                                keep = false
+                                break
+                            },
+                        }
+                    }
+                }
+                if keep && host_relay_sock_should_flush(
+                    leg.data_stage,
+                    leg.data_outbox.len(),
+                    ev.readable,
+                    ev.hangup,
+                    leg.data_tls_write_want_read,
+                ) {
+                    keep = relay_flush_sock(
+                        leg.data_fd,
+                        leg.data_tls_handle,
+                        mut leg.data_outbox,
+                        mut leg.data_tls_write_want_read,
+                    )
+                }
+                if keep && leg.data_stage == .Closing && leg.data_outbox.len() == 0 {
+                    keep = false
+                }
+                if keep {
+                    keep = relay_watch_sock(
+                        mut poll,
+                        leg.data_fd,
+                        leg.data_stage,
+                        leg.data_outbox.len(),
+                        leg.data_tls_hs_want_read,
+                        leg.data_tls_hs_want_write,
+                        leg.data_tls_read_want_write,
+                        leg.data_tls_write_want_read,
+                    )
+                }
+                if keep {
+                    legs.insert(leg.data_fd, move leg)
+                } else {
+                    let was_authed = leg.authenticated
+                    relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                    if was_authed {
+                        let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+                        let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+                        relay_persist_live_state(db, ctrl_authed_now, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, relay_collect_connected_devices(legs), tick_ms)
+                        relay_publish_snapshot(snapshot_slot, ctrl_authed_now, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len(), relay_count_active_devices(db, tick_ms), ctrl_since_now, last_close_code, tick_ms)
+                    }
+                }
+                continue
+            }
+
+            // ---- Case 3: Upstream Loopback Host Wire WebSocket FD ----
+            relay_handle_upstream_event(db, mut poll, ev, fd, ctrl, mut legs, mut upstream_to_leg, mut pending_installs, snapshot_slot, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, last_close_code, config, tick_ms)
+        }
+
+        // Periodic liveness ping, silence/handshake timeout, dynamic config reload, DB command sync, and sweeps.
+        if !stopping {
+            if local_srv.len() > 0 {
+                local_srv[0].tick(mut poll, tick_ms)
+            }
+            relay_handle_control_liveness(
+                db,
+                mut poll,
+                mut ctrl,
+                mut legs,
+                mut upstream_to_leg,
+                mut pending_installs,
+                mut pending_invite,
+                mut pending_db_invites,
+                mut pending_db_revokes,
+                mut last_close_code,
+                mut dyn.reconnect_attempts,
+                mut dyn.next_connect_at_ms,
+                dyn.active_advertise_url,
+                identity,
+                relay_epoch,
+                config,
+                ping_interval_ms,
+                silent_timeout_ms,
+                tick_ms,
+            )
+            relay_bridge_sweep_ctl_timeouts(
+                mut poll,
+                mut ctl_conns,
+                mut pending_ctl_invites,
+                mut pending_ctl_installs,
+                mut pending_start_local_fds,
+                tick_ms,
+            )
+            if tick_ms - dyn.last_db_sync_ms >= 20i64 {
+                dyn.last_db_sync_ms = tick_ms
+                relay_bridge_apply_dynamic_config(
+                    db,
+                    config,
+                    identity,
+                    relay_epoch,
+                    generation,
+                    reconnect_count,
+                    last_close_code,
+                    snapshot_slot,
+                    mut dyn,
+                    mut poll,
+                    mut ctrl,
+                    mut legs,
+                    mut upstream_to_leg,
+                    mut nonces,
+                    mut nonce_scopes,
+                    mut pending_installs,
+                    mut pending_invite,
+                    mut pending_db_invites,
+                    mut pending_db_revokes,
+                    mut local_srv,
+                    mut ctl_conns,
+                    mut pending_ctl_invites,
+                    mut pending_ctl_installs,
+                    tick_ms,
+                )
+                relay_sync_db_commands(
+                    db,
+                    mut poll,
+                    mut ctrl,
+                    mut nonces,
+                    mut pending_db_invites,
+                    mut pending_db_revokes,
+                    mut nonce_scopes,
+                    config.max_outbox_bytes,
+                    tick_ms,
+                )
+            }
+            relay_sweep_legs(
+                db,
+                mut poll,
+                ctrl,
+                mut legs,
+                mut upstream_to_leg,
+                mut pending_installs,
+                snapshot_slot,
+                dyn.active_advertise_url,
+                identity,
+                relay_epoch,
+                generation,
+                reconnect_count,
+                last_close_code,
+                tick_ms,
+            )
+        }
+        continue
+    }
+
+    // Graceful shutdown: send WS 4408 `host_stopping` on all legs, stop local relay, clean ctl socket.
+    let stop_ms = host_now_ms()
+    relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, "host_stopping")
+    for sli in 0..pending_start_local_fds.len() {
+        relay_ctl_finish_reply(mut poll, mut ctl_conns, pending_start_local_fds[sli], relay_ctl_err_json("local_relay_failed", "host_stopping"))
+    }
+    let cc_fds = ctl_conns.keys()
+    for ci in 0..cc_fds.len() {
+        if ctl_conns.remove(cc_fds[ci]) is .Some(cc) {
+            std.sys.Poll.deregister(mut poll, cc.fd) ?? ()
+            host_fd_close(cc.fd)
+        }
+    }
+    if ctl_listener_fd >= 0 {
+        std.sys.Poll.deregister(mut poll, ctl_listener_fd) ?? ()
+        host_fd_close(ctl_listener_fd)
+        host_relay_ctl_remove_if_owned(config.data_dir, ctl_token)
+    }
+    relay_shutdown_bridge(
+        db,
+        mut poll,
+        mut ctrl,
+        mut legs,
+        mut upstream_to_leg,
+        mut pending_installs,
+        snapshot_slot,
+        dyn.active_advertise_url,
+        identity,
+        relay_epoch,
+        generation,
+        reconnect_count,
+        last_close_code,
+        stop_ms,
+    )
+    relay_bridge_stop_local_srv(mut local_srv, mut poll)
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    0u8
+}

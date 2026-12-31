@@ -26,7 +26,7 @@
 
 ### 占位、执行与停止
 
-两端按[相同规则](../../packages/runtimes/src/schedule-progress.ts)处理重启、到期、并发上限和运行结束。每秒优先处理最早到期的计划。本机 `tick` 同步占位并发起执行，调用方通过 `waitForIdle` 等待本机自动运行结束。自动运行先预留下次触发时间，再准备目录。仅已结束的自动运行计入 `maxRuns`。完成时使用当前计划的频率，未改变频率时保留预占的时间下限，避免夏令时回拨造成重复触发。
+两端按[相同规则](../../packages/runtimes/src/schedule-progress.ts)处理重启、到期、并发上限和运行结束。每秒优先处理最早到期的计划。本机 `tick` 同步占位并发起执行，手动和自动运行都持有占位，直到会话释放并清理工作区。即使启动超时已返回，重复触发仍会被拒绝。`waitForIdle` 和停机时的 `drain` 等待同一批占位释放。见[复盘 184](../../postmortem/184-schedule-timeout-release.md)。自动运行先预留下次触发时间，再准备目录。仅已结束的自动运行计入 `maxRuns`。完成时使用当前计划的频率，未改变频率时保留预占的时间下限，避免夏令时回拨造成重复触发。
 
 使用 [Git 隔离工作树](../../packages/reposcan/src/schedule-worktree.ts)时，调度器先独占创建临时目录，再从 HEAD 创建分离检出。撞名时本次运行失败，保留已有目录。清理前重新检查目录身份，工作树的清理与会话是否归档无关。见[复盘 040](../../postmortem/040-schedule-worktree-collision.md)。
 
@@ -60,6 +60,16 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 
 新版守护进程在运行占位写盘后，通过 `schedules.runUpdated` 向绑定的主机报告开始。重连时 `schedules.pullRuns` 也能返回运行中的占位。[主机](../../apps/host/src/schedules/remote.ts)核对计划、机器和执行时的项目目录，只在当前连接有效时将已核实的项目、执行者和启动时使用的账号计入[在途工作](../../apps/host/src/work-in-flight.ts)。结束回执或后续快照移除占用。远端撤销准备中的占位后，向所属主机发送 `schedules.runDiscarded`。主机按运行 ID 立即释放占用，并忽略同一轮拉取中该运行的旧状态。见[复盘 068](../../postmortem/068-ssh-schedule-discard.md)。运行中不写完成历史、不确认。缺少启动通知无法证明空闲。
 
+## 独立 Blood Host
+
+`yuki-server host` 的[事件循环](../../native/server/host_boot.blood)每秒检查本机到期计划，按到期顺序分配最多两个并发名额。启动时跳过离线期间错过的窗口。UTC 以外的时区读取系统 `/usr/share/zoneinfo` 的转换表。夏令时跳过不存在的时刻，重复小时只运行一次。表尾仍需季节性转换但无后续记录时返回错误。自动运行在[同一事务](../../native/server/host_db.blood)中写入占位并预留下次时间。暂停只阻止自动触发。手动触发不消耗自动运行次数，派发与握手后仍需核对这次运行的归属和状态。每次运行创建独立 ACP 会话，需要交互时结束并记录失败。
+
+[运行入口](../../native/server/host_api.blood)按计划区分幂等键，显式运行 ID 也必须属于目标计划。运行结果、会话与用量在同一事务提交后才发布完成事件。提交失败时仅重试数据库操作，不重复发送提示词。
+
+[项目归档或软删除](../../native/server/host_client_ops.blood)与暂停该项目启用中的本机计划在同一事务提交，成功后发布暂停事件。已发送的提示词继续收尾，删除项目须先归档并等待在途运行结束。创建、触发和到期扫描都核对项目是否存在且未归档。关联远端计划的项目无法在独立 Host 上归档或删除，暂停中的远端计划也需要在线核实。见[项目生命周期回归](../../apps/host/test/blood-n7-client-parity.test.ts)。
+
+独立 Host 当前只执行自身创建的 `primary` 本机计划。显式项目目录必须属于该项目且位于本机。独立 Host 尚无远端计划变更确认通道，因此拒绝创建、执行、暂停或删除远端计划，启动和关机清理也跳过远端占位。原有 SSH 计划继续由上文的主机与远端守护进程管理。
+
 ## 同一 SSH 账号下的计划归属
 
 一个远端账号可以被多台主机使用。每个连接在首次调度操作前以 `schedules.bind` 绑定本机数据库中持久化的主机 UUID 和目标 SSH 机器 UUID。重连复用这组标识，两个主机或同一主机的两个目标登记互不清空对方的计划。它们仍共享远端 Unix 账号的权限，标识仅用来区分数据归属。
@@ -83,6 +93,8 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 - 客户端仅在主机通过 `hello.ops` 声明 `schedules.*` 时显示导航与操作入口。
 
 ## 现有验证命令
+
+独立 Host 的到期执行、幂等归属、写入故障恢复、无头审批和远端拒绝由[原生集成测试](../../apps/host/test/blood-n7-full-host-e2e.test.ts)覆盖，随 `node scripts/native.mjs server:test` 运行。
 
 共享的触发、重启和清理规则由 `pnpm exec vitest run packages/runtimes/test/schedule-progress.test.ts packages/reposcan/test/schedule-worktree.test.ts` 验证。旧版及异常回执由 `pnpm exec vitest run packages/remote-protocol/test/schedule-run.test.ts` 验证。
 

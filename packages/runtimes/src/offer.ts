@@ -2,26 +2,24 @@
  * What a process offers: the runtimes it can run, and what it is asked for but cannot.
  *
  * The host and the remote program ask one question and differ by one rule — the remote program's
- * bundle carries no Pi SDK — so the rule lives in `BUILDS` and both answers come from `offered()`.
- * A caller reads `registry` (what it can open), `seats` (what a page is offered, in draw order) or
- * `withheld` (why a runtime some registry has is in neither), and `rows()` for what a page draws.
+ * bundle carries no Pi runtime — so the rule lives in `BUILDS` and both answers come from
+ * `offered()`. A caller reads `registry` (what it can open), `seats` (what a page is offered, in
+ * draw order) or `withheld` (why a runtime some registry has is in neither), and `rows()` for what
+ * a page draws.
  *
- * The runtime this repository writes (`cursor-cli.ts`) is beside oar's, in the same registry.
- * Mistral Vibe is not in `defaultRuntimes`: it is oar's community runtime, added here with
- * `createVibeRuntime()` (vibe-acp, no mid-turn steer). This is still the one place both programs ask.
+ * The native Cursor CLI runtime (`cursor-cli.ts`) sits beside Yuki's declarative built-in ACP /
+ * external adapter runtimes (`builtin-runtimes.ts`), including Mistral Vibe (`vibe-acp`, no
+ * mid-turn steer) with its account-usage reader (`vibe-account-usage.ts`). This is still the one
+ * place both programs ask.
  *
  * The vocabulary is the client's (`AGENT_RUNTIMES`, plus a user's own `acp.*`). This
  * is the one place that knows a runtime missing from that list is invisible on purpose, and it says
  * so once rather than leaving a caller to find `undefined`.
  */
-import {
-  createPiRuntime,
-  createRuntimeRegistry,
-  defaultRuntimes,
-  type Runtime,
-} from "@botiverse/oar";
-import { createVibeRuntime } from "@botiverse/oar/community";
 import { AGENT_RUNTIMES, type AgentRuntimeInfo } from "@yuki/client-contracts";
+import { builtinRuntimes } from "./builtin-runtimes";
+import type { LocalRuntime as Runtime } from "./contracts";
+import { createRuntimeRegistry } from "./local-kernel";
 
 type BuiltinRuntime = (typeof AGENT_RUNTIMES)[number];
 import { vibeUsageReader } from "./vibe-account-usage";
@@ -29,7 +27,7 @@ import { cursorRuntime } from "./cursor-cli";
 import { leaderRefusal } from "./leader";
 import { RUNTIME_CACHE_TTL_MS, TimedCache } from "./timed-cache";
 
-/** What a registry has to answer, as oar's own does: a test's scripted one, or a build's. */
+/** What a registry has to answer: a test's scripted one, or a build's. */
 export interface Registry {
   get(id: string): Runtime | undefined;
   list(): readonly Runtime[];
@@ -39,9 +37,9 @@ export interface Registry {
 export type Build = "host" | "remote";
 
 /**
- * What each build cannot run, in the words a refusal gives it: the host's oar carries Pi, and the
- * remote program's bundle leaves its SDK out (a single file with it is 20 MB), so a session on it
- * there would only fail. One entry is `<id> <reason>`.
+ * What each build cannot run, in the words a refusal gives it: the host includes Pi, and the
+ * remote program's bundle leaves Pi out, so a session on it there would only fail. One entry is
+ * `<id> <reason>`.
  */
 const BUILDS: Readonly<
   Record<Build, Readonly<Partial<Record<BuiltinRuntime, string>>>>
@@ -105,7 +103,7 @@ export interface OfferOptions {
 }
 
 /**
- * What this process offers. Construction is where a duplicate id is found (oar's registry refuses
+ * What this process offers. Construction is where a duplicate id is found (the registry refuses
  * one), so a user's file that redefines a runtime fails at start, not at the first session.
  */
 export function offered(options: OfferOptions = {}): Offering {
@@ -114,22 +112,14 @@ export function offered(options: OfferOptions = {}): Offering {
   const warn = options.warn ?? (() => undefined);
   const extra = options.extra ?? [];
   const piSubprocess = process.env.YUKI_PI_IN_PROCESS !== "1";
-  const own = defaultRuntimes
-    .list()
-    .filter((runtime) => lackReason(lacks, runtime.id) === undefined)
-    .map((runtime) =>
-      runtime.id === "pi" && piSubprocess
-        ? createPiRuntime({ execution: "subprocess" })
-        : runtime,
-    );
+  const builtins = builtinRuntimes({
+    shouldInclude: (id) => lackReason(lacks, id) === undefined,
+    piSubprocess,
+    vibeAccountUsage: vibeUsageReader(),
+  });
   const registry: Registry =
     options.registry ??
-    createRuntimeRegistry([
-      ...own,
-      cursorRuntime,
-      { ...createVibeRuntime(), accountUsage: vibeUsageReader() },
-      ...extra,
-    ]);
+    createRuntimeRegistry([...builtins, cursorRuntime, ...extra]);
   const runtimes = registry.list();
 
   const byId = new Map(runtimes.map((runtime) => [runtime.id, runtime]));

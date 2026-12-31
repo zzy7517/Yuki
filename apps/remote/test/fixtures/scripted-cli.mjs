@@ -31,7 +31,7 @@
  * A brief that tells of `finish_task` (a task's) is answered as an executor would: the tool is
  * called by name with a summary, whatever the knobs say.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -64,17 +64,31 @@ const log = (line) => {
 };
 const own = (() => {
   try {
-    const stat = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/u.exec(
-      readFileSync("/proc/self/stat", "utf8"),
-    );
-    return stat === null
-      ? {}
-      : {
-          pid: Number(stat[1]),
-          ppid: Number(stat[2]),
-          pgrp: Number(stat[3]),
-          session: Number(stat[4]),
-        };
+    if (process.platform === "linux") {
+      const stat = /^(\d+) \(.+\) \S (\d+) (\d+) (\d+)/u.exec(
+        readFileSync("/proc/self/stat", "utf8"),
+      );
+      return stat === null
+        ? {}
+        : {
+            pid: Number(stat[1]),
+            ppid: Number(stat[2]),
+            pgrp: Number(stat[3]),
+            session: Number(stat[4]),
+          };
+    }
+    if (process.platform !== "win32") {
+      const pgidRaw = execFileSync(
+        "ps",
+        ["-o", "pgid=", "-p", String(process.pid)],
+        { encoding: "utf8" },
+      ).trim();
+      const pgrp = Number(pgidRaw);
+      return Number.isInteger(pgrp) && pgrp > 0
+        ? { pid: process.pid, ppid: process.ppid, pgrp }
+        : { pid: process.pid, ppid: process.ppid };
+    }
+    return {};
   } catch {
     return {};
   }

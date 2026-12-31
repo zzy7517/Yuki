@@ -1,0 +1,1133 @@
+namespace yuki_server
+
+// ============================================================================
+// W3C-10 (M-107 & M-108): Real MCP OAuth 2.1, Real Streamable HTTP & SSE MCP
+// Probing, Skills Disk Placement/Retraction/Conflict Resolution, Multi-Runtime
+// `native:*` Discovery, and Live Market Fetch + 10m TTL Cache Tests.
+//
+// Strictly isolated to `std.r#test.TempDir` + `127.0.0.1:0` loopback mocks.
+// NEVER touches live `~/.yuki`, live `~/.claude*`, live `~/.agents`, or real
+// internet endpoints!
+// ============================================================================
+
+priv fn w3c10_open_db(tmp_dir: str) -> (SqliteDb, str) needs { SqliteFfi, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let data_dir = std.path.join(tmp_dir, "data")
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        err => fail io_err("w3c10.make_data_dir", err),
+    }
+    let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+    if (try host_apply_migrations(db, host_embedded_migrations())) is .Err(err) {
+        db.close_quiet()
+        fail err
+    }
+    (move db, data_dir)
+}
+
+priv fn w3c10_json_str(json: str, key: str) -> str {
+    let b = host_str_bytes(json)
+    let c = std.json.Cursor.new(b.view_of())
+    if (try c.next_doc()) is .Ok(.Some(doc)) {
+        return acp_json_opt_str(doc, key) ?? ""
+    }
+    ""
+}
+
+priv fn w3c10_nested_str(json: str, obj_key: str, key: str) -> str {
+    let b = host_str_bytes(json)
+    let c = std.json.Cursor.new(b.view_of())
+    if (try c.next_doc()) is .Ok(.Some(doc)) {
+        if acp_json_opt_field(doc, obj_key) is .Some(sub) {
+            return acp_json_opt_str(sub, key) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn w3c10_spawn_node_mock(tmp_dir: str, script_name: str, js_body: str) -> (std.sys.IoChild, u16) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let script_path = std.path.join(tmp_dir, script_name)
+    try {
+        std.sys.Fs.write(script_path, std.bytes.of_str(js_body))?
+    } catch {
+        err => fail io_err("w3c10.write_mock", err),
+    }
+    let c = std.sys.command("node")
+    std.sys.arg(mut c, script_path)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let ch = match try std.sys.spawn_io(c, opts) {
+        .Ok(child) => move child,
+        .Err(err) => fail io_err("w3c10.spawn_node", err),
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let port: u16 = 0
+    while std.sys.Clock.now() < deadline {
+        let got: i64 = try {
+            ch.read_stdout_within(mut out, 100_000_000u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            err => {
+                ch.abort()
+                fail io_err("w3c10.read_mock_ready", err)
+            },
+        }
+        if got > 0i64 {
+            let line = out.clone().into_str_lossy()
+            if line.starts_with("READY ") && host_str_contains_byte(line, '\n') {
+                let nl = host_str_find_byte(line, '\n', 0u64) ?? line.len()
+                let p_str = host_str_slice(line, 6u64, nl).trim().clone()
+                let p_opt: Option<u64> = try { .Some(std.num.parse_u64(p_str)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+                if p_opt is .Some(p) && p > 0 && p <= 65535 {
+                    port = p.to_u16()
+                    break
+                }
+            }
+        }
+        if got == 0i64 { break }
+    }
+    if port == 0 {
+        ch.abort()
+        fail ServerError.InvalidArg { detail: "mock node server failed to report READY port" }
+    }
+    (move ch, port)
+}
+
+priv fn w3c10_send_loopback_get_and_poll(
+    db: SqliteDb,
+    mut listener: LibMcpOAuthListener,
+    path_and_query: str,
+    now_ms: i64,
+) -> (LibMcpOAuthPollOutcome, str) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(listener.port)
+    let sock = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 })) {
+        .Ok(s) => s,
+        .Err(_) => return (.Failed, ""),
+    }
+    let fd = std.os.into_raw(move sock)
+    defer host_fd_close(fd)
+    let sf = std.os.from_raw(fd)
+    std.sys.Net.set_nonblocking(sf, true) ?? ()
+    let _ = std.os.into_raw(move sf)
+
+    let req = "GET $path_and_query HTTP/1.1\r\nHost: 127.0.0.1:${listener.port}\r\nConnection: close\r\n\r\n"
+    let rb = host_str_bytes(req)
+    let write_deadline = std.sys.Clock.now() + 1_000_000_000u64
+    let _ = lib_http_write_all(fd, rb, write_deadline)
+    let outcome = lib_mcp_oauth_listener_poll(db, mut listener, now_ms, 1500u64)
+    let resp = std.bytes.Bytes.with_capacity(512)
+    let deadline = std.sys.Clock.now() + 1_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let chunk = std.bytes.Bytes.with_capacity(512)
+        match host_fd_read(fd, mut chunk) {
+            .Done { n } => {
+                if n > 0 { resp.push_bytes(chunk.view_of()) }
+            },
+            .WouldBlock => {
+                if resp.len() > 0 { break }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            },
+            .Eof => break,
+            .Err(_) => break,
+        }
+    }
+    (outcome, resp.into_str_lossy())
+}
+
+// ============================================================================
+// TEST 1 (M-107): Real OAuth 2.1 RFC 9728 -> RFC 8414 -> RFC 7591 DCR +
+// Ephemeral 127.0.0.1:0 Loopback Callback + Manual Paste Fallback +
+// Real PKCE S256 Exchange & Refresh Token Rotation
+// ============================================================================
+
+test "W3C-10 M-107: real OAuth RFC 9728/8414/7591 DCR + ephemeral loopback callback + manual paste + PKCE S256 exchange & refresh" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c10-oauth")?
+        defer tmp.close_quiet()
+        let (db, data_dir) = w3c10_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 10_000i64)
+
+        let mock_js = r#"
+import http from 'node:http';
+import crypto from 'node:crypto';
+let expectedChallenge = '';
+let expectedRedirect = '';
+let lastResource = '';
+const server = http.createServer((req, res) => {
+  const port = server.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const raw = Buffer.concat(chunks).toString('utf8');
+    if (req.url === '/set-expect' && req.method === 'POST') {
+      const d = JSON.parse(raw);
+      expectedChallenge = d.challenge || '';
+      expectedRedirect = d.redirect || '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    if (req.url === '/mcp-auth') {
+      res.writeHead(401, {
+        'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/custom-prm"`,
+      });
+      res.end('unauthorized');
+      return;
+    }
+    if (req.url === '/.well-known/custom-prm') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        resource: `${origin}/mcp-auth`,
+        authorization_servers: [`${origin}/authz`],
+      }));
+      return;
+    }
+    if (req.url === '/.well-known/oauth-authorization-server/authz') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        issuer: `${origin}/authz`,
+        authorization_endpoint: `${origin}/authz/authorize`,
+        token_endpoint: `${origin}/authz/token`,
+        registration_endpoint: `${origin}/authz/register`,
+        code_challenge_methods_supported: ['S256'],
+      }));
+      return;
+    }
+    if (req.url === '/authz/register' && req.method === 'POST') {
+      const d = JSON.parse(raw);
+      const r0 = Array.isArray(d.redirect_uris) ? d.redirect_uris[0] : '';
+      if (!r0 || !r0.startsWith('http://127.0.0.1:')) {
+        res.writeHead(400);
+        res.end('bad redirect_uris');
+        return;
+      }
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ client_id: 'dcr-cid-42', client_secret: 'dcr-sec-99' }));
+      return;
+    }
+    if (req.url === '/authz/token' && req.method === 'POST') {
+      const p = new URLSearchParams(raw);
+      const grant = p.get('grant_type');
+      if (p.get('client_id') !== 'dcr-cid-42' || p.get('client_secret') !== 'dcr-sec-99') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_client', error_description: 'wrong DCR credentials' }));
+        return;
+      }
+      if (grant === 'authorization_code') {
+        const verifier = p.get('code_verifier') || '';
+        const computed = crypto.createHash('sha256').update(verifier).digest('base64url');
+        if (computed !== expectedChallenge) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'PKCE S256 mismatch' }));
+          return;
+        }
+        if (p.get('code') !== 'real-code-123' || p.get('redirect_uri') !== expectedRedirect) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'code or redirect mismatch' }));
+          return;
+        }
+        lastResource = p.get('resource') || '';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          access_token: 'real-tok-v1',
+          refresh_token: 'real-ref-v1',
+          token_type: 'Bearer',
+          expires_in: 120,
+        }));
+        return;
+      }
+      if (grant === 'refresh_token') {
+        if (p.get('refresh_token') !== 'real-ref-v1') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'bad refresh token' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          access_token: 'real-tok-v2',
+          refresh_token: 'real-ref-v2',
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }));
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  process.stdout.write(`READY ${server.address().port}\n`);
+});
+"#
+        let (mock_ch, port) = w3c10_spawn_node_mock(tmp.path(), "mock-oauth.mjs", mock_js)?
+        defer { mock_ch.abort() }
+        let origin = "http://127.0.0.1:$port"
+        let mcp_url = "$origin/mcp-auth"
+
+        let add_res = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"real-oauth-srv\",\"transport\":\"http\",\"url\":${std.json.encode<str>(mcp_url)}}",
+            caller, 10_000i64,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let sid = w3c10_nested_str(add_json, "server", "id")
+        assert !sid.is_empty()
+
+        // 1. Begin real OAuth 2.1 flow with ephemeral 127.0.0.1:0 loopback callback listener
+        let begin_res = lib_mcp_oauth_begin_with_listener(db, sid, mcp_url, 10_000i64)
+        let .Ok((beg, listener_opt)) = begin_res else { assert false; return }
+        assert beg.authorization_url.starts_with("$origin/authz/authorize?")
+        assert beg.client_id == "dcr-cid-42"
+        assert beg.redirect_uri.starts_with("http://127.0.0.1:")
+        assert beg.redirect_uri.ends_with("/callback")
+        let .Some(listener) = listener_opt else { assert false; return }
+        assert listener.port > 0
+        assert host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.None)
+
+        // Tell mock server what PKCE challenge & redirect_uri were emitted in authorization_url
+        let qparams = lib_dom_parse_query_params(beg.authorization_url)
+        let challenge = lib_dom_map_lookup(qparams, "code_challenge") ?? ""
+        let state = lib_dom_map_lookup(qparams, "state") ?? ""
+        assert !challenge.is_empty() && !state.is_empty()
+        let exp_body = "{\"challenge\":${std.json.encode<str>(challenge)},\"redirect\":${std.json.encode<str>(beg.redirect_uri)}}"
+        let _ = lib_http_request("POST", "$origin/set-expect", [("Content-Type", "application/json")], .Some(exp_body), 2000u64)
+
+        // 2. Wrong state on loopback callback returns 400 and keeps listener alive
+        let (bad_out, bad_http) = w3c10_send_loopback_get_and_poll(db, mut listener, "/callback?code=real-code-123&state=wrong-state", 10_001i64)
+        assert bad_out is .Waiting
+        assert bad_http.contains("400")
+
+        // 3. Matching state on loopback callback runs real POST /authz/token PKCE S256 exchange
+        let (ok_out, ok_http) = w3c10_send_loopback_get_and_poll(db, mut listener, "/callback?code=real-code-123&state=$state", 10_002i64)
+        assert ok_out is .Completed
+        assert ok_http.contains("200 OK")
+        assert ok_http.contains("Signed in")
+        lib_mcp_oauth_listener_close(mut listener)
+
+        // Pending row deleted, real access_token stored (NOT fake "oauth-..."), secrets never leaked in view!
+        assert !host_sql_exists_1(db, "SELECT 1 FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;", sid)?
+        let stored_auth = host_sql_query_opt_text_1(db, "SELECT auth FROM mcp_server WHERE id = ?1;", sid)? ?? ""
+        assert stored_auth.contains("real-tok-v1")
+        assert stored_auth.contains("real-ref-v1")
+        assert !stored_auth.contains("oauth-")
+        let snap = domain_library_project_state(db, rt, "mcp", false, 10_003i64)
+        let .Some(s) = snap else { assert false; return }
+        assert s.sections[0].json.contains("\"auth\":\"signed_in\"")
+        assert !s.sections[0].json.contains("real-tok-v1")
+        assert !s.sections[0].json.contains("real-ref-v1")
+        assert !s.sections[0].json.contains("dcr-sec-99")
+
+        // 4. Token read before expiry returns v1; within 60s of expiry automatically refreshes to v2!
+        let t1 = lib_mcp_oauth_get_token(db, sid, 10_005i64)
+        assert t1 == .Some("real-tok-v1")
+        let t2 = lib_mcp_oauth_get_token(db, sid, 10_002i64 + 70_000i64)
+        assert t2 == .Some("real-tok-v2")
+        let stored_auth2 = host_sql_query_opt_text_1(db, "SELECT auth FROM mcp_server WHERE id = ?1;", sid)? ?? ""
+        assert stored_auth2.contains("real-tok-v2")
+        assert stored_auth2.contains("real-ref-v2")
+
+        // 5. 401 rejection clears token and sets auth_required = 1
+        lib_mcp_oauth_mark_rejected(db, sid, 90_000i64)
+        assert (host_sql_query_opt_text_1(db, "SELECT auth FROM mcp_server WHERE id = ?1;", sid)?) is .None
+
+        // 6. Manual paste fallback via Wire ops mcp.login + mcp.completeLogin
+        let login_res = domain_library_dispatch(
+            db, mut rt, "mcp", "login",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 91_000i64,
+        )
+        let .Some(.Ok { result_json: login_json, .. }) = login_res else { assert false; return }
+        let auth_url2 = w3c10_json_str(login_json, "authorizationUrl")
+        assert auth_url2.starts_with("$origin/authz/authorize?")
+        let qp2 = lib_dom_parse_query_params(auth_url2)
+        let ch2 = lib_dom_map_lookup(qp2, "code_challenge") ?? ""
+        let st2 = lib_dom_map_lookup(qp2, "state") ?? ""
+        let red2 = lib_dom_map_lookup(qp2, "redirect_uri") ?? ""
+        let exp2 = "{\"challenge\":${std.json.encode<str>(ch2)},\"redirect\":${std.json.encode<str>(red2)}}"
+        let _ = lib_http_request("POST", "$origin/set-expect", [("Content-Type", "application/json")], .Some(exp2), 2000u64)
+
+        let cb_paste = "$red2?code=real-code-123&state=$st2"
+        let comp_res = domain_library_dispatch(
+            db, mut rt, "mcp", "completeLogin",
+            "{\"id\":${std.json.encode<str>(sid)},\"callback\":${std.json.encode<str>(cb_paste)}}",
+            caller, 91_001i64,
+        )
+        assert comp_res is .Some(.Ok { result_json: "{\"ok\":true}", .. })
+        let stored_auth3 = host_sql_query_opt_text_1(db, "SELECT auth FROM mcp_server WHERE id = ?1;", sid)? ?? ""
+        assert stored_auth3.contains("real-tok-v1")
+    }
+}
+
+// ============================================================================
+// TEST 2 (M-107): Real Streamable HTTP & Legacy SSE MCP Probing
+// (`initialize` + `tools/list` + `401 auth_required` + secret scrubbing)
+// ============================================================================
+
+test "W3C-10 M-107: real Streamable HTTP & Legacy SSE MCP initialize + paginated tools/list + 401 auth detection" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c10-mcp-http")?
+        defer tmp.close_quiet()
+        let (db, data_dir) = w3c10_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 20_000i64)
+
+        let mock_js = r#"
+import http from 'node:http';
+const sseClients = new Map();
+const server = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const raw = Buffer.concat(chunks).toString('utf8');
+    // Streamable HTTP endpoint (requires Bearer http-secret-tok)
+    if (req.url === '/mcp-http' && req.method === 'POST') {
+      if (req.headers['authorization'] !== 'Bearer http-secret-tok') {
+        res.writeHead(401, { 'WWW-Authenticate': 'Bearer' });
+        res.end('need auth');
+        return;
+      }
+      const msg = JSON.parse(raw);
+      if (msg.method === 'initialize') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Mcp-Session-Id': 'sess-http-7',
+        });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2025-03-26',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'mock-http-mcp', version: '2.1.0' },
+          },
+        }));
+        return;
+      }
+      if (msg.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        if (req.headers['mcp-session-id'] !== 'sess-http-7') {
+          res.writeHead(400);
+          res.end('missing session header');
+          return;
+        }
+        const cursor = msg.params && msg.params.cursor;
+        if (!cursor) {
+          // Page 1 sent as text/event-stream to test SSE framing on Streamable HTTP!
+          const payload = JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              tools: [{ name: 'search_docs', description: 'Search documentation' }],
+              nextCursor: 'p2',
+            },
+          });
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.end(`event: message\ndata: ${payload}\n\n`);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            tools: [{ name: 'delete_all', description: 'Dangerous delete' }],
+          },
+        }));
+        return;
+      }
+    }
+    // Legacy SSE endpoint (requires Bearer sse-secret-tok)
+    if (req.url === '/mcp-sse' && req.method === 'GET') {
+      if (req.headers['authorization'] !== 'Bearer sse-secret-tok') {
+        res.writeHead(401, { 'WWW-Authenticate': 'Bearer' });
+        res.end('need sse auth');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+      });
+      sseClients.set('42', res);
+      res.write('event: endpoint\ndata: /mcp-sse-msg?sid=42\n\n');
+      res.on('close', () => sseClients.delete('42'));
+      return;
+    }
+    if (req.url === '/mcp-sse-msg?sid=42' && req.method === 'POST') {
+      const client = sseClients.get('42');
+      if (!client) {
+        res.writeHead(410);
+        res.end('no sse client');
+        return;
+      }
+      const msg = JSON.parse(raw);
+      res.writeHead(202);
+      res.end('accepted');
+      if (msg.method === 'initialize') {
+        const reply = JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2025-03-26',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'mock-sse-mcp', version: '1.0.0' },
+          },
+        });
+        client.write(`event: message\ndata: ${reply}\n\n`);
+      } else if (msg.method === 'tools/list') {
+        const reply = JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            tools: [{ name: 'sse_ping', description: 'SSE ping tool' }],
+          },
+        });
+        client.write(`event: message\ndata: ${reply}\n\n`);
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  process.stdout.write(`READY ${server.address().port}\n`);
+});
+"#
+        let (mock_ch, port) = w3c10_spawn_node_mock(tmp.path(), "mock-mcp-http.mjs", mock_js)?
+        defer { mock_ch.abort() }
+        let origin = "http://127.0.0.1:$port"
+
+        // --- A. Streamable HTTP ---
+        let add_h = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"http-srv\",\"transport\":\"http\",\"url\":${std.json.encode<str>("$origin/mcp-http")}}",
+            caller, 20_000i64,
+        )
+        let .Some(.Ok { result_json: add_h_json, .. }) = add_h else { assert false; return }
+        let hid = w3c10_nested_str(add_h_json, "server", "id")
+
+        // Without token -> 401 detected -> health.state == "auth" & auth_required == 1
+        let chk_401 = domain_library_dispatch(db, mut rt, "mcp", "check", "{\"id\":${std.json.encode<str>(hid)}}", caller, 20_001i64)
+        let .Some(.Ok { result_json: chk_401_json, .. }) = chk_401 else { assert false; return }
+        assert chk_401_json.contains("\"state\":\"auth\"")
+        let ar = host_sql_query_opt_text_1(db, "SELECT CAST(auth_required AS TEXT) FROM mcp_server WHERE id = ?1;", hid)? ?? "0"
+        assert ar == "1"
+
+        // Attach valid OAuth token + disable `delete_all` -> real initialize + 2-page tools/list succeeds!
+        let auth_json = "{\"accessToken\":\"http-secret-tok\",\"tokenType\":\"Bearer\",\"clientId\":\"c\",\"tokenEndpoint\":\"$origin/t\",\"resource\":\"$origin/mcp-http\",\"obtainedAt\":20000}"
+        let up_tok = db.prepare("UPDATE mcp_server SET auth = ?1, auth_required = 0 WHERE id = ?2;")?
+        defer up_tok.finalize_quiet()
+        up_tok.bind_text(1, auth_json)?
+        up_tok.bind_text(2, hid)?
+        let _ = up_tok.step()?
+
+        let _ = domain_library_dispatch(
+            db, mut rt, "mcp", "update",
+            "{\"id\":${std.json.encode<str>(hid)},\"disabledTools\":[\"delete_all\"]}",
+            caller, 20_002i64,
+        )
+        let chk_ok = domain_library_dispatch(db, mut rt, "mcp", "check", "{\"id\":${std.json.encode<str>(hid)}}", caller, 20_003i64)
+        let .Some(.Ok { result_json: chk_ok_json, .. }) = chk_ok else { assert false; return }
+        assert chk_ok_json.contains("\"state\":\"ok\"")
+        assert chk_ok_json.contains("\"tools\":2")
+        assert chk_ok_json.contains("mock-http-mcp")
+        assert !chk_ok_json.contains("http-secret-tok")
+
+        let tools_h = domain_library_dispatch(db, mut rt, "mcp", "tools", "{\"id\":${std.json.encode<str>(hid)}}", caller, 20_004i64)
+        let .Some(.Ok { result_json: tools_h_json, .. }) = tools_h else { assert false; return }
+        assert tools_h_json.contains("\"name\":\"search_docs\"")
+        assert tools_h_json.contains("\"off\":false")
+        assert tools_h_json.contains("\"name\":\"delete_all\"")
+        assert tools_h_json.contains("\"off\":true")
+
+        // --- B. Legacy SSE ---
+        let add_s = domain_library_dispatch(
+            db, mut rt, "mcp", "add",
+            "{\"name\":\"sse-srv\",\"transport\":\"sse\",\"url\":${std.json.encode<str>("$origin/mcp-sse")}}",
+            caller, 20_005i64,
+        )
+        let .Some(.Ok { result_json: add_s_json, .. }) = add_s else { assert false; return }
+        let sid = w3c10_nested_str(add_s_json, "server", "id")
+
+        // Without Authorization header -> 401 -> health.state == "auth"
+        let sse_401 = domain_library_dispatch(db, mut rt, "mcp", "check", "{\"id\":${std.json.encode<str>(sid)}}", caller, 20_006i64)
+        let .Some(.Ok { result_json: sse_401_json, .. }) = sse_401 else { assert false; return }
+        assert sse_401_json.contains("\"state\":\"auth\"")
+
+        // With Authorization header -> real SSE GET + endpoint + POST initialize + tools/list!
+        let _ = domain_library_dispatch(
+            db, mut rt, "mcp", "update",
+            "{\"id\":${std.json.encode<str>(sid)},\"headers\":{\"Authorization\":\"Bearer sse-secret-tok\"}}",
+            caller, 20_007i64,
+        )
+        let sse_ok = domain_library_dispatch(db, mut rt, "mcp", "tools", "{\"id\":${std.json.encode<str>(sid)}}", caller, 20_008i64)
+        let .Some(.Ok { result_json: sse_ok_json, .. }) = sse_ok else { assert false; return }
+        assert sse_ok_json.contains("\"state\":\"ok\"")
+        assert sse_ok_json.contains("\"name\":\"sse_ping\"")
+        assert !sse_ok_json.contains("sse-secret-tok")
+
+        // --- C. Streaming `curl -N` Legacy SSE path (used for HTTPS / non-loopback SSE servers) ---
+        let sse_curl_401 = lib_mcp_sse_probe_curl_stream("$origin/mcp-sse", [], .None, 5_000u64)
+        assert !sse_curl_401.ok && sse_curl_401.why == "auth"
+        let sse_curl_ok = lib_mcp_sse_probe_curl_stream("$origin/mcp-sse", [("Authorization", "Bearer sse-secret-tok")], .None, 5_000u64)
+        assert sse_curl_ok.ok
+        assert sse_curl_ok.server_name == .Some("mock-sse-mcp")
+        assert sse_curl_ok.tools.len() == 1
+        assert sse_curl_ok.tools[0].name == "sse_ping"
+
+        // --- D. CRLF / header-name injection rejected across TCP HTTP & SSE (both TCP and curl) ---
+        assert lib_http_request("GET", "$origin/mcp-http", [("X-Test", "ok\r\nX-Injected: 1")], .None, 2_000u64) is .Err(("protocol", _))
+        assert lib_http_request("GET", "$origin/mcp-http", [("Bad:Name", "val")], .None, 2_000u64) is .Err(("protocol", _))
+        let sse_crlf_tcp = lib_mcp_sse_probe_and_list("$origin/mcp-sse", [("X-Test", "ok\r\nX-Injected: 1")], .None, 2_000u64)
+        assert !sse_crlf_tcp.ok && sse_crlf_tcp.why == "protocol"
+        let sse_crlf_curl = lib_mcp_sse_probe_curl_stream("$origin/mcp-sse", [("X-Test", "ok\nX-Injected: 1")], .None, 2_000u64)
+        assert !sse_crlf_curl.ok && sse_crlf_curl.why == "protocol"
+    }
+}
+
+// ============================================================================
+// TEST 3 (M-108): Skills Disk Placement, Retraction, Conflict Backup/Resolve,
+// `skill_applied`, `.git/info/exclude`, PM 086/103/217, Rename & applyUpdate
+// ============================================================================
+
+test "W3C-10 M-108: skills disk placement, retraction, conflict backup/resolve, skill_applied, git exclude, PM 086/217, rename & applyUpdate" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c10-skills-disk")?
+        defer tmp.close_quiet()
+        let (db, data_dir) = w3c10_open_db(tmp.path())?
+        defer db.close_quiet()
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(fake_home)?
+        let _ = host_db_set_setting(db, "library.home", fake_home, 30_000i64)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 30_000i64)
+
+        // Seed a real local project with `.git/info/` via canonical projects.create
+        let proj_dir = std.path.join(tmp.path(), "proj-alpha")
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir, ".git/info"))?
+        let cr_proj = domain_projects_dispatch(
+            db, mut rt, "projects", "create",
+            "{\"name\":\"Alpha\",\"path\":${std.json.encode<str>(proj_dir)}}",
+            caller, 30_000i64,
+        )
+        let .Some(.Ok { result_json: cr_proj_json, .. }) = cr_proj else { assert false; return }
+        let proj_id = w3c10_nested_str(cr_proj_json, "project", "id")
+        assert !proj_id.is_empty()
+
+        // 1. Create skill and assign to claude (symlink), codex (symlink), antigravity (requires_copy!)
+        let cr = domain_library_dispatch(
+            db, mut rt, "skills", "create",
+            "{\"name\":\"alpha-skill\",\"description\":\"Alpha desc\"}",
+            caller, 30_001i64,
+        )
+        let .Some(.Ok { result_json: cr_json, .. }) = cr else { assert false; return }
+        let sk_id = w3c10_nested_str(cr_json, "skill", "id")
+        assert !sk_id.is_empty()
+
+        // Pre-seed a user-owned conflict in cursor and a PM 086/217 symlinked parent for qoder!
+        let cursor_conflict = std.path.join(fake_home, ".cursor/skills/alpha-skill")
+        std.sys.Fs.make_dir_all(cursor_conflict)?
+        std.sys.Fs.write(std.path.join(cursor_conflict, "SKILL.md"), std.bytes.of_str("---\nname: alpha-skill\n---\nUSER ORIGINAL\n"))?
+        let outside_dir = std.path.join(tmp.path(), "outside-target")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(fake_home, ".qoder"))?
+        std.sys.Fs.symlink(outside_dir, std.path.join(fake_home, ".qoder/skills"))?
+
+        let sa = domain_library_dispatch(
+            db, mut rt, "skills", "setAgents",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"agents\":[\"runtime:claude\",\"runtime:codex\",\"runtime:antigravity\",\"runtime:cursor\",\"runtime:qoder\"]}",
+            caller, 30_002i64,
+        )
+        let .Some(.Ok { result_json: sa_json, .. }) = sa else { assert false; return }
+        assert sa_json.contains("\"state\":\"linked\"")
+        assert sa_json.contains("\"state\":\"copied\"")
+        assert sa_json.contains("\"state\":\"conflict\"")
+        assert sa_json.contains("\"conflict\":\"folder\"")
+        assert sa_json.contains("\"state\":\"error\"")
+
+        // Verify real disk artifacts: symlink for claude/codex, marked copy for antigravity, conflict untouched, outside untouched!
+        let claude_path = std.path.join(fake_home, ".claude/skills/alpha-skill")
+        let codex_path = std.path.join(fake_home, ".codex/skills/alpha-skill")
+        let ag_path = std.path.join(fake_home, ".gemini/config/skills/alpha-skill")
+        assert (std.sys.Fs.lstat(claude_path)?).kind is .Symlink
+        assert (std.sys.Fs.lstat(codex_path)?).kind is .Symlink
+        assert (std.sys.Fs.lstat(ag_path)?).kind is .Dir
+        assert std.sys.Fs.exists(std.path.join(ag_path, LIB_SKILL_MARKER))?
+        assert std.sys.Fs.read_text(std.path.join(cursor_conflict, "SKILL.md"))?.contains("USER ORIGINAL")
+        assert !std.sys.Fs.exists(std.path.join(outside_dir, "alpha-skill"))?
+        // Verify skill_applied rows recorded!
+        assert host_sql_exists_1(db, "SELECT 1 FROM skill_applied WHERE runtime = 'claude' AND target_path = ?1 AND mode = 'link';", claude_path)?
+        assert host_sql_exists_1(db, "SELECT 1 FROM skill_applied WHERE runtime = 'antigravity' AND target_path = ?1 AND mode = 'copy';", ag_path)?
+
+        // 2. Resolve conflict: keep -> kept (user folder preserved); library -> backed up + symlink placed!
+        let rk = domain_library_dispatch(
+            db, mut rt, "skills", "resolve",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"where\":\"user:cursor\",\"choice\":\"keep\"}",
+            caller, 30_003i64,
+        )
+        let .Some(.Ok { result_json: rk_json, .. }) = rk else { assert false; return }
+        assert rk_json.contains("\"state\":\"kept\"")
+        assert std.sys.Fs.read_text(std.path.join(cursor_conflict, "SKILL.md"))?.contains("USER ORIGINAL")
+
+        let rl = domain_library_dispatch(
+            db, mut rt, "skills", "resolve",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"where\":\"user:cursor\",\"choice\":\"library\"}",
+            caller, 30_004i64,
+        )
+        let .Some(.Ok { result_json: rl_json, .. }) = rl else { assert false; return }
+        assert !rl_json.contains("\"state\":\"conflict\"")
+        assert (std.sys.Fs.lstat(cursor_conflict)?).kind is .Symlink
+        let backups_dir = std.path.join(data_dir, "skills/.backups")
+        assert std.sys.Fs.exists(backups_dir)?
+
+        // 3. Project attachment materializes <proj>/.claude/skills & <proj>/.agents/skills + .git/info/exclude (no .gitignore!)
+        let ap = domain_library_dispatch(
+            db, mut rt, "skills", "addToProject",
+            "{\"projectId\":${std.json.encode<str>(proj_id)},\"id\":${std.json.encode<str>(sk_id)}}",
+            caller, 30_005i64,
+        )
+        assert ap is .Some(.Ok { .. })
+        let proj_claude = std.path.join(proj_dir, ".claude/skills/alpha-skill")
+        let proj_agents = std.path.join(proj_dir, ".agents/skills/alpha-skill")
+        assert (std.sys.Fs.lstat(proj_claude)?).kind is .Symlink
+        assert (std.sys.Fs.lstat(proj_agents)?).kind is .Symlink
+        let exclude1 = std.sys.Fs.read_text(std.path.join(proj_dir, ".git/info/exclude"))?
+        assert exclude1.contains(".claude/skills/alpha-skill")
+        assert exclude1.contains(".agents/skills/alpha-skill")
+        assert !std.sys.Fs.exists(std.path.join(proj_dir, ".gitignore"))?
+
+        let snap_proj = domain_library_project_state(db, rt, "skills", false, 30_006i64)
+        let .Some(sp) = snap_proj else { assert false; return }
+        assert sp.sections[2].name == "projects"
+        assert sp.sections[2].json.contains(proj_id)
+        assert sp.sections[2].json.contains("\"state\":\"linked\"")
+
+        // 4. Rename via skills.save retracts old links, creates new links, and updates antigravity copy!
+        let new_md = "---\nname: beta-skill\ndescription: Renamed beta\n---\n# Beta Body V2\n"
+        let sv = domain_library_dispatch(
+            db, mut rt, "skills", "save",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"text\":${std.json.encode<str>(new_md)}}",
+            caller, 30_007i64,
+        )
+        assert sv is .Some(.Ok { .. })
+        assert !std.sys.Fs.exists(claude_path)?
+        assert !std.sys.Fs.exists(proj_claude)?
+        let claude_beta = std.path.join(fake_home, ".claude/skills/beta-skill")
+        let ag_beta = std.path.join(fake_home, ".gemini/config/skills/beta-skill")
+        let proj_claude_beta = std.path.join(proj_dir, ".claude/skills/beta-skill")
+        assert (std.sys.Fs.lstat(claude_beta)?).kind is .Symlink
+        assert (std.sys.Fs.lstat(proj_claude_beta)?).kind is .Symlink
+        assert std.sys.Fs.read_text(std.path.join(ag_beta, "SKILL.md"))?.contains("Beta Body V2")
+
+        // 5. Project marked-copy rewrite & retract backup sanitization (runtime_key contains '/' and ':'!)
+        // Replace proj_claude_beta symlink with a real Yuki-marked copy, save (rewrite), then detach (retract)
+        // and confirm BOTH backup cleanly under <dataDir>/skills/.backups/ with zero ENOENT!
+        std.sys.Fs.remove(proj_claude_beta)?
+        std.sys.Fs.make_dir_all(proj_claude_beta)?
+        std.sys.Fs.write(std.path.join(proj_claude_beta, "SKILL.md"), std.bytes.of_str("---\nname: beta-skill\n---\nOLD_COPY\n"))?
+        std.sys.Fs.write(std.path.join(proj_claude_beta, LIB_SKILL_MARKER), std.bytes.of_str("{\"id\":${std.json.encode<str>(sk_id)}}\n"))?
+
+        let sv_v3 = domain_library_dispatch(
+            db, mut rt, "skills", "save",
+            "{\"id\":${std.json.encode<str>(sk_id)},\"text\":\"---\\nname: beta-skill\\ndescription: Beta V3\\n---\\n# Beta Body V3\\n\"}",
+            caller, 30_007i64 + 1i64,
+        )
+        assert sv_v3 is .Some(.Ok { .. })
+        assert std.sys.Fs.read_text(std.path.join(proj_claude_beta, "SKILL.md"))?.contains("Beta Body V3")
+        // Verify backup created cleanly with sanitized filename (no nested slash path ENOENT)
+        assert std.sys.Fs.exists(std.path.join(backups_dir, "project-$proj_id-.claude-skills-beta-skill-30008"))?
+
+        // Now turn it back into a marked copy and verify removeFromProject retracts & backs it up cleanly!
+        let st_before_rm = std.sys.Fs.lstat(proj_claude_beta)?
+        if st_before_rm.kind is .Symlink {
+            std.sys.Fs.remove(proj_claude_beta)?
+            std.sys.Fs.make_dir_all(proj_claude_beta)?
+            std.sys.Fs.write(std.path.join(proj_claude_beta, "SKILL.md"), std.bytes.of_str("---\nname: beta-skill\n---\nV3_COPY\n"))?
+            std.sys.Fs.write(std.path.join(proj_claude_beta, LIB_SKILL_MARKER), std.bytes.of_str("{\"id\":${std.json.encode<str>(sk_id)}}\n"))?
+        }
+
+        // Detach from project retracts project symlinks & marked copies and cleans .git/info/exclude
+        let rp = domain_library_dispatch(
+            db, mut rt, "skills", "removeFromProject",
+            "{\"projectId\":${std.json.encode<str>(proj_id)},\"id\":${std.json.encode<str>(sk_id)}}",
+            caller, 30_009i64,
+        )
+        assert rp is .Some(.Ok { .. })
+        assert !std.sys.Fs.exists(proj_claude_beta)?
+        assert std.sys.Fs.exists(std.path.join(backups_dir, "project-$proj_id-.claude-skills-beta-skill-retract-30009"))?
+        let exclude2 = std.sys.Fs.read_text(std.path.join(proj_dir, ".git/info/exclude"))?
+        assert !exclude2.contains("beta-skill")
+
+        // 6. Remove skill retracts ALL runtime placements cleanly
+        let rm = domain_library_dispatch(
+            db, mut rt, "skills", "remove",
+            "{\"id\":${std.json.encode<str>(sk_id)}}",
+            caller, 30_010i64,
+        )
+        assert rm is .Some(.Ok { .. })
+        assert !std.sys.Fs.exists(claude_beta)?
+        assert !std.sys.Fs.exists(ag_beta)?
+
+        // 7. applyUpdate refreshes marked copies on disk from a local bare git repo (v1 -> v2)
+        let bare_dir = std.path.join(tmp.path(), "git-skill-remote.git")
+        let seed_dir = std.path.join(tmp.path(), "git-skill-seed")
+        std.sys.Fs.make_dir_all(bare_dir)?
+        std.sys.Fs.make_dir_all(seed_dir)?
+        let sh_setup = "set -e\ngit init -q --bare --initial-branch=main ${std.json.encode<str>(bare_dir)}\ngit clone -q ${std.json.encode<str>(bare_dir)} ${std.json.encode<str>(seed_dir)}\ncd ${std.json.encode<str>(seed_dir)}\ngit checkout -q -B main\ngit config user.email t@t.local\ngit config user.name t\nmkdir -p git-up-skill\nprintf '%s\\n' '---' 'name: git-up-skill' 'description: v1' '---' 'BODY_V1' > git-up-skill/SKILL.md\ngit add .\ngit commit -q -m v1\ngit push -q -u origin main\n"
+        let c1 = std.sys.command("sh")
+        std.sys.arg(mut c1, "-c")
+        std.sys.arg(mut c1, sh_setup)
+        let r1 = std.sys.Process.run(c1)?
+        assert r1.status is .Code { code: 0u8 }
+
+        let git_url = "file://$bare_dir"
+        let inst = domain_library_dispatch(
+            db, mut rt, "skills", "install",
+            "{\"from\":{\"kind\":\"git\",\"url\":${std.json.encode<str>(git_url)},\"ref\":\"main\"},\"keys\":[\"git-up-skill\"]}",
+            caller, 30_010i64,
+        )
+        let .Some(.Ok { result_json: inst_json, .. }) = inst else { assert false; return }
+        let gid = std.json.Value.parse(inst_json)?.get("skills")?.at(0)?.get("id")?.as_str() ?? ""
+        assert !gid.is_empty()
+        let _ = domain_library_dispatch(
+            db, mut rt, "skills", "setAgents",
+            "{\"id\":${std.json.encode<str>(gid)},\"agents\":[\"runtime:antigravity\"]}",
+            caller, 30_011i64,
+        )
+        let ag_git = std.path.join(fake_home, ".gemini/config/skills/git-up-skill")
+        assert std.sys.Fs.read_text(std.path.join(ag_git, "SKILL.md"))?.contains("BODY_V1")
+
+        // Commit v2 to bare git repo, checkUpdate -> available, applyUpdate -> disk copy updated to BODY_V2!
+        let sh_v2 = "set -e\ncd ${std.json.encode<str>(seed_dir)}\nprintf '%s\\n' '---' 'name: git-up-skill' 'description: v2' '---' 'BODY_V2' > git-up-skill/SKILL.md\ngit add .\ngit commit -q -m v2\ngit push -q origin main\n"
+        let c2 = std.sys.command("sh")
+        std.sys.arg(mut c2, "-c")
+        std.sys.arg(mut c2, sh_v2)
+        let r2 = std.sys.Process.run(c2)?
+        assert r2.status is .Code { code: 0u8 }
+
+        let cu = domain_library_dispatch(db, mut rt, "skills", "checkUpdate", "{\"id\":${std.json.encode<str>(gid)}}", caller, 30_012i64)
+        let .Some(.Ok { result_json: cu_json, .. }) = cu else { assert false; return }
+        assert cu_json.contains("\"available\"")
+        let au = domain_library_dispatch(db, mut rt, "skills", "applyUpdate", "{\"id\":${std.json.encode<str>(gid)}}", caller, 30_013i64)
+        assert au is .Some(.Ok { .. })
+        assert std.sys.Fs.read_text(std.path.join(ag_git, "SKILL.md"))?.contains("BODY_V2")
+    }
+}
+
+// ============================================================================
+// TEST 4 (M-108): Multi-Runtime `native:*` Discovery for MCP & Skills,
+// Cross-Runtime Skill Share/Unshare, and Native MCP Promotion
+// ============================================================================
+
+test "W3C-10 M-108: multi-runtime native:* MCP & Skills discovery, cross-runtime share/unshare, and native MCP promotion" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c10-native-disc")?
+        defer tmp.close_quiet()
+        let (db, data_dir) = w3c10_open_db(tmp.path())?
+        defer db.close_quiet()
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(fake_home)?
+        let _ = host_db_set_setting(db, "library.home", fake_home, 40_000i64)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 40_000i64)
+
+        // --- A. Seed 5 runtimes' native MCP configs (JSON, OpenCode array command, Codex TOML, Vibe [[mcp_servers]]) ---
+        std.sys.Fs.write(
+            std.path.join(fake_home, ".claude.json"),
+            std.bytes.of_str("{\"mcpServers\":{\"gh-native\":{\"command\":\"npx\",\"args\":[\"-y\",\"@mcp/github\"],\"env\":{\"GITHUB_TOKEN\":\"ghp_SUPERSECRET123\"}}}}\n"),
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(fake_home, ".cursor"))?
+        std.sys.Fs.write(
+            std.path.join(fake_home, ".cursor/mcp.json"),
+            std.bytes.of_str("{\"mcpServers\":{\"gh-native\":{\"command\":\"npx\",\"args\":[\"-y\",\"@mcp/github\"]}}}\n"),
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(fake_home, ".config/opencode"))?
+        std.sys.Fs.write(
+            std.path.join(fake_home, ".config/opencode/opencode.json"),
+            std.bytes.of_str("{\"mcp\":{\"oc-tool\":{\"type\":\"local\",\"command\":[\"npx\",\"-y\",\"oc-mcp\"]}}}\n"),
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(fake_home, ".codex"))?
+        std.sys.Fs.write(
+            std.path.join(fake_home, ".codex/config.toml"),
+            std.bytes.of_str("[mcp_servers.codex-srv]\ncommand = \"node\"\nargs = [\"codex-mcp.js\"]\n"),
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(fake_home, ".vibe"))?
+        std.sys.Fs.write(
+            std.path.join(fake_home, ".vibe/config.toml"),
+            std.bytes.of_str("[[mcp_servers]]\nname = \"vibe-srv\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:9999/vibe\"\n"),
+        )?
+
+        let mcp_snap = domain_library_project_state(db, rt, "mcp", false, 40_001i64)
+        let .Some(ms) = mcp_snap else { assert false; return }
+        let mcp_list = ms.sections[0].json
+        assert mcp_list.contains("\"gh-native\"")
+        assert mcp_list.contains("\"oc-tool\"")
+        assert mcp_list.contains("\"codex-srv\"")
+        assert mcp_list.contains("\"vibe-srv\"")
+        assert mcp_list.contains("\"origin\":\"native\"")
+        assert mcp_list.contains("\"runtime\":\"claude\"")
+        assert mcp_list.contains("\"runtime\":\"cursor\"")
+        // Secret values from native configs must NEVER leak into client snapshots!
+        assert !mcp_list.contains("ghp_SUPERSECRET123")
+
+        // Find native:* ID for vibe-srv and promote it via mcp.update
+        let vibe_native_id = ""
+        let m_val = std.json.Value.parse(mcp_list)?
+        for i in 0..m_val.len() {
+            let el = m_val.at(i)?
+            if (el.get("name")?.as_str() ?? "") == "vibe-srv" {
+                vibe_native_id = (el.get("id")?.as_str() ?? "").clone()
+                break
+            }
+        }
+        assert vibe_native_id.starts_with("native:")
+        let prom = domain_library_dispatch(
+            db, mut rt, "mcp", "update",
+            "{\"id\":${std.json.encode<str>(vibe_native_id)},\"about\":\"Promoted from Vibe\"}",
+            caller, 40_002i64,
+        )
+        let .Some(.Ok { result_json: prom_json, .. }) = prom else { assert false; return }
+        let prom_id = w3c10_nested_str(prom_json, "server", "id")
+        assert !prom_id.is_empty() && !prom_id.starts_with("native:")
+        assert host_sql_exists_1(db, "SELECT 1 FROM mcp_server WHERE id = ?1;", prom_id)?
+
+        // --- B. Seed native Skills across claude, shared ~/.agents/skills, and cursor ---
+        let nat_claude = std.path.join(fake_home, ".claude/skills/native-only")
+        std.sys.Fs.make_dir_all(nat_claude)?
+        std.sys.Fs.write(std.path.join(nat_claude, "SKILL.md"), std.bytes.of_str("---\nname: native-only\ndescription: Claude native skill\n---\nNATIVE CLAUDE BODY\n"))?
+        let nat_shared = std.path.join(fake_home, ".agents/skills/shared-native")
+        std.sys.Fs.make_dir_all(nat_shared)?
+        std.sys.Fs.write(std.path.join(nat_shared, "SKILL.md"), std.bytes.of_str("---\nname: shared-native\ndescription: Shared native skill\n---\nSHARED BODY\n"))?
+
+        let sk_snap = domain_library_project_state(db, rt, "skills", false, 40_003i64)
+        let .Some(ss) = sk_snap else { assert false; return }
+        let sk_list = ss.sections[0].json
+        let sk_roots = ss.sections[1].json
+        assert sk_roots.contains("\"runtime\":\"claude\"")
+        assert sk_roots.contains("\"runtime\":\"codex\"")
+        assert sk_roots.contains("\"runtime\":\"antigravity\"")
+        assert sk_roots.contains("\"runtime\":\"qoder\"")
+        assert sk_list.contains("\"native-only\"")
+        assert sk_list.contains("\"shared-native\"")
+        assert sk_list.contains("\"origin\":\"native\"")
+
+        // Extract native-only ID, verify skills.read works on native:*, and test cross-runtime share & unshare!
+        let nat_only_id = ""
+        let s_val = std.json.Value.parse(sk_list)?
+        for i in 0..s_val.len() {
+            let el = s_val.at(i)?
+            if (el.get("name")?.as_str() ?? "") == "native-only" {
+                nat_only_id = (el.get("id")?.as_str() ?? "").clone()
+                break
+            }
+        }
+        assert nat_only_id.starts_with("native:")
+
+        let nread = domain_library_dispatch(db, mut rt, "skills", "read", "{\"id\":${std.json.encode<str>(nat_only_id)}}", caller, 40_004i64)
+        let .Some(.Ok { result_json: nread_json, .. }) = nread else { assert false; return }
+        assert nread_json.contains("NATIVE CLAUDE BODY")
+
+        // Share native-only to codex -> symlink at <home>/.codex/skills/native-only + skill_applied row
+        let nshare = domain_library_dispatch(
+            db, mut rt, "skills", "setAgents",
+            "{\"id\":${std.json.encode<str>(nat_only_id)},\"agents\":[\"runtime:claude\",\"runtime:codex\"]}",
+            caller, 40_005i64,
+        )
+        assert nshare is .Some(.Ok { .. })
+        let synced_codex = std.path.join(fake_home, ".codex/skills/native-only")
+        assert (std.sys.Fs.lstat(synced_codex)?).kind is .Symlink
+
+        // Unshare from codex -> removes synced symlink ONLY, preserving original claude native folder!
+        let nunshare = domain_library_dispatch(
+            db, mut rt, "skills", "setAgents",
+            "{\"id\":${std.json.encode<str>(nat_only_id)},\"agents\":[\"runtime:claude\"]}",
+            caller, 40_006i64,
+        )
+        assert nunshare is .Some(.Ok { .. })
+        assert !std.sys.Fs.exists(synced_codex)?
+        assert std.sys.Fs.exists(std.path.join(nat_claude, "SKILL.md"))?
+    }
+}
+
+// ============================================================================
+// TEST 5 (M-108): Live `mcp.market` & `skills.market` HTTP Fetch,
+// 10-Minute TTL Cache, and Bundled Offline Fallback
+// ============================================================================
+
+test "W3C-10 M-108: live mcp.market & skills.market HTTP fetch, 10m TTL cache, and offline fallback" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c10-market")?
+        defer tmp.close_quiet()
+        let (db, data_dir) = w3c10_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 100_000i64)
+
+        let mock_js = r#"
+import http from 'node:http';
+let mcpCount = 0;
+let skillsTopCount = 0;
+let skillsSearchCount = 0;
+const server = http.createServer((req, res) => {
+  if (req.url === '/counts') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ mcpCount, skillsTopCount, skillsSearchCount }));
+    return;
+  }
+  if (req.url && req.url.startsWith('/mcp-registry')) {
+    mcpCount += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      servers: [
+        {
+          server: {
+            name: 'acme/widget-npm',
+            title: 'Widget NPM',
+            description: 'Live NPM widget server',
+            packages: [{ registryType: 'npm', identifier: '@acme/widget-mcp', version: '1.0.0', transport: { type: 'stdio' } }],
+          },
+        },
+        {
+          server: {
+            name: 'acme/widget-http',
+            title: 'Widget HTTP',
+            description: 'Live HTTP widget server',
+            remotes: [{ type: 'streamable-http', url: 'https://widget.example.test/mcp' }],
+          },
+        },
+      ],
+    }));
+    return;
+  }
+  if (req.url === '/skills-market/' || req.url === '/skills-market') {
+    skillsTopCount += 1;
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><script>self.__next_f.push([1,"\\"initialSkills\\":[{\\"source\\":\\"acme/skills\\",\\"skillId\\":\\"super-debug\\",\\"name\\":\\"super-debug\\",\\"installs\\":9999}]"])</script></html>');
+    return;
+  }
+  if (req.url && req.url.startsWith('/skills-market/api/search')) {
+    skillsSearchCount += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      skills: [
+        { id: 'acme/skills/super-debug', skillId: 'super-debug', name: 'super-debug', installs: 9999, source: 'acme/skills' },
+      ],
+    }));
+    return;
+  }
+  res.writeHead(404);
+  res.end('not found');
+});
+server.listen(0, '127.0.0.1', () => {
+  process.stdout.write(`READY ${server.address().port}\n`);
+});
+"#
+        let (mock_ch, port) = w3c10_spawn_node_mock(tmp.path(), "mock-market.mjs", mock_js)?
+        defer { mock_ch.abort() }
+        let origin = "http://127.0.0.1:$port"
+
+        let _ = host_db_set_setting(db, "library.mcp.marketUrl", "$origin/mcp-registry", 100_000i64)?
+        let _ = host_db_set_setting(db, "library.skills.marketUrl", "$origin/skills-market", 100_000i64)?
+
+        // 1. Live mcp.market fetch + 10m TTL cache hit + expiry re-fetch
+        let m1 = domain_library_dispatch(db, mut rt, "mcp", "market", "{\"query\":\"widget\"}", caller, 100_000i64)
+        let .Some(.Ok { result_json: m1_json, .. }) = m1 else { assert false; return }
+        assert m1_json.contains("Widget NPM")
+        assert m1_json.contains("Widget HTTP")
+        assert m1_json.contains("@acme/widget-mcp")
+        assert m1_json.contains("https://widget.example.test/mcp")
+
+        let m2 = domain_library_dispatch(db, mut rt, "mcp", "market", "{\"query\":\"widget\"}", caller, 160_000i64)
+        assert m2 is .Some(.Ok { .. })
+        let c_mid = match lib_http_request("GET", "$origin/counts", [], .None, 2000u64) {
+            .Ok(r) => r.body,
+            .Err(_) => "",
+        }
+        assert c_mid.contains("\"mcpCount\":1")
+
+        // Past 10 minutes -> re-fetches!
+        let m3 = domain_library_dispatch(db, mut rt, "mcp", "market", "{\"query\":\"widget\"}", caller, 705_000i64)
+        assert m3 is .Some(.Ok { .. })
+        let c_after = match lib_http_request("GET", "$origin/counts", [], .None, 2000u64) {
+            .Ok(r) => r.body,
+            .Err(_) => "",
+        }
+        assert c_after.contains("\"mcpCount\":2")
+
+        // 2. Live skills.market HTML top fetch + /api/search fetch + 10m TTL cache
+        let s1 = domain_library_dispatch(db, mut rt, "skills", "market", "{\"query\":\"\"}", caller, 100_000i64)
+        let .Some(.Ok { result_json: s1_json, .. }) = s1 else { assert false; return }
+        assert s1_json.contains("\"name\":\"super-debug\"")
+        assert s1_json.contains("\"installs\":9999")
+
+        let s2 = domain_library_dispatch(db, mut rt, "skills", "market", "{\"query\":\"debug\"}", caller, 100_000i64)
+        let .Some(.Ok { result_json: s2_json, .. }) = s2 else { assert false; return }
+        assert s2_json.contains("\"name\":\"super-debug\"")
+        let s3 = domain_library_dispatch(db, mut rt, "skills", "market", "{\"query\":\"debug\"}", caller, 160_000i64)
+        assert s3 is .Some(.Ok { .. })
+        let c_sk1 = match lib_http_request("GET", "$origin/counts", [], .None, 2000u64) {
+            .Ok(r) => r.body,
+            .Err(_) => "",
+        }
+        assert c_sk1.contains("\"skillsTopCount\":1")
+        assert c_sk1.contains("\"skillsSearchCount\":1")
+
+        let s4 = domain_library_dispatch(db, mut rt, "skills", "market", "{\"query\":\"debug\"}", caller, 705_000i64)
+        assert s4 is .Some(.Ok { .. })
+        let c_sk2 = match lib_http_request("GET", "$origin/counts", [], .None, 2000u64) {
+            .Ok(r) => r.body,
+            .Err(_) => "",
+        }
+        assert c_sk2.contains("\"skillsSearchCount\":2")
+
+        // Verify ZERO structured market cache blobs were written into SQLite `setting`,
+        // and that atomic file caches exist under `<dataDir>/cache/market/`!
+        let mkt_setting_cnt = host_sql_query_opt_text_1(
+            db,
+            "SELECT CAST(COUNT(*) AS TEXT) FROM setting WHERE key LIKE ?1;",
+            "library.market.%",
+        )? ?? "99"
+        assert mkt_setting_cnt == "0"
+        assert std.sys.Fs.exists(std.path.join(data_dir, "cache/market"))?
+
+        // 3. Offline / unreachable endpoint gracefully falls back to bundled catalog with error field!
+        let _ = host_db_set_setting(db, "library.mcp.marketUrl", "http://127.0.0.1:1/unreachable-mcp", 800_000i64)?
+        let _ = host_db_set_setting(db, "library.skills.marketUrl", "http://127.0.0.1:1/unreachable-skills", 800_000i64)?
+        let mf = domain_library_dispatch(db, mut rt, "mcp", "market", "{\"query\":\"github\"}", caller, 800_000i64)
+        let .Some(.Ok { result_json: mf_json, .. }) = mf else { assert false; return }
+        assert mf_json.contains("GitHub")
+        assert mf_json.contains("\"error\":")
+        assert !mf_json.contains("\"error\":null")
+
+        let sf = domain_library_dispatch(db, mut rt, "skills", "market", "{\"query\":\"\"}", caller, 800_000i64)
+        let .Some(.Ok { result_json: sf_json, .. }) = sf else { assert false; return }
+        assert sf_json.contains("frontend-design")
+        assert sf_json.contains("\"error\":")
+        assert !sf_json.contains("\"error\":null")
+    }
+}

@@ -12,11 +12,16 @@
  * host/daemon process and never cross in arguments, environment variables, or
  * headers.
  */
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "./serve-tools";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import {
+  createConnection,
+  createServer,
+  type Server,
+  type Socket,
+} from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -37,6 +42,7 @@ export interface LocalHttpToolServer {
 }
 
 export interface LocalBridgedToolServer {
+  readonly endpoint: string;
   readonly server: LocalStdioMcpServer;
   close(this: void): Promise<void>;
 }
@@ -287,6 +293,7 @@ async function bridgeHttpServerConfig(
 
   const launch = shimLaunchOf(listener.endpoint, options);
   return {
+    endpoint: listener.endpoint,
     server: {
       name,
       command: launch.command,
@@ -477,6 +484,7 @@ async function bridgeStdioServerConfig(
 
   const launch = shimLaunchOf(listener.endpoint, options);
   return {
+    endpoint: listener.endpoint,
     server: {
       name,
       command: launch.command,
@@ -505,6 +513,106 @@ export async function bridgeLocalTools(
     },
   );
   return bridged;
+}
+
+/**
+ * The CLI keeps the same stdio shim for its lifetime. When the Host changes,
+ * redirect future lines and fail any unanswered calls without replaying them.
+ */
+export async function relayLocalTools(endpoint: string): Promise<{
+  args: string[];
+  rebind: (next: string) => void;
+  close: () => Promise<void>;
+}> {
+  const connections = new Set<() => void>();
+  const listener = await listenPrivateSocket((shim) => {
+    let host: Socket | null = null;
+    const pending = new Set<number | string>();
+    const finish = (): void => {
+      if (shim.readableEnded && pending.size === 0) {
+        shim.end();
+      }
+    };
+    const disconnect = (): void => {
+      host?.destroy();
+      host = null;
+      if (!shim.destroyed && !shim.writableEnded && pending.size > 0) {
+        for (const line of jsonRpcErrorLines(
+          [...pending],
+          BRIDGE_JSONRPC_ERROR_CODE,
+          "Task host disconnected",
+        )) {
+          shim.write(`${line}\n`);
+        }
+      }
+      pending.clear();
+      finish();
+    };
+    connections.add(disconnect);
+    const connect = (): Socket => {
+      const socket = createConnection(endpoint);
+      const output = createBoundedLineReader({
+        maxLineBytes: MAX_STDIO_LINE_BYTES,
+        onLine: (line) => {
+          if (host !== socket) {
+            return;
+          }
+          for (const id of jsonRpcIdsOf(line)) {
+            pending.delete(id);
+          }
+          shim.write(`${line}\n`);
+          finish();
+        },
+        onOverflow: () => {
+          socket.destroy();
+        },
+      });
+      socket.on("data", (chunk: Buffer) => {
+        output.push(chunk);
+      });
+      socket.on("error", () => {});
+      socket.on("close", () => {
+        if (host === socket) {
+          disconnect();
+        }
+      });
+      return socket;
+    };
+    const input = createBoundedLineReader({
+      maxLineBytes: MAX_STDIO_LINE_BYTES,
+      onLine: (line) => {
+        host ??= connect();
+        for (const id of jsonRpcIdsOf(line)) {
+          pending.add(id);
+        }
+        host.write(`${line}\n`);
+      },
+      onOverflow: () => {
+        shim.destroy();
+      },
+    });
+    shim.on("data", (chunk: Buffer) => {
+      input.push(chunk);
+    });
+    shim.on("error", () => {});
+    shim.on("end", finish);
+    shim.on("close", () => {
+      connections.delete(disconnect);
+      disconnect();
+    });
+  }, {});
+  return {
+    args: shimLaunchOf(listener.endpoint, {}).args,
+    rebind: (next) => {
+      if (endpoint !== next) {
+        endpoint = next;
+        for (const disconnect of connections) {
+          disconnect();
+        }
+      }
+    },
+    close: listener.close,
+  };
 }
 
 type LocalServers =

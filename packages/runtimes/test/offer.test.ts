@@ -3,9 +3,11 @@
  * ids), and a sentence for everything that is not on the list.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
-import { RUNTIME_UNNAMED, offered } from "../src/offer";
+import { ExternalRuntimeSessionError } from "../src/builtin-runtimes";
+import { RUNTIME_UNNAMED, offered, type Registry } from "../src/offer";
+
+type Runtime = ReturnType<Registry["list"]>[number];
 
 /** A runtime of a test's: a brand a page knows, and a probe that says whether it is installed. */
 function runtime(
@@ -59,7 +61,7 @@ function listedRuntime(
 }
 
 describe("what a process offers", () => {
-  it("offers oar's runtimes, Cursor CLI and Mistral Vibe, in the order a page draws them", () => {
+  it("offers built-in runtimes, Cursor CLI and Mistral Vibe, in the order a page draws them", () => {
     const host = offered();
     expect([...host.seats.keys()]).toEqual([
       "claude",
@@ -82,7 +84,7 @@ describe("what a process offers", () => {
     ]);
     expect(host.seats.get("cursor")?.label).toBe("Cursor CLI");
     expect(host.seats.get("vibe")?.label).toBe("Mistral Vibe");
-    // oar's community runtime: vibe-acp only, so a session cannot mid-turn steer.
+    // Mistral Vibe runs via vibe-acp only, so a session cannot mid-turn steer.
     expect(
       host.seats.get("vibe")?.runtime.sessionCapabilities?.({
         kind: "available",
@@ -128,7 +130,7 @@ describe("what a process offers", () => {
     expect(remote.registry.get("pi")).toBeUndefined();
   });
 
-  // oar lists runtimes no page can draw; they are not offered, and are not silently gone either.
+  // Runtimes no page can draw are not offered, and are not silently gone either.
   it("withholds the runtimes no client can draw, and says so", () => {
     const host = offered({ extra: [runtime("unknown")] });
     expect(host.seats.has("unknown")).toBe(false);
@@ -302,5 +304,31 @@ describe("what a process offers", () => {
     await all;
     expect(rowsDone).toBe(true);
     expect(slowDone).toBe(true);
+  });
+
+  it("fails closed with ExternalRuntimeSessionError when legacy JS session() is called on external built-in runtimes", async () => {
+    const host = offered();
+    for (const id of ["claude", "vibe", "pi"] as const) {
+      const rt = expectPresent(host.registry.get(id));
+      let caught: unknown = undefined;
+      try {
+        await rt.session(
+          id === "pi"
+            ? { kind: "available", via: "bundled" }
+            : { kind: "available", via: "executable", command: id },
+          { cwd: "/tmp" },
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ExternalRuntimeSessionError);
+      expect(caught).toMatchObject({
+        code: "external_runtime_required",
+        runtimeId: id,
+      });
+      if (caught instanceof Error) {
+        expect(caught.message).toMatch(/Blood ACP|external adapter/u);
+      }
+    }
   });
 });

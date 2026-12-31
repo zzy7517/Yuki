@@ -1,0 +1,556 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-05 Blood Native Integration Tests
+// Tasks & Schedules Multi-Dependency DAG, Review/Retry/Cancel/Settle,
+// UUID Primary Machine Reuse, PM 179 Pre-Start Re-Check, ADR-0013 Remote Verify,
+// and Restart Recovery (PM 131 Cleanup Lock + PM 208 Remote Preservation).
+//
+// Isolated `std.r#test.TempDir` ONLY — NEVER touches `~/.yuki`.
+// ============================================================================
+
+test "W13-05 tasks DAG: multi-dep wait, requireDone gate, auto-wake, cancelled-upstream block & unblock" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-05-dag")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('prim-uuid-dag', 'primary', 'MacBook', 'online', 100);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-dag', 'Builder', 'codex', 'gpt-5', 'prim-uuid-dag', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('proj-dag', 'prim-uuid-dag', 'DagProj', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('dir-dag', 'prim-uuid-dag', '/tmp/dag-proj', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-dag', 'dir-dag', 0);",
+        )?
+
+        // Create tasks A, B, C, E, D in a single atomic batch with UUID primary machine + `"primary"` alias.
+        let r_ab = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"proj-dag\",\"machineId\":\"primary\",\"tasks\":[{\"title\":\"Upstream A\",\"assignee\":\"ag-dag\"},{\"title\":\"Upstream B\",\"assignee\":\"ag-dag\"},{\"title\":\"Upstream E\",\"assignee\":\"ag-dag\"}]}",
+            caller, 1000i64,
+        )
+        assert r_ab is .Some(.Ok { .. })
+        let id_a = db.query_text("SELECT id FROM task WHERE title = 'Upstream A';")?
+        let id_b = db.query_text("SELECT id FROM task WHERE title = 'Upstream B';")?
+        let id_e = db.query_text("SELECT id FROM task WHERE title = 'Upstream E';")?
+        // Canonical UUID primary machine must be stored (never rejected as machine_mismatch).
+        assert db.query_text("SELECT machine_id FROM task WHERE id = '$id_a';")? == "prim-uuid-dag"
+
+        // Create downstream C depending on BOTH A (requireDone=true) and B (requireDone=false),
+        // with Bug Review enabled, and downstream D depending on E.
+        let c_args = "{\"projectId\":\"proj-dag\",\"tasks\":[{\"title\":\"Downstream C\",\"assignee\":\"ag-dag\",\"dependsOn\":[{\"task\":\"$id_a\",\"requireDone\":true},{\"task\":\"$id_b\",\"requireDone\":false}],\"bugReview\":{\"enabled\":true,\"maxRounds\":2}},{\"title\":\"Downstream D\",\"assignee\":\"ag-dag\",\"dependsOn\":[{\"task\":\"$id_e\",\"requireDone\":false}]}]}"
+        let r_cd = domain_tasks_dispatch(db, mut rt, "tasks", "create", c_args, caller, 1100i64)
+        assert r_cd is .Some(.Ok { .. })
+        let id_c = db.query_text("SELECT id FROM task WHERE title = 'Downstream C';")?
+        let id_d = db.query_text("SELECT id FROM task WHERE title = 'Downstream D';")?
+
+        // Enqueue C with clientMutationId -> must stay queued with queue_reason = 'waiting_deps'.
+        let rr_c = domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"$id_c\",\"clientMutationId\":\"mut-c-1\"}",
+            caller, 1200i64,
+        )
+        let .Some(.Ok { result_json: rr_c_json, .. }) = rr_c else { assert false; return }
+        assert rr_c_json.contains("\"queueReason\":\"waiting_deps\"")
+        assert rr_c_json.contains("\"bugReview\":")
+        assert db.query_text("SELECT queue_reason FROM task_run WHERE task_id = '$id_c' AND status = 'queued';")? == "waiting_deps"
+
+        // Idempotent replay with same clientMutationId returns identical response & 0 extra runs.
+        let rr_c_replay = domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"$id_c\",\"clientMutationId\":\"mut-c-1\"}",
+            caller, 1210i64,
+        )
+        let .Some(.Ok { result_json: rr_c_json2, .. }) = rr_c_replay else { assert false; return }
+        assert rr_c_json2 == rr_c_json
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = '$id_c';")? == 1i64
+
+        // Same clientMutationId with different payload -> mutation_id_conflict.
+        let rr_c_conflict = domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"$id_d\",\"clientMutationId\":\"mut-c-1\"}",
+            caller, 1220i64,
+        )
+        assert match rr_c_conflict {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "mutation_id_conflict",
+            _ => false,
+        }
+
+        // Move A -> in_review: requireDone=true means C STILL waits!
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$id_a\",\"status\":\"in_review\"}",
+            caller, 1300i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_text("SELECT queue_reason FROM task_run WHERE task_id = '$id_c' AND status = 'queued';")? == "waiting_deps"
+
+        // Move A -> done while B is still todo: C STILL waits on B!
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$id_a\",\"status\":\"done\"}",
+            caller, 1400i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_text("SELECT queue_reason FROM task_run WHERE task_id = '$id_c' AND status = 'queued';")? == "waiting_deps"
+
+        // Move B -> in_review (requireDone=false): ALL upstream deps resolved -> C's queue_reason clears to NULL (auto-woken)!
+        let r_b_rev = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$id_b\",\"status\":\"in_review\"}",
+            caller, 1500i64,
+        )
+        let .Some(.Ok { events: b_evs, .. }) = r_b_rev else { assert false; return }
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = '$id_c' AND status = 'queued' AND queue_reason IS NULL;")? == 1i64
+        // Event for downstream C was emitted when unblocked!
+        let saw_c_ev = for i in 0..b_evs.len() {
+            if b_evs[i].target == "tasks.$id_c" { break true }
+        } else { false }
+        assert saw_c_ev
+
+        // Now test cancelled upstream on D <- E:
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"$id_d\",\"clientMutationId\":\"mut-d-1\"}",
+            caller, 1600i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_text("SELECT queue_reason FROM task_run WHERE task_id = '$id_d' AND status = 'queued';")? == "waiting_deps"
+
+        // Cancel E -> D's queued run is interrupted immediately and D moves to blocked!
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$id_e\",\"status\":\"cancelled\"}",
+            caller, 1700i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task WHERE id = '$id_d';")? == "blocked"
+        assert db.query_text("SELECT status FROM task_run WHERE task_id = '$id_d' ORDER BY created_at DESC LIMIT 1;")? == "interrupted"
+
+        // Rerun D while E is cancelled -> refused with dependency_cancelled!
+        let rr_d_broken = domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"$id_d\",\"clientMutationId\":\"mut-d-2\"}",
+            caller, 1750i64,
+        )
+        assert match rr_d_broken {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "dependency_cancelled",
+            _ => false,
+        }
+
+        // Remove cancelled dependency E -> D automatically unblocks back to todo!
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "removeDependency",
+            "{\"taskId\":\"$id_d\",\"dependsOn\":\"$id_e\"}",
+            caller, 1800i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task WHERE id = '$id_d';")? == "todo"
+    }
+}
+
+test "W13-05 bug review gate, snapshot guard, skip release, and escalated subtask settlement" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        // Pure state machine verification across full review lifecycle.
+        let s0 = TaskBugReviewState {
+            phase: .Idle, round: 0, max_rounds: 2, has_submission: true, snapshot_locked: false,
+        }
+        let t1 = task_bug_review_transition(s0, .Submit)
+        assert t1.allowed && t1.next_phase == .Reviewing && t1.next_round == 1
+
+        // Snapshot lock blocks Submit until verified.
+        let s_locked = TaskBugReviewState {
+            phase: .Idle, round: 0, max_rounds: 2, has_submission: true, snapshot_locked: true,
+        }
+        assert !task_bug_review_transition(s_locked, .Submit).allowed
+
+        // Round 1 NeedsFix -> WaitingFix; Round 2 NeedsFix -> Escalated (parent in_review).
+        let t2 = task_bug_review_transition(
+            TaskBugReviewState { phase: .Reviewing, round: 1, max_rounds: 2, has_submission: true, snapshot_locked: false },
+            .VerdictNeedsFix,
+        )
+        assert t2.allowed && t2.next_phase == .WaitingFix && t2.parent_next_status == .Some("in_progress")
+        let t3 = task_bug_review_transition(
+            TaskBugReviewState { phase: .Reviewing, round: 2, max_rounds: 2, has_submission: true, snapshot_locked: false },
+            .VerdictNeedsFix,
+        )
+        assert t3.allowed && t3.next_phase == .Escalated && t3.parent_next_status == .Some("in_review")
+
+        // DB-backed review lifecycle: snapshot lock blocks rerun, skipBugReview releases parent to in_review,
+        // and parent done settles escalated review subtask.
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-05-br")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-br', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a-br', 'Reviewer', 'codex', 'm-br', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-br', 'm-br', 'BrProj', 'project', 100, 100);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, runs_with_children, created_at, updated_at)
+               VALUES ('t-parent', 'Feature', 'impl', 'in_progress', 'a-br', 'p-br', 'm-br', 'local', 1, 100, 100),
+                      ('t-rev', 'Bug Review', 'review', 'in_progress', 'a-br', 'p-br', 'm-br', 'local', 0, 100, 100),
+                      ('t-down', 'Downstream After Review', 'dep', 'todo', 'a-br', 'p-br', 'm-br', 'local', 0, 100, 100);
+             UPDATE task SET parent_id = 't-parent' WHERE id = 't-rev';
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+               VALUES ('t-down', 't-parent', 0, 100);
+             INSERT INTO task_run (id, task_id, machine_id, status, queue_reason, waits_for_deps, role, created_at)
+               VALUES ('r-down-1', 't-down', 'm-br', 'queued', 'waiting_deps', 1, 'executor', 100);
+             INSERT INTO task_bug_review (task_id, review_task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, snapshot_json, updated_at)
+               VALUES ('t-parent', 't-rev', '{\"enabled\":true,\"maxRounds\":2}', 'a-br', 'reviewing', 1, 2, 'Ready for review', '{\"head\":\"abc\"}', 100);",
+        )?
+
+        // Detail projections include `bugReview` on parent and `bugReviewTarget` on review subtask.
+        let p_det = domain_tasks_encode_detail(db, "t-parent")? ?? ""
+        assert p_det.contains("\"bugReview\":") && p_det.contains("\"reviewTaskId\":\"t-rev\"")
+        let r_det = domain_tasks_encode_detail(db, "t-rev")? ?? ""
+        assert r_det.contains("\"bugReviewTarget\":") && r_det.contains("\"taskId\":\"t-parent\"")
+
+        // While snapshot_json IS NOT NULL in active reviewing phase, tasks.rerun MUST fail closed with review_guarded!
+        let r_guard = domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"t-parent\"}",
+            caller, 2100i64,
+        )
+        assert match r_guard {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "review_guarded",
+            _ => false,
+        }
+
+        // Calling tasks.skipBugReview DIRECTLY while snapshot_json IS NOT NULL:
+        // 1. Clears snapshot_json = NULL & cancels review subtask,
+        // 2. Releases parent from in_progress -> in_review,
+        // 3. Auto-wakes downstream t-down (clearing queue_reason to NULL),
+        // 4. Emits task:updated events for t-parent, t-rev, AND t-down,
+        // 5. Allows subsequent tasks.rerun on t-parent without permanent review_guarded brick!
+        let skip_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "skipBugReview",
+            "{\"taskId\":\"t-parent\"}",
+            caller, 2200i64,
+        )
+        let .Some(.Ok { events: skip_evs, .. }) = skip_res else { assert false; return }
+        assert db.query_text("SELECT phase FROM task_bug_review WHERE task_id = 't-parent';")? == "cancelled"
+        assert db.query_i64("SELECT COUNT(*) FROM task_bug_review WHERE task_id = 't-parent' AND snapshot_json IS NULL;")? == 1i64
+        assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "cancelled"
+        assert db.query_text("SELECT status FROM task WHERE id = 't-parent';")? == "in_review"
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE id = 'r-down-1' AND queue_reason IS NULL;")? == 1i64
+
+        let saw_parent = false
+        let saw_rev = false
+        let saw_down = false
+        for i in 0..skip_evs.len() {
+            if skip_evs[i].name == "task:updated" {
+                if skip_evs[i].target == "tasks.t-parent" { saw_parent = true }
+                if skip_evs[i].target == "tasks.t-rev" { saw_rev = true }
+                if skip_evs[i].target == "tasks.t-down" { saw_down = true }
+            }
+        }
+        assert saw_parent && saw_rev && saw_down
+
+        // Subsequent tasks.rerun on t-parent MUST succeed (snapshot_json cleared & terminal phase not guarded)!
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"t-parent\",\"clientMutationId\":\"post-skip-rerun-1\"}",
+            caller, 2250i64,
+        ) is .Some(.Ok { .. })
+
+        // Escalated review subtask settles to done when parent is accepted (status = 'done').
+        db.exec(
+            "UPDATE task_run SET status = 'completed' WHERE task_id = 't-parent';
+             UPDATE task SET status = 'in_review' WHERE id IN ('t-parent', 't-rev');
+             UPDATE task_bug_review SET phase = 'escalated', round = 2, snapshot_json = '{\"head\":\"stale\"}' WHERE task_id = 't-parent';",
+        )?
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"t-parent\",\"status\":\"done\"}",
+            caller, 2300i64,
+        ) is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "done"
+        assert db.query_text("SELECT phase FROM task_bug_review WHERE task_id = 't-parent';")? == "escalated"
+        assert db.query_i64("SELECT COUNT(*) FROM task_bug_review WHERE task_id = 't-parent' AND snapshot_json IS NULL;")? == 1i64
+    }
+}
+
+test "W13-05 schedules: UUID primary reuse, PM 179 pre-start recheck & purge, and ADR-0013 remote verify" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-05-sched")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 3000i64)
+
+        // Seed UUID primary machine (`kind = 'primary'`), remote offline, remote pending,
+        // and remote online (unverified guard + fingerprint mismatch check) machines.
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, created_at)
+               VALUES ('prim-uuid-555', 'primary', 'MacPrimary', 'online', 'fp-prim', 100),
+                      ('rem-off', 'ssh', 'DevboxOff', 'offline', 'fp-off', 100),
+                      ('rem-pend', 'ssh', 'DevboxPending', 'pending', 'fp-actual', 100),
+                      ('rem-on', 'ssh', 'DevboxOnline', 'online', 'fp-on', 100);
+             INSERT INTO ssh_host (id, machine_id, host, source, created_at, updated_at, last_test_ok)
+               VALUES ('sh-on', 'rem-on', 'devbox.example', 'manual', 100, 100, 1);
+             INSERT INTO agent (id, name, runtime, model, thinking_level, machine_id, created_at, updated_at)
+               VALUES ('ag-prim', 'TaskExec', 'codex', 'gpt-5', 'high', 'prim-uuid-555', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-prim', 'prim-uuid-555', 'LocalProj', 'project', 100, 100),
+                      ('p-rem', 'rem-on', 'RemoteProj', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d-prim', 'prim-uuid-555', '/tmp/local-p', 0, 100, 100),
+                      ('d-rem-off', 'rem-off', '/srv/off', 0, 100, 100),
+                      ('d-rem-pend', 'rem-pend', '/srv/pend', 0, 100, 100),
+                      ('d-rem-on', 'rem-on', '/srv/on', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position)
+               VALUES ('p-prim', 'd-prim', 0), ('p-rem', 'd-rem-on', 0);
+             INSERT INTO task (id, title, description, status, assignee_agent, model_override, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-seed', 'Existing Task', 'work', 'in_progress', 'ag-prim', 'gpt-5-turbo', 'p-prim', 'prim-uuid-555', 'local', 100, 200);",
+        )?
+
+        // 1. schedules.create omitting agentId/runtimeId reuses project's task executor + UUID primary machine!
+        let r_create = domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Auto Reuse\",\"prompt\":\"check\",\"projectId\":\"p-prim\",\"cron\":\"*/15 * * * *\"}",
+            caller, 3000i64,
+        )
+        let .Some(.Ok { result_json: sc_json, .. }) = r_create else { assert false; return }
+        assert sc_json.contains("\"machineId\":\"prim-uuid-555\"")
+        assert sc_json.contains("\"agentId\":\"ag-prim\"")
+        assert sc_json.contains("\"runtimeId\":\"codex\"")
+        assert sc_json.contains("\"model\":\"gpt-5-turbo\"")
+        let sid = db.query_text("SELECT id FROM schedule WHERE name = 'Auto Reuse';")?
+
+        // 2. Manual schedules.runNow on UUID primary machine succeeds and queues pending_schedules.
+        assert domain_schedules_dispatch(
+            db, mut rt, "schedules", "runNow",
+            "{\"id\":\"$sid\"}",
+            caller, 3100i64,
+        ) is .Some(.Ok { .. })
+        assert rt.pending_schedules.len() == 1u64
+
+        // 3. PM 179: Pausing an active schedule before dispatch revokes unstarted schedule_run & purges pending_schedules!
+        assert domain_schedules_dispatch(
+            db, mut rt, "schedules", "pause",
+            "{\"id\":\"$sid\"}",
+            caller, 3150i64,
+        ) is .Some(.Ok { .. })
+        assert rt.pending_schedules.len() == 0u64
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE schedule_id = '$sid';")? == 0i64
+
+        // 3b. Calling schedules.pause on an ALREADY-paused schedule with a pending manual runNow
+        //     MUST NOT purge rt.pending_schedules (which would strand an orphaned 'running' DB row)!
+        assert domain_schedules_dispatch(
+            db, mut rt, "schedules", "runNow",
+            "{\"id\":\"$sid\"}",
+            caller, 3160i64,
+        ) is .Some(.Ok { .. })
+        assert rt.pending_schedules.len() == 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE schedule_id = '$sid' AND status = 'running';")? == 1i64
+        assert domain_schedules_dispatch(
+            db, mut rt, "schedules", "pause",
+            "{\"id\":\"$sid\"}",
+            caller, 3170i64,
+        ) is .Some(.Ok { .. })
+        assert rt.pending_schedules.len() == 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE schedule_id = '$sid' AND status = 'running';")? == 1i64
+
+        // 4. PM 179 pure pre-start re-check: paused auto trigger aborts, deleted aborts,
+        //    retargeted aborts, remote Unknown aborts, remote Running aborts, remote NotAccepted proceeds!
+        let claim = SchedPreStartClaim {
+            schedule_id: sid.clone(),
+            trigger: .Schedule,
+            project_id: "p-prim",
+            directory_id: "d-prim",
+            machine_id: "prim-uuid-555",
+            agent_id: .Some("ag-prim"),
+        }
+        assert sched_prestart_recheck(claim, .None, "prim-uuid-555", .None) is .Abort { code: "unknown_schedule", .. }
+        assert sched_prestart_recheck(
+            claim,
+            .Some(SchedPreStartSnapshot {
+                status: .Paused, project_id: "p-prim", directory_id: "d-prim",
+                machine_id: "prim-uuid-555", agent_id: .Some("ag-prim"),
+                project_active: true, agent_active: true, has_other_running_run: false,
+            }),
+            "prim-uuid-555",
+            .None,
+        ) is .Abort { code: "schedule_paused", .. }
+        assert sched_prestart_recheck(
+            claim,
+            .Some(SchedPreStartSnapshot {
+                status: .Active, project_id: "p-prim", directory_id: "d-other",
+                machine_id: "prim-uuid-555", agent_id: .Some("ag-prim"),
+                project_active: true, agent_active: true, has_other_running_run: false,
+            }),
+            "prim-uuid-555",
+            .None,
+        ) is .Abort { code: "version_conflict", .. }
+
+        let rem_claim = SchedPreStartClaim {
+            schedule_id: "s-rem-1",
+            trigger: .Schedule,
+            project_id: "p-rem",
+            directory_id: "d-rem-on",
+            machine_id: "rem-on",
+            agent_id: .None,
+        }
+        let rem_live = SchedPreStartSnapshot {
+            status: .Active, project_id: "p-rem", directory_id: "d-rem-on",
+            machine_id: "rem-on", agent_id: .None,
+            project_active: true, agent_active: true, has_other_running_run: false,
+        }
+        assert sched_prestart_recheck(
+            rem_claim, .Some(rem_live.clone()), "prim-uuid-555",
+            .Some(DispatchQueryResult.Unknown { reason: "timeout" }),
+        ) is .Abort { code: "machine_offline", .. }
+        assert sched_prestart_recheck(
+            rem_claim, .Some(rem_live.clone()), "prim-uuid-555",
+            .Some(DispatchQueryResult.Running {
+                identity: SessionIdentity { session_id: "s1", native_id: "n1", runtime: "codex", conn_gen: 1u64, instance_id: 1u64 },
+                replay_from_seq: 0i64, last_seq: 2i64,
+            }),
+        ) is .Abort { code: "busy", .. }
+        assert sched_prestart_recheck(
+            rem_claim, .Some(rem_live), "prim-uuid-555",
+            .Some(DispatchQueryResult.NotAccepted { sealed_token: "seal-tok-1" }),
+        ) is .Proceed
+
+        // 5. ADR-0013 remote schedule mutations fail closed for offline, pending, fingerprint mismatch,
+        //    AND online-but-Unknown!
+        let mm_target = execution_resolve_target(db, "rem-on", .Some("fp-expected-other"), 1i64)?
+        let empty_plans: Vec<SchedPlan> = []
+        let empty_rems: Vec<SchedRemoteMachine> = []
+        let empty_gens: Vec<SchedConnExpectation> = []
+        let v_mm = sched_verify_remote_mutation(
+            .PauseSchedule,
+            mm_target,
+            "prim-uuid-555",
+            empty_plans.slice(0, 0),
+            empty_rems.slice(0, 0),
+            empty_gens.slice(0, 0),
+            DispatchQueryResult.NotAccepted { sealed_token: "seal-1" },
+        )
+        assert match v_mm {
+            .Refused { code, queued_for_later, .. } => code == "machine_identity_mismatch" && !queued_for_later,
+            _ => false,
+        }
+
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, isolation, archive_on_finish, status, next_run_at, created_by_kind, created_at, updated_at)
+               VALUES ('s-off', 'Off', 'p', 'p-rem', 'd-rem-off', 'rem-off', '0 * * * *', 'UTC', 'local', 1, 'active', 9999999999, 'user', 100, 100),
+                      ('s-pend', 'Pend', 'p', 'p-rem', 'd-rem-pend', 'rem-pend', '0 * * * *', 'UTC', 'local', 1, 'active', 9999999999, 'user', 100, 100),
+                      ('s-on', 'OnUnk', 'p', 'p-rem', 'd-rem-on', 'rem-on', '0 * * * *', 'UTC', 'local', 1, 'active', 9999999999, 'user', 100, 100);",
+        )?
+        assert match domain_schedules_dispatch(db, mut rt, "schedules", "pause", "{\"id\":\"s-off\"}", caller, 3200i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "machine_offline",
+            _ => false,
+        }
+        assert match domain_schedules_dispatch(db, mut rt, "schedules", "pause", "{\"id\":\"s-pend\"}", caller, 3200i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "machine_offline",
+            _ => false,
+        }
+        assert match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"s-on\"}", caller, 3200i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "machine_offline",
+            _ => false,
+        }
+        assert match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"s-on\"}", caller, 3200i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "machine_offline",
+            _ => false,
+        }
+        // All 3 remote schedules remain untouched and 0 remote schedule_run rows created.
+        assert db.query_i64("SELECT COUNT(*) FROM schedule WHERE id IN ('s-off','s-pend','s-on') AND status = 'active';")? == 3i64
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE schedule_id IN ('s-off','s-pend','s-on');")? == 0i64
+    }
+}
+
+test "W13-05 restart recovery: zero concurrent cleanup lock & PM 208 remote task preservation" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-05-rec")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 4000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('prim-uuid-rec', 'primary', 'LocalMac', 'online', 100),
+                      ('ssh-dev-1', 'ssh', 'Devbox', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('ag-rec', 'Exec', 'codex', 'prim-uuid-rec', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-rec', 'prim-uuid-rec', 'RecProj', 'project', 100, 100);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-lock', 'Locked Task', 'd', 'todo', 'ag-rec', 'p-rec', 'prim-uuid-rec', 'local', 100, 100),
+                      ('t-local-run', 'Local Running', 'd', 'in_progress', 'ag-rec', 'p-rec', 'prim-uuid-rec', 'local', 100, 100),
+                      ('t-remote-run', 'Remote Running', 'd', 'in_progress', 'ag-rec', 'p-rec', 'prim-uuid-rec', 'local', 100, 100);
+             INSERT INTO task_run (id, task_id, machine_id, status, role, created_at, started_at)
+               VALUES ('r-loc', 't-local-run', 'prim-uuid-rec', 'running', 'executor', 100, 100),
+                      ('r-rem', 't-remote-run', 'ssh-dev-1', 'running', 'executor', 100, 100);",
+        )?
+
+        // 1. PM 131 cleanup lock blocks rerun, delete, archive, AND a second concurrent acquire!
+        let .Some(tok) = rt.subs.cleanup_lock.try_acquire("t-lock") else { assert false; return }
+        assert rt.subs.cleanup_lock.try_acquire("t-lock") is .None
+        assert match domain_tasks_dispatch(db, mut rt, "tasks", "rerun", "{\"taskId\":\"t-lock\"}", caller, 4050i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "cleanup_locked",
+            _ => false,
+        }
+        assert match domain_tasks_dispatch(db, mut rt, "tasks", "delete", "{\"taskId\":\"t-lock\"}", caller, 4050i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "cleanup_locked",
+            _ => false,
+        }
+        assert match domain_tasks_dispatch(db, mut rt, "tasks", "archive", "{\"taskId\":\"t-lock\"}", caller, 4050i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "cleanup_locked",
+            _ => false,
+        }
+        assert !rt.subs.cleanup_lock.release("t-lock", tok + 99u64)
+        assert rt.subs.cleanup_lock.release("t-lock", tok)
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "rerun", "{\"taskId\":\"t-lock\",\"clientMutationId\":\"post-unlock-1\"}", caller, 4100i64) is .Some(.Ok { .. })
+
+        // 2. PM 208 restart recovery: local running run is marked interrupted,
+        //    while remote running run (even on a task reassigned to prim-uuid-rec!) is PRESERVED!
+        assert task_restart_recovery_action(TaskRecoveryInput {
+            run_status: TASK_RUN_RUNNING,
+            run_machine_id: "ssh-dev-1",
+            task_machine_id: "prim-uuid-rec",
+            primary_machine_id: "prim-uuid-rec",
+            cleanup_taking: false,
+            review_snapshot_locked: false,
+        }) == .PreserveRemoteRunning
+        assert task_restart_recovery_action(TaskRecoveryInput {
+            run_status: TASK_RUN_RUNNING,
+            run_machine_id: "prim-uuid-rec",
+            task_machine_id: "prim-uuid-rec",
+            primary_machine_id: "prim-uuid-rec",
+            cleanup_taking: false,
+            review_snapshot_locked: false,
+        }) == .MarkLocalInterrupted
+
+        host_db_sweep_orphaned_runs(db, "host_restarted", 4200i64)?
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'r-loc';")? == "interrupted"
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'r-rem';")? == "running"
+
+        // Preserved remote running task refuses duplicate rerun AND delete!
+        assert match domain_tasks_dispatch(db, mut rt, "tasks", "rerun", "{\"taskId\":\"t-remote-run\"}", caller, 4250i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "task_busy",
+            _ => false,
+        }
+        assert match domain_tasks_dispatch(db, mut rt, "tasks", "delete", "{\"taskId\":\"t-remote-run\"}", caller, 4250i64) {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "task_busy",
+            _ => false,
+        }
+    }
+}

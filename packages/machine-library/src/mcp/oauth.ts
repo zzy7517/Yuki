@@ -215,7 +215,7 @@ export class OAuth {
       : undefined;
     if (issuer === undefined) {
       if (challenged) {
-        catalog.setAuth(serverId, null, true);
+        await catalog.setAuth(serverId, null, true);
       }
       throw new Error(
         challenged
@@ -312,7 +312,7 @@ export class OAuth {
     this.#pending.set(serverId, nextPending);
     // Remembered so a second begin still has a pending under the id we hand back.
     this.#pending.set(pendingId, nextPending);
-    catalog.setAuth(serverId, row.auth, true);
+    await catalog.setAuth(serverId, row.auth, true);
     const authorize = new URL(authorizationEndpoint);
     authorize.searchParams.set("response_type", "code");
     authorize.searchParams.set("client_id", clientId);
@@ -477,7 +477,7 @@ export class OAuth {
         return false;
       }
       this.#settle(pending);
-      catalog.setAuth(serverId, catalog.require(serverId).auth, true);
+      await catalog.setAuth(serverId, catalog.require(serverId).auth, true);
       this.#stoodSet(serverId, {
         state: "failed",
         detail:
@@ -501,7 +501,7 @@ export class OAuth {
       }
       this.#settle(pending);
       this.#bumpEpoch(serverId);
-      catalog.setAuth(serverId, tokens, false);
+      await catalog.setAuth(serverId, tokens, false);
       this.#stoodSet(serverId, null);
       return true;
     } catch (error) {
@@ -509,7 +509,7 @@ export class OAuth {
         return false;
       }
       this.#settle(pending);
-      catalog.setAuth(serverId, catalog.require(serverId).auth, true);
+      await catalog.setAuth(serverId, catalog.require(serverId).auth, true);
       this.#stoodSet(serverId, {
         state: "failed",
         detail:
@@ -529,7 +529,7 @@ export class OAuth {
     }
   }
 
-  logout(catalog: Catalog, serverId: string): void {
+  async logout(catalog: Catalog, serverId: string): Promise<void> {
     const row = catalog.require(serverId);
     this.#bumpEpoch(serverId);
     const pending = this.#pending.get(serverId);
@@ -540,7 +540,11 @@ export class OAuth {
     if (row.transport === "stdio") {
       return;
     }
-    catalog.setAuth(serverId, null, row.auth !== null || row.authRequired);
+    await catalog.setAuth(
+      serverId,
+      null,
+      row.auth !== null || row.authRequired,
+    );
   }
 
   /** The access token to send, refreshed when it is about to lapse. Null when nobody has signed in. */
@@ -559,7 +563,7 @@ export class OAuth {
     }
     if (auth.refreshToken === undefined) {
       this.#bumpEpoch(row.id);
-      catalog.setAuth(row.id, null, true);
+      await catalog.setAuth(row.id, null, true);
       return null;
     }
     const startEpoch = this.#epochOf(row.id);
@@ -581,7 +585,7 @@ export class OAuth {
           return catalog.get(row.id)?.auth?.accessToken ?? null;
         }
         this.#bumpEpoch(row.id);
-        catalog.setAuth(
+        await catalog.setAuth(
           row.id,
           { ...tokens, refreshToken: tokens.refreshToken ?? refreshToken },
           false,
@@ -590,7 +594,7 @@ export class OAuth {
       } catch {
         if (this.#epochOf(row.id) === startEpoch) {
           this.#bumpEpoch(row.id);
-          catalog.setAuth(row.id, null, true);
+          await catalog.setAuth(row.id, null, true);
         }
         return null;
       }
@@ -606,9 +610,9 @@ export class OAuth {
   }
 
   /** A call was refused: the saved token is no longer good, and the view says so. */
-  rejected(catalog: Catalog, serverId: string): void {
+  async rejected(catalog: Catalog, serverId: string): Promise<void> {
     this.#bumpEpoch(serverId);
-    catalog.setAuth(serverId, null, true);
+    await catalog.setAuth(serverId, null, true);
   }
 
   async #exchange(

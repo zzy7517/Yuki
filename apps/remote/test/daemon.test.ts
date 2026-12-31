@@ -3,7 +3,7 @@ import type { WorkspaceReply } from "@yuki/reposcan/workspace-file";
  * The daemon (`daemon/daemon.ts`), run from the built bundle on a scratch directory with the
  * scripted runtime: what it says of itself; one daemon to a socket; the places, repositories
  * and git of its machine answered as the host's own machine answers them, a directory's files
- * walked as the host walks its own; the lab's fake `claude` run through oar's own Claude runtime,
+ * walked as the host walks its own; the lab's fake `claude` run through the daemon CLI driver,
  * as a host started on its own runs it; a task's worktree; what the login shell set handed whole
  * to a CLI, and told of by its names alone;
  * a session that outlives the connection it was opened on, attached to again where the host
@@ -62,6 +62,93 @@ const journal = (root: string): string => {
   writeFileSync(segment, "pending");
   return segment;
 };
+
+function writeBackgroundTasksPlugin(dir: string): string {
+  const file = join(dir, "bg-tasks-runtime.cjs");
+  writeFileSync(
+    file,
+    `"use strict";
+module.exports = async function bgTasks({ runtimes, kernel: kernelNs }) {
+  const { defineRuntime } = runtimes;
+  const { createSessionKernel, sealSession } = kernelNs;
+  return [
+    defineRuntime(
+      {
+        id: "bg-tasks",
+        brand: { name: "Background Tasks", icon: null },
+        installation: async () => ({
+          kind: "available",
+          via: "executable",
+          command: process.execPath,
+        }),
+        session: async (_installation, _options, context) => {
+          const kernel = createSessionKernel();
+          kernel.opened(context ?? { requested: "auto", placement: "isolated" });
+          return sealSession({
+            id: kernel.sessionId,
+            capabilities: {
+              queue: { durable: false },
+              attribution: "none",
+              images: false,
+            },
+            prompt: async (input) =>
+              kernel.control({ kind: "prompt", input }, () => {
+                queueMicrotask(() => {
+                  if (input.includes("start background work")) {
+                    kernel.frame({
+                      type: "bg/start",
+                      native: {},
+                      events: [
+                        { kind: "task_started", taskId: "bg-1", taskType: "agent", description: "worker 1" },
+                        { kind: "task_started", taskId: "bg-2", taskType: "agent", description: "worker 2" },
+                        { kind: "turn_ended", outcome: { kind: "completed" } },
+                      ],
+                    });
+                  } else {
+                    kernel.frame({
+                      type: "bg/finish",
+                      native: {},
+                      events: [
+                        { kind: "task_ended", taskId: "bg-1", status: "completed" },
+                        { kind: "task_ended", taskId: "bg-2", status: "completed" },
+                        { kind: "turn_ended", outcome: { kind: "completed" } },
+                      ],
+                    });
+                  }
+                });
+                return { kind: "accepted" };
+              }),
+            queue: async (input) =>
+              kernel.control({ kind: "queue", input }, () => ({
+                kind: "rejected",
+                code: "unsupported",
+                reason: "queue unsupported",
+              })),
+            abort: async () =>
+              kernel.control({ kind: "abort" }, () => ({
+                kind: "rejected",
+                code: "no_active_turn",
+                reason: "no active turn",
+              })),
+            rawEvents: (observer, cursor) => kernel.rawEvents(observer, cursor),
+            records: () => kernel.records(),
+            graph: () => kernel.graph(),
+            dispose: async () => {
+              await kernel.dispose((request) => {
+                kernel.respond(request.id, { kind: "accepted" });
+              });
+            },
+          });
+        },
+      },
+      { execution: "process" },
+    ),
+  ];
+};
+`,
+  );
+  return file;
+}
 
 const daemons: Daemon[] = [];
 const dirs: string[] = [];
@@ -584,7 +671,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     const hello = await client.ask<{
       sha256: string;
       protocol: number;
-      oar: string;
+      version: string;
       capabilities: string[];
       runtimes: string[];
       idleMs: number;
@@ -592,7 +679,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     }>("hello");
     expect(hello.protocol).toBe(1);
     expect(hello.sha256).toBe(bundle.sha256);
-    expect(hello.oar).toBe(bundle.meta.oar);
+    expect(hello.version).toBe(bundle.meta.version);
     expect(hello.capabilities).toEqual(
       expect.arrayContaining([
         "session.start",
@@ -2717,42 +2804,23 @@ describe("the daemon", { timeout: 90_000 }, () => {
     host.end();
   });
 
-  async function claudeMachine() {
-    // A launcher of the fixture (`fixtures/fake-claude.mjs`), as a machine of the lab's
-    // `~/.local/bin/claude` is: the machine's Node, the file, and what it was asked. The daemon
-    // is told of it where the adapter looks first, and is given no scripted runtime: the
-    // runtime is oar's own Claude one, and the CLI it runs is the fake.
-    const dir = mkdtempSync(join(tmpdir(), "yuki-fake-claude-"));
+  it("protects background work after the parent reply and rechecks before replacing the daemon", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-bg-tasks-"));
     dirs.push(dir);
-    const bin = join(dir, "claude");
-    writeFileSync(
-      bin,
-      `#!/bin/sh\nexec "${process.execPath}" "${join(app, "test", "fixtures", "fake-claude.mjs")}" "$@"\n`,
-      { mode: 0o755 },
-    );
-    // The knobs, as a repository of the lab's has them: in the directory it works in.
-    writeFileSync(
-      join(dir, ".yuki-script-cli.json"),
-      `{"TICK_MS":50,"COUNT":3}`,
-    );
+    const plugin = writeBackgroundTasksPlugin(dir);
     const one = await daemon({
       scripted: false,
-      env: { OAR_CLAUDE_BIN: bin },
+      extraArgs: ["--with-runtimes", plugin],
     });
-    return { one, dir, bin };
-  }
-
-  it("protects Claude background work after the parent reply and rechecks before replacing the daemon", async () => {
-    const { one, dir } = await claudeMachine();
     const host = await Client.open(one.paths.socket);
     const { installation } = await host.ask("runtime.inventory", {
-      runtimeId: "claude",
+      runtimeId: "bg-tasks",
     });
     const { sessionId } = await host.ask<{ sessionId: string }>(
       "session.start",
       {
         hostId: "with-children",
-        runtimeId: "claude",
+        runtimeId: "bg-tasks",
         installation,
         options: { cwd: dir },
       },
@@ -2790,156 +2858,164 @@ describe("the daemon", { timeout: 90_000 }, () => {
     host.drop();
   });
 
-  it("runs the lab's fake `claude` as the adapter runs the real one: found by its identity, asked for its models, and a turn's call to finish_task carried over the bridge by name", async () => {
-    const { one, dir, bin } = await claudeMachine();
-    const host = await Client.open(one.paths.socket);
-    // What the host asks of a machine before an agent is made on a runtime there: its identity,
-    // its models and its account, each from a process of the fake's own.
-    const inventory = await host.ask<{
-      id: string;
-      installation: Record<string, unknown>;
-    }>("runtime.inventory", { runtimeId: "claude" });
-    expect(inventory.id).toBe("claude");
-    expect(inventory.installation).toMatchObject({
-      kind: "available",
-      via: "executable",
-      command: bin,
-      version: "2.1.332 (Claude Code)",
-    });
-    const installation = inventory.installation;
-    expect(
-      await host.ask("runtime.models", { runtimeId: "claude", installation }),
-    ).toEqual({
-      kind: "ok",
-      models: [
-        {
-          id: "fake-sonnet",
-          displayName: "fake-sonnet",
-          effortLevels: ["low", "medium", "high"],
-        },
-        {
-          id: "fake-opus",
-          displayName: "fake-opus",
-          effortLevels: ["low", "medium", "high"],
-        },
-      ],
-    });
-    expect(
-      await host.ask("runtime.authStatus", {
-        runtimeId: "claude",
-        installation,
-      }),
-    ).toMatchObject({
-      kind: "logged_in",
-      account: { credential: "account", email: "lab@example.invalid" },
-    });
-    const started = await host.ask<{ sessionId: string }>(
-      "session.start",
-      {
-        hostId: "task-claude",
-        runtimeId: "claude",
-        installation,
-        options: { cwd: dir },
-        mcp: [{ name: "yuki", bridgeId: "bridge-1" }],
-      },
-      60_000,
-    );
-    const sessionId = started.sessionId;
-    const answered = answerMcp(host, "bridge-1");
-    const events = () => eventsOf(host, sessionId);
-    // A task's brief, which tells of finish_task: the pieces of the knobs' count, the tool called
-    // by name with a summary, what the host answered said after it, and the turn completed.
-    await host.ask("session.control", {
-      sessionId,
-      op: "prompt",
-      args: { input: "call finish_task when the work is done" },
-    });
-    await until(
-      () => events().some((event) => event.kind === "turn_ended"),
-      "the first turn to end",
-      60_000,
-    );
-    expect(
-      events()
-        .filter((event) => event.kind === "text_delta")
-        .map((event) => event.text),
-    ).toEqual([
-      "call finish_task when piece 1/3 ",
-      "call finish_task when piece 2/3 ",
-      "call finish_task when piece 3/3 ",
-      "The tool said: finished",
-    ]);
-    expect(
-      events().filter((event) => event.kind.startsWith("tool_call")),
-    ).toEqual([
-      {
-        kind: "tool_call_started",
-        callId: "toolu_1",
-        tool: "mcp__yuki__finish_task",
-        input: JSON.stringify({
-          summary:
-            "Done, from the scripted claude: call finish_task when the work is done",
+  it.each(["scripted", "claude"])(
+    "refuses invalid CLI startup and carries finish_task over the %s MCP bridge",
+    async (runtimeId) => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-fake-claude-"));
+      dirs.push(dir);
+      const bin = join(dir, "claude");
+      writeFileSync(bin, "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", {
+        mode: 0o755,
+      });
+      writeFileSync(
+        join(dir, ".yuki-script-cli.json"),
+        `{"TICK_MS":50,"COUNT":3}`,
+      );
+      const one = await daemon({
+        env: { PATH: `${dir}:${process.env.PATH ?? ""}` },
+      });
+      const host = await Client.open(one.paths.socket);
+      // A version-only executable must fail before the daemon publishes a session.
+      const inventory = await host.ask<{
+        id: string;
+        installation: Record<string, unknown>;
+      }>("runtime.inventory", { runtimeId: "claude" });
+      expect(inventory.id).toBe("claude");
+      expect(inventory.installation).toMatchObject({
+        kind: "available",
+        via: "executable",
+        command: bin,
+      });
+      await expect(
+        host.ask("session.start", {
+          hostId: "invalid-claude",
+          runtimeId: "claude",
+          installation: inventory.installation,
+          options: { cwd: dir },
         }),
-      },
-      {
-        kind: "tool_call_ended",
-        callId: "toolu_1",
-        content: [{ type: "text", text: "finished" }],
-        result: "ok",
-      },
-    ]);
-    expect(answered.calls).toEqual([
-      {
-        name: "finish_task",
-        arguments: {
-          summary:
-            "Done, from the scripted claude: call finish_task when the work is done",
+      ).rejects.toThrow(/JSON|initialization/u);
+
+      const claude = runtimeId === "claude";
+      writeFileSync(
+        bin,
+        `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dirname, "fixtures", "fake-claude.mjs")}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      // Claude initializes its tools before session.start can return.
+      const answered = answerMcp(host, "bridge-1");
+      const started = await host.ask<{ sessionId: string }>(
+        "session.start",
+        {
+          hostId: "task-cli-mcp",
+          runtimeId,
+          installation: claude
+            ? inventory.installation
+            : {
+                kind: "available",
+                via: "executable",
+                command: process.execPath,
+              },
+          options: { cwd: dir },
+          mcp: [{ name: "yuki", bridgeId: "bridge-1" }],
         },
-      },
-    ]);
-    expect(events().find((event) => event.kind === "turn_ended")).toMatchObject(
-      {
+        60_000,
+      );
+      const sessionId = started.sessionId;
+      const events = () => eventsOf(host, sessionId);
+      // A task's brief, which tells of finish_task: the pieces of the knobs' count, the tool called
+      // by name with a summary, what the host answered said after it, and the turn completed.
+      await host.ask("session.control", {
+        sessionId,
+        op: "prompt",
+        args: { input: "call finish_task when the work is done" },
+      });
+      await until(
+        () => events().some((event) => event.kind === "turn_ended"),
+        "the first turn to end",
+        60_000,
+      );
+      expect(
+        events()
+          .filter((event) => event.kind === "text_delta")
+          .map((event) => event.text),
+      ).toEqual([
+        "call finish_task when piece 1/3 ",
+        "call finish_task when piece 2/3 ",
+        "call finish_task when piece 3/3 ",
+        ...(claude ? ["The tool said: finished"] : []),
+      ]);
+      expect(
+        events().filter((event) => event.kind.startsWith("tool_call")),
+      ).toEqual([
+        expect.objectContaining({
+          kind: "tool_call_started",
+          tool: "mcp__yuki__finish_task",
+          input: JSON.stringify({
+            summary: claude
+              ? "Done, from the scripted claude: call finish_task when the work is done"
+              : "call finish_task when the work is done",
+          }),
+        }),
+        expect.objectContaining({
+          kind: "tool_call_ended",
+          content: [{ type: "text", text: "finished" }],
+          result: "ok",
+        }),
+      ]);
+      expect(answered.calls).toEqual([
+        {
+          name: "finish_task",
+          arguments: {
+            summary: `Done, from the scripted ${claude ? "claude" : "CLI"}: call finish_task when the work is done`,
+          },
+        },
+      ]);
+      expect(
+        events().find((event) => event.kind === "turn_ended"),
+      ).toMatchObject({
         outcome: { kind: "completed" },
-      },
-    );
-    // A turn of a conversation, with no brief and the knobs saying no call: pieces, and none.
-    await host.ask("session.control", {
-      sessionId,
-      op: "prompt",
-      args: { input: "Say something from over there." },
-    });
-    await until(
-      () => events().filter((event) => event.kind === "turn_ended").length >= 2,
-      "the second turn to end",
-      60_000,
-    );
-    expect(
-      events()
-        .filter((event) => event.kind === "text_delta")
-        .map((event) => event.text)
-        .slice(4),
-    ).toEqual([
-      "Say something from piece 1/3 ",
-      "Say something from piece 2/3 ",
-      "Say something from piece 3/3 ",
-    ]);
-    expect(
-      events().filter((event) => event.kind.startsWith("tool_call")),
-    ).toHaveLength(2);
-    // The session's end takes the server with it: the host is told the bridge closed.
-    await host.ask("session.control", { sessionId, op: "dispose" });
-    await until(
-      () =>
-        host.notes.some(
-          (note) =>
-            note.method === "mcp.close" && note.params.bridgeId === "bridge-1",
-        ),
-      "the bridge's close",
-      20_000,
-    );
-    answered.stop();
-    host.end();
-  });
+      });
+      // A turn of a conversation, with no brief and the knobs saying no call: pieces, and none.
+      await host.ask("session.control", {
+        sessionId,
+        op: "prompt",
+        args: { input: "Say something from over there." },
+      });
+      await until(
+        () =>
+          events().filter((event) => event.kind === "turn_ended").length >= 2,
+        "the second turn to end",
+        60_000,
+      );
+      expect(
+        events()
+          .filter((event) => event.kind === "text_delta")
+          .map((event) => event.text)
+          .slice(claude ? 4 : 3),
+      ).toEqual([
+        "Say something from piece 1/3 ",
+        "Say something from piece 2/3 ",
+        "Say something from piece 3/3 ",
+      ]);
+      expect(
+        events().filter((event) => event.kind.startsWith("tool_call")),
+      ).toHaveLength(2);
+      // The session's end takes the server with it: the host is told the bridge closed.
+      await host.ask("session.control", { sessionId, op: "dispose" });
+      await until(
+        () =>
+          host.notes.some(
+            (note) =>
+              note.method === "mcp.close" &&
+              note.params.bridgeId === "bridge-1",
+          ),
+        "the bridge's close",
+        20_000,
+      );
+      answered.stop();
+      host.end();
+    },
+  );
 
   it("exits when nothing is left for it, but not while a session is live with nobody connected", async () => {
     const one = await daemon({ idleMs: 700 });

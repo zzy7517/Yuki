@@ -11,7 +11,7 @@ import type {
   AccountUsageSnapshot,
   AccountUsageWindow,
   AvailableInstallation,
-} from "@botiverse/oar";
+} from "../src";
 import {
   cursorAccountUsage,
   cursorSignInFiles,

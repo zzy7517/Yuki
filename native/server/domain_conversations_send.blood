@@ -1,0 +1,1740 @@
+namespace yuki_server
+
+// ============================================================================
+// D19 Conversations Lifecycle & Send Pipeline
+// (`native/server/domain_conversations_send.blood` · Tier L5)
+//
+// P0 ops 5-10: create, openProjectChat, discardDraft, update, deleteArchived,
+// and `conversations.send` (PM 144 dedup, draft promotion, ADR-0001 steer).
+// ============================================================================
+
+// ============================================================================
+// P0 Op Handlers 5-9: create, openProjectChat, discardDraft, update, deleteArchived
+// ============================================================================
+
+priv fn domain_conv_insert_draft_row(
+    db: SqliteDb,
+    c: DomainConvRow,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT OR REPLACE INTO _conv_drafts
+         (id, project_id, name, name_source, scope, steward_id, direct_agent_id, own_context,
+          workspace_task_id, workspace_directory_id, directory_ids_json, agent_ids_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, c.id)?
+    stmt.bind_text(2, c.project_id)?
+    stmt.bind_text(3, c.name)?
+    stmt.bind_text(4, c.name_source)?
+    stmt.bind_text(5, c.scope)?
+    stmt.bind_opt_text(6, c.steward_id)?
+    stmt.bind_opt_text(7, c.direct_agent_id)?
+    stmt.bind_bool(8, c.own_context)?
+    stmt.bind_opt_text(9, c.workspace_task_id)?
+    stmt.bind_opt_text(10, c.workspace_directory_id)?
+    stmt.bind_text(11, host_json_encode_str_array(c.draft_dir_ids))?
+    stmt.bind_text(12, host_json_encode_str_array(c.draft_agent_ids))?
+    stmt.bind_i64(13, c.created_at)?
+    stmt.bind_i64(14, c.updated_at)?
+    let _ = stmt.step()?
+}
+
+priv fn domain_conv_persist_conv_in_tx(
+    db: SqliteDb,
+    c: DomainConvRow,
+) needs { SqliteFfi } fails { ServerError } {
+    let ins = db.prepare(
+        "INSERT INTO conversation
+         (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id,
+          archived, read_seq, last_seq, scope, main, own_context, workspace_task_id, workspace_directory_id,
+          created_at, updated_at)
+         VALUES (?1, ?2, 'group', ?3, ?4, '', '', ?5, ?6, 0, 0, 0, ?7, 0, ?8, ?9, ?10, ?11, ?12);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, c.id)?
+    ins.bind_text(2, c.project_id)?
+    ins.bind_text(3, c.name)?
+    ins.bind_text(4, c.name_source)?
+    ins.bind_opt_text(5, c.steward_id)?
+    ins.bind_opt_text(6, c.direct_agent_id)?
+    ins.bind_text(7, c.scope)?
+    ins.bind_bool(8, c.own_context)?
+    ins.bind_opt_text(9, c.workspace_task_id)?
+    ins.bind_opt_text(10, c.workspace_directory_id)?
+    ins.bind_i64(11, c.created_at)?
+    ins.bind_i64(12, c.updated_at)?
+    let _ = ins.step()?
+
+    // M-061: Always mirror owning project into `conversation_project`.
+    if !c.project_id.is_empty() {
+        let icp = db.prepare(
+            "INSERT OR IGNORE INTO conversation_project (conversation_id, project_id, position) VALUES (?1, ?2, 0);",
+        )?
+        defer icp.finalize_quiet()
+        icp.bind_text(1, c.id)?
+        icp.bind_text(2, c.project_id)?
+        let _ = icp.step()?
+    }
+
+    // Direct project chats follow `project_directory` via `effective_conversation_directory`;
+    // task-workspace chats use `workspace_directory_id`; others record `conversation_directory`.
+    if c.direct_agent_id.is_none() && c.workspace_task_id.is_none() {
+        for i in 0..c.draft_dir_ids.len() {
+            let ld = db.prepare(
+                "INSERT OR IGNORE INTO conversation_directory (conversation_id, directory_id, position) VALUES (?1, ?2, ?3);",
+            )?
+            defer ld.finalize_quiet()
+            ld.bind_text(1, c.id)?
+            ld.bind_text(2, c.draft_dir_ids[i])?
+            ld.bind_i64(3, i.to_i64())?
+            let _ = ld.step()?
+        }
+    }
+    for i in 0..c.draft_agent_ids.len() {
+        let lp = db.prepare(
+            "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
+        )?
+        defer lp.finalize_quiet()
+        lp.bind_text(1, c.id)?
+        lp.bind_text(2, c.draft_agent_ids[i])?
+        lp.bind_i64(3, c.created_at)?
+        let _ = lp.step()?
+    }
+}
+
+priv fn domain_conv_project_dirs(db: SqliteDb, project_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT directory_id FROM project_directory WHERE project_id = ?1 ORDER BY position ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row {
+        out.push(stmt.column_text(0)?)
+    }
+    out
+}
+
+priv fn domain_conv_handle_open_project_chat(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let project_id = acp_json_opt_str(doc, "projectId") ?? ""
+    let agent_id = acp_json_opt_str(doc, "agentId") ?? ""
+    let custom_name = acp_json_opt_str(doc, "name")
+    let as_draft = acp_json_bool_or(doc, "draft", false)
+    if project_id.is_empty() {
+        return .Err { message: "Choose a project", problem_code: .Some("project_required") }
+    }
+    if agent_id.is_empty() {
+        return .Err { message: "Choose an agent for this chat.", problem_code: .Some("agent_required") }
+    }
+    let proj_info: Option<(str, str, bool)> = match try {
+        let s = db.prepare("SELECT name, kind, archived FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        let res: Option<(str, str, bool)> = match s.step()? {
+            .Row => .Some((s.column_text(0)?, s.column_text(1)?, s.column_i64(2) != 0i64)),
+            .Done => .None,
+        }
+        res
+    } {
+        .Ok(p) => p,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some((proj_name, proj_kind, proj_archived)) = proj_info else {
+        return .Err { message: "Project not found", problem_code: .Some("not_found") }
+    }
+    if proj_kind != "project" {
+        return .Err { message: "Choose a project", problem_code: .Some("project_required") }
+    }
+    if proj_archived {
+        return .Err { message: "Restore the project first.", problem_code: .Some("project_archived") }
+    }
+    let agent_opt = match try domain_conv_get_agent(db, agent_id) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(agent) = agent_opt else {
+        return .Err { message: "Choose a project agent.", problem_code: .Some("unknown_agent") }
+    }
+    if agent.system_role.is_some() {
+        return .Err { message: "Choose a project agent.", problem_code: .Some("unknown_agent") }
+    }
+    let dirs = match try domain_conv_project_dirs(db, project_id) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let cid = match try domain_conv_next_id(db, "conv", now_ms) {
+        .Ok(id) => id,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let (name, name_source) = match custom_name {
+        .Some(n) if !n.trim().is_empty() => (n.trim(), "user"),
+        _ => (if !agent.name.is_empty() { agent.name.clone() } else { proj_name }, "agent"),
+    }
+    let conv = DomainConvRow {
+        id: cid.clone(),
+        project_id: project_id.clone(),
+        kind: "group",
+        name,
+        name_source,
+        goal: "",
+        decided: "",
+        steward_id: .Some(agent.id.clone()),
+        direct_agent_id: .Some(agent.id.clone()),
+        model_override: .None,
+        archived: false,
+        archived_at: .None,
+        deleted_at: .None,
+        read_seq: 0i64,
+        last_seq: 0i64,
+        scope: "project",
+        main: false,
+        own_context: true,
+        task_id: .None,
+        workspace_task_id: .None,
+        workspace_directory_id: .None,
+        swarm_id: .None,
+        created_at: now_ms,
+        updated_at: now_ms,
+        is_draft: as_draft,
+        draft_dir_ids: dirs,
+        draft_agent_ids: [agent.id],
+    }
+
+    if as_draft {
+        if (try domain_conv_insert_draft_row(db, conv)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let summary = match try domain_conv_encode_summary(db, conv) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: "{\"conversation\":$summary,\"draft\":true}",
+            events: [],
+        }
+    }
+
+    if (try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        domain_conv_persist_conv_in_tx(db, conv)?
+        db.exec("COMMIT")?
+        ()
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let summary = match try domain_conv_encode_summary(db, conv) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"conversation\":$summary}",
+        events: [HostWireOutboundEvent { target: "conversations", name: "conversation:created", data_json: summary, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_create(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let as_draft = acp_json_bool_or(doc, "draft", false)
+    let agent_ids = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "agentIds"))
+    let steward_opt = acp_json_opt_str(doc, "stewardId")
+    let custom_name = acp_json_opt_str(doc, "name")
+
+    // Case A: Task-workspace bound free chat (`workspaceTask`).
+    if acp_json_opt_field(doc, "workspaceTask") is .Some(wt) {
+        if acp_json_kind_or_null(wt) != .Object {
+            return .Err { message: "workspaceTask must be an object", problem_code: .Some("bad_args") }
+        }
+        if acp_json_opt_field(wt, "cwd").is_some() || acp_json_opt_field(wt, "path").is_some() {
+            return .Err { message: "Task workspace chats never accept a client path", problem_code: .Some("bad_args") }
+        }
+        let wt_task_id = (acp_json_opt_str(wt, "taskId") ?? "").trim()
+        if wt_task_id.is_empty() {
+            return .Err { message: "workspaceTask.taskId is required", problem_code: .Some("bad_args") }
+        }
+        let task_row_opt = match try host_db_get_task(db, wt_task_id) {
+            .Ok(t) => t,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(task_row) = task_row_opt else {
+            return .Err { message: "Task not found", problem_code: .Some("not_found") }
+        }
+        let chosen_aid = steward_opt ?? (if !agent_ids.is_empty() { agent_ids[0].clone() } else { task_row.assignee_agent ?? "" })
+        if chosen_aid.is_empty() {
+            return .Err { message: "Choose an agent for this workspace chat.", problem_code: .Some("no_agent") }
+        }
+        let agent_opt = match try domain_conv_get_agent(db, chosen_aid) {
+            .Ok(a) => a,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(agent) = agent_opt else {
+            return .Err { message: "Agent not found", problem_code: .Some("unknown_agent") }
+        }
+        let cid = match acp_json_opt_str(wt, "resumeId") {
+            .Some(raw_rid) if !raw_rid.trim().is_empty() => {
+                let rid = raw_rid.trim()
+                if !domain_attachments_valid_id(rid) {
+                    return .Err {
+                        message: "workspaceTask.resumeId must match [A-Za-z0-9_-]{1,128}",
+                        problem_code: .Some("bad_args"),
+                    }
+                }
+                let collision = match try {
+                    let chk = db.prepare("SELECT 1 FROM conversation WHERE id = ?1 LIMIT 1;")?
+                    defer chk.finalize_quiet()
+                    chk.bind_text(1, rid)?
+                    chk.step()? is .Row
+                } {
+                    .Ok(v) => v,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+                if collision {
+                    return .Err {
+                        message: "workspaceTask.resumeId collides with an existing conversation",
+                        problem_code: .Some("id_conflict"),
+                    }
+                }
+                rid
+            },
+            _ => match try domain_conv_next_id(db, "conv-ws", now_ms) {
+                .Ok(id) => id,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            },
+        }
+        let pid = match task_row.project_id {
+            .Some(p) if !p.is_empty() => p,
+            _ => match try domain_conv_ensure_agent_home(db, rt.subs.data_dir, agent, now_ms) {
+                .Ok((hp, _)) => hp,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            },
+        }
+        let dir_id = acp_json_opt_str(wt, "directoryId")
+        let dir_list: Vec<str> = match dir_id { .Some(d) => [d.clone()], .None => [] }
+        let (name, name_source) = match custom_name {
+            .Some(n) if !n.trim().is_empty() => (n.trim(), "user"),
+            _ => (agent.name.clone(), "agent"),
+        }
+        let conv = DomainConvRow {
+            id: cid,
+            project_id: pid,
+            kind: "group",
+            name,
+            name_source,
+            goal: "",
+            decided: "",
+            steward_id: .Some(agent.id.clone()),
+            direct_agent_id: .None,
+            model_override: .None,
+            archived: false,
+            archived_at: .None,
+            deleted_at: .None,
+            read_seq: 0i64,
+            last_seq: 0i64,
+            scope: "free",
+            main: false,
+            own_context: true,
+            task_id: .None,
+            workspace_task_id: .Some(wt_task_id),
+            workspace_directory_id: dir_id,
+            swarm_id: .None,
+            created_at: now_ms,
+            updated_at: now_ms,
+            is_draft: true,
+            draft_dir_ids: dir_list,
+            draft_agent_ids: [agent.id],
+        }
+        if (try domain_conv_insert_draft_row(db, conv)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let summary = match try domain_conv_encode_summary(db, conv) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok { result_json: "{\"conversation\":$summary,\"draft\":true}", events: [] }
+    }
+
+    // Case B: Project-scoped or unbound free chat.
+    let given_pid = (acp_json_opt_str(doc, "projectId") ?? "").trim()
+    let legacy_pids = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "projectIds"))
+    let dir_ids = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "directoryIds"))
+    let owner_pid = if !given_pid.is_empty() {
+        given_pid
+    } else if !legacy_pids.is_empty() {
+        legacy_pids[0].clone()
+    } else {
+        ""
+    }
+
+    if owner_pid.is_empty() && dir_ids.is_empty() {
+        // Unbound free chat in agent_home.
+        if agent_ids.is_empty() {
+            return .Err { message: "a conversation needs at least one member", problem_code: .Some("no_members") }
+        }
+        if agent_ids.len() > 1u64 {
+            return .Err { message: "a bot has one agent", problem_code: .Some("one_agent") }
+        }
+        let aid = agent_ids[0]
+        let agent_opt = match try domain_conv_get_agent(db, aid) {
+            .Ok(a) => a,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(agent) = agent_opt else {
+            return .Err { message: "Agent not found", problem_code: .Some("unknown_agent") }
+        }
+        let (home_pid, home_did) = match try domain_conv_ensure_agent_home(db, rt.subs.data_dir, agent, now_ms) {
+            .Ok(pair) => pair,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let cid = match try domain_conv_next_id(db, "conv", now_ms) {
+            .Ok(id) => id,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let (name, name_source) = match custom_name {
+            .Some(n) if !n.trim().is_empty() => (n.trim(), "user"),
+            _ => (agent.name.clone(), "agent"),
+        }
+        let conv = DomainConvRow {
+            id: cid,
+            project_id: home_pid,
+            kind: "group",
+            name,
+            name_source,
+            goal: "",
+            decided: "",
+            steward_id: .Some(steward_opt ?? agent.id.clone()),
+            direct_agent_id: .None,
+            model_override: .None,
+            archived: false,
+            archived_at: .None,
+            deleted_at: .None,
+            read_seq: 0i64,
+            last_seq: 0i64,
+            scope: "free",
+            main: false,
+            own_context: false,
+            task_id: .None,
+            workspace_task_id: .None,
+            workspace_directory_id: .None,
+            swarm_id: .None,
+            created_at: now_ms,
+            updated_at: now_ms,
+            is_draft: as_draft,
+            draft_dir_ids: [home_did],
+            draft_agent_ids: [agent.id],
+        }
+        if as_draft {
+            if (try domain_conv_insert_draft_row(db, conv)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
+            let summary = match try domain_conv_encode_summary(db, conv) {
+                .Ok(s) => s,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            return .Ok { result_json: "{\"conversation\":$summary,\"draft\":true}", events: [] }
+        }
+        if (try {
+            db.exec("BEGIN IMMEDIATE")?
+            errdefer { db.exec("ROLLBACK") ?? () }
+            domain_conv_persist_conv_in_tx(db, conv)?
+            db.exec("COMMIT")?
+            ()
+        }) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let summary = match try domain_conv_encode_summary(db, conv) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: "{\"conversation\":$summary}",
+            events: [HostWireOutboundEvent { target: "conversations", name: "conversation:created", data_json: summary, at_ms: now_ms }],
+        }
+    }
+
+    // Project chat creation via `conversations.create`.
+    let resolved_pid = if !owner_pid.is_empty() {
+        owner_pid
+    } else {
+        // Resolve sole project owning dir_ids[0].
+        match try {
+            let s = db.prepare("SELECT project_id FROM project_directory WHERE directory_id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, dir_ids[0])?
+            let pids: Vec<str> = []
+            while s.step()? is .Row { pids.push(s.column_text(0)?) }
+            pids
+        } {
+            .Ok(pids) if pids.len() == 1u64 => pids[0].clone(),
+            .Ok(_) => return .Err { message: "Specify the project for these directories", problem_code: .Some("project_required") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+    let proj_info: Option<(str, str, bool)> = match try {
+        let s = db.prepare("SELECT name, kind, archived FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, resolved_pid)?
+        let r: Option<(str, str, bool)> = match s.step()? {
+            .Row => .Some((s.column_text(0)?, s.column_text(1)?, s.column_i64(2) != 0i64)),
+            .Done => .None,
+        }
+        r
+    } {
+        .Ok(p) => p,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some((proj_name, proj_kind, proj_archived)) = proj_info else {
+        return .Err { message: "Project not found", problem_code: .Some("unknown_project") }
+    }
+    if proj_kind == "project" && proj_archived {
+        return .Err { message: "Restore the project first.", problem_code: .Some("project_archived") }
+    }
+    let all_requested: Vec<str> = []
+    for i in 0..agent_ids.len() { all_requested.push(agent_ids[i].clone()) }
+    if steward_opt is .Some(st) && !st.is_empty() { all_requested.push(st.clone()) }
+    let unique_agents = domain_conv_dedup_strs(all_requested)
+    if proj_kind == "project" && unique_agents.len() > 1u64 {
+        return .Err { message: "A project chat has one agent.", problem_code: .Some("one_agent") }
+    }
+    let chosen_aid: Option<str> = if !unique_agents.is_empty() { .Some(unique_agents[0].clone()) } else { .None }
+    if proj_kind == "project" && chosen_aid.is_none() {
+        return .Err { message: "Choose an agent for this chat.", problem_code: .Some("agent_required") }
+    }
+    let chosen_name = proj_name.clone()
+    if chosen_aid is .Some(aid) {
+        let a_opt = match try domain_conv_get_agent(db, aid) {
+            .Ok(a) => a,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(ag) = a_opt else {
+            return .Err { message: "Choose a project agent.", problem_code: .Some("unknown_agent") }
+        }
+        chosen_name = ag.name
+    }
+    let use_dirs = if !dir_ids.is_empty() {
+        dir_ids
+    } else {
+        match try domain_conv_project_dirs(db, resolved_pid) {
+            .Ok(d) => d,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+    let cid = match try domain_conv_next_id(db, "conv", now_ms) {
+        .Ok(id) => id,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let (name, name_source) = match custom_name {
+        .Some(n) if !n.trim().is_empty() => (n.trim(), "user"),
+        _ => (chosen_name, "agent"),
+    }
+    let is_proj_direct = proj_kind == "project"
+    let conv = DomainConvRow {
+        id: cid,
+        project_id: resolved_pid,
+        kind: "group",
+        name,
+        name_source,
+        goal: "",
+        decided: "",
+        steward_id: match chosen_aid { .Some(a) => .Some(a.clone()), .None => .None },
+        direct_agent_id: if is_proj_direct { match chosen_aid { .Some(a) => .Some(a.clone()), .None => .None } } else { .None },
+        model_override: .None,
+        archived: false,
+        archived_at: .None,
+        deleted_at: .None,
+        read_seq: 0i64,
+        last_seq: 0i64,
+        scope: if is_proj_direct { "project" } else { "free" },
+        main: false,
+        own_context: is_proj_direct,
+        task_id: .None,
+        workspace_task_id: .None,
+        workspace_directory_id: .None,
+        swarm_id: .None,
+        created_at: now_ms,
+        updated_at: now_ms,
+        is_draft: as_draft,
+        draft_dir_ids: use_dirs,
+        draft_agent_ids: unique_agents,
+    }
+    if as_draft {
+        if (try domain_conv_insert_draft_row(db, conv)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let summary = match try domain_conv_encode_summary(db, conv) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok { result_json: "{\"conversation\":$summary,\"draft\":true}", events: [] }
+    }
+    if (try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        domain_conv_persist_conv_in_tx(db, conv)?
+        db.exec("COMMIT")?
+        ()
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let summary = match try domain_conv_encode_summary(db, conv) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"conversation\":$summary}",
+        events: [HostWireOutboundEvent { target: "conversations", name: "conversation:created", data_json: summary, at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_discard_draft(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.discardDraft requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let existed = match try domain_conv_load_draft(db, cid) {
+        .Ok(opt) => opt.is_some(),
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !existed {
+        return .Ok { result_json: "{\"discarded\":false}", events: [] }
+    }
+    // Collect staged draft attachments so we unlink their files on disk cleanly.
+    let staged_files: Vec<(str, str)> = match try {
+        let q = db.prepare("SELECT id, name FROM _conv_draft_attachments WHERE conversation_id = ?1;")?
+        defer q.finalize_quiet()
+        q.bind_text(1, cid)?
+        let out: Vec<(str, str)> = []
+        while q.step()? is .Row {
+            out.push((q.column_text(0)?, q.column_text(1)?))
+        }
+        out
+    } {
+        .Ok(list) => list,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if (try {
+        let s = db.prepare("DELETE FROM _conv_drafts WHERE id = ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, cid)?
+        let _ = s.step()?
+        let _ = conv_delete_workspace_draft(db, cid)?
+        let sa = db.prepare("DELETE FROM _conv_draft_attachments WHERE conversation_id = ?1;")?
+        defer sa.finalize_quiet()
+        sa.bind_text(1, cid)?
+        let _ = sa.step()?
+        ()
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    for i in 0..staged_files.len() {
+        let (aid, fname) = staged_files[i]
+        let rel = "attachments/$cid/$aid-$fname"
+        if domain_attachments_verify_contained(rt.subs.data_dir, rel, false) is .Ok(full) {
+            std.sys.Fs.remove(full) ?? ()
+        }
+    }
+    .Ok {
+        result_json: "{\"discarded\":true}",
+        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "target:missing", data_json: "null", at_ms: now_ms }],
+    }
+}
+
+priv fn domain_conv_handle_update(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.update requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    let archived_opt = acp_json_opt_bool(doc, "archived")
+    if archived_opt is .Some(true) {
+        if (try domain_conv_get_global_leader(db)) is .Ok(.Some((gl_cid, _))) && gl_cid == cid {
+            return .Err {
+                message: "Change or unset the global Leader before archiving this chat.",
+                problem_code: .Some("global_leader_chat"),
+            }
+        }
+        let req_busy = match try host_sql_exists_1(
+            db,
+            "SELECT 1 FROM agent_request WHERE status IN ('queued', 'working') AND (?1 = from_conversation_id OR ?1 = to_conversation_id) LIMIT 1;",
+            cid,
+        ) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let busy = req_busy || match try domain_conv_is_busy(db, rt, cid) {
+            .Ok(b) => b,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if busy {
+            return .Err {
+                message: "Cannot archive conversation while a reply or turn is in flight.",
+                problem_code: .Some("conversation_busy"),
+            }
+        }
+    }
+
+    let next_name = match acp_json_opt_str(doc, "name") {
+        .Some(n) => n.trim(),
+        .None => conv.name.clone(),
+    }
+    let next_name_source = if acp_json_opt_str(doc, "name").is_some() { "user" } else { conv.name_source.clone() }
+    let next_goal = acp_json_opt_str(doc, "goal") ?? conv.goal.clone()
+    let next_decided = acp_json_opt_str(doc, "decided") ?? conv.decided.clone()
+    let next_archived = archived_opt ?? conv.archived
+    let next_archived_at: Option<i64> = match archived_opt {
+        .Some(true) => .Some(conv.archived_at ?? now_ms),
+        .Some(false) => .None,
+        .None => conv.archived_at,
+    }
+
+    // Optional directoryIds update (legacy non-direct project topics only).
+    let update_dirs = acp_json_opt_field(doc, "directoryIds").is_some()
+    let new_dirs = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "directoryIds"))
+    if update_dirs {
+        if conv.scope != "project" {
+            return .Err { message: "This chat is not in a project, so it works in no directory of one.", problem_code: .Some("directory_not_in_project") }
+        }
+        if new_dirs.is_empty() {
+            return .Err { message: "A chat works in at least one directory.", problem_code: .Some("directories_incomplete") }
+        }
+        if conv.direct_agent_id.is_some() {
+            return .Err { message: "Manage directories on the project.", problem_code: .Some("project_directories") }
+        }
+        // Verify every requested directory actually belongs to `conv.project_id`.
+        for i in 0..new_dirs.len() {
+            let belongs = match try {
+                let ds = db.prepare(
+                    "SELECT 1 FROM project_directory WHERE project_id = ?1 AND directory_id = ?2 LIMIT 1;",
+                )?
+                defer ds.finalize_quiet()
+                ds.bind_text(1, conv.project_id)?
+                ds.bind_text(2, new_dirs[i])?
+                ds.step()? is .Row
+            } {
+                .Ok(v) => v,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            if !belongs {
+                return .Err {
+                    message: "Directory '${new_dirs[i]}' does not belong to this project.",
+                    problem_code: .Some("directory_not_in_project"),
+                }
+            }
+        }
+    }
+
+    if (try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        let upd = db.prepare(
+            "UPDATE conversation
+             SET name = ?1, name_source = ?2, goal = ?3, decided = ?4,
+                 archived = ?5, archived_at = ?6, updated_at = ?7
+             WHERE id = ?8;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_text(1, next_name)?
+        upd.bind_text(2, next_name_source)?
+        upd.bind_text(3, next_goal)?
+        upd.bind_text(4, next_decided)?
+        upd.bind_bool(5, next_archived)?
+        upd.bind_opt_i64(6, next_archived_at)?
+        upd.bind_i64(7, now_ms)?
+        upd.bind_text(8, cid)?
+        let _ = upd.step()?
+
+        if update_dirs {
+            let del_d = db.prepare("DELETE FROM conversation_directory WHERE conversation_id = ?1;")?
+            defer del_d.finalize_quiet()
+            del_d.bind_text(1, cid)?
+            let _ = del_d.step()?
+            for i in 0..new_dirs.len() {
+                let ins_d = db.prepare("INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?1, ?2, ?3);")?
+                defer ins_d.finalize_quiet()
+                ins_d.bind_text(1, cid)?
+                ins_d.bind_text(2, new_dirs[i])?
+                ins_d.bind_i64(3, i.to_i64())?
+                let _ = ins_d.step()?
+            }
+        }
+        db.exec("COMMIT")?
+        ()
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let updated = match try domain_conv_load_persisted(db, cid) {
+        .Ok(.Some(u)) => u,
+        _ => return .Err { message: "Conversation not found", problem_code: .Some("not_found") },
+    }
+    let summary = match try domain_conv_encode_summary(db, updated) {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:updated", data_json: summary.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "channels", name: "channels:updated", data_json: summary.clone(), at_ms: now_ms },
+    ]
+    if archived_opt.is_some() {
+        evs.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: summary.clone(), at_ms: now_ms })
+    }
+    .Ok {
+        result_json: "{\"conversation\":$summary}",
+        events: move evs,
+    }
+}
+
+priv fn domain_conv_handle_delete_archived(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let ids = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "conversationIds"))
+    if ids.is_empty() {
+        return .Err { message: "Choose archived chats.", problem_code: .Some("bad_args") }
+    }
+    let deleted: Vec<str> = []
+    if (try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+        for i in 0..ids.len() {
+            let cid = ids[i]
+            let .Some(c) = domain_conv_load_persisted(db, cid)? else { continue }
+            if !c.archived || domain_conv_is_task_or_swarm(c) || c.kind != "group" { continue }
+            if domain_conv_is_busy(db, rt, cid)? { continue }
+            let req_busy = {
+                let rs = db.prepare(
+                    "SELECT 1 FROM agent_request WHERE status IN ('queued', 'working')
+                     AND (?1 = from_conversation_id OR ?1 = to_conversation_id) LIMIT 1;",
+                )?
+                defer rs.finalize_quiet()
+                rs.bind_text(1, cid)?
+                rs.step()? is .Row
+            }
+            if req_busy { continue }
+            let upd = db.prepare("UPDATE conversation SET deleted_at = ?1 WHERE id = ?2 AND archived = 1 AND deleted_at IS NULL;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, cid)?
+            let _ = upd.step()?
+            deleted.push(cid.clone())
+        }
+        db.exec("COMMIT")?
+        ()
+    }) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let arr = host_json_encode_str_array(deleted)
+    .Ok {
+        result_json: "{\"deleted\":$arr}",
+        events: [HostWireOutboundEvent { target: "archivedConversations", name: "conversation:deleted", data_json: arr, at_ms: now_ms }],
+    }
+}
+
+// ============================================================================
+// P0 Op Handler 10: `conversations.send`
+//   - PM 144: `clientMutationId` & `(conversation_id, client_id)` dedup BEFORE
+//     volatile draft lookup!
+//   - ADR-0001: Default `mode = "steer"` while running; explicit `mode = "queue"` queues.
+// ============================================================================
+
+// The client tracks optimistic deliveries by message.id. Match the sender's
+// 1..128 UTF-16 unit limit, excluding embedded NULs in SQLite keys.
+priv fn domain_conv_valid_client_id(id: str) -> bool {
+    let units = 0u64
+    let i = 0u64
+    while i < id.len() {
+        let ch = std.text.decode_char(id, i)
+        if ch.c == 0u32 || ch.len == 0u64 { return false }
+        units += if ch.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if units > 128u64 { return false }
+        i += ch.len
+    }
+    units > 0u64
+}
+
+// Legacy Blood rows and channel-generated keys only store clientId in data.
+priv fn domain_conv_find_by_client_id(
+    db: SqliteDb,
+    cid: str,
+    client_id: str,
+) -> Option<DomainMessageRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id FROM message
+         WHERE conversation_id = ?1 AND author = 'user'
+           AND json_extract(data, '$.clientId') = ?2
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    stmt.bind_text(2, client_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => domain_conv_load_message(db, stmt.column_text(0)?)?,
+    }
+}
+
+priv fn domain_conv_reconstruct_send_result(
+    db: SqliteDb,
+    user_msg: DomainMessageRow,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, conversation_id, seq, kind, author, agent_id, text, thinking, status,
+                revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at
+         FROM message
+         WHERE conversation_id = ?1 AND reply_to_id = ?2
+         ORDER BY seq ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, user_msg.conversation_id)?
+    stmt.bind_text(2, user_msg.id)?
+    let replies: Vec<DomainMessageRow> = []
+    while stmt.step()? is .Row {
+        replies.push(DomainMessageRow {
+            id: stmt.column_text(0)?,
+            conversation_id: stmt.column_text(1)?,
+            seq: stmt.column_i64(2),
+            kind: stmt.column_text(3)?,
+            author: stmt.column_text(4)?,
+            agent_id: stmt.column_text_opt(5)?,
+            text: stmt.column_text(6)?,
+            thinking: stmt.column_text(7)?,
+            status: stmt.column_text(8)?,
+            revision: stmt.column_i64(9),
+            mentions_json: stmt.column_text(10)?,
+            root_message_id: stmt.column_text_opt(11)?,
+            reply_to_id: stmt.column_text_opt(12)?,
+            data_json: stmt.column_text(13)?,
+            created_at: stmt.column_i64(14),
+            updated_at: stmt.column_i64(15),
+        })
+    }
+    let b = host_str_bytes(user_msg.data_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let (joined, woke): (Vec<str>, Vec<str>) = match try cur.next_doc() {
+        .Ok(.Some(d)) => (domain_conv_json_str_array(d, "joined"), domain_conv_json_str_array(d, "woke")),
+        _ => ([], []),
+    }
+    let pending_steer = conv_steer_is_pending(db, user_msg.id)?
+    let nobody = replies.is_empty() && joined.is_empty() && woke.is_empty() && !pending_steer
+    domain_conv_encode_send_result(user_msg, replies, joined, nobody)
+}
+
+priv fn domain_conv_encode_send_result(
+    user_msg: DomainMessageRow,
+    replies: Vec<DomainMessageRow>,
+    joined: Vec<str>,
+    nobody: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"message\":")
+    out.push_str(domain_conv_encode_message(user_msg))
+    out.push_str(",\"replies\":[")
+    for i in 0..replies.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(domain_conv_encode_message(replies[i]))
+    }
+    out.push_str("],\"joined\":")
+    out.push_str(host_json_encode_str_array(joined))
+    out.push_str(",\"nobody\":")
+    out.push_str(if nobody { "true" } else { "false" })
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn domain_conv_active_reply_for_agent(
+    db: SqliteDb,
+    cid: str,
+    agent_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id FROM message
+         WHERE conversation_id = ?1 AND author = 'agent' AND agent_id = ?2
+           AND status IN ('working', 'waiting_for_input')
+         ORDER BY seq DESC LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    stmt.bind_text(2, agent_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_text(0)?),
+        .Done => .None,
+    }
+}
+
+priv fn domain_conv_insert_reply(
+    db: SqliteDb, cid: str, aid: str, user_msg_id: str, last_seq: i64, reply_status: str, now_ms: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let reply_id = domain_conv_next_id(db, "reply", now_ms)?
+
+    let ins_r = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', ?5, 1, '[]', ?6, ?6, '{}', ?7, ?7);",
+    )?
+    defer ins_r.finalize_quiet()
+    ins_r.bind_text(1, reply_id)?
+    ins_r.bind_text(2, cid)?
+    ins_r.bind_i64(3, last_seq)?
+    ins_r.bind_text(4, aid)?
+    ins_r.bind_text(5, reply_status)?
+    ins_r.bind_text(6, user_msg_id)?
+    ins_r.bind_i64(7, now_ms)?
+    let _ = ins_r.step()?
+
+    if reply_status == "queued" {
+        let ins_q = db.prepare(
+            "INSERT INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+             VALUES (?1, ?2, ?3, ?4, NULL, 0);",
+        )?
+        defer ins_q.finalize_quiet()
+        ins_q.bind_text(1, cid)?
+        ins_q.bind_text(2, user_msg_id)?
+        ins_q.bind_text(3, reply_id)?
+        ins_q.bind_text(4, aid)?
+        let _ = ins_q.step()?
+    }
+
+    reply_id
+}
+
+priv fn domain_conv_steer_session(rt: HostRuntimeState, cid: str, aid: str, rid: str) -> Option<u64> {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.agent_id == aid && s.conversation_id == .Some(cid.clone()) && s.active_turn_id == .Some(rid.clone())
+            && host_api_session_supports_steer(s) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct ConvSteerSendReq {
+    session_idx: u64
+    message_id: str
+    agent_id: str
+    reply_id: str
+    text: str
+    seen_seq: i64
+    at_ms: i64
+}
+
+// Record the recipient before writing to ACP. A missing receipt never authorizes replay.
+priv fn domain_conv_send_steer(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    req: ConvSteerSendReq,
+) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let ack = match host_api_session_send_steer(mut rt.sessions[req.session_idx], req.reply_id, req.text) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let token = ext_str(std.json.Cursor.new(ack), "requestId")
+    let input_id = if !token.is_empty() { token.clone() } else { "steer-${req.message_id}-${req.at_ms}" }
+    let _ = conv_steer_begin_sending(db, req.message_id, req.agent_id, input_id, req.seen_seq)?
+    if !token.is_empty() && domain_conv_find_substr(ack, "\"accepted\":true").is_some() {
+        db.with_transaction() {
+            let _ = conv_steer_confirm_tx(db, req.message_id, req.agent_id, req.reply_id, .Some(req.seen_seq), true, req.at_ms)?
+        }?
+    }
+    true
+}
+
+priv fn domain_conv_steer_receipt(
+    db: SqliteDb, rid: str, token: str, accepted: bool, at: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let queued: Option<str> = .None
+    db.with_transaction() {
+        let ack = db.prepare("UPDATE steer_intent SET request_id=?1, outcome=?2
+            WHERE input_id=?1 AND reply_id=?3 AND outcome IS NULL RETURNING message_id, agent_id, seen;")?
+        defer ack.finalize_quiet()
+        ack.bind_text(1, token)?
+        ack.bind_text(2, if accepted { "accepted" } else { "rejected" })?
+        ack.bind_text(3, rid)?
+        if ack.step()? is .Row {
+            let mid = ack.column_text(0)?
+            let aid = ack.column_text(1)?
+            let seen_opt = ack.column_i64_opt(2)?
+            if accepted {
+                let _ = conv_steer_confirm_tx(db, mid, aid, rid, seen_opt, true, at)?
+            } else {
+                let is_task = host_sql_query_opt_text_1(
+                    db,
+                    "SELECT c.task_id FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE m.id = ?1 LIMIT 1;",
+                    mid,
+                )?.is_some()
+                queued = conv_steer_fallback_tx(db, mid, aid, is_task, at)?
+            }
+        }
+    }?
+    queued
+}
+
+priv fn domain_conv_handle_send(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.send requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let text = (acp_json_opt_str(doc, "text") ?? "").trim()
+    let mode_opt = acp_json_opt_str(doc, "mode")
+    if mode_opt is .Some(m) && m != "steer" && m != "queue" {
+        return .Err { message: "$m is not a way to send", problem_code: .Some("unknown_mode") }
+    }
+    // ADR-0001: Default mode is ALWAYS `"steer"` when omitted!
+    let delivery_mode = mode_opt ?? "steer"
+    let expected_agent = acp_json_opt_str(doc, "expectedAgentId")
+    let mentions = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "mentions"))
+    let into_opt = acp_json_opt_str(doc, "into")
+    let client_id_opt = acp_json_opt_str(doc, "clientId")
+    if client_id_opt is .Some(id) && !domain_conv_valid_client_id(id) {
+        return .Err { message: "clientId must be 1 to 128 characters", problem_code: .Some("bad_client_id") }
+    }
+    let client_mut_id_opt = acp_json_opt_str(doc, "clientMutationId")
+    let channel_cur_opt = acp_json_opt_field(doc, "channel")
+    let collab_cur_opt = acp_json_opt_field(doc, "collabRequest")
+    let attachment_ids = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "attachments"))
+    let blocks_json_opt = match domain_conv_parse_blocks_json(doc) {
+        .Ok(b) => b,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let artifact_refs_json_opt = match domain_conv_parse_artifact_refs_json(db, doc) {
+        .Ok(a) => a,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if text.is_empty() && attachment_ids.is_empty() && artifact_refs_json_opt.is_none() {
+        return .Err { message: "there is nothing in the message to send", problem_code: .Some("empty") }
+    }
+
+    // Validate `clientMutationId` syntax before opening write transaction.
+    if client_mut_id_opt is .Some(cmid) {
+        if (try host_mutation_validate_id(cmid)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("bad_mutation_id") }
+        }
+    }
+
+    let tx_out: Result<(str, Vec<HostWireOutboundEvent>), (str, str)> = match try {
+        db.exec("BEGIN IMMEDIATE")?
+        errdefer { db.exec("ROLLBACK") ?? () }
+
+        // ================================================================
+        // PM 144: Check durable dedup keys FIRST BEFORE volatile draft lookup!
+        // ================================================================
+        let mut_dedup_pending: Option<(str, str)> = .None
+        if client_mut_id_opt is .Some(cmid) {
+            match host_mutation_dedup_check(db, caller, cmid, "conversations.send", args_raw, now_ms)? {
+                .Replay { response_json } => {
+                    db.exec("COMMIT")?
+                    return .Ok { result_json: response_json, events: [] }
+                },
+                .Conflict { detail } => {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err { message: detail, problem_code: .Some("mutation_id_conflict") }
+                },
+                .Miss { dedup_key, payload_hash } => {
+                    mut_dedup_pending = .Some((dedup_key, payload_hash))
+                },
+            }
+        }
+        let eff_client_id_opt: Option<str> = client_id_opt.clone()
+        let channel_mark_json_opt: Option<str> = .None
+        if channel_cur_opt is .Some(ch_cur) && acp_json_kind_or_null(ch_cur) == .Object {
+            let ch_id = (acp_json_opt_str(ch_cur, "channelId") ?? "").trim()
+            let ch_plat = (acp_json_opt_str(ch_cur, "platform") ?? "").trim()
+            let ch_sender = (acp_json_opt_str(ch_cur, "senderId") ?? "").trim()
+            let ch_ext_id = (acp_json_opt_str(ch_cur, "messageId") ?? "").trim()
+            let ch_reply_to = acp_json_opt_str(ch_cur, "replyTo") ?? ""
+            match domain_channels_admit_inbound_tx(db, ChannelInboundAdmitInput {
+                channel_id: ch_id.clone(),
+                platform: ch_plat.clone(),
+                sender_id: ch_sender.clone(),
+                external_message_id: ch_ext_id.clone(),
+                conversation_id: cid.clone(),
+            }, now_ms)? {
+                .Admit { client_id: ch_client_id, .. } => {
+                    if eff_client_id_opt is .None {
+                        eff_client_id_opt = .Some(ch_client_id)
+                    }
+                    let cw = std.json.Writer.with_capacity(192)
+                    cw.begin_object()
+                    cw.field_str("channelId", ch_id)
+                    if !ch_plat.is_empty() { cw.field_str("platform", ch_plat) }
+                    cw.field_str("senderId", ch_sender)
+                    cw.field_str("messageId", ch_ext_id)
+                    if !ch_reply_to.is_empty() { cw.field_str("replyTo", ch_reply_to) }
+                    cw.end_object()
+                    channel_mark_json_opt = .Some(cw.finish())
+                },
+                .DuplicateRejected { .. } => {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err {
+                        message: "This channel message was previously rejected.",
+                        problem_code: .Some("channel_rejected"),
+                    }
+                },
+                .Unauthorized { .. } => {
+                    // Commit durable `channel_rejection` + `dropped_count` so message is NEVER replayed!
+                    db.exec("COMMIT")?
+                    return .Err {
+                        message: "Sender is not authorized on this channel.",
+                        problem_code: .Some("channel_unauthorized"),
+                    }
+                },
+                .ChannelUnavailable { reason } => {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err {
+                        message: reason,
+                        problem_code: .Some("channel_unavailable"),
+                    }
+                },
+            }
+        }
+        if eff_client_id_opt is .Some(client_id) && !client_id.is_empty() {
+            let prior: Option<DomainMessageRow> = if client_id_opt.is_some() { domain_conv_load_message(db, client_id)? } else { .None }
+            if prior.is_none() { prior = domain_conv_find_by_client_id(db, cid, client_id)? }
+            if prior is .Some(existing_msg) {
+                if existing_msg.conversation_id != cid || existing_msg.author != "user" {
+                    db.exec("ROLLBACK")?
+                    return .Err { message: "clientId is taken", problem_code: .Some("client_id_taken") }
+                }
+                let replayed = domain_conv_reconstruct_send_result(db, existing_msg)?
+                if mut_dedup_pending is .Some((dkey, phash)) {
+                    host_mutation_dedup_record(db, HostMutationDedupEntry {
+                        dedup_key: dkey,
+                        op: "conversations.send",
+                        payload_hash: phash,
+                        response_json: replayed.clone(),
+                        now_ms,
+                        ttl_ms: HOST_MUTATION_DEDUP_TTL_MS,
+                    })?
+                }
+                db.exec("COMMIT")?
+                return .Ok { result_json: replayed, events: [] }
+            }
+        }
+
+        // Now resolve persisted conversation OR atomically promote draft!
+        let conv_opt = domain_conv_load_persisted(db, cid)?
+        let conv = match conv_opt {
+            .Some(c) => c,
+            .None => {
+                let draft_opt = domain_conv_load_draft(db, cid)?
+                let .Some(draft) = draft_opt else {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+                }
+                domain_conv_persist_conv_in_tx(db, draft)?
+                let del_draft = db.prepare("DELETE FROM _conv_drafts WHERE id = ?1;")?
+                defer del_draft.finalize_quiet()
+                del_draft.bind_text(1, cid)?
+                let _ = del_draft.step()?
+                let _ = conv_delete_workspace_draft(db, cid)?
+                // Materialize any attachments staged while this conversation was a draft.
+                let reg_att = db.prepare(
+                    "INSERT OR IGNORE INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at)
+                     SELECT id, conversation_id, NULL, name, content_type, size, sha256, 0, created_at
+                     FROM _conv_draft_attachments WHERE conversation_id = ?1;",
+                )?
+                defer reg_att.finalize_quiet()
+                reg_att.bind_text(1, cid)?
+                let _ = reg_att.step()?
+                let del_da = db.prepare("DELETE FROM _conv_draft_attachments WHERE conversation_id = ?1;")?
+                defer del_da.finalize_quiet()
+                del_da.bind_text(1, cid)?
+                let _ = del_da.step()?
+                match domain_conv_load_persisted(db, cid)? {
+                    .Some(promoted) => promoted,
+                    .None => fail ServerError.Assertion { detail: "draft promotion missing row" },
+                }
+            },
+        }
+        if conv.archived {
+            db.exec("ROLLBACK") ?? ()
+            return .Err { message: "This conversation is archived.", problem_code: .Some("archived") }
+        }
+        let recipient = domain_conv_leader_of(conv)
+        if expected_agent is .Some(exp) && !exp.is_empty() {
+            let matches = match recipient { .Some(r) => r == exp, .None => false }
+            if !matches {
+                db.exec("ROLLBACK") ?? ()
+                return .Err { message: "The chat agent changed. Try again.", problem_code: .Some("leader_changed") }
+            }
+        }
+
+        // M-059: Check TaskSchedule lane policy for task & bug-review conversations!
+        let task_sched_opt = conv_task_schedule_for(db, conv)?
+        if task_sched_opt is .Some(tsched) {
+            if tsched.is_review_chat {
+                db.exec("ROLLBACK") ?? ()
+                return .Err { message: "Send messages to the main task.", problem_code: .Some("task_executor_only") }
+            }
+            for mi in 0..mentions.len() {
+                if conv.steward_id != .Some(mentions[mi].clone()) {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err { message: "Only the task executor can answer here.", problem_code: .Some("task_executor_only") }
+                }
+            }
+            if attachment_ids.is_empty() && conv_matches_plugin_slash(rt, text) {
+                db.exec("ROLLBACK") ?? ()
+                return .Err {
+                    message: "Plugin slash commands are executed by the host via plugins.runSlash.",
+                    problem_code: .Some("plugin_slash_intercept"),
+                }
+            }
+            if conv_task_require_executor(db, tsched.task_id, conv)? is .Err((tmsg, tcode)) {
+                db.exec("ROLLBACK") ?? ()
+                return .Err { message: tmsg, problem_code: .Some(tcode) }
+            }
+        }
+
+        // Claim attachments atomically in the same transaction.
+        let (att_owner_kind, att_owner_id) = match conv.task_id {
+            .Some(tid) if !tid.is_empty() => ("task", tid.clone()),
+            _ => ("conversation", cid.clone()),
+        }
+        let claimed_views: Vec<DomainAttachmentView> = if !attachment_ids.is_empty() {
+            match domain_attachments_claim_in_tx(db, att_owner_kind, att_owner_id, attachment_ids) {
+                .Ok(vs) => vs,
+                .Err((msg, code)) => {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err { message: msg, problem_code: .Some(code) }
+                },
+            }
+        } else {
+            []
+        }
+
+        // Validate `mentions` on direct/free chats: cannot address a different recipient.
+        let is_direct_chat = conv.direct_agent_id.is_some() || conv.scope == "free"
+        if is_direct_chat && !mentions.is_empty() {
+            let expected_rec = recipient ?? ""
+            for i in 0..mentions.len() {
+                if mentions[i] != expected_rec {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err {
+                        message: "Direct chats cannot address a different agent.",
+                        problem_code: .Some("wrong_agent"),
+                    }
+                }
+            }
+        }
+
+        // Determine target agents to wake/steer.
+        let targets: Vec<str> = if !mentions.is_empty() {
+            mentions
+        } else if recipient is .Some(r) && !r.is_empty() {
+            [r.clone()]
+        } else {
+            let parts = domain_conv_participants(db, conv)?
+            if parts.len() == 1u64 { [parts[0].agent_id.clone()] } else { [] }
+        }
+
+        // Fail closed when the target agent or project resides on an offline / identity-mismatched
+        // remote SSH machine, or when a non-git project and agent reside on different machines.
+        if !targets.is_empty() {
+            let primary_mid = host_sql_primary_machine_id(db)?
+            let has_proj = false
+            let proj_mid = "primary"
+            let proj_mode = "local"
+            if !conv.project_id.is_empty() {
+                let ps = db.prepare("SELECT COALESCE(machine_id, 'primary'), COALESCE(project_mode, 'local') FROM project WHERE id = ?1 LIMIT 1;")?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, conv.project_id)?
+                if ps.step()? is .Row {
+                    has_proj = true
+                    proj_mid = ps.column_text(0)?
+                    proj_mode = ps.column_text(1)?
+                }
+            }
+            for ti in 0..targets.len() {
+                let tid = targets[ti]
+                if domain_conv_get_agent(db, tid)? is .Some(ag) {
+                    let ag_mid = ag.machine_id ?? "primary"
+                    if has_proj && proj_mode != "git" && !api_same_machine(ag_mid, proj_mid, primary_mid) {
+                        db.exec("ROLLBACK") ?? ()
+                        return .Err {
+                            message: "Agent '$tid' runs on machine '$ag_mid', not project machine '$proj_mid'.",
+                            problem_code: .Some("agent_other_machine"),
+                        }
+                    }
+                    let exec_mid = if has_proj && proj_mode != "git" { proj_mid.clone() } else { ag_mid }
+                    if !api_is_primary_machine(exec_mid, primary_mid) {
+                        let resolved = execution_resolve_target(db, exec_mid, .None, rt.writer_epoch)?
+                        match resolved {
+                            .LocalBroker { .. } | .RemoteSsh { .. } => (),
+                            other => {
+                                let (code, msg) = api_target_unavailable_msg(other)
+                                db.exec("ROLLBACK") ?? ()
+                                return .Err { message: msg, problem_code: .Some(code) }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+
+        // Partition targets into `joined` (steered active turn per ADR-0001) vs `woke` (new reply rows).
+        // When `into` is supplied, steer ONLY agents actively answering that target message/reply;
+        // if nobody is answering `into`, fall back to queued delivery without recording `data.into`.
+        let joined: Vec<str> = []
+        let steer_reply_ids: Vec<(str, str, u64)> = []
+        let woke: Vec<str> = []
+        let effective_mode = delivery_mode
+        let bind_into = false
+        if into_opt is .Some(into_id) && !into_id.is_empty() {
+            let into_stmt = db.prepare(
+                "SELECT id, agent_id FROM message
+                 WHERE conversation_id = ?1 AND author = 'agent' AND agent_id IS NOT NULL
+                   AND status IN ('working', 'waiting_for_input')
+                   AND (id = ?2 OR reply_to_id = ?2)
+                 ORDER BY seq ASC;",
+            )?
+            defer into_stmt.finalize_quiet()
+            into_stmt.bind_text(1, cid)?
+            into_stmt.bind_text(2, into_id)?
+            while into_stmt.step()? is .Row {
+                let rid = into_stmt.column_text(0)?
+                let aid = into_stmt.column_text(1)?
+                if claimed_views.is_empty() && domain_conv_steer_session(rt, cid, aid, rid) is .Some(idx) {
+                    joined.push(aid.clone())
+                    steer_reply_ids.push((aid, rid, idx))
+                } else {
+                    woke.push(aid.clone())
+                }
+            }
+            if !joined.is_empty() {
+                bind_into = true
+                effective_mode = "steer"
+            } else {
+                effective_mode = "queue"
+                if woke.is_empty() { for i in 0..targets.len() { woke.push(targets[i].clone()) } }
+            }
+        } else {
+            let force_steer = delivery_mode == "steer"
+            for i in 0..targets.len() {
+                let aid = targets[i]
+                if force_steer {
+                    if domain_conv_active_reply_for_agent(db, cid, aid)? is .Some(active_rid) {
+                        if claimed_views.is_empty() && domain_conv_steer_session(rt, cid, aid, active_rid) is .Some(idx) {
+                            joined.push(aid.clone())
+                            steer_reply_ids.push((aid.clone(), active_rid, idx))
+                            continue
+                        }
+                        effective_mode = "queue"
+                    }
+                }
+                woke.push(aid.clone())
+            }
+        }
+
+        // Allocate user message seq & id.
+        let user_seq = conv.last_seq + 1i64
+        let user_msg_id = client_id_opt ?? domain_conv_next_id(db, "msg", now_ms)?
+        let nobody = woke.is_empty() && joined.is_empty()
+
+        // Build user message `data` JSON.
+        let d_out = std.bytes.Bytes.with_capacity(256)
+        d_out.push_str("{\"delivery\":")
+        d_out.push_str(std.json.encode<str>(effective_mode))
+        if !woke.is_empty() {
+            d_out.push_str(",\"woke\":")
+            d_out.push_str(host_json_encode_str_array(woke))
+        }
+        if !joined.is_empty() {
+            d_out.push_str(",\"joined\":")
+            d_out.push_str(host_json_encode_str_array(joined))
+        }
+        if bind_into {
+            if into_opt is .Some(into_id) {
+                d_out.push_str(",\"into\":")
+                d_out.push_str(std.json.encode<str>(into_id))
+            }
+        }
+        if eff_client_id_opt is .Some(client_id) && !client_id.is_empty() {
+            d_out.push_str(",\"clientId\":")
+            d_out.push_str(std.json.encode<str>(client_id))
+        }
+        if channel_mark_json_opt is .Some(cmj) {
+            d_out.push_str(",\"channel\":")
+            d_out.push_str(cmj)
+        }
+        if blocks_json_opt is .Some(bj) {
+            d_out.push_str(",\"blocks\":")
+            d_out.push_str(bj)
+        }
+        if artifact_refs_json_opt is .Some(aj) {
+            d_out.push_str(",\"artifactRefs\":")
+            d_out.push_str(aj)
+        }
+        if !claimed_views.is_empty() {
+            d_out.push_str(",\"attachments\":[")
+            for i in 0..claimed_views.len() {
+                if i > 0 { d_out.push_byte(',') }
+                d_out.push_str(domain_attachments_encode_view(claimed_views[i]))
+            }
+            d_out.push_byte(']')
+        }
+        d_out.push_byte('}')
+        let user_data_json = d_out.into_str_lossy()
+        let mentions_json = host_json_encode_str_array(targets)
+
+        let ins_u = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'message', 'user', NULL, ?4, '', 'done', 1, ?5, ?1, NULL, ?6, ?7, ?7);",
+        )?
+        defer ins_u.finalize_quiet()
+        ins_u.bind_text(1, user_msg_id)?
+        ins_u.bind_text(2, cid)?
+        ins_u.bind_i64(3, user_seq)?
+        ins_u.bind_text(4, text)?
+        ins_u.bind_text(5, mentions_json)?
+        ins_u.bind_text(6, user_data_json)?
+        ins_u.bind_i64(7, now_ms)?
+        let _ = ins_u.step()?
+
+        // Record durable `steer_intent` rows (Phase 1 of two-phase steer, M-054).
+        // `data.joined` stays empty until RPC ack confirms delivery via `conv_steer_confirm_tx`!
+        let user_data_json_initial = if !steer_reply_ids.is_empty() {
+            // Build user `data` JSON with `joined: []` until RPC confirms!
+            let d2 = std.bytes.Bytes.with_capacity(user_data_json.len())
+            d2.push_str("{\"delivery\":")
+            d2.push_str(std.json.encode<str>(effective_mode))
+            if !woke.is_empty() {
+                d2.push_str(",\"woke\":")
+                d2.push_str(host_json_encode_str_array(woke))
+            }
+            d2.push_str(",\"joined\":[]")
+            if bind_into {
+                if into_opt is .Some(into_id) {
+                    d2.push_str(",\"into\":")
+                    d2.push_str(std.json.encode<str>(into_id))
+                }
+            }
+            if eff_client_id_opt is .Some(client_id) && !client_id.is_empty() {
+                d2.push_str(",\"clientId\":")
+                d2.push_str(std.json.encode<str>(client_id))
+            }
+            if channel_mark_json_opt is .Some(cmj) {
+                d2.push_str(",\"channel\":")
+                d2.push_str(cmj)
+            }
+            if blocks_json_opt is .Some(bj) {
+                d2.push_str(",\"blocks\":")
+                d2.push_str(bj)
+            }
+            if artifact_refs_json_opt is .Some(aj) {
+                d2.push_str(",\"artifactRefs\":")
+                d2.push_str(aj)
+            }
+            if !claimed_views.is_empty() {
+                d2.push_str(",\"attachments\":[")
+                for i in 0..claimed_views.len() {
+                    if i > 0 { d2.push_byte(',') }
+                    d2.push_str(domain_attachments_encode_view(claimed_views[i]))
+                }
+                d2.push_byte(']')
+            }
+            d2.push_byte('}')
+            d2.into_str_lossy()
+        } else {
+            user_data_json.clone()
+        }
+        if !steer_reply_ids.is_empty() {
+            let fix_u = db.prepare("UPDATE message SET data = ?1 WHERE id = ?2;")?
+            defer fix_u.finalize_quiet()
+            fix_u.bind_text(1, user_data_json_initial)?
+            fix_u.bind_text(2, user_msg_id)?
+            let _ = fix_u.step()?
+        }
+        for i in 0..steer_reply_ids.len() {
+            let (aid, rid, _) = steer_reply_ids[i]
+            conv_steer_plan_tx(db, user_msg_id, aid, rid)?
+        }
+
+        // Allocate reply rows + `conversation_input` queue slots for `woke` targets.
+        // M-059: Task conversations route through `TaskSchedule` (`conversation_input` + `task_run`),
+        // NEVER spawning a duplicate non-worktree chat reply row or chat session!
+        let last_seq = user_seq
+        let replies: Vec<DomainMessageRow> = []
+        if task_sched_opt is .Some(tsched) {
+            if !woke.is_empty() {
+                conv_task_record_input_tx(db, ConvTaskInputReq {
+                    task_id: tsched.task_id.clone(),
+                    conversation_id: cid.clone(),
+                    user_msg_id: user_msg_id.clone(),
+                    delivery_mode: effective_mode.clone(),
+                }, now_ms)?
+            }
+        } else {
+            for i in 0..woke.len() {
+                let aid = woke[i]
+                last_seq += 1i64
+                let reply_status = if effective_mode == "queue" { "queued" } else { "working" }
+                let reply_id = domain_conv_insert_reply(db, cid, aid, user_msg_id, last_seq, reply_status, now_ms)?
+                replies.push(DomainMessageRow {
+                    id: reply_id,
+                    conversation_id: cid.clone(),
+                    seq: last_seq,
+                    kind: "message",
+                    author: "agent",
+                    agent_id: .Some(aid.clone()),
+                    text: "",
+                    thinking: "",
+                    status: reply_status,
+                    revision: 1i64,
+                    mentions_json: "[]",
+                    root_message_id: .Some(user_msg_id.clone()),
+                    reply_to_id: .Some(user_msg_id.clone()),
+                    data_json: "{}",
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                })
+            }
+        }
+
+        // Advance `conversation.last_seq`, `read_seq` (for user's own message), and `updated_at`.
+        let next_read_seq = if conv.read_seq < user_seq { user_seq } else { conv.read_seq }
+        let upd_c = db.prepare(
+            "UPDATE conversation SET last_seq = ?1, read_seq = ?2, updated_at = ?3 WHERE id = ?4;",
+        )?
+        defer upd_c.finalize_quiet()
+        upd_c.bind_i64(1, last_seq)?
+        upd_c.bind_i64(2, next_read_seq)?
+        upd_c.bind_i64(3, now_ms)?
+        upd_c.bind_text(4, cid)?
+        let _ = upd_c.step()?
+
+        if collab_cur_opt is .Some(ccur) && acp_json_kind_or_null(ccur) == .Object {
+            let c_kind = acp_json_opt_str(ccur, "kind") ?? "consult"
+            let c_to_agent = acp_json_opt_str(ccur, "toAgentId") ?? ""
+            let c_from_agent = acp_json_opt_str(ccur, "fromAgentId") ?? (match recipient { .Some(r) => r.clone(), .None => "" })
+            let c_to_proj = acp_json_opt_str(ccur, "toProjectId")
+            let c_depth = acp_json_opt_i64(ccur, "depth") ?? 0i64
+            let c_dedup = acp_json_opt_str(ccur, "dedupKey")
+            let c_from_reply = acp_json_opt_str(ccur, "fromReplyId")
+            let _ = domain_collab_submit_request_tx(db, CollabSubmitInput {
+                kind: c_kind,
+                text: text.clone(),
+                depth: c_depth,
+                from_agent_id: c_from_agent,
+                from_project_id: .Some(conv.project_id.clone()),
+                from_conversation_id: .Some(cid.clone()),
+                from_reply_id: c_from_reply,
+                to_agent_id: c_to_agent,
+                to_project_id: c_to_proj,
+                dedup_key: c_dedup,
+            }, now_ms)?
+        }
+
+        let user_row = DomainMessageRow {
+            id: user_msg_id,
+            conversation_id: cid.clone(),
+            seq: user_seq,
+            kind: "message",
+            author: "user",
+            agent_id: .None,
+            text,
+            thinking: "",
+            status: "done",
+            revision: 1i64,
+            mentions_json,
+            root_message_id: .Some(user_msg_id.clone()),
+            reply_to_id: .None,
+            data_json: user_data_json,
+            created_at: now_ms,
+            updated_at: now_ms,
+        }
+        let result_json = domain_conv_encode_send_result(user_row, replies, joined, nobody)
+
+        if mut_dedup_pending is .Some((dkey, phash)) {
+            host_mutation_dedup_record(db, HostMutationDedupEntry {
+                dedup_key: dkey,
+                op: "conversations.send",
+                payload_hash: phash,
+                response_json: result_json.clone(),
+                now_ms,
+                ttl_ms: HOST_MUTATION_DEDUP_TTL_MS,
+            })?
+        }
+
+        db.exec("COMMIT")?
+        for reply in replies {
+            if !host_vec_contains_str(rt.pending_replies, reply.id) {
+                rt.pending_replies.push(reply.id.clone())
+            }
+        }
+        let is_task_conv = task_sched_opt.is_some()
+        for (aid, rid, idx) in steer_reply_ids {
+            let sent_ok = domain_conv_send_steer(db, mut rt, ConvSteerSendReq {
+                session_idx: idx,
+                message_id: user_row.id.clone(),
+                agent_id: aid.clone(),
+                reply_id: rid.clone(),
+                text: user_row.text.clone(),
+                seen_seq: user_seq,
+                at_ms: now_ms,
+            })?
+            if !sent_ok {
+                let fb_opt = db.with_transaction() {
+                    conv_steer_fallback_tx(db, user_row.id, aid, is_task_conv, now_ms)?
+                }?
+                if fb_opt is .Some(fb_rid) && !host_vec_contains_str(rt.pending_replies, fb_rid) {
+                    rt.pending_replies.push(fb_rid)
+                }
+            }
+        }
+        if !is_task_conv {
+            if (try conv_titles_after_user_message(db, cid, user_row.id, now_ms)) is .Err(_) {
+                ()
+            }
+        }
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "conversations.$cid", name: "message:created", data_json: result_json.clone(), at_ms: now_ms },
+        ]
+        if task_sched_opt is .Some(ts) {
+            evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: result_json.clone(), at_ms: now_ms })
+            evs.push(HostWireOutboundEvent { target: "tasks.${ts.task_id}", name: "task:updated", data_json: result_json.clone(), at_ms: now_ms })
+        }
+        (result_json, move evs)
+    } {
+        .Ok(v) => .Ok(v),
+        .Err(err) => .Err((err.format(), "db_error")),
+    }
+    match move tx_out {
+        .Ok((result_json, events)) => .Ok { result_json, events: move events },
+        .Err((msg, code)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+

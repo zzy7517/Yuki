@@ -6,7 +6,7 @@ import { access, readFile, stat } from "node:fs/promises";
 import { constants, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import { utcInstantFromDate, type AccountUsageWindow } from "@botiverse/oar";
+import { utcInstantFromDate, type AccountUsageWindow } from "./contracts";
 import {
   SUBSCRIPTION_SOURCES,
   providerBrand,

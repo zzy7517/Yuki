@@ -197,8 +197,8 @@ export class BackendPool {
         return headers;
       },
       this.options.fetch,
-      () => {
-        this.options.oauth.rejected(this.options.catalog, row.id);
+      async () => {
+        await this.options.oauth.rejected(this.options.catalog, row.id);
       },
     );
   }

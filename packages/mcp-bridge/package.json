@@ -6,16 +6,16 @@
   "description": "MCP transport and request correlation for local and remote sessions.",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/local-bridge.ts",
+    ".": "./src/index.ts",
     "./line-reader": "./src/line-reader.mjs",
     "./socket-shim": "./src/socket-shim.mjs",
     "./jsonrpc": "./src/jsonrpc-bridge.ts"
   },
   "scripts": {
+    "test": "vitest --run --passWithNoTests",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@botiverse/oar": "0.159.1",
     "@yuki/native": "*",
     "@yuki/json": "*"
   }

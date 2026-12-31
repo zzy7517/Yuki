@@ -1,0 +1,1610 @@
+namespace yuki_server
+
+// ============================================================================
+// D09 Attachments (`native/server/domain_attachments.blood` · Tier L2)
+//
+// Owns `attachment` table metadata + `<dataDir>/attachments/` chunked & whole files.
+// Canonical P0 Wire Op (1/1):
+//   - `attachments.readChunk` (replaces legacy `attachments.get`; seek/range-read)
+// Also exports:
+//   - `domain_attachments_http_get` for HTTP `GET /attachments/<id>`
+//   - Exact 12-type+ binary magic header verifier (`media-header.ts` parity)
+//   - Unified chunked upload, whole-file `save`, `drop`, `claim_in_tx`, `keep_in_tx`,
+//     `unclaim_in_tx`, `sweep` (GC + empty owner dir prune), and full-read helpers
+//     shared across conversations, tasks, browser downloads, and channels.
+// ============================================================================
+
+/// Maximum attachment file size (20 MiB, `MAX_ATTACHMENT_BYTES` in `attachments.ts`).
+pub const DOMAIN_ATTACH_MAX_BYTES: u64 = 20_971_520
+
+/// Maximum file bytes carried in one `attach` / `readChunk` frame (384 KiB, `ATTACH_CHUNK_BYTES`).
+pub const DOMAIN_ATTACH_CHUNK_BYTES: u64 = 393_216
+
+/// Maximum number of attachments carried by a single message (`MAX_ATTACHMENTS`).
+pub const DOMAIN_ATTACH_MAX_COUNT: u64 = 10
+
+/// Maximum chunk count for one file (`ceil(20 MiB / 384 KiB) + 1 = 56`).
+pub const DOMAIN_ATTACH_MAX_CHUNKS: i64 = 56
+
+/// Default TTL (24 hours in ms) before unsent draft attachments & orphans are swept (`DRAFT_ATTACHMENT_TTL`).
+pub const DOMAIN_ATTACH_DRAFT_TTL_MS: i64 = 86_400_000
+
+/// Maximum sanitized filename length (`NAME_MAX` in `apps/host/src/attachments.ts`).
+priv const DOMAIN_ATTACH_NAME_MAX: u64 = 120
+
+/// Attachment view matching `AttachmentView` in `@yuki/client-contracts/src/attachments.ts`.
+pub struct DomainAttachmentView {
+    pub id: str
+    pub name: str
+    pub content_type: str
+    pub size: i64
+}
+
+/// Attachment owner & id reference for drop/unattach operations.
+pub struct DomainAttachmentRef {
+    pub owner_kind: str
+    pub owner_id: str
+    pub attachment_id: str
+}
+
+/// Chunked upload request shared by `conversations.attach` and `tasks.attach`.
+pub struct DomainAttachmentChunkInput {
+    pub owner_kind: str
+    pub owner_id: str
+    pub upload_id: str
+    pub name: str
+    pub content_type: Option<str>
+    pub index: i64
+    pub last: bool
+    pub data_b64: str
+}
+
+/// Whole-file atomic save request shared by channels, browser downloads, and chunk assembly.
+pub struct DomainAttachmentSaveInput {
+    pub owner_kind: str
+    pub owner_id: str
+    pub attachment_id: Option<str>
+    pub name: str
+    pub content_type: Option<str>
+    pub persist_db: bool
+    pub now_ms: i64
+}
+
+/// HTTP `GET /attachments/<id>` response payload & security headers (`http.ts:295-350`).
+pub struct DomainAttachmentHttpResponse {
+    pub status: u16
+    pub reason: str
+    pub content_type: str
+    pub content_disposition: Option<str>
+    pub content_security_policy: str
+    pub x_content_type_options: str
+    pub cache_control: str
+    pub body: std.bytes.Bytes
+}
+
+// ============================================================================
+// Standard Module Export Interface (Wave 11B)
+// ============================================================================
+
+/// Returns the canonical P0 Wire ops owned by `D09 Attachments` (1/1).
+pub fn domain_attachments_ops() -> Vec<HostWireOpDesc> {
+    [
+        HostWireOpDesc {
+            name: "attachments.readChunk",
+            target: "attachments",
+            action: "readChunk",
+            description: "Read a bounded base64 chunk of an attachment with canonical containment and MIME validation",
+        },
+    ]
+}
+
+/// Dispatches canonical `D09 Attachments` Wire calls (`attachments.readChunk`).
+pub fn domain_attachments_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    _now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs } {
+    if target != "attachments" || action != "readChunk" {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "caller is not permitted to invoke attachments.readChunk",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let bytes = host_str_bytes(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err {
+            message: msg,
+            problem_code: .Some("invalid_args"),
+        }),
+    }
+    .Some(domain_attachments_handle_read_chunk(db, rt.subs.data_dir, doc))
+}
+
+/// `D09 Attachments` owns no standalone state target (owners push `conversations.<id>` / `tasks.<id>`).
+pub fn domain_attachments_project_state(
+    _db: SqliteDb,
+    _rt: HostRuntimeState,
+    _target: str,
+    _compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> {
+    .None
+}
+
+// ============================================================================
+// Validation, Sanitization, MIME & Canonical Containment Helpers
+// ============================================================================
+
+/// Validates an attachment/upload ID: `[A-Za-z0-9_-]{1,128}`.
+pub fn domain_attachments_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts lowercased MIME essence before `;` (e.g. `"Image/PNG; charset=utf-8"` -> `"image/png"`).
+pub fn domain_attachments_mime_essence(content_type: str) -> str {
+    let end = host_str_find_byte(content_type, ';', 0u64) ?? content_type.len()
+    host_ascii_lower(host_str_slice(content_type, 0u64, end).trim())
+}
+
+/// True iff `content_type` is one of the 4 raster picture types safe to render inline (`isPictureType`).
+/// Explicitly excludes `image/svg+xml` so SVG can never execute scripts on the host origin.
+pub fn domain_attachments_is_picture_type(content_type: str) -> bool {
+    let ess = domain_attachments_mime_essence(content_type)
+    ess == "image/png" || ess == "image/jpeg" || ess == "image/gif" || ess == "image/webp"
+}
+
+/// Validates `type/subtype` MIME syntax without CR/LF/NUL/control bytes.
+pub fn domain_attachments_valid_mime(content_type: str) -> bool {
+    if content_type.is_empty() || content_type.len() > 256u64 {
+        return false
+    }
+    for i in 0..content_type.len() {
+        let b = content_type.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    let ess = domain_attachments_mime_essence(content_type)
+    if ess.is_empty() {
+        return false
+    }
+    let slash_pos: Option<u64> = .None
+    for i in 0..ess.len() {
+        let b = ess.byte(i)
+        if b == '/' {
+            if slash_pos.is_some() {
+                return false
+            }
+            slash_pos = .Some(i)
+        } else {
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '-'
+                || b == '.'
+                || b == '+'
+                || b == '_'
+            if !ok {
+                return false
+            }
+        }
+    }
+    match slash_pos {
+        .Some(pos) => pos > 0u64 && pos + 1u64 < ess.len(),
+        .None => false,
+    }
+}
+
+priv fn domain_att_magic(b: [u8], off: u64, tag: str) -> bool {
+    let n = tag.len()
+    if off > b.len() || n > b.len() - off {
+        return false
+    }
+    for k in 0u64..n {
+        if b[off + k] != tag.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn domain_att_media_format(ess: str) -> u32 {
+    if ess == "image/png" { return 1u32 }
+    if ess == "image/jpeg" { return 2u32 }
+    if ess == "image/gif" { return 3u32 }
+    if ess == "image/webp" { return 4u32 }
+    if ess == "image/avif" { return 5u32 }
+    if ess == "image/heic" || ess == "image/heif" { return 14u32 }
+    if ess == "audio/mp4" || ess == "video/mp4" { return 6u32 }
+    if ess == "video/webm" || ess == "audio/webm" { return 7u32 }
+    if ess == "audio/wav" { return 8u32 }
+    if ess == "audio/ogg" { return 9u32 }
+    if ess == "audio/flac" { return 10u32 }
+    if ess == "audio/mpeg" { return 11u32 }
+    if ess == "audio/aac" { return 12u32 }
+    if ess == "application/pdf" { return 13u32 }
+    0u32
+}
+
+priv fn domain_att_match_media_sig(bytes: [u8], format: u32) -> bool {
+    if format == 1u32 {
+        return bytes.len() >= 8u64
+            && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8
+            && bytes[4] == 0x0Du8 && bytes[5] == 0x0Au8 && bytes[6] == 0x1Au8 && bytes[7] == 0x0Au8
+    }
+    if format == 2u32 {
+        return bytes.len() >= 3u64
+            && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8
+    }
+    if format == 3u32 {
+        return domain_att_magic(bytes, 0u64, "GIF87a") || domain_att_magic(bytes, 0u64, "GIF89a")
+    }
+    if format == 4u32 {
+        return domain_att_magic(bytes, 0u64, "RIFF") && domain_att_magic(bytes, 8u64, "WEBP")
+    }
+    if format == 5u32 {
+        return domain_att_magic(bytes, 4u64, "ftypavif") || domain_att_magic(bytes, 4u64, "ftypavis")
+    }
+    if format == 6u32 {
+        return domain_att_magic(bytes, 4u64, "ftyp")
+    }
+    if format == 7u32 {
+        return bytes.len() >= 4u64
+            && bytes[0] == 0x1Au8 && bytes[1] == 0x45u8 && bytes[2] == 0xDFu8 && bytes[3] == 0xA3u8
+    }
+    if format == 8u32 {
+        return domain_att_magic(bytes, 0u64, "RIFF") && domain_att_magic(bytes, 8u64, "WAVE")
+    }
+    if format == 9u32 {
+        return domain_att_magic(bytes, 0u64, "OggS")
+    }
+    if format == 10u32 {
+        return domain_att_magic(bytes, 0u64, "fLaC")
+    }
+    if format == 11u32 {
+        return domain_att_magic(bytes, 0u64, "ID3")
+            || (bytes.len() >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] >= 0xE0u8)
+    }
+    if format == 12u32 {
+        return bytes.len() >= 2u64 && bytes[0] == 0xFFu8 && (bytes[1] & 0xF6u8) == 0xF0u8
+    }
+    if format == 13u32 {
+        return domain_att_magic(bytes, 0u64, "%PDF-")
+    }
+    if format == 14u32 {
+        if !domain_att_magic(bytes, 4u64, "ftyp") {
+            return false
+        }
+        return domain_att_magic(bytes, 8u64, "heic")
+            || domain_att_magic(bytes, 8u64, "heix")
+            || domain_att_magic(bytes, 8u64, "hevc")
+            || domain_att_magic(bytes, 8u64, "hevx")
+            || domain_att_magic(bytes, 8u64, "heim")
+            || domain_att_magic(bytes, 8u64, "heis")
+            || domain_att_magic(bytes, 8u64, "hevm")
+            || domain_att_magic(bytes, 8u64, "hevs")
+            || domain_att_magic(bytes, 8u64, "mif1")
+            || domain_att_magic(bytes, 8u64, "msf1")
+    }
+    false
+}
+
+/// Strict `validMediaHeader` parity (`apps/host/src/media-header.ts` / `native/core/image.blood`):
+/// returns `true` iff `content_type` is a recognized binary media MIME type AND `bytes` starts
+/// with its exact magic signature at the required offset. Returns `false` for unknown/text types.
+pub fn domain_attachments_valid_media_header(content_type: str, bytes: [u8]) -> bool {
+    let ess = domain_attachments_mime_essence(content_type)
+    let fmt = domain_att_media_format(ess)
+    if fmt == 0u32 {
+        return false
+    }
+    domain_att_match_media_sig(bytes, fmt)
+}
+
+/// Validates binary magic headers for all recognized media MIME types (`validMediaHeader` parity).
+/// Non-media types (e.g. `text/plain`, `application/octet-stream`) pass unchanged; recognized binary
+/// media types with spoofed or truncated headers are rejected deterministically.
+pub fn domain_attachments_validate_media_header(content_type: str, bytes: [u8]) -> Result<(), str> {
+    let ess = domain_attachments_mime_essence(content_type)
+    let fmt = domain_att_media_format(ess)
+    if fmt == 0u32 {
+        return .Ok(())
+    }
+    if domain_attachments_valid_media_header(content_type, bytes) {
+        .Ok(())
+    } else {
+        .Err("invalid $ess media header")
+    }
+}
+
+/// Sanitizes an uploaded filename (`storedName` in `apps/host/src/attachments.ts`).
+pub fn domain_attachments_stored_name(name: str) -> str {
+    let cleaned = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let forbidden = b < 0x20u8 || b == 0x7Fu8
+            || b == '\\' || b == '/' || b == ':' || b == '*'
+            || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'
+        cleaned.push_byte(if forbidden { '-' } else { b })
+    }
+    let trimmed = cleaned.into_str_lossy().trim()
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '.' {
+        start += 1
+    }
+    let visible = host_str_slice(trimmed, start, trimmed.len())
+    if visible.is_empty() {
+        return "file"
+    }
+    // Preserve short alphanumeric extension (`.ext`, 1..=11 chars) when truncating stem.
+    let dot_pos: Option<u64> = .None
+    let j = visible.len()
+    while j > 0 {
+        j -= 1
+        if visible.byte(j) == '.' {
+            if j > 0 {
+                dot_pos = .Some(j)
+            }
+            break
+        }
+    }
+    let ext = match dot_pos {
+        .Some(pos) => {
+            let tail = host_str_slice(visible, pos, visible.len())
+            let ext_len = tail.len() - 1
+            let ext_ok = ext_len >= 1 && ext_len <= 11 && for k in 1..tail.len() {
+                let c = tail.byte(k)
+                let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                if !alnum { break false }
+            } else { true }
+            if ext_ok { tail } else { "" }
+        },
+        .None => "",
+    }
+    let stem = if ext.is_empty() {
+        visible
+    } else {
+        host_str_slice(visible, 0, visible.len() - ext.len())
+    }
+    let max_stem = if DOMAIN_ATTACH_NAME_MAX > ext.len() {
+        DOMAIN_ATTACH_NAME_MAX - ext.len()
+    } else {
+        0u64
+    }
+    let cut_stem = if stem.len() > max_stem {
+        host_str_slice(stem, 0, max_stem)
+    } else {
+        stem
+    }
+    let kept = "$cut_stem$ext"
+    let all_dots_or_dashes = for i in 0..kept.len() {
+        let c = kept.byte(i)
+        if c != '.' && c != '-' { break false }
+    } else { true }
+    if kept.is_empty() || all_dots_or_dashes {
+        return "file"
+    }
+    kept
+}
+
+priv fn domain_att_safe_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > DOMAIN_ATTACH_NAME_MAX || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn domain_att_owner_dir(owner_kind: str, owner_id: str) -> Result<str, (str, str)> {
+    if !domain_attachments_valid_id(owner_id) {
+        return .Err(("invalid attachment owner id", "bad_path"))
+    }
+    if owner_kind == "conversation" {
+        .Ok(owner_id.clone())
+    } else if owner_kind == "task" {
+        .Ok("task-$owner_id")
+    } else {
+        .Err(("invalid attachment owner kind", "invalid_args"))
+    }
+}
+
+/// Computes the canonical relative path under `<dataDir>`: `attachments/<owner>/<id>-<name>`.
+pub fn domain_attachments_rel_path(row: HostAttachmentRow) -> Result<str, (str, str)> {
+    if !domain_attachments_valid_id(row.id) || !domain_att_safe_filename(row.name) {
+        return .Err(("invalid attachment storage metadata", "bad_path"))
+    }
+    let owner_dir = match (row.conversation_id, row.task_id) {
+        (.Some(cid), .None) => match domain_att_owner_dir("conversation", cid) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        },
+        (.None, .Some(tid)) => match domain_att_owner_dir("task", tid) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        },
+        _ => return .Err(("attachment must have exactly one owner", "invalid_args")),
+    }
+    .Ok("attachments/$owner_dir/${row.id}-${row.name}")
+}
+
+priv fn domain_att_split_segments(rel_path: str) -> Result<Vec<str>, (str, str)> {
+    if rel_path.is_empty() || rel_path.byte(0) == '/' {
+        return .Err(("relative path must not be empty or absolute", "bad_path"))
+    }
+    let segs: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..rel_path.len() {
+        let b = rel_path.byte(i)
+        if b == 0u8 || b == '\\' {
+            return .Err(("invalid path separator or NUL", "bad_path"))
+        }
+        if b == '/' {
+            let seg = host_str_slice(rel_path, start, i)
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return .Err(("path traversal segment rejected", "bad_path"))
+            }
+            segs.push(seg)
+            start = i + 1
+        }
+    }
+    let last = host_str_slice(rel_path, start, rel_path.len())
+    if last.is_empty() || last == "." || last == ".." {
+        return .Err(("path traversal leaf rejected", "bad_path"))
+    }
+    segs.push(last)
+    .Ok(segs)
+}
+
+/// Walks every path segment from `data_dir` via `lstat`, refusing symlinks and non-directories,
+/// creating missing `0700` directories when `create_missing == true`, and verifying canonical
+/// containment under `<dataDir>/attachments/`.
+pub fn domain_attachments_verify_contained(
+    data_dir: str,
+    rel_path: str,
+    create_missing: bool,
+) -> Result<str, (str, str)> needs { std.sys.Fs } {
+    let segs = match domain_att_split_segments(rel_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if segs.len() < 2u64 || segs[0] != "attachments" {
+        return .Err(("path must stay strictly under attachments/", "bad_path"))
+    }
+    match try std.sys.Fs.lstat(data_dir) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err(("data directory is not a regular directory", "symlink_blocked"))
+            }
+        },
+        .Err(err) => return .Err(("cannot lstat data directory: ${err.kind.message()}", "io_error")),
+    }
+    let cur = data_dir.clone()
+    let dir_count = segs.len() - 1
+    for i in 0..dir_count {
+        cur = std.path.join(cur, segs[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind != .Dir {
+                    return .Err(("refusing symlink or non-directory '${segs[i]}'", "symlink_blocked"))
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                if !create_missing {
+                    return .Err(("there is no such file", "not_found"))
+                }
+                match try std.sys.Fs.create_dir_mode(cur, HOST_DIR_MODE) {
+                    .Ok(_) => (),
+                    .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                        match try std.sys.Fs.lstat(cur) {
+                            .Ok(st2) if st2.kind == .Dir => (),
+                            _ => return .Err(("refusing symlink component '${segs[i]}'", "symlink_blocked")),
+                        }
+                    },
+                    .Err(err) => return .Err(("mkdir failed: ${err.kind.message()}", "io_error")),
+                }
+            },
+            .Err(err) => return .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+        }
+    }
+    let full = std.path.join(cur, segs[dir_count])
+    // Verify canonical parent stays within canonical `<dataDir>/attachments`.
+    let att_root_res = try std.sys.Fs.resolve(std.path.join(data_dir, "attachments"))
+    let parent_res = try std.sys.Fs.resolve(cur)
+    match (att_root_res, parent_res) {
+        (.Ok(root_s), .Ok(par_s)) => {
+            let inside = par_s == root_s
+                || (par_s.len() > root_s.len() && par_s.starts_with(root_s) && par_s.byte(root_s.len()) == '/')
+            if !inside {
+                return .Err(("attachment path escaped canonical attachments directory", "bad_path"))
+            }
+        },
+        _ => (),
+    }
+    .Ok(full)
+}
+
+priv fn domain_att_read_verified_file(
+    data_dir: str,
+    rel_path: str,
+    max_bytes: u64,
+    expected_sha256: str,
+) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    let full = match domain_attachments_verify_contained(data_dir, rel_path, false) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such file", "not_found")),
+        .Err(err) => return .Err(("the file is there and could not be read: ${err.kind.message()}", "unreadable")),
+    }
+    if st.kind != .File || st.nlink != 1 {
+        return .Err(("refusing symlink or hard-linked attachment", "symlink_blocked"))
+    }
+    if st.len > max_bytes {
+        return .Err(("attachment exceeds maximum size", "file_too_large"))
+    }
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    if (try std.sys.Fs.read_into(full, mut buf)) is .Err(err) {
+        return .Err(("the file is there and could not be read: ${err.kind.message()}", "unreadable"))
+    }
+    if buf.len() > max_bytes {
+        return .Err(("attachment exceeds maximum size", "file_too_large"))
+    }
+    if !expected_sha256.is_empty() && host_sha256_hex(buf.view_of()) != expected_sha256 {
+        return .Err(("stored attachment checksum mismatch", "integrity_error"))
+    }
+    .Ok(move buf)
+}
+
+/// Reads only `[offset, min(offset + length, size))` via positional `read_at` without buffering
+/// the entire attachment into RAM, preserving canonical containment and no-follow symlink checks.
+priv fn domain_att_read_file_range(
+    data_dir: str,
+    rel_path: str,
+    max_bytes: u64,
+    offset: u64,
+    length: u64,
+) -> Result<(u64, std.bytes.Bytes), (str, str)> needs { std.sys.Fs } {
+    let full = match domain_attachments_verify_contained(data_dir, rel_path, false) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such file", "not_found")),
+        .Err(err) => return .Err(("the file is there and could not be read: ${err.kind.message()}", "unreadable")),
+    }
+    if st.kind != .File || st.nlink != 1 {
+        return .Err(("refusing symlink or hard-linked attachment", "symlink_blocked"))
+    }
+    if st.len > max_bytes {
+        return .Err(("attachment exceeds maximum size", "file_too_large"))
+    }
+    try {
+        let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if fst.kind != .File || fst.nlink != 1 || fst.inode != st.inode || fst.dev != st.dev {
+            return .Err(("refusing symlink or hard-linked attachment", "symlink_blocked"))
+        }
+        if fst.len > max_bytes {
+            return .Err(("attachment exceeds maximum size", "file_too_large"))
+        }
+        let size_u64 = fst.len
+        if offset >= size_u64 || length == 0u64 {
+            return .Ok((size_u64, std.bytes.Bytes.new()))
+        }
+        let avail = size_u64 - offset
+        let to_read = if length < avail { length } else { avail }
+        let buf = std.bytes.Bytes.with_capacity(to_read)
+        while buf.len() < to_read {
+            let rem = to_read - buf.len()
+            let cur_off = offset + buf.len()
+            let n = std.sys.Fs.read_at(fd, cur_off, rem, mut buf)?
+            if n == 0u64 {
+                break
+            }
+        }
+        .Ok((size_u64, move buf))
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Err(("there is no such file", "not_found")),
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => {
+            .Err(("refusing symlink or hard-linked attachment", "symlink_blocked"))
+        },
+        err => .Err(("the file is there and could not be read: ${err.kind.message()}", "unreadable")),
+    }
+}
+
+/// Removes `<dataDir>/attachments/<owner_dir>` when it is a real directory and has no remaining entries.
+priv fn domain_att_prune_empty_owner_dir(
+    data_dir: str,
+    owner_dir: str,
+) needs { std.sys.Fs } {
+    if owner_dir.is_empty() || owner_dir == "." || owner_dir == ".." || owner_dir == ".incoming" {
+        return
+    }
+    if host_str_contains_byte(owner_dir, '/') || host_str_contains_byte(owner_dir, '\\') || host_str_has_nul(owner_dir) {
+        return
+    }
+    let att_root = std.path.join(data_dir, "attachments")
+    match try std.sys.Fs.lstat(att_root) {
+        .Ok(st) if st.kind == .Dir => (),
+        _ => return,
+    }
+    let dir_path = std.path.join(att_root, owner_dir)
+    match try std.sys.Fs.lstat(dir_path) {
+        .Ok(st) if st.kind == .Dir => (),
+        _ => return,
+    }
+    let entries = match try std.sys.Fs.list(dir_path) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    let has_any = for i in 0..entries.len() {
+        let n = entries[i].name
+        if n != "." && n != ".." {
+            break true
+        }
+    } else { false }
+    if has_any {
+        return
+    }
+    if (try std.sys.Fs.remove(dir_path)) is .Ok(_) {
+        return
+    }
+    // Re-check emptiness before remove_tree in case `remove` does not rmdir on this platform.
+    let recheck = match try std.sys.Fs.list(dir_path) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    let still_any = for i in 0..recheck.len() {
+        let n = recheck[i].name
+        if n != "." && n != ".." {
+            break true
+        }
+    } else { false }
+    if !still_any {
+        std.sys.Fs.remove_tree(dir_path) ?? ()
+    }
+}
+
+priv fn domain_att_write_file_replace(
+    full_path: str,
+    bytes: [u8],
+) -> Result<(), (str, str)> needs { std.sys.Fs } {
+    // Reject symlink or directory at target before overwriting.
+    match try std.sys.Fs.lstat(full_path) {
+        .Ok(st) => {
+            if st.kind == .Symlink || st.kind == .Dir {
+                return .Err(("refusing symlink or directory target", "symlink_blocked"))
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(err) => return .Err(("lstat failed: ${err.kind.message()}", "io_error")),
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(full_path)
+    let part = std.path.OsPath.from_str("$full_path.$pid-$nonce.part")
+    let target = std.path.OsPath.from_str(full_path)
+    let res: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(part, .CreateNew, 384u32)?
+        let committed = false
+        defer {
+            if !committed {
+                std.sys.Fs.remove_os(part) ?? ()
+            }
+        }
+        {
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        std.sys.Fs.rename_os(part, target)?
+        committed = true
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(("atomic write failed: ${err.kind.message()}", "io_error")),
+    }
+}
+
+// ============================================================================
+// Canonical P0 Op: `attachments.readChunk`
+// ============================================================================
+
+priv fn domain_attachments_handle_read_chunk(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let att_id = acp_json_opt_str(doc, "attachmentId") ?? ""
+    if att_id.is_empty() || !domain_attachments_valid_id(att_id) {
+        return .Err {
+            message: "attachments.readChunk requires a valid attachmentId",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let row_opt = match try host_db_get_attachment(db, att_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(row) = row_opt else {
+        return .Err { message: "there is no such file", problem_code: .Some("not_found") }
+    }
+    if !domain_attachments_valid_mime(row.content_type) {
+        return .Err {
+            message: "invalid attachment contentType",
+            problem_code: .Some("invalid_media"),
+        }
+    }
+    let rel_path = match domain_attachments_rel_path(row) {
+        .Ok(r) => r,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let raw_offset = acp_json_opt_i64(doc, "offset") ?? 0i64
+    let offset_i64 = if raw_offset < 0i64 { 0i64 } else { raw_offset }
+    let offset_u64 = offset_i64.to_u64()
+
+    let raw_len = acp_json_opt_i64(doc, "length") ?? DOMAIN_ATTACH_CHUNK_BYTES.to_i64()
+    let clamped_len_i64 = if raw_len < 1i64 {
+        1i64
+    } else if raw_len > DOMAIN_ATTACH_CHUNK_BYTES.to_i64() {
+        DOMAIN_ATTACH_CHUNK_BYTES.to_i64()
+    } else {
+        raw_len
+    }
+    let length_u64 = clamped_len_i64.to_u64()
+
+    let (size_u64, chunk) = match move domain_att_read_file_range(
+        data_dir,
+        rel_path,
+        DOMAIN_ATTACH_MAX_BYTES,
+        offset_u64,
+        length_u64,
+    ) {
+        .Ok(res) => move res,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let size_i64 = size_u64.to_i64()
+
+    let (chunk_b64, done) = if offset_u64 >= size_u64 {
+        ("", true)
+    } else {
+        let encoded = if chunk.len() == 0u64 { "" } else { host_base64_encode(chunk.view_of()) }
+        (encoded, offset_u64 + chunk.len() >= size_u64)
+    }
+
+    let w = std.json.Writer.with_capacity(192 + chunk_b64.len())
+    w.begin_object()
+    w.field_str("id", row.id)
+    w.field_str("name", row.name)
+    w.field_str("contentType", row.content_type)
+    w.field_i64("size", size_i64)
+    w.field_i64("offset", offset_i64)
+    w.field_str("data", chunk_b64)
+    w.field_bool("done", done)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// HTTP `GET /attachments/<id>` Helper (`http.ts:295-350`)
+// ============================================================================
+
+priv fn domain_att_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn domain_att_percent_decode(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= raw.len() {
+                return .None
+            }
+            let hi = domain_att_hex_val(raw.byte(i + 1))
+            let lo = domain_att_hex_val(raw.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .None
+            }
+            out.push_byte(((hi << 4) | lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn domain_att_content_disposition(name: str) -> str {
+    let ascii = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = b >= 0x20u8 && b <= 0x7Eu8 && b != '"' && b != '\\'
+        ascii.push_byte(if ok { b } else { '_' })
+    }
+    let ascii_name = ascii.into_str_lossy()
+    "attachment; filename=\"$ascii_name\""
+}
+
+priv fn domain_att_http_error(status: u16, reason: str, msg: str) -> DomainAttachmentHttpResponse {
+    let body = std.bytes.Bytes.with_capacity(msg.len())
+    body.push_str(msg)
+    DomainAttachmentHttpResponse {
+        status,
+        reason: reason.clone(),
+        content_type: "text/plain; charset=utf-8",
+        content_disposition: .None,
+        content_security_policy: "sandbox",
+        x_content_type_options: "nosniff",
+        cache_control: "no-store",
+        body,
+    }
+}
+
+/// Handles HTTP `GET` / `HEAD /attachments/<id>` with canonical path containment,
+/// `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff`, inline display
+/// ONLY for `image/{png,jpeg,gif,webp}`, and `Content-Disposition: attachment` for all others.
+pub fn domain_attachments_http_get(
+    db: SqliteDb,
+    data_dir: str,
+    method: str,
+    path: str,
+) -> Option<DomainAttachmentHttpResponse> needs { SqliteFfi, std.sys.Fs } {
+    if method != "GET" && method != "HEAD" {
+        return .None
+    }
+    let prefix = "/attachments/"
+    if !path.starts_with(prefix) {
+        return .None
+    }
+    let rest_raw = host_str_slice(path, prefix.len(), path.len())
+    // Strip query string if any.
+    let q_end = rest_raw.len()
+    for i in 0..rest_raw.len() {
+        if rest_raw.byte(i) == '?' {
+            q_end = i
+            break
+        }
+    }
+    let seg = host_str_slice(rest_raw, 0, q_end)
+    // Must match `/attachments/<id>` with no sub-paths.
+    if seg.is_empty() {
+        return .None
+    }
+    for i in 0..seg.len() {
+        if seg.byte(i) == '/' {
+            return .None
+        }
+    }
+    let .Some(id) = domain_att_percent_decode(seg) else {
+        return .Some(domain_att_http_error(404u16, "Not Found", "not found"))
+    }
+    if !domain_attachments_valid_id(id) {
+        return .Some(domain_att_http_error(404u16, "Not Found", "not found"))
+    }
+    let row_opt = match try host_db_get_attachment(db, id) {
+        .Ok(r) => r,
+        .Err(_) => return .Some(domain_att_http_error(500u16, "Internal Server Error", "could not be read")),
+    }
+    let .Some(row) = row_opt else {
+        return .Some(domain_att_http_error(404u16, "Not Found", "not found"))
+    }
+    if !domain_attachments_valid_mime(row.content_type) {
+        return .Some(domain_att_http_error(500u16, "Internal Server Error", "could not be read"))
+    }
+    let rel_path = match domain_attachments_rel_path(row) {
+        .Ok(r) => r,
+        .Err(_) => return .Some(domain_att_http_error(404u16, "Not Found", "not found")),
+    }
+    let read_res = domain_att_read_verified_file(data_dir, rel_path, DOMAIN_ATTACH_MAX_BYTES, row.sha256)
+    let out_body = std.bytes.Bytes.new()
+    match read_res {
+        .Ok(b) => {
+            if method != "HEAD" {
+                out_body.push_bytes(b.view_of())
+            }
+        },
+        .Err((_, "not_found")) => return .Some(domain_att_http_error(404u16, "Not Found", "not found")),
+        .Err(_) => return .Some(domain_att_http_error(500u16, "Internal Server Error", "could not be read")),
+    }
+    let is_pic = domain_attachments_is_picture_type(row.content_type)
+    let out_ct = if is_pic { row.content_type.clone() } else { "application/octet-stream" }
+    let disp: Option<str> = if is_pic { .None } else { .Some(domain_att_content_disposition(row.name)) }
+    .Some(DomainAttachmentHttpResponse {
+        status: 200u16,
+        reason: "OK",
+        content_type: out_ct,
+        content_disposition: disp,
+        content_security_policy: "sandbox",
+        x_content_type_options: "nosniff",
+        cache_control: "private, max-age=31536000, immutable",
+        body: move out_body,
+    })
+}
+
+// ============================================================================
+// Shared Domain Helpers for `conversations.{attach,unattach,attachment}` & Tasks
+// ============================================================================
+
+/// Encodes `DomainAttachmentView` as exact `@yuki/client-contracts` JSON.
+pub fn domain_attachments_encode_view(v: DomainAttachmentView) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("id", v.id)
+    w.field_str("name", v.name)
+    w.field_str("contentType", v.content_type)
+    w.field_i64("size", v.size)
+    w.end_object()
+    w.finish()
+}
+
+priv fn domain_att_row_belongs_to(row: HostAttachmentRow, owner_kind: str, owner_id: str) -> bool {
+    if owner_kind == "conversation" {
+        row.conversation_id is .Some(cid) && cid == owner_id
+    } else if owner_kind == "task" {
+        row.task_id is .Some(tid) && tid == owner_id
+    } else {
+        false
+    }
+}
+
+priv fn domain_att_generate_id(
+    db: SqliteDb,
+    owner_dir: str,
+    name: str,
+    sha: str,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    for attempt in 0u64..8u64 {
+        let (pid, nonce) = std.sys.Fs.temp_seed("$owner_dir-$name-$attempt")
+        let digest = host_sha256_str("att:$owner_dir:$name:$sha:$now_ms:$pid:$nonce:$attempt")
+        let cand = "att_${host_str_slice(digest, 0u64, 24u64)}"
+        match try host_db_get_attachment(db, cand) {
+            .Ok(.None) => return .Ok(cand),
+            .Ok(.Some(_)) => continue,
+            .Err(err) => return .Err((err.format(), "db_error")),
+        }
+    }
+    .Err(("failed to allocate unique attachment id", "io_error"))
+}
+
+priv fn domain_att_has_expired_unsent(db: SqliteDb, cut_ms: i64) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM attachment WHERE sent = 0 AND created_at < ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, cut_ms)?
+    stmt.step()? is .Row
+}
+
+priv fn domain_att_filename_wanted(
+    db: SqliteDb,
+    place_name: str,
+    file_name: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT conversation_id, task_id FROM attachment WHERE id || '-' || name = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, file_name)?
+    match stmt.step()? {
+        .Done => false,
+        .Row => {
+            let cid_opt = stmt.column_text_opt(0)?
+            let tid_opt = stmt.column_text_opt(1)?
+            match (cid_opt, tid_opt) {
+                (.Some(cid), .None) => cid == place_name,
+                (.None, .Some(tid)) => "task-$tid" == place_name,
+                _ => false,
+            }
+        },
+    }
+}
+
+/// Atomically saves a whole-file attachment under `<dataDir>/attachments/<owner>/<id>-<name>`
+/// with size-limit check, filename sanitization, MIME & 12-type+ magic-header validation,
+/// SHA-256 digest computation, and (when `inp.persist_db == true`) `attachment` row upsert.
+pub fn domain_attachments_save(
+    db: SqliteDb,
+    data_dir: str,
+    inp: DomainAttachmentSaveInput,
+    bytes: [u8],
+) -> Result<DomainAttachmentView, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    let owner_dir = match domain_att_owner_dir(inp.owner_kind, inp.owner_id) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    if bytes.len() > DOMAIN_ATTACH_MAX_BYTES {
+        return .Err(("a file carried by a message is at most 20 MB", "file_too_large"))
+    }
+    let name = domain_attachments_stored_name(inp.name)
+    let content_type = match inp.content_type {
+        .Some(ct) if !ct.is_empty() => ct.clone(),
+        _ => "application/octet-stream",
+    }
+    if !domain_attachments_valid_mime(content_type) {
+        return .Err(("invalid attachment contentType", "invalid_args"))
+    }
+    if domain_attachments_validate_media_header(content_type, bytes) is .Err(reason) {
+        return .Err((reason, "invalid_media"))
+    }
+
+    let sha = host_sha256_hex(bytes)
+    let att_id = match inp.attachment_id {
+        .Some(explicit_id) => {
+            if !domain_attachments_valid_id(explicit_id) {
+                return .Err(("an upload id is letters, digits, dashes and underscores", "bad_upload_id"))
+            }
+            match try host_db_get_attachment(db, explicit_id) {
+                .Ok(.Some(earlier)) => {
+                    if earlier.sent {
+                        return .Err(("a message already carries this file", "already_sent"))
+                    }
+                    if !domain_att_row_belongs_to(earlier, inp.owner_kind, inp.owner_id) {
+                        return .Err(("this file belongs to another place", "not_yours"))
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(err) => return .Err((err.format(), "db_error")),
+            }
+            explicit_id.clone()
+        },
+        .None => match domain_att_generate_id(db, owner_dir, name, sha, inp.now_ms) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        },
+    }
+
+    let final_rel = "attachments/$owner_dir/$att_id-$name"
+    let final_full = match domain_attachments_verify_contained(data_dir, final_rel, true) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if domain_att_write_file_replace(final_full, bytes) is .Err(e) {
+        return .Err(e)
+    }
+
+    let size_i64 = bytes.len().to_i64()
+    if inp.persist_db {
+        let upsert_res: Result<(), ServerError> = try {
+            let stmt = db.prepare(
+                "INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)
+                 ON CONFLICT (id) DO UPDATE SET
+                   name = excluded.name,
+                   content_type = excluded.content_type,
+                   size = excluded.size,
+                   sha256 = excluded.sha256;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, att_id)?
+            if inp.owner_kind == "conversation" {
+                stmt.bind_text(2, inp.owner_id)?
+                stmt.bind_null(3)?
+            } else {
+                stmt.bind_null(2)?
+                stmt.bind_text(3, inp.owner_id)?
+            }
+            stmt.bind_text(4, name)?
+            stmt.bind_text(5, content_type)?
+            stmt.bind_i64(6, size_i64)?
+            stmt.bind_text(7, sha)?
+            stmt.bind_i64(8, inp.now_ms)?
+            let _ = stmt.step()?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if upsert_res is .Err(err) {
+            std.sys.Fs.remove(final_full) ?? ()
+            domain_att_prune_empty_owner_dir(data_dir, owner_dir)
+            return .Err((err.format(), "db_error"))
+        }
+    }
+
+    .Ok(DomainAttachmentView {
+        id: att_id,
+        name,
+        content_type,
+        size: size_i64,
+    })
+}
+
+/// Stages one base64 chunk of an upload; when `last == true`, assembles chunks `0..=index`,
+/// delegates validation, atomic write & DB upsert to `domain_attachments_save`, cleans staging,
+/// and opportunistically runs `domain_attachments_sweep` when expired unsent drafts exist.
+pub fn domain_attachments_put_chunk(
+    db: SqliteDb,
+    data_dir: str,
+    inp: DomainAttachmentChunkInput,
+    persist_db: bool,
+    now_ms: i64,
+) -> Result<Option<DomainAttachmentView>, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    if !domain_attachments_valid_id(inp.upload_id) {
+        return .Err(("an upload id is letters, digits, dashes and underscores", "bad_upload_id"))
+    }
+    if inp.index < 0i64 || inp.index >= DOMAIN_ATTACH_MAX_CHUNKS {
+        return .Err(("a chunk's index is a number from 0", "bad_chunk"))
+    }
+    if domain_att_owner_dir(inp.owner_kind, inp.owner_id) is .Err(e) {
+        return .Err(e)
+    }
+    let chunk_bytes = match move (try host_base64_decode(inp.data_b64)) {
+        .Ok(b) => move b,
+        .Err(err) => return .Err((err.format(), "invalid_args")),
+    }
+    if chunk_bytes.len() > DOMAIN_ATTACH_CHUNK_BYTES {
+        return .Err(("a chunk carries at most 384 KB", "chunk_too_large"))
+    }
+    let content_type = match inp.content_type {
+        .Some(ct) if !ct.is_empty() => ct.clone(),
+        _ => "application/octet-stream",
+    }
+    if !domain_attachments_valid_mime(content_type) {
+        return .Err(("invalid attachment contentType", "invalid_args"))
+    }
+
+    // Reject reuse of an already-sent or foreign attachment id.
+    match try host_db_get_attachment(db, inp.upload_id) {
+        .Ok(.Some(earlier)) => {
+            if earlier.sent {
+                return .Err(("a message already carries this file", "already_sent"))
+            }
+            if !domain_att_row_belongs_to(earlier, inp.owner_kind, inp.owner_id) {
+                return .Err(("this file belongs to another place", "not_yours"))
+            }
+        },
+        .Ok(.None) => (),
+        .Err(err) => return .Err((err.format(), "db_error")),
+    }
+
+    // Stage chunk under `attachments/.incoming/<uploadId>/<index>`.
+    let stage_rel = "attachments/.incoming/${inp.upload_id}/${inp.index}"
+    let stage_full = match domain_attachments_verify_contained(data_dir, stage_rel, true) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if domain_att_write_file_replace(stage_full, chunk_bytes.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+
+    if !inp.last {
+        return .Ok(.None)
+    }
+
+    // Assemble chunks `0..=inp.index` into contiguous buffer.
+    let assembled = std.bytes.Bytes.new()
+    let total_chunks = inp.index + 1i64
+    for idx in 0i64..total_chunks {
+        let part_rel = "attachments/.incoming/${inp.upload_id}/$idx"
+        let part_full = match domain_attachments_verify_contained(data_dir, part_rel, false) {
+            .Ok(p) => p,
+            .Err(_) => {
+                // Idempotent retry of last chunk after file was already assembled and unsent.
+                if (try host_db_get_attachment(db, inp.upload_id)) is .Ok(.Some(made))
+                    && !made.sent
+                    && domain_att_row_belongs_to(made, inp.owner_kind, inp.owner_id)
+                {
+                    return .Ok(.Some(DomainAttachmentView {
+                        id: made.id,
+                        name: made.name,
+                        content_type: made.content_type,
+                        size: made.size,
+                    }))
+                }
+                return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks"))
+            },
+        }
+        let part_st = match try std.sys.Fs.lstat(part_full) {
+            .Ok(st) => st,
+            .Err(_) => return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks")),
+        }
+        if part_st.kind != .File || part_st.nlink != 1 {
+            return .Err(("refusing symlink or hard-linked staged chunk", "symlink_blocked"))
+        }
+        if part_st.len > DOMAIN_ATTACH_CHUNK_BYTES {
+            return .Err(("staged chunk exceeds maximum chunk size", "chunk_too_large"))
+        }
+        let part_buf = std.bytes.Bytes.with_capacity(part_st.len)
+        match try std.sys.Fs.read_into(part_full, mut part_buf) {
+            .Ok(_) => (),
+            .Err(_) => return .Err(("chunk $idx of this file did not arrive; send it again", "missing_chunks")),
+        }
+        if assembled.len() + part_buf.len() > DOMAIN_ATTACH_MAX_BYTES {
+            return .Err(("a file carried by a message is at most 20 MB", "file_too_large"))
+        }
+        assembled.push_bytes(part_buf.view_of())
+    }
+
+    let view = match domain_attachments_save(
+        db,
+        data_dir,
+        DomainAttachmentSaveInput {
+            owner_kind: inp.owner_kind.clone(),
+            owner_id: inp.owner_id.clone(),
+            attachment_id: .Some(inp.upload_id.clone()),
+            name: inp.name.clone(),
+            content_type: .Some(content_type),
+            persist_db,
+            now_ms,
+        },
+        assembled.view_of(),
+    ) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    // Remove staging directory after final file is published & persisted.
+    let stage_dir = std.path.join(std.path.join(std.path.join(data_dir, "attachments"), ".incoming"), inp.upload_id)
+    std.sys.Fs.remove_tree(stage_dir) ?? ()
+
+    if persist_db && now_ms > DOMAIN_ATTACH_DRAFT_TTL_MS {
+        let cut = now_ms - DOMAIN_ATTACH_DRAFT_TTL_MS
+        if (try domain_att_has_expired_unsent(db, cut)) is .Ok(true) {
+            let _ = domain_attachments_sweep(db, data_dir, now_ms, DOMAIN_ATTACH_DRAFT_TTL_MS)
+        }
+    }
+
+    .Ok(.Some(view))
+}
+
+/// Drops an unsent attachment belonging to `(owner_kind, owner_id)` and prunes its owner directory
+/// when that was the last file inside it.
+pub fn domain_attachments_drop(
+    db: SqliteDb,
+    data_dir: str,
+    target_ref: DomainAttachmentRef,
+) -> Result<bool, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    if !domain_attachments_valid_id(target_ref.attachment_id) {
+        return .Ok(false)
+    }
+    let row_opt = match try host_db_get_attachment(db, target_ref.attachment_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err((err.format(), "db_error")),
+    }
+    let .Some(row) = row_opt else { return .Ok(false) }
+    if row.sent || !domain_att_row_belongs_to(row, target_ref.owner_kind, target_ref.owner_id) {
+        return .Ok(false)
+    }
+    let del_res: Result<(), ServerError> = try {
+        let stmt = db.prepare("DELETE FROM attachment WHERE id = ?1 AND sent = 0;")?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, target_ref.attachment_id)?
+        let _ = stmt.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if del_res is .Err(err) {
+        return .Err((err.format(), "db_error"))
+    }
+    if domain_attachments_rel_path(row) is .Ok(rel_path) {
+        if domain_attachments_verify_contained(data_dir, rel_path, false) is .Ok(full) {
+            std.sys.Fs.remove(full) ?? ()
+        }
+    }
+    if domain_att_owner_dir(target_ref.owner_kind, target_ref.owner_id) is .Ok(owner_dir) {
+        domain_att_prune_empty_owner_dir(data_dir, owner_dir)
+    }
+    .Ok(true)
+}
+
+/// Garbage-collects unsent expired attachments (`sent = 0 AND created_at < now_ms - older_ms`),
+/// expired orphan files & `.part` leftovers, stale `.incoming/<upload>` staging directories,
+/// and prunes empty owner directories (`Attachments.sweep` parity).
+/// Returns the count of expired unsent `attachment` DB rows removed.
+pub fn domain_attachments_sweep(
+    db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+    older_ms: i64,
+) -> Result<u64, (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    let eff_older = if older_ms < 0i64 { 0i64 } else { older_ms }
+    let cut = now_ms - eff_older
+
+    let expired: Vec<HostAttachmentRow> = []
+    let query_res: Result<(), ServerError> = try {
+        let stmt = db.prepare(
+            "SELECT id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at
+             FROM attachment
+             WHERE sent = 0 AND created_at < ?1;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, cut)?
+        loop {
+            match stmt.step()? {
+                .Done => break,
+                .Row => {
+                    expired.push(HostAttachmentRow {
+                        id: stmt.column_text(0)?,
+                        conversation_id: stmt.column_text_opt(1)?,
+                        task_id: stmt.column_text_opt(2)?,
+                        name: stmt.column_text(3)?,
+                        content_type: stmt.column_text(4)?,
+                        size: stmt.column_i64(5),
+                        sha256: stmt.column_text(6)?,
+                        sent: stmt.column_bool(7),
+                        created_at: stmt.column_i64(8),
+                    })
+                },
+            }
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if query_res is .Err(err) {
+        return .Err((err.format(), "db_error"))
+    }
+
+    let swept_rows: u64 = 0u64
+    for i in 0..expired.len() {
+        let row = expired[i]
+        let del_res: Result<(), ServerError> = try {
+            let stmt = db.prepare("DELETE FROM attachment WHERE id = ?1 AND sent = 0;")?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, row.id)?
+            let _ = stmt.step()?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if del_res is .Err(err) {
+            return .Err((err.format(), "db_error"))
+        }
+        if domain_attachments_rel_path(row) is .Ok(rel_path) {
+            if domain_attachments_verify_contained(data_dir, rel_path, false) is .Ok(full) {
+                std.sys.Fs.remove(full) ?? ()
+            }
+        }
+        let owner_dir_opt: Option<str> = match (row.conversation_id, row.task_id) {
+            (.Some(cid), .None) => match domain_att_owner_dir("conversation", cid) { .Ok(d) => .Some(d), .Err(_) => .None },
+            (.None, .Some(tid)) => match domain_att_owner_dir("task", tid) { .Ok(d) => .Some(d), .Err(_) => .None },
+            _ => .None,
+        }
+        if owner_dir_opt is .Some(od) {
+            domain_att_prune_empty_owner_dir(data_dir, od)
+        }
+        swept_rows += 1u64
+    }
+
+    // Sweep orphan files, leftover `.part` files, and empty owner directories.
+    let att_root = std.path.join(data_dir, "attachments")
+    let root_ok = match try std.sys.Fs.lstat(att_root) {
+        .Ok(st) => st.kind == .Dir,
+        .Err(_) => false,
+    }
+    if !root_ok {
+        return .Ok(swept_rows)
+    }
+
+    if (try std.sys.Fs.list(att_root)) is .Ok(places) {
+        for i in 0..places.len() {
+            let place_name = places[i].name
+            if place_name == "." || place_name == ".." || place_name == ".incoming" {
+                continue
+            }
+            let place_dir = std.path.join(att_root, place_name)
+            match try std.sys.Fs.lstat(place_dir) {
+                .Ok(pst) if pst.kind == .Dir => (),
+                _ => continue,
+            }
+            if (try std.sys.Fs.list(place_dir)) is .Ok(files) {
+                for j in 0..files.len() {
+                    let fname = files[j].name
+                    if fname == "." || fname == ".." {
+                        continue
+                    }
+                    let wanted = if host_ends_with(fname, ".part") {
+                        false
+                    } else {
+                        match try domain_att_filename_wanted(db, place_name, fname) {
+                            .Ok(w) => w,
+                            .Err(err) => return .Err((err.format(), "db_error")),
+                        }
+                    }
+                    if wanted {
+                        continue
+                    }
+                    let fpath = std.path.join(place_dir, fname)
+                    if (try std.sys.Fs.lstat(fpath)) is .Ok(fst) {
+                        let mtime_ms = fst.modified.ns / 1_000_000i64
+                        if mtime_ms < cut && (fst.kind == .File || fst.kind == .Symlink) {
+                            std.sys.Fs.remove(fpath) ?? ()
+                        }
+                    }
+                }
+            }
+            domain_att_prune_empty_owner_dir(data_dir, place_name)
+        }
+    }
+
+    // Sweep stale `.incoming/<upload>` chunk staging directories.
+    let incoming_dir = std.path.join(att_root, ".incoming")
+    if (try std.sys.Fs.lstat(incoming_dir)) is .Ok(ist) && ist.kind == .Dir {
+        if (try std.sys.Fs.list(incoming_dir)) is .Ok(staged) {
+            for i in 0..staged.len() {
+                let uname = staged[i].name
+                if uname == "." || uname == ".." {
+                    continue
+                }
+                let udir = std.path.join(incoming_dir, uname)
+                if (try std.sys.Fs.lstat(udir)) is .Ok(ust) {
+                    let mtime_ms = ust.modified.ns / 1_000_000i64
+                    if mtime_ms < cut {
+                        if ust.kind == .Dir {
+                            std.sys.Fs.remove_tree(udir) ?? ()
+                        } else {
+                            std.sys.Fs.remove(udir) ?? ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(swept_rows)
+}
+
+/// Reads an attachment's metadata and verified bytes from `<dataDir>/attachments/`.
+pub fn domain_attachments_read_all(
+    db: SqliteDb,
+    data_dir: str,
+    att_id: str,
+) -> Result<(DomainAttachmentView, std.bytes.Bytes), (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    if !domain_attachments_valid_id(att_id) {
+        return .Err(("there is no such file", "not_found"))
+    }
+    let row_opt = match try host_db_get_attachment(db, att_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err((err.format(), "db_error")),
+    }
+    let .Some(row) = row_opt else {
+        return .Err(("there is no such file", "not_found"))
+    }
+    let rel_path = match domain_attachments_rel_path(row) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let data = match move domain_att_read_verified_file(data_dir, rel_path, DOMAIN_ATTACH_MAX_BYTES, row.sha256) {
+        .Ok(b) => move b,
+        .Err(e) => return .Err(e),
+    }
+    let view = DomainAttachmentView {
+        id: row.id,
+        name: row.name,
+        content_type: row.content_type,
+        size: row.size,
+    }
+    .Ok((view, move data))
+}
+
+/// Keeps a task description's attachment set inside an active SQLite write transaction:
+/// marks newly named unsent IDs `sent = 1`, keeps already-sent IDs present in `previous`,
+/// and refuses unknown, foreign-owner, over-limit, or already-sent IDs not in `previous`.
+pub fn domain_attachments_keep_in_tx(
+    db: SqliteDb,
+    owner_kind: str,
+    owner_id: str,
+    ids: Vec<str>,
+    previous: Vec<str>,
+) -> Result<Vec<DomainAttachmentView>, (str, str)> needs { SqliteFfi } {
+    let unique: Vec<str> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !host_vec_contains_str(unique, id) {
+            unique.push(id.clone())
+        }
+    }
+    if unique.len() > DOMAIN_ATTACH_MAX_COUNT {
+        return .Err(("a message carries at most 10 files", "too_many_files"))
+    }
+    let views: Vec<DomainAttachmentView> = Vec.with_capacity(unique.len())
+    for i in 0..unique.len() {
+        let id = unique[i]
+        let row_opt = match try host_db_get_attachment(db, id) {
+            .Ok(r) => r,
+            .Err(err) => return .Err((err.format(), "db_error")),
+        }
+        let .Some(row) = row_opt else {
+            return .Err(("there is no such file to send", "unknown_attachment"))
+        }
+        if !domain_att_row_belongs_to(row, owner_kind, owner_id) {
+            return .Err(("there is no such file to send", "unknown_attachment"))
+        }
+        if row.sent && !host_vec_contains_str(previous, id) {
+            return .Err(("a message already carries this file", "already_sent"))
+        }
+        views.push(DomainAttachmentView {
+            id: row.id,
+            name: row.name,
+            content_type: row.content_type,
+            size: row.size,
+        })
+    }
+    for i in 0..views.len() {
+        let upd: Result<(), ServerError> = try {
+            let stmt = db.prepare("UPDATE attachment SET sent = 1 WHERE id = ?1;")?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, views[i].id)?
+            let _ = stmt.step()?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if upd is .Err(err) {
+            return .Err((err.format(), "db_error"))
+        }
+    }
+    .Ok(views)
+}
+
+/// Claims unsent attachments inside an active SQLite write transaction (`sent = 1`).
+pub fn domain_attachments_claim_in_tx(
+    db: SqliteDb,
+    owner_kind: str,
+    owner_id: str,
+    ids: Vec<str>,
+) -> Result<Vec<DomainAttachmentView>, (str, str)> needs { SqliteFfi } {
+    domain_attachments_keep_in_tx(db, owner_kind, owner_id, ids, [])
+}
+
+/// Returns retracted message attachments back to unsent draft state (`sent = 0`).
+pub fn domain_attachments_unclaim_in_tx(
+    db: SqliteDb,
+    owner_kind: str,
+    owner_id: str,
+    ids: Vec<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if host_db_get_attachment(db, id)? is .Some(row) {
+            if domain_att_row_belongs_to(row, owner_kind, owner_id) {
+                let stmt = db.prepare("UPDATE attachment SET sent = 0 WHERE id = ?1;")?
+                defer stmt.finalize_quiet()
+                stmt.bind_text(1, id)?
+                let _ = stmt.step()?
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unit Tests (`domain_attachments`)
+// ============================================================================
+

@@ -1,0 +1,770 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3C Track 7 (`M-101`): Inter-Agent Collaboration Runtime, 3 Agent MCP
+// Tools (`request_agent`, `answer_request`, `cancel_request`), Live Turn
+// Cancel & Boot Crash Recovery — Revert-Fails Test Suite
+//
+// Isolated TempDir only; NEVER touches `~/.yuki`.
+// ============================================================================
+
+priv fn w3c7_seed_world(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "INSERT INTO machine (id, kind, name, status, created_at)
+           VALUES ('m-prim-uuid', 'primary', 'local-mac', 'online', 100),
+                  ('m-ssh-1', 'ssh', 'gpu-box', 'online', 100);
+         INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+           VALUES ('a-leader', 'Leader', 'claude', 'm-prim-uuid', 100, 100),
+                  ('a-beta', 'Beta', 'codex', 'm-prim-uuid', 100, 100),
+                  ('a-gamma', 'Gamma', 'claude', 'm-prim-uuid', 100, 100),
+                  ('a-remote', 'RemoteBot', 'codex', 'm-ssh-1', 100, 100);
+         INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at)
+           VALUES ('p-home', 'local', 'm-prim-uuid', 'LeaderHome', 'agent_home', 0, 100, 100),
+                  ('p-app', 'local', 'm-prim-uuid', 'AppProj', 'project', 0, 100, 100),
+                  ('p-arch', 'local', 'm-prim-uuid', 'OldProj', 'project', 1, 100, 100),
+                  ('p-ssh', 'local', 'm-ssh-1', 'GpuProj', 'project', 0, 100, 100),
+                  ('p-git', 'git', NULL, 'GitMono', 'project', 0, 100, 100);
+         INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+           VALUES ('d-app', 'm-prim-uuid', '/tmp/w3c7/app', 1, 100, 100),
+                  ('d-ssh', 'm-ssh-1', '/srv/w3c7/gpu', 1, 100, 100),
+                  ('d-git-local', 'm-prim-uuid', '/tmp/w3c7/gitmono', 1, 100, 100);
+         INSERT INTO project_directory (project_id, directory_id, position)
+           VALUES ('p-app', 'd-app', 0),
+                  ('p-ssh', 'd-ssh', 0);
+         INSERT INTO project_repo (id, project_id, position, name, remote_url, canonical_key, created_at, updated_at)
+           VALUES ('r-git-1', 'p-git', 0, 'gitmono', 'https://example.invalid/gitmono.git', 'example.invalid/gitmono', 100, 100);
+         INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, created_at, updated_at)
+           VALUES ('p-git', 'r-git-1', 'm-prim-uuid', 'd-git-local', 100, 100);
+         INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, created_at, updated_at)
+           VALUES ('c-door', 'p-home', 'group', 'Global Leader Door', 'a-leader', 'free', 100, 100),
+                  ('c-proj', 'p-app', 'group', 'App Chat', 'a-beta', 'project', 100, 100),
+                  ('c-other-free', 'p-home', 'group', 'Other Free', 'a-gamma', 'free', 100, 100);
+         INSERT INTO setting (key, value, updated_at)
+           VALUES ('leader.globalChat', '\"c-door\"', 100);
+         INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+           VALUES ('t-app-1', 'Fix API race', 'desc', 'in_progress', 'a-beta', 'p-app', 100, 100),
+                  ('t-ssh-1', 'Train model', 'desc', 'todo', 'a-remote', 'p-ssh', 100, 100);",
+    )?
+}
+
+priv fn w3c7_extract_req_id(text: str) -> str {
+    let marker = "(request "
+    let mlen = marker.len()
+    let n = text.len()
+    if n < mlen { return "" }
+    for i in 0..(n - mlen + 1u64) {
+        let matched = true
+        for j in 0..mlen {
+            if text.byte(i + j) != marker.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let start = i + mlen
+            let end = start
+            while end < n && text.byte(end) != ':' && text.byte(end) != ')' {
+                end += 1u64
+            }
+            return host_str_slice(text, start, end)
+        }
+    }
+    ""
+}
+
+// ============================================================================
+// Test 1: Preserved D25 Canonical Ops, List Filters, Cancel & 0085 Dedup
+// ============================================================================
+
+test "W3C-7 M-101: D25 canonical 2 ops, list filters, atomic cancel dirty event, projection & 0085 dedup" {
+    let ops = domain_collaboration_ops()
+    assert ops.len() == 2u64
+    assert ops[0].name == "collaboration.list"
+    assert ops[1].name == "collaboration.cancel"
+
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c7-d25")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alpha', 'claude', 'm1', 100, 100),
+                      ('a2', 'Beta', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100),
+                      ('p2', 'm1', 'Proj2', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'Chat1', 'a1', 100, 100);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+               VALUES ('t1', 'Fix auth', 'desc', 'in_progress', 'a2', 'p2', 100, 100);
+             INSERT INTO agent_request (
+               id, kind, status, text, result, detail, depth,
+               from_agent_id, from_project_id, from_conversation_id, from_reply_id,
+               to_agent_id, to_project_id, to_conversation_id, task_id, task_number,
+               created_at, updated_at, brought_at
+             ) VALUES
+               ('req-1', 'consult', 'queued', 'Check API?', NULL, NULL, 0,
+                'a1', 'p1', 'c1', NULL, 'a2', 'p2', NULL, NULL, NULL, 1000, 1000, NULL),
+               ('req-2', 'delegate', 'working', 'Implement fix', NULL, NULL, 1,
+                'a1', 'p1', 'c1', NULL, 'a2', 'p2', NULL, 't1', 7, 1100, 1200, NULL),
+               ('req-3', 'consult', 'answered', 'Old Q', 'Old A', NULL, 0,
+                'a2', 'p2', NULL, NULL, 'a1', 'p1', NULL, NULL, NULL, 900, 950, 960);",
+        )?
+
+        let .Some(.Ok { result_json: all_json, .. }) = domain_collaboration_dispatch(db, mut rt, "collaboration", "list", "{}", caller, 2000i64) else { assert false; return }
+        assert all_json.contains("\"id\":\"req-2\"") && all_json.contains("\"title\":\"Fix auth\"") && all_json.contains("\"number\":7")
+        let .Some(.Ok { result_json: task_json, .. }) = domain_collaboration_dispatch(db, mut rt, "collaboration", "list", "{\"taskId\":\"t1\"}", caller, 2000i64) else { assert false; return }
+        assert task_json.contains("\"id\":\"req-2\"") && !task_json.contains("\"id\":\"req-1\"")
+
+        // External client CANNOT invoke internal lifecycle hooks.
+        assert domain_collaboration_dispatch(db, mut rt, "collaboration", "__collab_boot_recover", "{}", caller, 2000i64).is_none()
+        assert domain_collaboration_dispatch(db, mut rt, "collaboration", "__collab_mcp_rpc", "{}", caller, 2000i64).is_none()
+
+        let .Some(.Ok { result_json: cancel_json, events: cancel_evs }) = domain_collaboration_dispatch(db, mut rt, "collaboration", "cancel", "{\"requestId\":\"req-2\"}", caller, 2500i64) else { assert false; return }
+        assert cancel_json.contains("\"status\":\"cancelled\"") && cancel_json.contains("\"updatedAt\":2500")
+        assert cancel_evs.len() == 2u64
+        assert cancel_evs[0].target == "collaboration"
+        assert cancel_evs[1].target == "conversations.c1"
+        assert rt.pending_replies.len() == 1u64
+
+        let .Some(.Err { problem_code: .Some(c2), .. }) = domain_collaboration_dispatch(db, mut rt, "collaboration", "cancel", "{\"requestId\":\"req-2\"}", caller, 2600i64) else { assert false; return }
+        assert c2 == "request_finished"
+        let .Some(.Err { problem_code: .Some(c3), .. }) = domain_collaboration_dispatch(db, mut rt, "collaboration", "cancel", "{\"requestId\":\"req-3\"}", caller, 2600i64) else { assert false; return }
+        assert c3 == "request_finished"
+
+        let .Some(snap) = domain_collaboration_project_state(db, rt, "collaboration", false, 2600i64) else { assert false; return }
+        assert snap.sections.len() == 1u64 && snap.sections[0].name == "list" && snap.sections[0].revision.len() == 16u64
+        assert domain_collaboration_project_state(db, rt, "other", false, 2600i64).is_none()
+
+        let sub_in = CollabSubmitInput {
+            kind: "consult", text: "Check migration 0085", depth: 0i64,
+            from_agent_id: "a1", from_project_id: .None, from_conversation_id: .Some("c1"),
+            from_reply_id: .None, to_agent_id: "a2", to_project_id: .None, dedup_key: .Some("dk-0085"),
+        }
+        let s1 = domain_collab_submit_request_tx(db, sub_in, 2700i64)?
+        let s2 = domain_collab_submit_request_tx(db, sub_in, 2701i64)?
+        assert !s1.deduplicated && s2.deduplicated && s2.request_id == s1.request_id
+        assert db.query_i64("SELECT COUNT(*) FROM collab_inbound_dedup;")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'collab.inbound.%';")? == 0i64
+    }
+}
+
+// ============================================================================
+// Test 2: MCP Tool Registration, Delegation via `request_agent`, Dedup &
+//         Waking `answer_request` with Task Binding
+// ============================================================================
+
+test "W3C-7 M-101: HostMcpServer registers 3 collab tools; request_agent delegates, deduplicates & answer_request wakes asker" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c7-mcp")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c7_seed_world(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let srv = HostMcpServer.with_role_defaults(.Yuki, .Some("Yuki tools"), "tok-w3c7")?
+        domain_collab_register_mcp_tools(mut srv)?
+        let visible = srv.visible_tool_names()
+        assert host_vec_contains_str(visible, "request_agent")
+        assert host_vec_contains_str(visible, "answer_request")
+        assert host_vec_contains_str(visible, "cancel_request")
+
+        let leader_ctx = CollabMcpContext {
+            agent_id: "a-leader",
+            conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"),
+            reply_id: .Some("rep-leader-1"),
+            answering_request_id: .None,
+            dedup_key: .Some("rpc-del-1"),
+        }
+
+        // `tools/list` via JSON-RPC returns all 3 collaboration tools.
+        let (list_out, _) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, leader_ctx, "br-1", 0i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+            5000i64,
+        )
+        assert list_out.status_code == 200u16
+        assert list_out.body.contains("\"name\":\"request_agent\"")
+        assert list_out.body.contains("\"name\":\"answer_request\"")
+        assert list_out.body.contains("\"name\":\"cancel_request\"")
+
+        // 1. Global Leader delegates work to Beta in AppProj via JSON-RPC `tools/call`.
+        let rpc_call_1 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"request_agent\",\"arguments\":{\"agent\":\"Beta\",\"kind\":\"delegate\",\"project\":\"AppProj\",\"text\":\"Investigate race in auth middleware\"}}}"
+        let (out1, evs1) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, leader_ctx, "br-1", 0i64, rpc_call_1, 5100i64,
+        )
+        assert out1.status_code == 200u16
+        assert !out1.body.contains("\"isError\":true")
+        assert out1.body.contains("Put it to Beta")
+        assert out1.body.contains("AppProj")
+        assert evs1.len() >= 1u64 && evs1[0].target == "collaboration"
+        let req_id = w3c7_extract_req_id(out1.body)
+        assert !req_id.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM collab_inbound_dedup;")? == 1i64
+        let .Some(r_working) = domain_collab_get_request(db, req_id)? else { assert false; return }
+        assert r_working.status == "working"
+        assert r_working.kind == "delegate"
+        assert r_working.to_agent_id == "a-beta"
+        assert r_working.to_project_id == .Some("p-app")
+        // `speakFor` registered the session and pending dispatch ledger row.
+        assert db.query_i64("SELECT COUNT(*) FROM session WHERE id = 'collab-sess-$req_id';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE turn_id = 'collab-turn-$req_id' AND phase = 'pending';")? == 1i64
+
+        // Prompt builder formats exact delegate guidance.
+        let prompt = domain_collab_build_prompt(db, r_working)?
+        assert prompt.contains("[request from another agent — delegate]")
+        assert prompt.contains("Leader, from the chat \"Global Leader Door\" asks you, as an agent working in \"AppProj\"")
+        assert prompt.contains("answer_request")
+
+        // 2. Retry via JSON-RPC with reordered keys hits 10m `mcp_tool_idempotency` cache!
+        let rpc_call_1_reordered = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"request_agent\",\"arguments\":{\"text\":\"Investigate race in auth middleware\",\"project\":\"AppProj\",\"kind\":\"delegate\",\"agent\":\"Beta\"}}}"
+        let (out1_dup, _) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, leader_ctx, "br-1", 0i64, rpc_call_1_reordered, 5105i64,
+        )
+        assert out1_dup.body == out1.body
+        assert srv.dedup_hits == 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 1i64
+
+        // 3. Retry with NEW JSON-RPC id=3 (same `dedup_key`) hits `0085` `collab_inbound_dedup` instead of falsely refusing as busy!
+        let rpc_call_1_new_id = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"request_agent\",\"arguments\":{\"agent\":\"Beta\",\"kind\":\"delegate\",\"project\":\"AppProj\",\"text\":\"Investigate race in auth middleware\"}}}"
+        let (out1_db_dup, _) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, leader_ctx, "br-1", 0i64, rpc_call_1_new_id, 5110i64,
+        )
+        assert !out1_db_dup.body.contains("\"isError\":true")
+        assert w3c7_extract_req_id(out1_db_dup.body) == req_id
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 1i64
+
+        // 4. `answer_request` rejects wrong agent and cross-project task!
+        let wrong_agent_ctx = CollabMcpContext {
+            agent_id: "a-gamma", conversation_id: .None, project_id: .Some("p-app"),
+            reply_id: .None, answering_request_id: .Some(req_id.clone()), dedup_key: .None,
+        }
+        let .Some((bad_who, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, wrong_agent_ctx, "answer_request", "{\"answer\":\"hijack\"}", 5200i64,
+        ) else { assert false; return }
+        assert bad_who.is_error && bad_who.content_json.contains("not put to you")
+
+        let beta_ctx = CollabMcpContext {
+            agent_id: "a-beta", conversation_id: .None, project_id: .Some("p-app"),
+            reply_id: .None, answering_request_id: .Some(req_id.clone()), dedup_key: .None,
+        }
+        let .Some((bad_task, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, beta_ctx, "answer_request", "{\"answer\":\"done\",\"task\":\"t-ssh-1\"}", 5210i64,
+        ) else { assert false; return }
+        assert bad_task.is_error && bad_task.content_json.contains("not a task of the project you answer for")
+
+        // 5. Beta answers with valid task `#1` (`t-app-1`) -> transitions to `answered`, writes folded note & wakes Leader!
+        let task_num = db.query_i64("SELECT number FROM task WHERE id = 't-app-1';")?
+        let ans_rpc = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"answer_request\",\"arguments\":{\"answer\":\"Found mutex lock inversion; opened fix\",\"task\":\"#$task_num\"}}}"
+        let (ans_out, ans_evs) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, beta_ctx, "br-2", 0i64, ans_rpc, 5300i64,
+        )
+        assert !ans_out.body.contains("\"isError\":true")
+        assert ans_out.body.contains("Sent to Leader, with task #$task_num. The work is yours from here.")
+
+        let .Some(r_done) = domain_collab_get_request(db, req_id)? else { assert false; return }
+        assert r_done.status == "answered"
+        assert r_done.result == .Some("Found mutex lock inversion; opened fix")
+        assert r_done.task_id == .Some("t-app-1")
+        assert r_done.task_number == .Some(task_num)
+        assert r_done.brought_at.is_some()
+
+        // Folded system note inserted into Global Leader's door chat + waking reply queued in DB & `rt.pending_replies`!
+        let sys_text = db.query_text("SELECT text FROM message WHERE conversation_id = 'c-door' AND kind = 'system' LIMIT 1;")?
+        assert sys_text.contains("[answer from Beta, to your request: Investigate race in auth middleware]")
+        assert sys_text.contains("Found mutex lock inversion; opened fix")
+        assert sys_text.contains("(Made for it: task #$task_num.)")
+        let wake_reply_id = db.query_text("SELECT id FROM message WHERE conversation_id = 'c-door' AND author = 'agent' AND status = 'queued' LIMIT 1;")?
+        assert host_vec_contains_str(rt.pending_replies, wake_reply_id)
+        let saw_door_dirty = false
+        for i in 0..ans_evs.len() {
+            if ans_evs[i].target == "conversations.c-door" { saw_door_dirty = true }
+        }
+        assert saw_door_dirty
+
+        // 6. Calling `answer_request` a second time refuses (`finished already`), and `finish_spoken_turn` is idempotent.
+        let .Some((ans_twice, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, beta_ctx, "answer_request", "{\"answer\":\"second\"}", 5350i64,
+        ) else { assert false; return }
+        assert ans_twice.is_error && ans_twice.content_json.contains("finished already")
+        let _ = domain_collab_finish_spoken_turn(db, mut rt, req_id, .Completed, 5360i64)?
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-door' AND kind = 'system';")? == 1i64
+    }
+}
+
+// ============================================================================
+// Test 3: Global-Leader Gating, Scope/Machine/Git Validation, Busy Refusal,
+//         Depth & Per-Turn Caps
+// ============================================================================
+
+test "W3C-7 M-101: Global-Leader gating, machine/Git scope validation, busy refusal, depth & per-turn limits" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c7-gates")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c7_seed_world(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let leader_ctx = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-gate-1"),
+            answering_request_id: .None, dedup_key: .None,
+        }
+
+        // 1. Non-Global-Leader in free chat -> refused!
+        let non_leader_ctx = CollabMcpContext {
+            agent_id: "a-gamma", conversation_id: .Some("c-other-free"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-nl-1"),
+            answering_request_id: .None, dedup_key: .None,
+        }
+        let .Some((r_nl, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, non_leader_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"hi\"}", 6000i64,
+        ) else { assert false; return }
+        assert r_nl.is_error && r_nl.content_json.contains("only the global Leader asks")
+
+        // 2. Project chat without `project` arg -> refused!
+        let proj_chat_ctx = CollabMcpContext {
+            agent_id: "a-beta", conversation_id: .Some("c-proj"),
+            project_id: .Some("p-app"), reply_id: .Some("rep-pc-1"),
+            answering_request_id: .None, dedup_key: .None,
+        }
+        let .Some((r_pc, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, proj_chat_ctx, "request_agent",
+            "{\"agent\":\"Gamma\",\"kind\":\"consult\",\"text\":\"hi\"}", 6010i64,
+        ) else { assert false; return }
+        assert r_pc.is_error && r_pc.content_json.contains("nothing is asked from a project's chat")
+
+        // 3. Global Leader without `project` -> refused (`name the project`)!
+        let .Some((r_noproj, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"text\":\"hi\"}", 6020i64,
+        ) else { assert false; return }
+        assert r_noproj.is_error && r_noproj.content_json.contains("name the project")
+
+        // 4. Archived project -> refused!
+        let .Some((r_arch, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"OldProj\",\"text\":\"hi\"}", 6030i64,
+        ) else { assert false; return }
+        assert r_arch.is_error && r_arch.content_json.contains("put away")
+
+        // 5. Cross-machine mismatch: local Beta cannot answer for SSH GpuProj, and RemoteBot cannot answer for GitMono (no SSH checkout)!
+        let .Some((r_mm1, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"GpuProj@gpu-box\",\"text\":\"hi\"}", 6040i64,
+        ) else { assert false; return }
+        assert r_mm1.is_error && r_mm1.content_json.contains("does not run on the machine")
+        let .Some((r_mm2, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"RemoteBot\",\"kind\":\"consult\",\"project\":\"GitMono\",\"text\":\"hi\"}", 6045i64,
+        ) else { assert false; return }
+        assert r_mm2.is_error && r_mm2.content_json.contains("does not run on the machine")
+
+        // 6. Self-ask & no-chat turn -> refused!
+        let .Some((r_self, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Leader\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"hi\"}", 6050i64,
+        ) else { assert false; return }
+        assert r_self.is_error && r_self.content_json.contains("that is you")
+
+        let no_chat_ctx = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .None, project_id: .Some("p-home"),
+            reply_id: .None, answering_request_id: .None, dedup_key: .None,
+        }
+        let .Some((r_nc, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, no_chat_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"hi\"}", 6055i64,
+        ) else { assert false; return }
+        assert r_nc.is_error && r_nc.content_json.contains("answering as no chat")
+
+        // 7. Git project checkout + path lookup + UUID-primary match succeeds for Beta!
+        let .Some((r_git_ok, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"/tmp/w3c7/gitmono\",\"text\":\"Check git checkout\"}", 6060i64,
+        ) else { assert false; return }
+        assert !r_git_ok.is_error
+        let git_req_id = w3c7_extract_req_id(r_git_ok.content_json)
+        assert !git_req_id.is_empty()
+
+        // 8. Busy refusal: second DIFFERENT request to Beta in GitMono while first is working is refused immediately with `brought_at IS NOT NULL`!
+        let .Some((r_busy, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"GitMono\",\"text\":\"Another question while busy\"}", 6070i64,
+        ) else { assert false; return }
+        assert r_busy.is_error && r_busy.content_json.contains("is answering another request")
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request WHERE status = 'failed' AND brought_at IS NOT NULL AND detail LIKE '%nothing was queued%';")? == 1i64
+
+        // 9. Chain depth > 2 (`DEEPEST = 2`) refused!
+        db.exec(
+            "INSERT INTO agent_request (
+               id, kind, status, text, depth, from_agent_id, to_agent_id, to_project_id, created_at, updated_at
+             ) VALUES ('req-depth-2', 'consult', 'working', 'deep', 2, 'a-gamma', 'a-leader', 'p-app', 6000, 6000);",
+        )?
+        let deep_ctx = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .None,
+            answering_request_id: .Some("req-depth-2"), dedup_key: .None,
+        }
+        let .Some((r_deep, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, deep_ctx, "request_agent",
+            "{\"agent\":\"Gamma\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"hop 3\"}", 6080i64,
+        ) else { assert false; return }
+        assert r_deep.is_error && r_deep.content_json.contains("chain is cut at the third")
+
+        // 10. Per-turn cap (`MOST_PER_TURN = 5`) refused on 6th request!
+        for k in 0..5 {
+            db.exec(
+                "INSERT INTO agent_request (
+                   id, kind, status, text, depth, from_agent_id, from_reply_id, to_agent_id, to_project_id, created_at, updated_at, brought_at
+                 ) VALUES ('req-cap-$k', 'consult', 'answered', 'q$k', 0, 'a-leader', 'rep-cap-turn', 'a-gamma', 'p-app', 6100, 6100, 6100);",
+            )?
+        }
+        let cap_ctx = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-cap-turn"),
+            answering_request_id: .None, dedup_key: .None,
+        }
+        let .Some((r_cap, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, cap_ctx, "request_agent",
+            "{\"agent\":\"Gamma\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"sixth ask\"}", 6110i64,
+        ) else { assert false; return }
+        assert r_cap.is_error && r_cap.content_json.contains("already asked other agents 5 times")
+    }
+}
+
+// ============================================================================
+// Test 4: `cancel_request` (MCP) & `collaboration.cancel` (Wire) Abort Live Turn
+// ============================================================================
+
+test "W3C-7 M-101: cancel_request and collaboration.cancel abort live answering turn, write folded note & wake asker" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c7-cancel")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c7_seed_world(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let leader_ctx = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-can-1"),
+            answering_request_id: .None, dedup_key: .None,
+        }
+
+        // Part A: `cancel_request` MCP tool (tell = false) — aborts dispatch, does NOT wake asker!
+        let .Some((ask_res, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"Slow check\"}", 7000i64,
+        ) else { assert false; return }
+        assert !ask_res.is_error
+        let req_a = w3c7_extract_req_id(ask_res.content_json)
+        rt.pending_replies.push("collab-turn-$req_a")
+
+        // Wrong caller cannot cancel `req_a`.
+        let other_ctx = CollabMcpContext {
+            agent_id: "a-gamma", conversation_id: .Some("c-other-free"),
+            project_id: .Some("p-home"), reply_id: .None,
+            answering_request_id: .None, dedup_key: .None,
+        }
+        let .Some((bad_can, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, other_ctx, "cancel_request", "{\"request\":\"$req_a\"}", 7010i64,
+        ) else { assert false; return }
+        assert bad_can.is_error && bad_can.content_json.contains("not yours to take back")
+
+        // Asker cancels `req_a` via `cancel_request`.
+        let .Some((ok_can, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "cancel_request", "{\"request\":\"$req_a\"}", 7020i64,
+        ) else { assert false; return }
+        assert !ok_can.is_error && ok_can.content_json.contains("Taken back. Beta will not answer it.")
+        let .Some(row_a) = domain_collab_get_request(db, req_a)? else { assert false; return }
+        assert row_a.status == "cancelled"
+        assert row_a.brought_at.is_some()
+        // Live turn aborted: pending dispatch cancelled, tombstone recorded, removed from `pending_replies`, ZERO wake message in `c-door`!
+        assert db.query_text("SELECT phase FROM execution_dispatch WHERE turn_id = 'collab-turn-$req_a';")? == "cancelled"
+        assert rt.cancelled_turns.contains("collab-turn-$req_a")
+        assert !host_vec_contains_str(rt.pending_replies, "collab-turn-$req_a")
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-door';")? == 0i64
+
+        // Part B: `collaboration.cancel` Wire op on a spoken turn placed in `c-proj` with live queued/working reply!
+        let sub_b = db.with_transaction() {
+            domain_collab_submit_request_tx(db, CollabSubmitInput {
+                kind: "delegate", text: "Deploy staging", depth: 0i64,
+                from_agent_id: "a-leader", from_project_id: .None,
+                from_conversation_id: .Some("c-door"), from_reply_id: .Some("rep-can-2"),
+                to_agent_id: "a-beta", to_project_id: .Some("p-app"), dedup_key: .Some("dk-can-b"),
+            }, 7100i64)?
+        }?
+        let sp_b = domain_collab_speak_for(db, mut rt, sub_b.request_id, .Some("c-proj"), 7110i64)?
+        assert sp_b.started && sp_b.cwd == "/tmp/w3c7/app"
+        // Simulate an active answering turn message in `c-proj` tied to `sub_b.request_id`.
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+             VALUES ('ans-msg-b', 'c-proj', 10, 'message', 'agent', 'a-beta', 'working...', 'working',
+                     '{\"requestId\":\"${sub_b.request_id}\"}', 7115, 7115);
+             UPDATE conversation SET last_seq = 10 WHERE id = 'c-proj';",
+        )?
+        rt.pending_replies.push("ans-msg-b")
+
+        let caller = CallerContext.local(1u64, 7200i64)
+        let .Some(.Ok { result_json: wc_json, events: wc_evs }) = domain_collaboration_dispatch(
+            db, mut rt, "collaboration", "cancel", "{\"requestId\":\"${sub_b.request_id}\"}", caller, 7200i64,
+        ) else { assert false; return }
+        assert wc_json.contains("\"status\":\"cancelled\"")
+        // Answering turn aborted (`ans-msg-b` stopped, tombstone set, dispatch cancelled).
+        assert db.query_text("SELECT status FROM message WHERE id = 'ans-msg-b';")? == "stopped"
+        assert rt.cancelled_turns.contains("ans-msg-b")
+        assert !host_vec_contains_str(rt.pending_replies, "ans-msg-b")
+        assert db.query_text("SELECT phase FROM execution_dispatch WHERE turn_id = 'collab-turn-${sub_b.request_id}';")? == "cancelled"
+        // Folded cancel note written into `to_conversation_id` (`c-proj`).
+        let to_note = db.query_text("SELECT text FROM message WHERE conversation_id = 'c-proj' AND kind = 'system' AND text LIKE 'The request was taken back:%' LIMIT 1;")?
+        assert to_note.contains("cancelled from the project's page")
+        // Folded `[no answer from Beta ...]` note delivered to `c-door` + waking reply queued!
+        let from_note = db.query_text("SELECT text FROM message WHERE conversation_id = 'c-door' AND kind = 'system' LIMIT 1;")?
+        assert from_note.contains("[no answer from Beta to your request: Deploy staging]")
+        let wake_id = db.query_text("SELECT id FROM message WHERE conversation_id = 'c-door' AND author = 'agent' AND status = 'queued' LIMIT 1;")?
+        assert host_vec_contains_str(rt.pending_replies, wake_id)
+        // Dirty events emitted for `collaboration`, `conversations.c-door`, and `conversations.c-proj`!
+        let saw_collab = false
+        let saw_from = false
+        let saw_to = false
+        for i in 0..wc_evs.len() {
+            if wc_evs[i].target == "collaboration" { saw_collab = true }
+            if wc_evs[i].target == "conversations.c-door" { saw_from = true }
+            if wc_evs[i].target == "conversations.c-proj" { saw_to = true }
+        }
+        assert saw_collab && saw_from && saw_to
+    }
+}
+
+// ============================================================================
+// Test 5: Boot Crash Recovery (`domain_collab_recover_on_boot`) & UTF-8 Clip
+// ============================================================================
+
+test "W3C-7 M-101: domain_collab_recover_on_boot fails working, delivers untold terminals, requeues queued & preserves idempotency" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c7-recover")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c7_seed_world(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // Seed 5 crash-recovery states:
+        //  1) `r-work`: working (interrupted by crash, plus stale pending dispatch)
+        //  2) `r-queue`: queued (never started -> must start via `speakFor`)
+        //  3) `r-untold`: answered before crash with `brought_at IS NULL` -> must deliver once & wake
+        //  4) `r-told`: answered with `brought_at` set -> must NOT re-deliver
+        //  5) `r-refused`: failed busy refusal with `brought_at` set -> must NOT re-deliver
+        db.exec(
+            "INSERT INTO agent_request (
+               id, kind, status, text, result, detail, depth,
+               from_agent_id, from_project_id, from_conversation_id, from_reply_id,
+               to_agent_id, to_project_id, to_conversation_id, task_id, task_number,
+               created_at, updated_at, brought_at
+             ) VALUES
+               ('r-work', 'delegate', 'working', 'Interrupted task', NULL, NULL, 0,
+                'a-leader', NULL, 'c-door', NULL, 'a-beta', 'p-app', NULL, NULL, NULL, 1000, 1010, NULL),
+               ('r-queue', 'consult', 'queued', 'Queued question', NULL, NULL, 0,
+                'a-leader', NULL, 'c-door', NULL, 'a-gamma', 'p-app', NULL, NULL, NULL, 1020, 1020, NULL),
+               ('r-untold', 'consult', 'answered', 'Untold Q', 'Untold A', NULL, 0,
+                'a-leader', NULL, 'c-door', NULL, 'a-beta', 'p-app', NULL, NULL, NULL, 1030, 1040, NULL),
+               ('r-told', 'consult', 'answered', 'Already told Q', 'Already told A', NULL, 0,
+                'a-leader', NULL, 'c-door', NULL, 'a-beta', 'p-app', NULL, NULL, NULL, 1050, 1060, 1070),
+               ('r-refused', 'consult', 'failed', 'Busy Q', NULL, 'Beta is answering another request; nothing was queued', 0,
+                'a-leader', NULL, 'c-door', NULL, 'a-beta', 'p-app', NULL, NULL, NULL, 1080, 1080, 1080);
+             INSERT INTO execution_dispatch (
+               dispatch_key, session_id, source_kind, source_id, turn_id,
+               machine_id, agent_id, runtime_id, model, role, config_version,
+               phase, host_epoch, turn_gen, run_token, conn_gen, updated_at
+             ) VALUES (
+               'dk-r-work', 'collab-sess-r-work', 'reply', 'collab-turn-r-work', 'collab-turn-r-work',
+               'm-prim-uuid', 'a-beta', 'codex', 'default', 'chat', 1,
+               'pending', 1, 1, 'tok-1', 1, 1010
+             );",
+        )?
+
+        // Host closing leaves `r-work` untouched before restart.
+        let closing_evs = domain_collab_finish_spoken_turn(db, mut rt, "r-work", .HostClosing, 1500i64)?
+        assert closing_evs.is_empty()
+        assert db.query_text("SELECT status FROM agent_request WHERE id = 'r-work';")? == "working"
+
+        // Boot recovery runs!
+        let rec = domain_collab_recover_on_boot(db, mut rt, 8000i64)?
+        assert rec.failed_working_ids.len() == 1u64 && rec.failed_working_ids[0] == "r-work"
+        assert rec.requeued_ids.len() == 1u64 && rec.requeued_ids[0] == "r-queue"
+        assert rec.delivered_untold_ids.len() == 1u64 && rec.delivered_untold_ids[0] == "r-untold"
+
+        // 1) `r-work` failed with restart detail, dispatch cancelled, delivered & woke Leader!
+        let .Some(w_row) = domain_collab_get_request(db, "r-work")? else { assert false; return }
+        assert w_row.status == "failed"
+        assert w_row.detail == .Some("the host restarted before Beta answered")
+        assert w_row.brought_at == .Some(8000i64)
+        assert db.query_text("SELECT phase FROM execution_dispatch WHERE dispatch_key = 'dk-r-work';")? == "cancelled"
+
+        // 2) `r-queue` started into `working` with session + dispatch!
+        let .Some(q_row) = domain_collab_get_request(db, "r-queue")? else { assert false; return }
+        assert q_row.status == "working"
+        assert db.query_i64("SELECT COUNT(*) FROM session WHERE id = 'collab-sess-r-queue';")? == 1i64
+
+        // 3) `r-untold` delivered once (`brought_at` stamped), `r-told` and `r-refused` untouched!
+        let .Some(u_row) = domain_collab_get_request(db, "r-untold")? else { assert false; return }
+        assert u_row.brought_at == .Some(8000i64)
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-door' AND kind = 'system';")? == 2i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-door' AND author = 'agent' AND status = 'queued';")? == 2i64
+        assert rt.pending_replies.len() == 2u64
+
+        // 4) UTF-8 codepoint-safe clip never splits multi-byte CJK characters.
+        let cjk = "你好世界测试协作"
+        assert domain_collab_char_len(cjk) == 8u64
+        assert domain_collab_clip(cjk, 4u64) == "你好世界…"
+        assert domain_collab_clip(cjk, 8u64) == cjk
+    }
+}
+
+// ============================================================================
+// Test 6: Verifier Regression Suite — Global Leader Eligibility, JSON-RPC
+//         Batch Routing, Double `speakFor` Idempotency & UUID-Primary `name@host`
+// ============================================================================
+
+test "W3C-7 M-101: Global-Leader door eligibility, JSON-RPC batch routing, double speakFor guard & UUID-primary name@host" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c7-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c7_seed_world(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. Global Leader eligibility: task-workspace free chat, swarm chat, and non-group (`captain`) chat MUST be refused!
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, workspace_task_id, created_at, updated_at)
+               VALUES ('c-tw-free', 'p-home', 'group', 'Task WS Free', 'a-leader', 'free', 't-app-1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, swarm_id, created_at, updated_at)
+               VALUES ('c-swarm-free', 'p-home', 'group', 'Swarm Free', 'a-leader', 'free', 'sw-1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, created_at, updated_at)
+               VALUES ('c-cap-free', 'p-home', 'captain', 'Captain Free', 'a-leader', 'free', 100, 100);",
+        )?
+        let bad_doors: Vec<str> = ["c-tw-free", "c-swarm-free", "c-cap-free"]
+        for i in 0..bad_doors.len() {
+            let door_id = bad_doors[i]
+            let _ = host_db_set_setting(db, "leader.globalChat", std.json.encode<str>(door_id), 9000i64)?
+            let bad_ctx = CollabMcpContext {
+                agent_id: "a-leader", conversation_id: .Some(door_id.clone()),
+                project_id: .Some("p-home"), reply_id: .Some("rep-bad-$i"),
+                answering_request_id: .None, dedup_key: .None,
+            }
+            let .Some((res, _)) = domain_collab_handle_mcp_tool(
+                db, mut rt, bad_ctx, "request_agent",
+                "{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"must fail\"}", 9010i64,
+            ) else { assert false; return }
+            assert res.is_error && res.content_json.contains("only the global Leader asks")
+        }
+        // Restore valid door `c-door`.
+        let _ = host_db_set_setting(db, "leader.globalChat", "\"c-door\"", 9020i64)?
+
+        // 2. JSON-RPC 2.0 batch `tools/call`: MUST execute real gating/handler, NEVER fall through to fake stub `{"ok":true,...}`!
+        let srv = HostMcpServer.with_role_defaults(.Yuki, .Some("Yuki tools"), "tok-batch")?
+        domain_collab_register_mcp_tools(mut srv)?
+        let non_leader_ctx = CollabMcpContext {
+            agent_id: "a-gamma", conversation_id: .Some("c-other-free"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-b-nl"),
+            answering_request_id: .None, dedup_key: .None,
+        }
+        let batch_denied = "[{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"request_agent\",\"arguments\":{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"bypass attempt\"}}}]"
+        let (bd_out, _) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, non_leader_ctx, "br-batch", 0i64, batch_denied, 9100i64,
+        )
+        assert bd_out.status_code == 200u16 && bd_out.is_batch && bd_out.replies.len() == 2u64
+        assert bd_out.body.contains("\"isError\":true")
+        assert bd_out.body.contains("only the global Leader asks")
+        assert !bd_out.body.contains("\\\"ok\\\":true")
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 0i64
+
+        // Authorized batch `request_agent` creates the real `agent_request` row, returns real request id, and emits events!
+        let leader_ctx = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-b-ok"),
+            answering_request_id: .None, dedup_key: .Some("dk-batch-1"),
+        }
+        let batch_ok = "[{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"request_agent\",\"arguments\":{\"agent\":\"Beta\",\"kind\":\"consult\",\"project\":\"AppProj\",\"text\":\"Batch real call\"}}},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
+        let (bok_out, bok_evs) = domain_collab_route_mcp_jsonrpc(
+            mut srv, db, mut rt, leader_ctx, "br-batch", 0i64, batch_ok, 9110i64,
+        )
+        assert bok_out.status_code == 200u16 && bok_out.is_batch && bok_out.replies.len() == 1u64
+        assert !bok_out.body.contains("\"isError\":true") && bok_out.body.contains("Asked Beta")
+        assert bok_evs.len() >= 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM agent_request;")? == 1i64
+
+        // 3. Double `domain_collab_speak_for` guard: calling `speakFor` twice on the same request returns `started: false` with ZERO duplicate dispatch/note!
+        let sub_dup = db.with_transaction() {
+            domain_collab_submit_request_tx(db, CollabSubmitInput {
+                kind: "consult", text: "Single placement", depth: 0i64,
+                from_agent_id: "a-leader", from_project_id: .None,
+                from_conversation_id: .Some("c-door"), from_reply_id: .Some("rep-sf-1"),
+                to_agent_id: "a-gamma", to_project_id: .Some("p-app"), dedup_key: .Some("dk-sf-1"),
+            }, 9200i64)?
+        }?
+        let sp1 = domain_collab_speak_for(db, mut rt, sub_dup.request_id, .Some("c-proj"), 9210i64)?
+        assert sp1.started
+        let notes_after_1 = db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-proj' AND kind = 'system';")?
+        let dispatches_after_1 = db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE turn_id = 'collab-turn-${sub_dup.request_id}';")?
+        assert notes_after_1 == 1i64 && dispatches_after_1 == 1i64
+
+        let sp2 = domain_collab_speak_for(db, mut rt, sub_dup.request_id, .Some("c-proj"), 9220i64)?
+        assert !sp2.started && sp2.events.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-proj' AND kind = 'system';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE turn_id = 'collab-turn-${sub_dup.request_id}';")? == 1i64
+
+        // 4. UUID-primary `'primary'` machine resolution in `name@host` (`PrimProj@local-mac` when `project.machine_id = 'primary'`)!
+        db.exec(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at)
+               VALUES ('p-lit-prim', 'local', 'primary', 'PrimProj', 'project', 0, 100, 100),
+                      ('p-lit-ssh', 'local', 'm-ssh-1', 'PrimProj', 'project', 0, 100, 100);
+             PRAGMA foreign_keys = ON;",
+        )?
+        // Ambiguous `PrimProj` error includes `@local-mac`!
+        let .Some((amb_res, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx, "request_agent",
+            "{\"agent\":\"Gamma\",\"kind\":\"consult\",\"project\":\"PrimProj\",\"text\":\"disambiguate\"}", 9300i64,
+        ) else { assert false; return }
+        assert amb_res.is_error && amb_res.content_json.contains("PrimProj@local-mac")
+
+        // Explicit `PrimProj@local-mac` resolves `'primary'` project on UUID-primary DB!
+        let leader_ctx_prim = CollabMcpContext {
+            agent_id: "a-leader", conversation_id: .Some("c-door"),
+            project_id: .Some("p-home"), reply_id: .Some("rep-prim-ok"),
+            answering_request_id: .None, dedup_key: .Some("dk-prim-1"),
+        }
+        let .Some((prim_ok, _)) = domain_collab_handle_mcp_tool(
+            db, mut rt, leader_ctx_prim, "request_agent",
+            "{\"agent\":\"Gamma\",\"kind\":\"consult\",\"project\":\"PrimProj@local-mac\",\"text\":\"check primary alias\"}", 9310i64,
+        ) else { assert false; return }
+        assert !prim_ok.is_error && prim_ok.content_json.contains("Asked Gamma")
+        let prim_req_id = w3c7_extract_req_id(prim_ok.content_json)
+        let .Some(prim_row) = domain_collab_get_request(db, prim_req_id)? else { assert false; return }
+        assert prim_row.to_project_id == .Some("p-lit-prim")
+    }
+}

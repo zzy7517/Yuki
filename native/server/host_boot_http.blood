@@ -1,0 +1,1634 @@
+namespace yuki_server
+
+// ============================================================================
+// HTTP Transport, Bind Address, Auth/Cookie/CORS, Static Web & REST Dispatch
+// Split out of `host_boot.blood`.
+// ============================================================================
+
+priv const HOST_HTTP_MAX_REQ_BYTES: u64 = 65_536
+priv const HOST_HTTP_MAX_CONNS: u64 = 64
+priv const HOST_HTTP_DEFAULT_TIMEOUT_MS: u64 = 5_000
+priv const HOST_HTTP_MAX_TIMEOUT_MS: u64 = 3_600_000
+priv const HOST_STATIC_MAX_FILE_BYTES: u64 = 67_108_864
+priv const HOST_MIN_TOKEN_FILE_LEN: u64 = 16
+priv const HOST_TOKEN_FILE_MAX_BYTES: u64 = 4_096
+
+priv struct HostHttpMeta {
+    pid: u32
+    port: u16
+    is_loopback: bool
+    is_devbox: bool = false
+    bind_host: str
+    display_host: str
+    web_dir: Option<str>
+    worktrees_dir: str
+    allow_origins: Vec<str>
+    lock_path: str
+    sqlite_version: str
+    schema_migrations: u64
+    latest_migration_id: str
+    latest_migration_sha256: str
+    probe_token: str
+    auth_token: Option<str>
+    token_file: Option<str> = .None
+    checkout_dir: str
+    running_commit: Option<str>
+    devbox_ssh_bin: Option<str> = .None
+    ws_max_frame_bytes: u64
+    ws_max_outbox_bytes: u64
+}
+
+priv enum HostHeaderParse {
+    Ok { content_len: u64, authorization: str }
+    BadRequest { detail: str }
+    NotImplemented { detail: str }
+}
+
+priv fn host_find_header_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 0..(n - 3) {
+        if buf.byte(i) == '\r'
+            && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r'
+            && buf.byte(i + 3) == '\n'
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn host_is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !host_is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_validate_headers(headers_text: str) -> HostHeaderParse {
+    let len = headers_text.len()
+    // Skip request line (validated separately).
+    let pos: u64 = 0
+    while pos < len && headers_text.byte(pos) != '\n' {
+        pos += 1
+    }
+    if pos < len {
+        pos += 1
+    }
+    let authorization: Option<str> = .None
+    let seen_host = false
+    let seen_x_yuki_token = false
+    let seen_cl = false
+    let content_len: u64 = 0
+    while pos < len {
+        let end = pos
+        while end < len && headers_text.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end > pos && headers_text.byte(end - 1) == '\r' { end - 1 } else { end }
+        if line_end == pos {
+            pos = end + 1
+            continue
+        }
+        let colon = pos
+        while colon < line_end && headers_text.byte(colon) != ':' {
+            colon += 1
+        }
+        if colon == pos || colon >= line_end {
+            return .BadRequest { detail: "malformed HTTP header line" }
+        }
+        let name = host_str_slice(headers_text, pos, colon).trim()
+        if name.is_empty() {
+            return .BadRequest { detail: "empty HTTP header name" }
+        }
+        let raw_val = host_str_slice(headers_text, colon + 1, line_end).trim()
+        if host_eq_ci(name, "host") {
+            if seen_host {
+                return .BadRequest { detail: "duplicate Host header" }
+            }
+            seen_host = true
+        }
+        if host_eq_ci(name, "authorization") {
+            if authorization is .Some(_) {
+                return .BadRequest { detail: "duplicate Authorization header" }
+            }
+            authorization = .Some(raw_val.clone())
+        }
+        if host_eq_ci(name, "x-yuki-token") {
+            if seen_x_yuki_token {
+                return .BadRequest { detail: "duplicate X-Yuki-Token header" }
+            }
+            seen_x_yuki_token = true
+        }
+        if host_eq_ci(name, "transfer-encoding") {
+            return .NotImplemented { detail: "Transfer-Encoding is not supported" }
+        }
+        if host_eq_ci(name, "content-length") {
+            if seen_cl {
+                return .BadRequest { detail: "duplicate Content-Length header" }
+            }
+            if !host_is_ascii_digits(raw_val) {
+                return .BadRequest { detail: "invalid Content-Length header" }
+            }
+            let parsed = try {
+                std.num.parse_u64(raw_val)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .BadRequest {
+                    detail: "Content-Length out of range",
+                },
+            }
+            seen_cl = true
+            content_len = parsed
+        }
+        pos = end + 1
+    }
+    .Ok { content_len, authorization: authorization ?? "" }
+}
+
+priv fn host_split_query(target: str) -> (str, str) {
+    match host_str_find_byte(target, '?', 0u64) {
+        .Some(i) => (host_str_slice(target, 0u64, i), host_str_slice(target, i + 1u64, target.len())),
+        .None => (target.clone(), ""),
+    }
+}
+
+priv fn host_is_method_token(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 'A' || c > 'Z' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_parse_request_line(headers_text: str) -> Option<(str, str, str)> {
+    let first_end: u64 = 0
+    while first_end < headers_text.len()
+        && headers_text.byte(first_end) != '\r'
+        && headers_text.byte(first_end) != '\n'
+    {
+        first_end += 1
+    }
+    let line = host_str_slice(headers_text, 0u64, first_end)
+    let sp1: u64 = 0
+    while sp1 < line.len() && line.byte(sp1) != ' ' {
+        sp1 += 1
+    }
+    if sp1 == 0 || sp1 >= line.len() {
+        return .None
+    }
+    let method = host_str_slice(line, 0u64, sp1)
+    if !host_is_method_token(method) {
+        return .None
+    }
+    let sp2 = sp1 + 1
+    while sp2 < line.len() && line.byte(sp2) != ' ' {
+        sp2 += 1
+    }
+    if sp2 == sp1 + 1 || sp2 >= line.len() {
+        return .None
+    }
+    let raw_target = host_str_slice(line, sp1 + 1, sp2)
+    if raw_target.is_empty() || raw_target.byte(0) != '/' {
+        return .None
+    }
+    let version = host_str_slice(line, sp2 + 1, line.len())
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .None
+    }
+    let (path, query) = host_split_query(raw_target)
+    .Some((method, path, query))
+}
+
+priv fn host_write_cors_headers(mut out: std.bytes.Bytes, cors_origin: Option<str>) {
+    if cors_origin is .Some(origin) {
+        out.push_str("Access-Control-Allow-Origin: $origin\r\n")
+        out.push_str("Vary: Origin\r\n")
+    }
+}
+
+priv fn host_write_http_response(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+    cors_origin: Option<str>,
+) {
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Content-Type: $content_type\r\n")
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    host_write_cors_headers(mut out, cors_origin)
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+}
+
+priv fn host_write_http_bytes_response(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: [u8],
+    is_head: bool,
+    cache_control: str,
+    cors_origin: Option<str>,
+) {
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Content-Type: $content_type\r\n")
+    out.push_str("Content-Length: ${body.len}\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Cache-Control: $cache_control\r\n")
+    host_write_cors_headers(mut out, cors_origin)
+    out.push_str("Connection: close\r\n\r\n")
+    if !is_head && body.len > 0 {
+        out.push_bytes(body)
+    }
+}
+
+priv fn host_write_cors_preflight(mut out: std.bytes.Bytes, origin: str) {
+    out.push_str("HTTP/1.1 204 No Content\r\n")
+    out.push_str("Access-Control-Allow-Origin: $origin\r\n")
+    out.push_str("Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n")
+    out.push_str("Access-Control-Allow-Headers: Authorization, Content-Type, X-Yuki-Token\r\n")
+    out.push_str("Access-Control-Max-Age: 600\r\n")
+    out.push_str("Vary: Origin\r\n")
+    out.push_str("Content-Length: 0\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+}
+
+// ============================================================================
+// Bind Address Parsing, Token File Handling, Origin/CORS & Static Web Serving
+// ============================================================================
+
+priv fn host_has_ctrl_or_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_has_header_crlf_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0u8 || c == '\r' || c == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_strip_brackets(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '[' && s.byte(s.len() - 1) == ']' {
+        host_str_slice(s, 1u64, s.len() - 1)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn host_parse_bind_addr(
+    raw_host: str,
+    port: u16,
+) -> (std.sys.SocketAddr, bool, str, str) fails { ServerError } {
+    let trimmed = raw_host.trim()
+    if trimmed.is_empty() || host_has_ctrl_or_ws(trimmed) {
+        fail ServerError.InvalidArg { detail: "invalid --host '$raw_host'" }
+    }
+    let unbracketed = host_strip_brackets(trimmed)
+    if host_eq_ci(unbracketed, "localhost") {
+        let addr = std.sys.SocketAddr.localhost(port)
+        return (addr, true, "127.0.0.1", "127.0.0.1")
+    }
+    let addr = try {
+        std.sys.SocketAddr.parse_ip(unbracketed, port)?
+    } catch {
+        std.Malformed { .. } => fail ServerError.InvalidArg {
+            detail: "invalid --host '$raw_host' (expected IPv4/IPv6 address or localhost)",
+        },
+    }
+    let bind_text = addr.ip().text()
+    let (is_loopback, display_host) = match addr {
+        .V4 { ip, .. } => {
+            let oct = ip.octets()
+            let lo = oct[0] == 127u8
+            let is_unspec = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+            let disp = if is_unspec { "127.0.0.1" } else { bind_text.clone() }
+            (lo, disp)
+        },
+        .V6 { ip, .. } => {
+            let oct = ip.octets()
+            let is_v6_lo = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+                && oct[4] == 0u8 && oct[5] == 0u8 && oct[6] == 0u8 && oct[7] == 0u8
+                && oct[8] == 0u8 && oct[9] == 0u8 && oct[10] == 0u8 && oct[11] == 0u8
+                && oct[12] == 0u8 && oct[13] == 0u8 && oct[14] == 0u8 && oct[15] == 1u8
+            let is_v4_mapped_lo = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+                && oct[4] == 0u8 && oct[5] == 0u8 && oct[6] == 0u8 && oct[7] == 0u8
+                && oct[8] == 0u8 && oct[9] == 0u8 && oct[10] == 255u8 && oct[11] == 255u8
+                && oct[12] == 127u8
+            let is_unspec = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+                && oct[4] == 0u8 && oct[5] == 0u8 && oct[6] == 0u8 && oct[7] == 0u8
+                && oct[8] == 0u8 && oct[9] == 0u8 && oct[10] == 0u8 && oct[11] == 0u8
+                && oct[12] == 0u8 && oct[13] == 0u8 && oct[14] == 0u8 && oct[15] == 0u8
+            let disp = if is_unspec { "[::1]" } else { "[$bind_text]" }
+            (is_v6_lo || is_v4_mapped_lo, disp)
+        },
+    }
+    (addr, is_loopback, bind_text, display_host)
+}
+
+priv fn host_generate_csprng_hex_token() -> str needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail ServerError.Io { context: "host.token_random", detail: "CSPRNG failed: ${err.code}" },
+    }
+    host_hex_encode(raw.view_of())
+}
+
+priv fn host_load_or_create_token_file(
+    path: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    if path.is_empty() || host_has_header_crlf_or_nul(path) {
+        fail ServerError.InvalidArg { detail: "invalid --token-file path" }
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind != .File || st.nlink != 1 {
+                fail ServerError.InvalidArg {
+                    detail: "token file must be a regular file with one link (not symlink or directory): $path",
+                }
+            }
+            if (st.mode & 63u16) != 0 {
+                fail ServerError.InvalidArg {
+                    detail: "token file must be private (mode 0600, no group/other permissions): $path",
+                }
+            }
+            let raw = try {
+                std.sys.Fs.read_regular_bounded_nofollow(path, HOST_TOKEN_FILE_MAX_BYTES)?
+            } catch {
+                err => fail io_err("host.token_file.read", err),
+            }
+            if !host_is_valid_utf8(raw.view_of()) {
+                fail ServerError.InvalidArg { detail: "token file is not valid UTF-8: $path" }
+            }
+            let tok = raw.into_str_lossy().trim()
+            if tok.len() < HOST_MIN_TOKEN_FILE_LEN || host_has_ctrl_or_ws(tok) {
+                fail ServerError.InvalidArg {
+                    detail: "token file must contain a single token of at least $HOST_MIN_TOKEN_FILE_LEN characters: $path",
+                }
+            }
+            tok
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if std.path.OsPath.from_str(path).parent() is .Some(parent_bytes) {
+                let pb = std.bytes.Bytes.with_capacity(parent_bytes.len)
+                pb.push_bytes(parent_bytes)
+                let parent_str = pb.into_str_lossy()
+                if !parent_str.is_empty() && parent_str != path {
+                    host_ensure_private_dir(parent_str)?
+                }
+            }
+            let tok = host_generate_csprng_hex_token()?
+            let buf = std.bytes.Bytes.with_capacity(tok.len() + 1)
+            buf.push_str(tok)
+            buf.push_byte('\n')
+            host_publish_new(path, buf.view_of())?
+            tok
+        },
+        .Err(err) => fail io_err("host.token_file.lstat", err),
+    }
+}
+
+priv enum HostOriginCheck {
+    NoOrigin
+    Allowed { origin: str }
+    Forbidden
+}
+
+priv fn host_count_header(headers_text: str, target_name: str) -> u64 {
+    let count: u64 = 0
+    let len = headers_text.len()
+    let pos: u64 = 0
+    while pos < len && headers_text.byte(pos) != '\n' {
+        pos += 1
+    }
+    if pos < len {
+        pos += 1
+    }
+    while pos < len {
+        let end = pos
+        while end < len && headers_text.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end > pos && headers_text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let colon = pos
+        while colon < line_end && headers_text.byte(colon) != ':' {
+            colon += 1
+        }
+        if colon > pos && colon < line_end {
+            let name = host_str_slice(headers_text, pos, colon).trim()
+            if host_eq_ci(name, target_name) {
+                count += 1
+            }
+        }
+        pos = end + 1
+    }
+    count
+}
+
+priv fn host_has_slash(s: str) -> bool {
+    host_str_contains_byte(s, '/') || host_str_contains_byte(s, '\\')
+}
+
+priv fn host_check_origin(headers_text: str, meta: HostHttpMeta) -> HostOriginCheck {
+    let origin_count = host_count_header(headers_text, "origin")
+    if origin_count == 0 {
+        return .NoOrigin
+    }
+    if origin_count > 1 {
+        return .Forbidden
+    }
+    let .Some(origin) = host_header_get(headers_text, "origin") else {
+        return .Forbidden
+    }
+    if origin.is_empty() || host_has_header_crlf_or_nul(origin) {
+        return .Forbidden
+    }
+    if host_vec_contains_str(meta.allow_origins, origin) {
+        return .Allowed { origin }
+    }
+    if host_loopback_origin_allowed(headers_text, meta.port) {
+        return .Allowed { origin }
+    }
+    let .Some(host_hdr) = host_header_get(headers_text, "host") else {
+        return .Forbidden
+    }
+    if host_hdr.is_empty() || host_has_ctrl_or_ws(host_hdr) || host_has_slash(host_hdr) {
+        return .Forbidden
+    }
+    let suffix = if meta.port == 80 { "" } else { ":${meta.port}" }
+    // Exact loopback listener same-origin (matching `meta.port` and `Host`, including IPv6 `[::1]` and 127.x.y.z).
+    let same_loopback_host = host_hdr == "[::1]$suffix"
+        || host_eq_ci(host_hdr, "localhost$suffix")
+        || (meta.is_loopback && host_hdr == "${meta.display_host}$suffix")
+    if same_loopback_host && origin == "http://$host_hdr" {
+        return .Allowed { origin }
+    }
+    // When gated with an auth token, same-origin requests matching the requested `Host` are allowed
+    // (matches `apps/host/src/access.ts:154-162` so LAN/reverse-proxy browsers can open `/ws`).
+    if meta.auth_token.is_some() {
+        if origin == "http://$host_hdr" || origin == "https://$host_hdr" {
+            return .Allowed { origin }
+        }
+    }
+    .Forbidden
+}
+
+priv fn host_boot_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+priv enum HostPathDecode {
+    Ok { decoded: str }
+    Forbidden
+    BadRequest
+}
+
+priv fn host_url_decode_path(raw: str) -> HostPathDecode {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 || b == '\\' {
+            return .Forbidden
+        }
+        if b == '%' {
+            if i + 2 >= raw.len() {
+                return .BadRequest
+            }
+            let hi = host_boot_hex_val(raw.byte(i + 1))
+            let lo = host_boot_hex_val(raw.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .BadRequest
+            }
+            let decoded_b = ((hi << 4) | lo).to_u8()
+            if decoded_b == 0u8 || decoded_b == '\\' {
+                return .Forbidden
+            }
+            out.push_byte(decoded_b)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if !host_is_valid_utf8(out.view_of()) {
+        return .BadRequest
+    }
+    .Ok { decoded: out.into_str_lossy() }
+}
+
+priv fn host_url_decode_param(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' {
+            if i + 2 >= raw.len() {
+                return .None
+            }
+            let hi = host_boot_hex_val(raw.byte(i + 1))
+            let lo = host_boot_hex_val(raw.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .None
+            }
+            out.push_byte(((hi << 4) | lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if !host_is_valid_utf8(out.view_of()) {
+        return .None
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn host_base64url_encode(src: [u8]) -> str {
+    let std_b64 = host_base64_encode(src)
+    let out = std.bytes.Bytes.with_capacity(std_b64.len())
+    for i in 0..std_b64.len() {
+        let c = std_b64.byte(i)
+        if c == '+' {
+            out.push_byte('-')
+        } else if c == '/' {
+            out.push_byte('_')
+        } else if c != '=' {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// 43-char base64url SHA-256 of `"yuki-cookie:<token>"` (exact interop with `apps/host/src/access.ts:148-150`).
+priv fn host_cookie_secret(master_token: str) -> str {
+    let input = std.bytes.Bytes.with_capacity(12 + master_token.len())
+    input.push_str("yuki-cookie:")
+    input.push_str(master_token)
+    let digest = std.crypto.sha256(input.view_of())
+    let db = std.bytes.Bytes.with_capacity(32)
+    for i in 0u64..32u64 {
+        db.push_byte(digest[i])
+    }
+    host_base64url_encode(db.view_of())
+}
+
+priv fn host_extract_cookie(headers_text: str, target_name: str) -> Option<str> {
+    let .Some(hdr) = host_header_get(headers_text, "cookie") else { return .None }
+    let pos: u64 = 0
+    let len = hdr.len()
+    while pos < len {
+        let end = pos
+        while end < len && hdr.byte(end) != ';' {
+            end += 1
+        }
+        let part = host_str_slice(hdr, pos, end).trim()
+        let eq: u64 = 0
+        while eq < part.len() && part.byte(eq) != '=' {
+            eq += 1
+        }
+        if eq > 0 && eq < part.len() {
+            let k = host_str_slice(part, 0u64, eq).trim()
+            if k == target_name {
+                return .Some(host_str_slice(part, eq + 1, part.len()).trim())
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn host_cookie_auth_matches(headers_text: str, master_token: str) -> bool {
+    let expected = host_cookie_secret(master_token)
+    if host_extract_cookie(headers_text, "yuki_session") is .Some(v) {
+        if host_token_matches(v, expected) {
+            return true
+        }
+    }
+    if host_extract_cookie(headers_text, "__Secure-yuki_session") is .Some(v) {
+        if host_token_matches(v, expected) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_query_token_and_rest(query: str) -> (Vec<str>, str) {
+    let tokens: Vec<str> = []
+    if query.is_empty() {
+        return (tokens, "")
+    }
+    let rest = std.bytes.Bytes.with_capacity(query.len())
+    let pos: u64 = 0
+    let len = query.len()
+    while pos < len {
+        let end = pos
+        while end < len && query.byte(end) != '&' {
+            end += 1
+        }
+        let part = host_str_slice(query, pos, end)
+        let eq: u64 = 0
+        while eq < part.len() && part.byte(eq) != '=' {
+            eq += 1
+        }
+        let key = host_str_slice(part, 0u64, eq)
+        if key == "token" {
+            // Collect and strip EVERY `token` query parameter so secrets can never leak in Location.
+            let raw_val = if eq < part.len() { host_str_slice(part, eq + 1, part.len()) } else { "" }
+            tokens.push(raw_val)
+        } else if !part.is_empty() {
+            if rest.len() > 0 {
+                rest.push_byte('&')
+            }
+            rest.push_str(part)
+        }
+        pos = end + 1
+    }
+    (tokens, rest.into_str_lossy())
+}
+
+priv fn host_path_has_backslash_or_encoded(path: str) -> bool {
+    let i: u64 = 0
+    while i < path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == 0u8 {
+            return true
+        }
+        if c == '%' && i + 2 < path.len() {
+            let hi = host_boot_hex_val(path.byte(i + 1))
+            let lo = host_boot_hex_val(path.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                let b = ((hi << 4) | lo).to_u8()
+                if b == '\\' || b == 0u8 {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn host_is_https_forwarded(headers_text: str) -> bool {
+    let .Some(proto) = host_header_get(headers_text, "x-forwarded-proto") else { return false }
+    let end: u64 = 0
+    while end < proto.len() && proto.byte(end) != ',' {
+        end += 1
+    }
+    host_eq_ci(host_str_slice(proto, 0u64, end).trim(), "https")
+}
+
+priv fn host_write_cookie_trade_redirect(
+    mut out: std.bytes.Bytes,
+    path: str,
+    rest_query: str,
+    master_token: str,
+    secure: bool,
+    cors_origin: Option<str>,
+) {
+    // Strip all leading slashes and backslashes to prevent protocol-relative `//evil.com` or `/\evil.com` open redirects.
+    let start: u64 = 0
+    while start < path.len() && (path.byte(start) == '/' || path.byte(start) == '\\') {
+        start += 1
+    }
+    let clean_tail = host_str_slice(path, start, path.len())
+    let location = if rest_query.is_empty() {
+        "/$clean_tail"
+    } else {
+        "/$clean_tail?$rest_query"
+    }
+    let cookie_val = host_cookie_secret(master_token)
+    let cookie_name = if secure { "__Secure-yuki_session" } else { "yuki_session" }
+    let secure_attr = if secure { "; Secure" } else { "" }
+    out.push_str("HTTP/1.1 303 See Other\r\n")
+    out.push_str("Location: $location\r\n")
+    out.push_str("Set-Cookie: $cookie_name=$cookie_val; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000$secure_attr\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("Content-Length: 0\r\n")
+    host_write_cors_headers(mut out, cors_origin)
+    out.push_str("Connection: close\r\n\r\n")
+}
+
+priv fn host_path_is_under(target: str, root: str) -> bool {
+    if root == "/" {
+        return !target.is_empty() && target.byte(0) == '/'
+    }
+    if target == root {
+        return true
+    }
+    target.len() > root.len()
+        && host_starts_with(target, root)
+        && target.byte(root.len()) == '/'
+}
+
+priv fn host_mime_for_path(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let name_start = match last_slash {
+        .Some(pos) => pos + 1,
+        .None => 0u64,
+    }
+    let last_dot: Option<u64> = .None
+    for i in name_start..path.len() {
+        if path.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot_pos) = last_dot else {
+        return "application/octet-stream"
+    }
+    if dot_pos <= name_start {
+        return "application/octet-stream"
+    }
+    let ext = host_str_slice(path, dot_pos, path.len())
+    if host_eq_ci(ext, ".html") || host_eq_ci(ext, ".htm") { return "text/html; charset=utf-8" }
+    if host_eq_ci(ext, ".js") || host_eq_ci(ext, ".mjs") { return "application/javascript; charset=utf-8" }
+    if host_eq_ci(ext, ".css") { return "text/css; charset=utf-8" }
+    if host_eq_ci(ext, ".json") || host_eq_ci(ext, ".map") { return "application/json; charset=utf-8" }
+    if host_eq_ci(ext, ".webmanifest") { return "application/manifest+json" }
+    if host_eq_ci(ext, ".wasm") { return "application/wasm" }
+    if host_eq_ci(ext, ".svg") { return "image/svg+xml" }
+    if host_eq_ci(ext, ".png") { return "image/png" }
+    if host_eq_ci(ext, ".jpg") || host_eq_ci(ext, ".jpeg") { return "image/jpeg" }
+    if host_eq_ci(ext, ".gif") { return "image/gif" }
+    if host_eq_ci(ext, ".webp") { return "image/webp" }
+    if host_eq_ci(ext, ".avif") { return "image/avif" }
+    if host_eq_ci(ext, ".ico") { return "image/x-icon" }
+    if host_eq_ci(ext, ".woff") { return "font/woff" }
+    if host_eq_ci(ext, ".woff2") { return "font/woff2" }
+    if host_eq_ci(ext, ".ttf") { return "font/ttf" }
+    if host_eq_ci(ext, ".otf") { return "font/otf" }
+    if host_eq_ci(ext, ".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn host_segment_has_extension(seg: str) -> bool {
+    if seg.is_empty() {
+        return false
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0..seg.len() {
+        if seg.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .Some(pos) => pos > 0,
+        .None => false,
+    }
+}
+
+priv enum HostStaticLookup {
+    Found { canon_path: str }
+    NotFound
+    Forbidden
+}
+
+priv fn host_resolve_contained_file(
+    canon_root: str,
+    segments: Vec<str>,
+) -> HostStaticLookup needs { std.sys.Fs } {
+    let cur = canon_root.clone()
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .Forbidden
+        }
+        cur = std.path.join(cur, seg)
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    let resolved = match try std.sys.Fs.resolve(cur) {
+                        .Ok(r) => r,
+                        .Err(_) => return .Forbidden,
+                    }
+                    if !host_path_is_under(resolved, canon_root) {
+                        return .Forbidden
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+                return .NotFound
+            },
+            .Err(_) => return .Forbidden,
+        }
+    }
+    let canon = match try std.sys.Fs.resolve(cur) {
+        .Ok(c) => c.clone(),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+            return .NotFound
+        },
+        .Err(_) => return .Forbidden,
+    }
+    if !host_path_is_under(canon, canon_root) {
+        return .Forbidden
+    }
+    match try std.sys.Fs.stat(canon) {
+        .Ok(st) => if st.kind == .File { .Found { canon_path: canon } } else { .NotFound },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => .NotFound,
+        .Err(_) => .Forbidden,
+    }
+}
+
+priv fn host_is_reserved_http_path(path: str) -> bool {
+    path == "/up"
+        || path == "/health"
+        || path == "/version"
+        || path == "/ready"
+        || path == "/ws"
+        || path == "/wire"
+        || path == "/api"
+        || host_starts_with(path, "/api/")
+        || path == "/attachments"
+        || host_starts_with(path, "/attachments/")
+        || path == "/artifacts"
+        || host_starts_with(path, "/artifacts/")
+        || path == "/devbox"
+        || host_starts_with(path, "/devbox/")
+        || path == "/upgrade/status"
+        || path == "/upgrade/verification"
+}
+
+priv fn host_write_attachment_http_response(
+    mut out: std.bytes.Bytes,
+    resp: DomainAttachmentHttpResponse,
+    is_head: bool,
+    cors_origin: Option<str>,
+) {
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\n")
+    out.push_str("Content-Type: ${resp.content_type}\r\n")
+    out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    out.push_str("Content-Security-Policy: ${resp.content_security_policy}\r\n")
+    out.push_str("X-Content-Type-Options: ${resp.x_content_type_options}\r\n")
+    out.push_str("Cache-Control: ${resp.cache_control}\r\n")
+    if resp.content_disposition is .Some(cd) {
+        out.push_str("Content-Disposition: $cd\r\n")
+    }
+    host_write_cors_headers(mut out, cors_origin)
+    out.push_str("Connection: close\r\n\r\n")
+    if !is_head && resp.body.len() > 0 {
+        out.push_bytes(resp.body.view_of())
+    }
+}
+
+priv fn host_is_hex_lower(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+/// Detects build-hashed static asset paths matching `/(?:^|[./])[0-9a-f]{10}(?=[./]|$)/` (`http.ts:56`).
+pub fn host_is_content_hashed_path(rel_path: str) -> bool {
+    let n = rel_path.len()
+    if n < 10u64 { return false }
+    let i: u64 = 0
+    while i + 10u64 <= n {
+        let left_ok = i == 0u64 || rel_path.byte(i - 1) == '.' || rel_path.byte(i - 1) == '/'
+        let right_ok = i + 10u64 == n || rel_path.byte(i + 10u64) == '.' || rel_path.byte(i + 10u64) == '/'
+        if left_ok && right_ok {
+            let all_hex = for j in 0u64..10u64 {
+                if !host_is_hex_lower(rel_path.byte(i + j)) { break false }
+            } else { true }
+            if all_hex { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn host_parse_q_milli(raw: str) -> i64 {
+    let s = raw.trim()
+    if s.is_empty() { return 0i64 }
+    if s == "1" || s == "1.0" || s == "1.00" || s == "1.000" { return 1000i64 }
+    if s == "0" || s == "0.0" || s == "0.00" || s == "0.000" { return 0i64 }
+    if s.len() >= 3 && s.byte(0) == '0' && s.byte(1) == '.' {
+        let val: i64 = 0
+        let scale: i64 = 100
+        for i in 2..s.len() {
+            let c = s.byte(i)
+            if !host_is_ascii_digit(c) { return 0i64 }
+            if scale >= 1 {
+                val += (c - '0').to_i64() * scale
+                scale = scale / 10
+            }
+        }
+        return val
+    }
+    0i64
+}
+
+/// Parses RFC 9110 `Accept-Encoding` weight (0..1000) for `coding` (`http.ts:86-105`).
+pub fn host_accept_encoding_weight(accept_encoding: Option<str>, coding: str) -> i64 {
+    let .Some(said) = accept_encoding else { return 0i64 }
+    let any_w: i64 = 0
+    let pos: u64 = 0
+    let len = said.len()
+    while pos < len {
+        let end = pos
+        while end < len && said.byte(end) != ',' { end += 1 }
+        let part = host_str_slice(said, pos, end)
+        let semi = host_str_find_byte(part, ';', 0u64) ?? part.len()
+        let name = host_ascii_lower(host_str_slice(part, 0u64, semi).trim())
+        let w: i64 = 1000
+        let ppos = semi + 1
+        while ppos < part.len() {
+            let pend = host_str_find_byte(part, ';', ppos) ?? part.len()
+            let param = host_ascii_lower(host_str_slice(part, ppos, pend).trim())
+            if host_starts_with(param, "q=") {
+                w = host_parse_q_milli(host_str_slice(param, 2u64, param.len()))
+                break
+            }
+            ppos = pend + 1
+        }
+        if name == coding { return w }
+        if name == "*" { any_w = w }
+        pos = end + 1
+    }
+    any_w
+}
+
+priv fn host_if_none_match_matches(headers_text: str, etag: str) -> bool {
+    match host_header_get(headers_text, "if-none-match") {
+        .Some(v) => v == etag,
+        .None => false,
+    }
+}
+
+/// Collects non-loopback local IPv4 addresses for the `announce.ts` startup banner (`M-016`).
+pub fn host_collect_lan_ipv4s() -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    let addrs = match try std.sys.Net.local_addrs() {
+        .Ok(a) => a,
+        .Err(_) => return out,
+    }
+    for i in 0..addrs.len() {
+        let oct = addrs[i].octets()
+        let is_lo = oct[0] == 127u8
+        let is_zero = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+        let is_ll = oct[0] == 169u8 && oct[1] == 254u8
+        if !is_lo && !is_zero && !is_ll {
+            let text = addrs[i].text()
+            if !host_vec_contains_str(out, text) {
+                out.push(text)
+            }
+        }
+    }
+    out
+}
+
+/// Formats startup banner lines matching `apps/host/src/announce.ts` (suppressed in `--devbox`).
+pub fn host_format_startup_banner(
+    meta: HostHttpMeta,
+    data_dir: str,
+    lan_ips: Vec<str>,
+) -> Vec<str> {
+    if meta.is_devbox {
+        return []
+    }
+    let everywhere = meta.bind_host == "0.0.0.0" || meta.bind_host == "::"
+    let url = "http://${meta.display_host}:${meta.port}"
+    let commit_part = match meta.running_commit {
+        .Some(c) if !c.is_empty() => " ($c)",
+        _ => "",
+    }
+    let ev_part = if everywhere { " and on every interface" } else { "" }
+    let lines: Vec<str> = [
+        "Yuki $SERVER_VERSION$commit_part is on $url$ev_part   (data: $data_dir)",
+    ]
+    if meta.web_dir.is_none() {
+        lines.push("No web client is built here: open the dev client (`pnpm dev:client`), or build one (`pnpm build:web`).")
+    }
+    if meta.auth_token is .Some(tok) {
+        lines.push("This address needs a token. Open it once in the browser to be let in:")
+        lines.push("  $url/?token=$tok")
+        if everywhere {
+            for i in 0..lan_ips.len() {
+                lines.push("  http://${lan_ips[i]}:${meta.port}/?token=$tok")
+            }
+        }
+        if meta.token_file is .Some(tf) {
+            if everywhere {
+                lines.push("(the first is for this machine, the others for the networks it is on; the token is kept in $tf)")
+            } else {
+                lines.push("(it is kept in $tf)")
+            }
+        }
+    }
+    lines
+}
+
+priv struct HostHttpRequestInfo {
+    method: str
+    path: str
+    query: str
+    headers_text: str
+}
+
+priv fn host_try_serve_static(
+    canon_root: str,
+    req: HostHttpRequestInfo,
+    cors_origin: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let method = req.method
+    let path = req.path
+    let headers_text = req.headers_text
+    if method != "GET" && method != "HEAD" {
+        return false
+    }
+    if host_is_reserved_http_path(path) {
+        return false
+    }
+    let is_head = method == "HEAD"
+    let decoded = match host_url_decode_path(path) {
+        .Ok { decoded } => decoded,
+        .Forbidden => {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        },
+        .BadRequest => {
+            host_write_http_response(mut out, 400u16, "Bad Request", "application/json; charset=utf-8", host_json_error("bad_path"), cors_origin)
+            return true
+        },
+    }
+    let segments: Vec<str> = []
+    let pos: u64 = 0
+    while pos < decoded.len() {
+        while pos < decoded.len() && decoded.byte(pos) == '/' {
+            pos += 1
+        }
+        if pos >= decoded.len() {
+            break
+        }
+        let end = pos
+        while end < decoded.len() && decoded.byte(end) != '/' {
+            end += 1
+        }
+        let seg = host_str_slice(decoded, pos, end)
+        if seg == ".." {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        }
+        if seg != "." {
+            segments.push(seg)
+        }
+        pos = end
+    }
+
+    let trailing_slash = decoded.is_empty() || decoded.byte(decoded.len() - 1) == '/'
+    let has_ext = !trailing_slash && segments.len() > 0 && host_segment_has_extension(segments[segments.len() - 1])
+    let is_root_req = segments.is_empty()
+    let is_spa_fallback = false
+    let resolved_segs: Vec<str> = if is_root_req { ["index.html"] } else { segments }
+
+    let target_lookup = host_resolve_contained_file(canon_root, resolved_segs)
+
+    let resolved_path: Option<str> = match target_lookup {
+        .Found { canon_path } => .Some(canon_path),
+        .Forbidden => {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        },
+        .NotFound => {
+            if is_root_req || has_ext {
+                .None
+            } else {
+                is_spa_fallback = true
+                resolved_segs = ["index.html"]
+                match host_resolve_contained_file(canon_root, resolved_segs) {
+                    .Found { canon_path } => .Some(canon_path),
+                    .Forbidden => {
+                        host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+                        return true
+                    },
+                    .NotFound => .None,
+                }
+            }
+        },
+    }
+
+    let .Some(file_path) = resolved_path else {
+        host_write_http_response(mut out, 404u16, "Not Found", "application/json; charset=utf-8", host_json_error("not_found"), cors_origin)
+        return true
+    }
+
+    let mime = host_mime_for_path(file_path)
+    let rel_norm = if is_root_req || is_spa_fallback {
+        "index.html"
+    } else {
+        let b = std.bytes.Bytes.with_capacity(decoded.len())
+        for i in 0..resolved_segs.len() {
+            if i > 0 { b.push_byte('/') }
+            b.push_str(resolved_segs[i])
+        }
+        b.into_str_lossy()
+    }
+    let immutable = !is_spa_fallback && host_is_content_hashed_path(rel_norm)
+
+    // Pre-compressed `.br` / `.gz` content negotiation (smallest first, matching `http.ts:59-215`).
+    let ae = host_header_get(headers_text, "accept-encoding")
+    let chosen_path = file_path.clone()
+    let encoding: Option<str> = .None
+    let copies: Vec<(str, str)> = [("br", ".br"), ("gzip", ".gz")]
+    for ci in 0..copies.len() {
+        let (enc_name, suffix) = copies[ci]
+        if host_accept_encoding_weight(ae, enc_name) <= 0i64 {
+            continue
+        }
+        let comp_segs: Vec<str> = Vec.with_capacity(resolved_segs.len())
+        for si in 0..resolved_segs.len() {
+            if si + 1 == resolved_segs.len() {
+                comp_segs.push("${resolved_segs[si]}$suffix")
+            } else {
+                comp_segs.push(resolved_segs[si].clone())
+            }
+        }
+        if host_resolve_contained_file(canon_root, comp_segs) is .Found { canon_path: cpath } {
+            chosen_path = cpath
+            encoding = .Some(enc_name.clone())
+            break
+        }
+    }
+
+    let st_mtime_ms: i64 = match try std.sys.Fs.stat(chosen_path) {
+        .Ok(st) => st.modified.ns / 1_000_000i64,
+        .Err(_) => 0i64,
+    }
+    let data = match try std.sys.Fs.read_regular_bounded_nofollow(chosen_path, HOST_STATIC_MAX_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            host_write_http_response(mut out, 404u16, "Not Found", "application/json; charset=utf-8", host_json_error("not_found"), cors_origin)
+            return true
+        },
+        .Err(_) => {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        },
+    }
+
+    let etag = "\"${data.len()}-$st_mtime_ms\""
+    let not_modified = !immutable && host_if_none_match_matches(headers_text, etag)
+    let cache_ctrl = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
+    if not_modified {
+        out.push_str("HTTP/1.1 304 Not Modified\r\n")
+    } else {
+        out.push_str("HTTP/1.1 200 OK\r\n")
+        out.push_str("Content-Length: ${data.len()}\r\n")
+    }
+    out.push_str("Content-Type: $mime\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Cache-Control: $cache_ctrl\r\n")
+    if !immutable {
+        out.push_str("ETag: $etag\r\n")
+    }
+    if encoding is .Some(enc) {
+        out.push_str("Content-Encoding: $enc\r\n")
+    }
+    if cors_origin is .Some(origin) {
+        out.push_str("Access-Control-Allow-Origin: $origin\r\n")
+        out.push_str("Vary: Accept-Encoding, Origin\r\n")
+    } else {
+        out.push_str("Vary: Accept-Encoding\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if !not_modified && !is_head && data.len() > 0 {
+        out.push_bytes(data.view_of())
+    }
+    true
+}
+
+priv fn host_json_error(msg: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+priv fn host_handle_commit_turn(db: SqliteDb, body: str) -> (u16, str, str) needs { SqliteFfi } {
+    let raw = host_str_bytes(body)
+    let c = std.json.Cursor.new(raw.view_of())
+    let commit = try {
+        let session_id = c.field("sessionId")?.as_str()?
+        let entry_id = c.field("entryId")?.as_str()?
+        let text = c.field("text")?.as_str()?
+        let turn_id = c.str_or("turnId", "")?
+        let thread_id = c.str_or("threadId", "")?
+        let task_run_id = c.str_or("taskRunId", "")?
+        let request_key = c.field("requestKey")?.as_str()?
+        let provider = c.str_or("provider", "claude")?
+        let model = c.str_or("model", "model")?
+        let input = c.i64_or("input", 0)?
+        let output = c.i64_or("output", 0)?
+        let remote_seq = c.field("remoteSeq")?.as_i64()?
+        let usage_seq = c.i64_or("usageSeq", remote_seq)?
+        let charged_input = c.i64_or("chargedInput", input)?
+        let charged_output = c.i64_or("chargedOutput", output)?
+        let at = c.i64_or("at", 100)?
+        HostTurnCommit {
+            session_id,
+            entry_id,
+            text,
+            turn_id,
+            thread_id,
+            task_run_id,
+            request_key,
+            provider,
+            model,
+            input,
+            output,
+            remote_seq,
+            usage_seq,
+            charged_input,
+            charged_output,
+            at,
+        }
+    } catch {
+        err => return (400u16, "Bad Request", host_json_error("invalid commit-turn json: ${err.format()}")),
+    }
+
+    let res = try {
+        host_commit_session_turn(db, commit)?
+    } catch {
+        err => return (409u16, "Conflict", host_json_error(err.format())),
+    }
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("sessionId", res.session_id)
+    w.field_i64("entrySeq", res.entry_seq)
+    w.field_i64("remoteSeq", res.remote_seq)
+    w.field_i64("usageSeq", res.usage_seq)
+    w.field_i64("usageInserted", res.usage_inserted)
+    w.end_object()
+    (200u16, "OK", w.finish())
+}
+
+priv fn host_handle_create_project(db: SqliteDb, body: str) -> (u16, str, str) needs { SqliteFfi } {
+    let raw = host_str_bytes(body)
+    let c = std.json.Cursor.new(raw.view_of())
+    let seed = try {
+        let project_id = c.field("projectId")?.as_str()?
+        let project_name = c.field("projectName")?.as_str()?
+        let conversation_id = c.field("conversationId")?.as_str()?
+        let conversation_name = c.field("conversationName")?.as_str()?
+        let at = c.i64_or("at", 100)?
+        HostProjectSeed {
+            project_id,
+            project_name,
+            conversation_id,
+            conversation_name,
+            at,
+        }
+    } catch {
+        err => return (400u16, "Bad Request", host_json_error("invalid project json: ${err.format()}")),
+    }
+    let err_opt: Option<ServerError> = try {
+        host_create_project_conversation(db, seed)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if err_opt is .Some(err) {
+        return (409u16, "Conflict", host_json_error(err.format()))
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("projectId", seed.project_id)
+    w.field_str("conversationId", seed.conversation_id)
+    w.end_object()
+    (200u16, "OK", w.finish())
+}
+
+/// Delegates `GET`/`HEAD` `/artifacts/_libs/<name>` directly to `domain_artifacts_load_lib_http`
+/// so offline `_libs/*` (gzip inflate, `fonts.css` base64 font inlining, `marked_safe`/`jsx_runner`,
+/// and `twind.install()`) serve identically over HTTP and Wire `artifacts.resource` (`M-017`).
+pub fn host_try_serve_artifact_lib_http(
+    data_dir: str,
+    req: HostHttpRequestInfo,
+    cors_origin: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let method = req.method
+    let path = req.path
+    if !host_starts_with(path, "/artifacts/_libs/") {
+        return false
+    }
+    if method != "GET" && method != "HEAD" {
+        host_write_http_response(
+            mut out,
+            405u16,
+            "Method Not Allowed",
+            "application/json; charset=utf-8",
+            host_json_error("method_not_allowed"),
+            cors_origin,
+        )
+        return true
+    }
+    let name = host_str_slice(path, 17u64, path.len())
+    if name.is_empty() || host_str_contains_byte(name, '/') {
+        host_write_http_response(mut out, 404u16, "Not Found", "text/plain; charset=utf-8", "not found", cors_origin)
+        return true
+    }
+    let .Some((bytes, ct)) = domain_artifacts_load_lib_http(name, data_dir) else {
+        host_write_http_response(mut out, 404u16, "Not Found", "text/plain; charset=utf-8", "not found", cors_origin)
+        return true
+    }
+    let etag = host_etag_for_bytes(bytes.view_of())
+    host_write_artifact_response(
+        mut out,
+        HostArtifactRespMeta {
+            ct,
+            etag,
+            cache_control: "private, max-age=3600",
+            corp: "same-origin",
+            csp: .Some("default-src 'none'; sandbox"),
+            disposition: .None,
+        },
+        bytes.view_of(),
+        method == "HEAD",
+        req.headers_text,
+        cors_origin,
+    )
+    true
+}
+
+priv fn host_dispatch_http(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    meta: HostHttpMeta,
+    req: HostHttpRequestInfo,
+    body: str,
+    caller: CallerContext,
+    cors_origin: Option<str>,
+    mut out: std.bytes.Bytes,
+    mut out_events: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let method = req.method
+    let path = req.path
+    let is_head = method == "HEAD"
+    if (method == "GET" || is_head) && path == "/up" {
+        let up_bytes = host_str_bytes("ok\n")
+        host_write_http_bytes_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", up_bytes.view_of(), is_head, "no-store", cors_origin)
+        return
+    }
+    if method == "GET" && path == "/health" {
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("status", "ok")
+        w.field_str("engine", "blood")
+        w.field_u64("pid", meta.pid.to_u64())
+        w.field_str("host", meta.bind_host)
+        w.field_bool("webDirEnabled", meta.web_dir.is_some())
+        w.field_str("sqliteVersion", meta.sqlite_version)
+        w.end_object()
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
+        return
+    }
+    if (method == "GET" || is_head) && path == "/version" {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("name", "yuki")
+        w.field_str("engine", "blood")
+        w.field_str("version", SERVER_VERSION)
+        if meta.running_commit is .Some(commit) {
+            if !commit.is_empty() {
+                w.field_str("commit", commit)
+            }
+        }
+        w.field_u64("pid", meta.pid.to_u64())
+        w.field_str("host", meta.bind_host)
+        w.field_bool("webDirEnabled", meta.web_dir.is_some())
+        w.field_str("worktreesDir", meta.worktrees_dir)
+        w.field_str("sqliteVersion", meta.sqlite_version)
+        w.end_object()
+        let vbytes = host_str_bytes(w.finish())
+        host_write_http_bytes_response(mut out, 200u16, "OK", "application/json; charset=utf-8", vbytes.view_of(), is_head, "no-store", cors_origin)
+        return
+    }
+    if method == "GET" && path == "/ready" {
+        let w = std.json.Writer.with_capacity(320)
+        w.begin_object()
+        w.field_bool("ready", true)
+        w.field_str("engine", "blood")
+        w.field_u64("pid", meta.pid.to_u64())
+        w.field_str("host", meta.bind_host)
+        w.field_u64("port", meta.port.to_u64())
+        w.field_bool("webDirEnabled", meta.web_dir.is_some())
+        w.field_str("worktreesDir", meta.worktrees_dir)
+        w.field_bool("authRequired", meta.auth_token.is_some())
+        w.field_u64("lockOwnerPid", meta.pid.to_u64())
+        w.field_u64("schemaMigrations", meta.schema_migrations)
+        w.field_str("latestMigrationId", meta.latest_migration_id)
+        w.field_str("latestMigrationSha256", meta.latest_migration_sha256)
+        w.field_str("sqliteVersion", meta.sqlite_version)
+        w.end_object()
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
+        return
+    }
+    if method == "GET" && path == "/api/n7/status" {
+        let counts = try {
+            host_read_product_counts(db)?
+        } catch {
+            err => {
+                host_write_http_response(
+                    mut out,
+                    500u16,
+                    "Internal Server Error",
+                    "application/json; charset=utf-8",
+                    host_json_error(err.format()),
+                    cors_origin,
+                )
+                return
+            },
+        }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_str("engine", "blood")
+        w.field_u64("pid", meta.pid.to_u64())
+        w.field_u64("port", meta.port.to_u64())
+        w.field_u64("lockOwnerPid", meta.pid.to_u64())
+        w.field_str("lockPath", meta.lock_path)
+        w.field_str("sqliteVersion", meta.sqlite_version)
+        w.field_i64("schemaMigrations", counts.schema_migrations)
+        w.field_str("latestMigrationId", counts.latest_migration_id)
+        w.field_str("latestMigrationSha256", counts.latest_migration_checksum)
+        w.field_str("migrationsDigest", counts.migrations_digest)
+        w.key("counts")
+        w.begin_object()
+        w.field_i64("agents", counts.agents)
+        w.field_i64("projects", counts.projects)
+        w.field_i64("conversations", counts.conversations)
+        w.field_i64("sessions", counts.sessions)
+        w.field_i64("sessionEntries", counts.session_entries)
+        w.field_i64("usageRows", counts.usage_rows)
+        w.field_i64("usageTurns", counts.usage_turns)
+        w.end_object()
+        w.end_object()
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
+        return
+    }
+    if method == "POST" && path == "/api/n7/commit-turn" {
+        let (code, reason, payload) = host_handle_commit_turn(db, body)
+        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
+        return
+    }
+    if method == "POST" && path == "/api/n7/project" {
+        let (code, reason, payload) = host_handle_create_project(db, body)
+        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
+        return
+    }
+    if method == "GET" && path == "/api/n7/dispatches" {
+        let items = try {
+            let out_rows: Vec<DispatchLedgerRecord> = []
+            for p in [DispatchPhase.Pending, DispatchPhase.Claimed, DispatchPhase.Delivered] {
+                let phase_rows = host_db_list_dispatches_by_phase(db, p)?
+                for r in move phase_rows {
+                    out_rows.push(move r)
+                }
+            }
+            move out_rows
+        } catch {
+            err => {
+                host_write_http_response(
+                    mut out,
+                    500u16,
+                    "Internal Server Error",
+                    "application/json; charset=utf-8",
+                    host_json_error(err.format()),
+                    cors_origin,
+                )
+                return
+            },
+        }
+        let w = std.json.Writer.with_capacity(128u64 + items.len() * 256u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.key("dispatches")
+        w.begin_array()
+        for i in 0..items.len() {
+            w.raw(items[i].to_json()) ?? ()
+        }
+        w.end_array()
+        w.end_object()
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
+        return
+    }
+    if host_starts_with(path, "/attachments/") {
+        let att_method = if is_head { "GET" } else { method }
+        if domain_attachments_http_get(db, rt.subs.data_dir, att_method, path) is .Some(att_resp) {
+            host_write_attachment_http_response(mut out, att_resp, is_head, cors_origin)
+            return
+        }
+    }
+    if host_try_serve_artifact_lib_http(rt.subs.data_dir, req, cors_origin, mut out) {
+        return
+    }
+    if host_starts_with(path, "/artifacts/") {
+        host_serve_artifact_http(db, rt.subs.data_dir, meta, req, cors_origin, mut out)
+        return
+    }
+    if path == "/upgrade/status" || path == "/upgrade/verification" {
+        let upg_req = UpgradeHttpRequest {
+            method: method.clone(),
+            pathname: path.clone(),
+            data_dir: rt.subs.data_dir.clone(),
+            checkout_dir: meta.checkout_dir.clone(),
+            running_commit: match meta.running_commit {
+                .Some(c) => .Some(c.clone()),
+                .None => .None,
+            },
+            now_ms: host_now_ms(),
+        }
+        if domain_upgrade_http_handle(upg_req) is .Some(upg_resp) {
+            if upg_resp.status == 204u16 {
+                out.push_str("HTTP/1.1 204 No Content\r\n")
+                out.push_str("Cache-Control: ${upg_resp.cache_control}\r\n")
+                out.push_str("X-Content-Type-Options: nosniff\r\n")
+                host_write_cors_headers(mut out, cors_origin)
+                out.push_str("Content-Length: 0\r\n")
+                out.push_str("Connection: close\r\n\r\n")
+            } else {
+                host_write_http_response(
+                    mut out,
+                    upg_resp.status,
+                    "OK",
+                    upg_resp.content_type,
+                    upg_resp.body,
+                    cors_origin,
+                )
+            }
+            return
+        }
+    }
+    if host_api_try_http(db, mut rt, method, path, body, caller, mut out_events) is .Some((code, reason, payload)) {
+        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
+        return
+    }
+    if meta.web_dir is .Some(web_root) {
+        if host_try_serve_static(web_root, req, cors_origin, mut out) {
+            return
+        }
+    }
+    if method != "GET" && method != "POST" && method != "HEAD" {
+        host_write_http_response(
+            mut out,
+            405u16,
+            "Method Not Allowed",
+            "application/json; charset=utf-8",
+            host_json_error("method_not_allowed"),
+            cors_origin,
+        )
+        return
+    }
+    host_write_http_response(
+        mut out,
+        404u16,
+        "Not Found",
+        "application/json; charset=utf-8",
+        host_json_error("not_found"),
+        cors_origin,
+    )
+}

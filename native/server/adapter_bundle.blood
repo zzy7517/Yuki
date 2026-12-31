@@ -1,0 +1,1347 @@
+namespace yuki_server
+
+// ============================================================================
+// Adapter Bundle Environment, Permissions & Launch Config
+// (`native/server/adapter_bundle.blood`)
+//
+// Companion to `adapter_bundle_catalog.blood` (types, 17-runtime + custom ACP
+// catalog, path/symlink/credential helpers, manifest verification & JS probe).
+// ============================================================================
+
+// ============================================================================
+// Restricted Leader Permission Checks (PM 196) & Minimal Scrubbed Env Builder
+// ============================================================================
+
+/// Exact Codex restricted Leader CLI args (`packages/runtimes/src/leader.ts`).
+pub fn adapter_leader_codex_args() -> Vec<str> {
+    let args: Vec<str> = [
+        "app-server",
+        "-c",
+        "sandbox_mode=\"read-only\"",
+        "-c",
+        "approval_policy=\"never\"",
+        "--strict-config",
+        "-c",
+        "web_search=\"disabled\"",
+        "-c",
+        "mcp_servers={}",
+    ]
+    let disabled: Vec<str> = [
+        "shell_tool",
+        "unified_exec",
+        "multi_agent",
+        "multi_agent_v2",
+        "apps",
+        "plugins",
+        "hooks",
+        "view_image",
+        "image_generation",
+        "browser_use",
+        "computer_use",
+        "code_mode",
+        "js_repl",
+        "request_permissions_tool",
+        "skill_mcp_dependency_install",
+        "memories",
+    ]
+    for i in 0..disabled.len() {
+        args.push("--disable")
+        args.push(disabled[i].clone())
+    }
+    args
+}
+
+/// Exact Claude restricted Leader CLI args (`packages/runtimes/src/leader.ts`).
+pub fn adapter_leader_claude_args(allow_asks: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--disallowedTools",
+        "Bash",
+        "PowerShell",
+        "Read",
+        "Write",
+        "Edit",
+        "NotebookEdit",
+        "Agent",
+        "Task",
+        "Skill",
+        "mcp__yuki-browser",
+    ]
+    if !allow_asks {
+        args.push("AskUserQuestion")
+    }
+    args.push("--restricted")
+    args.push("--disable-slash-commands")
+    args.push("--permission-mode")
+    args.push("default")
+    args.push("--allowedTools")
+    args.push("mcp__yuki")
+    args.push("--tools")
+    args.push(if allow_asks { "AskUserQuestion" } else { "" })
+    args
+}
+
+/// Strips every MCP server forbidden on Leader sessions (strictly permits `"yuki"` alone).
+pub fn adapter_filter_leader_tools(tools: Vec<AdapterMcpToolSpec>) -> Vec<AdapterMcpToolSpec> {
+    let out: Vec<AdapterMcpToolSpec> = []
+    for i in 0..tools.len() {
+        if tools[i].name == ADAPTER_LEADER_MCP_ALLOW {
+            let args_copy: Vec<str> = Vec.with_capacity(tools[i].args.len())
+            for j in 0..tools[i].args.len() {
+                args_copy.push(tools[i].args[j].clone())
+            }
+            out.push(AdapterMcpToolSpec {
+                name: tools[i].name.clone(),
+                command: tools[i].command.clone(),
+                args: args_copy,
+            })
+        }
+    }
+    out
+}
+
+priv fn ab_is_process_injection_key(upper: str) -> bool {
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper == "NODE_OPTIONS"
+        || upper == "NODE_PATH"
+        || upper == "BASH_ENV"
+        || upper == "ENV"
+        || upper == "SHELLOPTS"
+        || upper == "BASHOPTS"
+        || upper == "PS4"
+        || upper == "IFS"
+        || upper == "ZDOTDIR"
+        || upper == "PYTHONPATH"
+        || upper == "PYTHONSTARTUP"
+        || upper == "PERL5OPT"
+        || upper == "RUBYOPT"
+        || upper == "GCONV_PATH"
+        || upper == "LOCPATH"
+}
+
+priv fn ab_is_safe_base_env_key(upper: str) -> bool {
+    upper == "HOME"
+        || upper == "PATH"
+        || upper == "USER"
+        || upper == "LOGNAME"
+        || upper == "LANG"
+        || upper == "TMPDIR"
+        || upper == "SHELL"
+        || upper == "TERM"
+        || upper == "TZ"
+        || upper == "HTTP_PROXY"
+        || upper == "HTTPS_PROXY"
+        || upper == "NO_PROXY"
+        || upper == "ALL_PROXY"
+        || upper == "SSL_CERT_FILE"
+        || upper == "SSL_CERT_DIR"
+        || upper == "NODE_EXTRA_CA_CERTS"
+        || upper.starts_with("LC_")
+}
+
+priv fn ab_is_vendor_credential_key(upper: str) -> bool {
+    upper.starts_with("CODEX_")
+        || upper.starts_with("OPENAI_")
+        || upper.starts_with("CLAUDE_")
+        || upper.starts_with("ANTHROPIC_")
+        || upper.starts_with("GROK_")
+        || upper.starts_with("XAI_")
+        || upper == "MODEL_PROVIDER"
+        || upper == "DEFAULT_AUTH_REQUEST"
+        || upper == "AWS_BEARER_TOKEN_BEDROCK"
+        || upper == "CLOUD_ML_REGION"
+        || upper.ends_with("_API_KEY")
+        || upper.ends_with("_ACCESS_TOKEN")
+        || upper.ends_with("_AUTH_TOKEN")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_PASSWORD")
+}
+
+priv fn ab_isolated_env_var_for(runtime: str) -> Option<str> {
+    if runtime == "codex" {
+        .Some("CODEX_HOME")
+    } else if runtime == "claude" {
+        .Some("CLAUDE_CONFIG_DIR")
+    } else if runtime == "grok" {
+        .Some("GROK_HOME")
+    } else {
+        .None
+    }
+}
+
+priv fn ab_vendor_locator_env_key(runtime: str) -> Option<str> {
+    if runtime == "codex" {
+        .Some("CODEX_PATH")
+    } else if runtime == "claude" {
+        .Some("CLAUDE_CODE_EXECUTABLE")
+    } else if runtime == "grok" {
+        .Some("GROK_PATH")
+    } else {
+        .None
+    }
+}
+
+priv fn ab_verify_profile_home(
+    runtime: str,
+    raw_home: str,
+    managed_root: Option<str>,
+) -> Result<str, AdapterError> needs { std.sys.Fs } {
+    let trimmed = raw_home.trim()
+    if trimmed.is_empty() || host_str_has_nul(trimmed) {
+        return .Err(.IsolationError {
+            runtime: runtime.clone(),
+            detail: "profileHome must be non-empty without NUL bytes",
+        })
+    }
+    if !ab_is_safe_abs_dir(trimmed) {
+        return .Err(.IsolationError {
+            runtime: runtime.clone(),
+            detail: "profileHome must be an absolute path without '..' segments",
+        })
+    }
+    let clean = ab_strip_trailing_slashes(trimmed)
+    match managed_root {
+        .Some(raw_root) => {
+            // Check ONLY the profile-relative components below `data_dir`
+            // (`agent-profiles`, `<rt>`, `<profileId>`, `home`) so symlinked
+            // ancestors above `data_dir` (e.g. macOS `/var -> /private/var`,
+            // `/tmp -> /private/tmp`, or symlinked `$HOME`) never break profiles.
+            let root = ab_strip_trailing_slashes(raw_root)
+            let prefix = "$root/"
+            if !clean.starts_with(prefix) {
+                return .Err(.IsolationError {
+                    runtime: runtime.clone(),
+                    detail: "managed profileHome '$clean' is outside dataDir '$root'",
+                })
+            }
+            let rel = host_str_slice(clean, prefix.len(), clean.len())
+            let cur = root.clone()
+            let n = rel.len()
+            let pos: u64 = 0
+            while pos < n {
+                while pos < n && rel.byte(pos) == '/' {
+                    pos += 1
+                }
+                if pos >= n {
+                    break
+                }
+                let end = pos
+                while end < n && rel.byte(end) != '/' {
+                    end += 1
+                }
+                let seg = host_str_slice(rel, pos, end)
+                cur = std.path.join(cur, seg)
+                let st = match try std.sys.Fs.lstat(cur) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        return .Err(.IsolationError {
+                            runtime: runtime.clone(),
+                            detail: "profile path component '$cur' does not exist",
+                        })
+                    },
+                }
+                if st.kind == .Symlink || st.kind != .Dir {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profile path component '$cur' must be a real directory (symlinks rejected)",
+                    })
+                }
+                if (st.mode & 63u16) != 0u16 {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profile path component '$cur' must have private 0700 permissions",
+                    })
+                }
+                pos = end
+            }
+            .Ok(clean)
+        },
+        .None => {
+            // For explicit `profile_home_override`, verify target and its immediate parent
+            // via `lstat` without walking all the way to `/`.
+            if places_parent_path(clean) is .Some(parent) && parent != "/" {
+                let pst = match try std.sys.Fs.lstat(parent) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        return .Err(.IsolationError {
+                            runtime: runtime.clone(),
+                            detail: "profileHome parent '$parent' does not exist",
+                        })
+                    },
+                }
+                if pst.kind == .Symlink || pst.kind != .Dir {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profileHome parent '$parent' must be a real directory (symlinks rejected)",
+                    })
+                }
+            }
+            let st = match try std.sys.Fs.lstat(clean) {
+                .Ok(s) => s,
+                .Err(_) => {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profileHome '$clean' does not exist",
+                    })
+                },
+            }
+            if st.kind == .Symlink || st.kind != .Dir {
+                return .Err(.IsolationError {
+                    runtime: runtime.clone(),
+                    detail: "profileHome '$clean' must be a real directory (symlinks rejected)",
+                })
+            }
+            .Ok(clean)
+        },
+    }
+}
+
+/// Builds a minimal, scrubbed child process environment.
+/// Always strips process injection keys (`LD_*`, `DYLD_*`, `NODE_OPTIONS`, ...).
+/// When an isolated account profile is active, strips ALL ambient & cross-vendor credentials
+/// and binds ONLY the verified, symlink-free `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GROK_HOME`.
+pub fn adapter_build_minimal_env(
+    runtime: str,
+    inherited: Vec<str>,
+    profile_home: Option<str>,
+    managed_root: Option<str>,
+    role: AdapterSessionRole,
+    vendor_cli_path: Option<str>,
+) -> Result<(Vec<str>, bool, Option<str>), AdapterError> needs { std.sys.Fs } {
+    let verified_home: Option<str> = match profile_home {
+        .Some(raw_h) => {
+            if ab_isolated_env_var_for(runtime).is_none() {
+                return .Err(.IsolationError {
+                    runtime: runtime.clone(),
+                    detail: "runtime '$runtime' does not support isolated account profiles",
+                })
+            }
+            .Some(ab_verify_profile_home(runtime, raw_h, managed_root)?)
+        },
+        .None => .None,
+    }
+    let isolated = verified_home.is_some()
+    let env_map: Map<str, str> = Map.new()
+
+    for i in 0..inherited.len() {
+        let .Some((k, v)) = ab_split_env_pair(inherited[i]) else { continue }
+        let upper = ab_to_upper(k)
+        if ab_is_process_injection_key(upper) {
+            continue
+        }
+        if ab_is_safe_base_env_key(upper) {
+            env_map.insert(k, v)
+            continue
+        }
+        if ab_is_vendor_credential_key(upper) {
+            // Never carry any ambient or cross-vendor credentials into isolated accounts.
+            // Even without a profile, never forward another vendor's credentials.
+            if isolated {
+                continue
+            }
+            let same_vendor = (runtime == "codex" && (upper.starts_with("CODEX_") || upper.starts_with("OPENAI_")))
+                || (runtime == "claude" && (upper.starts_with("CLAUDE_") || upper.starts_with("ANTHROPIC_")))
+                || (runtime == "grok" && (upper.starts_with("GROK_") || upper.starts_with("XAI_")))
+            if same_vendor {
+                env_map.insert(k, v)
+            }
+            continue
+        }
+    }
+
+    if verified_home is .Some(home) {
+        if ab_isolated_env_var_for(runtime) is .Some(var_name) {
+            env_map.insert(var_name, home.clone())
+        }
+    }
+    if vendor_cli_path is .Some(cli) && !cli.is_empty() {
+        if ab_vendor_locator_env_key(runtime) is .Some(loc_key) {
+            env_map.insert(loc_key, cli.clone())
+        }
+    }
+    if role == .RestrictedLeader {
+        env_map.insert(ADAPTER_LEADER_ENV_MARKER.clone(), "1")
+        if runtime == "codex" {
+            env_map.insert("YUKI_CODEX_SANDBOX", "read-only")
+        }
+    }
+
+    let pairs: Vec<str> = Vec.with_capacity(env_map.len())
+    let keys = env_map.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if env_map.lookup(k) is .Some(v) {
+            pairs.push("$k=$v")
+        }
+    }
+    .Ok((pairs, isolated, verified_home))
+}
+
+priv fn ab_find_in_inherited_path(command: str, inherited: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if command.is_empty() {
+        return .None
+    }
+    for i in 0..command.len() {
+        if command.byte(i) == '/' {
+            return if places_is_exec_file(command) { .Some(command.clone()) } else { .None }
+        }
+    }
+    let path_val: Option<str> = .None
+    for i in 0..inherited.len() {
+        if ab_split_env_pair(inherited[i]) is .Some((k, v)) && k == "PATH" {
+            path_val = .Some(v)
+        }
+    }
+    let .Some(path_env) = path_val else { return .None }
+    let n = path_env.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && path_env.byte(end) != ':' {
+            end += 1
+        }
+        let dir = host_str_slice(path_env, pos, end)
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, command)
+            if places_is_exec_file(cand) {
+                return .Some(cand)
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn ab_lookup_inherited_env(inherited: Vec<str>, key: str) -> Option<str> {
+    for i in 0..inherited.len() {
+        if ab_split_env_pair(inherited[i]) is .Some((k, v)) && k == key {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ab_resolve_vendor_cli(
+    runtime: str,
+    primary_cmd: str,
+    alt_cmd: str,
+    explicit_cli: Option<str>,
+    inherited: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    if explicit_cli is .Some(p) && !p.trim().is_empty() {
+        let t = p.trim()
+        return if places_is_exec_file(t) { .Some(t) } else { .None }
+    }
+    if ab_vendor_locator_env_key(runtime) is .Some(loc_key) {
+        if ab_lookup_inherited_env(inherited, loc_key) is .Some(loc_val) {
+            return ab_find_in_inherited_path(loc_val, inherited)
+        }
+    }
+    if !primary_cmd.is_empty() {
+        if ab_find_in_inherited_path(primary_cmd, inherited) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    if !alt_cmd.is_empty() {
+        if ab_find_in_inherited_path(alt_cmd, inherited) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+// leader-acp is a subcommand of this Host. A writable data directory
+// is neither an installation root nor a trusted source of executables.
+priv fn ab_resolve_blood_bin(
+    req_bin: Option<str>,
+    deployment: AdapterDeploymentTarget,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let path = if req_bin is .Some(b) && !b.trim().is_empty() {
+        b.trim()
+    } else if deployment is .ExplicitBundleDir { blood_server_bin: .Some(bin), .. } {
+        bin.trim()
+    } else {
+        std.sys.Process.self_path() ?? { return .None }
+    }
+    if places_is_exec_file(path) { .Some(path) } else { .None }
+}
+
+priv fn ab_strip_model_prefix(runtime: str, model: str) -> str {
+    let prefix = "$runtime:"
+    if model.starts_with(prefix) && model.len() > prefix.len() {
+        return host_str_slice(model, prefix.len(), model.len())
+    }
+    model.clone()
+}
+
+priv fn ab_validate_tools_no_credentials(tools: Vec<AdapterMcpToolSpec>) -> Result<(), AdapterError> {
+    for i in 0..tools.len() {
+        if tools[i].name.trim().is_empty() || host_str_has_nul(tools[i].name) {
+            return .Err(.InvalidLaunchConfig { detail: "MCP tool spec has empty or invalid name" })
+        }
+        if tools[i].command.trim().is_empty() || host_str_has_nul(tools[i].command) {
+            return .Err(.InvalidLaunchConfig { detail: "MCP tool spec '${tools[i].name}' has empty or invalid command" })
+        }
+        if ab_contains_credential_pattern(tools[i].command) {
+            return .Err(.CredentialLeakBlocked { detail: "MCP tool command contains credential pattern" })
+        }
+        adapter_validate_argv_no_credentials(tools[i].args)?
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Unified Blood Launch Config Builder (Chat / Task / Schedule / Reconnect)
+// ============================================================================
+
+/// Builds one unified, fail-closed Blood launch configuration shared across
+/// Chat, Task, Schedule, and Reconnect.
+pub fn adapter_build_launch_config(
+    move req: AdapterLaunchRequest,
+) -> Result<AdapterLaunchConfig, AdapterError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if req.machine_id.trim().is_empty() {
+        return .Err(.InvalidLaunchConfig { detail: "machine_id is required" })
+    }
+    if req.session_id.trim().is_empty() || host_str_has_nul(req.session_id) {
+        return .Err(.InvalidLaunchConfig { detail: "session_id is required" })
+    }
+    if !ab_is_safe_abs_dir(req.cwd) {
+        return .Err(.InvalidLaunchConfig { detail: "cwd must be a safe absolute path" })
+    }
+    let clean_cwd = ab_strip_trailing_slashes(req.cwd)
+    let clean_add_dirs: Vec<str> = []
+    for i in 0..req.additional_dirs.len() {
+        let raw_d = req.additional_dirs[i].trim()
+        if raw_d.is_empty() {
+            continue
+        }
+        if !ab_is_safe_abs_dir(raw_d) {
+            return .Err(.InvalidLaunchConfig {
+                detail: "additional directory '$raw_d' must be a safe absolute path",
+            })
+        }
+        let d = ab_strip_trailing_slashes(raw_d)
+        if d == clean_cwd {
+            continue
+        }
+        let dup = false
+        for j in 0..clean_add_dirs.len() {
+            if clean_add_dirs[j] == d {
+                dup = true
+            }
+        }
+        if !dup {
+            clean_add_dirs.push(d)
+        }
+    }
+
+    if req.launch_kind == .Reconnect {
+        let has_resume = match req.resume_native_id {
+            .Some(rid) => !rid.trim().is_empty(),
+            .None => false,
+        }
+        if !has_resume {
+            return .Err(.InvalidLaunchConfig {
+                detail: "reconnect launch requires a non-empty resume_native_id",
+            })
+        }
+    }
+
+    let effort_opt: Option<str> = match req.effort {
+        .Some(ef) if !ef.trim().is_empty() => {
+            let tef = ef.trim()
+            if !da_valid_thinking_level(tef) {
+                return .Err(.InvalidLaunchConfig { detail: "unknown effort level '$tef'" })
+            }
+            .Some(tef)
+        },
+        _ => .None,
+    }
+
+    let .Some(entry) = adapter_catalog_lookup(req.runtime_id) else {
+        return .Err(.UnknownRuntime { runtime: req.runtime_id.clone() })
+    }
+
+    // Validate caller tools & explicit args for credential leaks up front.
+    ab_validate_tools_no_credentials(req.tools)?
+    adapter_validate_argv_no_credentials(req.explicit_args)?
+
+    // Resolve isolated profile home path (from explicit override or data_dir/agent-profiles).
+    let (profile_home_opt, managed_root_opt): (Option<str>, Option<str>) = match req.profile_home_override {
+        .Some(ph) if !ph.trim().is_empty() => (.Some(ph.trim()), .None),
+        _ => match req.profile_id {
+            .Some(pid) if !pid.trim().is_empty() => {
+                if !domain_attachments_valid_id(pid.trim()) {
+                    return .Err(.IsolationError {
+                        runtime: req.runtime_id.clone(),
+                        detail: "invalid profile_id '$pid'",
+                    })
+                }
+                let pdir = domain_runtime_profiles_dir(req.data_dir, req.runtime_id, pid.trim())
+                (.Some(std.path.join(pdir, "home")), .Some(req.data_dir.clone()))
+            },
+            _ => (.None, .None),
+        },
+    }
+
+    let effective_tools: Vec<AdapterMcpToolSpec> = if req.role == .RestrictedLeader {
+        adapter_filter_leader_tools(req.tools)
+    } else {
+        let copy: Vec<AdapterMcpToolSpec> = Vec.with_capacity(req.tools.len())
+        for i in 0..req.tools.len() {
+            let ac: Vec<str> = Vec.with_capacity(req.tools[i].args.len())
+            for j in 0..req.tools[i].args.len() {
+                ac.push(req.tools[i].args[j].clone())
+            }
+            copy.push(AdapterMcpToolSpec {
+                name: req.tools[i].name.clone(),
+                command: req.tools[i].command.clone(),
+                args: ac,
+            })
+        }
+        copy
+    }
+
+    let normalized_model: Option<str> = match req.model {
+        .Some(m) if !m.trim().is_empty() => .Some(ab_strip_model_prefix(req.runtime_id, m.trim())),
+        _ => .None,
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 1: Restricted Leader (PM 196 — fail closed, never unrestricted!)
+    // ------------------------------------------------------------------------
+    if req.role == .RestrictedLeader {
+        if !entry.can_lead {
+            return .Err(.LeaderUnsupported {
+                runtime: req.runtime_id.clone(),
+                detail: "choose claude, codex, or antigravity (OAR fallback disabled)",
+            })
+        }
+        if req.runtime_id == "codex" || req.runtime_id == "claude" {
+            let .Some(blood_bin) = ab_resolve_blood_bin(req.blood_server_bin, req.deployment) else {
+                return .Err(.LeaderUnverified {
+                    runtime: req.runtime_id.clone(),
+                    detail: "missing yuki-server binary for restricted leader-acp driver",
+                })
+            }
+            let .Some(cli_path) = ab_resolve_vendor_cli(
+                req.runtime_id,
+                entry.primary_cmd,
+                entry.alt_cmd,
+                req.vendor_cli_path,
+                req.inherited_env,
+            ) else {
+                return .Err(.MissingVendorCli {
+                    runtime: req.runtime_id.clone(),
+                    expected_cli: entry.primary_cmd.clone(),
+                    detail: "restricted Leader requires the ${req.runtime_id} CLI",
+                })
+            }
+            let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
+                req.runtime_id,
+                req.inherited_env,
+                profile_home_opt,
+                managed_root_opt,
+                .RestrictedLeader,
+                .Some(cli_path.clone()),
+            )?
+            let argv: Vec<str> = ["leader-acp", req.runtime_id.clone(), cli_path.clone(), req.session_id.clone()]
+            let leader_args = if req.runtime_id == "codex" {
+                adapter_leader_codex_args()
+            } else {
+                adapter_leader_claude_args(req.allow_leader_asks)
+            }
+            for i in 0..leader_args.len() {
+                argv.push(leader_args[i].clone())
+            }
+            adapter_validate_argv_no_credentials(argv)?
+            return .Ok(AdapterLaunchConfig {
+                machine_id: req.machine_id,
+                runtime_id: req.runtime_id,
+                transport: .NativeAcpDirect,
+                launch_kind: req.launch_kind,
+                role: .RestrictedLeader,
+                executable: blood_bin,
+                argv,
+                cwd: clean_cwd,
+                additional_dirs: clean_add_dirs,
+                env_pairs,
+                has_profile_env,
+                profile_home: verified_home,
+                model: normalized_model,
+                effort: effort_opt,
+                system_prompt: req.system_prompt,
+                tools: effective_tools,
+                restricted: true,
+                leader_enforcement_verified: true,
+                lody_extensions: false,
+                resume_native_id: req.resume_native_id,
+                bundle_version: .None,
+                bundle_sha256: .None,
+                js_runtime_path: .None,
+                vendor_cli_path: .Some(cli_path),
+                legacy_two_file: false,
+            })
+        }
+        // Antigravity restricted Leader requires explicit verification attestation.
+        if !req.leader_verified_override {
+            return .Err(.LeaderUnverified {
+                runtime: req.runtime_id.clone(),
+                detail: "antigravity Leader enforcement requires explicit verification attestation (refusing unrestricted launch)",
+            })
+        }
+        let .Some(agy_bin) = ab_resolve_vendor_cli(
+            req.runtime_id,
+            entry.primary_cmd,
+            entry.alt_cmd,
+            req.vendor_cli_path,
+            req.inherited_env,
+        ) else {
+            return .Err(.MissingVendorCli {
+                runtime: req.runtime_id.clone(),
+                expected_cli: entry.primary_cmd.clone(),
+                detail: "antigravity CLI 'agy' not found",
+            })
+        }
+        let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
+            req.runtime_id,
+            req.inherited_env,
+            profile_home_opt,
+            managed_root_opt,
+            .RestrictedLeader,
+            .Some(agy_bin.clone()),
+        )?
+        return .Ok(AdapterLaunchConfig {
+            machine_id: req.machine_id,
+            runtime_id: req.runtime_id,
+            transport: .NativeAcpDirect,
+            launch_kind: req.launch_kind,
+            role: .RestrictedLeader,
+            executable: agy_bin.clone(),
+            argv: entry.default_args,
+            cwd: clean_cwd,
+            additional_dirs: clean_add_dirs,
+            env_pairs,
+            has_profile_env,
+            profile_home: verified_home,
+            model: normalized_model,
+            effort: effort_opt,
+            system_prompt: req.system_prompt,
+            tools: effective_tools,
+            restricted: true,
+            leader_enforcement_verified: true,
+            lody_extensions: false,
+            resume_native_id: req.resume_native_id,
+            bundle_version: .None,
+            bundle_sha256: .None,
+            js_runtime_path: .None,
+            vendor_cli_path: .Some(agy_bin),
+            legacy_two_file: false,
+        })
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 2: Explicit command override (kept intact for custom ACP & overrides)
+    // ------------------------------------------------------------------------
+    if req.explicit_command is .Some(raw_cmd) && !raw_cmd.trim().is_empty() {
+        let cmd_str = raw_cmd.trim()
+        if ab_contains_credential_pattern(cmd_str) {
+            return .Err(.CredentialLeakBlocked { detail: "explicit command contains credential pattern" })
+        }
+        let .Some(resolved_cmd) = ab_find_in_inherited_path(cmd_str, req.inherited_env) else {
+            return .Err(.MissingCustomCommand {
+                runtime: req.runtime_id.clone(),
+                detail: "explicit ACP executable '$cmd_str' not found or not executable",
+            })
+        }
+        let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
+            req.runtime_id,
+            req.inherited_env,
+            profile_home_opt,
+            managed_root_opt,
+            .Standard,
+            req.vendor_cli_path,
+        )?
+        return .Ok(AdapterLaunchConfig {
+            machine_id: req.machine_id,
+            runtime_id: req.runtime_id,
+            transport: .CustomAcp,
+            launch_kind: req.launch_kind,
+            role: .Standard,
+            executable: resolved_cmd,
+            argv: req.explicit_args,
+            cwd: clean_cwd,
+            additional_dirs: clean_add_dirs,
+            env_pairs,
+            has_profile_env,
+            profile_home: verified_home,
+            model: normalized_model,
+            effort: effort_opt,
+            system_prompt: req.system_prompt,
+            tools: effective_tools,
+            restricted: false,
+            leader_enforcement_verified: false,
+            lody_extensions: entry.lody_extensions,
+            resume_native_id: req.resume_native_id,
+            bundle_version: .None,
+            bundle_sha256: .None,
+            js_runtime_path: .None,
+            vendor_cli_path: req.vendor_cli_path,
+            legacy_two_file: false,
+        })
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 3: Dispatch by Runtime Transport Kind
+    // ------------------------------------------------------------------------
+    match entry.transport {
+        .BundledLodyAdapter => {
+            let .Some(cli_path) = ab_resolve_vendor_cli(
+                req.runtime_id,
+                entry.primary_cmd,
+                entry.alt_cmd,
+                req.vendor_cli_path,
+                req.inherited_env,
+            ) else {
+                return .Err(.MissingVendorCli {
+                    runtime: req.runtime_id.clone(),
+                    expected_cli: entry.primary_cmd.clone(),
+                    detail: "install or provision '${entry.primary_cmd}' via W13-01 CLI manager",
+                })
+            }
+            let located = adapter_locate_bundle(
+                req.runtime_id,
+                req.deployment,
+                entry.pinned_version,
+                entry.pinned_commit,
+                req.verify_node_version,
+            )?
+            match located {
+                .BundledReady { manifest, entrypoint_path, js_runtime_path, .. } => {
+                    let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
+                        req.runtime_id,
+                        req.inherited_env,
+                        profile_home_opt,
+                        managed_root_opt,
+                        .Standard,
+                        .Some(cli_path.clone()),
+                    )?
+                    let argv: Vec<str> = [entrypoint_path]
+                    adapter_validate_argv_no_credentials(argv)?
+                    .Ok(AdapterLaunchConfig {
+                        machine_id: req.machine_id,
+                        runtime_id: req.runtime_id,
+                        transport: .BundledLodyAdapter,
+                        launch_kind: req.launch_kind,
+                        role: .Standard,
+                        executable: js_runtime_path.clone(),
+                        argv,
+                        cwd: clean_cwd,
+                        additional_dirs: clean_add_dirs,
+                        env_pairs,
+                        has_profile_env,
+                        profile_home: verified_home,
+                        model: normalized_model,
+                        effort: effort_opt,
+                        system_prompt: req.system_prompt,
+                        tools: effective_tools,
+                        restricted: false,
+                        leader_enforcement_verified: false,
+                        lody_extensions: true,
+                        resume_native_id: req.resume_native_id,
+                        bundle_version: .Some(manifest.version),
+                        bundle_sha256: .Some(manifest.artifact_sha256),
+                        js_runtime_path: .Some(js_runtime_path),
+                        vendor_cli_path: .Some(cli_path),
+                        legacy_two_file: false,
+                    })
+                },
+                .LegacyTwoFileFallback { program_path, program_sha256, .. } => {
+                    let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
+                        req.runtime_id,
+                        req.inherited_env,
+                        profile_home_opt,
+                        managed_root_opt,
+                        .Standard,
+                        .Some(cli_path.clone()),
+                    )?
+                    .Ok(AdapterLaunchConfig {
+                        machine_id: req.machine_id,
+                        runtime_id: req.runtime_id,
+                        transport: .BundledLodyAdapter,
+                        launch_kind: req.launch_kind,
+                        role: .Standard,
+                        executable: program_path,
+                        argv: [],
+                        cwd: clean_cwd,
+                        additional_dirs: clean_add_dirs,
+                        env_pairs,
+                        has_profile_env,
+                        profile_home: verified_home,
+                        model: normalized_model,
+                        effort: effort_opt,
+                        system_prompt: req.system_prompt,
+                        tools: effective_tools,
+                        restricted: false,
+                        leader_enforcement_verified: false,
+                        lody_extensions: false,
+                        resume_native_id: req.resume_native_id,
+                        bundle_version: .Some("legacy-2file"),
+                        bundle_sha256: .Some(program_sha256),
+                        js_runtime_path: .None,
+                        vendor_cli_path: .Some(cli_path),
+                        legacy_two_file: true,
+                    })
+                },
+            }
+        },
+        .NativeAcpDirect => {
+            // Native ACP agents launch directly without double-wrapping an Adapter or needing JS runtime!
+            let .Some(cli_path) = ab_resolve_vendor_cli(
+                req.runtime_id,
+                entry.primary_cmd,
+                entry.alt_cmd,
+                req.vendor_cli_path,
+                req.inherited_env,
+            ) else {
+                return .Err(.MissingVendorCli {
+                    runtime: req.runtime_id.clone(),
+                    expected_cli: entry.primary_cmd.clone(),
+                    detail: "native ACP CLI '${entry.primary_cmd}' not found on PATH",
+                })
+            }
+            let (env_pairs, has_profile_env, verified_home) = adapter_build_minimal_env(
+                req.runtime_id,
+                req.inherited_env,
+                profile_home_opt,
+                managed_root_opt,
+                .Standard,
+                .Some(cli_path.clone()),
+            )?
+            adapter_validate_argv_no_credentials(entry.default_args)?
+            .Ok(AdapterLaunchConfig {
+                machine_id: req.machine_id,
+                runtime_id: req.runtime_id,
+                transport: .NativeAcpDirect,
+                launch_kind: req.launch_kind,
+                role: .Standard,
+                executable: cli_path.clone(),
+                argv: entry.default_args,
+                cwd: clean_cwd,
+                additional_dirs: clean_add_dirs,
+                env_pairs,
+                has_profile_env,
+                profile_home: verified_home,
+                model: normalized_model,
+                effort: effort_opt,
+                system_prompt: req.system_prompt,
+                tools: effective_tools,
+                restricted: false,
+                leader_enforcement_verified: false,
+                lody_extensions: false,
+                resume_native_id: req.resume_native_id,
+                bundle_version: .None,
+                bundle_sha256: .None,
+                js_runtime_path: .None,
+                vendor_cli_path: .Some(cli_path),
+                legacy_two_file: false,
+            })
+        },
+        .CustomAcp => {
+            .Err(.MissingCustomCommand {
+                runtime: req.runtime_id,
+                detail: "configure an explicit command for custom ACP runtime",
+            })
+        },
+        .Unsupported => {
+            .Err(.UnsupportedRuntime {
+                runtime: req.runtime_id,
+                reason: entry.unsupported_reason ?? "no native ACP CLI or bundled adapter available",
+            })
+        },
+    }
+}
+
+/// Converts a unified `AdapterLaunchConfig` directly into `DriverOpenRequest` (`driver.blood`),
+/// reusing W13-00/Contract B types without duplicating any shared contract definitions.
+pub fn AdapterLaunchConfig.to_driver_open_request(
+    cfg: AdapterLaunchConfig,
+    host_id: str,
+) -> DriverOpenRequest {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_array()
+    for i in 0..cfg.tools.len() {
+        let t = cfg.tools[i]
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("command", t.command)
+        w.key("args")
+        w.begin_array()
+        for j in 0..t.args.len() {
+            w.str(t.args[j])
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let open_options = w.finish()
+
+    let dirs: Vec<str> = Vec.with_capacity(cfg.additional_dirs.len())
+    for i in 0..cfg.additional_dirs.len() {
+        dirs.push(cfg.additional_dirs[i].clone())
+    }
+    let envs: Vec<str> = Vec.with_capacity(cfg.env_pairs.len())
+    for i in 0..cfg.env_pairs.len() {
+        envs.push(cfg.env_pairs[i].clone())
+    }
+
+    DriverOpenRequest {
+        host_id: host_id.clone(),
+        runtime_id: cfg.runtime_id.clone(),
+        cwd: cfg.cwd.clone(),
+        additional_directories: dirs,
+        model: match cfg.model { .Some(m) => .Some(m.clone()), .None => .None },
+        effort: match cfg.effort { .Some(e) => .Some(e.clone()), .None => .None },
+        open_options,
+        resume_native_id: match cfg.resume_native_id { .Some(r) => .Some(r.clone()), .None => .None },
+        append_system_prompt: match cfg.system_prompt { .Some(s) => .Some(s.clone()), .None => .None },
+        user_questions: !cfg.restricted && cfg.launch_kind != .Schedule,
+        goals: cfg.lody_extensions && !cfg.restricted,
+        end_turn_processes_on_abort: true,
+        has_profile_env: cfg.has_profile_env,
+        has_injected_env: !envs.is_empty(),
+        has_given_env: false,
+        restricted: cfg.restricted,
+        env_pairs: envs,
+    }
+}
+
+/// Emits a sanitized diagnostic JSON summary of `AdapterLaunchConfig`.
+/// Security invariant: NEVER emits environment variable values, secrets, tokens, or prompt text.
+pub fn AdapterLaunchConfig.to_diagnostic_json(cfg: AdapterLaunchConfig) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("machineId", cfg.machine_id)
+    w.field_str("runtimeId", cfg.runtime_id)
+    w.field_str("transport", cfg.transport.as_str())
+    w.field_str("launchKind", cfg.launch_kind.as_str())
+    w.field_str("role", cfg.role.as_str())
+    w.field_str("executable", cfg.executable)
+    w.key("argv")
+    w.begin_array()
+    for i in 0..cfg.argv.len() {
+        if ab_contains_credential_pattern(cfg.argv[i]) {
+            w.str("[REDACTED]")
+        } else {
+            w.str(cfg.argv[i])
+        }
+    }
+    w.end_array()
+    w.field_str("cwd", cfg.cwd)
+    w.key("additionalDirs")
+    w.begin_array()
+    for i in 0..cfg.additional_dirs.len() {
+        w.str(cfg.additional_dirs[i])
+    }
+    w.end_array()
+    // Emit ONLY sanitized environment key names — NEVER emit values!
+    w.key("envKeys")
+    w.begin_array()
+    for i in 0..cfg.env_pairs.len() {
+        if ab_split_env_pair(cfg.env_pairs[i]) is .Some((k, _)) {
+            w.str(k)
+        }
+    }
+    w.end_array()
+    w.field_bool("hasProfileEnv", cfg.has_profile_env)
+    match cfg.model {
+        .Some(m) => w.field_str("model", m),
+        .None => w.field_null("model"),
+    }
+    match cfg.effort {
+        .Some(e) => w.field_str("effort", e),
+        .None => w.field_null("effort"),
+    }
+    w.field_bool("hasSystemPrompt", cfg.system_prompt.is_some())
+    w.key("toolNames")
+    w.begin_array()
+    for i in 0..cfg.tools.len() {
+        w.str(cfg.tools[i].name)
+    }
+    w.end_array()
+    w.field_bool("restricted", cfg.restricted)
+    w.field_bool("leaderEnforcementVerified", cfg.leader_enforcement_verified)
+    w.field_bool("lodyExtensions", cfg.lody_extensions)
+    w.field_bool("legacyTwoFile", cfg.legacy_two_file)
+    match cfg.bundle_version {
+        .Some(v) => w.field_str("bundleVersion", v),
+        .None => w.field_null("bundleVersion"),
+    }
+    match cfg.bundle_sha256 {
+        .Some(s) => w.field_str("bundleSha256", s),
+        .None => w.field_null("bundleSha256"),
+    }
+    w.field_bool("hasJsRuntime", cfg.js_runtime_path.is_some())
+    w.field_bool("hasVendorCli", cfg.vendor_cli_path.is_some())
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Production Domain Integration (`domain_agents.blood` -> `runtimeAdmin` / `runtimes`)
+// ============================================================================
+
+priv fn ab_collect_safe_process_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in [
+        "HOME", "PATH", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "TERM", "TZ",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+        "CODEX_PATH", "CLAUDE_CODE_EXECUTABLE", "GROK_PATH",
+    ] {
+        if std.sys.Env.var(name) is .Some(v) && !v.is_empty() {
+            out.push("$name=$v")
+        }
+    }
+    out
+}
+
+/// Checks bundled adapter health for `agents.runtimeAdmin` `action: "check"`.
+pub fn adapter_runtime_admin_check(
+    runtime: str,
+    machine_id: str,
+    data_dir: str,
+    vendor_cli: Option<str>,
+) -> (str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(entry) = adapter_catalog_lookup(runtime) else {
+        return ("unknown", "unknown", false)
+    }
+    if entry.bundled_runtime {
+        return ("installed", "installed", false)
+    }
+    let inherited = ab_collect_safe_process_env()
+    match entry.transport {
+        .BundledLodyAdapter => {
+            let latest = match entry.pinned_version {
+                .Some(v) => v.clone(),
+                .None => "installed",
+            }
+            let deployment = adapter_locate_deployment_from_env(machine_id, data_dir)
+            let located = adapter_locate_bundle(
+                runtime,
+                deployment,
+                entry.pinned_version,
+                entry.pinned_commit,
+                true,
+            )
+            match located {
+                .Ok(.BundledReady { manifest, .. }) => {
+                    let cli_ok = ab_resolve_vendor_cli(
+                        runtime,
+                        entry.primary_cmd,
+                        entry.alt_cmd,
+                        vendor_cli,
+                        inherited,
+                    ).is_some()
+                    if cli_ok {
+                        (manifest.version, latest, false)
+                    } else {
+                        ("missing_vendor_cli", latest, true)
+                    }
+                },
+                .Ok(.LegacyTwoFileFallback { .. }) => ("legacy-2file", latest, false),
+                .Err(err) => (err.code(), latest, true),
+            }
+        },
+        .NativeAcpDirect => {
+            let found = ab_resolve_vendor_cli(
+                runtime,
+                entry.primary_cmd,
+                entry.alt_cmd,
+                vendor_cli,
+                inherited,
+            ).is_some()
+            let st = if found { "installed" } else { "missing" }
+            (st.clone(), st, false)
+        },
+        .CustomAcp => ("custom", "custom", false),
+        .Unsupported => {
+            let found = ab_resolve_vendor_cli(
+                runtime,
+                entry.primary_cmd,
+                entry.alt_cmd,
+                vendor_cli,
+                inherited,
+            ).is_some()
+            let st = if found { "installed" } else { "missing" }
+            (st.clone(), st, false)
+        },
+    }
+}
+
+pub fn adapter_launch_request(
+    runtime: str, machine_id: str, profile_id: Option<str>, data_dir: str, session_id: str, cwd: str,
+) -> AdapterLaunchRequest needs { std.sys.Env } {
+    let deployment = adapter_locate_deployment_from_env(machine_id, data_dir)
+    let inherited = ab_collect_safe_process_env()
+    AdapterLaunchRequest {
+        machine_id: machine_id.clone(),
+        platform: server_platform(),
+        arch: broker_arch_str(),
+        runtime_id: runtime.clone(),
+        launch_kind: .Chat,
+        role: .Standard,
+        session_id: session_id.clone(),
+        data_dir: data_dir.clone(),
+        profile_id: match profile_id { .Some(p) => .Some(p.clone()), .None => .None },
+        profile_home_override: .None,
+        cwd: cwd.clone(),
+        additional_dirs: [],
+        model: .None,
+        effort: .None,
+        system_prompt: .None,
+        tools: [],
+        explicit_command: .None,
+        explicit_args: [],
+        vendor_cli_path: .None,
+        blood_server_bin: .None,
+        resume_native_id: .None,
+        inherited_env: inherited,
+        deployment,
+        verify_node_version: true,
+        allow_leader_asks: false,
+        leader_verified_override: false,
+    }
+}
+
+/// Builds a sanitized plan summary (`steps`, `source`) for `agents.runtimeAdmin` `action: "plan"`,
+/// exercising the unified launch config builder + `to_driver_open_request` + `to_diagnostic_json`.
+pub fn adapter_runtime_admin_plan(
+    runtime: str,
+    machine_id: str,
+    profile_id: Option<str>,
+    data_dir: str,
+    vendor_cli: Option<str>,
+) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let steps: Vec<str> = []
+    let .Some(entry) = adapter_catalog_lookup(runtime) else {
+        steps.push("Unknown runtime '$runtime'.")
+        return (steps, "unknown")
+    }
+    if entry.bundled_runtime {
+        steps.push("Bundled runtime '${entry.label}' is ready without external installation.")
+        return (steps, "builtin")
+    }
+    let safe_cwd = if ab_is_safe_abs_dir(data_dir) { data_dir.clone() } else { "/tmp" }
+    let req = adapter_launch_request(runtime, machine_id, profile_id, data_dir, "plan-probe", safe_cwd)
+    req.vendor_cli_path = vendor_cli.clone()
+    match adapter_build_launch_config(move req) {
+        .Ok(cfg) => {
+            let open_req = cfg.to_driver_open_request("plan-probe")
+            let diag = cfg.to_diagnostic_json()
+            let source = if cfg.legacy_two_file {
+                "legacy-remote-2file"
+            } else {
+                cfg.transport.as_str()
+            }
+            steps.push("Verified ${entry.label} via $source (${open_req.runtime_id}, lodyExtensions=${cfg.lody_extensions}).")
+            if cfg.bundle_version is .Some(bv) {
+                steps.push("Pinned adapter bundle version $bv (core $ADAPTER_CORE_VERSION@$ADAPTER_CORE_COMMIT/$ADAPTER_CORE_LICENSE, node $ADAPTER_NODE_PINNED_VERSION).")
+            }
+            steps.push("Sanitized launch plan ready (${diag.len()} bytes, zero credentials).")
+            (steps, source)
+        },
+        .Err(err) => {
+            steps.push(err.message())
+            let src = match entry.transport {
+                .BundledLodyAdapter => "bundled-lody-adapter",
+                .NativeAcpDirect => "native-acp-direct",
+                .CustomAcp => "custom-acp",
+                .Unsupported => "unsupported",
+            }
+            (steps, src)
+        },
+    }
+}
+
+pub fn da_runtime_is_installed_primary(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    primary_machine_id: str,
+    runtime: str,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if da_lookup_builtin_runtime(runtime) is .Some(item) {
+        if item.bundled {
+            return true
+        }
+        if mcli_is_managed_vendor_runtime(runtime) {
+            let cfg = match try mcli_load_config(db, primary_machine_id, runtime) {
+                .Ok(c) => c,
+                .Err(_) => return true,
+            }
+            let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0i64)
+            if cfg.explicit_cli_path.is_some() {
+                return res.ok
+            }
+            if res.binary_path.is_some() || res.detected_local_path.is_some() {
+                return true
+            }
+            return cfg.auto_install
+        }
+        if (try mcli_load_config(db, primary_machine_id, runtime)) is .Ok(cfg) && cfg.explicit_cli_path.is_some() {
+            let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0i64)
+            return res.ok
+        }
+        return ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, ab_collect_safe_process_env()).is_some()
+    }
+    if da_is_valid_acp_slug(runtime) {
+        if (try mcli_load_config(db, primary_machine_id, runtime)) is .Ok(cfg) {
+            if cfg.custom_acp_command is .Some(c) && !c.trim().is_empty() { return true }
+        }
+        if (try mcli_load_config(db, primary_machine_id, "acp")) is .Ok(cfg) {
+            if cfg.custom_acp_command is .Some(c) && !c.trim().is_empty() { return true }
+        }
+        if rt.default_acp_cmd is .Some(c) && !c.trim().is_empty() {
+            return true
+        }
+        if std.sys.Env.var("YUKI_ACP_COMMAND") is .Some(v) && !v.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn da_encode_acp_runtime_info(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    primary_machine_id: str,
+    runtime: str,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let available = da_runtime_is_installed_primary(db, rt, primary_machine_id, runtime)
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("id", runtime)
+    w.field_str("label", runtime)
+    w.field_str("status", if available { "available" } else { "missing" })
+    if available {
+        w.field_bool("canLead", false)
+    }
+    w.key("models")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

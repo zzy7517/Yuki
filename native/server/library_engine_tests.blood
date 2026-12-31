@@ -1,0 +1,609 @@
+namespace yuki_server
+
+// ============================================================================
+// N6 Native Blood Machine Library (T09) & Isolated Plugin Host (T13) Tests
+// ============================================================================
+
+test "T09 MCP: JSONC comments/trailing commas, truncated TOML refusal, canonical launch vs full def clustering & catalog match" {
+    let jsonc = "{\n  // header\n  \"mcpServers\": {\n    \"srv\": {\"command\": \"npx\", \"args\": [\"-y\", \"pkg\",], \"env\": {\"A\": \"1\", \"B\": \"2\"},},\n    \"extra\": {\"url\": \"https://api.example.com/mcp\", \"headers\": {\"X-Key\": \"k1\"}},\n  },\n}\n"
+    let dj = lib_mcp_discover_json("claude", "/m/claude.json", jsonc)
+    assert !dj.unread && !dj.refuse_overwrite
+    assert dj.entries.len() == 2
+
+    // Truncated TOML keeps complete prior server, drops open broken section, and sets refuse_overwrite=true.
+    let toml = "# comment\n[mcp_servers.srv]\ncommand = \"cmd.exe\"\nargs = [\"/c\", \"npx.cmd\", \"-y\", \"pkg\"]\n[mcp_servers.srv.env]\nB = \"2\"\nA = \"1\"\n[mcp_servers.half]\ncommand = \"unterminated\n"
+    let dt = lib_mcp_discover_toml("codex", "/m/codex.toml", toml)
+    assert dt.unread && dt.refuse_overwrite
+    assert dt.entries.len() == 1
+    assert dt.entries[0].name == "srv"
+
+    // Canonical launch unwraps Windows `cmd.exe /c npx.cmd` and full def compares env order-independently.
+    assert lib_mcp_same_launch(dj.entries[0].def, dt.entries[0].def)
+    assert lib_mcp_same_definition(dj.entries[0].def, dt.entries[0].def)
+
+    // Different env -> same launch, NOT same definition!
+    let alt_env = LibMcpDef {
+        transport: .Stdio,
+        command: .Some("npx"),
+        args: ["-y", "pkg"],
+        url: .None,
+        env: [LibMcpKv { key: "A", value: "999" }],
+        headers: [],
+    }
+    assert lib_mcp_same_launch(dj.entries[0].def, alt_env)
+    assert !lib_mcp_same_definition(dj.entries[0].def, alt_env)
+
+    // Same-runtime dedup + majority cluster (tie-break first-seen).
+    let entries: Vec<LibMcpDiscoveredEntry> = [
+        LibMcpDiscoveredEntry { runtime: "r1", file_path: "/1", name: "srv", def: alt_env.clone() },
+        LibMcpDiscoveredEntry { runtime: "r1", file_path: "/1b", name: "srv", def: dj.entries[0].def.clone() }, // dup rt dropped
+        dj.entries[0].clone(),
+        dt.entries[0].clone(),
+    ]
+    let clusters = lib_mcp_cluster_found(entries)
+    assert clusters.len() == 1
+    assert clusters[0].from_runtimes.len() == 2 // claude + codex beat r1
+    assert clusters[0].others.len() == 1
+    assert clusters[0].others[0].runtime == "r1"
+
+    // Catalog matching: different-name merges ONLY identical full definitions!
+    let catalog: Vec<LibMcpServerRec> = [
+        LibMcpServerRec {
+            machine_id: "m1",
+            server_id: "s1",
+            name: "renamed-srv",
+            enabled: true,
+            def: dj.entries[0].def.clone(),
+            targets: ["runtime:claude"],
+            disabled_tools: [],
+        },
+    ]
+    let (matches, rem) = lib_mcp_match_catalog(catalog, clusters)
+    assert matches.len() == 1
+    assert matches[0].native_runtimes.len() == 2
+    assert matches[0].diff_runtimes.len() == 0
+    // r1 had a different definition under a different name -> stays visible in unmatched!
+    assert rem.len() == 1
+    assert rem[0].from_runtimes.len() == 1 && rem[0].from_runtimes[0] == "r1"
+}
+
+test "T09 MCP PM 075: path switch never claims user entry, preserves user-owned & retries failed retract on switchback" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm075")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "lib.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+        assert lib_verify_table_separation(db)?
+
+        let cfg1 = std.path.join(tmp.path(), "dir1/claude.json")
+        let cfg2 = std.path.join(tmp.path(), "dir2/claude.json")
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "dir1"))?
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "dir2"))?
+        // Seed dir2 with user-owned same-named server.
+        std.sys.Fs.write(cfg2, std.bytes.of_str("{\"mcpServers\":{\"my-srv\":{\"command\":\"user-bin\",\"args\":[\"--mine\"]}}}\n"))?
+
+        let def = LibMcpDef {
+            transport: .Stdio,
+            command: .Some("yuki-bin"),
+            args: ["--managed"],
+            url: .None,
+            env: [],
+            headers: [],
+        }
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "m-local",
+                server_id: "srv-1",
+                name: "my-srv",
+                enabled: true,
+                def,
+                targets: ["runtime:claude"],
+                disabled_tools: [],
+            },
+            100,
+        )?
+
+        let t1: Vec<LibMcpRuntimeTarget> = [
+            LibMcpRuntimeTarget { runtime: "claude", file_path: cfg1.clone(), format: "json", writable: true },
+        ]
+        let t2: Vec<LibMcpRuntimeTarget> = [
+            LibMcpRuntimeTarget { runtime: "claude", file_path: cfg2.clone(), format: "json", writable: true },
+        ]
+
+        // A same-name entry with a launch shape the importer cannot decode is still user-owned.
+        let unknown = "{\"mcpServers\":{\"my-srv\":{\"customTransport\":true}}}"
+        std.sys.Fs.write(cfg1, std.bytes.of_str(unknown))?
+        let blocked = lib_mcp_sync_server(db, "m-local", "srv-1", t1, [], 100)?
+        assert blocked.written_runtimes.len() == 0 && blocked.errors.len() == 1
+        assert std.sys.Fs.read_text(cfg1)? == unknown
+        assert lib_mcp_list_applied(db, "m-local")?.len() == 0
+        std.sys.Fs.write(cfg1, std.bytes.of_str("{\"theme\":\"light\",\"mcpServers\":{\"keep\":{\"command\":\"echo\"}}}\n"))?
+
+        // Sync to dir1 -> writes my-srv while preserving theme & keep.
+        let res1 = lib_mcp_sync_server(db, "m-local", "srv-1", t1, [], 101)?
+        assert res1.written_runtimes.len() == 1
+        let c1_after = std.sys.Fs.read_text(cfg1)?
+        assert c1_after.contains("\"theme\":\"light\"")
+        assert c1_after.contains("\"keep\"")
+        assert c1_after.contains("\"my-srv\"")
+
+        // The same guard applies when a managed entry changes to an unknown format.
+        for broken in [unknown, "$c1_after/* truncated"] {
+            std.sys.Fs.write(cfg1, std.bytes.of_str(broken))?
+            let failed = lib_mcp_remove_server(db, "m-local", "srv-1", t1)?
+            assert failed.retained_failed_retracts.len() == 1
+            assert std.sys.Fs.read_text(cfg1)? == broken
+        }
+        std.sys.Fs.write(cfg1, std.bytes.of_str(c1_after))?
+
+        // Switch config path to dir2 -> sync MUST reject location_changed and NEVER touch dir2's user-bin!
+        let res_sw = lib_mcp_sync_server(db, "m-local", "srv-1", t2, [], 102)?
+        assert res_sw.written_runtimes.len() == 0
+        assert res_sw.errors.len() == 1
+        let c2_after = std.sys.Fs.read_text(cfg2)?
+        assert c2_after.contains("user-bin") && !c2_after.contains("yuki-bin")
+
+        // Remove while on dir2 -> MUST retain failed retract record in lib_mcp_applied and leave dir2 intact!
+        let rem_fail = lib_mcp_remove_server(db, "m-local", "srv-1", t2)?
+        assert rem_fail.retained_failed_retracts.len() == 1
+        assert lib_mcp_list_applied(db, "m-local")?.len() == 1
+        assert std.sys.Fs.read_text(cfg2)?.contains("user-bin")
+
+        // Switch back to dir1 -> retry remove succeeds, deletes my-srv from dir1, keeps user entries!
+        let rem_ok = lib_mcp_remove_server(db, "m-local", "srv-1", t1)?
+        assert rem_ok.retracted_runtimes.len() == 1
+        assert rem_ok.retained_failed_retracts.len() == 0
+        assert lib_mcp_list_applied(db, "m-local")?.len() == 0
+        let c1_final = std.sys.Fs.read_text(cfg1)?
+        assert c1_final.contains("\"theme\":\"light\"") && c1_final.contains("\"keep\"")
+        assert !c1_final.contains("\"my-srv\"")
+    }
+}
+
+test "T09 Per-Machine Isolation: Machine A & Machine B same-named MCP and Skills never cross-contaminate" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-miso")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "iso.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        let cfg_a = std.path.join(tmp.path(), "a/claude.json")
+        let cfg_b = std.path.join(tmp.path(), "b/claude.json")
+
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "machine-a",
+                server_id: "id-same",
+                name: "same-name",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("bin-a"),
+                    args: [],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: ["blocked_a"],
+            },
+            100,
+        )?
+        lib_mcp_set_server_tools(db, "machine-a", "id-same", ["tool_a", "blocked_a"])?
+
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "machine-b",
+                server_id: "id-same",
+                name: "same-name",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("bin-b"),
+                    args: [],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: [],
+            },
+            100,
+        )?
+        lib_mcp_set_server_tools(db, "machine-b", "id-same", ["tool_b"])?
+
+        let ta: Vec<LibMcpRuntimeTarget> = [
+            LibMcpRuntimeTarget { runtime: "claude", file_path: cfg_a.clone(), format: "json", writable: true },
+        ]
+        let tb: Vec<LibMcpRuntimeTarget> = [
+            LibMcpRuntimeTarget { runtime: "claude", file_path: cfg_b.clone(), format: "json", writable: true },
+        ]
+        let _ = lib_mcp_sync_server(db, "machine-a", "id-same", ta, [], 101)?
+        let _ = lib_mcp_sync_server(db, "machine-b", "id-same", tb, [], 101)?
+
+        // Remove Machine A's server -> Machine B's DB rows, applied rows, tools, and disk file stay intact!
+        let _ = lib_mcp_remove_server(db, "machine-a", "id-same", ta)?
+        assert lib_mcp_list_servers(db, "machine-a")?.len() == 0
+        assert lib_mcp_list_servers(db, "machine-b")?.len() == 1
+        assert lib_mcp_effective_tools(db, "machine-a", "claude", "")?.len() == 0
+        let tb_tools = lib_mcp_effective_tools(db, "machine-b", "claude", "")?
+        assert tb_tools.len() == 1 && tb_tools[0] == "same-name/tool_b"
+        assert std.sys.Fs.read_text(cfg_b)?.contains("bin-b")
+
+        // Skills isolation for same-named skill on Machine A vs Machine B.
+        lib_skill_upsert(
+            db,
+            LibSkillUpsertReq {
+                machine_id: "machine-a",
+                skill_id: "sk-1",
+                folder_name: "shared-skill",
+                description: "desc A",
+                source_kind: "local",
+                source_path: "/a/sk",
+                now_ms: 200,
+            },
+        )?
+        lib_skill_upsert(
+            db,
+            LibSkillUpsertReq {
+                machine_id: "machine-b",
+                skill_id: "sk-1",
+                folder_name: "shared-skill",
+                description: "desc B",
+                source_kind: "local",
+                source_path: "/b/sk",
+                now_ms: 200,
+            },
+        )?
+        assert lib_skill_count_for_machine(db, "machine-a")? == 1
+        assert lib_skill_count_for_machine(db, "machine-b")? == 1
+    }
+}
+
+test "T09 Skills: frontmatter, Unicode identity, realpath dedup, exclude without .gitignore, PM 086 & PM 103" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-skills")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "sk.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        // Frontmatter folded multiline & Unicode fallback
+        let fm = lib_skill_parse_frontmatter("---\nname: CTF•密码学\ndescription: >\n  Hello\n  world\n---\n")
+        assert fm.status == 1
+        assert lib_skill_resolve_identity(fm, "ctf-tools")? == "ctf-tools"
+        assert lib_skill_folder_name("my skill/v1") == "my-skill-v1"
+
+        // PM 086: intermediate symlink inside skill dir must be rejected
+        let sk_root = std.path.join(tmp.path(), "skill-root")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(std.path.join(sk_root, "sub"))?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write(std.path.join(outside, "leak.txt"), std.bytes.of_str("SECRET_DATA"))?
+        std.sys.Fs.symlink(outside, std.path.join(sk_root, "sub/link"))?
+
+        let leaked = lib_skill_preview_file(sk_root, "sub/link/leak.txt", 4096)
+        assert leaked is .Rejected { reason: "symlink_blocked" }
+
+        // PM 103: swapped symlink is NEVER unlinked on retract!
+        let foreign = std.path.join(tmp.path(), "foreign-skill")
+        std.sys.Fs.make_dir_all(foreign)?
+        let target = std.path.join(tmp.path(), "claude/my-skill")
+        let backups = std.path.join(tmp.path(), "backups")
+        lib_skill_upsert(
+            db,
+            LibSkillUpsertReq {
+                machine_id: "m1",
+                skill_id: "sk-own",
+                folder_name: "my-skill",
+                description: "d",
+                source_kind: "local",
+                source_path: sk_root.clone(),
+                now_ms: 100,
+            },
+        )?
+        let placed = lib_skill_place(
+            db,
+            LibSkillPlaceReq {
+                machine_id: "m1",
+                skill_id: "sk-own",
+                placement_key: "user:claude",
+                scope: "user",
+                runtime: .Some("claude"),
+                library_dir: sk_root.clone(),
+                target_path: target.clone(),
+                backup_dir: .Some(backups.clone()),
+                strategy: .SymlinkFirst,
+                rewrite: false,
+                now_ms: 101,
+            },
+        )?
+        assert placed.standing is .Linked
+
+        // User swaps symlink to point elsewhere -> retract MUST leave it untouched!
+        std.sys.Fs.remove(target)?
+        std.sys.Fs.symlink(foreign, target)?
+        let retracted = lib_skill_retract(
+            db,
+            LibSkillRetractReq {
+                machine_id: "m1",
+                skill_id: "sk-own",
+                placement_key: "user:claude",
+                library_dir: sk_root.clone(),
+                target_path: target.clone(),
+                backup_dir: backups.clone(),
+                now_ms: 102,
+            },
+        )?
+        assert retracted.standing is .ConflictLink
+        assert std.sys.Fs.exists(target)?
+
+        // A staging name collision never grants permission to remove another directory.
+        let occupied = std.path.join(tmp.path(), "claude/.yuki-stage-sk-own-103")
+        std.sys.Fs.make_dir_all(occupied)?
+        let keep = std.path.join(occupied, "keep")
+        std.sys.Fs.write(keep, std.bytes.of_str("user"))?
+        std.sys.Fs.remove(target)?
+        let copied = lib_skill_place(
+            db,
+            LibSkillPlaceReq {
+                machine_id: "m1", skill_id: "sk-own", placement_key: "user:claude",
+                scope: "user", runtime: .Some("claude"), library_dir: sk_root.clone(),
+                target_path: target.clone(), backup_dir: .Some(backups.clone()),
+                strategy: .CopyFallback, rewrite: false, now_ms: 103,
+            },
+        )?
+        assert copied.standing is .Copied
+        assert std.sys.Fs.read_text(keep)? == "user"
+        let marker = std.path.join(target, LIB_SKILL_MARKER)
+        std.sys.Fs.write(marker, std.bytes.of_str("{\"id\":\"sk-own\",\"broken\":"))?
+        assert lib_skill_standing_at("sk-own", sk_root, target) is .ConflictFolder
+
+        // An unreadable parent is not proof that the placement was removed.
+        let parent = std.path.join(tmp.path(), "claude")
+        std.sys.Fs.rename(parent, std.path.join(tmp.path(), "saved"))?
+        std.sys.Fs.symlink(parent, parent)?
+        let failed_retract = lib_skill_retract(
+            db,
+            LibSkillRetractReq {
+                machine_id: "m1", skill_id: "sk-own", placement_key: "user:claude",
+                library_dir: sk_root.clone(), target_path: target.clone(),
+                backup_dir: backups.clone(), now_ms: 104,
+            },
+        )?
+        assert failed_retract.standing is .Error { .. }
+        let saved = db.prepare("SELECT target_dir FROM lib_skill_placements WHERE skill_id = 'sk-own';")?
+        defer saved.finalize_quiet()
+        assert saved.step()? is .Row
+        assert saved.column_text(0)? == target
+
+        // .git/info/exclude managed block without touching .gitignore
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        lib_skill_sync_project_exclude(repo, [".claude/skills/my-skill"])?
+        assert !std.sys.Fs.exists(std.path.join(repo, ".gitignore"))?
+        let ex1 = std.sys.Fs.read_text(std.path.join(repo, ".git/info/exclude"))?
+        assert ex1.contains("# yuki:skills:begin") && ex1.contains(".claude/skills/my-skill")
+        lib_skill_sync_project_exclude(repo, [])?
+        let ex2 = std.sys.Fs.read_text(std.path.join(repo, ".git/info/exclude"))?
+        assert !ex2.contains("# yuki:skills:begin")
+    }
+}
+
+test "T13 ExtServe: lazy spawn, plugin throw isolation, SIGKILL crash recovery & reinstall stale-token rejection" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-extsrv")?
+        defer tmp.close_quiet()
+        let rep = ext_serve_self_check(tmp.path())?
+        assert rep.lazy_before_start
+        assert rep.echo_ok
+        assert rep.throw_fault_isolated
+        assert rep.sibling_ok_after_throw
+        assert rep.sigkill_fault_isolated
+        assert rep.respawn_after_sigkill_ok
+        assert rep.uninstall_residual_subs == 0
+        assert rep.stale_token_rejected_after_reinstall
+        assert rep.crash_count >= 1
+    }
+}
+
+test "T13 ExtServe P1-1 regression: skips stray stdout and mismatched JSON-RPC id without desync" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ext-stray")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "stray.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+
+        // Worker emits stray non-JSON stdout AND a mismatched-id JSON frame before every real response.
+        let noisy_script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf 'STRAY CONSOLE LOG BEFORE REPLY\n'
+  printf '{"jsonrpc":"2.0","id":999999,"result":{"ok":true,"output":"wrong-id"}}\n'
+  case "$line" in
+    *'"method":"host.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"plugin.invoke"'*)
+      payload=$(printf '%s' "$line" | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"output":"synced:%s"}}\n' "$id" "$payload"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        let host = ext_serve_new("/bin/sh", ["-c", noisy_script], tmp.path())
+        defer ext_serve_stop(move host)
+        ext_serve_register(
+            db,
+            mut host,
+            ExtServePluginSpec {
+                plugin_id: "plug.noisy",
+                name: "Noisy",
+                version: "1.0.0",
+                behavior: "echo",
+                error_message: "",
+                delay_ms: 0,
+            },
+            100,
+        )?
+        let tok = ext_serve_activate(db, mut host, "plug.noisy", 101)?
+        let r1 = ext_serve_invoke(db, mut host, tok, "ping", "first", 102, 5000)?
+        let r2 = ext_serve_invoke(db, mut host, tok, "ping", "second", 103, 5000)?
+        assert r1 is .Ok { output: "synced:first" }
+        assert r2 is .Ok { output: "synced:second" }
+    }
+}
+
+test "T13 ExtServe acknowledges activation and subscriptions and replays only committed subscriptions" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ext-ack")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "plugins.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+        let script = r#"
+subs=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"plugin.activate"'*'"pluginId":"bad"'*|*'"subId":"bad"'*|*'"method":"plugin.uninstall"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"refused"}}\n' "$id"
+      continue ;;
+    *'"method":"plugin.subscribe"'*) subs=$((subs+1)) ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"output":"%s"}}\n' "$id" "$subs"
+done
+"#
+        let host = ext_serve_new("/bin/sh", ["-c", script], tmp.path())
+        defer ext_serve_stop(move host)
+        for id in ["bad", "good"] {
+            ext_serve_register(db, mut host, ExtServePluginSpec {
+                plugin_id: id.clone(), name: id.clone(), version: "1", behavior: "echo",
+                error_message: "", delay_ms: 0,
+            }, 1)?
+        }
+        let rejected = try {
+            let _ = ext_serve_activate(db, mut host, "bad", 2)?
+            false
+        } catch {
+            ServerError.Process { detail: "refused" } => true,
+            err => fail err,
+        }
+        assert rejected
+        assert !ext_verify_token(db, ExtActivationToken { plugin_id: "bad", generation: 1 })?
+        let tok = ext_serve_activate(db, mut host, "good", 3)?
+        ext_serve_subscribe(db, mut host, tok, "one", "wire", "run", 4)?
+        let sub_rejected = try {
+            ext_serve_subscribe(db, mut host, tok, "bad", "wire", "run", 5)?
+            false
+        } catch {
+            ServerError.Process { detail: "refused" } => true,
+            err => fail err,
+        }
+        assert sub_rejected
+        assert ext_subscription_count(db, "good")? == 1
+        assert ext_serve_pid(host) is .None
+        assert ext_serve_invoke(db, mut host, tok, "count", "", 6, 5000)? is .Ok { output: "1" }
+        assert ext_serve_uninstall(db, mut host, "good")? == 1
+        assert ext_serve_pid(host) is .None
+        assert ext_subscription_count(db, "good")? == 0
+    }
+}
+
+test "T09 P1-4 regressions: truncated TOML header preserves prior section, symlinked marker rejected, skill_id traversal blocked, shared-dir prefix boundary" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p14")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "p14.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        // 1. Truncated TOML header `[mcp_servers.broken` MUST keep prior complete `[mcp_servers.good]`.
+        let toml = "[mcp_servers.good]\ncommand = \"node\"\nargs = [\"good.js\"]\n[mcp_servers.broken\n"
+        let parsed = lib_mcp_discover_toml("codex", "/m/codex.toml", toml)
+        assert parsed.unread && parsed.refuse_overwrite
+        assert parsed.entries.len() == 1
+        assert parsed.entries[0].name == "good"
+
+        // 2. Symlinked `.yuki-skill.json` inside user folder MUST be classified ConflictFolder & never moved on retract.
+        let lib_dir = std.path.join(tmp.path(), "lib-sk")
+        let managed_marker_dir = std.path.join(tmp.path(), "managed-marker")
+        let user_dir = std.path.join(tmp.path(), "user-dir")
+        let backups = std.path.join(tmp.path(), "backups")
+        std.sys.Fs.make_dir_all(lib_dir)?
+        std.sys.Fs.make_dir_all(managed_marker_dir)?
+        std.sys.Fs.make_dir_all(user_dir)?
+        let marker_src = std.path.join(managed_marker_dir, LIB_SKILL_MARKER)
+        std.sys.Fs.write(marker_src, std.bytes.of_str("{\"id\":\"sk-real\"}\n"))?
+        std.sys.Fs.symlink(marker_src, std.path.join(user_dir, LIB_SKILL_MARKER))?
+        std.sys.Fs.write(std.path.join(user_dir, "keep.txt"), std.bytes.of_str("do-not-move"))?
+
+        let st = lib_skill_standing_at("sk-real", lib_dir, user_dir)
+        assert st is .ConflictFolder
+        let ret = lib_skill_retract(
+            db,
+            LibSkillRetractReq {
+                machine_id: "m1",
+                skill_id: "sk-real",
+                placement_key: "user:claude",
+                library_dir: lib_dir.clone(),
+                target_path: user_dir.clone(),
+                backup_dir: backups.clone(),
+                now_ms: 10,
+            },
+        )?
+        assert ret.standing is .ConflictFolder
+        assert std.sys.Fs.read_text(std.path.join(user_dir, "keep.txt"))? == "do-not-move"
+
+        // 3. Traversal `skill_id` (`../escape`, `a/b`) MUST fail closed before touching FS.
+        let bad_place = try {
+            let _ = lib_skill_place(
+                db,
+                LibSkillPlaceReq {
+                    machine_id: "m1",
+                    skill_id: "../escape",
+                    placement_key: "user:claude",
+                    scope: "user",
+                    runtime: .Some("claude"),
+                    library_dir: lib_dir.clone(),
+                    target_path: std.path.join(tmp.path(), "out/t"),
+                    backup_dir: .Some(backups.clone()),
+                    strategy: .CopyFallback,
+                    rewrite: false,
+                    now_ms: 20,
+                },
+            )?
+            false
+        } catch {
+            ServerError.InvalidArg { detail } => detail.starts_with("invalid_skill_id"),
+            err => fail err,
+        }
+        assert bad_place
+
+        // 4. Shared-dir prefix boundary: `/tmp/.../shared-evil/sk` MUST NOT match `/tmp/.../shared`!
+        let shared = std.path.join(tmp.path(), "shared")
+        let shared_evil = std.path.join(tmp.path(), "shared-evil")
+        let claude_root = std.path.join(tmp.path(), "claude-root")
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.make_dir_all(std.path.join(shared_evil, "evil-sk"))?
+        std.sys.Fs.make_dir_all(claude_root)?
+        std.sys.Fs.symlink(std.path.join(shared_evil, "evil-sk"), std.path.join(claude_root, "evil-sk"))?
+
+        let groups = lib_skill_scan_native(
+            [LibSkillRuntimeRoot { runtime: "claude", dir: claude_root, reads_shared: false }],
+            .Some(shared),
+        )
+        assert groups.len() == 1
+        assert !groups[0].in_shared
+    }
+}

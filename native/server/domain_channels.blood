@@ -1,0 +1,1435 @@
+namespace yuki_server
+
+// ============================================================================
+// D24 Channels (`native/server/domain_channels.blood` · Layer L5)
+//
+// Canonical `@yuki/client-contracts` implementation for `channels.*` (7/7 P1 ops),
+// static state target `channels` (`list` section), and `M-100` dedup/fingerprint/auth
+// invariants, backed by `yuki.sqlite:channel`, `channel_chat`, `channel_rejection`,
+// and `channel_outbound_dedup` (migrations 0018, 0035, 0085).
+//
+// Companion modules:
+//   - `domain_channels_markdown.blood`: capabilities, renderers, `splitMarkdown`, mark, parsers
+//   - `domain_channels_transport.blood`: HTTP/TLS & non-blocking RFC 6455 WS transport
+//   - `domain_channels_connectors.blood`: Telegram, Discord, Slack & DingTalk connectors
+//   - `domain_channels_runtime.blood`: backoff loops, pairing capture, auto-createDirect, turn hooks
+//
+// Security invariant:
+//   `token`, `app_key`, and `account_hash` NEVER appear in `ChannelView` or any
+//   Wire reply / state snapshot. `tokenSet` reports boolean presence only, and
+//   `lastError` / `replyError` scrub literal & URL-encoded forms of `token` and `app_key`.
+// ============================================================================
+
+priv const CH_PAIRING_TTL_MS: i64 = 900_000i64
+pub const CH_OUTBOUND_DEDUP_PREFIX: str = "channel.outbound."
+
+/// Input for admitting one inbound channel message with rejection-replay & clientId dedup.
+@derive(Eq)
+pub struct ChannelInboundAdmitInput {
+    pub channel_id: str
+    pub platform: str
+    pub sender_id: str
+    pub external_message_id: str
+    pub conversation_id: str
+}
+
+/// Verdict for inbound channel admission (`channel_rejection` + `allowed_senders` + `clientId`).
+@derive(Eq)
+pub enum ChannelInboundAdmitVerdict {
+    Admit { client_id: str, fingerprint: str }
+    DuplicateRejected { fingerprint: str }
+    Unauthorized { fingerprint: str }
+    ChannelUnavailable { reason: str }
+}
+
+/// Verdict for outbound channel mirror claim (`channel_outbound_dedup`).
+@derive(Eq)
+pub enum ChannelOutboundClaimVerdict {
+    Deliver { delivery_key: str }
+    Deduplicated { delivery_key: str }
+    NotMirrored
+}
+
+/// Canonical 2-tuple inbound fingerprint (`service.ts:690`): `sha256(JSON.stringify([senderId, messageId]))`.
+pub fn domain_channels_inbound_fingerprint(sender_id: str, external_message_id: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64)
+    w.begin_array()
+    w.str(sender_id)
+    w.str(external_message_id)
+    w.end_array()
+    host_sha256_str(w.finish())
+}
+
+/// Deterministic `clientId` capped at 128 chars (`service.ts:973-979`):
+/// returns `"ch:<channelId>:<messageKey>"` if `<= 128` bytes, else `"ch:<sha256[:40]>"`.
+pub fn domain_channels_client_id(channel_id: str, message_key: str) -> str {
+    let raw = "ch:$channel_id:$message_key"
+    if raw.len() <= 128u64 {
+        return raw
+    }
+    let h = host_sha256_str(raw)
+    "ch:${host_str_slice(h, 0u64, 40u64)}"
+}
+
+priv fn ch_outbound_delivery_key(channel_id: str, reply_message_id: str) -> str {
+    let h = host_sha256_str("$channel_id\0$reply_message_id")
+    "$CH_OUTBOUND_DEDUP_PREFIX$channel_id.$h"
+}
+
+/// Records a dropped inbound message in `channel_rejection`.
+/// When `pairing == true`, suppresses `dropped_count` increment (`store.ts:340-354`).
+pub fn domain_channels_record_dropped_tx(
+    db: SqliteDb,
+    channel_id: str,
+    fingerprint: str,
+    pairing: bool,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let ins_rej = db.prepare(
+        "INSERT OR IGNORE INTO channel_rejection (channel_id, fingerprint) VALUES (?1, ?2);",
+    )?
+    defer ins_rej.finalize_quiet()
+    ins_rej.bind_text(1, channel_id)?
+    ins_rej.bind_text(2, fingerprint)?
+    let _ = ins_rej.step()?
+    if pairing {
+        return
+    }
+    let upd_drop = db.prepare(
+        "UPDATE channel SET dropped_count = dropped_count + 1, updated_at = ?1 WHERE id = ?2;",
+    )?
+    defer upd_drop.finalize_quiet()
+    upd_drop.bind_i64(1, now_ms)?
+    upd_drop.bind_text(2, channel_id)?
+    let _ = upd_drop.step()?
+}
+
+pub fn ch_is_outbound_delivered(
+    db: SqliteDb,
+    channel_id: str,
+    reply_message_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let chk = db.prepare(
+        "SELECT 1 FROM channel_outbound_dedup WHERE channel_id = ?1 AND reply_message_id = ?2 LIMIT 1;",
+    )?
+    defer chk.finalize_quiet()
+    chk.bind_text(1, channel_id)?
+    chk.bind_text(2, reply_message_id)?
+    chk.step()? is .Row
+}
+
+pub fn ch_count_unclaimed_done_replies(
+    db: SqliteDb,
+    channel_id: str,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT COUNT(*)
+         FROM message r
+         JOIN message u ON u.id = r.root_message_id
+         WHERE r.author = 'agent' AND r.status = 'done'
+           AND json_extract(u.data, '$.channel.channelId') = ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM channel_outbound_dedup d
+             WHERE d.channel_id = ?1 AND d.reply_message_id = r.id
+           );",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    match stmt.step()? {
+        .Row => stmt.column_i64(0),
+        .Done => 0i64,
+    }
+}
+
+/// Validates and deduplicates one inbound channel message inside the caller's write transaction:
+/// 1. Checks `channel_rejection(channel_id, fingerprint)` FIRST using the canonical 2-tuple
+///    `[sender_id, external_message_id]` fingerprint — NEVER replays rejected messages.
+/// 2. Verifies channel exists, is enabled, and sender is in `allowed_senders`; unauthorized
+///    senders are persisted to `channel_rejection` and increment `dropped_count`.
+/// 3. Updates `channel.last_message_at` and returns 128-char-capped `client_id`.
+pub fn domain_channels_admit_inbound_tx(
+    db: SqliteDb,
+    input: ChannelInboundAdmitInput,
+    now_ms: i64,
+) -> ChannelInboundAdmitVerdict needs { SqliteFfi } fails { ServerError } {
+    if input.channel_id.is_empty() || input.sender_id.is_empty() || input.external_message_id.is_empty() {
+        return .ChannelUnavailable { reason: "channel inbound message requires channelId, senderId, and messageId" }
+    }
+    let .Some(ch) = ch_db_get(db, input.channel_id)? else {
+        return .ChannelUnavailable { reason: "channel not found" }
+    }
+    if !ch.enabled {
+        return .ChannelUnavailable { reason: "channel is disabled" }
+    }
+    let fp = domain_channels_inbound_fingerprint(input.sender_id, input.external_message_id)
+
+    let rej_stmt = db.prepare(
+        "SELECT 1 FROM channel_rejection WHERE channel_id = ?1 AND fingerprint = ?2 LIMIT 1;",
+    )?
+    defer rej_stmt.finalize_quiet()
+    rej_stmt.bind_text(1, ch.id)?
+    rej_stmt.bind_text(2, fp)?
+    if rej_stmt.step()? is .Row {
+        return .DuplicateRejected { fingerprint: fp }
+    }
+
+    let senders = ch_parse_senders_json(ch.allowed_senders_json)
+    if !host_vec_contains_str(senders, input.sender_id) {
+        domain_channels_record_dropped_tx(db, ch.id, fp, false, now_ms)?
+        return .Unauthorized { fingerprint: fp }
+    }
+
+    let bound_ok = if ch.agent_id is .Some(aid) {
+        let bc = db.prepare(
+            "SELECT 1 FROM channel_chat cc
+             JOIN conversation c ON c.id = cc.conversation_id
+             WHERE cc.channel_id = ?1 AND cc.sender_id = ?2 AND cc.conversation_id = ?3
+               AND c.archived = 0 AND c.deleted_at IS NULL AND c.steward_id = ?4
+             LIMIT 1;",
+        )?
+        defer bc.finalize_quiet()
+        bc.bind_text(1, ch.id)?
+        bc.bind_text(2, input.sender_id)?
+        bc.bind_text(3, input.conversation_id)?
+        bc.bind_text(4, aid)?
+        bc.step()? is .Row
+    } else {
+        ch.conversation_id == input.conversation_id
+    }
+    if !bound_ok {
+        return .ChannelUnavailable { reason: "conversation is not bound to this channel" }
+    }
+
+    let upd_heard = db.prepare(
+        "UPDATE channel SET last_message_at = ?1, updated_at = ?1 WHERE id = ?2;",
+    )?
+    defer upd_heard.finalize_quiet()
+    upd_heard.bind_i64(1, now_ms)?
+    upd_heard.bind_text(2, ch.id)?
+    let _ = upd_heard.step()?
+
+    let key_part = if ch.agent_id.is_some() { fp.clone() } else { input.external_message_id.clone() }
+    let client_id = domain_channels_client_id(ch.id, key_part)
+    .Admit { client_id, fingerprint: fp }
+}
+
+/// Verifies ALL outbound authorization & connection guards before sending to a platform (`M-100`):
+/// `enabled`, `mirror`, `allowedSenders` contains `sender_id`, conversation binding +
+/// `steward_id == agent_id` (when agent-bound), and `status == "connected"`.
+pub fn domain_channels_verify_outbound_send(
+    db: SqliteDb,
+    channel_id: str,
+    conversation_id: str,
+    sender_id: str,
+) -> Option<ChannelDbRow> needs { SqliteFfi } fails { ServerError } {
+    if channel_id.is_empty() || conversation_id.is_empty() || sender_id.is_empty() {
+        return .None
+    }
+    let .Some(ch) = ch_db_get(db, channel_id)? else { return .None }
+    if !ch.enabled || !ch.mirror || ch.status != "connected" { return .None }
+    let senders = ch_parse_senders_json(ch.allowed_senders_json)
+    if !host_vec_contains_str(senders, sender_id) { return .None }
+    if ch.agent_id is .Some(aid) {
+        let s = db.prepare(
+            "SELECT 1 FROM channel_chat cc
+             JOIN conversation c ON c.id = cc.conversation_id
+             WHERE cc.channel_id = ?1 AND cc.sender_id = ?2 AND cc.conversation_id = ?3
+               AND c.archived = 0 AND c.deleted_at IS NULL AND c.steward_id = ?4
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, ch.id)?
+        s.bind_text(2, sender_id)?
+        s.bind_text(3, conversation_id)?
+        s.bind_text(4, aid)?
+        if !(s.step()? is .Row) { return .None }
+    } else if ch.conversation_id != conversation_id {
+        return .None
+    }
+    .Some(ch)
+}
+
+/// Atomically records one verified outbound mirrored reply delivery for `(channel_id, reply_message_id)`.
+/// Called ONLY after verified platform delivery (never on `channels.update` / `setEnabled`!).
+pub fn domain_channels_claim_outbound_tx(
+    db: SqliteDb,
+    channel_id: str,
+    conversation_id: str,
+    reply_message_id: str,
+    now_ms: i64,
+) -> ChannelOutboundClaimVerdict needs { SqliteFfi } fails { ServerError } {
+    if channel_id.is_empty() || conversation_id.is_empty() || reply_message_id.is_empty() {
+        return .NotMirrored
+    }
+    let .Some(ch) = ch_db_get(db, channel_id)? else { return .NotMirrored }
+    if !ch.enabled || !ch.mirror { return .NotMirrored }
+    let bound = if ch.agent_id is .Some(aid) {
+        let s = db.prepare(
+            "SELECT 1 FROM channel_chat cc
+             JOIN conversation c ON c.id = cc.conversation_id
+             WHERE cc.channel_id = ?1 AND cc.conversation_id = ?2
+               AND c.archived = 0 AND c.deleted_at IS NULL AND c.steward_id = ?3
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, ch.id)?
+        s.bind_text(2, conversation_id)?
+        s.bind_text(3, aid)?
+        s.step()? is .Row
+    } else {
+        ch.conversation_id == conversation_id
+    }
+    if !bound { return .NotMirrored }
+
+    let dkey = ch_outbound_delivery_key(ch.id, reply_message_id)
+    let chk = db.prepare(
+        "SELECT delivery_key FROM channel_outbound_dedup WHERE channel_id = ?1 AND reply_message_id = ?2 LIMIT 1;",
+    )?
+    defer chk.finalize_quiet()
+    chk.bind_text(1, ch.id)?
+    chk.bind_text(2, reply_message_id)?
+    if chk.step()? is .Row {
+        let existing_key = chk.column_text(0)?
+        return .Deduplicated { delivery_key: if existing_key.is_empty() { dkey } else { existing_key } }
+    }
+
+    let ins = db.prepare(
+        "INSERT INTO channel_outbound_dedup (channel_id, reply_message_id, conversation_id, delivery_key, delivered_at)
+         VALUES (?1, ?2, ?3, ?4, ?5);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, ch.id)?
+    ins.bind_text(2, reply_message_id)?
+    ins.bind_text(3, conversation_id)?
+    ins.bind_text(4, dkey)?
+    ins.bind_i64(5, now_ms)?
+    let _ = ins.step()?
+
+    let upd = db.prepare(
+        "UPDATE channel SET last_reply_at = ?1, reply_error = NULL, updated_at = ?1 WHERE id = ?2;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_i64(1, now_ms)?
+    upd.bind_text(2, ch.id)?
+    let _ = upd.step()?
+
+    .Deliver { delivery_key: dkey }
+}
+
+/// Reconciles already-verified replies on `channel_id` into `channel_outbound_dedup`.
+/// NEVER called by `channels.update` or `channels.setEnabled` (`M-100`).
+pub fn domain_channels_reconcile_outbound_tx(
+    db: SqliteDb,
+    channel_id: str,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT r.id, r.conversation_id
+         FROM message r
+         JOIN message u ON u.id = r.root_message_id
+         WHERE r.author = 'agent' AND r.status = 'done'
+           AND json_extract(u.data, '$.channel.channelId') = ?1
+         ORDER BY r.seq ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    let pairs: Vec<(str, str)> = []
+    while stmt.step()? is .Row {
+        pairs.push((stmt.column_text(0)?, stmt.column_text(1)?))
+    }
+    let delivered: u64 = 0u64
+    for i in 0..pairs.len() {
+        let (rid, cid) = pairs[i]
+        if domain_channels_claim_outbound_tx(db, channel_id, cid, rid, now_ms)? is .Deliver { .. } {
+            delivered += 1u64
+        }
+    }
+    delivered
+}
+
+pub struct ChannelDbRow {
+    pub id: str
+    pub platform: str
+    pub name: str
+    pub conversation_id: str
+    pub agent_id: Option<str>
+    pub last_reply_at: Option<i64>
+    pub reply_error: Option<str>
+    pub allowed_senders_json: str
+    pub enabled: bool
+    pub token: str
+    pub app_key: Option<str>
+    pub cursor: Option<str>
+    pub mirror: bool
+    pub status: str
+    pub last_error: Option<str>
+    pub last_message_at: Option<i64>
+    pub dropped_count: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+priv struct ChannelChatViewRow {
+    sender_id: str
+    conversation_id: str
+    unavailable: bool
+}
+
+pub struct ChannelPairingRow {
+    pub code: str
+    pub expires_at: i64
+    pub sender_id: Option<str>
+}
+
+priv fn ch_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS _yuki_channel_pairings (
+            channel_id TEXT PRIMARY KEY,
+            code TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            sender_id TEXT
+         );",
+    )?
+}
+
+priv fn ch_is_valid_platform(p: str) -> bool {
+    p == "telegram" || p == "discord" || p == "dingtalk" || p == "slack"
+}
+
+priv fn ch_needs_app_key(p: str) -> bool {
+    p == "dingtalk" || p == "slack"
+}
+
+priv fn ch_normalize_status(s: str) -> str {
+    if s == "connecting"
+        || s == "connected"
+        || s == "needs_reauth"
+        || s == "error"
+        || s == "target_unavailable"
+        || s == "disabled"
+    {
+        return s.clone()
+    }
+    "disabled"
+}
+
+pub fn ch_is_pairing_code(s: str) -> bool {
+    if s.len() != 15u64 || !host_starts_with(s, "YUKI-") { return false }
+    for i in 5..15 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+pub fn ch_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+pub fn ch_replace_all(haystack: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() || needle.len() > haystack.len() { return haystack.clone() }
+    let out = std.bytes.Bytes.with_capacity(haystack.len())
+    let i: u64 = 0u64
+    while i < haystack.len() {
+        let matched = if i + needle.len() <= haystack.len() {
+            for j in 0..needle.len() {
+                if haystack.byte(i + j) != needle.byte(j) { break false }
+            } else { true }
+        } else { false }
+        if matched {
+            out.push_str(replacement)
+            i += needle.len()
+        } else {
+            out.push_byte(haystack.byte(i))
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_hex_char(nibble: u8, upper: bool) -> u8 {
+    if nibble < 10u8 { '0' + nibble }
+    else if upper { 'A' + (nibble - 10u8) }
+    else { 'a' + (nibble - 10u8) }
+}
+
+priv fn ch_is_uri_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '!' || b == '~'
+        || b == '*' || b == '\'' || b == '(' || b == ')'
+}
+
+/// Percent-encodes a secret/component matching JavaScript `encodeURIComponent`.
+pub fn ch_url_encode_component(raw: str, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if ch_is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(ch_hex_char((b >> 4u8) & 0x0Fu8, upper))
+            out.push_byte(ch_hex_char(b & 0x0Fu8, upper))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_scrub_one_secret(msg: str, secret: str) -> str {
+    if secret.is_empty() { return msg.clone() }
+    let s1 = ch_replace_all(msg, secret, "[redacted]")
+    let enc_up = ch_url_encode_component(secret, true)
+    let s2 = if enc_up != secret { ch_replace_all(s1, enc_up, "[redacted]") } else { s1 }
+    let enc_lo = ch_url_encode_component(secret, false)
+    if enc_lo != secret && enc_lo != enc_up { ch_replace_all(s2, enc_lo, "[redacted]") } else { s2 }
+}
+
+/// Scrubs literal and URL-encoded forms of `token` and `app_key` from error strings.
+pub fn ch_scrub_secret(msg_opt: Option<str>, token: str, app_key: Option<str>) -> Option<str> {
+    let .Some(msg) = msg_opt else { return .None }
+    let scrubbed = ch_scrub_one_secret(msg, token)
+    let scrubbed2 = match app_key {
+        .Some(ak) if !ak.is_empty() => ch_scrub_one_secret(scrubbed, ak),
+        _ => scrubbed,
+    }
+    .Some(scrubbed2)
+}
+
+pub fn ch_parse_senders_json(raw: str) -> Vec<str> {
+    let b = host_str_bytes(if raw.is_empty() { "[]" } else { raw })
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return [] }
+    let .Some(doc) = doc_opt else { return [] }
+    let arr_cur = doc
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr_cur) else { break }
+        if (try el.as_str()) is .Ok(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() && seen.lookup(trimmed).is_none() {
+                seen.insert(trimmed.clone(), true)
+                out.push(trimmed.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn ch_parse_senders_field(doc: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, str> {
+    let .Some(field) = acp_json_opt_field(doc, key) else { return .Ok(.None) }
+    if acp_json_kind_or_null(field) != .Array {
+        return .Err("'$key' must be an array of strings")
+    }
+    let arr = field
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        let s = match try el.as_str() {
+            .Ok(v) => v,
+            .Err(_) => return .Err("every item in '$key' must be a string"),
+        }
+        let trimmed = s.trim()
+        if !trimmed.is_empty() && seen.lookup(trimmed).is_none() {
+            seen.insert(trimmed.clone(), true)
+            out.push(trimmed.clone())
+        }
+    }
+    .Ok(.Some(out))
+}
+
+priv fn ch_new_id(now_ms: i64) -> str needs { std.sys.Random } {
+    let tok = match try host_relay_random_token(6u64) {
+        .Ok(t) => t,
+        .Err(_) => "$now_ms",
+    }
+    "ch-$now_ms-$tok"
+}
+
+priv fn ch_new_pairing_code() -> str needs { std.sys.Random } {
+    let hex = match try std.sys.Random.bytes(5u64) {
+        .Ok(raw) => host_hex_encode(raw.view_of()),
+        .Err(_) => "0123456789",
+    }
+    "YUKI-${ch_ascii_upper(hex)}"
+}
+
+priv fn ch_default_agent_id(db: SqliteDb) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(srow) = host_db_get_setting(db, "chat.defaultAgent")? else { return .None }
+    let raw = srow.value.trim()
+    if raw.is_empty() || raw == "null" { return .None }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+        if (try doc.as_str()) is .Ok(s) {
+            let t = s.trim()
+            return if t.is_empty() { .None } else { .Some(t.clone()) }
+        }
+    }
+    .Some(raw.clone())
+}
+
+pub fn ch_has_active_agent(db: SqliteDb, agent_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", agent_id)?
+}
+
+priv fn ch_can_bind_conversation(db: SqliteDb, conv_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    if conv_id.is_empty() { return false }
+    host_sql_exists_1(
+        db,
+        "SELECT 1 FROM conversation
+         WHERE id = ?1 AND archived = 0 AND deleted_at IS NULL
+           AND task_id IS NULL AND workspace_task_id IS NULL AND swarm_id IS NULL
+         LIMIT 1;",
+        conv_id,
+    )?
+}
+
+priv fn ch_read_row(stmt: SqliteStmt) -> ChannelDbRow needs { SqliteFfi } fails { ServerError } {
+    let aid_opt = stmt.column_text_opt(4)?
+    let clean_aid: Option<str> = match aid_opt {
+        .Some(a) if !a.is_empty() => .Some(a),
+        _ => .None,
+    }
+    ChannelDbRow {
+        id: stmt.column_text(0)?,
+        platform: stmt.column_text(1)?,
+        name: stmt.column_text(2)?,
+        conversation_id: stmt.column_text(3)?,
+        agent_id: clean_aid,
+        last_reply_at: stmt.column_i64_opt(5)?,
+        reply_error: stmt.column_text_opt(6)?,
+        allowed_senders_json: stmt.column_text(7)?,
+        enabled: stmt.column_i64(8) == 1,
+        token: stmt.column_text(9)?,
+        app_key: stmt.column_text_opt(10)?,
+        cursor: stmt.column_text_opt(11)?,
+        mirror: stmt.column_i64(12) == 1,
+        status: ch_normalize_status(stmt.column_text(13)?),
+        last_error: stmt.column_text_opt(14)?,
+        last_message_at: stmt.column_i64_opt(15)?,
+        dropped_count: stmt.column_i64(16),
+        created_at: stmt.column_i64(17),
+        updated_at: stmt.column_i64(18),
+    }
+}
+
+pub fn ch_db_get(db: SqliteDb, channel_id: str) -> Option<ChannelDbRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, platform, name, conversation_id, agent_id, last_reply_at, reply_error,
+                allowed_senders, enabled, token, app_key, cursor, mirror, status,
+                last_error, last_message_at, dropped_count, created_at, updated_at
+         FROM channel WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    match stmt.step()? {
+        .Row => .Some(ch_read_row(stmt)?),
+        .Done => .None,
+    }
+}
+
+pub fn ch_db_list(db: SqliteDb) -> Vec<ChannelDbRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, platform, name, conversation_id, agent_id, last_reply_at, reply_error,
+                allowed_senders, enabled, token, app_key, cursor, mirror, status,
+                last_error, last_message_at, dropped_count, created_at, updated_at
+         FROM channel ORDER BY created_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<ChannelDbRow> = []
+    while stmt.step()? is .Row {
+        out.push(ch_read_row(stmt)?)
+    }
+    out
+}
+
+priv fn ch_db_chats(
+    db: SqliteDb,
+    channel_id: str,
+    agent_id: str,
+) -> Vec<ChannelChatViewRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT cc.sender_id, cc.conversation_id, c.id, c.archived, c.deleted_at, c.steward_id
+         FROM channel_chat cc
+         LEFT JOIN conversation c ON c.id = cc.conversation_id
+         WHERE cc.channel_id = ?1 ORDER BY cc.sender_id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    let out: Vec<ChannelChatViewRow> = []
+    while stmt.step()? is .Row {
+        let sid = stmt.column_text(0)?
+        let cid = stmt.column_text(1)?
+        let found_id = stmt.column_text_opt(2)?
+        let archived = stmt.column_i64(3) == 1
+        let deleted_at = stmt.column_i64_opt(4)?
+        let steward_id = stmt.column_text_opt(5)?
+        let unavail = match (found_id, deleted_at, steward_id) {
+            (.Some(_), .None, .Some(st)) => archived || st != agent_id,
+            _ => true,
+        }
+        out.push(ChannelChatViewRow { sender_id: sid, conversation_id: cid, unavailable: unavail })
+    }
+    out
+}
+
+pub fn ch_get_pairing(db: SqliteDb, channel_id: str) -> Option<ChannelPairingRow> needs { SqliteFfi } fails { ServerError } {
+    ch_ensure_temp_tables(db)?
+    let stmt = db.prepare("SELECT code, expires_at, sender_id FROM _yuki_channel_pairings WHERE channel_id = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    match stmt.step()? {
+        .Row => .Some(ChannelPairingRow {
+            code: stmt.column_text(0)?,
+            expires_at: stmt.column_i64(1),
+            sender_id: stmt.column_text_opt(2)?,
+        }),
+        .Done => .None,
+    }
+}
+
+priv fn ch_delete_pairing(db: SqliteDb, channel_id: str) needs { SqliteFfi } fails { ServerError } {
+    ch_ensure_temp_tables(db)?
+    let stmt = db.prepare("DELETE FROM _yuki_channel_pairings WHERE channel_id = ?1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    let _ = stmt.step()?
+}
+
+pub fn ch_upsert_pairing(
+    db: SqliteDb,
+    channel_id: str,
+    code: str,
+    expires_at: i64,
+    sender_id: Option<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    ch_ensure_temp_tables(db)?
+    let stmt = db.prepare(
+        "INSERT INTO _yuki_channel_pairings (channel_id, code, expires_at, sender_id)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(channel_id) DO UPDATE SET
+           code = excluded.code, expires_at = excluded.expires_at, sender_id = excluded.sender_id;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    stmt.bind_text(2, code)?
+    stmt.bind_i64(3, expires_at)?
+    stmt.bind_opt_text(4, sender_id)?
+    let _ = stmt.step()?
+}
+
+/// Pins a verified bot `account_hash` independently of credential rotation (`store.ts:244`).
+pub fn domain_channels_verify_account_hash(
+    db: SqliteDb,
+    channel_id: str,
+    account: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if account.is_empty() { return false }
+    let hash = host_sha256_str(account)
+    let stmt = db.prepare(
+        "UPDATE OR IGNORE channel SET account_hash = ?1
+         WHERE id = ?2 AND (account_hash IS NULL OR account_hash = ?1);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, hash)?
+    stmt.bind_text(2, channel_id)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")? == 1i64
+}
+
+pub fn ch_set_status_tx(
+    db: SqliteDb,
+    channel_id: str,
+    status: str,
+    last_error: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE channel SET status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, status)?
+    stmt.bind_opt_text(2, last_error)?
+    stmt.bind_i64(3, now_ms)?
+    stmt.bind_text(4, channel_id)?
+    let _ = stmt.step()?
+}
+
+pub fn ch_set_cursor_tx(db: SqliteDb, channel_id: str, cursor: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE channel SET cursor = ?1, updated_at = ?2 WHERE id = ?3;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cursor)?
+    stmt.bind_i64(2, now_ms)?
+    stmt.bind_text(3, channel_id)?
+    let _ = stmt.step()?
+}
+
+pub fn ch_set_reply_error_tx(
+    db: SqliteDb,
+    channel_id: str,
+    error: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE channel SET reply_error = ?1, updated_at = ?2 WHERE id = ?3;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_text(1, error)?
+    stmt.bind_i64(2, now_ms)?
+    stmt.bind_text(3, channel_id)?
+    let _ = stmt.step()?
+}
+
+// ============================================================================
+// Wire View Encoding & Canonical 7 CRUD / Pairing Handlers
+// ============================================================================
+
+priv fn ch_encode_view_into(
+    db: SqliteDb,
+    mut w: std.json.Writer,
+    row: ChannelDbRow,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let senders = ch_parse_senders_json(row.allowed_senders_json)
+    let scrubbed_last_err = ch_scrub_secret(row.last_error, row.token, row.app_key)
+    let scrubbed_reply_err = ch_scrub_secret(row.reply_error, row.token, row.app_key)
+    let effective_status = row.status.clone()
+    let chats_opt: Option<Vec<ChannelChatViewRow>> = .None
+    let pairing_opt: Option<ChannelPairingRow> = .None
+    if row.agent_id is .Some(aid) {
+        chats_opt = .Some(ch_db_chats(db, row.id, aid)?)
+        if ch_get_pairing(db, row.id)? is .Some(p) {
+            if p.expires_at > now_ms { pairing_opt = .Some(p) }
+        }
+        if row.enabled && !ch_has_active_agent(db, aid)? {
+            effective_status = "target_unavailable"
+        }
+    }
+
+    w.begin_object()
+    w.field_str("id", row.id)
+    w.field_str("platform", row.platform)
+    w.field_str("name", row.name)
+    w.field_str("conversationId", row.conversation_id)
+    if row.agent_id is .Some(aid) { w.field_str("agentId", aid) }
+    if chats_opt is .Some(chats) {
+        w.key("chats")
+        w.begin_array()
+        for i in 0..chats.len() {
+            w.begin_object()
+            w.field_str("senderId", chats[i].sender_id)
+            w.field_str("conversationId", chats[i].conversation_id)
+            w.field_bool("unavailable", chats[i].unavailable)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if pairing_opt is .Some(p) {
+        w.key("pairing")
+        w.begin_object()
+        w.field_str("code", p.code)
+        w.field_i64("expiresAt", p.expires_at)
+        if p.sender_id is .Some(sid) && !sid.is_empty() { w.field_str("senderId", sid) }
+        w.end_object()
+    }
+    host_json_write_opt_i64(mut w, "lastReplyAt", row.last_reply_at)
+    host_json_write_opt_str(mut w, "replyError", scrubbed_reply_err)
+    host_json_write_str_array(mut w, "allowedSenders", senders)
+    w.field_bool("mirror", row.mirror)
+    w.field_bool("enabled", row.enabled)
+    w.field_bool("tokenSet", !row.token.is_empty())
+    w.field_str("status", effective_status)
+    host_json_write_opt_i64(mut w, "lastMessageAt", row.last_message_at)
+    host_json_write_opt_str(mut w, "lastError", scrubbed_last_err)
+    w.field_i64("droppedCount", row.dropped_count)
+    w.field_i64("createdAt", row.created_at)
+    w.field_i64("updatedAt", row.updated_at)
+    w.end_object()
+}
+
+priv fn ch_encode_view(db: SqliteDb, row: ChannelDbRow, now_ms: i64) -> str needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(384u64)
+    ch_encode_view_into(db, mut w, row, now_ms)?
+    w.finish()
+}
+
+priv fn ch_encode_list(db: SqliteDb, rows: Vec<ChannelDbRow>, now_ms: i64) -> str needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(64u64 + rows.len() * 320u64)
+    w.begin_array()
+    for i in 0..rows.len() {
+        ch_encode_view_into(db, mut w, rows[i], now_ms)?
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn ch_handle_add(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let platform = acp_json_opt_str(doc, "platform") ?? ""
+    if !ch_is_valid_platform(platform) {
+        return .Err { message: "this chat platform is not one of the ones this host speaks", problem_code: .Some("bad_platform") }
+    }
+    let name = (acp_json_opt_str(doc, "name") ?? "").trim()
+    if name.is_empty() {
+        return .Err { message: "a channel needs a name", problem_code: .Some("bad_name") }
+    }
+    let agent_id_opt = acp_json_opt_str(doc, "agentId")
+    let conv_id_opt = acp_json_opt_str(doc, "conversationId")
+
+    if agent_id_opt is .Some(aid) {
+        let valid_agent: Result<bool, ServerError> = try {
+            let def_opt = ch_default_agent_id(db)?
+            let exists = ch_has_active_agent(db, aid)?
+            let def_matches = match def_opt { .Some(def_id) => def_id == aid, .None => false }
+            .Ok(conv_id_opt.is_none() && exists && def_matches)
+        } catch { err => .Err(err) }
+        match valid_agent {
+            .Ok(true) => (),
+            .Ok(false) => return .Err { message: "Choose the current default agent and try again.", problem_code: .Some("default_agent") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    } else {
+        let cid = conv_id_opt ?? ""
+        match try ch_can_bind_conversation(db, cid) {
+            .Ok(true) => (),
+            .Ok(false) => return .Err { message: "that conversation is not there, or cannot be bound to a channel", problem_code: .Some("no_conversation") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+
+    let token = (acp_json_opt_str(doc, "token") ?? "").trim()
+    if token.is_empty() {
+        return .Err { message: "a channel needs its token", problem_code: .Some("bad_token") }
+    }
+    let app_key_trimmed = (acp_json_opt_str(doc, "appKey") ?? "").trim()
+    let app_key: Option<str> = if app_key_trimmed.is_empty() { .None } else { .Some(app_key_trimmed.clone()) }
+    if ch_needs_app_key(platform) && app_key.is_none() {
+        let msg = if platform == "dingtalk" {
+            "DingTalk needs an app key as well as the app secret"
+        } else {
+            "Slack needs an app-level token as well as the bot token"
+        }
+        return .Err { message: msg, problem_code: .Some("bad_app_key") }
+    }
+
+    let senders = match ch_parse_senders_field(doc, "allowedSenders") {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return .Err { message: "channels.add requires allowedSenders array", problem_code: .Some("bad_args") },
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let mirror = acp_json_opt_bool(doc, "mirror") ?? true
+    let enabled = acp_json_opt_bool(doc, "enabled") ?? false
+    let is_agent_bound = match agent_id_opt { .Some(a) => !a.is_empty(), .None => false }
+    if !is_agent_bound && enabled && senders.is_empty() {
+        return .Err { message: "a channel that is on needs at least one sender it will hear", problem_code: .Some("no_senders") }
+    }
+
+    let id = ch_new_id(now_ms)
+    let conv_id_val = conv_id_opt ?? ""
+    let status = if enabled { "connecting" } else { "disabled" }
+    let senders_json = host_json_encode_str_array(senders)
+
+    let ins_res: Result<str, ServerError> = try {
+        let stmt = db.prepare(
+            "INSERT INTO channel (
+                id, platform, name, conversation_id, agent_id, allowed_senders, enabled, token, app_key,
+                mirror, status, dropped_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?12);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, platform)?
+        stmt.bind_text(3, name)?
+        stmt.bind_text(4, conv_id_val)?
+        match agent_id_opt { .Some(aid) if !aid.is_empty() => stmt.bind_text(5, aid)?, _ => stmt.bind_null(5)? }
+        stmt.bind_text(6, senders_json)?
+        stmt.bind_bool(7, enabled)?
+        stmt.bind_text(8, token)?
+        stmt.bind_opt_text(9, app_key)?
+        stmt.bind_bool(10, mirror)?
+        stmt.bind_text(11, status)?
+        stmt.bind_i64(12, now_ms)?
+        let _ = stmt.step()?
+        let .Some(created) = ch_db_get(db, id)? else {
+            fail ServerError.InvalidArg { detail: "failed to read created channel" }
+        }
+        .Ok(ch_encode_view(db, created, now_ms)?)
+    } catch { err => .Err(err) }
+
+    match ins_res {
+        .Ok(view_json) => {
+            let result_json = "{\"channel\":$view_json}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "channels", name: "channel:added", data_json: result_json.clone(), at_ms: now_ms },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn ch_handle_update_inner(
+    db: SqliteDb,
+    channel_id: str,
+    name_opt: Option<str>,
+    conv_id_opt: Option<str>,
+    agent_id_opt: Option<str>,
+    token_opt: Option<str>,
+    app_key_present: bool,
+    app_key_opt: Option<str>,
+    senders_opt: Option<Vec<str>>,
+    mirror_opt: Option<bool>,
+    enabled_opt: Option<bool>,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let current = match try ch_db_get(db, channel_id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "there is no channel with that id", problem_code: .Some("no_channel") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let cur_is_agent = current.agent_id.is_some()
+    if conv_id_opt is .Some(new_cid) {
+        if cur_is_agent {
+            return .Err { message: "This account uses private chats.", problem_code: .Some("binding") }
+        }
+        match try ch_can_bind_conversation(db, new_cid) {
+            .Ok(true) => (),
+            .Ok(false) => return .Err { message: "that conversation is not there, or cannot be bound to a channel", problem_code: .Some("no_conversation") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+
+    if agent_id_opt is .Some(new_aid) {
+        let valid_repair: Result<bool, ServerError> = try {
+            if !cur_is_agent { .Ok(false) } else {
+                let cur_aid = current.agent_id ?? ""
+                let exists = ch_has_active_agent(db, new_aid)?
+                let allowed = if cur_aid == new_aid { exists } else {
+                    let def_opt = ch_default_agent_id(db)?
+                    exists && (match def_opt { .Some(d) => d == new_aid, .None => false })
+                }
+                .Ok(allowed)
+            }
+        } catch { err => .Err(err) }
+        match valid_repair {
+            .Ok(true) => (),
+            .Ok(false) => return .Err { message: "Choose the current default agent to repair this account.", problem_code: .Some("binding") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+
+    let next_senders = match senders_opt {
+        .Some(s) => s,
+        .None => ch_parse_senders_json(current.allowed_senders_json),
+    }
+    let next_enabled = enabled_opt ?? current.enabled
+    if !cur_is_agent && next_enabled && next_senders.is_empty() {
+        return .Err { message: "a channel that is on needs at least one sender it will hear", problem_code: .Some("no_senders") }
+    }
+
+    let next_token_trimmed = match token_opt { .Some(t) => t.trim(), .None => "" }
+    let token_replaced = !next_token_trimmed.is_empty()
+    let next_token = if token_replaced { next_token_trimmed.clone() } else { current.token.clone() }
+
+    let next_app_key: Option<str> = if app_key_present {
+        let ak = (app_key_opt ?? "").trim()
+        if ak.is_empty() { .None } else { .Some(ak.clone()) }
+    } else { current.app_key.clone() }
+    if ch_needs_app_key(current.platform) && next_app_key.is_none() {
+        let msg = if current.platform == "dingtalk" {
+            "DingTalk needs an app key as well as the app secret"
+        } else {
+            "Slack needs an app-level token as well as the bot token"
+        }
+        return .Err { message: msg, problem_code: .Some("bad_app_key") }
+    }
+
+    let next_name = match name_opt {
+        .Some(n) => { let t = n.trim(); if t.is_empty() { current.name.clone() } else { t.clone() } },
+        .None => current.name.clone(),
+    }
+    let next_conv = conv_id_opt ?? current.conversation_id.clone()
+    let next_mirror = mirror_opt ?? current.mirror
+    let next_status = if next_enabled { "connecting" } else { "disabled" }
+    let next_last_error: Option<str> = if token_replaced { .None } else { current.last_error.clone() }
+    let next_cursor: Option<str> = if token_replaced { .None } else { current.cursor.clone() }
+    let next_senders_json = host_json_encode_str_array(next_senders)
+
+    let tx_res: Result<str, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<str, ServerError> = try {
+            if agent_id_opt is .Some(new_aid) {
+                let cur_aid = current.agent_id ?? ""
+                let existing_chats = ch_db_chats(db, current.id, cur_aid)?
+                let upd_agent = db.prepare("UPDATE channel SET agent_id = ?1 WHERE id = ?2;")?
+                defer upd_agent.finalize_quiet()
+                upd_agent.bind_text(1, new_aid)?
+                upd_agent.bind_text(2, current.id)?
+                let _ = upd_agent.step()?
+                for i in 0..existing_chats.len() {
+                    if existing_chats[i].unavailable || new_aid != cur_aid {
+                        let del_c = db.prepare("DELETE FROM channel_chat WHERE channel_id = ?1 AND conversation_id = ?2;")?
+                        defer del_c.finalize_quiet()
+                        del_c.bind_text(1, current.id)?
+                        del_c.bind_text(2, existing_chats[i].conversation_id)?
+                        let _ = del_c.step()?
+                    }
+                }
+            }
+            ch_delete_pairing(db, current.id)?
+            let upd = db.prepare(
+                "UPDATE channel SET
+                    name = ?1, conversation_id = ?2, allowed_senders = ?3, enabled = ?4,
+                    token = ?5, app_key = ?6, mirror = ?7, status = ?8,
+                    last_error = ?9, cursor = ?10, updated_at = ?11
+                 WHERE id = ?12;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, next_name)?
+            upd.bind_text(2, next_conv)?
+            upd.bind_text(3, next_senders_json)?
+            upd.bind_bool(4, next_enabled)?
+            upd.bind_text(5, next_token)?
+            upd.bind_opt_text(6, next_app_key)?
+            upd.bind_bool(7, next_mirror)?
+            upd.bind_text(8, next_status)?
+            upd.bind_opt_text(9, next_last_error)?
+            upd.bind_opt_text(10, next_cursor)?
+            upd.bind_i64(11, now_ms)?
+            upd.bind_text(12, current.id)?
+            let _ = upd.step()?
+            // M-100: NEVER call `domain_channels_reconcile_outbound_tx` here!
+            // `channel_outbound_dedup` and `last_reply_at` are recorded ONLY after verified send.
+            let .Some(updated) = ch_db_get(db, current.id)? else {
+                fail ServerError.InvalidArg { detail: "channel vanished during update" }
+            }
+            .Ok(ch_encode_view(db, updated, now_ms)?)
+        } catch { err => .Err(err) }
+        match move inner {
+            .Ok(v) => { db.exec("COMMIT;")?; .Ok(v) },
+            .Err(err) => { db.exec("ROLLBACK;") ?? (); fail err.clone() },
+        }
+    } catch { err => .Err(err) }
+
+    match tx_res {
+        .Ok(view_json) => {
+            let result_json = "{\"channel\":$view_json}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "channels", name: "channel:updated", data_json: result_json.clone(), at_ms: now_ms },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn ch_handle_update(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> HostApiCallResult needs { SqliteFfi } {
+    let channel_id = acp_json_opt_str(doc, "channelId") ?? ""
+    if channel_id.is_empty() {
+        return .Err { message: "channels.update requires channelId", problem_code: .Some("bad_args") }
+    }
+    let senders_opt = match ch_parse_senders_field(doc, "allowedSenders") {
+        .Ok(s) => s,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let app_key_present = acp_json_opt_field(doc, "appKey").is_some()
+    ch_handle_update_inner(
+        db, channel_id,
+        acp_json_opt_str(doc, "name"), acp_json_opt_str(doc, "conversationId"),
+        acp_json_opt_str(doc, "agentId"), acp_json_opt_str(doc, "token"),
+        app_key_present, acp_json_opt_str(doc, "appKey"),
+        senders_opt, acp_json_opt_bool(doc, "mirror"), acp_json_opt_bool(doc, "enabled"), now_ms,
+    )
+}
+
+priv fn ch_handle_set_enabled(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> HostApiCallResult needs { SqliteFfi } {
+    let channel_id = acp_json_opt_str(doc, "channelId") ?? ""
+    if channel_id.is_empty() {
+        return .Err { message: "channels.setEnabled requires channelId", problem_code: .Some("bad_args") }
+    }
+    let .Some(enabled) = acp_json_opt_bool(doc, "enabled") else {
+        return .Err { message: "channels.setEnabled needs enabled", problem_code: .Some("bad_args") }
+    }
+    ch_handle_update_inner(db, channel_id, .None, .None, .None, .None, false, .None, .None, .None, .Some(enabled), now_ms)
+}
+
+priv fn ch_handle_remove(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> HostApiCallResult needs { SqliteFfi } {
+    let channel_id = acp_json_opt_str(doc, "channelId") ?? ""
+    if channel_id.is_empty() {
+        return .Err { message: "channels.remove requires channelId", problem_code: .Some("bad_args") }
+    }
+    let tx_res: Result<bool, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<bool, ServerError> = try {
+            if ch_db_get(db, channel_id)?.is_none() { .Ok(false) } else {
+                ch_delete_pairing(db, channel_id)?
+                host_sql_exec_1_text(db, "DELETE FROM channel_outbound_dedup WHERE channel_id = ?1;", channel_id)?
+                host_sql_exec_1_text(db, "DELETE FROM channel WHERE id = ?1;", channel_id)?
+                .Ok(true)
+            }
+        } catch { err => .Err(err) }
+        match move inner {
+            .Ok(true) => { db.exec("COMMIT;")?; .Ok(true) },
+            .Ok(false) => { db.exec("ROLLBACK;") ?? (); .Ok(false) },
+            .Err(err) => { db.exec("ROLLBACK;") ?? (); fail err.clone() },
+        }
+    } catch { err => .Err(err) }
+
+    match tx_res {
+        .Ok(true) => {
+            let result_json = "{\"channelId\":${std.json.encode<str>(channel_id)}}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "channels", name: "channel:removed", data_json: result_json.clone(), at_ms: now_ms },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Ok(false) => .Err { message: "there is no channel with that id", problem_code: .Some("no_channel") },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn ch_handle_pair(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let channel_id = acp_json_opt_str(doc, "channelId") ?? ""
+    if channel_id.is_empty() {
+        return .Err { message: "channels.pair requires channelId", problem_code: .Some("bad_args") }
+    }
+    let channel = match try ch_db_get(db, channel_id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "there is no channel with that id", problem_code: .Some("no_channel") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let can_pair: Result<bool, ServerError> = try {
+        match channel.agent_id {
+            .Some(aid) if channel.status == "connected" => .Ok(ch_has_active_agent(db, aid)?),
+            _ => .Ok(false),
+        }
+    } catch { err => .Err(err) }
+    match can_pair {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "Connect the account to an available agent first.", problem_code: .Some("unavailable") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let code = ch_new_pairing_code()
+    let expires_at = now_ms + CH_PAIRING_TTL_MS
+    let pair_res: Result<str, ServerError> = try {
+        ch_upsert_pairing(db, channel.id, code, expires_at, .None)?
+        let .Some(fresh) = ch_db_get(db, channel.id)? else {
+            fail ServerError.InvalidArg { detail: "channel vanished during pair" }
+        }
+        .Ok(ch_encode_view(db, fresh, now_ms)?)
+    } catch { err => .Err(err) }
+
+    match pair_res {
+        .Ok(view_json) => {
+            let result_json = "{\"channel\":$view_json}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "channels", name: "channel:pairing", data_json: result_json.clone(), at_ms: now_ms },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn ch_handle_resolve_pair(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    allow: bool,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let channel_id = acp_json_opt_str(doc, "channelId") ?? ""
+    let code = acp_json_opt_str(doc, "code") ?? ""
+    let sender_id = (acp_json_opt_str(doc, "senderId") ?? "").trim()
+    if channel_id.is_empty() || code.is_empty() {
+        return .Err { message: "channelId and code are required", problem_code: .Some("bad_args") }
+    }
+
+    let tx_res: Result<Result<str, (str, str)>, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<Result<str, (str, str)>, ServerError> = try {
+            match ch_db_get(db, channel_id)? {
+                .None => .Ok(.Err(("there is no channel with that id", "no_channel"))),
+                .Some(channel) => {
+                    match ch_get_pairing(db, channel_id)? {
+                        .None => .Ok(.Err(("Start pairing again and send the new code.", "expired"))),
+                        .Some(pair) => {
+                            let agent_ok = match channel.agent_id {
+                                .Some(aid) => ch_has_active_agent(db, aid)?,
+                                .None => false,
+                            }
+                            let sender_matches = match pair.sender_id {
+                                .Some(ps) => !sender_id.is_empty() && ps == sender_id,
+                                .None => false,
+                            }
+                            if pair.code != code
+                                || !sender_matches
+                                || pair.expires_at <= now_ms
+                                || channel.status != "connected"
+                                || !agent_ok
+                            {
+                                .Ok(.Err(("Start pairing again and send the new code.", "expired")))
+                            } else {
+                                if allow {
+                                    let senders = ch_parse_senders_json(channel.allowed_senders_json)
+                                    if !host_vec_contains_str(senders, sender_id) { senders.push(sender_id.clone()) }
+                                    let next_json = host_json_encode_str_array(senders)
+                                    let upd = db.prepare("UPDATE channel SET allowed_senders = ?1, updated_at = ?2 WHERE id = ?3;")?
+                                    defer upd.finalize_quiet()
+                                    upd.bind_text(1, next_json)?
+                                    upd.bind_i64(2, now_ms)?
+                                    upd.bind_text(3, channel_id)?
+                                    let _ = upd.step()?
+                                }
+                                ch_delete_pairing(db, channel_id)?
+                                let .Some(fresh) = ch_db_get(db, channel_id)? else {
+                                    fail ServerError.InvalidArg { detail: "channel vanished during resolvePair" }
+                                }
+                                .Ok(.Ok(ch_encode_view(db, fresh, now_ms)?))
+                            }
+                        },
+                    }
+                },
+            }
+        } catch { err => .Err(err) }
+        match move inner {
+            .Ok(.Ok(view_json)) => { db.exec("COMMIT;")?; .Ok(.Ok(view_json)) },
+            .Ok(.Err(refusal)) => { db.exec("ROLLBACK;") ?? (); .Ok(.Err(refusal)) },
+            .Err(err) => { db.exec("ROLLBACK;") ?? (); fail err.clone() },
+        }
+    } catch { err => .Err(err) }
+
+    match tx_res {
+        .Ok(.Ok(view_json)) => {
+            let result_json = "{\"channel\":$view_json}"
+            let ev_name = if allow { "channel:pairConfirmed" } else { "channel:pairRejected" }
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "channels", name: ev_name, data_json: result_json.clone(), at_ms: now_ms },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Ok(.Err((msg, code_str))) => .Err { message: msg, problem_code: .Some(code_str) },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+// ============================================================================
+// Standard Module Exports (`D24 Channels`)
+// ============================================================================
+
+/// Returns the exact 7 canonical P1 Wire operations for `channels.*`.
+pub fn domain_channels_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(7u64)
+    ops.push(HostWireOpDesc { name: "channels.add", target: "channels", action: "add", description: "Add a chat-platform channel account bound to a conversation or default agent" })
+    ops.push(HostWireOpDesc { name: "channels.update", target: "channels", action: "update", description: "Update channel credentials, bindings, senders, mirror, or enabled flag" })
+    ops.push(HostWireOpDesc { name: "channels.remove", target: "channels", action: "remove", description: "Delete a channel account and cascade its chat/rejection records" })
+    ops.push(HostWireOpDesc { name: "channels.setEnabled", target: "channels", action: "setEnabled", description: "Toggle whether a channel account is enabled" })
+    ops.push(HostWireOpDesc { name: "channels.pair", target: "channels", action: "pair", description: "Generate a time-limited one-time pairing code for a connected agent channel" })
+    ops.push(HostWireOpDesc { name: "channels.confirmPair", target: "channels", action: "confirmPair", description: "Atomically confirm a pairing code and add the sender to allowedSenders" })
+    ops.push(HostWireOpDesc { name: "channels.rejectPair", target: "channels", action: "rejectPair", description: "Atomically reject and consume a pending pairing request" })
+    ops
+}
+
+priv fn ch_maybe_sync_runtime(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+    mut events: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let loopback_opt = std.sys.Env.var("YUKI_CHANNELS_SYNC_BASE_URL")
+    let sync_flag = std.sys.Env.var("YUKI_CHANNELS_SYNC_ON_OP")
+    let ep_opt: Option<ChannelEndpoints> = match loopback_opt {
+        .Some(base) if !base.is_empty() => .Some(ChannelEndpoints.for_loopback(base)),
+        _ => match sync_flag {
+            .Some(v) if v == "1" => .Some(ChannelEndpoints.production()),
+            _ => .None,
+        },
+    }
+    let .Some(ep) = move ep_opt else { return }
+    let rt_state = ChannelRuntimeState.new(move ep)
+    let dirty: Vec<str> = []
+    let reply_ids: Vec<str> = []
+    domain_channels_poll(db, mut rt_state, rt.subs.data_dir, now_ms, mut events, mut dirty, mut reply_ids)
+    for i in 0..reply_ids.len() {
+        rt.pending_replies.push(reply_ids[i].clone())
+    }
+    domain_channels_stop_all(move rt_state)
+}
+
+/// Dispatches canonical `D24 Channels` Wire calls (`channels.{add, update, remove, setEnabled, pair, confirmPair, rejectPair}`).
+pub fn domain_channels_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if target != "channels" { return .None }
+    let known = action == "add"
+        || action == "update"
+        || action == "remove"
+        || action == "setEnabled"
+        || action == "pair"
+        || action == "confirmPair"
+        || action == "rejectPair"
+    if !known { return .None }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "caller is not permitted to invoke channels.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("bad_args") }),
+    }
+    let res = if action == "add" {
+        ch_handle_add(db, doc, now_ms)
+    } else if action == "update" {
+        ch_handle_update(db, doc, now_ms)
+    } else if action == "remove" {
+        ch_handle_remove(db, doc, now_ms)
+    } else if action == "setEnabled" {
+        ch_handle_set_enabled(db, doc, now_ms)
+    } else if action == "pair" {
+        ch_handle_pair(db, doc, now_ms)
+    } else if action == "confirmPair" {
+        ch_handle_resolve_pair(db, doc, true, now_ms)
+    } else {
+        ch_handle_resolve_pair(db, doc, false, now_ms)
+    }
+    match move res {
+        .Ok { result_json, events } => {
+            ch_maybe_sync_runtime(db, mut rt, now_ms, mut events)
+            .Some(.Ok { result_json, events: move events })
+        },
+        .Err { message, problem_code } => .Some(.Err { message, problem_code }),
+    }
+}
+
+/// Projects state target `channels` -> `{ list }`.
+pub fn domain_channels_project_state(
+    db: SqliteDb,
+    _rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "channels" { return .None }
+    let list_res: Result<str, ServerError> = try {
+        let rows = ch_db_list(db)?
+        .Ok(ch_encode_list(db, rows, now_ms)?)
+    } catch { err => .Err(err) }
+    let .Ok(list_json) = list_res else { return .None }
+    let pairs: Vec<(str, str)> = [("list", list_json)]
+    .Some(WireTargetSnapshot.from_pairs(pairs))
+}

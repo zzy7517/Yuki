@@ -7,8 +7,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import * as oar from "@botiverse/oar";
-import * as kernel from "@botiverse/oar/kernel";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeServices } from "../src/daemon/services";
 import type { LoginShellCapture } from "../src/login-env";
@@ -79,8 +77,6 @@ describe("makeServices login.overlay propagation", () => {
       login,
       registry: { get: () => undefined, list: () => [] },
       warn: () => undefined,
-      oar,
-      kernel,
     });
 
     // Global process.env must remain completely untouched.

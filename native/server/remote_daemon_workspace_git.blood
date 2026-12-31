@@ -1,0 +1,1758 @@
+namespace yuki_server
+
+// ============================================================================
+// M-031 Part B: Remote Daemon Workspace Git, Diff, PR & Confined File Ops
+// (`native/server/remote_daemon_workspace_git.blood`)
+//
+// Implements:
+// - `workspace.status`, `workspace.diff`, `workspace.diffBatch`
+// - `workspace.pullRequest`, `workspace.pullRequestDiff`, `workspace.pullRequestDetails`
+// - `places.serve` `op == "workspace"` (root check, file read, search, atomic save)
+// ============================================================================
+
+priv const RWS_GIT_TIMEOUT_MS: u64 = 20_000
+priv const RWS_BATCH_ITEMS_MAX: u64 = 32
+priv const RWS_BATCH_BYTES_MAX: u64 = 2_097_152
+priv const RWS_PR_DIFF_MAX_BYTES: u64 = 2_097_152
+priv const RWS_PR_TIMEOUT_MS: u64 = 5_000
+priv const RWS_PR_DIFF_TIMEOUT_MS: u64 = 25_000
+
+priv struct RwsCompareOpts {
+    root: str
+    scope: str
+    remote_name: Option<str>
+    base: Option<str>
+    default_branch: Option<str>
+    explicit_base: bool
+    task_branch_prefix: str
+    saved_comparison: Option<str>
+}
+
+priv fn rws_parse_compare_opts(params: std.json.Cursor) -> Result<RwsCompareOpts, str> {
+    let .Some(root) = acp_json_opt_str(params, "root") else { return .Err("root must be a string") }
+    let .Some(scope) = acp_json_opt_str(params, "scope") else { return .Err("scope must be a string") }
+    .Ok(RwsCompareOpts {
+        root,
+        scope,
+        remote_name: acp_json_opt_str(params, "remoteName"),
+        base: acp_json_opt_str(params, "base"),
+        default_branch: acp_json_opt_str(params, "defaultBranch"),
+        explicit_base: acp_json_bool_or(params, "explicitBase", false),
+        task_branch_prefix: acp_json_opt_str(params, "taskBranchPrefix") ?? "",
+        saved_comparison: acp_json_opt_str(params, "savedComparison"),
+    })
+}
+
+priv fn rws_check_root(root: str) -> (bool, bool) needs { std.sys.Fs } {
+    if !root.starts_with("/") || host_str_has_nul(root) { return (false, false) }
+    let st = match try std.sys.Fs.lstat(root) {
+        .Ok(s) => s,
+        .Err(_) => return (false, false),
+    }
+    if st.kind != .Dir { return (false, false) }
+    // Verify readable via list
+    if (try std.sys.Fs.list(root)) is .Err(_) { return (false, false) }
+    let git_meta = match try std.sys.Fs.lstat(std.path.join(root, ".git")) {
+        .Ok(gst) => gst.kind == .Dir || gst.kind == .File,
+        .Err(_) => false,
+    }
+    (true, git_meta)
+}
+
+priv fn rws_valid_workspace_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 { return false }
+    if path.byte(0) == '/' || host_str_has_nul(path) || host_str_contains_byte(path, ':') || host_str_contains_byte(path, '\\') {
+        return false
+    }
+    let pos: u64 = 0
+    let n = path.len()
+    while pos <= n {
+        let end = pos
+        while end < n && path.byte(end) != '/' { end += 1 }
+        let seg = host_str_slice(path, pos, end)
+        if seg.is_empty() || seg == "." || seg == ".." || host_eq_ci(seg, ".git") {
+            return false
+        }
+        if end == n { break }
+        pos = end + 1
+    }
+    true
+}
+
+priv fn rws_where_of(opts: RwsCompareOpts, is_git: bool) -> DomainWorkspaceWhere {
+    DomainWorkspaceWhere {
+        owner_kind: "remote",
+        owner_id: opts.scope.clone(),
+        project_id: "",
+        directory_id: "",
+        machine_id: "remote",
+        local: true,
+        path: opts.root.clone(),
+        scope: opts.scope.clone(),
+        compare_key: "",
+        base: opts.base.clone(),
+        default_branch: opts.default_branch.clone(),
+        explicit_base: opts.explicit_base,
+        remote_name: opts.remote_name.clone(),
+        task_branch_prefix: opts.task_branch_prefix.clone(),
+        read_only: false,
+        is_git,
+    }
+}
+
+priv fn rws_encode_error(code: str, detail: Option<str>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("error", code)
+    if detail is .Some(d) && !d.is_empty() {
+        let capped = if d.len() > 300 { host_str_slice(d, 0u64, 300u64) } else { d }
+        w.field_str("detail", capped)
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// `places.serve` -> `op: "workspace"` (root, file, search, atomic save)
+// ============================================================================
+
+pub fn remote_ws_serve_workspace_op(
+    op_cur: std.json.Cursor,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    let root = acp_json_opt_str(op_cur, "root") ?? ""
+    let scope = acp_json_opt_str(op_cur, "scope") ?? ""
+    let (ok_root, is_git) = rws_check_root(root)
+    if !ok_root {
+        return "{\"error\":\"no_workspace\"}"
+    }
+    let where = DomainWorkspaceWhere {
+        owner_kind: "remote",
+        owner_id: scope.clone(),
+        project_id: "",
+        directory_id: "",
+        machine_id: "remote",
+        local: true,
+        path: root.clone(),
+        scope: scope.clone(),
+        compare_key: "",
+        base: .None,
+        default_branch: .None,
+        explicit_base: false,
+        remote_name: .None,
+        task_branch_prefix: "",
+        read_only: false,
+        is_git,
+    }
+
+    // 1. Search mode
+    if acp_json_opt_field(op_cur, "search") is .Some(sc) {
+        if acp_json_opt_field(op_cur, "save").is_some()
+            || acp_json_bool_or(op_cur, "image", false)
+            || acp_json_opt_field(op_cur, "path").is_some()
+        {
+            return "{\"error\":\"bad_path\"}"
+        }
+        let query = (acp_json_opt_str(sc, "query") ?? "").trim()
+        let mode = acp_json_opt_str(sc, "mode") ?? "text"
+        if query.is_empty() || query.len() > 200 || (mode != "text" && mode != "definition" && mode != "reference") {
+            return "{\"error\":\"bad_path\"}"
+        }
+        let (files, tree_trunc) = dws_walk_tree(root, DWS_TREE_FILES_MAX)
+        let truncated = tree_trunc
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.key("search")
+        w.begin_object()
+        w.key("matches")
+        w.begin_array()
+        let match_count: u64 = 0
+        for fi in 0..files.len() {
+            if match_count >= DWS_SEARCH_MATCH_LIMIT {
+                truncated = true
+                break
+            }
+            let rel = files[fi]
+            if !rws_valid_workspace_path(rel) { continue }
+            match dws_snapshot_file(where, rel, false, false) {
+                .Ok(snap) => {
+                    if snap.kind == "text" && snap.truncated { truncated = true }
+                    if snap.kind != "text" { continue }
+                    for li in 0..snap.lines.len() {
+                        if match_count >= DWS_SEARCH_MATCH_LIMIT {
+                            truncated = true
+                            break
+                        }
+                        let line = snap.lines[li]
+                        if dws_match_line(line, query, mode) is .Some(col_b) {
+                            let col = dws_utf16_len(line, col_b)
+                            let end_col = dws_utf16_len(line, col_b + query.len())
+                            w.begin_object()
+                            w.field_str("path", rel)
+                            w.field_u64("line", li + 1)
+                            w.field_u64("column", col + 1)
+                            w.field_u64("endColumn", end_col + 1)
+                            w.field_str("text", line)
+                            w.end_object()
+                            match_count += 1
+                        }
+                    }
+                },
+                .Err(_) => truncated = true,
+            }
+        }
+        w.end_array()
+        w.field_bool("truncated", truncated)
+        w.end_object()
+        w.end_object()
+        return w.finish()
+    }
+
+    // 2. Root check mode
+    let .Some(rel_path) = acp_json_opt_str(op_cur, "path") else {
+        let w = std.json.Writer.with_capacity(64)
+        w.begin_object()
+        w.field_bool("root", true)
+        w.field_bool("git", is_git)
+        w.end_object()
+        return w.finish()
+    }
+    if !rws_valid_workspace_path(rel_path) {
+        return "{\"error\":\"bad_path\"}"
+    }
+
+    // 3. Read file mode
+    let .Some(save_cur) = acp_json_opt_field(op_cur, "save") else {
+        let want_image = acp_json_bool_or(op_cur, "image", false)
+        return match dws_snapshot_file(where, rel_path, true, want_image) {
+            .Ok(snap) => "{\"file\":${dws_encode_file_view(snap)}}",
+            .Err((code, _)) => rws_encode_error(code, .None),
+        }
+    }
+
+    // 4. Atomic save mode with optimistic concurrency version token
+    let .Some(save_ver) = acp_json_opt_str(save_cur, "version") else { return "{\"error\":\"read_only\"}" }
+    let .Some(save_text) = acp_json_opt_str(save_cur, "text") else { return "{\"error\":\"read_only\"}" }
+    let base = match dws_snapshot_file(where, rel_path, true, false) {
+        .Ok(s) => s,
+        .Err((code, _)) => return rws_encode_error(code, .None),
+    }
+    let .Some(cur_ver) = base.edit_version else { return "{\"error\":\"read_only\"}" }
+    if cur_ver != save_ver {
+        return "{\"error\":\"file_changed\"}"
+    }
+    if host_str_has_nul(save_text) || host_str_contains_byte(save_text, '\r') {
+        return "{\"error\":\"read_only\"}"
+    }
+    let out_bytes = std.bytes.Bytes.with_capacity(save_text.len() + 16)
+    if base.has_bom {
+        out_bytes.push_byte(0xEFu8)
+        out_bytes.push_byte(0xBBu8)
+        out_bytes.push_byte(0xBFu8)
+    }
+    if base.crlf {
+        for i in 0..save_text.len() {
+            let b = save_text.byte(i)
+            if b == '\n' { out_bytes.push_byte('\r') }
+            out_bytes.push_byte(b)
+        }
+    } else {
+        out_bytes.push_str(save_text)
+    }
+    if out_bytes.len() > DWS_FILE_BYTES_MAX {
+        return "{\"error\":\"too_large\"}"
+    }
+    let full = std.path.join(root, rel_path)
+    let nonce = match try host_random_id("", 8u64) { .Ok(n) => n, .Err(_) => "tmp" }
+    let temp = std.path.join(dws_dirname(full), ".yuki-$nonce")
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, 384u32) {
+        .Ok(f) => move f,
+        .Err(_) => return "{\"error\":\"file_io\"}",
+    }
+    let wr_ok = try {
+        std.sys.Fs.write_all(fd, out_bytes.view_of())?
+        std.sys.Fs.sync(fd, .Ordered) ?? ()
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wr_ok {
+        std.sys.Fs.remove(temp) ?? ()
+        return "{\"error\":\"file_io\"}"
+    }
+    // Re-check optimistic edit version right before atomic rename.
+    let recheck = match dws_snapshot_file(where, rel_path, true, false) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Fs.remove(temp) ?? ()
+            return "{\"error\":\"file_changed\"}"
+        },
+    }
+    if recheck.edit_version != .Some(save_ver) {
+        std.sys.Fs.remove(temp) ?? ()
+        return "{\"error\":\"file_changed\"}"
+    }
+    if (try std.sys.Fs.rename(temp, full)) is .Err(_) {
+        std.sys.Fs.remove(temp) ?? ()
+        return "{\"error\":\"file_io\"}"
+    }
+    match dws_snapshot_file(where, rel_path, true, false) {
+        .Ok(after) => "{\"file\":${dws_encode_file_view(after)}}",
+        .Err(_) => "{\"error\":\"file_changed\"}",
+    }
+}
+
+// ============================================================================
+// `workspace.status`, `workspace.diff`, `workspace.diffBatch`
+// ============================================================================
+
+priv fn rws_handle_status(
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opts = match rws_parse_compare_opts(params) {
+        .Ok(o) => o,
+        .Err(m) => return .Err((BROKER_ERR_BAD_REQUEST, m)),
+    }
+    let refresh_remote = acp_json_bool_or(params, "refreshRemote", false)
+    let (ok_root, is_git) = rws_check_root(opts.root)
+    if !ok_root {
+        return .Ok("{\"error\":\"no_workspace\"}")
+    }
+    if !is_git {
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_bool("isGit", false)
+        w.field_null("branch")
+        w.field_str("path", opts.root)
+        w.key("changes")
+        w.begin_array()
+        w.end_array()
+        w.field_i64("plus", 0)
+        w.field_i64("minus", 0)
+        w.field_bool("truncated", false)
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    let where = rws_where_of(opts, true)
+
+    let status_res = match try ws_git_run(
+        where.path,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all", "--", "."],
+        RWS_GIT_TIMEOUT_MS,
+    ) {
+        .Ok(r) if r.ok => r,
+        .Ok(r) => return .Ok(rws_encode_error("git_failed", .Some(r.stderr_retained))),
+        .Err(err) => return .Ok(rws_encode_error("git_failed", .Some(err.format()))),
+    }
+    let parsed = dws_parse_porcelain_z(status_res.stdout.view_of())
+    let head_sha: Option<str> = match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD"], RWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let h = r.stdout.into_str_lossy().trim()
+            if h.is_empty() { .None } else { .Some(h) }
+        },
+        _ => .None,
+    }
+    let counted: Map<str, (i64, i64)> = if head_sha.is_some() {
+        match try ws_git_run(
+            where.path,
+            [
+                "--literal-pathspecs",
+                "-c", "core.quotePath=false",
+                "diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+                "HEAD",
+            ],
+            RWS_GIT_TIMEOUT_MS,
+        ) {
+            .Ok(r) if r.ok => dws_parse_numstat_z(r.stdout.view_of()),
+            _ => Map.new(),
+        }
+    } else {
+        Map.new()
+    }
+
+    let changes: Vec<DwsChangeItem> = []
+    let truncated = parsed.entries.len() > DWS_CHANGES_MAX
+    let total_plus: i64 = 0
+    let total_minus: i64 = 0
+    let complete = !truncated
+    let limit = if truncated { DWS_CHANGES_MAX } else { parsed.entries.len() }
+    for i in 0..limit {
+        let item = parsed.entries[i]
+        let (p, m) = match counted.lookup(item.path) {
+            .Some(pair) => pair,
+            .None => if item.change == "untracked" || (head_sha.is_none() && item.change == "added") {
+                match dws_count_file_lines_local(where.path, item.path) {
+                    .Some(pair) => pair,
+                    .None => { complete = false; (0i64, 0i64) },
+                }
+            } else {
+                (0i64, 0i64)
+            },
+        }
+        if p > 0 { total_plus += p }
+        if m > 0 { total_minus += m }
+        changes.push(DwsChangeItem {
+            path: item.path.clone(),
+            from: item.from.clone(),
+            change: item.change.clone(),
+            staged: item.staged,
+            unstaged: item.unstaged,
+            plus: p,
+            minus: m,
+        })
+    }
+
+    let (cmp_branches, cmp_target, cmp_oid, cmp_freshness, cmp_pre_state, cmp_cause, cmp_range_opt) =
+        dws_resolve_comparison_range(where, opts.saved_comparison, refresh_remote)
+    let cmp_state = cmp_pre_state
+    let cmp_ahead: Option<i64> = .None
+    let cmp_behind: Option<i64> = .None
+    let committed_json: Option<str> = .None
+    let summary_scope = "working"
+    let summary_files: u64 = parsed.entries.len()
+    let summary_plus = total_plus
+    let summary_minus = total_minus
+    let summary_complete = complete
+
+    if cmp_range_opt is .Some(range) {
+        summary_scope = "branch"
+        let raw_changes: Vec<DwsChangeItem> = if range.base != range.head {
+            let raw_res = try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--raw", "-z", range.base.clone(), range.head.clone(), "--"],
+                RWS_GIT_TIMEOUT_MS,
+            )
+            let num_res = try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--numstat", "-z", range.base.clone(), range.head.clone(), "--"],
+                RWS_GIT_TIMEOUT_MS,
+            )
+            let rlist = match raw_res { .Ok(r) if r.ok => dws_parse_raw_z(r.stdout.view_of()), _ => [] }
+            let nmap = match num_res { .Ok(r) if r.ok => dws_parse_numstat_z(r.stdout.view_of()), _ => Map.new() }
+            let merged: Vec<DwsChangeItem> = Vec.with_capacity(rlist.len())
+            for ri in 0..rlist.len() {
+                let it = rlist[ri]
+                let (p, m) = nmap.lookup(it.path) ?? (0i64, 0i64)
+                merged.push(DwsChangeItem {
+                    path: it.path.clone(),
+                    from: it.from.clone(),
+                    change: it.change.clone(),
+                    staged: false,
+                    unstaged: false,
+                    plus: p,
+                    minus: m,
+                })
+            }
+            merged
+        } else {
+            []
+        }
+
+        let has_tracked_working = false
+        let untracked_count: u64 = 0
+        for wi in 0..parsed.entries.len() {
+            if parsed.entries[wi].change == "untracked" { untracked_count += 1 } else { has_tracked_working = true }
+        }
+        let net_paths: Map<str, bool> = Map.new()
+        let net_plus: i64 = 0
+        let net_minus: i64 = 0
+        let net_ok = true
+        if !has_tracked_working {
+            for ri in 0..raw_changes.len() {
+                let it = raw_changes[ri]
+                net_paths.insert(it.path.clone(), true)
+                if it.plus > 0 { net_plus += it.plus }
+                if it.minus > 0 { net_minus += it.minus }
+            }
+        } else {
+            match try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--numstat", "-z", range.base.clone(), "--"],
+                RWS_GIT_TIMEOUT_MS,
+            ) {
+                .Ok(nr) if nr.ok => {
+                    let net_map = dws_parse_numstat_z(nr.stdout.view_of())
+                    let nkeys = net_map.keys()
+                    for ni in 0..nkeys.len() {
+                        let k = nkeys[ni]
+                        net_paths.insert(k.clone(), true)
+                        if net_map.lookup(k) is .Some((p, m)) {
+                            if p > 0 { net_plus += p }
+                            if m > 0 { net_minus += m }
+                        }
+                    }
+                },
+                _ => net_ok = false,
+            }
+        }
+        if net_ok {
+            for wi in 0..changes.len() {
+                let ch = changes[wi]
+                if ch.change == "untracked" {
+                    net_paths.insert(ch.path.clone(), true)
+                    if ch.plus > 0 { net_plus += ch.plus }
+                    if ch.minus > 0 { net_minus += ch.minus }
+                }
+            }
+            summary_files = net_paths.keys().len()
+            summary_plus = net_plus
+            summary_minus = net_minus
+            summary_complete = complete && (untracked_count == 0 || !truncated)
+        } else {
+            summary_complete = false
+        }
+
+        if range.oid == range.head {
+            cmp_ahead = .Some(0)
+            cmp_behind = .Some(0)
+        } else if (try ws_git_run(
+            where.path,
+            ["--no-replace-objects", "rev-list", "--left-right", "--count", "${range.oid}...${range.head}"],
+            RWS_GIT_TIMEOUT_MS,
+        )) is .Ok(cnt_res) && cnt_res.ok {
+            let txt = cnt_res.stdout.into_str_lossy().trim()
+            if host_str_find_byte(txt, '\t', 0) is .Some(tab) {
+                cmp_behind = dws_parse_i64(host_str_slice(txt, 0, tab))
+                cmp_ahead = dws_parse_i64(host_str_slice(txt, tab + 1, txt.len()))
+            }
+        }
+
+        let freshness_enum: WsFreshness = if cmp_freshness == "fetched" {
+            .Fetched
+        } else if cmp_freshness == "failed" {
+            .Failed
+        } else {
+            .Cached
+        }
+        let pre = ws_classify_compare_state(WsCompareStateInput {
+            freshness: freshness_enum,
+            branch: parsed.branch.clone(),
+            target: range.target.clone(),
+            base: range.base.clone(),
+            head: range.head.clone(),
+            oid: range.oid.clone(),
+            has_committed_changes: !raw_changes.is_empty(),
+            trees_equal: false,
+        })
+        let final_st = if pre.needs_tree && !raw_changes.is_empty() {
+            let trees_equal = match try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "rev-parse", "${range.head}^{tree}", "${range.oid}^{tree}"],
+                RWS_GIT_TIMEOUT_MS,
+            ) {
+                .Ok(tr) if tr.ok => {
+                    let tl = tr.stdout.into_str_lossy().trim().lines()
+                    tl.len() == 2 && tl[0].trim() == tl[1].trim()
+                },
+                _ => false,
+            }
+            ws_classify_compare_state(WsCompareStateInput {
+                freshness: freshness_enum,
+                branch: parsed.branch.clone(),
+                target: range.target.clone(),
+                base: range.base.clone(),
+                head: range.head.clone(),
+                oid: range.oid.clone(),
+                has_committed_changes: true,
+                trees_equal,
+            }).state
+        } else {
+            pre.state
+        }
+        cmp_state = dws_compare_state_str(final_st)
+
+        let c_trunc = raw_changes.len() > DWS_CHANGES_MAX
+        let c_lim = if c_trunc { DWS_CHANGES_MAX } else { raw_changes.len() }
+        let cb = std.bytes.Bytes.with_capacity(256)
+        cb.push_str("{\"snapshot\":")
+        cb.push_str(std.json.encode<str>(range.snapshot))
+        cb.push_str(",\"changes\":[")
+        for ci in 0..c_lim {
+            if ci > 0 { cb.push_byte(',') }
+            cb.push_str(dws_encode_change_view(raw_changes[ci]))
+        }
+        cb.push_str("],\"truncated\":")
+        cb.push_str(if c_trunc { "true" } else { "false" })
+        cb.push_byte('}')
+        committed_json = .Some(cb.into_str_lossy())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"isGit\":true")
+    if head_sha is .Some(hs) {
+        out.push_str(",\"headSha\":")
+        out.push_str(std.json.encode<str>(hs))
+    }
+    out.push_str(",\"branch\":")
+    match parsed.branch {
+        .Some(br) => out.push_str(std.json.encode<str>(br)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"path\":")
+    out.push_str(std.json.encode<str>(where.path))
+    out.push_str(",\"changes\":[")
+    for i in 0..changes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dws_encode_change_view(changes[i]))
+    }
+    out.push_str("],\"plus\":")
+    out.push_i64(total_plus)
+    out.push_str(",\"minus\":")
+    out.push_i64(total_minus)
+    out.push_str(",\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str(",\"summary\":{\"files\":")
+    out.push_u64(summary_files)
+    out.push_str(",\"plus\":")
+    out.push_i64(summary_plus)
+    out.push_str(",\"minus\":")
+    out.push_i64(summary_minus)
+    out.push_str(",\"complete\":")
+    out.push_str(if summary_complete { "true" } else { "false" })
+    out.push_str(",\"scope\":")
+    out.push_str(std.json.encode<str>(summary_scope))
+    out.push_str("},\"comparison\":{\"branches\":[")
+    for bi in 0..cmp_branches.len() {
+        if bi > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(cmp_branches[bi]))
+    }
+    out.push_str("],\"target\":")
+    match cmp_target {
+        .Some(t) => out.push_str(std.json.encode<str>(t)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"custom\":")
+    out.push_str(if opts.saved_comparison.is_some() { "true" } else { "false" })
+    out.push_str(",\"freshness\":")
+    out.push_str(std.json.encode<str>(cmp_freshness))
+    out.push_str(",\"state\":")
+    out.push_str(std.json.encode<str>(cmp_state))
+    if cmp_cause is .Some(cs) {
+        out.push_str(",\"cause\":")
+        out.push_str(std.json.encode<str>(cs))
+    }
+    if cmp_oid is .Some(o) {
+        out.push_str(",\"targetOid\":")
+        out.push_str(std.json.encode<str>(o))
+    }
+    if cmp_ahead is .Some(ah) {
+        out.push_str(",\"ahead\":")
+        out.push_i64(ah)
+    }
+    if cmp_behind is .Some(bh) {
+        out.push_str(",\"behind\":")
+        out.push_i64(bh)
+    }
+    if committed_json is .Some(cj) {
+        out.push_str(",\"committed\":")
+        out.push_str(cj)
+    }
+    out.push_str("}}")
+    .Ok(out.into_str_lossy())
+}
+
+priv fn rws_single_diff_json(
+    where: DomainWorkspaceWhere,
+    saved_cmp: Option<str>,
+    rel_path: str,
+    from_opt: Option<str>,
+    committed_opt: Option<str>,
+) -> Result<str, (str, Option<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !rws_valid_workspace_path(rel_path) {
+        return .Err(("bad_path", .None))
+    }
+    if from_opt is .Some(fp) && !fp.is_empty() && !rws_valid_workspace_path(fp) {
+        return .Err(("bad_path", .None))
+    }
+    let (ok_root, is_git) = rws_check_root(where.path)
+    if !ok_root { return .Err(("no_workspace", .None)) }
+    if !is_git { return .Err(("not_a_repository", .None)) }
+
+    if committed_opt is .Some(snap_tok) && !snap_tok.is_empty() {
+        let (_b, _t, _o, _f, _s, _c, range_opt) = dws_resolve_comparison_range(where, saved_cmp, false)
+        let .Some(range) = range_opt else { return .Err(("stale_comparison", .None)) }
+        if range.snapshot != snap_tok { return .Err(("stale_comparison", .None)) }
+        if range.base == range.head { return .Err(("no_such_change", .None)) }
+        let args: Vec<str> = [
+            "--literal-pathspecs", "--no-replace-objects",
+            "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--unified=3",
+            range.base.clone(), range.head.clone(), "--",
+        ]
+        if from_opt is .Some(fp) && !fp.is_empty() && fp != rel_path { args.push(fp.clone()) }
+        args.push(rel_path.clone())
+        let dres = match try ws_git_run(where.path, args, RWS_GIT_TIMEOUT_MS) {
+            .Ok(r) if r.ok => r,
+            .Ok(r) => return .Err(("git_failed", .Some(r.stderr_retained))),
+            .Err(err) => return .Err(("git_failed", .Some(err.format()))),
+        }
+        let .Some(dv) = dws_parse_unified_diff(rel_path, dres.stdout.into_str_lossy()) else {
+            return .Err(("no_such_change", .None))
+        }
+        return .Ok(dws_encode_diff_view(dv))
+    }
+
+    let args: Vec<str> = [
+        "--literal-pathspecs",
+        "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+        "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3",
+        "HEAD", "--",
+    ]
+    if from_opt is .Some(fp) && !fp.is_empty() && fp != rel_path { args.push(fp.clone()) }
+    args.push(rel_path.clone())
+    let diff_res = match try ws_git_run(where.path, args, RWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(("git_failed", .Some(err.format()))),
+    }
+    if diff_res.ok {
+        if dws_parse_unified_diff(rel_path, diff_res.stdout.into_str_lossy()) is .Some(dv) {
+            return .Ok(dws_encode_diff_view(dv))
+        }
+    } else {
+        let head_ok = match try ws_git_run(where.path, ["rev-parse", "--verify", "HEAD"], RWS_GIT_TIMEOUT_MS) {
+            .Ok(r) => r.ok,
+            .Err(_) => false,
+        }
+        if head_ok {
+            return .Err(("git_failed", .Some(diff_res.stderr_retained)))
+        }
+    }
+
+    let st_res = match try ws_git_run(
+        where.path,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", rel_path.clone()],
+        RWS_GIT_TIMEOUT_MS,
+    ) {
+        .Ok(r) if r.ok => r,
+        _ => return .Err(("git_failed", .None)),
+    }
+    let st_parsed = dws_parse_porcelain_z(st_res.stdout.view_of())
+    let entry_opt: Option<DwsChangeItem> = .None
+    for i in 0..st_parsed.entries.len() {
+        if st_parsed.entries[i].path == rel_path {
+            let e = st_parsed.entries[i]
+            entry_opt = .Some(DwsChangeItem {
+                path: e.path.clone(),
+                from: e.from.clone(),
+                change: e.change.clone(),
+                staged: e.staged,
+                unstaged: e.unstaged,
+                plus: e.plus,
+                minus: e.minus,
+            })
+            break
+        }
+    }
+    let .Some(entry) = entry_opt else { return .Err(("no_such_change", .None)) }
+    if entry.change == "deleted" { return .Err(("no_such_change", .None)) }
+    if entry.change != "added" && entry.change != "untracked" {
+        return .Ok(dws_encode_diff_view(DwsDiffView {
+            path: rel_path.clone(),
+            from: entry.from,
+            change: entry.change,
+            binary: false,
+            truncated: false,
+            hunks: [],
+            plus: 0,
+            minus: 0,
+        }))
+    }
+    let snap = match dws_snapshot_file(where, rel_path, false, false) {
+        .Ok(s) => s,
+        .Err((code, _)) => return .Err((if code == "no_workspace" || code == "bad_path" { code } else { "file_io" }, .None)),
+    }
+    if snap.kind == "missing" { return .Err(("no_such_change", .None)) }
+    if snap.kind == "binary" {
+        return .Ok(dws_encode_diff_view(DwsDiffView {
+            path: rel_path.clone(),
+            from: entry.from,
+            change: entry.change,
+            binary: true,
+            truncated: false,
+            hunks: [],
+            plus: -1,
+            minus: -1,
+        }))
+    }
+    let lines_cap = if snap.lines.len() > DWS_DIFF_LINES_MAX { DWS_DIFF_LINES_MAX } else { snap.lines.len() }
+    let hunk_lines: Vec<DwsDiffLine> = Vec.with_capacity(lines_cap)
+    for li in 0..lines_cap {
+        hunk_lines.push(DwsDiffLine { kind: "add", text: snap.lines[li].clone() })
+    }
+    let dv = DwsDiffView {
+        path: rel_path.clone(),
+        from: entry.from,
+        change: entry.change,
+        binary: false,
+        truncated: snap.truncated || snap.lines.len() > DWS_DIFF_LINES_MAX,
+        hunks: [
+            DwsDiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: lines_cap.to_i64(),
+                heading: "",
+                lines: hunk_lines,
+            },
+        ],
+        plus: lines_cap.to_i64(),
+        minus: 0,
+    }
+    .Ok(dws_encode_diff_view(dv))
+}
+
+priv fn rws_handle_diff(
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opts = match rws_parse_compare_opts(params) {
+        .Ok(o) => o,
+        .Err(m) => return .Err((BROKER_ERR_BAD_REQUEST, m)),
+    }
+    let .Some(rel_path) = acp_json_opt_str(params, "path") else {
+        return .Err((BROKER_ERR_BAD_REQUEST, "path must be a string"))
+    }
+    let from_opt = acp_json_opt_str(params, "from")
+    let committed_opt = acp_json_opt_str(params, "committed")
+    let where = rws_where_of(opts, true)
+    match rws_single_diff_json(where, opts.saved_comparison, rel_path, from_opt, committed_opt) {
+        .Ok(diff_json) => .Ok("{\"diff\":$diff_json}"),
+        .Err((code, detail)) => .Ok(rws_encode_error(code, detail)),
+    }
+}
+
+priv fn rws_diff_batch_key(path: str, from_opt: Option<str>) -> str {
+    let w = std.json.Writer.with_capacity(path.len() + 24)
+    w.begin_array()
+    w.str(path)
+    match from_opt {
+        .Some(f) => w.str(f),
+        .None => w.null(),
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn rws_handle_diff_batch(
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opts = match rws_parse_compare_opts(params) {
+        .Ok(o) => o,
+        .Err(m) => return .Err((BROKER_ERR_BAD_REQUEST, m)),
+    }
+    let committed_opt = acp_json_opt_str(params, "committed")
+    let (ok_root, is_git) = rws_check_root(opts.root)
+    if !ok_root { return .Ok("{\"error\":\"no_workspace\"}") }
+    if !is_git { return .Ok("{\"error\":\"not_a_repository\"}") }
+    let where = rws_where_of(opts, true)
+
+    let items: Vec<(str, Option<str>)> = []
+    if acp_json_opt_field(params, "items") is .Some(arr) {
+        let it = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if acp_json_opt_str(el, "path") is .Some(p) {
+                items.push((p, acp_json_opt_str(el, "from")))
+            }
+        }
+    }
+    let truncated = items.len() > RWS_BATCH_ITEMS_MAX
+    let limit = if truncated { RWS_BATCH_ITEMS_MAX } else { items.len() }
+
+    // Validate committed snapshot once if requested.
+    if committed_opt is .Some(snap_tok) && !snap_tok.is_empty() {
+        let (_b, _t, _o, _f, _s, _c, range_opt) = dws_resolve_comparison_range(where, opts.saved_comparison, false)
+        let .Some(range) = range_opt else { return .Ok("{\"error\":\"stale_comparison\"}") }
+        if range.snapshot != snap_tok { return .Ok("{\"error\":\"stale_comparison\"}") }
+    }
+
+    let seen: Set<str> = Set.new()
+    let entries_buf = std.bytes.Bytes.with_capacity(512)
+    let remaining: u64 = RWS_BATCH_BYTES_MAX - 64
+    let count: u64 = 0
+    for i in 0..limit {
+        let (path, from_opt) = items[i]
+        let key = rws_diff_batch_key(path, from_opt)
+        if !seen.insert(key.clone()) { continue }
+        let entry_json = match rws_single_diff_json(where, opts.saved_comparison, path, from_opt, committed_opt) {
+            .Ok(dj) => "{\"ok\":true,\"diff\":$dj}",
+            .Err((code, detail)) => {
+                let ew = std.json.Writer.with_capacity(128)
+                ew.begin_object()
+                ew.field_bool("ok", false)
+                ew.field_str("error", code)
+                if detail is .Some(d) && !d.is_empty() {
+                    ew.field_str("detail", if d.len() > 300 { host_str_slice(d, 0u64, 300u64) } else { d })
+                }
+                ew.end_object()
+                ew.finish()
+            },
+        }
+        let encoded_key = std.json.encode<str>(key)
+        let item_cost = encoded_key.len() + 1 + entry_json.len() + (if count > 0 { 1 } else { 0 })
+        if item_cost > remaining {
+            truncated = true
+            break
+        }
+        if count > 0 { entries_buf.push_byte(',') }
+        entries_buf.push_str(encoded_key)
+        entries_buf.push_byte(':')
+        entries_buf.push_str(entry_json)
+        remaining -= item_cost
+        count += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(entries_buf.len() + 48)
+    out.push_str("{\"results\":{")
+    out.push_bytes(entries_buf.view_of())
+    out.push_byte('}')
+    if truncated {
+        out.push_str(",\"truncated\":true")
+    }
+    out.push_byte('}')
+    .Ok(out.into_str_lossy())
+}
+
+// ============================================================================
+// `workspace.pullRequest`, `workspace.pullRequestDiff`, `workspace.pullRequestDetails`
+// ============================================================================
+
+priv fn rws_resolve_cmd_in_path(command: str, path_env: str) -> str needs { std.sys.Fs } {
+    if command.starts_with("/") || path_env.is_empty() { return command.clone() }
+    let pos: u64 = 0
+    while pos < path_env.len() {
+        let end = pos
+        while end < path_env.len() && path_env.byte(end) != ':' { end += 1 }
+        if end > pos {
+            let cand = std.path.join(host_str_slice(path_env, pos, end), command)
+            if (try std.sys.Fs.stat(cand)) is .Ok(st) && st.kind == .File && (st.mode & 73u16) != 0u16 {
+                return cand
+            }
+        }
+        pos = end + 1
+    }
+    command.clone()
+}
+
+priv fn rws_run_cli_json(
+    command: str,
+    args: Vec<str>,
+    cwd: str,
+    login: LoginShellCapture,
+    timeout_ms: u64,
+    max_stdout: u64,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let env = login_env_current_map()
+    login.overlay.for_each { k, v => env.insert(k.clone(), v.clone()) }
+    env.insert("GH_PROMPT_DISABLED", "1")
+    env.insert("GLAB_NO_PROMPT", "1")
+    env.insert("GIT_TERMINAL_PROMPT", "0")
+    let cmd = std.sys.command(rws_resolve_cmd_in_path(command, env.lookup("PATH") ?? ""))
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = .Some(remote_rust_map_to_env_pairs(env))
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(_) => return .None,
+    }
+    let stdout = std.bytes.Bytes.with_capacity(4096)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let ok = true
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { ok = false; break }
+        let step = if deadline - now > 50_000_000u64 { 50_000_000u64 } else { deadline - now }
+        scratch.clear()
+        match try child.read_stdout_within(mut scratch, step) {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                if stdout.len() + scratch.len() > max_stdout { ok = false; break }
+                stdout.push_bytes(scratch.view_of())
+            },
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => continue,
+            .Err(_) => { ok = false; break },
+        }
+    }
+    if !ok {
+        child.abort()
+        return .None
+    }
+    match try child.wait() {
+        .Ok(.Code { code: 0u8 }) => .Some(stdout.into_str_lossy()),
+        _ => .None,
+    }
+}
+
+priv fn rws_parse_linked_review(raw_url: str) -> Option<(str, str, str, i64, bool)> {
+    // Returns (canonical_url, host, project_path, number, is_gitlab)
+    if raw_url.len() > 4096 { return .None }
+    let trimmed = raw_url.trim()
+    let cut = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '?' || b == '#' { cut = i; break }
+    }
+    let clean = host_ascii_lower(host_trim_trailing_slash(host_str_slice(trimmed, 0u64, cut)))
+    if !host_starts_with(clean, "https://") { return .None }
+    let rest = host_str_slice(clean, 8u64, clean.len())
+    let .Some(slash) = host_str_find_byte(rest, '/', 0u64) else { return .None }
+    let host = host_str_slice(rest, 0u64, slash)
+    if host.is_empty() || host_str_contains_byte(host, '@') { return .None }
+    let is_lab = dws_contains_substr(clean, "/-/merge_requests/")
+    if (is_lab && host == "github.com") || (!is_lab && host == "gitlab.com") { return .None }
+    let marker = if is_lab { "/-/merge_requests/" } else { "/pull/" }
+    let .Some(mp) = dws_find_substr(rest, marker, slash) else { return .None }
+    let project = host_str_slice(rest, slash + 1u64, mp)
+    let id_str = host_str_slice(rest, mp + marker.len(), rest.len())
+    if project.is_empty() || id_str.is_empty() || id_str.byte(0) == '0' { return .None }
+    let .Some(num) = dws_parse_i64(id_str) else { return .None }
+    if num <= 0 { return .None }
+    let canonical = "https://$host/$project$marker$num"
+    if canonical != clean { return .None }
+    .Some((canonical, host, project, num, is_lab))
+}
+
+priv fn rws_parse_pr_rows_json(raw: str, is_lab: bool, branch_opt: Option<str>) -> Option<str> {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let best_num: i64 = -1
+    let best_json: Option<str> = .None
+    let is_arr = try { doc.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if is_arr {
+        let it = doc
+        loop {
+            let .Some(row) = acp_json_next_elem(mut it) else { break }
+            let num = acp_json_opt_i64(row, if is_lab { "iid" } else { "number" }) ?? 0
+            let url = acp_json_opt_str(row, if is_lab { "web_url" } else { "url" }) ?? ""
+            if num <= 0 || (!url.starts_with("https://") && !url.starts_with("http://")) { continue }
+            if branch_opt is .Some(br) {
+                let src = acp_json_opt_str(row, if is_lab { "source_branch" } else { "headRefName" }) ?? ""
+                if !src.is_empty() && src != br { continue }
+            }
+            let st_raw = host_ascii_lower(acp_json_opt_str(row, "state") ?? "")
+            let draft = acp_json_bool_or(row, if is_lab { "draft" } else { "isDraft" }, false)
+            let state = if st_raw == "open" || st_raw == "opened" {
+                if draft { "draft" } else { "open" }
+            } else if st_raw == "merged" || st_raw == "closed" {
+                st_raw
+            } else {
+                continue
+            }
+            let title = (acp_json_opt_str(row, "title") ?? "").trim()
+            if num > best_num {
+                best_num = num
+                let w = std.json.Writer.with_capacity(192)
+                w.begin_object()
+                w.field_i64("number", num)
+                w.field_str("url", url)
+                w.field_str("state", state)
+                if !title.is_empty() { w.field_str("title", title) }
+                w.end_object()
+                best_json = .Some(w.finish())
+            }
+        }
+    } else if (try { doc.kind()? is .Object } catch { std.json.Bad { .. } => false }) {
+        let num = acp_json_opt_i64(doc, if is_lab { "iid" } else { "number" }) ?? 0
+        let url = acp_json_opt_str(doc, if is_lab { "web_url" } else { "url" }) ?? ""
+        if num > 0 && (url.starts_with("https://") || url.starts_with("http://")) {
+            let st_raw = host_ascii_lower(acp_json_opt_str(doc, "state") ?? "open")
+            let draft = acp_json_bool_or(doc, if is_lab { "draft" } else { "isDraft" }, false)
+            let state = if st_raw == "open" || st_raw == "opened" {
+                if draft { "draft" } else { "open" }
+            } else {
+                dws_normalize_pr_state(st_raw)
+            }
+            let title = (acp_json_opt_str(doc, "title") ?? "").trim()
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_i64("number", num)
+            w.field_str("url", url)
+            w.field_str("state", state)
+            if !title.is_empty() { w.field_str("title", title) }
+            w.end_object()
+            best_json = .Some(w.finish())
+        }
+    }
+    best_json
+}
+
+priv fn rws_handle_pull_request(
+    remote: RemoteDaemonExt,
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(root) = acp_json_opt_str(params, "root") else { return .Err((BROKER_ERR_BAD_REQUEST, "root must be a string")) }
+    let .Some(_) = acp_json_opt_str(params, "scope") else { return .Err((BROKER_ERR_BAD_REQUEST, "scope must be a string")) }
+    let (ok_root, is_git) = rws_check_root(root)
+    if !ok_root { return .Ok("{\"pullRequest\":null}") }
+
+    if acp_json_opt_str(params, "linkedUrl") is .Some(lurl) {
+        let .Some((_, _, project, num, is_lab)) = rws_parse_linked_review(lurl) else {
+            return .Ok("{\"pullRequest\":null}")
+        }
+        let raw_opt = if is_lab {
+            rws_run_cli_json("glab", ["mr", "view", "$num", "-R", project, "-F", "json"], root, remote.login_env, RWS_PR_TIMEOUT_MS, 262_144)
+        } else {
+            rws_run_cli_json("gh", ["pr", "view", "$num", "-R", project, "--json", "number,url,state,isDraft,title"], root, remote.login_env, RWS_PR_TIMEOUT_MS, 262_144)
+        }
+        let pr_json: Option<str> = match raw_opt {
+            .Some(r) => rws_parse_pr_rows_json(r, is_lab, .None),
+            .None => .None,
+        }
+        return match pr_json {
+            .Some(j) => .Ok("{\"pullRequest\":$j}"),
+            .None => .Ok("{\"pullRequest\":null}"),
+        }
+    }
+
+    if !is_git { return .Ok("{\"pullRequest\":null}") }
+    let branch = match acp_json_opt_str(params, "branch") {
+        .Some(b) if !b.trim().is_empty() => b.trim().clone(),
+        _ => match dws_read_git_head_branch(root) {
+            .Some(hb) => hb,
+            .None => return .Ok("{\"pullRequest\":null}"),
+        },
+    }
+    if !dws_is_safe_git_ref_arg(branch) { return .Ok("{\"pullRequest\":null}") }
+    let remote_name = acp_json_opt_str(params, "remoteName") ?? "origin"
+    let remote_url = match try ws_git_run(root, ["remote", "get-url", "--", remote_name.clone()], RWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim().clone(),
+        _ => return .Ok("{\"pullRequest\":null}"),
+    }
+    let is_lab = dws_contains_substr(host_ascii_lower(remote_url), "gitlab")
+    let raw_opt = if is_lab {
+        rws_run_cli_json("glab", ["mr", "list", "--source-branch", branch.clone(), "--all", "-F", "json"], root, remote.login_env, RWS_PR_TIMEOUT_MS, 262_144)
+    } else {
+        rws_run_cli_json(
+            "gh",
+            ["pr", "list", "--head", branch.clone(), "--state", "all", "--json", "number,url,state,isDraft,title,headRefName,isCrossRepository"],
+            root,
+            remote.login_env,
+            RWS_PR_TIMEOUT_MS,
+            262_144,
+        )
+    }
+    let pr_json: Option<str> = match raw_opt {
+        .Some(r) => rws_parse_pr_rows_json(r, is_lab, .Some(branch)),
+        .None => .None,
+    }
+    match pr_json {
+        .Some(j) => .Ok("{\"pullRequest\":$j}"),
+        .None => .Ok("{\"pullRequest\":null}"),
+    }
+}
+
+priv fn rws_is_hex_oid(s: str) -> bool {
+    if s.len() != 40u64 && s.len() != 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn rws_is_safe_http_url(u: str) -> bool {
+    if u.is_empty() || u.len() > 4096u64 { return false }
+    if !u.starts_with("https://") && !u.starts_with("http://") { return false }
+    let scheme_end = if u.starts_with("https://") { 8u64 } else { 7u64 }
+    let auth_end = u.len()
+    for i in scheme_end..u.len() {
+        let b = u.byte(i)
+        if b == '/' || b == '?' || b == '#' { auth_end = i; break }
+        if b == '@' { return false }
+    }
+    auth_end > scheme_end
+}
+
+priv fn rws_is_iso_timestamp(s: str) -> bool {
+    if s.len() < 11u64 || s.starts_with("0001-") { return false }
+    s.byte(4) == '-' && s.byte(7) == '-' && s.byte(10) == 'T'
+        && host_is_ascii_digit(s.byte(0)) && host_is_ascii_digit(s.byte(1))
+        && host_is_ascii_digit(s.byte(2)) && host_is_ascii_digit(s.byte(3))
+        && host_is_ascii_digit(s.byte(5)) && host_is_ascii_digit(s.byte(6))
+        && host_is_ascii_digit(s.byte(8)) && host_is_ascii_digit(s.byte(9))
+}
+
+priv fn rws_parse_nonneg_count(doc: std.json.Cursor, key: str) -> Option<i64> {
+    if acp_json_opt_i64(doc, key) is .Some(n) {
+        return if n >= 0 { .Some(n) } else { .None }
+    }
+    if acp_json_opt_str(doc, key) is .Some(s) && !s.is_empty() {
+        for i in 0..s.len() {
+            if !host_is_ascii_digit(s.byte(i)) { return .None }
+        }
+        return match dws_parse_i64(s) {
+            .Some(n) if n >= 0 => .Some(n),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+priv fn rws_parse_pr_diff_revision(
+    raw: str,
+    canon_url: str,
+    is_lab: bool,
+    num: i64,
+) -> Option<(str, str, Option<i64>)> {
+    let mb = host_str_bytes(raw)
+    let mc = std.json.Cursor.new(mb.view_of())
+    let .Ok(mdoc) = host_json_parse_object(mut mc) else { return .None }
+    let got_num = acp_json_opt_i64(mdoc, if is_lab { "iid" } else { "number" }) ?? -1
+    if got_num != num { return .None }
+    let canonical = acp_json_opt_str(mdoc, if is_lab { "web_url" } else { "html_url" }) ?? ""
+    match rws_parse_linked_review(canonical) {
+        .Some((cu, _, _, _, _)) if cu == canon_url => (),
+        _ => return .None,
+    }
+    let (head_sha, base_sha): (str, str) = if is_lab {
+        match acp_json_opt_field(mdoc, "diff_refs") {
+            .Some(dr) => (acp_json_opt_str(dr, "head_sha") ?? "", acp_json_opt_str(dr, "base_sha") ?? ""),
+            .None => ("", ""),
+        }
+    } else {
+        let h = match acp_json_opt_field(mdoc, "head") { .Some(o) => acp_json_opt_str(o, "sha") ?? "", .None => "" }
+        let b = match acp_json_opt_field(mdoc, "base") { .Some(o) => acp_json_opt_str(o, "sha") ?? "", .None => "" }
+        (h, b)
+    }
+    if !rws_is_hex_oid(head_sha) || !rws_is_hex_oid(base_sha) { return .None }
+    let count = rws_parse_nonneg_count(mdoc, if is_lab { "changes_count" } else { "changed_files" })
+    .Some((head_sha, base_sha, count))
+}
+
+priv fn rws_hunk_lines_mismatch(dv: DwsDiffView) -> bool {
+    for hi in 0..dv.hunks.len() {
+        let h = dv.hunks[hi]
+        let old_c: i64 = 0
+        let new_c: i64 = 0
+        for li in 0..h.lines.len() {
+            let k = h.lines[li].kind
+            if k != "add" { old_c += 1 }
+            if k != "del" { new_c += 1 }
+        }
+        if h.old_lines != old_c || h.new_lines != new_c { return true }
+    }
+    false
+}
+
+priv fn rws_handle_pull_request_diff(
+    remote: RemoteDaemonExt,
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(root) = acp_json_opt_str(params, "root") else { return .Err((BROKER_ERR_BAD_REQUEST, "root must be a string")) }
+    let .Some(url) = acp_json_opt_str(params, "url") else { return .Err((BROKER_ERR_BAD_REQUEST, "url must be a string")) }
+    let .Some((canon_url, host, project, num, is_lab)) = rws_parse_linked_review(url) else {
+        return .Ok("{\"error\":\"unsupported\"}")
+    }
+    if canon_url != url || host != (if is_lab { "gitlab.com" } else { "github.com" }) {
+        return .Ok("{\"error\":\"unsupported\"}")
+    }
+    let endpoint = if is_lab {
+        "projects/${project.replace("/", "%2F")}/merge_requests/$num"
+    } else {
+        "repos/$project/pulls/$num"
+    }
+    let cli = if is_lab { "glab" } else { "gh" }
+    let deadline_ns = std.sys.Clock.now() + 25_000_000_000u64
+
+    let .Some(meta_raw) = rws_run_cli_json(cli, ["api", "--hostname", host.clone(), endpoint.clone()], root, remote.login_env, RWS_PR_DIFF_TIMEOUT_MS, 2_097_152) else {
+        return .Ok("{\"error\":\"unavailable\"}")
+    }
+    let .Some((head_sha, base_sha, count_opt)) = rws_parse_pr_diff_revision(meta_raw, canon_url, is_lab, num) else {
+        return .Ok("{\"error\":\"unavailable\"}")
+    }
+
+    let diffs_buf = std.bytes.Bytes.with_capacity(512)
+    let seen: Set<str> = Set.new()
+    let diff_count: u64 = 0
+    let truncated = false
+    let over_budget = false
+    let remaining = RWS_PR_DIFF_MAX_BYTES
+    let base_files_ep = "$endpoint/${if is_lab { "diffs" } else { "files" }}?per_page=100"
+    let max_pages: i64 = 5
+
+    for page in 1..(max_pages + 1) {
+        let ep = if page == 1 { base_files_ep.clone() } else { "$base_files_ep&page=$page" }
+        let .Some(files_raw) = rws_run_cli_json(cli, ["api", "--hostname", host.clone(), ep], root, remote.login_env, RWS_PR_DIFF_TIMEOUT_MS, 8_388_608) else {
+            return .Ok("{\"error\":\"unavailable\"}")
+        }
+        let fb = host_str_bytes(files_raw)
+        let fc = std.json.Cursor.new(fb.view_of())
+        let .Some(fdoc) = (try { fc.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
+            return .Ok("{\"error\":\"unavailable\"}")
+        }
+        let is_arr = try { fdoc.kind()? is .Array } catch { std.json.Bad { .. } => false }
+        if !is_arr { return .Ok("{\"error\":\"unavailable\"}") }
+
+        let page_items: u64 = 0
+        let it = fdoc
+        loop {
+            let .Some(item) = acp_json_next_elem(mut it) else { break }
+            page_items += 1
+            if page_items > 100u64 { return .Ok("{\"error\":\"unavailable\"}") }
+            let path = acp_json_opt_str(item, if is_lab { "new_path" } else { "filename" }) ?? ""
+            if !rws_valid_workspace_path(path) || seen.contains(path) {
+                truncated = true
+                continue
+            }
+            let patch_opt = acp_json_opt_str(item, if is_lab { "diff" } else { "patch" })
+            let patch = patch_opt ?? ""
+            let raw_hdr = "diff --git a/$path b/$path\n--- a/$path\n+++ b/$path\n$patch"
+            let dv = match dws_parse_unified_diff(path, raw_hdr) {
+                .Some(v) => v,
+                .None => DwsDiffView {
+                    path: path.clone(),
+                    from: .None,
+                    change: "modified",
+                    binary: false,
+                    truncated: false,
+                    hunks: [],
+                    plus: 0,
+                    minus: 0,
+                },
+            }
+            let status = acp_json_opt_str(item, "status") ?? ""
+            let is_renamed = status == "renamed" || acp_json_bool_or(item, "renamed_file", false)
+            if is_renamed {
+                let prev_opt = acp_json_opt_str(item, if is_lab { "old_path" } else { "previous_filename" })
+                let .Some(prev_path) = prev_opt else { truncated = true; continue }
+                if !rws_valid_workspace_path(prev_path) { truncated = true; continue }
+                dv.change = "renamed"
+                dv.from = .Some(prev_path)
+            } else if status == "removed" || acp_json_bool_or(item, "deleted_file", false) {
+                dv.change = "deleted"
+            } else if status == "added" || acp_json_bool_or(item, "new_file", false) {
+                dv.change = "added"
+            }
+            let missing_patch = patch_opt.is_none() || patch.trim().is_empty()
+            let add_opt = acp_json_opt_i64(item, "additions")
+            let del_opt = acp_json_opt_i64(item, "deletions")
+            let metadata_only = dv.change == "renamed" && add_opt == .Some(0) && del_opt == .Some(0)
+            let gh_counts_mismatch = !is_lab && (add_opt != .Some(dv.plus) || del_opt != .Some(dv.minus))
+            if acp_json_bool_or(item, "too_large", false)
+                || acp_json_bool_or(item, "collapsed", false)
+                || (missing_patch && !metadata_only)
+                || (!missing_patch && dv.hunks.is_empty())
+                || gh_counts_mismatch
+                || rws_hunk_lines_mismatch(dv) {
+                dv.truncated = true
+            }
+            let encoded = dws_encode_diff_view(dv)
+            if encoded.len() + 2 > remaining {
+                over_budget = true
+                truncated = true
+                break
+            }
+            if dv.truncated || dv.binary { truncated = true }
+            let _ = seen.insert(path)
+            if diff_count > 0 { diffs_buf.push_byte(',') }
+            diffs_buf.push_str(encoded)
+            remaining -= encoded.len() + 1
+            diff_count += 1
+        }
+        let reached_count = match count_opt {
+            .Some(cnt) => (page * 100) >= cnt,
+            .None => false,
+        }
+        if page_items < 100u64 || over_budget || reached_count || std.sys.Clock.now() + 2_000_000_000u64 >= deadline_ns {
+            break
+        }
+    }
+
+    // Mid-read drift check: re-fetch PR metadata after paging files.
+    let .Some(after_raw) = rws_run_cli_json(cli, ["api", "--hostname", host, endpoint], root, remote.login_env, RWS_PR_DIFF_TIMEOUT_MS, 2_097_152) else {
+        return .Ok("{\"error\":\"unavailable\"}")
+    }
+    let .Some((after_head, after_base, after_count)) = rws_parse_pr_diff_revision(after_raw, canon_url, is_lab, num) else {
+        return .Ok("{\"error\":\"unavailable\"}")
+    }
+    if after_head != head_sha || after_base != base_sha || after_count != count_opt {
+        return .Ok("{\"error\":\"changed\"}")
+    }
+    if count_opt != .Some(diff_count.to_i64()) {
+        truncated = true
+    }
+    if diff_count == 0 && truncated {
+        return .Ok(if over_budget { "{\"error\":\"too_large\"}" } else { "{\"error\":\"unavailable\"}" })
+    }
+
+    let out = std.bytes.Bytes.with_capacity(diffs_buf.len() + 192)
+    out.push_str("{\"url\":")
+    out.push_str(std.json.encode<str>(canon_url))
+    out.push_str(",\"headSha\":")
+    out.push_str(std.json.encode<str>(head_sha))
+    out.push_str(",\"baseSha\":")
+    out.push_str(std.json.encode<str>(base_sha))
+    out.push_str(",\"diffs\":[")
+    out.push_bytes(diffs_buf.view_of())
+    out.push_str("],\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_byte('}')
+    .Ok(out.into_str_lossy())
+}
+
+priv fn rws_canonical_merge_state(doc: std.json.Cursor, is_lab: bool) -> str {
+    if is_lab {
+        let status = acp_json_opt_str(doc, "detailed_merge_status")
+        let has_changes = match acp_json_opt_field(doc, "changes_count") {
+            .Some(cc) => {
+                let is_null = try { cc.kind()? is .Null } catch { std.json.Bad { .. } => true }
+                !is_null && (acp_json_as_str_opt(cc) ?? "1") != ""
+            },
+            .None => true,
+        }
+        if has_changes && (acp_json_bool_or(doc, "has_conflicts", false) || status == .Some("conflict")) {
+            return "conflicting"
+        }
+        if status == .Some("mergeable")
+            || (status.is_none() && acp_json_opt_str(doc, "merge_status") == .Some("can_be_merged")) {
+            return "mergeable"
+        }
+        if status == .Some("not_approved") || status == .Some("ci_must_pass")
+            || status == .Some("need_rebase") || status == .Some("discussions_not_resolved") {
+            return "blocked"
+        }
+        return "unknown"
+    }
+    let status = acp_json_opt_str(doc, "mergeStateStatus")
+    let mergeable = acp_json_opt_str(doc, "mergeable")
+    if mergeable == .Some("CONFLICTING") || status == .Some("DIRTY") { return "conflicting" }
+    if status == .Some("BLOCKED") || status == .Some("BEHIND") || status == .Some("DRAFT") { return "blocked" }
+    if status == .Some("CLEAN") || (status.is_none() && mergeable == .Some("MERGEABLE")) { return "mergeable" }
+    "unknown"
+}
+
+priv fn rws_map_check_state(raw: str) -> Option<str> {
+    if raw == "SUCCESS" || raw == "success" { return .Some("passed") }
+    if raw == "NEUTRAL" || raw == "SKIPPED" || raw == "skipped" { return .Some("skipped") }
+    if raw == "FAILURE" || raw == "ERROR" || raw == "CANCELLED" || raw == "TIMED_OUT"
+        || raw == "ACTION_REQUIRED" || raw == "STALE" || raw == "STARTUP_FAILURE"
+        || raw == "failed" || raw == "canceled" {
+        return .Some("failed")
+    }
+    if raw == "PENDING" || raw == "EXPECTED" || raw == "QUEUED" || raw == "REQUESTED"
+        || raw == "WAITING" || raw == "IN_PROGRESS" || raw == "created" || raw == "preparing"
+        || raw == "waiting_for_resource" || raw == "pending" || raw == "running"
+        || raw == "scheduled" || raw == "manual" {
+        return .Some("pending")
+    }
+    .None
+}
+
+priv struct RwsPrCheck {
+    name: str
+    state: str
+    url: Option<str>
+    started_at: Option<str>
+    completed_at: Option<str>
+}
+
+priv struct RwsPrComment {
+    author: str
+    body: str
+    created_at: Option<str>
+    url: Option<str>
+}
+
+priv fn rws_parse_pr_checks(doc: std.json.Cursor, is_lab: bool) -> (Vec<RwsPrCheck>, bool, bool) {
+    let out: Vec<RwsPrCheck> = []
+    let truncated = false
+    if is_lab {
+        let pipe_opt: Option<std.json.Cursor> = match acp_json_opt_field(doc, "head_pipeline") {
+            .Some(p) => .Some(p),
+            .None => acp_json_opt_field(doc, "pipeline"),
+        }
+        let .Some(pipe) = pipe_opt else { return (out, false, false) }
+        let .Some(st_raw) = acp_json_opt_str(pipe, "status") else { return (out, false, false) }
+        let name = (acp_json_opt_str(pipe, "name") ?? "GitLab CI").trim()
+        if rws_map_check_state(st_raw) is .Some(st) && !name.is_empty() {
+            let u: Option<str> = match acp_json_opt_str(pipe, "web_url") { .Some(s) if rws_is_safe_http_url(s) => .Some(s), _ => .None }
+            let sa: Option<str> = match acp_json_opt_str(pipe, "started_at") { .Some(s) if rws_is_iso_timestamp(s) => .Some(s), _ => .None }
+            let ca: Option<str> = match acp_json_opt_str(pipe, "finished_at") { .Some(s) if rws_is_iso_timestamp(s) => .Some(s), _ => .None }
+            out.push(RwsPrCheck { name: host_str_slice(name, 0u64, if name.len() > 512u64 { 512u64 } else { name.len() }), state: st, url: u, started_at: sa, completed_at: ca })
+        } else {
+            truncated = true
+        }
+        return (out, truncated, true)
+    }
+    let .Some(rollup) = acp_json_opt_field(doc, "statusCheckRollup") else { return (out, false, false) }
+    let is_arr = try { rollup.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr { return (out, false, false) }
+    let total: u64 = 0
+    let it = rollup
+    loop {
+        let .Some(entry) = acp_json_next_elem(mut it) else { break }
+        total += 1
+        if total >= 100u64 { truncated = true }
+        if total > 100u64 { continue }
+        let nm = (acp_json_opt_str(entry, "name") ?? (acp_json_opt_str(entry, "context") ?? "")).trim()
+        if nm.is_empty() { continue }
+        let raw_st = acp_json_opt_str(entry, "state") ?? (acp_json_opt_str(entry, "conclusion") ?? "")
+        let st_opt: Option<str> = match rws_map_check_state(raw_st) {
+            .Some(s) => .Some(s),
+            .None => rws_map_check_state(acp_json_opt_str(entry, "status") ?? ""),
+        }
+        let .Some(st) = st_opt else { continue }
+        let raw_u = acp_json_opt_str(entry, "detailsUrl") ?? (acp_json_opt_str(entry, "targetUrl") ?? "")
+        let u: Option<str> = if rws_is_safe_http_url(raw_u) { .Some(raw_u) } else { .None }
+        let raw_sa = acp_json_opt_str(entry, "startedAt") ?? ""
+        let sa: Option<str> = if rws_is_iso_timestamp(raw_sa) { .Some(raw_sa) } else { .None }
+        let raw_ca = acp_json_opt_str(entry, "completedAt") ?? (acp_json_opt_str(entry, "createdAt") ?? "")
+        let ca: Option<str> = if rws_is_iso_timestamp(raw_ca) { .Some(raw_ca) } else { .None }
+        out.push(RwsPrCheck {
+            name: host_str_slice(nm, 0u64, if nm.len() > 512u64 { 512u64 } else { nm.len() }),
+            state: st,
+            url: u,
+            started_at: sa,
+            completed_at: ca,
+        })
+    }
+    if total != out.len() { truncated = true }
+    (out, truncated, true)
+}
+
+priv fn rws_collect_comments_array(
+    arr: std.json.Cursor,
+    mut out: Vec<RwsPrComment>,
+    mut truncated: bool,
+) -> bool {
+    let is_arr = try { arr.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr { return false }
+    let count: u64 = 0
+    let it = arr
+    loop {
+        let .Some(entry) = acp_json_next_elem(mut it) else { break }
+        count += 1
+        if count >= 100u64 { truncated = true }
+        if acp_json_bool_or(entry, "system", false) { continue }
+        let .Some(raw_body) = acp_json_opt_str(entry, "body") else { continue }
+        let body_t = raw_body.trim()
+        if body_t.is_empty() { continue }
+        let author = match acp_json_opt_field(entry, "author") {
+            .Some(a) => {
+                let raw_a = acp_json_opt_str(a, "login") ?? (acp_json_opt_str(a, "username") ?? "")
+                host_str_slice(raw_a, 0u64, if raw_a.len() > 128u64 { 128u64 } else { raw_a.len() })
+            },
+            .None => "",
+        }
+        let body = if body_t.len() > 2000u64 {
+            truncated = true
+            "${host_str_slice(body_t, 0u64, 1999u64)}…"
+        } else {
+            body_t.clone()
+        }
+        let raw_ts = acp_json_opt_str(entry, "createdAt")
+            ?? (acp_json_opt_str(entry, "submittedAt") ?? (acp_json_opt_str(entry, "created_at") ?? ""))
+        let created_at: Option<str> = if rws_is_iso_timestamp(raw_ts) { .Some(raw_ts) } else { .None }
+        let raw_u = acp_json_opt_str(entry, "url") ?? ""
+        let url: Option<str> = if rws_is_safe_http_url(raw_u) { .Some(raw_u) } else { .None }
+        out.push(RwsPrComment { author, body, created_at, url })
+    }
+    true
+}
+
+priv fn rws_handle_pull_request_details(
+    remote: RemoteDaemonExt,
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(root) = acp_json_opt_str(params, "root") else { return .Err((BROKER_ERR_BAD_REQUEST, "root must be a string")) }
+    let .Some(_) = acp_json_opt_str(params, "scope") else { return .Err((BROKER_ERR_BAD_REQUEST, "scope must be a string")) }
+    let .Some(branch) = acp_json_opt_str(params, "branch") else { return .Err((BROKER_ERR_BAD_REQUEST, "branch must be a string")) }
+    let want_delivery = acp_json_bool_or(params, "delivery", false)
+    let (ok_root, is_git) = rws_check_root(root)
+    if !ok_root || !is_git || !dws_is_safe_git_ref_arg(branch) {
+        return .Ok("{\"details\":null,\"error\":\"branch_changed\"}")
+    }
+    match dws_read_git_head_branch(root) {
+        .Some(cb) if cb == branch => (),
+        _ => return .Ok("{\"details\":null,\"error\":\"branch_changed\"}"),
+    }
+    let remote_name = acp_json_opt_str(params, "remoteName") ?? "origin"
+    let remote_url = match try ws_git_run(root, ["remote", "get-url", "--", remote_name.clone()], RWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim().clone(),
+        _ => "",
+    }
+    let repo_opt: Option<str> = match dws_read_git_remote_url(root, remote_name) {
+        .Some(u) => dws_extract_repo_from_remote(u),
+        .None => .None,
+    }
+    let is_lab = dws_contains_substr(host_ascii_lower(remote_url), "gitlab")
+    let raw_opt = if is_lab {
+        rws_run_cli_json(
+            "glab",
+            ["mr", "view", branch.clone(), "--output", "json"],
+            root,
+            remote.login_env,
+            RWS_PR_TIMEOUT_MS,
+            2_097_152,
+        )
+    } else {
+        rws_run_cli_json(
+            "gh",
+            [
+                "pr",
+                "view",
+                branch.clone(),
+                "--json",
+                "number,url,state,isDraft,title,updatedAt,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews",
+            ],
+            root,
+            remote.login_env,
+            RWS_PR_TIMEOUT_MS,
+            2_097_152,
+        )
+    }
+    let .Some(raw) = raw_opt else {
+        return .Ok("{\"details\":null,\"error\":\"unavailable\"}")
+    }
+    let rb = host_str_bytes(raw)
+    let rc = std.json.Cursor.new(rb.view_of())
+    let .Ok(doc) = host_json_parse_object(mut rc) else {
+        return .Ok("{\"details\":null,\"error\":\"unavailable\"}")
+    }
+    let num = acp_json_opt_i64(doc, if is_lab { "iid" } else { "number" }) ?? 0
+    let url = acp_json_opt_str(doc, if is_lab { "web_url" } else { "url" }) ?? ""
+    if num <= 0 || url.is_empty() {
+        return .Ok("{\"details\":null,\"error\":\"unavailable\"}")
+    }
+    let st_raw = host_ascii_lower(acp_json_opt_str(doc, "state") ?? "open")
+    let draft = acp_json_bool_or(doc, if is_lab { "draft" } else { "isDraft" }, false)
+        || (is_lab && acp_json_bool_or(doc, "work_in_progress", false))
+    let state = if st_raw == "open" || st_raw == "opened" {
+        if draft { "draft" } else { "open" }
+    } else {
+        dws_normalize_pr_state(st_raw)
+    }
+    let title = (acp_json_opt_str(doc, "title") ?? "").trim()
+    let updated_at_raw = acp_json_opt_str(doc, if is_lab { "updated_at" } else { "updatedAt" }) ?? ""
+    let base_branch = acp_json_opt_str(doc, if is_lab { "target_branch" } else { "baseRefName" }) ?? "main"
+    let head_sha = acp_json_opt_str(doc, if is_lab { "sha" } else { "headRefOid" }) ?? (dws_read_git_head_sha(root) ?? "")
+    let merge_state = rws_canonical_merge_state(doc, is_lab)
+    let (checks, checks_truncated, has_checks) = rws_parse_pr_checks(doc, is_lab)
+    let comments: Vec<RwsPrComment> = []
+    let comments_truncated = false
+    let has_comments_field = false
+    if is_lab {
+        if acp_json_opt_field(doc, "notes") is .Some(nc) {
+            has_comments_field = rws_collect_comments_array(nc, mut comments, mut comments_truncated)
+        }
+    } else {
+        if acp_json_opt_field(doc, "comments") is .Some(cc) {
+            has_comments_field = rws_collect_comments_array(cc, mut comments, mut comments_truncated)
+        }
+        if acp_json_opt_field(doc, "reviews") is .Some(rvc) {
+            let _ = rws_collect_comments_array(rvc, mut comments, mut comments_truncated)
+        }
+    }
+    comments.sort_by { a, b =>
+        let ta = a.created_at ?? ""
+        let tb = b.created_at ?? ""
+        tb.cmp(ta)
+    }
+    if comments.len() > 30u64 { comments_truncated = true }
+    let emitted_comments = if comments.len() > 30u64 { 30u64 } else { comments.len() }
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.key("details")
+    w.begin_object()
+    w.field_i64("number", num)
+    w.field_str("url", url)
+    w.field_str("state", state)
+    if !title.is_empty() { w.field_str("title", title) }
+    if rws_is_iso_timestamp(updated_at_raw) { w.field_str("updatedAt", updated_at_raw) }
+    w.field_str("baseBranch", base_branch)
+    if rws_is_hex_oid(head_sha) { w.field_str("headSha", head_sha) }
+    w.field_str("mergeState", merge_state)
+    if has_checks {
+        w.key("checks")
+        w.begin_array()
+        for ci in 0..checks.len() {
+            let chk = checks[ci]
+            w.begin_object()
+            w.field_str("name", chk.name)
+            w.field_str("state", chk.state)
+            if chk.url is .Some(u) { w.field_str("url", u) }
+            if chk.started_at is .Some(sa) { w.field_str("startedAt", sa) }
+            if chk.completed_at is .Some(ca) { w.field_str("completedAt", ca) }
+            w.end_object()
+        }
+        w.end_array()
+        if checks_truncated { w.field_bool("checksTruncated", true) }
+    }
+    if has_comments_field || emitted_comments > 0 {
+        w.key("comments")
+        w.begin_array()
+        for ci in 0..emitted_comments {
+            let cm = comments[ci]
+            w.begin_object()
+            w.field_str("author", cm.author)
+            w.field_str("body", cm.body)
+            if cm.created_at is .Some(ca) { w.field_str("createdAt", ca) }
+            if cm.url is .Some(u) { w.field_str("url", u) }
+            w.end_object()
+        }
+        w.end_array()
+        if comments_truncated { w.field_bool("commentsTruncated", true) }
+    }
+    w.end_object()
+    if want_delivery && !head_sha.is_empty() {
+        let ci_failed = false
+        let all_done = !checks.is_empty() && !checks_truncated
+        for ci in 0..checks.len() {
+            let st = checks[ci].state
+            if st == "failed" { ci_failed = true; all_done = false }
+            else if st == "pending" { all_done = false }
+        }
+        let ci_passed = all_done && !ci_failed
+        let (wt_digest, _) = dws_read_worktree_digest(root)
+        w.key("delivery")
+        w.begin_object()
+        w.field_str("worktree", wt_digest)
+        w.field_str("repo", repo_opt ?? "")
+        w.field_str("remoteName", remote_name)
+        w.field_str("headSha", head_sha)
+        w.field_null("remoteSha")
+        w.field_str("defaultBranch", base_branch)
+        w.field_bool("mergeReady", merge_state == "mergeable")
+        w.field_bool("ciFailed", ci_failed)
+        w.field_bool("ciPassed", ci_passed)
+        w.end_object()
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+pub fn remote_ws_dispatch_workspace_git(
+    mut state: BrokerState,
+    remote: RemoteDaemonExt,
+    mut client: BrokerClient,
+    req_id: i64,
+    method: str,
+    params: std.json.Cursor,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let res_opt: Option<Result<str, (i64, str)>> = if method == "workspace.status" {
+        .Some(rws_handle_status(params))
+    } else if method == "workspace.diff" {
+        .Some(rws_handle_diff(params))
+    } else if method == "workspace.diffBatch" {
+        .Some(rws_handle_diff_batch(params))
+    } else if method == "workspace.pullRequest" {
+        .Some(rws_handle_pull_request(remote, params))
+    } else if method == "workspace.pullRequestDiff" {
+        .Some(rws_handle_pull_request_diff(remote, params))
+    } else if method == "workspace.pullRequestDetails" {
+        .Some(rws_handle_pull_request_details(remote, params))
+    } else {
+        .None
+    }
+    let .Some(res) = res_opt else { return false }
+    match res {
+        .Ok(json) => remote_send_result(mut state, mut client, req_id, json),
+        .Err((code, msg)) => remote_send_error(mut state, mut client, req_id, code, msg, .None),
+    }
+    true
+}

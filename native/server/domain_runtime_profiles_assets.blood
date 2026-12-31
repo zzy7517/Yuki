@@ -1,0 +1,1254 @@
+namespace yuki_server
+
+// ============================================================================
+// D06 Companion: `sharedHostAssets` Materialization, Remote Profile Forwarding,
+// Remote Schedule Guard & Per-Runtime Native Logout (`M-041`)
+//
+// Reference:
+//   - `packages/runtimes/src/agent-profile-shared-assets.ts`
+//   - `apps/host/src/runtime-profiles.ts`
+//   - `apps/host/src/work-in-flight.ts`
+// ============================================================================
+
+priv const RP_SHARED_MARKERS_DIR: str = "shared-asset-markers"
+priv const RP_MAX_SHARED_FILES: u64 = 2000u64
+priv const RP_MAX_SHARED_DEPTH: u64 = 12u64
+
+priv struct RpSharedRule {
+    host_subdir: str
+    env_var: str
+    instruction_file: str
+    skip_dot_top_skills: bool
+}
+
+priv struct RpSharedFileSpec {
+    target_rel_path: str
+    source_path: str
+    source_size: u64
+}
+
+priv struct RpSharedMarker {
+    target_rel_path: str
+    source_path: str
+    sha256: str
+    source_size: u64
+}
+
+priv fn rp_shared_rule_for(runtime: str) -> Option<RpSharedRule> {
+    if runtime == "codex" {
+        return .Some(RpSharedRule {
+            host_subdir: ".codex",
+            env_var: "CODEX_HOME",
+            instruction_file: "AGENTS.md",
+            skip_dot_top_skills: true,
+        })
+    }
+    if runtime == "claude" {
+        return .Some(RpSharedRule {
+            host_subdir: ".claude",
+            env_var: "CLAUDE_CONFIG_DIR",
+            instruction_file: "CLAUDE.md",
+            skip_dot_top_skills: false,
+        })
+    }
+    if runtime == "grok" {
+        return .Some(RpSharedRule {
+            host_subdir: ".grok",
+            env_var: "GROK_HOME",
+            instruction_file: "AGENTS.md",
+            skip_dot_top_skills: false,
+        })
+    }
+    .None
+}
+
+priv fn rp_path_is_within(root_dir: str, candidate: str) -> bool {
+    let r = host_trim_trailing_slash(root_dir)
+    let c = host_trim_trailing_slash(candidate)
+    if r.is_empty() || c.is_empty() { return false }
+    if c == r { return true }
+    let pref = "$r/"
+    c.starts_with(pref)
+}
+
+priv fn rp_ensure_not_symlink(path: str) needs { std.sys.Fs } fails { ServerError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail ServerError.InvalidArg {
+                    detail: "Refusing symbolic link on isolated profile path: $path",
+                }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(err) => fail io_err("rp_shared.lstat", err),
+    }
+}
+
+priv fn rp_sha256_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut buf)) is .Err(_) {
+        return .None
+    }
+    .Some(host_sha256_hex(buf.view_of()))
+}
+
+priv fn rp_marker_path_for(markers_dir: str, target_rel_path: str) -> str {
+    let digest = host_sha256_str(target_rel_path)
+    std.path.join(markers_dir, "$digest.json")
+}
+
+priv fn rp_read_marker_strict(path: str) -> RpSharedMarker needs { std.sys.Fs } fails { ServerError } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s,
+        .Err(err) => fail io_err("rp_shared.marker_lstat", err),
+    }
+    if st.kind == .Symlink || st.kind != .File {
+        fail ServerError.InvalidArg { detail: "Invalid shared asset marker file: $path" }
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        fail ServerError.InvalidArg { detail: "Corrupted shared asset marker file: $path" }
+    }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.InvalidArg { detail: "Corrupted shared asset marker file: $path" }
+    }
+    if acp_json_opt_str(doc, "kind") != .Some("copy") {
+        fail ServerError.InvalidArg { detail: "Corrupted shared asset marker file: $path" }
+    }
+    let .Some(rel) = acp_json_opt_str(doc, "targetRelPath") else {
+        fail ServerError.InvalidArg { detail: "Corrupted shared asset marker file: $path" }
+    }
+    let .Some(src) = acp_json_opt_str(doc, "sourcePath") else {
+        fail ServerError.InvalidArg { detail: "Corrupted shared asset marker file: $path" }
+    }
+    let .Some(sha) = acp_json_opt_str(doc, "sha256") else {
+        fail ServerError.InvalidArg { detail: "Corrupted shared asset marker file: $path" }
+    }
+    let sz = acp_json_opt_u64(doc, "sourceSize") ?? 0u64
+    RpSharedMarker {
+        target_rel_path: rel,
+        source_path: src,
+        sha256: sha,
+        source_size: sz,
+    }
+}
+
+priv fn rp_read_all_markers_strict(markers_dir: str) -> Vec<(str, RpSharedMarker)> needs { std.sys.Fs } fails { ServerError } {
+    let out: Vec<(str, RpSharedMarker)> = []
+    let entries = match try std.sys.Fs.list(markers_dir) {
+        .Ok(e) => e,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return out,
+        .Err(err) => fail io_err("rp_shared.list_markers", err),
+    }
+    for e in entries {
+        if !host_ends_with(e.name, ".json") { continue }
+        let mp = std.path.join(markers_dir, e.name)
+        let m = rp_read_marker_strict(mp)?
+        out.push((mp, m))
+    }
+    out
+}
+
+priv fn rp_resolve_target_inside_home(profile_home: str, rel_path: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    if rel_path.is_empty() || rel_path.byte(0) == '/' || host_str_has_nul(rel_path) {
+        fail ServerError.InvalidArg { detail: "Invalid shared asset relative path: $rel_path" }
+    }
+    let cur = host_trim_trailing_slash(profile_home)
+    let n = rel_path.len()
+    let pos: u64 = 0u64
+    let segs: Vec<str> = []
+    while pos < n {
+        while pos < n && rel_path.byte(pos) == '/' { pos += 1u64 }
+        if pos >= n { break }
+        let end = pos
+        while end < n && rel_path.byte(end) != '/' { end += 1u64 }
+        let seg = host_str_slice(rel_path, pos, end)
+        if seg == "." || seg == ".." || seg.is_empty() {
+            fail ServerError.InvalidArg { detail: "Invalid shared asset path traversal: $rel_path" }
+        }
+        segs.push(seg)
+        pos = end
+    }
+    if segs.is_empty() {
+        fail ServerError.InvalidArg { detail: "Invalid empty shared asset path" }
+    }
+    // Check intermediate parent directories inside `profile_home` are never symlinks or files.
+    for i in 0..(segs.len() - 1u64) {
+        cur = std.path.join(cur, segs[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink || st.kind != .Dir {
+                    fail ServerError.InvalidArg {
+                        detail: "Refusing non-directory or symlink intermediate path inside profile home: $cur",
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(err) => fail io_err("rp_shared.lstat_mid", err),
+        }
+    }
+    std.path.join(cur, segs[segs.len() - 1u64])
+}
+
+priv fn rp_prune_empty_parents(dest_path: str, profile_home: str) needs { std.sys.Fs } {
+    let stop = host_trim_trailing_slash(profile_home)
+    let cur_opt = places_parent_path(dest_path)
+    while cur_opt is .Some(cur) {
+        let norm = host_trim_trailing_slash(cur)
+        if norm == stop || !rp_path_is_within(stop, norm) {
+            break
+        }
+        // Only remove if directory is empty.
+        match try std.sys.Fs.list(norm) {
+            .Ok(items) if items.is_empty() => {
+                if (try std.sys.Fs.remove(norm)) is .Err(_) {
+                    break
+                }
+            },
+            _ => break,
+        }
+        cur_opt = places_parent_path(norm)
+    }
+}
+
+priv fn rp_remove_managed_entry(
+    profile_home: str,
+    marker_path: str,
+    marker: RpSharedMarker,
+) needs { std.sys.Fs } fails { ServerError } {
+    let dest = rp_resolve_target_inside_home(profile_home, marker.target_rel_path)?
+    if (try std.sys.Fs.lstat(dest)) is .Ok(st) {
+        if st.kind == .File && rp_sha256_file(dest) == .Some(marker.sha256.clone()) {
+            match try std.sys.Fs.remove(dest) { .Ok(_) | .Err(_) => () }
+            rp_prune_empty_parents(dest, profile_home)
+        }
+    }
+    match try std.sys.Fs.remove(marker_path) { .Ok(_) | .Err(_) => () }
+}
+
+priv fn rp_ensure_parent_dirs_0700(dest_path: str, profile_home: str) needs { std.sys.Fs } fails { ServerError } {
+    let root = host_trim_trailing_slash(profile_home)
+    let parent_opt = places_parent_path(dest_path)
+    let .Some(parent) = parent_opt else { return }
+    let norm_p = host_trim_trailing_slash(parent)
+    if norm_p == root || !rp_path_is_within(root, norm_p) { return }
+    let rel = host_str_slice(norm_p, root.len() + 1u64, norm_p.len())
+    let cur = root.clone()
+    let pos: u64 = 0u64
+    let n = rel.len()
+    while pos < n {
+        while pos < n && rel.byte(pos) == '/' { pos += 1u64 }
+        if pos >= n { break }
+        let end = pos
+        while end < n && rel.byte(end) != '/' { end += 1u64 }
+        cur = std.path.join(cur, host_str_slice(rel, pos, end))
+        rp_ensure_private_0700(cur)?
+        pos = end
+    }
+}
+
+priv fn rp_copy_and_mark(
+    entry: RpSharedFileSpec,
+    dest: str,
+    profile_home: str,
+    marker_path: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    rp_ensure_parent_dirs_0700(dest, profile_home)?
+    let content = std.bytes.Bytes.new()
+    match try std.sys.Fs.read_into(entry.source_path, mut content) {
+        .Ok(_) => (),
+        .Err(err) => fail io_err("rp_shared.read_src", err),
+    }
+    let sha = host_sha256_hex(content.view_of())
+    let mw = std.json.Writer.with_capacity(256)
+    mw.begin_object()
+    mw.field_str("kind", "copy")
+    mw.field_str("targetRelPath", entry.target_rel_path)
+    mw.field_str("sourcePath", entry.source_path)
+    mw.field_str("sha256", sha)
+    mw.field_u64("sourceSize", content.len())
+    mw.end_object()
+    let mbytes = host_str_bytes(mw.finish())
+    match try std.sys.Fs.write_atomic(marker_path, mbytes.view_of()) {
+        .Ok(_) => (),
+        .Err(err) => fail io_err("rp_shared.write_marker", err),
+    }
+    match try std.sys.Fs.write_atomic(dest, content.view_of()) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match try std.sys.Fs.remove(marker_path) { .Ok(_) | .Err(_) => () }
+            fail io_err("rp_shared.copy_dest", err)
+        },
+    }
+}
+
+priv fn rp_allowed_by_roots(target_real: str, allowed_roots: Vec<str>) -> bool {
+    for i in 0..allowed_roots.len() {
+        if rp_path_is_within(allowed_roots[i], target_real) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rp_walk_shared_dir(
+    source_root: str,
+    rel_prefix: str,
+    allowed_roots: Vec<str>,
+    profile_dir: str,
+    mut out: Vec<RpSharedFileSpec>,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > RP_MAX_SHARED_DEPTH || out.len() >= RP_MAX_SHARED_FILES { return }
+    let entries = match try std.sys.Fs.list(source_root) {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    for e in entries {
+        if out.len() >= RP_MAX_SHARED_FILES { break }
+        if e.name == "." || e.name == ".." { continue }
+        let entry_path = std.path.join(source_root, e.name)
+        let entry_rel = if rel_prefix.is_empty() { e.name.clone() } else { std.path.join(rel_prefix, e.name) }
+        let .Ok(lst) = (try std.sys.Fs.lstat(entry_path)) else { continue }
+        if lst.kind == .Symlink {
+            let .Ok(real) = (try std.sys.Fs.resolve(entry_path)) else { continue }
+            if rp_path_is_within(profile_dir, real) || !rp_allowed_by_roots(real, allowed_roots) {
+                continue
+            }
+            let .Ok(tst) = (try std.sys.Fs.stat(real)) else { continue }
+            if tst.kind == .File {
+                out.push(RpSharedFileSpec {
+                    target_rel_path: entry_rel,
+                    source_path: real,
+                    source_size: tst.len,
+                })
+            } else if tst.kind == .Dir {
+                rp_walk_shared_dir(real, entry_rel, allowed_roots, profile_dir, mut out, depth + 1u64)
+            }
+            continue
+        }
+        if lst.kind == .File {
+            out.push(RpSharedFileSpec {
+                target_rel_path: entry_rel,
+                source_path: entry_path,
+                source_size: lst.len,
+            })
+        } else if lst.kind == .Dir {
+            rp_walk_shared_dir(entry_path, entry_rel, allowed_roots, profile_dir, mut out, depth + 1u64)
+        }
+    }
+}
+
+priv fn rp_collect_allowed_shared_files(
+    runtime: str,
+    host_home_dir: str,
+    profile_dir: str,
+) -> Vec<RpSharedFileSpec> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<RpSharedFileSpec> = []
+    let .Some(rule) = rp_shared_rule_for(runtime) else { return out }
+    let resolved_profile = match try std.sys.Fs.resolve(profile_dir) {
+        .Ok(p) => p,
+        .Err(_) => profile_dir.clone(),
+    }
+    let host_root = match std.sys.Env.var(rule.env_var) {
+        .Some(v) if !v.trim().is_empty() && !rp_path_is_within(profile_dir, v.trim()) && !rp_path_is_within(resolved_profile, v.trim()) =>
+            host_trim_trailing_slash(v.trim()),
+        _ => std.path.join(host_home_dir, rule.host_subdir),
+    }
+    let resolved_host_root = match try std.sys.Fs.resolve(host_root) {
+        .Ok(p) => p,
+        .Err(_) => host_root.clone(),
+    }
+    let agents_skills = std.path.join(std.path.join(host_home_dir, ".agents"), "skills")
+    let resolved_agents_skills = match try std.sys.Fs.resolve(agents_skills) {
+        .Ok(p) => p,
+        .Err(_) => agents_skills.clone(),
+    }
+    let allowed_roots: Vec<str> = [resolved_host_root.clone(), resolved_agents_skills]
+
+    // 1. Allowlisted instruction file (`CLAUDE.md` / `AGENTS.md`).
+    let instr_path = std.path.join(host_root, rule.instruction_file)
+    if (try std.sys.Fs.lstat(instr_path)) is .Ok(ilst) {
+        if (try std.sys.Fs.resolve(instr_path)) is .Ok(ireal) {
+            if (try std.sys.Fs.stat(ireal)) is .Ok(ist)
+                && ist.kind == .File
+                && !rp_path_is_within(profile_dir, ireal)
+                && !rp_path_is_within(resolved_profile, ireal)
+                && (ilst.kind != .Symlink || rp_allowed_by_roots(ireal, allowed_roots))
+            {
+                out.push(RpSharedFileSpec {
+                    target_rel_path: rule.instruction_file.clone(),
+                    source_path: ireal,
+                    source_size: ist.len,
+                })
+            }
+        }
+    }
+
+    // 2. Allowlisted `skills/` directory.
+    let skills_root = std.path.join(host_root, "skills")
+    let .Ok(slst) = (try std.sys.Fs.lstat(skills_root)) else { return out }
+    let .Ok(sreal) = (try std.sys.Fs.resolve(skills_root)) else { return out }
+    if rp_path_is_within(profile_dir, sreal) || rp_path_is_within(resolved_profile, sreal) {
+        return out
+    }
+    if slst.kind == .Symlink && !rp_allowed_by_roots(sreal, allowed_roots) {
+        return out
+    }
+    if rule.skip_dot_top_skills {
+        let .Ok(top_items) = (try std.sys.Fs.list(sreal)) else { return out }
+        for item in top_items {
+            if item.name == ".system" || host_starts_with(item.name, ".") { continue }
+            let ipath = std.path.join(sreal, item.name)
+            let .Ok(ilst) = (try std.sys.Fs.lstat(ipath)) else { continue }
+            let .Ok(ireal) = (try std.sys.Fs.resolve(ipath)) else { continue }
+            if ilst.kind == .Symlink && !rp_allowed_by_roots(ireal, allowed_roots) { continue }
+            let .Ok(ist) = (try std.sys.Fs.stat(ireal)) else { continue }
+            if ist.kind != .Dir { continue }
+            rp_walk_shared_dir(ireal, std.path.join("skills", item.name), allowed_roots, resolved_profile, mut out, 0u64)
+        }
+    } else {
+        rp_walk_shared_dir(sreal, "skills", allowed_roots, resolved_profile, mut out, 0u64)
+    }
+    out
+}
+
+/// Synchronizes allowlisted read-only host instruction files and skills into `<profileDir>/home`
+/// as verified copies tracked by `<profileDir>/shared-asset-markers/`. Never mutates host files
+/// and never overwrites user-created or locally-modified files inside `profileHome`.
+pub fn rp_sync_shared_host_assets(
+    data_dir: str,
+    runtime: str,
+    profile_id: str,
+    enabled: bool,
+    host_home_override: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let profile_dir = domain_runtime_profiles_dir(data_dir, runtime, profile_id)
+    let profile_home = std.path.join(profile_dir, "home")
+    let markers_dir = std.path.join(profile_dir, RP_SHARED_MARKERS_DIR)
+    rp_ensure_not_symlink(profile_dir)?
+    rp_ensure_not_symlink(profile_home)?
+    rp_ensure_not_symlink(markers_dir)?
+
+    if !enabled {
+        let existing = rp_read_all_markers_strict(markers_dir)?
+        for i in 0..existing.len() {
+            rp_remove_managed_entry(profile_home, existing[i].0, existing[i].1)?
+        }
+        return
+    }
+
+    let host_home = match host_home_override {
+        .Some(h) if !h.trim().is_empty() => host_trim_trailing_slash(h.trim()),
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if !h.trim().is_empty() => host_trim_trailing_slash(h.trim()),
+            _ => return,
+        },
+    }
+    let candidates = rp_collect_allowed_shared_files(runtime, host_home, profile_dir)
+    let active_by_rel: Map<str, RpSharedFileSpec> = Map.new()
+    for i in 0..candidates.len() {
+        active_by_rel.insert(candidates[i].target_rel_path.clone(), RpSharedFileSpec {
+            target_rel_path: candidates[i].target_rel_path.clone(),
+            source_path: candidates[i].source_path.clone(),
+            source_size: candidates[i].source_size,
+        })
+    }
+
+    let existing_markers = rp_read_all_markers_strict(markers_dir)?
+    let marker_by_rel: Map<str, (str, RpSharedMarker)> = Map.new()
+    for pair in move existing_markers {
+        let (mp, mk) = move pair
+        let keep = match active_by_rel.lookup(mk.target_rel_path) {
+            .Some(act) => act.source_path == mk.source_path,
+            .None => false,
+        }
+        if !keep {
+            rp_remove_managed_entry(profile_home, mp, mk)?
+        } else {
+            let rel_key = mk.target_rel_path.clone()
+            marker_by_rel.insert(rel_key, (move mp, move mk))
+        }
+    }
+
+    if candidates.is_empty() {
+        return
+    }
+    rp_ensure_private_0700(profile_home)?
+    rp_ensure_private_0700(markers_dir)?
+
+    for i in 0..candidates.len() {
+        let entry = candidates[i]
+        let dest = rp_resolve_target_inside_home(profile_home, entry.target_rel_path)?
+        let mpath = rp_marker_path_for(markers_dir, entry.target_rel_path)
+        let (dest_exists, dest_is_file) = match try std.sys.Fs.lstat(dest) {
+            .Ok(st) => (true, st.kind == .File),
+            .Err(_) => (false, false),
+        }
+        match marker_by_rel.lookup(entry.target_rel_path) {
+            .None => {
+                // Never overwrite native or user-created files without a Yuki marker.
+                if dest_exists { continue }
+                rp_copy_and_mark(entry, dest, profile_home, mpath)?
+            },
+            .Some((_, mk)) => {
+                if !dest_exists {
+                    rp_copy_and_mark(entry, dest, profile_home, mpath)?
+                    continue
+                }
+                if !dest_is_file { continue }
+                let dest_sha = rp_sha256_file(dest) ?? ""
+                if dest_sha != mk.sha256 {
+                    // Destination copy was modified locally inside the profile; leave it untouched.
+                    continue
+                }
+                let src_sha = rp_sha256_file(entry.source_path) ?? ""
+                if src_sha == mk.sha256 && entry.source_size == mk.source_size {
+                    continue
+                }
+                rp_copy_and_mark(entry, dest, profile_home, mpath)?
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Remote Profile Forwarding, Schedule Guards & Per-Runtime Native Logout (`M-041`)
+// ============================================================================
+
+/// Resolves optional `machineId` for `runtimeProfiles.*` management ops, returning
+/// `(resolved_machine_id, is_primary)` or refusing `unknown_machine` / `machine_offline`.
+pub fn rp_resolve_machine_arg(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> Result<(str, bool), HostApiCallResult> needs { SqliteFfi } {
+    let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    let (machine_id, is_primary) = da_resolve_machine_target(db, raw_mid)?
+    if !is_primary {
+        let _ = da_check_machine_online(db, rt, machine_id)?
+    }
+    .Ok((machine_id, is_primary))
+}
+
+/// Forwards `runtime.profilePrepare` to a connected SSH remote daemon, verifying capability
+/// `runtime.profilePrepare` (`remote_upgrade_required`) and runtime availability (`unknown_runtime`).
+priv fn rp_remote_profile_prepare(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    runtime: str,
+    profile_id: str,
+    shared_host_assets: bool,
+    check_runtime_listed: bool,
+) -> Result<(), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    if !client.has_capability("runtime.profilePrepare") {
+        client.close()
+        return .Err(.Err {
+            message: "Reconnect this SSH machine to upgrade the remote daemon before using isolated account profiles.",
+            problem_code: .Some("remote_upgrade_required"),
+        })
+    }
+    if check_runtime_listed && !client.hello.runtimes.is_empty() && !host_vec_contains_str(client.hello.runtimes, runtime) {
+        client.close()
+        return .Err(.Err {
+            message: "Machine $machine_id does not offer runtime $runtime.",
+            problem_code: .Some("unknown_runtime"),
+        })
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("runtimeId", runtime)
+    w.field_str("profileId", profile_id)
+    w.field_bool("sharedHostAssets", shared_host_assets)
+    w.end_object()
+    let res = client.rpc_call("runtime.profilePrepare", w.finish(), 30_000u64)
+    client.close()
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(.Err {
+            message: "remote runtime.profilePrepare failed: ${err.message}",
+            problem_code: .Some("profile_storage_error"),
+        }),
+    }
+}
+
+/// Forwards `runtime.profileRemove` to a connected SSH remote daemon (`runtime.profileRemove` cap).
+pub fn rp_remote_profile_remove(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    runtime: str,
+    profile_id: str,
+    force: bool,
+) -> Result<(bool, str), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("runtimeId", runtime)
+    w.field_str("profileId", profile_id)
+    if force {
+        w.field_bool("force", true)
+    }
+    w.end_object()
+    match ssh_remote_machine_rpc(
+        db,
+        rt,
+        machine_id,
+        "runtime.profileRemove",
+        w.finish(),
+        60_000u64,
+        .Some("runtime.profileRemove"),
+    ) {
+        .Ok((raw, _)) => {
+            let cleared = false
+            let status = "unverified"
+            let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+            let cur = std.json.Cursor.new(b.view_of())
+            if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                cleared = acp_json_bool_or(doc, "credentialsCleared", false)
+                status = acp_json_opt_str(doc, "cleanupStatus") ?? (if cleared { "cleared" } else { "unverified" })
+            }
+            .Ok((cleared, status))
+        },
+        .Err((code, msg)) => .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+}
+
+/// Checks remote schedule guard for a profile before deletion (including unbound `agent_id IS NULL`
+/// schedules on `record.machine_id`, matching `apps/host/src/work-in-flight.ts:52` & PM 081).
+pub fn rp_check_remote_schedule_guard(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    record: RuntimeProfileRow,
+) -> Result<(), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let has_remote_sched = match (try {
+        let s = db.prepare(
+            "SELECT 1 FROM schedule
+             WHERE machine_id = ?1
+               AND (agent_id IS NOT NULL OR runtime_id = ?2 OR runtime_id IS NULL)
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, record.machine_id)?
+        s.bind_text(2, record.runtime)?
+        s.step()? is .Row
+    }) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if !has_remote_sched {
+        return .Ok(())
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("subject", "profile")
+    w.field_str("id", record.id)
+    w.field_str("runtimeId", record.runtime)
+    w.field_str("action", "delete")
+    w.end_object()
+    match ssh_remote_machine_rpc(db, rt, record.machine_id, "schedules.guard", w.finish(), 15_000u64, .None) {
+        .Ok((raw, _)) => {
+            let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+            let cur = std.json.Cursor.new(b.view_of())
+            if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                if acp_json_opt_bool(doc, "busy") == .Some(true) || acp_json_opt_bool(doc, "allowed") == .Some(false) {
+                    return .Err(.Err {
+                        message: "This account has active scheduled work running on its SSH machine.",
+                        problem_code: .Some("profile_in_use"),
+                    })
+                }
+            }
+            .Ok(())
+        },
+        .Err(_) => .Err(.Err {
+            message: "Reconnect the SSH machine to verify its scheduled work.",
+            problem_code: .Some("machine_offline"),
+        }),
+    }
+}
+
+/// Best-effort remote schedule sync after profile update/delete.
+pub fn rp_sync_remote_schedules_quiet(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = ssh_remote_machine_rpc(db, rt, machine_id, "schedules.sync", "{}", 15_000u64, .None)
+}
+
+/// Attempts per-runtime native CLI logout inside the isolated profile environment
+/// (`claude`: `auth logout`, `codex`/`grok`: `logout`). Returns `"cleared"` ONLY when native logout
+/// ran and exited 0, `"failed"` on logout error or compromised storage, and `"unverified"` when no
+/// logout verifier ran.
+pub fn rp_run_native_logout(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    record: RuntimeProfileRow,
+    now_ms: i64,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match rp_verify_local_storage_nofollow(rt.subs.data_dir, record.runtime, record.id) {
+        .Err(_) => return "failed",
+        .Ok(false) => return "unverified",
+        .Ok(true) => (),
+    }
+    let cfg = match try mcli_load_config(db, record.machine_id, record.runtime) {
+        .Ok(c) => c,
+        .Err(_) => return "unverified",
+    }
+    let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, now_ms)
+    if !res.ok {
+        return "unverified"
+    }
+    let .Some(bin_path) = res.binary_path else { return "unverified" }
+    let .Some(env_pairs) = domain_runtime_profiles_exec_env(
+        rt.subs.data_dir,
+        record.runtime,
+        .Some(record.id.clone()),
+        .Some(bin_path.clone()),
+    ) else {
+        return "failed"
+    }
+    let logout_args = da_native_logout_args(record.runtime, .None)
+    match mcli_run_cli_probe(bin_path, logout_args, env_pairs) {
+        .Ok((0u8, _, _)) => "cleared",
+        .Ok((_, _, _)) => "failed",
+        .Err(_) => "failed",
+    }
+}
+
+/// Forwards remote `testConnection`, `queryQuota`, `runtimeStatus`, `resolveRuntimeCli`, or
+/// `cliInstallStart` to a connected SSH machine's `runtime.*` RPCs (`M-041`).
+pub fn rp_forward_remote_management_op(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    action: str,
+    machine_id: str,
+    runtime: str,
+    profile_id: Option<str>,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let prof_opt: Option<RuntimeProfileRow> = match profile_id {
+        .Some(pid) if !pid.trim().is_empty() => {
+            match try domain_runtime_profiles_require_for(db, pid.trim(), machine_id, runtime) {
+                .Ok(.Ok(row)) => .Some(row),
+                .Ok(.Err(e)) => return e,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        _ => .None,
+    }
+    if action == "testConnection" {
+        let rpc_res = match prof_opt {
+            .Some(prof) => {
+                // `runtime.authStatus` has no profile parameter in the remote daemon; probe isolated
+                // profiles via `runtime.admin` `{ runtimeId, request: { action: "account" }, profile }`.
+                let pw = std.json.Writer.with_capacity(256)
+                pw.begin_object()
+                pw.field_str("runtimeId", runtime)
+                pw.key("request")
+                pw.begin_object()
+                pw.field_str("action", "account")
+                pw.end_object()
+                pw.key("profile")
+                pw.begin_object()
+                pw.field_str("id", prof.id)
+                pw.field_bool("sharedHostAssets", prof.shared_host_assets)
+                pw.end_object()
+                pw.end_object()
+                ssh_remote_machine_rpc(db, rt, machine_id, "runtime.admin", pw.finish(), 60_000u64, .Some("runtime.profilePrepare"))
+            },
+            .None => {
+                let pw = std.json.Writer.with_capacity(128)
+                pw.begin_object()
+                pw.field_str("runtimeId", runtime)
+                pw.end_object()
+                ssh_remote_machine_rpc(db, rt, machine_id, "runtime.authStatus", pw.finish(), 60_000u64, .None)
+            },
+        }
+        return match rpc_res {
+            .Ok((raw, _)) => {
+                let state = "ready"
+                let account_hint: Option<str> = .None
+                let detail: Option<str> = .None
+                let err_code: Option<str> = .None
+                let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let cur = std.json.Cursor.new(b.view_of())
+                if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                    let auth_doc = if acp_json_opt_str(doc, "kind") == .Some("account") {
+                        match acp_json_opt_field(doc, "account") {
+                            .Some(acc) => match acp_json_opt_field(acc, "auth") {
+                                .Some(af) => af,
+                                .None => doc,
+                            },
+                            .None => doc,
+                        }
+                    } else {
+                        doc
+                    }
+                    let kind = acp_json_opt_str(auth_doc, "kind") ?? acp_json_opt_str(auth_doc, "status") ?? "ready"
+                    if kind == "logged_out" || kind == "needs_login" {
+                        state = "needs_login"
+                        err_code = .Some("needs_login")
+                    } else if kind == "logged_in" || kind == "ready" || kind == "ok" {
+                        state = "ready"
+                    } else {
+                        state = "failed"
+                        err_code = .Some("connection_failed")
+                    }
+                    account_hint = match acp_json_opt_str(auth_doc, "email") { .Some(v) => .Some(v), .None => acp_json_opt_str(auth_doc, "account") }
+                    detail = acp_json_opt_str(auth_doc, "detail")
+                }
+                match try mcli_save_probe_status(
+                    db,
+                    machine_id,
+                    runtime,
+                    profile_id,
+                    McliProbeStatus {
+                        state: state.clone(),
+                        checked_at: now_ms,
+                        account_hint: account_hint.clone(),
+                        detail: detail.clone(),
+                        error_code: err_code.clone(),
+                    },
+                    now_ms,
+                ) { .Ok(_) | .Err(_) => () }
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_bool("ok", state == "ready")
+                w.field_str("state", state)
+                w.field_str("machine", machine_id)
+                w.field_str("runtime", runtime)
+                w.field_str("source", "remote")
+                host_json_write_opt_str(mut w, "profileId", profile_id)
+                if account_hint is .Some(ah) { w.field_str("accountHint", ah) }
+                if err_code is .Some(ec) { w.field_str("errorCode", ec) }
+                if detail is .Some(dt) { w.field_str("detail", dt) }
+                w.end_object()
+                .Ok { result_json: w.finish(), events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+
+    if action == "queryQuota" {
+        let pw = std.json.Writer.with_capacity(224)
+        pw.begin_object()
+        pw.field_str("runtimeId", runtime)
+        let req_cap: Option<str> = match prof_opt {
+            .Some(prof) => {
+                pw.key("profile")
+                pw.begin_object()
+                pw.field_str("id", prof.id)
+                pw.field_bool("sharedHostAssets", prof.shared_host_assets)
+                pw.end_object()
+                .Some("runtime.profilePrepare")
+            },
+            .None => .None,
+        }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.accountUsage", pw.finish(), 60_000u64, req_cap) {
+            .Ok((raw, _)) => {
+                let status = "ok"
+                let plan: Option<str> = .None
+                let account_hint: Option<str> = .None
+                let detail: Option<str> = .None
+                let pools_json = "[]"
+                let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let cur = std.json.Cursor.new(b.view_of())
+                if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                    let kind = acp_json_opt_str(doc, "kind") ?? acp_json_opt_str(doc, "status") ?? "ok"
+                    if kind == "reauth_required" || kind == "needs_login" {
+                        status = "needs_login"
+                    } else if kind == "available" || kind == "ok" {
+                        status = "ok"
+                    } else {
+                        status = "failed"
+                    }
+                    plan = acp_json_opt_str(doc, "plan")
+                    account_hint = match acp_json_opt_str(doc, "email") { .Some(v) => .Some(v), .None => acp_json_opt_str(doc, "account") }
+                    detail = match acp_json_opt_str(doc, "detail") { .Some(v) => .Some(v), .None => acp_json_opt_str(doc, "reason") }
+                    if acp_json_opt_field(doc, "pools") is .Some(pf) {
+                        if (try acp_cursor_raw_str(pf)) is .Ok(pr) && !pr.is_empty() { pools_json = pr }
+                    } else if acp_json_opt_field(doc, "windows") is .Some(wf) {
+                        if (try acp_cursor_raw_str(wf)) is .Ok(wr) && !wr.is_empty() { pools_json = wr }
+                    }
+                }
+                let w = std.json.Writer.with_capacity(320)
+                w.begin_object()
+                w.field_bool("ok", status == "ok")
+                w.field_str("status", status)
+                w.field_str("machine", machine_id)
+                w.field_str("runtime", runtime)
+                w.field_str("source", "remote")
+                host_json_write_opt_str(mut w, "profileId", profile_id)
+                if plan is .Some(pl) { w.field_str("plan", pl) }
+                if account_hint is .Some(ah) { w.field_str("accountHint", ah) }
+                if detail is .Some(dt) { w.field_str("detail", dt) }
+                w.field_raw("pools", pools_json) ?? { w.key("pools"); w.begin_array(); w.end_array() }
+                w.end_object()
+                .Ok { result_json: w.finish(), events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+
+    if action == "cliInstallStart" || action == "cliInstallRetry" {
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("runtimeId", runtime)
+        pw.key("request"); pw.begin_object(); pw.field_str("action", "install"); pw.end_object()
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.admin", pw.finish(), 120_000u64, .None) {
+            .Ok((raw, _)) => .Ok { result_json: raw, events: [] },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+
+    // `runtimeStatus` and `resolveRuntimeCli`: query remote `runtime.inventory`.
+    let pw = std.json.Writer.with_capacity(96)
+    pw.begin_object()
+    pw.field_str("runtimeId", runtime)
+    pw.end_object()
+    match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.inventory", pw.finish(), 60_000u64, .None) {
+        .Ok((raw, _)) => {
+            let available = false
+            let version: Option<str> = .None
+            let detail: Option<str> = .None
+            let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+            let cur = std.json.Cursor.new(b.view_of())
+            if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                let st = acp_json_opt_str(doc, "status") ?? ""
+                available = st == "available" || st == "unauthenticated"
+                version = acp_json_opt_str(doc, "version")
+                detail = acp_json_opt_str(doc, "detail")
+            }
+            let probe: Option<McliProbeStatus> = match try mcli_load_probe_status(db, machine_id, runtime, profile_id) {
+                .Ok(p) => p,
+                .Err(_) => .None,
+            }
+            let state = if !available {
+                "missing"
+            } else if probe is .Some(pr) {
+                pr.state.clone()
+            } else {
+                "ready"
+            }
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_bool("ok", available)
+            w.field_str("state", state)
+            w.field_str("machine", machine_id)
+            w.field_str("runtime", runtime)
+            w.field_str("source", "remote")
+            host_json_write_opt_str(mut w, "version", version)
+            host_json_write_opt_str(mut w, "profileId", profile_id)
+            if detail is .Some(d) { w.field_str("detail", d) }
+            w.end_object()
+            .Ok { result_json: w.finish(), events: [] }
+        },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+pub fn rp_handle_cli_session_lease(
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { std.sys.Fs, std.sys.Random } {
+    let runtime = match rp_runtime_arg(doc, "runtimeProfiles.cliSessionLease") { .Ok(v) => v, .Err(e) => return e }
+    let op = match host_json_opt_str_checked(doc, "op") {
+        .Ok(.Some(v)) => v.trim(),
+        .Ok(.None) => return .Err { message: "cliSessionLease requires op (acquire|release|gc)", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if op == "acquire" {
+        let session_id = match host_json_opt_str_checked(doc, "sessionId") {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        }
+        let ver = match host_json_opt_str_checked(doc, "version") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+        return match mcli_lease_acquire(rt.subs.data_dir, runtime, session_id, ver, now_ms) {
+            .Ok(rec) => {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_str("leaseId", rec.lease_id)
+                w.field_str("sessionId", rec.session_id)
+                w.field_str("version", rec.version)
+                w.field_str("binaryPath", rec.binary_path)
+                w.field_i64("acquiredAt", rec.acquired_at)
+                w.end_object()
+                .Ok { result_json: w.finish(), events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+    if op == "release" {
+        let lease_id = match host_json_opt_str_checked(doc, "leaseId") {
+            .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+            .Ok(_) => return .Err { message: "cliSessionLease release requires leaseId", problem_code: .Some("invalid_args") },
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        }
+        return match mcli_lease_release(rt.subs.data_dir, runtime, lease_id) {
+            .Ok((removed, remaining)) => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_bool("released", removed)
+                w.field_u64("remainingLeases", remaining)
+                w.end_object()
+                .Ok { result_json: w.finish(), events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+    if op == "gc" {
+        return match mcli_gc_unreferenced(rt.subs.data_dir, runtime) {
+            .Ok((removed, retained)) => {
+                let w = std.json.Writer.with_capacity(192)
+                w.begin_object()
+                w.key("removed")
+                w.begin_array()
+                for i in 0..removed.len() { w.str(removed[i]) }
+                w.end_array()
+                w.key("retained")
+                w.begin_array()
+                for i in 0..retained.len() { w.str(retained[i]) }
+                w.end_array()
+                w.end_object()
+                .Ok { result_json: w.finish(), events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+    .Err { message: "unknown cliSessionLease op '$op'", problem_code: .Some("invalid_args") }
+}
+
+/// Ensures a `kind = 'primary'` machine row exists without violating the `machine_one_primary`
+/// unique index on Node-migrated UUID-primary databases (`M-040`).
+priv fn da_ensure_primary_machine_tx(db: SqliteDb, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let chk = db.prepare("SELECT 1 FROM machine WHERE kind = 'primary' LIMIT 1;")?
+    defer chk.finalize_quiet()
+    if chk.step()? is .Done {
+        domain_projects_ensure_primary_machine(db, now_ms)?
+    }
+}
+
+/// Ensures an agent's `agent_home` project and directory rows exist, delegating to
+/// `domain_projects_ensure_agent_home_tx` on literal-`'primary'` DBs and handling
+/// Node-migrated UUID-primary DBs cleanly without violating `machine_one_primary` (`M-040`).
+priv fn da_ensure_agent_home_tx(
+    db: SqliteDb,
+    inp: AgentHomeProjectInput,
+) -> str needs { SqliteFfi, std.sys.Random } fails { ServerError } {
+    let primary_id = host_sql_primary_machine_id(db)?
+    if primary_id == "primary" {
+        return domain_projects_ensure_agent_home_tx(db, inp)?
+    }
+    {
+        let chk = db.prepare("SELECT id FROM project WHERE kind = 'agent_home' AND owner_agent_id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer chk.finalize_quiet()
+        chk.bind_text(1, inp.agent_id)?
+        if chk.step()? is .Row { return chk.column_text(0)? }
+    }
+    let dir_id = {
+        let dchk = db.prepare("SELECT id FROM directory WHERE machine_id = ?1 AND path = ?2 LIMIT 1;")?
+        defer dchk.finalize_quiet()
+        dchk.bind_text(1, inp.machine_id)?
+        dchk.bind_text(2, inp.home_path)?
+        if dchk.step()? is .Row {
+            dchk.column_text(0)?
+        } else {
+            let new_dir = host_random_id("dir-", 8u64) ?? "dir-${inp.now_ms}"
+            let dins = db.prepare("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES (?1, ?2, ?3, 0, ?4, ?4);")?
+            defer dins.finalize_quiet()
+            dins.bind_text(1, new_dir)?
+            dins.bind_text(2, inp.machine_id)?
+            dins.bind_text(3, inp.home_path)?
+            dins.bind_i64(4, inp.now_ms)?
+            let _ = dins.step()?
+            new_dir
+        }
+    }
+    let proj_id = host_random_id("proj-", 8u64) ?? "proj-${inp.now_ms}"
+    {
+        let ins = db.prepare("INSERT INTO project (id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, follows_home) VALUES (?1, 'local', ?2, ?3, 'agent_home', ?4, 0, '', ?5, ?5, 0, 0);")?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, proj_id)?
+        ins.bind_text(2, inp.machine_id)?
+        ins.bind_text(3, inp.agent_name)?
+        ins.bind_text(4, inp.agent_id)?
+        ins.bind_i64(5, inp.now_ms)?
+        let _ = ins.step()?
+    }
+    {
+        let link = db.prepare("INSERT OR IGNORE INTO project_directory (project_id, directory_id, position) VALUES (?1, ?2, 0);")?
+        defer link.finalize_quiet()
+        link.bind_text(1, proj_id)?
+        link.bind_text(2, dir_id)?
+        let _ = link.step()?
+    }
+    proj_id
+}
+
+/// Checks whether a connected SSH machine advertises `runtime` in `hello.runtimes`
+/// (consulting `ssh_host_runtime.remote_meta_json` first, falling back to live `hello`).
+priv fn da_check_remote_runtime_available(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    runtime: str,
+) -> Result<(), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if da_check_machine_online(db, rt, machine_id) is .Err(e) {
+        return .Err(e)
+    }
+    if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+        let meta_rts = da_remote_meta_str_array(meta, "runtimes")
+        if !meta_rts.is_empty() {
+            if host_vec_contains_str(meta_rts, runtime) {
+                return .Ok(())
+            }
+            return .Err(.Err {
+                message: "that SSH host has no runtime '$runtime'",
+                problem_code: .Some("unknown_runtime"),
+            })
+        }
+    }
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    let offered = host_vec_contains_str(client.hello.runtimes, runtime)
+    client.close()
+    if !offered {
+        return .Err(.Err {
+            message: "that SSH host has no runtime '$runtime'",
+            problem_code: .Some("unknown_runtime"),
+        })
+    }
+    .Ok(())
+}
+
+/// Forwards `agents.runtimes` to a connected SSH machine. Always passes `runtimeId` on every
+/// `runtime.inventory` call (enumerating remote `hello.runtimes` when `filter` is empty).
+priv fn da_forward_remote_runtimes(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    ids_only: bool,
+    filter: str,
+    fresh: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ids_only {
+        if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+            let meta_rts = da_remote_meta_str_array(meta, "runtimes")
+            if !meta_rts.is_empty() {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.key("runtimes")
+                w.begin_array()
+                w.end_array()
+                host_json_write_str_array(mut w, "ids", meta_rts)
+                w.end_object()
+                return .Ok { result_json: w.finish(), events: [] }
+            }
+        }
+        let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+            .Ok(pair) => move pair,
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let (client, _) = move opened
+        let rts = client.hello.runtimes.clone()
+        client.close()
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.key("runtimes")
+        w.begin_array()
+        w.end_array()
+        host_json_write_str_array(mut w, "ids", rts)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    if !filter.is_empty() {
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("runtimeId", filter)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.inventory", pw.finish(), 120_000u64, .None) {
+            .Ok((raw, _)) => {
+                let trimmed = raw.trim()
+                if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+                    let b = host_str_bytes(trimmed)
+                    let cur = std.json.Cursor.new(b.view_of())
+                    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                        if acp_json_opt_field(doc, "runtimes").is_some() {
+                            return .Ok { result_json: trimmed, events: [] }
+                        }
+                        if acp_json_opt_str(doc, "id").is_some() {
+                            return .Ok { result_json: "{\"runtimes\":[$trimmed]}", events: [] }
+                        }
+                    }
+                }
+                if !trimmed.is_empty() && trimmed.byte(0) == '[' {
+                    return .Ok { result_json: "{\"runtimes\":$trimmed}", events: [] }
+                }
+                .Ok { result_json: "{\"runtimes\":[]}", events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+
+    // Unfiltered remote `agents.runtimes`: enumerate each offered runtime with explicit `runtimeId`.
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (client, _) = move opened
+    let rts: Vec<str> = if !client.hello.runtimes.is_empty() {
+        client.hello.runtimes.clone()
+    } else if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+        da_remote_meta_str_array(meta, "runtimes")
+    } else {
+        []
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"runtimes\":[")
+    let emitted: u64 = 0u64
+    for i in 0..rts.len() {
+        let rt_id = rts[i]
+        let pw = std.json.Writer.with_capacity(96)
+        pw.begin_object()
+        pw.field_str("runtimeId", rt_id)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        match client.rpc_call("runtime.inventory", pw.finish(), 60_000u64) {
+            .Ok(raw) => {
+                let tr = raw.trim()
+                if !tr.is_empty() && tr.byte(0) == '{' {
+                    if emitted > 0u64 { out.push_byte(',') }
+                    out.push_str(tr)
+                    emitted += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    client.close()
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}

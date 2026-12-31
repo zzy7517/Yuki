@@ -10,6 +10,14 @@
 
 不在这一页里的：任务什么时候排队（[任务](tasks.md)）、SSH 机器上进程是谁起的（[SSH 主机](ssh-hosts.md)）、oar 哪些能力有界面（[oar 接入](../oar-coverage.md)）。
 
+在选用 [Blood Broker](../../native/server/broker_driver.blood) 的会话中，优先发送的消息完成后按 ID 出队，驱动拒收一条输入后继续处理下一条。迟到的失败回执不能结束后续轮次。原生 ACP 客户端用同一截止时间等待握手和打开会话，进度通知不会延长等待。见[队列复盘](../../postmortem/163-blood-held-queue.md)和[超时复盘](../../postmortem/168-acp-open-deadline.md)。
+
+Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项。取消被拒绝时，用户仍可插话和审批。两种会话引擎共用 [`/goal` 指令解析](../../apps/host/src/sessions/commands.ts)，只有成功设置新目标才发送提示。读取目标时以运行时报告的快照为准。见[会话控制测试](../../apps/host/test/blood-n3-parity.test.ts)。
+
+[独立 Blood 主机](../../native/server/host_api.blood)在聊天和任务复用会话前核对项目、对话、任务、用途和智能体。重启后按已保存的原生 ID 恢复 ACP 上下文，恢复失败返回 `resume_failed`。[SQLite 事务](../../native/server/host_db.blood)回滚时，主机在内存保留该轮，下一次输入前先补交原批次。补交失败返回 `commit_pending`，游标和累计用量停在上次成功提交的位置。关机时再尝试一次，仍失败则报告错误。见[独立主机回归](../../apps/host/test/blood-n7-standalone-e2e.test.ts)。
+
+Codex 的原生线程保存在当前 CLI 使用的目录中。切换账号或 `CODEX_HOME` 后，[Leader 驱动](../../native/server/leader_acp.blood)只在 Codex 明确报告原线程缺失时提示切回原环境或使用 `/new`。新上下文由用户主动开启，聊天记录保留，失败的消息不会自动重发。
+
 ## 事实来源
 
 - [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。见[工具释放测试](../../apps/host/test/session-open.test.ts)。
@@ -71,7 +79,9 @@
 
 ## 会话级可执行命令采集与工作目录缓存
 
-[sessionCommands](../../apps/host/src/sessions/commands.ts) 与原生标题提取同构，在 [Live](../../apps/host/src/sessions/live.ts) 的 `rawEvents` 帧订阅上从根会话原始帧中提取运行态上报的可执行斜杠命令（ACP `available_commands_update` 与 `session/new|resume|load` 的 `availableCommands`，以及 Claude `system/init` 的 `slash_commands`；Broker/SSH 重连时额外前扫 `skipBefore` 之前的已保留记录；非法格式视为未知，显式空数组 `[]` 表示该会话无命令）。[Sessions](../../apps/host/src/sessions/index.ts) 在内存中按 `(machineId, runtime, cwd)` 维护有界 LRU 缓存（上限 128 项，零数据库迁移、跨项目与跨机器严格隔离）；[Sessions.observedCommands](../../apps/host/src/sessions/index.ts) 优先返回目标活会话的权威上报（含 `[]`），尚未打开或未上报时回退读同目录缓存。`conversations.commands` 通过 [readSlash](../../apps/host/src/conversations/inventory.ts) 将其与 `runtime.commands()`（更完整元数据优先）及 `skills()` 合并，并在独立命令查询不支持时提升状态；`conversations.inventory(kind: "commands")` 在独立查询不可用/不支持时回退返回 `view: "context"`。本机进程、本机 `SessionBroker` 与 SSH 远端共用同一条 `RawEvent` 流。验证见 [session-commands.test.ts](../../apps/host/test/session-commands.test.ts)。
+[sessionCommands](../../apps/host/src/sessions/commands.ts) 与原生标题提取同构，在 [Live](../../apps/host/src/sessions/live.ts) 的 `rawEvents` 帧订阅上从根会话原始帧中提取运行态上报的可执行斜杠命令（ACP `available_commands_update` 与 `session/new|resume|load` 的 `availableCommands`，以及 Claude `system/init` 的 `slash_commands`；Broker/SSH 重连时额外前扫 `skipBefore` 之前的已保留记录；非法格式视为未知，显式空数组 `[]` 表示该会话无命令）。[命令查询](../../apps/host/src/sessions/connections.ts)按机器、运行时和工作目录隔离。优先读取该会话最近的上报，缺失时查同目录缓存。显式空数组覆盖旧值。缓存最多保留 128 项。
+
+本机 Blood 会话的命令和上报时间由 [Broker](../../native/server/session_context.blood) 持有。Host 通过 `session.commands` 查询，断开时不读取旧的 TS 缓存。本机 Live 和 SSH 会话沿用各自的事件流。[两个菜单入口](../../apps/host/src/conversations/wire.ts)都能读取上报的命令，已配置的 Blood ACP 会话无需额外注册 OAR 运行时。具备独立查询能力的运行时仍由 [readSlash](../../apps/host/src/conversations/inventory.ts) 合并命令元数据和技能。验证见 [会话命令](../../apps/host/test/session-commands.test.ts)和 [Blood 正式入口](../../apps/host/test/blood-n3-parity.test.ts)。
 
 ## 主机启动和回收
 
@@ -80,6 +90,27 @@
 启动失败和正常停机共用同一条关闭路径。先停掉工作来源和监听器，再撤回排队输入、分离守护进程、等待在途会话和任务收尾，最后释放工具、端口、产品注册、通信服务和数据库。产品注册开始前由主机释放 SSH，注册开始后由产品接管。某一步清理失败仍会执行后续步骤，启动失败时向调用方保留最初的错误。见[启动失败回归](../../apps/host/test/host-startup.test.ts)。
 
 ## 主要运行路径
+
+[Blood ACP 扩展](../acp-extensions.md)按握手逐项开放。插话请求写入后，只有匹配当前会话、轮次及请求 ID 的注入确认才进入转录。新 Host 接管后废弃旧控制回执，保留正在执行的 prompt 和用量水位。输入表单沿用审批归属，选择和备注分别传递。见[接管回归](../../apps/host/test/blood-broker-n1.test.ts)和[正式 Host 测试](../../apps/host/test/blood-cp1-formal-host.test.ts)。
+
+本机启用 Blood Broker 且具备 `session.engineV1` 时，[会话入口](../../apps/host/src/sessions/turns.ts)通过 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 优先按已持久化的运行时会话与游标接回。仅在会话尚未创建或 Broker 明确报告不存在时启动驱动。运行中的取消须携带轮次标识。终批回滚后，Host 自动请求一次补交，持续失败会结束本次等待并保留待交账目。下次输入前先补账，不能重发工具调用。[Broker](../../native/server/broker_rpc.blood) 在旧轮未结清时拒绝会启动新轮的输入。通过 `node scripts/native.mjs server:test` 验证客户端重启接回、账本恢复和取消归属。
+
+[本机驱动选择](../../apps/host/src/local-daemon/index.ts)对聊天、任务和[定时计划](../../apps/host/src/schedules/blood-runner.ts)使用同一入口。计划仅检查本机归属，由会话按账号与权限选择实际驱动。默认自动模式下，未验证 Leader 权限的 ACP Adapter 不参与受限驱动选择，仍由原驱动强制检查沙箱。其余自动探测只在可执行文件缺失时回退。强制 ACP 或显式指定 Adapter 时，无法保证权限则拒绝启动。[版本探测](../../apps/host/src/runtime-adapters.ts)与正式启动使用相同的隔离账号环境。
+
+独立 Blood Host 通过[运行中的程序路径](../../native/server/adapter_bundle.blood)启动 `leader-acp` 子命令。显式驱动覆盖优先，路径无效时拒绝启动。安装目录和数据目录可以分开，无需向数据目录复制程序。Codex 和 Claude 仍经过[受限驱动](../../native/server/leader_acp.blood)检查。见[无覆盖首轮对话测试](../../apps/host/test/blood-w13-02-adapters.test.ts)。
+
+Codex Leader 报告连接重试后，若本轮连续 60 秒没有进展，驱动请求中断并返回可重试的连接错误。收到本轮输出会清除计时。进程退出后，Host 用保存的线程 ID 通过 `session/resume` 和 `thread/resume` 接回，沿用 Host 的消息历史。线程 ID 不符或只读沙箱未获确认时拒绝继续。
+
+任务、蜂群和全局 Leader 聊天的原生 ACP 驱动要求 Broker 声明 `session.acpTaskMcpV1`。Host 保管 HTTP 凭据，Broker 通过 ACP 的 `mcpServers` 只注入本次会话的 `yuki` 工具。接回时先核对身份和游标，再切换私有套接字链接。[工具中继](../../apps/host/src/sessions/blood/task-shim.mjs)在断开时拒绝未决请求，不重发已提交的操作。驱动退出时释放链接。见[正式入口回归](../../apps/host/test/blood-cp1-formal-host.test.ts)。
+
+Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统一校验连接代次，组织启动、接回与释放。各模块按状态的存续时间划分。
+
+- [驱动](../../apps/host/src/sessions/blood/drivers.ts)保存启动身份和任务工具的连接。即使数据库级联删除了会话，仍能按原作用域回收驱动。
+- [提交](../../apps/host/src/sessions/blood/turn-commits.ts)负责 SQLite 确认、终批重试和等待结果。提交失败时任务归属随未交批次保留。Host 不留存已提交的批次历史。
+- [排队输入](../../apps/host/src/sessions/blood/holds.ts)按输入 ID 管理等待者。Blood 决定出队顺序，Host 只在收到开始确认后记录对应轮次。
+- [控制](../../apps/host/src/sessions/blood/controls.ts)关联在途请求与回执。目标操作采用 [Blood 协商](../../native/server/acp_extensions.blood)给出的传输方式。[审批](../../apps/host/src/sessions/blood/approvals.ts)负责展示和回复，Broker 在消费请求前区分工具审批与输入表单，见[复盘 180](../../postmortem/180-acp-form-approval-mismatch.md)。
+
+以下流程描述使用 Live 的会话。
 
 [任务调度器](../../apps/host/src/tasks/schedule.ts)通过 `acceptsInput` 单独判断一轮能否接收插话和普通重试。[PR 交付](tasks.md#任务-pr-交付)的独立动作与用户消息分开，两者沿用相同的运行结果和错误处理。
 
@@ -91,6 +122,10 @@
 [附属 Bug Review](tasks.md#附属-bug-review) 通过 `conversation.bug_review_task_id` 关联主任务。新开和接回评审会话时仅向运行时提供 `submit_bug_review`，跳过浏览器与 MCP 目录。[运行时限制](../../packages/runtimes/src/bug-review.ts)为 Codex 指定只读沙箱，为 Claude 禁用写入、派工和提问工具。其余运行时共用宿主工作区守门。
 
 [会话引擎](../../apps/host/src/conversations/engine.ts)的 `pendingAsks` 将运行时的原问题、请求 ID 和所属任务一同交给收件箱。原会话和[待我处理](../task-reports.md#全局-leader-右栏的待我处理)共用 `answerAsk`。同一请求在等待运行时确认期间只转发一次，过期的答复不能用于同一回复里的下一次提问。
+
+[ACP 表单](../../native/server/acp_input.blood)按轮次和事件序号标识每次提问。接管保留待答 ID，重复使用的 RPC 编号只用于回包。驱动在消费卡片前检查必答项和枚举。客户端允许可选备注留空，旧卡片没有可选标志时仍按必答处理。插话、子代理停止和目标变更的确认规则见 [ACP 控制协议](../acp-extensions.md)。
+
+[Blood Fold](../../native/server/session_fold.blood) 按分项写入用量账本。无助手文字也只计一次。ACP 计时用单调时钟，Broker 接收事件时写入 Unix 毫秒。分项保留模型和可选报价，明确零价优先于目录价格。见[账本回归](../../apps/host/test/blood-usage-ledger.test.ts)。
 
 ## 全局回复风格
 
@@ -142,7 +177,9 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 ## 运行时用量
 
-[宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 负责阶梯价与缓存节省计算、累计计数重置与差分（经 [counters.ts](../../apps/host/src/usage/counters.ts)），以及多行批量按[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计，按来源、父会话和状态区分估算、子请求和失败。正数且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)与[计数测试](../../apps/host/test/usage-counters.test.ts)。
+[宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 负责阶梯价与缓存节省计算、累计计数重置与差分（经 [counters.ts](../../apps/host/src/usage/counters.ts)），以及多行批量按[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计，按来源、父会话和状态区分估算、子请求和失败。非负且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)与[计数测试](../../apps/host/test/usage-counters.test.ts)。
+
+[独立 Blood 主机](../../native/server/host_db.blood)的 `usage.requests` 和 `usage.summary` 读取账本中的供应商报价。缺少有效报价时，仅采用 `price_known = 1` 的有效存储费用，不按当前目录重新计价。明细以 `priceKnown` 区分零价和未知价。汇总用 `unpricedCount` 记录未知价的请求数，已知费用先相加，再四舍五入到微美元（`costMicros`）。见[主机接口回归](../../apps/host/test/blood-n7-client-parity.test.ts)。
 
 本机与 SSH 机器都使用 [codexRequests](../../packages/runtimes/src/native-usage.ts) 读取 Codex 原生日志。事件类型可写在载荷之后。响应按回合和输入、输出数量寻找对应计数，逐条核对可选的缓存和推理用量。累计计数的差额只在同一回合内扣减，压缩记录单独统计。见[解析测试](../../packages/runtimes/test/native-usage.test.ts)和[记账测试](../../apps/host/test/request-usage.test.ts)。
 

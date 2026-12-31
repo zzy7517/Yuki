@@ -1,0 +1,417 @@
+namespace yuki_server
+
+// ACP v1 bindings for acp-extension-core 0.4.0. See docs/acp-extensions.md.
+pub const ACP_CLIENT_META: str = "{\"lody\":{\"promptSuggestions\":{\"version\":1},\"subagentEvents\":{\"version\":1},\"elicitation\":{\"version\":1,\"answerNotes\":true},\"mcpApps\":{\"version\":1}}}"
+
+pub fn ext_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    c.get_field(key) ?? .None
+}
+
+pub fn ext_raw(c: std.json.Cursor) -> str {
+    acp_cursor_raw_str(c) ?? "null"
+}
+
+pub fn ext_str(c: std.json.Cursor, key: str) -> str {
+    acp_json_opt_str(c, key) ?? ""
+}
+
+pub fn ext_meta(c: std.json.Cursor) -> Option<std.json.Cursor> {
+    let .Some(meta) = acp_json_opt_field(c, "_meta") else { return .None }
+    acp_json_opt_field(meta, "lody")
+}
+
+pub fn ext_v1(c: std.json.Cursor) -> bool {
+    acp_json_u64_or(c, "version", 0) == 1
+}
+
+pub fn ext_member(c: std.json.Cursor, key: str, allowed: [str]) -> bool {
+    let value = ext_str(c, key)
+    for item in allowed {
+        if value == item { return true }
+    }
+    false
+}
+
+pub fn ext_in_list(c: std.json.Cursor, key: str, value: str) -> bool {
+    let .Some(arr) = acp_json_opt_field(c, key) else { return false }
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { return false }
+        if acp_json_as_str_opt(el) == .Some(value.clone()) { return true }
+    }
+}
+
+/// Negotiates per-capability transports with strict priority:
+///   negotiated standard stable method
+///   > explicitly enabled standard experimental method
+///   > declared Lody extension
+/// Selects AT MOST ONE transport per capability; unknown extensions never break basic chat.
+pub fn acp_negotiate_with_options(
+    mut caps: DriverCapabilities,
+    ac: std.json.Cursor,
+    opts: AcpNegotiationOptions,
+) {
+    // Tier 1 (Standard Stable): elicitation/create form, session/load, forkSession, closeSession, steer.
+    let _ = caps.select_transport("elicitation", .StandardStable, "elicitation/create")
+    if caps.resume {
+        if caps.select_transport("resume", .StandardStable, "session/load") {
+            caps.features.insert("load", "true")
+        }
+    }
+    if acp_json_bool_or(ac, "forkSession", false) {
+        if caps.select_transport("fork", .StandardStable, "session/fork") {
+            caps.features.insert("fork", "true")
+            caps.fork = true
+        }
+    }
+    if acp_json_bool_or(ac, "closeSession", false) {
+        if caps.select_transport("close", .StandardStable, "session/close") {
+            caps.features.insert("close", "true")
+        }
+    }
+    let prompt_steer_stable = match acp_json_opt_field(ac, "promptCapabilities") {
+        .Some(pc) => acp_json_bool_or(pc, "steer", false),
+        .None => false,
+    }
+    if acp_json_bool_or(ac, "steer", false) || prompt_steer_stable {
+        if caps.select_transport("steer", .StandardStable, "session/steer") {
+            caps.steer = true
+            let _ = caps.refused_session_options.remove("steer")
+            caps.features.insert("steering", "true")
+            caps.features.insert("transport", "\"standard\"")
+        }
+    }
+
+    // Tier 2 (Standard Experimental): ONLY when explicitly enabled in negotiation options.
+    if opts.enable_standard_experimental {
+        if acp_json_opt_field(ac, "sessionCapabilities") is .Some(sc) {
+            if acp_json_opt_field(sc, "resume") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("resume", .StandardExperimental, "session/resume") {
+                    caps.features.insert("resume", "true")
+                    caps.resume = true
+                }
+            }
+            if acp_json_opt_field(sc, "fork") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("fork", .StandardExperimental, "session/fork") {
+                    caps.features.insert("fork", "true")
+                    caps.fork = true
+                }
+            }
+            if acp_json_opt_field(sc, "close") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("close", .StandardExperimental, "session/close") {
+                    caps.features.insert("close", "true")
+                }
+            }
+            if acp_json_opt_field(sc, "steer") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("steer", .StandardExperimental, "session/steer") {
+                    caps.steer = true
+                    let _ = caps.refused_session_options.remove("steer")
+                    caps.features.insert("steering", "true")
+                    caps.features.insert("transport", "\"standard\"")
+                }
+            }
+        }
+    }
+
+    // Tier 3 (Declared Lody Extensions): never overrides a higher-tier transport for the same capability.
+    let .Some(agent) = ext_meta(ac) else {
+        let _ = caps.select_transport("usage", .StandardStable, "session/update:usage_update")
+        return
+    }
+    let client = std.json.Cursor.new(opts.client_meta)
+    for key in ["promptSuggestions", "subagentEvents", "sessionTitle", "usage", "rateLimits",
+        "forkAtTurn", "steering", "tasks", "subagents", "goal", "compaction", "sessionHistory",
+        "sessionArchive", "worktreeProject", "sessionActivity", "mcpApps", "sessionConfig"] {
+        let .Some(item) = acp_json_opt_field(agent, key) else { continue }
+        if !ext_v1(item) { continue }
+        if key == "promptSuggestions" || key == "subagentEvents" || key == "mcpApps" {
+            let .Some(local) = acp_json_opt_field(client, "lody") else { continue }
+            let .Some(peer) = acp_json_opt_field(local, key) else { continue }
+            if !ext_v1(peer) { continue }
+        }
+        if key == "steering" {
+            if !ext_member(item, "transport", ["request","prompt"])
+                || !ext_member(item, "upstreamTurn", ["same","handoff"])
+                || !ext_member(item, "configPolicy", ["apply","active"]) { continue }
+            let t = ext_str(item, "transport")
+            let lody_method = if t == "prompt" { "session/prompt" } else { "_lody/session/steer" }
+            // Never overwrite a negotiated StandardStable or enabled StandardExperimental steer transport.
+            if !caps.select_transport("steer", .LodyExtension, lody_method) { continue }
+            caps.steer = true
+            let _ = caps.refused_session_options.remove("steer")
+            for field in ["transport", "upstreamTurn", "configPolicy"] {
+                caps.features.insert(field.clone(), std.json.encode<str>(ext_str(item, field)))
+            }
+        } else if key == "goal" {
+            // Retain both permissions for explicit driver calls. For /goal the
+            // host needs just one route per action, negotiated once here.
+            let routes = std.json.Writer.with_capacity(96)
+            routes.begin_object()
+            for action in ["set", "pause", "resume", "clear"] {
+                if !ext_in_list(item, "actions", action) { continue }
+                let prompt = ext_in_list(item, "promptActions", action)
+                let control = ext_in_list(item, "controlActions", action)
+                if !prompt && !control { continue }
+                if prompt { caps.features.insert("promptActions.$action", "true") }
+                if control { caps.features.insert("controlActions.$action", "true") }
+                routes.field_str(action, if prompt { "prompt" } else { "control" })
+                caps.goal = true
+            }
+            routes.end_object()
+            caps.features.insert("goalRoutes", routes.finish())
+            if !caps.goal {
+                caps.features.insert("goalSnapshots","true")
+                continue
+            }
+            let _ = caps.select_transport("goal", .LodyExtension, "_lody/session/goal")
+        } else if key == "subagents" {
+            if !acp_json_bool_or(item, "lifecycle", false) { continue }
+            for field in ["list", "cancel", "output"] {
+                if acp_json_bool_or(item, field, false) { caps.features.insert("subagents.$field", "true") }
+            }
+            caps.stop_task = caps.features.contains("subagents.cancel")
+            let _ = caps.select_transport("subagents", .LodyExtension, "_lody/subagents")
+        } else if key == "tasks" {
+            for field in ["background","scheduled"] {
+                if acp_json_bool_or(item, field, false) { caps.features.insert("tasks.$field", "true") }
+            }
+        } else if key == "rateLimits" {
+            if acp_json_bool_or(item, "query", false) {
+                caps.features.insert("queryLimits", "true")
+            }
+            let _ = caps.select_transport("rateLimits", .LodyExtension, "_lody/rate_limits")
+        } else if key == "sessionArchive" {
+            if !ext_member(item, "mode", ["native", "title-marker"]) { continue }
+            caps.features.insert("archiveMode", std.json.encode<str>(ext_str(item, "mode")))
+            let _ = caps.select_transport("sessionArchive", .LodyExtension, "_lody/session/archive")
+        } else if key == "forkAtTurn" && !caps.fork {
+            continue
+        } else if key == "usage" {
+            let _ = caps.select_transport("usage", .LodyExtension, "_lody/session/usage_update")
+        } else if key == "sessionHistory" {
+            let _ = caps.select_transport("sessionHistory", .LodyExtension, "_lody/session/history/read")
+        } else if key == "mcpApps" {
+            let _ = caps.select_transport("mcpApps", .LodyExtension, "_lody/mcp_apps")
+        } else if key == "subagentEvents" {
+            let _ = caps.select_transport("subagentEvents", .LodyExtension, "_lody/subagents/event")
+        } else if key == "promptSuggestions" {
+            let _ = caps.select_transport("promptSuggestions", .LodyExtension, "_lody/session/prompt_suggestion")
+        } else if key == "sessionActivity" {
+            let _ = caps.select_transport("sessionActivity", .LodyExtension, "_lody/session/activity_update")
+        }
+        caps.features.insert(key.clone(), "true")
+    }
+    if caps.selected_transport("usage").is_none() {
+        let _ = caps.select_transport("usage", .StandardStable, "session/update:usage_update")
+    }
+}
+
+pub fn acp_negotiate(mut caps: DriverCapabilities, ac: std.json.Cursor, client_meta: str) {
+    acp_negotiate_with_options(
+        mut caps,
+        ac,
+        AcpNegotiationOptions {
+            client_meta: client_meta.clone(),
+            enable_standard_experimental: true,
+        },
+    )
+}
+
+pub fn AcpSessionMachine.signal(mut m: AcpSessionMachine, name: str, data: str, now: u64) -> DriverEvent {
+    m.emit(.Signal { name: name.clone(), data: data.clone() }, now)
+}
+
+pub fn ext_suggestion(c: std.json.Cursor) -> bool {
+    for key in ["sourceTurnId","suggestionId"] {
+        if ext_field(c,key).is_some() && ext_str(c,key).is_empty() { return false }
+    }
+    let .Some(res) = acp_json_opt_field(c,"result") else { return false }
+    if ext_str(res,"type") == "failed" { return true }
+    let .Some(value) = ext_field(res,"text") else { return false }
+    ext_str(res,"type") == "completed" && (acp_json_kind_or_null(value) == .Null || acp_json_kind_or_null(value) == .Str)
+}
+
+pub fn ext_limits(c: std.json.Cursor) -> bool {
+    let .Some(arr) = acp_json_opt_field(c,"rateLimits") else { return false }
+    if acp_json_kind_or_null(arr) != .Array { return false }
+    loop {
+        let .Some(row) = acp_json_next_elem(mut arr) else { return true }
+        let .Some(owner) = acp_json_opt_field(row,"scope") else { return false }
+        let .Some(windows) = acp_json_opt_field(row,"windows") else { return false }
+        if !ext_strings(owner,["accountId","modelId"],false) || !ext_strings(row,["limitName","planName"],true) { return false }
+        if acp_json_opt_field(row,"wallet") is .Some(wallet) {
+            if acp_json_opt_bool(wallet,"monthlyChargeLimitEnabled").is_none() || ext_str(wallet,"currency").is_empty() { return false }
+            for key in ["balanceCents","totalCents","monthlyChargeLimitCents","monthlyUsedCents"] {
+                let .Some(amount) = acp_json_opt_field(wallet,key) else { return false }
+                if (try amount.as_f64()) is .Err(_) { return false }
+            }
+        }
+        if ext_str(owner,"providerId").is_empty() || ext_str(row,"limitId").is_empty()
+            || acp_json_kind_or_null(windows) != .Array { return false }
+        loop {
+            let .Some(window) = acp_json_next_elem(mut windows) else { break }
+            let .Some(percent) = acp_json_opt_field(window,"usedPercent") else { return false }
+            let n = percent.as_f64() ?? -1.0
+            if ext_field(window,"resetsAtEpochSeconds").is_none() || ext_field(window,"windowDurationSeconds").is_none()
+                || !ext_strings(window,["label"],false) || n < 0.0 || n > 100.0 || !ext_numbers(window,["windowDurationSeconds","resetsAtEpochSeconds"],true) { return false }
+        }
+    }
+}
+
+pub fn AcpSessionMachine.on_notification(
+    mut m: AcpSessionMachine, method: str, raw: str, now: u64,
+) -> Vec<DriverEvent> fails { ServerError } {
+    if m.native_id.is_empty() {
+        if method == "session/update" || method == "session/steer_applied" || method.starts_with("_lody/") {
+            m.early_notifications.push((method.clone(),raw.clone()))
+        }
+        return []
+    }
+    if method == "session/update" { return m.handle_update_params(raw,now)? }
+    let c = std.json.Cursor.new(raw)
+    let caps = m.capabilities.features
+    if method == "_lody/rate_limits/update" && caps.contains("rateLimits") && ext_limits(c) {
+        return [m.signal("rate_limits",raw,now)]
+    }
+    if ext_str(c,"sessionId") != m.native_id { return [] }
+    if method == "_lody/session/prompt_suggestion" && caps.contains("promptSuggestions") && ext_suggestion(c) {
+        return [m.signal("prompt_suggestion",raw,now)]
+    }
+    if method == "_lody/session/activity_update" && caps.contains("sessionActivity") && ext_v1(c)
+        && ext_member(c,"state",["idle","running","requires_action"]) && acp_json_opt_u64(c,"backgroundTaskCount").is_some() {
+        return [m.signal("session_activity",raw,now)]
+    }
+    if method == "_lody/session/usage_update" && caps.contains("usage") {
+        let events: Vec<DriverEvent> = []
+        m.meter_usage(c,now,mut events)
+        return events
+    }
+    if method == "_lody/subagents/event" && caps.contains("subagentEvents") && ext_subagent(c) {
+        let id = ext_str(c,"runId")
+        if ext_str(c,"type") == "snapshot" && acp_json_opt_field(c,"snapshot") is .Some(s) {
+            if ext_member(s,"state",["running","pending"]) {
+                m.runs.insert(id.clone())
+            } else {
+                let _ = m.runs.remove(id)
+            }
+        }
+        let safe = acp_public_json(c)
+        if safe.len() <= ACP_TOOL_PAYLOAD_CAP_BYTES { return [m.signal("subagent",safe,now)] }
+
+        // Keep a Core snapshot consumable by the same lifecycle handler even
+        // when its free-form summary is too large for the event stream.
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_u64("version",1)
+        w.field_str("sessionId",m.native_id)
+        w.field_str("runId",id)
+        w.field_str("type",ext_str(c,"type"))
+        if ext_str(c,"type") == "snapshot" && acp_json_opt_field(c,"snapshot") is .Some(s)
+            && acp_json_opt_field(s,"support") is .Some(support) {
+            w.key("snapshot")
+            w.begin_object()
+            w.field_str("state",ext_str(s,"state"))
+            w.field_bool("outputIncomplete",true)
+            w.key("support")
+            w.begin_object()
+            for key in ["stream","progress","outputRead","cancel"] {
+                if ext_field(support,key) is .Some(field) { w.field_raw(key,ext_raw(field)) ?? () }
+            }
+            w.end_object()
+            w.end_object()
+            w.end_object()
+            return [m.signal("subagent",w.finish(),now)]
+        }
+        w.field_bool("outputIncomplete",true)
+        w.field_str("reason","payload_limit")
+        w.end_object()
+        return [m.signal("subagent_truncated",w.finish(),now)]
+    }
+    if (method == "_lody/session/steer_applied" || method == "session/steer_applied") && caps.contains("steering") {
+        let id = ext_str(c,"steerId")
+        if m.steers.remove(id) is .Some((turn,text)) && m.approval_gate.active_turn_id == .Some(turn.clone()) {
+            return [m.emit(.SteerApplied { turn_id: turn, steer_id: id, text },now)]
+        }
+    }
+    []
+}
+
+pub fn AcpSessionMachine.disconnect_runs(mut m: AcpSessionMachine, now: u64, mut events: Vec<DriverEvent>) {
+    if m.capabilities.features.contains("sessionActivity") {
+        let sid = std.json.encode<str>(m.native_id)
+        events.push(m.signal("session_activity","{\"sessionId\":$sid,\"state\":\"idle\",\"backgroundTaskCount\":0,\"version\":1}",now))
+    }
+    let runs = std.mem.replace(mut m.runs,Set.new())
+    let ids = runs.items_view()
+    for i in 0..ids.len() {
+        let id = std.json.encode<str>(ids[i])
+        let session = std.json.encode<str>(m.native_id)
+        let data = "{\"sessionId\":$session,\"runId\":$id,\"state\":\"unknown\",\"outputIncomplete\":true,\"reason\":\"disconnected\"}"
+        events.push(m.signal("subagent_lost",data,now))
+    }
+}
+
+pub fn AcpSessionMachine.steer_event(mut m: AcpSessionMachine, turn: str, id: str, outcome: str, now: u64) -> DriverEvent {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("turnId",turn)
+    w.field_str("steerId",id)
+    w.field_str("outcome",outcome)
+    w.end_object()
+    m.signal("steer_receipt",w.finish(),now)
+}
+
+pub fn AcpSessionMachine.project_metadata(mut m: AcpSessionMachine, u: std.json.Cursor, now: u64, mut events: Vec<DriverEvent>) {
+    let .Some(meta) = ext_meta(u) else { return }
+    let caps = m.capabilities.features
+    let call = ext_str(u,"toolCallId")
+    let kind = ext_str(u,"sessionUpdate")
+    let w = std.json.Writer.with_capacity(196)
+    w.begin_object()
+    if !call.is_empty() && (kind == "tool_call" || kind == "tool_call_update") {
+        w.field_str("callId",call)
+        if ext_member(meta,"toolName",["ImageGeneration","CronCreate","CronDelete","CronList","ScheduleWakeup"]) {
+            w.field_str("toolName",ext_str(meta,"toolName"))
+        }
+        if acp_json_opt_field(meta,"activity") is .Some(a) && caps.contains("compaction") && ext_v1(a)
+            && ext_member(a,"kind",["context_compaction","retry"]) {
+            w.field_raw("activity",ext_raw(a)) ?? ()
+        }
+        if acp_json_opt_field(meta,"task") is .Some(t) && ext_v1(t) && !ext_str(t,"taskId").is_empty()
+            && ext_member(t,"status",["pending","in_progress","completed","failed"]) {
+            let task_kind = ext_str(t,"kind")
+            if (task_kind == "subagent" && caps.contains("subagents")) || caps.contains("tasks.$task_kind") {
+                w.field_raw("task",ext_raw(t)) ?? ()
+            }
+        }
+        if kind == "tool_call" && caps.contains("mcpApps") && acp_json_opt_field(meta,"mcpApp") is .Some(app)
+            && ext_v1(app) && ext_str(app,"resourceUri").starts_with("ui://")
+            && !ext_str(app,"server").is_empty() && !ext_str(app,"tool").is_empty() {
+            m.apps.insert(call.clone())
+            w.field_raw("app",ext_raw(app)) ?? ()
+        }
+    }
+    if caps.contains("sessionTitle") && kind == "session_info_update"
+        && ext_member(meta,"titleSource",["explicit","generated","fallback","unset"]) {
+        w.field_str("titleSource",ext_str(meta,"titleSource"))
+    }
+    if (caps.contains("goal") || caps.contains("goalSnapshots")) && ext_goal_snapshot(meta) is .Some(goal) {
+        w.field_raw("goal",ext_raw(goal)) ?? ()
+    }
+    if acp_json_opt_field(meta,"notice") is .Some(n) && ext_member(n,"level",["info","warning","error"])
+        && acp_json_opt_str(n,"message").is_some() { w.field_raw("notice",ext_raw(n)) ?? () }
+    if ext_member(meta,"messagePhase",["commentary","final_answer"]) {
+        w.field_str("phase",ext_str(meta,"messagePhase"))
+    }
+    if acp_json_opt_str(meta,"turnId") is .Some(t) { w.field_str("nativeTurnId",t) }
+    w.end_object()
+    let data = w.finish()
+    if data != "{}" { events.push(m.signal("session_metadata",data,now)) }
+}
+
+pub fn ext_goal_snapshot(c: std.json.Cursor) -> Option<std.json.Cursor> {
+    let .Some(g) = ext_field(c,"goal") else { return .None }
+    if acp_json_kind_or_null(g) == .Null { return .Some(g) }
+    if ext_str(g,"objective").trim().is_empty()
+        || !ext_member(g,"status",["active","paused","blocked","limited","complete"]) { return .None }
+    .Some(g)
+}

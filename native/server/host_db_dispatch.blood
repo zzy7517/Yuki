@@ -1,0 +1,1758 @@
+namespace yuki_server
+
+// ============================================================================
+// Transactional Session Turn Commits & Normalized `execution_dispatch` Ledger
+// (Migration 0085: `execution_dispatch` table replaces `setting('execution.dispatch.*')`)
+// ============================================================================
+
+/// Parameters for one atomic Blood-side product session turn + usage ledger commit.
+pub struct HostTurnCommit {
+    pub session_id: str
+    pub entry_id: str
+    pub text: str
+    pub turn_id: str
+    pub thread_id: str
+    pub task_run_id: str
+    pub request_key: str
+    pub provider: str
+    pub model: str
+    pub input: i64
+    pub output: i64
+    pub remote_seq: i64
+    pub usage_seq: i64
+    pub charged_input: i64
+    pub charged_output: i64
+    pub at: i64
+}
+
+/// Committed cursors and row counters returned after `host_commit_session_turn`.
+pub struct HostTurnCommitResult {
+    pub session_id: str
+    pub entry_seq: i64
+    pub remote_seq: i64
+    pub usage_seq: i64
+    pub usage_inserted: i64
+}
+
+/// Atomic commit input for a completed live ACP turn in standalone Blood Host.
+pub struct HostLiveTurnCommit {
+    pub session_id: str
+    pub conversation_id: Option<str>
+    pub task_id: Option<str>
+    pub task_run_id: Option<str>
+    pub agent_id: str
+    pub native_id: str
+    pub turn_id: str
+    pub user_entry_id: str
+    pub user_text: str
+    pub assistant_entry_id: str
+    pub assistant_text: str
+    pub status: str
+    pub error: Option<str>
+    pub request_key: str
+    pub provider: str
+    pub model: str
+    pub input: i64
+    pub output: i64
+    pub remote_seq: i64
+    pub usage_seq: i64
+    pub charged_input: i64
+    pub charged_output: i64
+    pub at: i64
+    pub batch: Option<SessionCommitBatch> = .None
+    pub context_saved: Option<SessionContextSaved> = .None
+    pub reply_snap: Option<HostReplySnapshot> = .None
+    pub fork_session: Option<str> = .None
+    pub fork_anchor: Option<str> = .None
+    pub briefing_seen_seq: Option<i64> = .None
+}
+
+/// Outcome of attempting an atomic `Pending -> Claimed` CAS transition on `execution_dispatch`.
+pub enum DispatchClaimOutcome {
+    Claimed { record: DispatchLedgerRecord }
+    Missing
+    AlreadyCancelled
+    AlreadyCommitted { ack_json: str }
+    AlreadyClaimed { run_token: str, turn_gen: u64 }
+    AlreadyFailed
+    ConfigVersionMismatch { expected: u64, actual: u64 }
+}
+
+/// Outcome of atomic turn commit + dispatch ledger completion + idempotent ack replay.
+pub enum DispatchCommitOutcome {
+    Committed { result: HostTurnCommitResult, ack_json: str }
+    IdempotentReplay { result: HostTurnCommitResult, ack_json: str }
+    StaleFence { detail: str }
+}
+
+priv fn host_db_i64_to_u64(v: i64) -> u64 {
+    if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+priv fn host_db_nonempty_opt(val: Option<str>) -> Option<str> {
+    match val {
+        .Some(s) if !s.is_empty() => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Builds a Node `AgentMessage` JSON payload compatible with `apps/host/src/sessions/store.ts`.
+priv fn host_build_assistant_message_json(commit: HostTurnCommit) -> str {
+    let total = commit.input + commit.output
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", commit.text)
+    w.end_object()
+    w.end_array()
+    w.field_str("api", "messages")
+    w.field_str("provider", commit.provider)
+    w.field_str("model", commit.model)
+    w.key("usage")
+    w.begin_object()
+    w.field_i64("input", commit.input)
+    w.field_i64("output", commit.output)
+    w.field_i64("cacheRead", 0)
+    w.field_i64("cacheWrite", 0)
+    w.field_i64("totalTokens", total)
+    w.key("cost")
+    w.begin_object()
+    w.field_i64("input", 0)
+    w.field_i64("output", 0)
+    w.field_i64("cacheRead", 0)
+    w.field_i64("cacheWrite", 0)
+    w.field_i64("total", 0)
+    w.end_object()
+    w.end_object()
+    w.field_str("stopReason", "stop")
+    w.field_i64("timestamp", commit.at)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a `session.charged_usage` JSON baseline compatible with `parseChargedBaseline` (`counters.ts`).
+priv fn host_build_charged_usage_json(input: i64, output: i64) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.key("root")
+    w.begin_object()
+    w.field_i64("input", input)
+    w.field_i64("output", output)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds a Node `AgentMessage` JSON payload for a user message (`sessions/store.ts` parity).
+priv fn host_build_user_message_json(text: str, at: i64) -> str {
+    let w = std.json.Writer.with_capacity(128 + text.len())
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.field_i64("timestamp", at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn host_build_live_assistant_json(c: HostLiveTurnCommit) -> str {
+    let total = c.input + c.output
+    let stop_reason = if c.status == "aborted" {
+        "aborted"
+    } else if c.status == "failed" {
+        "error"
+    } else {
+        "stop"
+    }
+    let w = std.json.Writer.with_capacity(256 + c.assistant_text.len())
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", c.assistant_text)
+    w.end_object()
+    w.end_array()
+    w.field_str("api", "messages")
+    w.field_str("provider", c.provider)
+    w.field_str("model", c.model)
+    w.key("usage")
+    w.begin_object()
+    w.field_i64("input", c.input)
+    w.field_i64("output", c.output)
+    w.field_i64("cacheRead", 0)
+    w.field_i64("cacheWrite", 0)
+    w.field_i64("totalTokens", total)
+    w.key("cost")
+    w.begin_object()
+    w.field_i64("input", 0)
+    w.field_i64("output", 0)
+    w.field_i64("cacheRead", 0)
+    w.field_i64("cacheWrite", 0)
+    w.field_i64("total", 0)
+    w.end_object()
+    w.end_object()
+    w.field_str("stopReason", stop_reason)
+    w.field_i64("timestamp", c.at)
+    w.end_object()
+    w.finish()
+}
+
+/// Atomically commits a Blood-side session transcript entry (`session_entry`), turn attribution
+/// (`usage_turn`), request usage row (`usage`), and updated session cursors (`last_seq`,
+/// `remote_seq`, `usage_seq`, `charged_usage`) inside a single SQLite IMMEDIATE transaction.
+/// Exact schema parity with Node Host `SessionStore.append` / `applyCommitBatch`.
+pub fn host_commit_session_turn(
+    db: SqliteDb,
+    commit: HostTurnCommit,
+) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
+    if commit.session_id.is_empty() || commit.entry_id.is_empty() || commit.request_key.is_empty() {
+        fail ServerError.InvalidArg { detail: "sessionId, entryId, and requestKey must be non-empty" }
+    }
+    db.with_transaction() {
+        // 1. Read authoritative session metadata & current monotonic cursors inside transaction.
+        let (agent_id, conv_id, task_id, native_id, last_seq, cur_remote_seq, cur_usage_seq) = {
+            let sel = db.prepare(
+                "SELECT agent_id, conversation_id, task_id, native_id, last_seq, remote_seq, usage_seq FROM session WHERE id = ?1;",
+            )?
+            defer sel.finalize_quiet()
+            sel.bind_text(1, commit.session_id)?
+            match sel.step()? {
+                .Done => fail ServerError.InvalidArg { detail: "session '${commit.session_id}' not found" },
+                .Row => (
+                    sel.column_text(0)?,
+                    sel.column_text_opt(1)?,
+                    sel.column_text_opt(2)?,
+                    sel.column_text_opt(3)?,
+                    sel.column_i64(4),
+                    sel.column_i64_opt(5)?,
+                    sel.column_i64_opt(6)?,
+                ),
+            }
+        }
+
+        // 2. Deduplicate entry by (session_id, entry_id) or append at last_seq + 1.
+        let existing_seq: Option<i64> = {
+            let dup_stmt = db.prepare(
+                "SELECT seq FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;",
+            )?
+            defer dup_stmt.finalize_quiet()
+            dup_stmt.bind_text(1, commit.session_id)?
+            dup_stmt.bind_text(2, commit.entry_id)?
+            match dup_stmt.step()? {
+                .Row => .Some(dup_stmt.column_i64(0)),
+                .Done => .None,
+            }
+        }
+
+        if existing_seq is .Some(_) {
+            // Retry after a lost acknowledgement. No other table may change on this path.
+            let remote = cur_remote_seq ?? 0
+            let usage = cur_usage_seq ?? 0
+            if commit.remote_seq > remote || commit.usage_seq > usage {
+                fail ServerError.InvalidArg { detail: "duplicate entry cannot advance session cursors" }
+            }
+            return HostTurnCommitResult {
+                session_id: commit.session_id.clone(),
+                entry_seq: last_seq,
+                remote_seq: remote,
+                usage_seq: usage,
+                usage_inserted: 0,
+            }
+        }
+        if (cur_remote_seq is .Some(cr) && commit.remote_seq <= cr)
+            || (cur_usage_seq is .Some(cu) && commit.usage_seq <= cu)
+        {
+            fail ServerError.InvalidArg { detail: "stale turn cannot append a transcript entry" }
+        }
+
+        let next_seq = last_seq + 1
+        let msg_json = host_build_assistant_message_json(commit)
+        {
+            let ins_e = db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins_e.finalize_quiet()
+            ins_e.bind_text(1, commit.session_id)?
+            ins_e.bind_i64(2, next_seq)?
+            ins_e.bind_text(3, commit.entry_id)?
+            ins_e.bind_text(4, msg_json)?
+            ins_e.bind_i64(5, commit.at)?
+            let _ = ins_e.step()?
+        }
+
+        // 3. Insert usage_turn attribution when task_run_id & turn_id are provided.
+        let thread = if !commit.thread_id.is_empty() {
+            commit.thread_id.clone()
+        } else {
+            match native_id {
+                .Some(n) => n.clone(),
+                .None => "root",
+            }
+        }
+        if !commit.turn_id.is_empty() && !commit.task_run_id.is_empty() {
+            let ut = db.prepare(
+                "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
+            )?
+            defer ut.finalize_quiet()
+            ut.bind_text(1, commit.session_id)?
+            ut.bind_text(2, thread)?
+            ut.bind_text(3, commit.turn_id)?
+            ut.bind_text(4, commit.task_run_id)?
+            let _ = ut.step()?
+        }
+
+        // 4. A new entry requires a new usage request in the same transaction.
+        let total = commit.input + commit.output
+        {
+            let u_stmt = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, 'ok', NULL, ?12, ?13, NULL, ?14, ?15, 'live');",
+            )?
+            defer u_stmt.finalize_quiet()
+            u_stmt.bind_i64(1, commit.at)?
+            u_stmt.bind_text(2, commit.session_id)?
+            u_stmt.bind_text(3, agent_id)?
+            u_stmt.bind_opt_text(4, conv_id)?
+            u_stmt.bind_opt_text(5, task_id)?
+            u_stmt.bind_opt_text(6, if commit.task_run_id.is_empty() { .None } else { .Some(commit.task_run_id.clone()) })?
+            u_stmt.bind_text(7, commit.provider)?
+            u_stmt.bind_text(8, commit.model)?
+            u_stmt.bind_i64(9, commit.input)?
+            u_stmt.bind_i64(10, commit.output)?
+            u_stmt.bind_i64(11, total)?
+            u_stmt.bind_opt_text(12, native_id)?
+            u_stmt.bind_text(13, thread)?
+            u_stmt.bind_opt_text(14, if commit.turn_id.is_empty() { .None } else { .Some(commit.turn_id.clone()) })?
+            u_stmt.bind_text(15, commit.request_key)?
+            let _ = u_stmt.step()?
+        }
+
+        // 5. Publish the new cursors and baseline together.
+        let final_charged_json = host_build_charged_usage_json(commit.charged_input, commit.charged_output)
+        {
+            let upd = db.prepare(
+                "UPDATE session SET last_seq = ?1, updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END, remote_seq = ?3, usage_seq = ?4, charged_usage = ?5 WHERE id = ?6;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, next_seq)?
+            upd.bind_i64(2, commit.at)?
+            upd.bind_i64(3, commit.remote_seq)?
+            upd.bind_i64(4, commit.usage_seq)?
+            upd.bind_text(5, final_charged_json)?
+            upd.bind_text(6, commit.session_id)?
+            let _ = upd.step()?
+        }
+
+        HostTurnCommitResult {
+            session_id: commit.session_id.clone(),
+            entry_seq: next_seq,
+            remote_seq: commit.remote_seq,
+            usage_seq: commit.usage_seq,
+            usage_inserted: 1,
+        }
+    }?
+}
+
+pub fn host_db_has_entry(db: SqliteDb, sid: str, entry_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT 1 FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, sid)?
+    stmt.bind_text(2, entry_id)?
+    stmt.step()? is .Row
+}
+
+/// Inner transactional body of live turn commit (caller holds `BEGIN IMMEDIATE`).
+priv fn host_db_commit_live_turn_tx(
+    db: SqliteDb,
+    c: HostLiveTurnCommit,
+    schedule_run_id: Option<str>,
+) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
+    let (last_seq, cur_remote_seq, cur_usage_seq, cur_charged) = {
+        let sel = db.prepare(
+            "SELECT last_seq, remote_seq, usage_seq, charged_usage FROM session WHERE id = ?1;",
+        )?
+        defer sel.finalize_quiet()
+        sel.bind_text(1, c.session_id)?
+        match sel.step()? {
+            .Done => fail ServerError.InvalidArg { detail: "session '${c.session_id}' not found" },
+            .Row => (
+                sel.column_i64(0),
+                sel.column_i64_opt(1)?,
+                sel.column_i64_opt(2)?,
+                sel.column_text_opt(3)?,
+            ),
+        }
+    }
+
+    let seq_cursor = last_seq
+    let before_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
+    let has_a = host_db_has_entry(db, c.session_id, c.assistant_entry_id)?
+    let final_remote_seq = match cur_remote_seq {
+        .Some(cr) => if cr > c.remote_seq { cr } else { c.remote_seq },
+        .None => c.remote_seq,
+    }
+    let final_usage_seq = match cur_usage_seq {
+        .Some(cu) => if cu > c.usage_seq { cu } else { c.usage_seq },
+        .None => c.usage_seq,
+    }
+
+    let need_turn_usage = true
+    if c.batch is .Some(batch) {
+        need_turn_usage = batch.usage_deltas.is_empty()
+        let ack = host_db_apply_commit_batch_tx(db, batch, c.task_run_id, c.at)?
+        if !ack.ok {
+            fail ServerError.Sqlite { code: 1, detail: ack.error ?? "applyCommitBatch failed" }
+        }
+        seq_cursor = ack.committed_entry_seq
+        if ack.committed_remote_seq is .Some(rs) && rs > final_remote_seq {
+            final_remote_seq = rs
+        }
+        if final_remote_seq >= 0i64 {
+            let ru = db.prepare("UPDATE session SET remote_seq = CASE WHEN remote_seq IS NULL OR ?1 > remote_seq THEN ?1 ELSE remote_seq END WHERE id = ?2;")?
+            defer ru.finalize_quiet()
+            ru.bind_i64(1, final_remote_seq)?
+            ru.bind_text(2, c.session_id)?
+            let _ = ru.step()?
+        }
+        if host_sql_query_opt_i64_1(db, "SELECT usage_seq FROM session WHERE id = ?1;", c.session_id)? is .Some(u_seq) {
+            if u_seq > final_usage_seq { final_usage_seq = u_seq }
+        }
+        if c.context_saved is .Some(ctx_s) {
+            host_db_save_session_context_tx(db, c.session_id, ctx_s)?
+        }
+    } else {
+        // 1. User session_entry (idempotent on entry_id).
+        if !c.user_entry_id.is_empty() && !host_db_has_entry(db, c.session_id, c.user_entry_id)? {
+            seq_cursor += 1
+            let u_json = host_build_user_message_json(c.user_text, c.at)
+            let ins_u = db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins_u.finalize_quiet()
+            ins_u.bind_text(1, c.session_id)?
+            ins_u.bind_i64(2, seq_cursor)?
+            ins_u.bind_text(3, c.user_entry_id)?
+            ins_u.bind_text(4, u_json)?
+            ins_u.bind_i64(5, c.at)?
+            let _ = ins_u.step()?
+        }
+
+        // 2. Assistant session_entry (idempotent on entry_id).
+        if !has_a {
+            seq_cursor += 1
+            let a_json = host_build_live_assistant_json(c)
+            let ins_a = db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins_a.finalize_quiet()
+            ins_a.bind_text(1, c.session_id)?
+            ins_a.bind_i64(2, seq_cursor)?
+            ins_a.bind_text(3, c.assistant_entry_id)?
+            ins_a.bind_text(4, a_json)?
+            ins_a.bind_i64(5, c.at)?
+            let _ = ins_a.step()?
+        }
+    }
+
+    if need_turn_usage {
+        // 4. `usage_turn` row (exact attribution for turns / task runs).
+        let thread = if c.native_id.is_empty() { "root" } else { c.native_id.clone() }
+        let run_attr = match c.task_run_id {
+            .Some(rid) if !rid.is_empty() => rid.clone(),
+            _ => "chat-${c.turn_id}",
+        }
+        if !c.turn_id.is_empty() {
+            let ut = db.prepare(
+                "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
+            )?
+            defer ut.finalize_quiet()
+            ut.bind_text(1, c.session_id)?
+            ut.bind_text(2, thread)?
+            ut.bind_text(3, c.turn_id)?
+            ut.bind_text(4, run_attr)?
+            let _ = ut.step()?
+        }
+
+        // 5. Idempotent `usage` row.
+        let total = c.input + c.output
+        let usage_status = if c.status == "aborted" {
+            "aborted"
+        } else if c.status == "failed" {
+            "error"
+        } else {
+            "ok"
+        }
+        {
+            let u_stmt = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, ?12, ?13, ?14, ?15, NULL, ?16, ?17, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+            )?
+            defer u_stmt.finalize_quiet()
+            u_stmt.bind_i64(1, c.at)?
+            u_stmt.bind_text(2, c.session_id)?
+            u_stmt.bind_text(3, c.agent_id)?
+            u_stmt.bind_opt_text(4, host_db_nonempty_opt(c.conversation_id))?
+            u_stmt.bind_opt_text(5, host_db_nonempty_opt(c.task_id))?
+            u_stmt.bind_opt_text(6, host_db_nonempty_opt(c.task_run_id))?
+            u_stmt.bind_text(7, c.provider)?
+            u_stmt.bind_text(8, c.model)?
+            u_stmt.bind_i64(9, c.input)?
+            u_stmt.bind_i64(10, c.output)?
+            u_stmt.bind_i64(11, total)?
+            u_stmt.bind_text(12, usage_status)?
+            u_stmt.bind_opt_text(13, host_db_nonempty_opt(c.error))?
+            u_stmt.bind_text(14, thread)?
+            u_stmt.bind_text(15, thread)?
+            u_stmt.bind_text(16, c.turn_id)?
+            u_stmt.bind_text(17, c.request_key)?
+            let _ = u_stmt.step()?
+        }
+    }
+
+    if c.batch.is_none() {
+
+        // 6. Monotonic session cursors + charged_usage baseline.
+        let is_stale = has_a
+            || (cur_remote_seq is .Some(cr) && c.remote_seq < cr)
+            || (cur_usage_seq is .Some(cu) && c.usage_seq < cu)
+        let final_charged = if is_stale {
+            match cur_charged {
+                .Some(ex) => ex.clone(),
+                .None => host_build_charged_usage_json(c.charged_input, c.charged_output),
+            }
+        } else {
+            host_build_charged_usage_json(c.charged_input, c.charged_output)
+        }
+        {
+            let upd = db.prepare(
+                "UPDATE session SET last_seq = ?1, native_id = COALESCE(?2, native_id), updated_at = CASE WHEN ?3 > updated_at THEN ?3 ELSE updated_at END, remote_seq = ?4, usage_seq = ?5, charged_usage = ?6 WHERE id = ?7;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, seq_cursor)?
+            upd.bind_opt_text(2, if c.native_id.is_empty() { .None } else { .Some(c.native_id.clone()) })?
+            upd.bind_i64(3, c.at)?
+            upd.bind_i64(4, final_remote_seq)?
+            upd.bind_i64(5, final_usage_seq)?
+            upd.bind_text(6, final_charged)?
+            upd.bind_text(7, c.session_id)?
+            let _ = upd.step()?
+        }
+        if c.context_saved is .Some(ctx_s) {
+            host_db_save_session_context_tx(db, c.session_id, ctx_s)?
+        }
+    }
+
+    // conversations.send already reserved both timeline entries. The reply id is
+    // the turn id, so a retry cannot append a second pair or finish a newer reply.
+    if c.conversation_id is .Some(cid) && (!has_a || c.batch.is_some()) {
+        let status = if c.status == "aborted" { "stopped" } else if c.status == "failed" { "failed" } else { "done" }
+        let code_opt: Option<str> = if status == "failed" { .Some("failed") } else if status == "stopped" { .Some("stopped") } else { .None }
+        if c.reply_snap is .Some(snap) {
+            let final_snap = snap
+            if status == "failed" && final_snap.text.is_empty() {
+                final_snap.text = acp_reply_failure_text(c.error)
+            }
+            host_db_finish_reply_full(db, c.turn_id, status, final_snap, code_opt, c.error, c.fork_session, c.fork_anchor, c.at)?
+        } else if status == "failed" && c.assistant_text.is_empty() {
+            host_db_finish_reply(db, c.turn_id, status, acp_reply_failure_text(c.error), c.at)?
+        } else {
+            host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
+        }
+        if c.briefing_seen_seq is .Some(bseq) {
+            let upd = db.prepare(
+                "UPDATE participant SET last_seq = MAX(last_seq, ?1)
+                 WHERE conversation_id=?2 AND session_id=?3;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, bseq)?
+            upd.bind_text(2, cid)?
+            upd.bind_text(3, c.session_id)?
+            let _ = upd.step()?
+        } else {
+            let upd = db.prepare(
+                "UPDATE participant SET last_seq = MAX(last_seq, COALESCE((SELECT seq FROM message WHERE id=?1), last_seq))
+                 WHERE conversation_id=?2 AND session_id=?3;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, c.turn_id)?
+            upd.bind_text(2, cid)?
+            upd.bind_text(3, c.session_id)?
+            let _ = upd.step()?
+        }
+    }
+    let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
+
+    // 7. Atomically settle `task_run` + `task` status via `dt_finish_task_run_tx` (`M-065`/`M-066`):
+    // failure/abort/cancel ONLY update `task_run.status` (NEVER cancelling `task.status`);
+    // completed non-swarm executor runs transition to `in_review` or trigger Bug Review.
+    if c.task_run_id is .Some(rid) && !rid.is_empty() {
+        let run_st = if c.status == "aborted" { "interrupted" } else if c.status == "failed" { "failed" } else { "completed" }
+        let exec_mode = match c.task_id {
+            .Some(tid) if !tid.is_empty() => host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", tid)? ?? "single",
+            _ => "single",
+        }
+        if c.task_id is .Some(tid) && !tid.is_empty() && !(exec_mode == "swarm" && run_st == "completed") {
+            let sum_opt: Option<str> = if run_st == "completed" && !c.assistant_text.trim().is_empty() { .Some(c.assistant_text.clone()) } else { .None }
+            let _ = dt_finish_task_run_tx(db, tid, rid, run_st, c.error, sum_opt, .None, c.at)?
+        } else {
+            let tr = db.prepare("UPDATE task_run SET status = ?1, error = ?2, last_event_at = ?3, finished_at = ?4, reported = 1 WHERE id = ?5;")?
+            defer tr.finalize_quiet()
+            tr.bind_text(1, run_st)?
+            tr.bind_opt_text(2, host_db_nonempty_opt(c.error))?
+            tr.bind_i64(3, c.at)?
+            tr.bind_i64(4, c.at)?
+            tr.bind_text(5, rid)?
+            let _ = tr.step()?
+        }
+    }
+
+    if schedule_run_id is .Some(id) {
+        let status = if c.status == "completed" { "succeeded" } else { "failed" }
+        let capped = prompt_utf8_prefix(c.assistant_text, HOST_DSCHED_MAX_OUTPUT_CHARS)
+        host_db_settle_schedule_run(db, id, status, .Some(capped), c.error, c.at)?
+    }
+
+    HostTurnCommitResult {
+        session_id: c.session_id.clone(),
+        entry_seq: seq_cursor,
+        remote_seq: final_remote_seq,
+        usage_seq: final_usage_seq,
+        usage_inserted: after_usage - before_usage,
+    }
+}
+
+// ============================================================================
+// Normalized `execution_dispatch` Table CRUD (Migration 0085)
+// ============================================================================
+
+priv fn host_db_read_dispatch_row(
+    stmt: SqliteStmt,
+) -> Option<DispatchLedgerRecord> needs { SqliteFfi } fails { ServerError } {
+    let dispatch_key = stmt.column_text(0)?
+    let session_id = stmt.column_text(1)?
+    let source_kind = stmt.column_text(2)?
+    let source_id = stmt.column_text(3)?
+    let turn_id = stmt.column_text(4)?
+    let .Some(source) = run_source_from_parts(source_kind, source_id) else {
+        return .None
+    }
+    let machine_id = stmt.column_text(5)?
+    let agent_id = stmt.column_text(6)?
+    let runtime_id = stmt.column_text(7)?
+    let profile_id = stmt.column_text_opt(8)?
+    let model = stmt.column_text(9)?
+    let role = stmt.column_text(10)?
+    let config_version = host_db_i64_to_u64(stmt.column_i64(11))
+    let phase_raw = stmt.column_text(12)?
+    let .Some(phase) = dispatch_phase_from_str(phase_raw) else {
+        return .None
+    }
+    let host_epoch = stmt.column_i64(13)
+    let turn_gen = host_db_i64_to_u64(stmt.column_i64(14))
+    let run_token = stmt.column_text(15)?
+    let conn_gen = host_db_i64_to_u64(stmt.column_i64(16))
+    let native_id = stmt.column_text_opt(17)?
+    let committed_remote_seq = stmt.column_i64_opt(18)?
+    let committed_entry_seq = stmt.column_i64(19)
+    let ack_json = stmt.column_text_opt(20)?
+    let delivery_attempts = host_db_i64_to_u64(stmt.column_i64(21))
+    let updated_at = stmt.column_i64(22)
+
+    .Some(DispatchLedgerRecord {
+        dispatch_key,
+        run_ref: RunRef { session_id, source, turn_id },
+        config_ref: RuntimeConfigRef {
+            machine_id,
+            agent_id,
+            runtime_id,
+            profile_id,
+            model,
+            role,
+            config_version,
+        },
+        phase,
+        host_epoch,
+        turn_gen,
+        run_token,
+        conn_gen,
+        native_id,
+        committed_remote_seq,
+        committed_entry_seq,
+        ack_json,
+        delivery_attempts,
+        updated_at,
+    })
+}
+
+priv fn host_db_upsert_dispatch_row(
+    db: SqliteDb,
+    rec: DispatchLedgerRecord,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO execution_dispatch (
+           dispatch_key, session_id, source_kind, source_id, turn_id,
+           machine_id, agent_id, runtime_id, profile_id, model, role, config_version,
+           phase, host_epoch, turn_gen, run_token, conn_gen,
+           native_id, committed_remote_seq, committed_entry_seq, ack_json,
+           delivery_attempts, updated_at
+         ) VALUES (
+           ?1, ?2, ?3, ?4, ?5,
+           ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+           ?13, ?14, ?15, ?16, ?17,
+           ?18, ?19, ?20, ?21,
+           ?22, ?23
+         )
+         ON CONFLICT(dispatch_key) DO UPDATE SET
+           session_id = excluded.session_id,
+           source_kind = excluded.source_kind,
+           source_id = excluded.source_id,
+           turn_id = excluded.turn_id,
+           machine_id = excluded.machine_id,
+           agent_id = excluded.agent_id,
+           runtime_id = excluded.runtime_id,
+           profile_id = excluded.profile_id,
+           model = excluded.model,
+           role = excluded.role,
+           config_version = excluded.config_version,
+           phase = excluded.phase,
+           host_epoch = excluded.host_epoch,
+           turn_gen = excluded.turn_gen,
+           run_token = excluded.run_token,
+           conn_gen = excluded.conn_gen,
+           native_id = excluded.native_id,
+           committed_remote_seq = excluded.committed_remote_seq,
+           committed_entry_seq = excluded.committed_entry_seq,
+           ack_json = excluded.ack_json,
+           delivery_attempts = excluded.delivery_attempts,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, rec.dispatch_key)?
+    stmt.bind_text(2, rec.run_ref.session_id)?
+    stmt.bind_text(3, rec.run_ref.source.tag())?
+    stmt.bind_text(4, rec.run_ref.source.id())?
+    stmt.bind_text(5, rec.run_ref.turn_id)?
+    stmt.bind_text(6, rec.config_ref.machine_id)?
+    stmt.bind_text(7, rec.config_ref.agent_id)?
+    stmt.bind_text(8, rec.config_ref.runtime_id)?
+    stmt.bind_opt_text(9, rec.config_ref.profile_id)?
+    stmt.bind_text(10, rec.config_ref.model)?
+    stmt.bind_text(11, rec.config_ref.role)?
+    stmt.bind_i64(12, rec.config_ref.config_version.to_i64())?
+    stmt.bind_text(13, rec.phase.as_str())?
+    stmt.bind_i64(14, rec.host_epoch)?
+    stmt.bind_i64(15, rec.turn_gen.to_i64())?
+    stmt.bind_text(16, rec.run_token)?
+    stmt.bind_i64(17, rec.conn_gen.to_i64())?
+    stmt.bind_opt_text(18, rec.native_id)?
+    stmt.bind_opt_i64(19, rec.committed_remote_seq)?
+    stmt.bind_i64(20, rec.committed_entry_seq)?
+    stmt.bind_opt_text(21, rec.ack_json)?
+    stmt.bind_i64(22, rec.delivery_attempts.to_i64())?
+    stmt.bind_i64(23, rec.updated_at)?
+    let _ = stmt.step()?
+}
+
+/// Reads a persisted `DispatchLedgerRecord` from the normalized `execution_dispatch` table.
+pub fn host_db_dispatch_get(
+    db: SqliteDb,
+    dispatch_key: str,
+) -> Option<DispatchLedgerRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT dispatch_key, session_id, source_kind, source_id, turn_id,
+                machine_id, agent_id, runtime_id, profile_id, model, role, config_version,
+                phase, host_epoch, turn_gen, run_token, conn_gen,
+                native_id, committed_remote_seq, committed_entry_seq, ack_json,
+                delivery_attempts, updated_at
+         FROM execution_dispatch WHERE dispatch_key = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, dispatch_key)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => host_db_read_dispatch_row(stmt)?,
+    }
+}
+
+/// Lists all persisted `DispatchLedgerRecord` rows currently in `phase` using the `phase` index.
+pub fn host_db_list_dispatches_by_phase(
+    db: SqliteDb,
+    phase: DispatchPhase,
+) -> Vec<DispatchLedgerRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT dispatch_key, session_id, source_kind, source_id, turn_id,
+                machine_id, agent_id, runtime_id, profile_id, model, role, config_version,
+                phase, host_epoch, turn_gen, run_token, conn_gen,
+                native_id, committed_remote_seq, committed_entry_seq, ack_json,
+                delivery_attempts, updated_at
+         FROM execution_dispatch WHERE phase = ?1 ORDER BY updated_at ASC, dispatch_key ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, phase.as_str())?
+    let out: Vec<DispatchLedgerRecord> = []
+    while stmt.step()? is .Row {
+        if host_db_read_dispatch_row(stmt)? is .Some(rec) {
+            out.push(move rec)
+        }
+    }
+    out
+}
+
+/// Inserts a `Pending` dispatch ledger row inside the caller's open SQLite transaction.
+/// Never overwrites an existing row (preserving `Cancelled`, `Claimed`, `Delivered`, `Committed`, `Failed`).
+pub fn host_db_dispatch_put_pending_tx(
+    db: SqliteDb,
+    run_ref: RunRef,
+    config_ref: RuntimeConfigRef,
+    host_epoch: i64,
+    now_ms: i64,
+) -> DispatchLedgerRecord needs { SqliteFfi } fails { ServerError } {
+    let dispatch_key = run_ref.dispatch_key("primary")
+    if host_db_dispatch_get(db, dispatch_key)? is .Some(existing) {
+        return existing
+    }
+    let rec = DispatchLedgerRecord {
+        dispatch_key: dispatch_key.clone(),
+        run_ref: run_ref.clone_ref(),
+        config_ref: config_ref.clone_ref(),
+        phase: .Pending,
+        host_epoch,
+        turn_gen: 0u64,
+        run_token: "",
+        conn_gen: 0u64,
+        native_id: .None,
+        committed_remote_seq: .None,
+        committed_entry_seq: 0i64,
+        ack_json: .None,
+        delivery_attempts: 0u64,
+        updated_at: now_ms,
+    }
+    host_db_upsert_dispatch_row(db, rec)?
+    rec
+}
+
+/// Performs an atomic `Pending -> Claimed` CAS transition inside the caller's open SQLite transaction.
+pub fn host_db_dispatch_cas_claim_tx(
+    db: SqliteDb,
+    dispatch_key: str,
+    host_epoch: i64,
+    expected_config_version: u64,
+    turn_gen: u64,
+    run_token: str,
+    conn_gen: u64,
+    now_ms: i64,
+) -> DispatchClaimOutcome needs { SqliteFfi } fails { ServerError } {
+    let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else {
+        return .Missing
+    }
+    match rec.phase {
+        .Cancelled => return .AlreadyCancelled,
+        .Committed => return .AlreadyCommitted { ack_json: rec.ack_json ?? "{}" },
+        .Claimed | .Delivered => return .AlreadyClaimed { run_token: rec.run_token, turn_gen: rec.turn_gen },
+        .Failed => return .AlreadyFailed,
+        .Pending => (),
+    }
+    if rec.config_ref.config_version != expected_config_version {
+        return .ConfigVersionMismatch {
+            expected: expected_config_version,
+            actual: rec.config_ref.config_version,
+        }
+    }
+    rec.phase = .Claimed
+    rec.host_epoch = host_epoch
+    rec.turn_gen = turn_gen
+    rec.run_token = run_token.clone()
+    rec.conn_gen = conn_gen
+    rec.updated_at = now_ms
+    let upd = db.prepare(
+        "UPDATE execution_dispatch
+         SET phase = 'claimed', host_epoch = ?1, turn_gen = ?2, run_token = ?3, conn_gen = ?4, updated_at = ?5
+         WHERE dispatch_key = ?6 AND phase = 'pending';",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_i64(1, host_epoch)?
+    upd.bind_i64(2, turn_gen.to_i64())?
+    upd.bind_text(3, run_token)?
+    upd.bind_i64(4, conn_gen.to_i64())?
+    upd.bind_i64(5, now_ms)?
+    upd.bind_text(6, dispatch_key)?
+    let _ = upd.step()?
+    .Claimed { record: rec }
+}
+
+/// Atomically cancels a dispatch BEFORE claim (`Pending` or absent -> `Cancelled`).
+/// Returns `true` if cancelled before claim (preventing any future delivery), or `false` if already claimed/delivered/committed.
+pub fn host_db_dispatch_cancel_before_claim(
+    db: SqliteDb,
+    dispatch_key: str,
+    run_ref: Option<RunRef>,
+    config_ref: Option<RuntimeConfigRef>,
+    host_epoch: i64,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        match host_db_dispatch_get(db, dispatch_key)? {
+            .Some(rec) => match rec.phase {
+                .Pending => {
+                    let upd = db.prepare(
+                        "UPDATE execution_dispatch SET phase = 'cancelled', updated_at = ?1 WHERE dispatch_key = ?2;",
+                    )?
+                    defer upd.finalize_quiet()
+                    upd.bind_i64(1, now_ms)?
+                    upd.bind_text(2, dispatch_key)?
+                    let _ = upd.step()?
+                    true
+                },
+                .Cancelled => true,
+                .Claimed | .Delivered | .Committed | .Failed => false,
+            },
+            .None => {
+                if run_ref is .Some(rr) && config_ref is .Some(cf) {
+                    let tomb = DispatchLedgerRecord {
+                        dispatch_key: dispatch_key.clone(),
+                        run_ref: rr.clone_ref(),
+                        config_ref: cf.clone_ref(),
+                        phase: .Cancelled,
+                        host_epoch,
+                        turn_gen: 0u64,
+                        run_token: "",
+                        conn_gen: 0u64,
+                        native_id: .None,
+                        committed_remote_seq: .None,
+                        committed_entry_seq: 0i64,
+                        ack_json: .None,
+                        delivery_attempts: 0u64,
+                        updated_at: now_ms,
+                    }
+                    host_db_upsert_dispatch_row(db, tomb)?
+                }
+                true
+            },
+        }
+    }?
+}
+
+/// Transitions a claimed dispatch (`Claimed -> Delivered`) strictly fenced by `ExecutionFence`.
+pub fn host_db_dispatch_mark_delivered(
+    db: SqliteDb,
+    dispatch_key: str,
+    fence: ExecutionFence,
+    native_id: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else { return false }
+        if rec.phase != .Claimed {
+            return false
+        }
+        let expected = ExecutionFence {
+            turn: TurnFence {
+                host_epoch: rec.host_epoch,
+                session_id: rec.run_ref.session_id.clone(),
+                turn_gen: rec.turn_gen,
+                run_token: rec.run_token.clone(),
+            },
+            conn_gen: rec.conn_gen,
+        }
+        if !expected.matches(fence) {
+            return false
+        }
+        let upd = db.prepare(
+            "UPDATE execution_dispatch
+             SET phase = 'delivered', native_id = ?1, delivery_attempts = delivery_attempts + 1, updated_at = ?2
+             WHERE dispatch_key = ?3 AND phase = 'claimed';",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_text(1, native_id)?
+        upd.bind_i64(2, now_ms)?
+        upd.bind_text(3, dispatch_key)?
+        let _ = upd.step()?
+        true
+    }?
+}
+
+/// Marks a non-committed, non-cancelled dispatch as `Failed` (respecting optional `ExecutionFence`).
+pub fn host_db_dispatch_mark_failed(
+    db: SqliteDb,
+    dispatch_key: str,
+    fence_opt: Option<ExecutionFence>,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else { return false }
+        if rec.phase == .Committed || rec.phase == .Cancelled {
+            return false
+        }
+        if fence_opt is .Some(fence) && rec.phase != .Pending {
+            let expected = ExecutionFence {
+                turn: TurnFence {
+                    host_epoch: rec.host_epoch,
+                    session_id: rec.run_ref.session_id.clone(),
+                    turn_gen: rec.turn_gen,
+                    run_token: rec.run_token.clone(),
+                },
+                conn_gen: rec.conn_gen,
+            }
+            if !expected.matches(fence) {
+                return false
+            }
+        }
+        let upd = db.prepare(
+            "UPDATE execution_dispatch SET phase = 'failed', updated_at = ?1 WHERE dispatch_key = ?2;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, now_ms)?
+        upd.bind_text(2, dispatch_key)?
+        let _ = upd.step()?
+        true
+    }?
+}
+
+/// Rebinds a surviving remote `Delivered` dispatch row to the current Host epoch
+/// and re-attached connection generation so replayed turn commit succeeds.
+pub fn host_db_dispatch_rebind(
+    db: SqliteDb,
+    dispatch_key: str,
+    host_epoch: i64,
+    conn_gen: u64,
+    native_id: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE execution_dispatch
+         SET host_epoch = ?1, conn_gen = ?2, native_id = ?3, updated_at = ?4
+         WHERE dispatch_key = ?5;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, host_epoch)?
+    stmt.bind_i64(2, conn_gen.to_i64())?
+    stmt.bind_text(3, native_id)?
+    stmt.bind_i64(4, now_ms)?
+    stmt.bind_text(5, dispatch_key)?
+    let _ = stmt.step()?
+}
+
+/// Atomically cancels any `Pending` dispatch ledger row matching `turn_id` (`Pending -> Cancelled`)
+/// so a queued reply stopped before claim stays cancelled across restarts with ZERO delivery.
+pub fn host_db_dispatch_cancel_pending_by_turn_id(
+    db: SqliteDb,
+    turn_id: str,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    if turn_id.is_empty() {
+        return 0u64
+    }
+    db.with_transaction() {
+        let stmt = db.prepare(
+            "UPDATE execution_dispatch
+             SET phase = 'cancelled', updated_at = ?1
+             WHERE phase = 'pending' AND (turn_id = ?2 OR source_id = ?2);",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, now_ms)?
+        stmt.bind_text(2, turn_id)?
+        let _ = stmt.step()?
+        host_db_i64_to_u64(db.query_i64("SELECT changes();")?)
+    }?
+}
+
+/// Atomically commits a live turn AND transitions `execution_dispatch` to `Committed`
+/// with its cached `SessionCommitAck` JSON inside a single SQLite `BEGIN IMMEDIATE` transaction:
+/// - Missing or empty `dispatch_key` ledger row: fails closed with `.StaleFence` and ZERO DB writes.
+/// - Already `Committed`: returns `.IdempotentReplay` with the ORIGINAL `ack_json` and ZERO DB writes/usage.
+/// - Mismatched `ExecutionFence` (`TurnFence` + `conn_gen`): returns `.StaleFence` with ZERO DB writes.
+/// - Any SQLite error rolls back BOTH turn rows/usage AND the ledger row so replay performs a single commit.
+pub fn host_db_dispatch_commit_and_ack(
+    db: SqliteDb,
+    dispatch_key: str,
+    fence: ExecutionFence,
+    c: HostLiveTurnCommit,
+    schedule_run_id: Option<str>,
+) -> DispatchCommitOutcome needs { SqliteFfi } fails { ServerError } {
+    if dispatch_key.is_empty() {
+        return .StaleFence {
+            detail: "missing dispatch_key for turn commit",
+        }
+    }
+    db.with_transaction() {
+        let .Some(rec) = host_db_dispatch_get(db, dispatch_key)? else {
+            return .StaleFence {
+                detail: "no dispatch ledger record found for '$dispatch_key'",
+            }
+        }
+        if rec.phase == .Committed {
+            let nat_id = match rec.native_id {
+                .Some(n) => n.clone(),
+                .None => c.native_id.clone(),
+            }
+            let ack_json = match rec.ack_json {
+                .Some(aj) => aj.clone(),
+                .None => execution_build_commit_ack_json(SessionCommitAck {
+                    conn_gen: rec.conn_gen,
+                    session_id: c.session_id.clone(),
+                    native_id: nat_id,
+                    turn_id: c.turn_id.clone(),
+                    batch_seq: 1u64,
+                    ok: true,
+                    committed_remote_seq: rec.committed_remote_seq,
+                    committed_entry_seq: rec.committed_entry_seq,
+                    error: .None,
+                }),
+            }
+            let rseq = rec.committed_remote_seq ?? c.remote_seq
+            return .IdempotentReplay {
+                result: HostTurnCommitResult {
+                    session_id: c.session_id.clone(),
+                    entry_seq: rec.committed_entry_seq,
+                    remote_seq: rseq,
+                    usage_seq: rseq,
+                    usage_inserted: 0i64,
+                },
+                ack_json,
+            }
+        }
+        let expected = ExecutionFence {
+            turn: TurnFence {
+                host_epoch: rec.host_epoch,
+                session_id: rec.run_ref.session_id.clone(),
+                turn_gen: rec.turn_gen,
+                run_token: rec.run_token.clone(),
+            },
+            conn_gen: rec.conn_gen,
+        }
+        if !expected.matches(fence) {
+            return .StaleFence {
+                detail: "stale execution fence for dispatch '$dispatch_key'",
+            }
+        }
+        if rec.phase != .Delivered && rec.phase != .Claimed {
+            return .StaleFence {
+                detail: "dispatch '$dispatch_key' is in non-committable phase '${rec.phase.as_str()}'",
+            }
+        }
+
+        let cr = host_db_commit_live_turn_tx(db, c, schedule_run_id)?
+        let ack_json = execution_build_commit_ack_json(SessionCommitAck {
+            conn_gen: fence.conn_gen,
+            session_id: c.session_id.clone(),
+            native_id: c.native_id.clone(),
+            turn_id: c.turn_id.clone(),
+            batch_seq: 1u64,
+            ok: true,
+            committed_remote_seq: .Some(cr.remote_seq),
+            committed_entry_seq: cr.entry_seq,
+            error: .None,
+        })
+
+        let upd = db.prepare(
+            "UPDATE execution_dispatch
+             SET phase = 'committed', committed_remote_seq = ?1, committed_entry_seq = ?2, ack_json = ?3, updated_at = ?4
+             WHERE dispatch_key = ?5;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, cr.remote_seq)?
+        upd.bind_i64(2, cr.entry_seq)?
+        upd.bind_text(3, ack_json)?
+        upd.bind_i64(4, c.at)?
+        upd.bind_text(5, dispatch_key)?
+        let _ = upd.step()?
+
+        .Committed { result: cr, ack_json }
+    }?
+}
+
+/// Caller owns the transaction, including session entries and usage when a turn ran.
+priv fn host_db_settle_schedule_run(
+    db: SqliteDb,
+    run_id: str,
+    status: str,
+    output: Option<str>,
+    error: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let .Some(run) = host_db_get_schedule_run(db, run_id)? else {
+        fail ServerError.InvalidArg { detail: "unknown schedule run '$run_id'" }
+    }
+    if run.status != "running" {
+        fail ServerError.InvalidArg { detail: "schedule run '$run_id' already settled" }
+    }
+    {
+        let ru = db.prepare(
+            "UPDATE schedule_run SET status = ?1, finished_at = ?2, output = ?3, error = ?4 WHERE id = ?5;",
+        )?
+        defer ru.finalize_quiet()
+        ru.bind_text(1, status)?
+        ru.bind_i64(2, at)?
+        ru.bind_opt_text(3, output)?
+        ru.bind_opt_text(4, error)?
+        ru.bind_text(5, run_id)?
+        let _ = ru.step()?
+    }
+
+    // The next slot was reserved on claim. Manual runs never consume automatic quota.
+    let su = db.prepare(
+        "UPDATE schedule SET last_run_at = ?1, last_error = ?2, updated_at = ?1,
+          status = CASE WHEN status = 'active' AND max_runs <= ?3 THEN 'completed' ELSE status END,
+          next_run_at = CASE WHEN max_runs <= ?3 THEN NULL ELSE next_run_at END WHERE id = ?4;",
+    )?
+    defer su.finalize_quiet()
+    su.bind_i64(1, at)?
+    su.bind_opt_text(2, error)?
+    if run.trigger == "schedule" {
+        su.bind_i64(3, host_db_count_completed_schedule_runs(db, run.schedule_id)?)?
+    } else {
+        su.bind_null(3)?
+    }
+    su.bind_text(4, run.schedule_id)?
+    let _ = su.step()?
+}
+
+pub fn host_db_fail_schedule_run(
+    db: SqliteDb,
+    run_id: str,
+    reason: str,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        host_db_settle_schedule_run(db, run_id, "failed", .None, .Some(reason.clone()), at)?
+    }?
+}
+
+pub fn host_db_advance_schedule(db: SqliteDb, id: str, next: Option<i64>) needs { SqliteFfi } fails { ServerError } {
+    let primary_mid = host_db_primary_machine_id(db)?
+    let stmt = db.prepare(
+        "UPDATE schedule SET next_run_at = ?1, status = CASE WHEN ?1 IS NULL THEN 'completed' ELSE 'active' END
+         WHERE id = ?2 AND status = 'active' AND machine_id IN ('primary', ?3);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_i64(1, next)?
+    stmt.bind_text(2, id)?
+    stmt.bind_text(3, primary_mid)?
+    let _ = stmt.step()?
+}
+
+/// Local slots only. A remote daemon remains authoritative while disconnected.
+pub fn host_db_due_schedules(db: SqliteDb, at: i64, startup: bool) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let primary_mid = host_db_primary_machine_id(db)?
+    let stmt = db.prepare(
+        "SELECT id FROM schedule WHERE machine_id IN ('primary', ?3) AND status = 'active' AND (?2 OR next_run_at <= ?1)
+         AND EXISTS (SELECT 1 FROM project p WHERE p.id = schedule.project_id AND p.archived = 0 AND p.deleted_at IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM schedule_run WHERE schedule_id = schedule.id AND status = 'running')
+         ORDER BY next_run_at, created_at, id;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, at)?
+    stmt.bind_bool(2, startup)?
+    stmt.bind_text(3, primary_mid)?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row { out.push(stmt.column_text(0)?) }
+    out
+}
+
+pub fn host_db_finish_reply(
+    db: SqliteDb, id: str, status: str, text: str, at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let done = db.prepare(
+        "UPDATE message SET status=?2, text=?3, revision=revision+1, text_revision=text_revision+1, updated_at=?4
+         WHERE id=?1 AND author='agent' AND status IN ('working','queued','waiting_for_input','stopping');",
+    )?
+    defer done.finalize_quiet()
+    done.bind_text(1, id)?
+    done.bind_text(2, status)?
+    done.bind_text(3, text)?
+    done.bind_i64(4, at)?
+    let _ = done.step()?
+}
+
+/// Sweeps any orphaned `'running'` `schedule_run`, `'running'`/`'starting'` `task_run`,
+/// and local `Claimed`/`Delivered` `execution_dispatch` rows on host startup (after `host.lock`
+/// acquisition) or graceful shutdown while preserving `Pending` local rows and ALL remote rows (PM 208).
+pub fn host_db_sweep_orphaned_runs(
+    db: SqliteDb,
+    reason: str,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let primary_mid = host_db_primary_machine_id(db)?
+        // Settle local `'stopping' -> 'stopped'` and stamp `RESTART_TEXT` + `data.code='restart'` on interrupted local replies (`M-056`).
+        {
+            let stopping = db.prepare(
+                "UPDATE message SET status='stopped', data=json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'), revision=revision+1, updated_at=?1
+                 WHERE author='agent' AND status='stopping'
+                   AND agent_id IN (SELECT id FROM agent WHERE COALESCE(machine_id,'primary') IN ('primary', ?2))
+                   AND conversation_id IN (SELECT c.id FROM conversation c LEFT JOIN project p ON p.id=c.project_id
+                     WHERE COALESCE(p.machine_id,'primary') IN ('primary', ?2) AND c.scope <> 'task');",
+            )?
+            defer stopping.finalize_quiet()
+            stopping.bind_i64(1, at)?
+            stopping.bind_text(2, primary_mid)?
+            let _ = stopping.step()?
+        }
+        {
+            let replies = db.prepare(
+                "UPDATE message SET status='failed', text=COALESCE(NULLIF(text,''), ?3),
+                     data=json_set(json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'),'$.code','restart'),
+                     revision=revision+1, text_revision=text_revision+1, updated_at=?1
+                 WHERE author='agent' AND status IN ('working','waiting_for_input')
+                   AND agent_id IN (SELECT id FROM agent WHERE COALESCE(machine_id,'primary') IN ('primary', ?2))
+                   AND conversation_id IN (SELECT c.id FROM conversation c LEFT JOIN project p ON p.id=c.project_id
+                     WHERE COALESCE(p.machine_id,'primary') IN ('primary', ?2) AND c.scope <> 'task');",
+            )?
+            defer replies.finalize_quiet()
+            replies.bind_i64(1, at)?
+            replies.bind_text(2, primary_mid)?
+            replies.bind_text(3, HOST_RESTART_TEXT)?
+            let _ = replies.step()?
+        }
+
+        let run_reason = if reason.trim().is_empty() { HOST_RUN_RESTART_TEXT } else { reason }
+        {
+            let su = db.prepare(
+                "UPDATE schedule_run SET status = 'failed', finished_at = ?1, error = COALESCE(error, ?2)
+                 WHERE status = 'running' AND schedule_id IN (SELECT id FROM schedule WHERE machine_id IN ('primary', ?3));",
+            )?
+            defer su.finalize_quiet()
+            su.bind_i64(1, at)?
+            su.bind_text(2, run_reason)?
+            su.bind_text(3, primary_mid)?
+            let _ = su.step()?
+        }
+
+        {
+            let tu = db.prepare(
+                "UPDATE task_run SET status = 'interrupted', finished_at = ?1, last_event_at = ?1, error = COALESCE(error, ?2)
+                 WHERE status IN ('starting', 'running')
+                   AND COALESCE(machine_id, (SELECT machine_id FROM task WHERE id = task_run.task_id), 'primary') IN ('primary', ?3);",
+            )?
+            defer tu.finalize_quiet()
+            tu.bind_i64(1, at)?
+            tu.bind_text(2, run_reason)?
+            tu.bind_text(3, primary_mid)?
+            let _ = tu.step()?
+        }
+
+        // Sweep orphaned local (`machine.kind == 'primary'` or `'primary'`) `Claimed`/`Delivered`
+        // dispatch ledger rows via indexed SQL UPDATE while preserving `Pending` local rows and ALL remote rows (PM 208).
+        let ds = db.prepare(
+            "UPDATE execution_dispatch
+             SET phase = 'failed', updated_at = ?1
+             WHERE machine_id IN ('primary', ?2) AND phase IN ('claimed', 'delivered');",
+        )?
+        defer ds.finalize_quiet()
+        ds.bind_i64(1, at)?
+        ds.bind_text(2, primary_mid)?
+        let _ = ds.step()?
+    }?
+}
+
+pub fn host_db_claim_schedule_run(
+    db: SqliteDb, inp: HostCreateScheduleRunInput, next: Option<i64>,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let _ = host_db_create_schedule_run(db, inp)?
+        if inp.trigger == "schedule" {
+            host_db_advance_schedule(db, inp.schedule_id, next)?
+        }
+    }?
+}
+
+// ============================================================================
+// Full Multi-Row/Multi-Delta `applyCommitBatch`, Atomic `saveLaunch`,
+// `checkRemoteCursor`, `saveContext`, `saveNativeFile`, `finishUsage` & Title
+// Mirrors `apps/host/src/sessions/store.ts`.
+// ============================================================================
+
+/// Persists `SessionContextSaved` onto `session` inside an open transaction (`store.ts` `saveContext`).
+pub fn host_db_save_session_context_tx(
+    db: SqliteDb,
+    session_id: str,
+    saved: SessionContextSaved,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE session
+         SET context_used = ?1, context_window = ?2, context_observed_at = ?3,
+             context_model = ?4, context_compacted_at = ?5, context_reason = ?6
+         WHERE id = ?7;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_i64(1, saved.used)?
+    stmt.bind_opt_i64(2, saved.window)?
+    stmt.bind_i64(3, saved.observed_at_ms)?
+    stmt.bind_opt_text(4, if saved.model.is_empty() { .None } else { .Some(saved.model.clone()) })?
+    stmt.bind_opt_i64(5, saved.compacted_at_ms)?
+    stmt.bind_opt_text(6, saved.reason.host_str())?
+    stmt.bind_text(7, session_id)?
+    let _ = stmt.step()?
+}
+
+/// Marks the latest usage row for `(session_id, turn_id)` as `'error'` or `'aborted'` (`store.ts` `finishUsage`).
+pub fn host_db_finish_usage_tx(
+    db: SqliteDb,
+    session_id: str,
+    turn_id: str,
+    end: SessionRunEnd,
+) needs { SqliteFfi } fails { ServerError } {
+    if end.status == .Completed { return }
+    let st_str = if end.status == .Failed { "error" } else { "aborted" }
+    let err_opt: Option<str> = if end.status == .Failed { end.error.clone() } else { .None }
+    let stmt = db.prepare(
+        "UPDATE usage SET status = ?1, error = ?2
+         WHERE id = (SELECT MAX(id) FROM usage WHERE session_id = ?3 AND request_key LIKE ?4);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, st_str)?
+    stmt.bind_opt_text(2, host_db_nonempty_opt(err_opt))?
+    stmt.bind_text(3, session_id)?
+    stmt.bind_text(4, "$turn_id:%")?
+    let _ = stmt.step()?
+}
+
+/// Inner transactional body of `host_db_apply_commit_batch` (caller holds `BEGIN IMMEDIATE`).
+/// Applies ALL `batch.rows`, ALL `batch.usage_deltas`, ALL `batch.extra_usage`, `usage_turn` links,
+/// `finishUsage`, monotonic `last_seq`/`remote_seq`/`usage_seq`, and full `charged_usage` baseline.
+pub fn host_db_apply_commit_batch_tx(
+    db: SqliteDb,
+    batch: SessionCommitBatch,
+    task_run_id: Option<str>,
+    at: i64,
+) -> SessionCommitAck needs { SqliteFfi } fails { ServerError } {
+    let .Some(cur) = host_db_get_session(db, batch.session_id)? else {
+        return SessionCommitAck {
+            conn_gen: batch.conn_gen, session_id: batch.session_id.clone(), native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(), batch_seq: batch.batch_seq, ok: false,
+            committed_remote_seq: .None, committed_entry_seq: 0i64,
+            error: .Some("session '${batch.session_id}' not found"),
+        }
+    }
+    if cur.native_id is .Some(persisted_nid) && !persisted_nid.is_empty() && !batch.native_id.is_empty() && persisted_nid != batch.native_id {
+        return SessionCommitAck {
+            conn_gen: batch.conn_gen, session_id: batch.session_id.clone(), native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(), batch_seq: batch.batch_seq, ok: false,
+            committed_remote_seq: .None, committed_entry_seq: 0i64,
+            error: .Some("session nativeId mismatch: persisted=$persisted_nid batch=${batch.native_id}"),
+        }
+    }
+
+    let seq = cur.last_seq
+    let model = cur.model.clone()
+    for row_idx in 0..batch.rows.len() {
+        let row = batch.rows[row_idx]
+        let entry_id = session_blood_entry_id(batch.turn_id, batch.from_remote_seq, row_idx, row)
+        if host_db_has_entry(db, cur.id, entry_id)? { continue }
+        seq += 1i64
+        let msg_json = row.to_agent_message_json()
+        let ins = db.prepare(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, cur.id)?
+        ins.bind_i64(2, seq)?
+        ins.bind_text(3, entry_id)?
+        ins.bind_text(4, msg_json)?
+        ins.bind_i64(5, if row.timestamp_ms > 0 { row.timestamp_ms } else { at })?
+        let _ = ins.step()?
+        if row.role == .Assistant {
+            if session_model_asked_for(.Some(row.model.clone())) is .Some(rep) && model != .Some(rep.clone()) {
+                host_db_save_session_model(db, cur.id, .Some(rep.clone()))?
+                model = .Some(rep)
+            }
+        }
+    }
+
+    let native_root = if !batch.native_id.is_empty() { batch.native_id.clone() } else { cur.native_id.clone() ?? "root" }
+    let last_delta_seq: Option<i64> = .None
+    for d in batch.usage_deltas {
+        let span = d.span_id.clone() ?? batch.turn_id.clone()
+        if task_run_id is .Some(rid) && !rid.is_empty() && !span.is_empty() {
+            let ut = db.prepare(
+                "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
+            )?
+            defer ut.finalize_quiet()
+            ut.bind_text(1, cur.id)?
+            ut.bind_text(2, d.thread)?
+            ut.bind_text(3, span)?
+            ut.bind_text(4, rid)?
+            let _ = ut.step()?
+        }
+        let u_src = if d.aggregate { "delta" } else { "live" }
+        let u_stmt = db.prepare(
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
+               input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
+               price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
+               request_key, usage_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, CAST(?17 AS REAL), 'ok', NULL,
+               ?18, ?19, ?20, ?21, ?22, ?23)
+             ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+        )?
+        defer u_stmt.finalize_quiet()
+        u_stmt.bind_i64(1, if d.at_ms > 0 { d.at_ms } else { at })?
+        u_stmt.bind_text(2, cur.id)?
+        u_stmt.bind_text(3, cur.agent_id)?
+        u_stmt.bind_opt_text(4, host_db_nonempty_opt(cur.conversation_id))?
+        u_stmt.bind_opt_text(5, host_db_nonempty_opt(cur.task_id))?
+        u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
+        u_stmt.bind_text(7, cur.runtime)?
+        u_stmt.bind_text(8, d.model)?
+        u_stmt.bind_i64(9, d.usage.input)?
+        u_stmt.bind_i64(10, d.usage.output)?
+        u_stmt.bind_i64(11, d.usage.cache_read)?
+        u_stmt.bind_i64(12, d.usage.cache_write)?
+        u_stmt.bind_opt_i64(13, d.cache_write_1h)?
+        u_stmt.bind_opt_i64(14, d.usage.reasoning)?
+        u_stmt.bind_i64(15, d.usage.total_tokens)?
+        u_stmt.bind_bool(16, d.cache_reported)?
+        match d.provider_cost {
+            .Some(pc) => u_stmt.bind_text(17, "$pc")?,
+            .None => u_stmt.bind_null(17)?,
+        }
+        u_stmt.bind_text(18, native_root)?
+        u_stmt.bind_text(19, d.thread)?
+        u_stmt.bind_opt_text(20, host_db_nonempty_opt(d.parent))?
+        u_stmt.bind_opt_text(21, if span.is_empty() { .None } else { .Some(span) })?
+        u_stmt.bind_text(22, d.idempotency_key)?
+        u_stmt.bind_text(23, u_src)?
+        let _ = u_stmt.step()?
+        last_delta_seq = .Some(d.seq)
+    }
+
+    for idx in 0..batch.extra_usage.len() {
+        let ex = batch.extra_usage[idx]
+        let req_key = "extra:${batch.turn_id}:${batch.from_remote_seq}:$idx"
+        let u_stmt = db.prepare(
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
+               input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
+               price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
+               request_key, usage_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, NULL, ?17, ?18,
+               ?19, ?19, NULL, ?20, ?21, 'live')
+             ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+        )?
+        defer u_stmt.finalize_quiet()
+        u_stmt.bind_i64(1, if ex.at_ms > 0 { ex.at_ms } else { at })?
+        u_stmt.bind_text(2, cur.id)?
+        u_stmt.bind_text(3, cur.agent_id)?
+        u_stmt.bind_opt_text(4, host_db_nonempty_opt(cur.conversation_id))?
+        u_stmt.bind_opt_text(5, host_db_nonempty_opt(cur.task_id))?
+        u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
+        u_stmt.bind_text(7, cur.runtime)?
+        u_stmt.bind_text(8, ex.model)?
+        u_stmt.bind_i64(9, ex.usage.input)?
+        u_stmt.bind_i64(10, ex.usage.output)?
+        u_stmt.bind_i64(11, ex.usage.cache_read)?
+        u_stmt.bind_i64(12, ex.usage.cache_write)?
+        u_stmt.bind_opt_i64(13, ex.cache_write_1h)?
+        u_stmt.bind_opt_i64(14, ex.usage.reasoning)?
+        u_stmt.bind_i64(15, ex.usage.total_tokens)?
+        u_stmt.bind_bool(16, ex.cache_reported)?
+        u_stmt.bind_text(17, ex.status)?
+        u_stmt.bind_opt_text(18, host_db_nonempty_opt(ex.error))?
+        u_stmt.bind_text(19, native_root)?
+        u_stmt.bind_text(20, batch.turn_id)?
+        u_stmt.bind_text(21, req_key)?
+        let _ = u_stmt.step()?
+    }
+
+    if last_delta_seq is .Some(ds) {
+        let uu = db.prepare(
+            "UPDATE session SET usage_seq = CASE WHEN usage_seq IS NULL OR ?1 > usage_seq THEN ?1 ELSE usage_seq END WHERE id = ?2;",
+        )?
+        defer uu.finalize_quiet()
+        uu.bind_i64(1, ds)?
+        uu.bind_text(2, cur.id)?
+        let _ = uu.step()?
+    }
+    if batch.is_final && batch.end is .Some(end_info) {
+        host_db_finish_usage_tx(db, cur.id, batch.turn_id, end_info)?
+    }
+
+    let next_remote_seq: Option<i64> = match (cur.remote_seq, batch.commit_cursor_seq) {
+        (.Some(cr), .Some(cc)) => .Some(if cc > cr { cc } else { cr }),
+        (.None, .Some(cc)) => .Some(cc),
+        (prev, .None) => prev,
+    }
+    let baseline_json: Option<str> = match batch.charged_baseline {
+        .Some(b) => .Some(b.to_json()),
+        .None => .None,
+    }
+    {
+        let upd = db.prepare(
+            "UPDATE session
+             SET last_seq = ?1,
+                 updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END,
+                 remote_seq = COALESCE(?3, remote_seq),
+                 charged_usage = COALESCE(?4, charged_usage)
+             WHERE id = ?5;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, seq)?
+        upd.bind_i64(2, at)?
+        upd.bind_opt_i64(3, next_remote_seq)?
+        upd.bind_opt_text(4, baseline_json)?
+        upd.bind_text(5, cur.id)?
+        let _ = upd.step()?
+    }
+
+    SessionCommitAck {
+        conn_gen: batch.conn_gen,
+        session_id: cur.id,
+        native_id: native_root,
+        turn_id: batch.turn_id.clone(),
+        batch_seq: batch.batch_seq,
+        ok: true,
+        committed_remote_seq: next_remote_seq,
+        committed_entry_seq: seq,
+        error: .None,
+    }
+}
+
+/// Standalone atomic wrapper for `host_db_apply_commit_batch_tx` (one SQLite IMMEDIATE transaction).
+pub fn host_db_apply_commit_batch(
+    db: SqliteDb,
+    batch: SessionCommitBatch,
+    task_run_id: Option<str>,
+    at: i64,
+) -> SessionCommitAck needs { SqliteFfi } {
+    let tx_res: Result<SessionCommitAck, ServerError> = try {
+        let ack = db.with_transaction() {
+            host_db_apply_commit_batch_tx(db, batch.clone(), task_run_id.clone(), at)?
+        }?
+        .Ok(ack)
+    } catch {
+        err => .Err(err),
+    }
+    match tx_res {
+        .Ok(ack) => ack,
+        .Err(err) => SessionCommitAck {
+            conn_gen: batch.conn_gen, session_id: batch.session_id.clone(), native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(), batch_seq: batch.batch_seq, ok: false,
+            committed_remote_seq: .None, committed_entry_seq: 0i64, error: .Some(err.format()),
+        },
+    }
+}
+
+/// Atomic `saveLaunch` (`store.ts` `saveLaunch`): updates `native_id`, clears native file & breakdown
+/// when `native_id` changes, aligns `remote_seq`, resets `usage_seq = NULL`, resets `charged_usage = NULL`
+/// for Codex, optionally updates `model`/`model_override`, and persists `context_sources_json`.
+pub fn host_db_save_launch(
+    db: SqliteDb,
+    session_id: str,
+    native_id: str,
+    open_remote_seq: Option<i64>,
+    launch_sources_json: Option<str>,
+    model_opt: Option<str>,
+    model_override_opt: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let .Some(cur) = host_db_get_session(db, session_id)? else {
+            fail ServerError.InvalidArg { detail: "Session removed during launch" }
+        }
+        let native_changed = match cur.native_id {
+            .Some(prev) if !prev.is_empty() && prev != native_id => true,
+            _ => false,
+        }
+        {
+            let upd = db.prepare(
+                "UPDATE session
+                 SET native_id = ?1,
+                     native_session_file = CASE WHEN ?2 THEN NULL ELSE native_session_file END,
+                     native_file_verified_at = CASE WHEN ?2 THEN NULL ELSE native_file_verified_at END,
+                     context_breakdown_json = CASE WHEN ?2 THEN NULL ELSE context_breakdown_json END,
+                     context_breakdown_at = CASE WHEN ?2 THEN NULL ELSE context_breakdown_at END,
+                     updated_at = ?3,
+                     remote_seq = ?4,
+                     usage_seq = NULL,
+                     charged_usage = CASE WHEN runtime = 'codex' THEN NULL ELSE charged_usage END,
+                     context_sources_json = COALESCE(?5, context_sources_json)
+                 WHERE id = ?6;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, native_id)?
+            upd.bind_bool(2, native_changed)?
+            upd.bind_i64(3, at)?
+            upd.bind_opt_i64(4, open_remote_seq)?
+            upd.bind_opt_text(5, host_db_nonempty_opt(launch_sources_json))?
+            upd.bind_text(6, session_id)?
+            let _ = upd.step()?
+        }
+        if db.query_i64("SELECT changes();")? == 0 {
+            fail ServerError.InvalidArg { detail: "Session removed during launch" }
+        }
+        if model_opt.is_some() || model_override_opt.is_some() {
+            let mu = db.prepare("UPDATE session SET model = COALESCE(?1, model), model_override = ?2 WHERE id = ?3;")?
+            defer mu.finalize_quiet()
+            mu.bind_opt_text(1, host_db_nonempty_opt(model_opt))?
+            mu.bind_opt_text(2, host_db_nonempty_opt(model_override_opt))?
+            mu.bind_text(3, session_id)?
+            let _ = mu.step()?
+        }
+    }?
+}
+
+/// Self-heals stale persisted `session.remote_seq` in SQLite when it exceeds `ring_last_seq`
+/// (`store.ts` `checkRemoteCursor`). Returns `true` iff a stale cursor was cleared.
+pub fn host_db_check_remote_cursor(
+    db: SqliteDb,
+    session_id: str,
+    ring_last_seq: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let cur = host_sql_query_opt_i64_1(db, "SELECT remote_seq FROM session WHERE id = ?1 LIMIT 1;", session_id)?
+    if session_check_remote_cursor(cur, ring_last_seq).is_none() && cur.is_some() {
+        host_sql_exec_1_text(db, "UPDATE session SET remote_seq = NULL WHERE id = ?1;", session_id)?
+        return true
+    }
+    false
+}
+
+/// Persists `session.native_session_file` + `native_file_verified_at` strictly fenced by `native_id`.
+pub fn host_db_save_native_file(
+    db: SqliteDb,
+    session_id: str,
+    expected_native_id: str,
+    file_path: str,
+    at: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if expected_native_id.is_empty() || file_path.is_empty() { return false }
+    let stmt = db.prepare(
+        "UPDATE session SET native_session_file = ?1, native_file_verified_at = ?2
+         WHERE id = ?3 AND native_id = ?4;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, file_path)?
+    stmt.bind_i64(2, at)?
+    stmt.bind_text(3, session_id)?
+    stmt.bind_text(4, expected_native_id)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")? > 0
+}
+
+/// Sets `session.session_title` (`store.ts` `setTaskSessionTitle` / `claimTaskTitle` semantics).
+pub fn host_db_set_session_title(
+    db: SqliteDb,
+    session_id: str,
+    title: str,
+    from_session: bool,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if title.is_empty() { return false }
+    let stmt = db.prepare(
+        "UPDATE session SET session_title = ?1
+         WHERE id = ?2 AND retired = 0 AND session_title IS NOT ?1
+           AND (session_title IS NULL OR ?3 = 1);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, title)?
+    stmt.bind_text(2, session_id)?
+    stmt.bind_bool(3, from_session)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")? > 0
+}

@@ -183,3 +183,106 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 130  | 2026-12-29 | [会话重接在 `reconcile` 期间忽略身份变更，且提交失败会丢弃待提交数据并推进持久化游标](130-session-rejoin-reconcile-and-commit-rows.md) | PR #458           |
 | 131  | 2026-12-29 | [并发工作区清理可提前释放他人持有的锁，LayerFS 幽灵槽复用过期归属快照](131-cleanup-lock-and-layerfs-ghost-recheck.md)                  | PR #458           |
 | 132  | 2026-12-29 | [任务蜂群全停后又被唤醒，旧工作者回到项目主目录](132-task-swarm-ownership.md)                                                          | 本次修复          |
+| 133  | 2026-12-29 | [旧监听器退出时会删除同一路径上的新文件](133-native-socket-owner.md)                                                                   | N0 审查           |
+| 134  | 2026-12-29 | [N0 基准使用外部 Git 配置，还可能把完成时间计成首条消息时间](134-n0-benchmark-isolation.md)                                            | N0 审查           |
+| 135  | 2026-12-29 | [Broker 启动错误可能使宿主退出](135-broker-spawn-error.md)                                                                             | 原生服务审查      |
+| 136  | 2026-12-29 | [会话重连后旧释放、审批和用量仍可能生效](136-session-replay.md)                                                                        | 原生服务审查      |
+| 137  | 2026-12-29 | [迟到的驱动控制请求会影响后续轮次和重开的会话](137-driver-turn-ownership.md)                                                           | 原生服务审查      |
+| 138  | 2026-12-29 | [Broker 启动和退出时误删套接字路径上的普通文件](138-broker-socket-owner.md)                                                            | 原生服务审查      |
+| 139  | 2026-12-29 | [CP1 生产会话切换中的丢账、跨连接接管、审批默认放行与启动竞态](139-cp1-session-billing-and-ownership.md)                               | Wave 2 CP1 审查   |
+| 140  | 2026-12-29 | [原生蜂群投递偏离真实迁移列、漏检解绑，计划守卫漏检缺失代次与落盘](140-n4-swarm-schema-and-schedule-guard.md)                          | Wave 2/3 N4 审查  |
+| 141  | 2026-12-29 | [PTY 清理和探针在分块边界或等待期后可能向非归属进程发信号](141-n5-pty-signal-target-identity.md)                                       | N5-A 审查         |
+| 142  | 2026-12-29 | [原生 Blood 记忆引擎入库未脱敏、漏查任务单独归档且全局 Leader 与蜂群授权范围漂移](142-n5-memory-redaction-and-auth-scope.md)           | Wave 2/3 审查     |
+| 143  | 2026-12-29 | [清理工作树在 Git 检查期间被替换或重认领时仍会发起删除，非超时管道读错被当成正常 EOF](143-t05-worktree-predelete-recheck.md)           | Wave 3 T05 审查   |
+| 144  | 2026-12-29 | [草稿首发丢回执无法幂等重试、中继重开误判主机在线、插件卸载重装复活旧代次令牌](144-t10-t11-t13-idempotency-liveness-gen.md)            | 原生服务审查      |
+| 145  | 2026-12-29 | [重启后聊天无法继续，回滚后下一轮可能覆盖旧账](145-broker-restart-and-final-commit.md)                                                 | CP1 复审          |
+| 146  | 2026-12-29 | [PTY 组长退出后仍可能向未知成员发信号](146-pty-reap-identity.md)                                                                       | 原生服务复审      |
+| 147  | 2026-12-29 | [补扫忽略文件期间撤销丢弃授权，工作树仍会被强制删除](147-worktree-final-policy.md)                                                     | 原生服务复审      |
+| 148  | 2026-12-29 | [原生蜂群工作者回复无法恢复，计划删除漏查晚到回执](148-swarm-reply-schedule-receipt.md)                                                | 原生服务审查      |
+| 149  | 2026-12-29 | [中继接管与插件升级后旧凭据仍然有效](149-relay-plugin-generation.md)                                                                   | N5/N6 复审        |
+| 150  | 2026-12-29 | [记忆日志换行后漏脱敏，长文本仅保存了前缀](150-memory-event-text.md)                                                                   | N5 复审           |
+| 151  | 2026-12-29 | [Blood 会话换号后沿用旧进程，受限请求和图片在驱动边界丢失](151-blood-driver-launch-identity.md)                                        | Wave 2/3 复查 F6  |
+| 153  | 2026-12-29 | [追加伴生文件改写已发布版本，正文更新又丢失清单](153-artifact-snapshots.md)                                                            | T13 迁移审查      |
+| 154  | 2026-12-29 | [远端计划预留期间仍能被迟到的更新覆盖](154-schedule-write-during-reservation.md)                                                       | 原生服务联调      |
+| 155  | 2026-12-29 | [Blood Broker 声明支持资源查询却只返回空会话](155-broker-resources.md)                                                                 | T07 原生服务接入  |
+| 157  | 2026-12-29 | [记忆日志在全角空格后漏掉密码脱敏](157-memory-unicode-whitespace.md)                                                                   | 原生服务复审      |
+| 158  | 2026-12-29 | [等待审批时重启 Host，原聊天卡片消失](158-chat-approval-host-restart.md)                                                               | CP1 复审          |
+| 159  | 2026-12-29 | [已被接管的连接还能授权设备](159-relay-stale-writes.md)                                                                                | N5 复审           |
+| 160  | 2026-12-29 | [蜂群唤醒消息被客户端当作普通文本](160-swarm-delivery-notice.md)                                                                       | N4 集成复审       |
+| 161  | 2026-12-29 | [升级验证期间确认的写入在自动回滚后消失](161-upgrade-rollback-lost-writes.md)                                                          | N7 SQLite 验收    |
+| 162  | 2026-12-29 | [等待审批时重启 Host，Blood 任务无法接回并丢弃待答审批](162-blood-task-restart-recovery.md)                                            | Wave 4 N3/N6 联调 |
+| 163  | 2026-12-29 | [优先发送或驱动拒收后，后续排队消息一直等不到执行](163-blood-held-queue.md)                                                            | N3 原生服务审查   |
+| 164  | 2026-12-29 | [原生主机交接时误报就绪并允许未鉴权写入](164-blood-host-handover.md)                                                                   | N7 原生服务审查   |
+| 165  | 2026-12-29 | [N6 误删技能暂存目录、覆盖未知 MCP 条目并保留失效插件令牌](165-n6-library-plugin-ownership.md)                                         | N6 原生服务审查   |
+| 166  | 2026-12-29 | [任务归档后，原生记忆服务仍能读到旧正文](166-memory-read-visibility.md)                                                                | N5 原生服务审查   |
+| 167  | 2026-12-29 | [子会话重接时损坏的步骤覆盖了完整历史](167-blood-child-snapshot.md)                                                                    | N3 原生服务审查   |
+| 168  | 2026-12-29 | [进度通知让 ACP 会话打开一直等下去](168-acp-open-deadline.md)                                                                          | N2 原生服务审查   |
+| 169  | 2026-12-29 | [Linux 终端启动失败或后台持续输出时迟迟不退出](169-pty-session-exit.md)                                                                | N5 原生服务审查   |
+| 170  | 2026-12-29 | [原生记忆插件停用后，读取缓存会创建旧版日志表](170-memory-backend-after-disable.md)                                                    | N5 原生服务审查   |
+| 171  | 2026-12-29 | [取消被拒后无法插话，目标命令被误发给模型](171-blood-rejected-session-controls.md)                                                     | N3 原生服务审查   |
+| 172  | 2026-12-29 | [升级前快照被截断，检查仍允许降级](172-blood-downgrade-snapshot.md)                                                                    | N7 原生服务审查   |
+| 173  | 2026-12-30 | [ACP 无文字轮重复入账，近期用量漏查并丢失模型报价](173-acp-usage-ledger.md)                                                            | Blood 会话审查    |
+| 174  | 2026-12-30 | [插话被拒后消息丢失，停止子代理也误报成功](174-acp-control-receipts.md)                                                                | Blood 会话审查    |
+| 175  | 2026-12-30 | [Blood 本机 OAR 任务用错模型，运行完成却没有汇报](175-blood-task-launch.md)                                                            | Blood 会话审查    |
+| 176  | 2026-12-30 | [ACP 复用请求号时旧答案关闭新表单，多选项可能漏交](176-acp-form-identity.md)                                                           | Blood 会话审查    |
+| 177  | 2026-12-30 | [ACP 事件带出表单上下文和工具凭据，超长摘要丢失子代理终态](177-acp-public-events.md)                                                   | Blood 会话审查    |
+| 178  | 2026-12-30 | [ACP 把目标预算参数当成正文](178-acp-goal-budget.md)                                                                                   | Blood 会话审查    |
+| 179  | 2026-12-29 | [Blood 模式下定时任务绕过 Sessions/Blood 直调 OAR，导致所有 ACP 计划失败](179-host-schedules-blood-acp-routing.md)                     | Wave 5 T12 联调   |
+| 180  | 2026-12-30 | [错用工具审批答复 ACP 表单，导致接回时丢失待答请求](180-acp-form-approval-mismatch.md)                                                 | Blood 会话拆分    |
+| 181  | 2026-12-30 | [独立主机串用会话、回滚后漏账且重启丢失上下文](181-standalone-session-continuity.md)                                                   | Wave 5 复审       |
+| 182  | 2026-12-30 | [工作区清理误用过期归属，超时后残留锁](182-workspace-cleanup-stale-ownership.md)                                                       | Wave 5 复审       |
+| 183  | 2026-12-30 | [两个进程可同时写入同一个机器资源库](183-library-writer-lifecycle.md)                                                                  | Wave 5 复审       |
+| 184  | 2026-12-30 | [定时任务超时后会话尚未释放就允许再次运行](184-schedule-timeout-release.md)                                                            | Wave 5 复审       |
+| 185  | 2026-12-30 | [SSH 并发部署失败后覆盖已生效的新版本](185-ssh-deployment-ownership.md)                                                                | Wave 6 验收       |
+| 186  | 2026-12-30 | [独立主机在依赖未完成或清理时启动任务](186-standalone-task-start.md)                                                                   | Wave 6 验收       |
+| 187  | 2026-12-30 | [独立主机静默丢弃授权与工具列表中的无效项](187-standalone-string-arrays.md)                                                            | Wave 6 验收       |
+| 188  | 2026-12-30 | [独立主机遗漏自动调度且可能串用计划结果](188-standalone-schedule-ownership.md)                                                         | Wave 6 验收       |
+| 189  | 2026-12-30 | [仅设置自定义 ACP 命令时计划与聊天选择了不同驱动](189-schedule-runtime-selection.md)                                                   | Wave 6 验收       |
+| 190  | 2026-12-30 | [原生 ACP 任务未收到所属会话的 Yuki 工具](190-acp-task-tool-bridge.md)                                                                 | Wave 6 验收       |
+| 191  | 2026-12-30 | [自动选路让 Codex Leader 的首条回复无法启动](191-codex-leader-launch.md)                                                               | Wave 6 验收       |
+| 192  | 2026-12-30 | [Host 启动忽略后端选择，清理时可能删除调用方文件](192-standalone-host-entry.md)                                                        | Wave 7 复审       |
+| 193  | 2026-12-30 | [远端错误编解码意外加载旧运行时注册表](193-remote-error-registry-import.md)                                                            | Wave 7 复审       |
+| 194  | 2026-12-30 | [Cursor 技能清单误报完整](194-cursor-skill-inventory.md)                                                                               | Wave 7 复审       |
+| 195  | 2026-12-30 | [Cursor 会话误报共享进程，镜像与本机会话投递不一致](195-session-delivery-order.md)                                                     | Wave 7 复审       |
+| 196  | 2026-12-30 | [移除旧运行时后，Leader 首条消息找不到驱动](196-leader-driver-retired.md)                                                              | Wave 9 复审       |
+| 197  | 2026-12-30 | [两文件 SSH 部署没有可用的 Claude 会话驱动](197-ssh-cli-session.md)                                                                    | Wave 9 复审       |
+| 198  | 2026-12-30 | [客户端取消任务后，执行者仍在运行并把任务改回已完成](198-cancelled-task-kept-running.md)                                               | Wave 10 复审      |
+| 199  | 2026-12-30 | [独立主机归档项目后仍能启动计划，删除时漏检在途工作](199-archived-project-schedules.md)                                                | Wave 10 复审      |
+| 200  | 2026-12-30 | [独立 Blood 主机漏算供应商费用，免费请求也可能被计费](200-blood-usage-provider-cost.md)                                                | Wave 10 复审      |
+| 201  | 2026-12-30 | [独立主机首屏列表为空，任务多时重连失败](201-host-handshake-board-size.md)                                                             | Wave 10 复审      |
+| 202  | 2026-12-30 | [通用设置接口暴露主机交接和配对记录](202-host-internal-settings.md)                                                                    | Wave 11A 复审     |
+| 203  | 2026-12-30 | [独立桥接服务先建表会阻断主机启动，旧设备库备份遗漏 WAL](203-device-store-bootstrap-and-archive.md)                                    | Wave 11A 复审     |
+| 204  | 2026-12-30 | [订阅后列表停在首帧，发送队列满时还会漏掉更新](204-wire-subscription-baseline.md)                                                      | Wave 11A 复审     |
+| 205  | 2026-12-30 | [SQLite 只读检查释放其他连接的锁并改写主库](205-sqlite-reader-locks-and-wal.md)                                                        | Wave 11A 复审     |
+| 206  | 2026-12-30 | [只读设备从 HTTP 看到无权调用的操作](206-http-capability-scope.md)                                                                     | Wave 11A 复审     |
+| 207  | 2026-12-30 | [Mac 启动器误拒绝系统 SQLite](207-macos-system-sqlite.md)                                                                              | Wave 11A 复审     |
+| 208  | 2026-12-30 | [本机启停误中断远端任务](208-host-restart-remote-runs.md)                                                                              | Wave 12 复核      |
+| 209  | 2026-12-30 | [独立 Blood 主机重建插件进程，定向事件可能发给其他订阅者](209-blood-plugin-runtime.md)                                                 | Wave 12 复核      |
+| 210  | 2026-12-30 | [刷新订阅额度后本机没有读数，在线 SSH 主机显示离线](210-subscription-quota-probe.md)                                                   | Wave 12 复核      |
+| 211  | 2026-12-30 | [创建任务后缺少工作目录和执行会话](211-blood-task-create-workspace.md)                                                                 | Wave 12 复核      |
+| 212  | 2026-12-30 | [聊天、任务重跑和手动计划提交后没有启动](212-host-turn-dispatch.md)                                                                    | Wave 12 复核      |
+| 213  | 2026-12-30 | [丢失派发记录后误判为可以重发](213-dispatch-history-loss.md)                                                                           | Wave 13 复核      |
+| 214  | 2026-12-30 | [未指定 Agent 的定时计划首次执行失败](214-first-scheduled-agent.md)                                                                    | Wave 13 复核      |
+| 215  | 2026-12-30 | [SSH 握手失败时覆盖了并发部署](215-ssh-concurrent-publish.md)                                                                          | Wave 13 复核      |
+| 216  | 2026-12-30 | [已安装的 Adapter 未用于真实会话](216-managed-adapter-launch.md)                                                                       | Wave 13 复核      |
+| 217  | 2026-12-30 | [资源同步可能覆盖手改配置或移走链接外文件](217-library-ownership-check.md)                                                             | Wave 13 复核      |
+| 218  | 2026-12-30 | [暂停索引后记忆仍归原项目](218-paused-memory-visibility.md)                                                                            | Wave 13 复核      |
+| 219  | 2026-12-30 | [工作区清理误删新文件或误报卸载](219-workspace-cleanup-evidence.md)                                                                    | #460              |
+| 220  | 2026-12-30 | [设置页展示的 Devbox 二维码无法兑换](220-devbox-unregistered-pairing.md)                                                               | #460              |
+| 221  | 2026-12-30 | [蜂群协调者收不到消息，停止后还有待执行工作](221-swarm-wake-stop.md)                                                                   | #460              |
+| 222  | 2026-12-30 | [暂停的计划点立即运行后没有结果](222-paused-schedule-manual-run.md)                                                                    | #460              |
+| 223  | 2026-12-30 | [客户端刷新可以改写会话执行结果](223-session-resync-trust.md)                                                                          | #460              |
+| 224  | 2026-12-30 | [聊天中显示的输入没有送达 Agent](224-chat-acp-delivery.md)                                                                             | #460              |
+| 225  | 2026-12-30 | [本机已安装 Claude Code，运行配置仍只能手填模型](225-runtime-model-discovery.md)                                                       | #460              |
+| 226  | 2026-12-30 | [独立 Host 启动 Leader 时到数据目录查找自身程序](226-leader-host-self-path.md)                                                         | #460              |
+| 227  | 2026-12-30 | [浏览目录时权限错误显示为原始 WireError](227-places-directory-permission.md)                                                           | #460              |
+| 228  | 2026-12-30 | [底栏无法读取随包 Codex 和 Claude 的订阅额度](228-subscription-bundled-adapter.md)                                                     | #460              |
+| 229  | 2026-12-30 | [Codex 断网重试时 Leader 一直显示工作中](229-leader-codex-network-retry.md)                                                            | #460              |
+| 230  | 2026-12-30 | [Codex Leader 进程退出后原聊天无法继续](230-leader-resume-thread.md)                                                                   | #460              |
+| 231  | 2026-12-30 | [聊天发送后短暂显示重复气泡](231-chat-outbox-duplicate.md)                                                                             | #460              |
+| 232  | 2026-12-30 | [手动 SSH 连接失败后一直显示重连](232-ssh-manual-connect.md)                                                                           | #460              |
+| 233  | 2026-12-30 | [切换 Codex 目录后 Leader 无法恢复原线程](233-leader-missing-thread.md)                                                                | #460              |
+| 234  | 2026-12-30 | [Codex Leader 新会话建立后迟迟没有回复](234-leader-proxy-env.md)                                                                       | #460              |
+| 235  | 2026-12-30 | [SSH 已连接但项目目录显示离线](235-ssh-connected-places.md)                                                                            | #460              |
+| 236  | 2026-12-30 | [独立主机未读取本机 Magpie 额度](236-blood-magpie-quota.md)                                                                            | #460              |
+| 237  | 2026-12-30 | [独立主机远端 SSH 建连阻塞、缺远端额度链路且拒绝远端执行](237-blood-remote-ssh-progress-quota-chat.md)                                 | #460              |

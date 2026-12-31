@@ -1,11 +1,11 @@
 /** Probe Cursor through the host login. Session-specific HOME is only for turns. */
 import { TimedCache } from "./timed-cache";
 import { runBoundedProcess } from "./process";
-import {
-  type AvailableInstallation,
-  type InstallationSnapshot,
-  type ListModelsResult,
-} from "@botiverse/oar";
+import type {
+  AvailableInstallation,
+  InstallationSnapshot,
+  ListModelsResult,
+} from "./contracts";
 import {
   projectCursorModels,
   resolveCursorModelId,

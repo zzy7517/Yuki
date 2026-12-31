@@ -12,8 +12,7 @@
  * - `run serve --version` (the new host's dry run): prints a version.
  * - `run serve …` (a real start): runs the host's entry with tsx's hooks, as tsx's wrapper gives
  *   them, unless the commit checked out is named in `exit-at-start` (it ends at once, as a
- *   commit that cannot start would) or in `die-after-ready` (it is killed two seconds in: a
- *   host that comes up and does not hold); `fail-dry-run` fails the dry run. Two more name a
+ *   commit that cannot start would); `fail-dry-run` fails the dry run. Two more name a
  *   commit too: `wrong-checkout` starts the host from the lab's second clone
  *   (`YUKI_LAB_OTHER`), as a host that is up and is not the commit asked for; `ghost-pnpm`
  *   makes this stand-in a pnpm that is a script (Corepack's `bin/pnpm.mjs`, which runs the real
@@ -32,7 +31,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve as absolutePath } from "node:path";
@@ -176,29 +174,6 @@ if (args[0] === "run" && args[1] === "serve") {
         host.kill(name);
       });
     }
-  }
-  if (named("die-after-ready")) {
-    const statusFile = join(dataDir, "upgrade-status.json");
-    const waitVerifying = setInterval(() => {
-      if (host.exitCode !== null || host.signalCode !== null) {
-        clearInterval(waitVerifying);
-        return;
-      }
-      try {
-        const current = JSON.parse(readFileSync(statusFile, "utf8"));
-        if (current?.phase !== "verifying") {
-          return;
-        }
-      } catch {
-        return;
-      }
-      clearInterval(waitVerifying);
-      setTimeout(() => {
-        rmSync(join(lab, "die-after-ready"), { force: true });
-        host.kill("SIGKILL");
-      }, 250).unref();
-    }, 50);
-    waitVerifying.unref();
   }
   host.once("exit", (code, signal) =>
     process.exit(code ?? (signal === null ? 1 : 128)),
