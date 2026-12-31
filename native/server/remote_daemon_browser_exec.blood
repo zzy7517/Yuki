@@ -1,0 +1,915 @@
+namespace yuki_server
+
+// ============================================================================
+// Gap 1 Execution Engine for Remote Embedded Browser
+// (`native/server/remote_daemon_browser_exec.blood`)
+//
+// - Real loopback `127.0.0.1:<port>` HTTP `GET /json/version` CDP attach probe
+//   bounded to `2_000ms` (zero fake-success stubs).
+// - Real non-linear process-group-isolated browser companion bridge reusing
+//   `domain_browser_companion.blood` (`domain_browser_resolve_companion_script_for_exe`,
+//   `dbrow_comp_encode_command`, `dbrow_comp_parse_frame`, `DbrowCompFrame`) with
+//   non-blocking stdout notification draining and `(pid, starttime_ticks)`-verified
+//   idle & shutdown reaping.
+// ============================================================================
+
+priv const REMOTE_BRW_ATTACH_PROBE_TIMEOUT_MS: u64 = 2_000u64
+priv const REMOTE_BRW_ATTACH_MAX_RESP_BYTES: u64 = 32_768u64
+priv const REMOTE_BRW_CONSOLE_RING_CAP: u64 = 200u64
+
+priv struct RemoteBrwAttachProbe {
+    reachable: bool
+    browser_version: Option<str>
+}
+
+/// Non-linear live handle for the remote daemon's `browser-agent.mjs` companion process
+/// (keeps `RemoteBrwState` non-linear while retaining full `setsid()` process-group isolation
+/// and `(pid, starttime_ticks)`-verified teardown).
+pub struct RemoteBrwCompanionProc {
+    pub command: str
+    pub base_args: Vec<str>
+    pub data_dir: str
+    pub master_fd: i32
+    pub child_pid: i32
+    pub child_starttime: Option<u64>
+    pub next_cmd_seq: u64
+    pub stdout_buf: std.bytes.Bytes
+    pub buffered_events: Vec<str>
+    pub ready_registration_json: Option<str>
+    pub last_activity_ms: i64
+    pub active_tabs: u64
+    pub last_error: Option<str>
+}
+
+priv fn remote_brw_comp_is_running(comp: RemoteBrwCompanionProc) -> bool {
+    comp.master_fd >= 0i32 && comp.child_pid > 1i32
+}
+
+priv fn remote_brw_sanitize_version(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let cap = if trimmed.len() > 128u64 { 128u64 } else { trimmed.len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        let b = trimmed.byte(i)
+        if b >= 0x20u8 && b != 0x7Fu8 {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.into_str_lossy().trim()
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+priv fn remote_brw_env_attach_port() -> Option<i64> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("YUKI_BROWSER_ATTACH_PORT") else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let val: i64 = 0i64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10i64 + (b - '0').to_i64()
+        if val > 65_535i64 { return .None }
+    }
+    if domain_browser_is_valid_loopback_port(val) { .Some(val) } else { .None }
+}
+
+priv fn remote_brw_find_http_body_offset(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    for i in 0..(buf.len - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn remote_brw_parse_cdp_version_json(body: [u8]) -> RemoteBrwAttachProbe {
+    let cur = std.json.Cursor.new(body)
+    let .Ok(doc) = host_json_parse_object(mut cur) else {
+        return RemoteBrwAttachProbe { reachable: false, browser_version: .None }
+    }
+    let bv = remote_brw_sanitize_version(acp_json_opt_str(doc, "Browser"))
+    RemoteBrwAttachProbe { reachable: true, browser_version: bv }
+}
+
+priv fn remote_brw_parse_cdp_version_http(resp: [u8]) -> RemoteBrwAttachProbe {
+    let .Some(body_off) = remote_brw_find_http_body_offset(resp) else {
+        return RemoteBrwAttachProbe { reachable: false, browser_version: .None }
+    }
+    let head_buf = std.bytes.Bytes.with_capacity(body_off)
+    for i in 0..body_off { head_buf.push_byte(resp[i]) }
+    let head = head_buf.into_str_lossy()
+    let ok_status = head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    if !ok_status {
+        return RemoteBrwAttachProbe { reachable: false, browser_version: .None }
+    }
+    let body_len = resp.len - body_off
+    let body_buf = std.bytes.Bytes.with_capacity(body_len)
+    for i in body_off..resp.len { body_buf.push_byte(resp[i]) }
+    remote_brw_parse_cdp_version_json(body_buf.view_of())
+}
+
+/// Real loopback `127.0.0.1:<port>` HTTP `GET /json/version` CDP attach probe bounded to
+/// `timeout_ms` (default `2_000ms`), using non-blocking `IoChild` polling so an unresponsive
+/// loopback port can never stall the daemon past the deadline.
+priv fn remote_brw_probe_attach_port(
+    port: u16,
+    timeout_ms: u64,
+) -> RemoteBrwAttachProbe needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let eff_ms = if timeout_ms == 0u64 { REMOTE_BRW_ATTACH_PROBE_TIMEOUT_MS } else { timeout_ms }
+    let url = "http://127.0.0.1:${port.to_u64()}/json/version"
+    let cmd_opt: Option<(std.sys.Command, bool)> = if places_find_in_path("curl") is .Some(curl_bin) {
+        let c = std.sys.command(curl_bin)
+        std.sys.arg(mut c, "-sS")
+        std.sys.arg(mut c, "-i")
+        std.sys.arg(mut c, "--noproxy")
+        std.sys.arg(mut c, "*")
+        std.sys.arg(mut c, "--connect-timeout")
+        std.sys.arg(mut c, "2")
+        std.sys.arg(mut c, "--max-time")
+        std.sys.arg(mut c, "2")
+        std.sys.arg(mut c, url)
+        .Some((c, true))
+    } else if places_find_in_path("node") is .Some(node_bin) {
+        let script = "const http=require('node:http');const req=http.get({host:'127.0.0.1',port:${port.to_u64()},path:'/json/version',timeout:${eff_ms}},res=>{if(res.statusCode!==200){process.exit(1);}let d='';res.setEncoding('utf8');res.on('data',c=>{if(d.length<32768)d+=c;});res.on('end',()=>{process.stdout.write(d);process.exit(0);});});req.on('timeout',()=>{req.destroy();process.exit(1);});req.on('error',()=>process.exit(1));"
+        let c = std.sys.command(node_bin)
+        std.sys.arg(mut c, "-e")
+        std.sys.arg(mut c, script)
+        .Some((c, false))
+    } else {
+        .None
+    }
+    let .Some((cmd, raw_http)) = cmd_opt else {
+        return RemoteBrwAttachProbe { reachable: false, browser_version: .None }
+    }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) {
+        .Ok(ch) => move ch,
+        .Err(_) => return RemoteBrwAttachProbe { reachable: false, browser_version: .None },
+    }
+    let deadline_ns = std.sys.Clock.now() + eff_ms * 1_000_000u64
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let scratch = std.bytes.Bytes.with_capacity(2048)
+    let timed_out = false
+    loop {
+        if rx.len() >= REMOTE_BRW_ATTACH_MAX_RESP_BYTES { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        scratch.clear()
+        let got: i64 = try {
+            child.read_stdout_within(mut scratch, step)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            std.sys.IoError { .. } => 0i64,
+        }
+        if got == 0i64 { break }
+        if got > 0i64 {
+            let room = REMOTE_BRW_ATTACH_MAX_RESP_BYTES - rx.len()
+            let take = if scratch.len() < room { scratch.len() } else { room }
+            for i in 0..take { rx.push_byte(scratch.byte(i)) }
+        }
+    }
+    let exit_ok = if timed_out {
+        child.abort()
+        false
+    } else {
+        let code_zero = match try child.wait_within(200_000_000u64) {
+            .Ok(.Some(.Code { code: 0u8 })) => true,
+            _ => false,
+        }
+        child.abort()
+        code_zero
+    }
+    if !exit_ok || rx.is_empty() {
+        return RemoteBrwAttachProbe { reachable: false, browser_version: .None }
+    }
+    if raw_http {
+        remote_brw_parse_cdp_version_http(rx.view_of())
+    } else {
+        remote_brw_parse_cdp_version_json(rx.view_of())
+    }
+}
+
+// ============================================================================
+// Raw-Mode PTY Subprocess Bridge (Non-Linear, Process-Group Isolated, Verified)
+// ============================================================================
+
+priv fn remote_brw_pty_spawn_raw(
+    cmd_bin: str,
+    args: Vec<str>,
+    cwd: str,
+    env_pairs: Vec<str>,
+) -> Result<(i32, i32, Option<u64>), str> needs { PtyFfi, std.sys.Fs } {
+    let sh_bin = "/bin/sh"
+    let fbytes = host_str_bytes(sh_bin)
+    let abytes = std.bytes.Bytes.with_capacity(256)
+    abytes.push_str("-c"); abytes.push_byte(0u8)
+    abytes.push_str(r#"stty raw -echo 2>/dev/null; exec "$@" 2>/dev/null"#); abytes.push_byte(0u8)
+    abytes.push_str("sh"); abytes.push_byte(0u8)
+    abytes.push_str(cmd_bin); abytes.push_byte(0u8)
+    for i in 0..args.len() {
+        abytes.push_str(args[i])
+        abytes.push_byte(0u8)
+    }
+    let safe_cwd = if !cwd.is_empty() && (try std.sys.Fs.stat(cwd)) is .Ok(s) && s.kind == .Dir { cwd } else { "/tmp" }
+    let cbytes = host_str_bytes(safe_cwd)
+    let ebytes = std.bytes.Bytes.with_capacity(512)
+    for i in 0..env_pairs.len() {
+        ebytes.push_str(env_pairs[i])
+        ebytes.push_byte(0u8)
+    }
+    let fd_out: Vec<i32> = [-1i32]
+    let pid_out: Vec<i32> = [0i32]
+    let rc = PtyFfi.spawn(
+        fbytes.view_of(), abytes.view_of(), cbytes.view_of(), ebytes.view_of(),
+        120u16, 40u16, mut fd_out.slice_mut(0, 1), mut pid_out.slice_mut(0, 1),
+    )
+    if rc != 0i32 || fd_out[0] < 0i32 || pid_out[0] <= 1i32 {
+        return .Err("Failed to spawn browser companion process (rc=$rc)")
+    }
+    let st_ticks: Option<u64> = match sysmon_read_proc_stat(pid_out[0].to_u32()) {
+        .Some(st) => .Some(st.id.starttime_ticks),
+        .None => .None,
+    }
+    .Ok((fd_out[0], pid_out[0], st_ticks))
+}
+
+priv fn remote_brw_comp_pid_matches(pid: i32, expected: Option<u64>) -> bool needs { PtyFfi, std.sys.Fs } {
+    if pid <= 1i32 { return false }
+    match expected {
+        .Some(exp) => match sysmon_read_proc_stat(pid.to_u32()) {
+            .Some(cur) => cur.id.starttime_ticks == exp,
+            .None => false,
+        },
+        .None => true,
+    }
+}
+
+priv fn remote_brw_comp_reap_verified(
+    mut comp: RemoteBrwCompanionProc,
+    grace_ms: u64,
+    send_shutdown: bool,
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    if !remote_brw_comp_is_running(comp) { return }
+    let pid = comp.child_pid
+    let fd = comp.master_fd
+    let expected = comp.child_starttime
+    let oc: Vec<i32> = [0i32]
+    let os: Vec<i32> = [0i32]
+
+    if send_shutdown {
+        let wire = host_str_bytes("{\"type\":\"shutdown\"}\n")
+        let _ = PtyFfi.write(fd, wire.view_of())
+        let eff_ms = if grace_ms > 2_000u64 { 2_000u64 } else { grace_ms }
+        let deadline = std.sys.Clock.now() + eff_ms * 1_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let wrc = PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1))
+            if wrc != 0i32 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    let already_gone = PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32
+    if !already_gone && remote_brw_comp_pid_matches(pid, expected) {
+        let _ = PtyFfi.kill_group(pid, PTY_SIG_TERM)
+        let term_dl = std.sys.Clock.now() + 200_000_000u64
+        while std.sys.Clock.now() < term_dl {
+            if PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32 {
+                already_gone = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        if !already_gone && remote_brw_comp_pid_matches(pid, expected) {
+            let _ = PtyFfi.kill_group(pid, PTY_SIG_KILL)
+            let kill_dl = std.sys.Clock.now() + 300_000_000u64
+            while std.sys.Clock.now() < kill_dl {
+                if PtyFfi.try_wait(pid, mut oc.slice_mut(0, 1), mut os.slice_mut(0, 1)) != 0i32 { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+    }
+    let _ = PtyFfi.close_fd(fd)
+    comp.master_fd = -1i32
+    comp.child_pid = 0i32
+    comp.child_starttime = .None
+    comp.stdout_buf.clear()
+    comp.ready_registration_json = .None
+    comp.active_tabs = 0u64
+}
+
+priv fn remote_brw_comp_read_line(
+    mut comp: RemoteBrwCompanionProc,
+    deadline_ns: u64,
+) -> Result<str, (i64, str)> needs { PtyFfi, std.sys.Clock } {
+    if !remote_brw_comp_is_running(comp) {
+        return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Browser companion process not running"))
+    }
+    let chunk = std.bytes.Bytes.new()
+    chunk.resize(4096, 0u8)
+    loop {
+        let dec: Result<LineDecode, ServerError> = try {
+            Result.Ok(decode_line_frame(comp.stdout_buf, DOMAIN_BROWSER_COMP_MAX_LINE_BYTES)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match dec {
+            .Ok(.Ready { line, consumed }) => {
+                comp.stdout_buf.consume(consumed)
+                let trimmed = line.trim()
+                if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+                    return .Ok(trimmed)
+                }
+                continue
+            },
+            .Err(err) => return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, err.format())),
+            .Ok(.Incomplete) => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    return .Err((BROKER_ERR_BROWSER_TIMEOUT, "Browser companion timed out waiting for reply"))
+                }
+                let rem_ms = ((deadline_ns - now) / 1_000_000u64).to_i32()
+                let step_ms = if rem_ms > 25i32 { 25i32 } else if rem_ms < 1i32 { 1i32 } else { rem_ms }
+                let n = PtyFfi.read(comp.master_fd, mut chunk.slice_mut(0, 4096), step_ms)
+                if n > 0i32 {
+                    for i in 0..n.to_u64() {
+                        if chunk.byte(i) != '\r' { comp.stdout_buf.push_byte(chunk.byte(i)) }
+                    }
+                    continue
+                }
+                if n == 0i32 {
+                    return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Browser companion exited unexpectedly"))
+                }
+                if n < -1i32 {
+                    return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Browser companion read error"))
+                }
+            },
+        }
+    }
+}
+
+priv fn remote_brw_comp_poll_events_nb(
+    mut comp: RemoteBrwCompanionProc,
+) -> Vec<str> needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    let out = std.mem.replace(mut comp.buffered_events, [])
+    if !remote_brw_comp_is_running(comp) { return out }
+    let chunk = std.bytes.Bytes.new()
+    chunk.resize(4096, 0u8)
+    let eof = false
+    for _ in 0..8 {
+        let n = PtyFfi.read(comp.master_fd, mut chunk.slice_mut(0, 4096), 0i32)
+        if n > 0i32 {
+            for i in 0..n.to_u64() {
+                if chunk.byte(i) != '\r' { comp.stdout_buf.push_byte(chunk.byte(i)) }
+            }
+            continue
+        }
+        if n == 0i32 || n < -1i32 { eof = true }
+        break
+    }
+    for _ in 0..64 {
+        let dec: Result<LineDecode, ()> = try {
+            Result.Ok(decode_line_frame(comp.stdout_buf, DOMAIN_BROWSER_COMP_MAX_LINE_BYTES)?)
+        } catch {
+            _ => Result.Err(()),
+        }
+        match dec {
+            .Ok(.Ready { line, consumed }) => {
+                comp.stdout_buf.consume(consumed)
+                let trimmed = line.trim()
+                if trimmed.is_empty() || trimmed.byte(0) != '{' { continue }
+                if dbrow_comp_parse_frame(trimmed) is .Ok(parsed) {
+                    match parsed {
+                        .Event { event_json } => out.push(event_json),
+                        .Ready { registration_json } => comp.ready_registration_json = .Some(registration_json),
+                        .Fatal { message } => {
+                            comp.last_error = .Some(message)
+                            remote_brw_comp_reap_verified(mut comp, 100u64, false)
+                            return out
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => break,
+        }
+    }
+    if eof {
+        comp.last_error = .Some("browser companion exited")
+        remote_brw_comp_reap_verified(mut comp, 100u64, false)
+    }
+    out
+}
+
+priv fn remote_brw_map_comp_error(code: str) -> i64 {
+    if code == "unknown_browser" { return BROKER_ERR_UNKNOWN_BROWSER }
+    if code == "browser_unavailable" { return BROKER_ERR_BROWSER_UNAVAILABLE }
+    if code == "browser_policy_denied" || code == "browser_secret_tainted" { return BROKER_ERR_BROWSER_POLICY_DENIED }
+    if code == "browser_control_conflict" { return BROKER_ERR_BROWSER_CONTROL_CONFLICT }
+    if code == "browser_limit_reached" { return BROKER_ERR_BROWSER_LIMIT_REACHED }
+    if code == "browser_timeout" { return BROKER_ERR_BROWSER_TIMEOUT }
+    if code == "bad_request" { return BROKER_ERR_BAD_REQUEST }
+    BROKER_ERR_RUNTIME_ERROR
+}
+
+priv fn remote_brw_build_comp_env(attach_port_opt: Option<i64>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let env_map = login_env_current_map()
+    if remote_brw_detect_chromium() is .Some(exe) {
+        if env_map.lookup("YUKI_BROWSER_EXECUTABLE").is_none() {
+            env_map.insert("YUKI_BROWSER_EXECUTABLE", exe)
+        }
+    }
+    if attach_port_opt is .Some(ap) && domain_browser_is_valid_loopback_port(ap) {
+        env_map.insert("YUKI_BROWSER_ATTACH_PORT", "$ap")
+    }
+    remote_rt_map_to_pairs(env_map)
+}
+
+/// Ensures the remote daemon's browser companion is resolved and running.
+/// Returns `.Ok(false)` ONLY when no companion script is installed on disk; if a script is
+/// installed and fails to launch or times out, fails closed with `.Err((code, msg))`.
+priv fn remote_brw_ensure_companion(
+    mut brw: RemoteBrwState,
+    exec_path: str,
+    attach_port_opt: Option<i64>,
+    now_ms: i64,
+) -> Result<bool, (i64, str)> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if brw.companion is .Some(existing) && remote_brw_comp_is_running(existing) {
+        return .Ok(true)
+    }
+    let comp = match move std.mem.replace(mut brw.companion, .None) {
+        .Some(c) => move c,
+        .None => {
+            let .Some((cmd, args)) = domain_browser_resolve_companion_script_for_exe("", brw.root, exec_path) else {
+                return .Ok(false)
+            }
+            RemoteBrwCompanionProc {
+                command: cmd,
+                base_args: args,
+                data_dir: brw.root.clone(),
+                master_fd: -1i32,
+                child_pid: 0i32,
+                child_starttime: .None,
+                next_cmd_seq: 1u64,
+                stdout_buf: std.bytes.Bytes.with_capacity(4096),
+                buffered_events: [],
+                ready_registration_json: .None,
+                last_activity_ms: now_ms,
+                active_tabs: 0u64,
+                last_error: .None,
+            }
+        },
+    }
+    let env_pairs = remote_brw_build_comp_env(attach_port_opt)
+    let (fd, pid, st_ticks) = match remote_brw_pty_spawn_raw(comp.command, comp.base_args, brw.root, env_pairs) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            brw.companion = .Some(comp)
+            return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, msg))
+        },
+    }
+    comp.master_fd = fd
+    comp.child_pid = pid
+    comp.child_starttime = st_ticks
+    comp.stdout_buf.clear()
+    let deadline_ns = std.sys.Clock.now() + 15_000_000_000u64
+    loop {
+        let line = match remote_brw_comp_read_line(mut comp, deadline_ns) {
+            .Ok(l) => l,
+            .Err((code, msg)) => {
+                remote_brw_comp_reap_verified(mut comp, 100u64, false)
+                brw.companion = .Some(comp)
+                return .Err((code, msg))
+            },
+        }
+        let .Ok(parsed) = dbrow_comp_parse_frame(line) else { continue }
+        match parsed {
+            .Ready { registration_json } => {
+                comp.ready_registration_json = .Some(registration_json)
+                comp.last_activity_ms = now_ms
+                brw.companion = .Some(comp)
+                return .Ok(true)
+            },
+            .Event { event_json } => comp.buffered_events.push(event_json),
+            .Fatal { message } => {
+                remote_brw_comp_reap_verified(mut comp, 100u64, false)
+                brw.companion = .Some(comp)
+                return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Browser companion fatal: $message"))
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn remote_brw_comp_roundtrip(
+    mut brw: RemoteBrwState,
+    command_json: str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> Result<str, (i64, str)> needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    let .Some(comp) = move std.mem.replace(mut brw.companion, .None) else {
+        return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Browser companion is unavailable on this remote host"))
+    }
+    if !remote_brw_comp_is_running(comp) {
+        brw.companion = .Some(comp)
+        return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Browser companion process is not running"))
+    }
+    let seq = comp.next_cmd_seq
+    comp.next_cmd_seq += 1u64
+    let command_id = "rcomp_$now_ms-$seq"
+    let frame = "${dbrow_comp_encode_command(command_id, command_json)}\n"
+    let wire = host_str_bytes(frame)
+    let wrc = PtyFfi.write(comp.master_fd, wire.view_of())
+    if wrc < 0i32 {
+        remote_brw_comp_reap_verified(mut comp, 100u64, false)
+        brw.companion = .Some(comp)
+        return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Failed to write to browser companion"))
+    }
+    let eff_ms = if timeout_ms == 0u64 { 20_000u64 } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + eff_ms * 1_000_000u64
+    loop {
+        let line = match remote_brw_comp_read_line(mut comp, deadline_ns) {
+            .Ok(l) => l,
+            .Err((code, msg)) => {
+                remote_brw_comp_reap_verified(mut comp, 100u64, false)
+                brw.companion = .Some(comp)
+                return .Err((code, msg))
+            },
+        }
+        let .Ok(parsed) = dbrow_comp_parse_frame(line) else { continue }
+        match parsed {
+            .ResultOk { command_id: got_id, result_json } => {
+                if got_id == command_id {
+                    comp.last_activity_ms = now_ms
+                    brw.companion = .Some(comp)
+                    return .Ok(result_json)
+                }
+            },
+            .ResultErr { command_id: got_id, error_code, error_message, .. } => {
+                if got_id == command_id {
+                    comp.last_activity_ms = now_ms
+                    brw.companion = .Some(comp)
+                    return .Err((remote_brw_map_comp_error(error_code), error_message))
+                }
+            },
+            .Event { event_json } => comp.buffered_events.push(event_json),
+            .Fatal { message } => {
+                remote_brw_comp_reap_verified(mut comp, 100u64, false)
+                brw.companion = .Some(comp)
+                return .Err((BROKER_ERR_BROWSER_UNAVAILABLE, "Browser companion fatal: $message"))
+            },
+            .Ready { registration_json } => comp.ready_registration_json = .Some(registration_json),
+        }
+    }
+}
+
+priv fn remote_brw_comp_sync_active_tabs(mut brw: RemoteBrwState, now_ms: i64) {
+    let count = brw.tabs.len()
+    if count == 0u64 {
+        if brw.last_empty_at_ms.is_none() {
+            brw.last_empty_at_ms = .Some(now_ms)
+        }
+    } else {
+        brw.last_empty_at_ms = .None
+    }
+    if move std.mem.replace(mut brw.companion, .None) is .Some(comp) {
+        comp.active_tabs = count
+        if count > 0u64 { comp.last_activity_ms = now_ms }
+        brw.companion = .Some(move comp)
+    }
+}
+
+priv fn remote_brw_stop_companion(
+    mut brw: RemoteBrwState,
+    grace_ms: u64,
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    if move std.mem.replace(mut brw.companion, .None) is .Some(comp) {
+        remote_brw_comp_reap_verified(mut comp, grace_ms, true)
+        brw.companion = .Some(move comp)
+    }
+}
+
+priv fn remote_brw_reap_idle_companion(
+    mut brw: RemoteBrwState,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    if !brw.tabs.is_empty() {
+        brw.last_empty_at_ms = .None
+        return
+    }
+    let since = match brw.last_empty_at_ms {
+        .Some(s) => s,
+        .None => {
+            brw.last_empty_at_ms = .Some(now_ms)
+            return
+        },
+    }
+    let running = match brw.companion {
+        .Some(c) => remote_brw_comp_is_running(c),
+        .None => false,
+    }
+    if running && brw.browser_idle_ms > 0u64 && now_ms >= since && (now_ms - since) >= brw.browser_idle_ms.to_i64() {
+        remote_brw_stop_companion(mut brw, 1_000u64)
+        brw.last_empty_at_ms = .None
+    }
+}
+
+priv fn remote_brw_apply_comp_tab_state(
+    mut tab: RemoteBrwTab,
+    sf: std.json.Cursor,
+    now_ms: i64,
+) {
+    if acp_json_kind_or_null(sf) != .Object { return }
+    if acp_json_opt_str(sf, "url") is .Some(u) && !u.is_empty() {
+        if u != tab.url {
+            let next_hist: Vec<str> = []
+            for hi in 0..(tab.history_idx + 1u64) {
+                if hi < tab.history.len() { next_hist.push(tab.history[hi].clone()) }
+            }
+            next_hist.push(u.clone())
+            tab.history_idx = next_hist.len() - 1u64
+            tab.history = move next_hist
+        }
+        tab.url = u
+    }
+    if acp_json_opt_str(sf, "title") is .Some(t) { tab.title = t }
+    if acp_json_opt_bool(sf, "loading") is .Some(l) { tab.loading = l }
+    if acp_json_opt_str(sf, "control") is .Some(ctrl) {
+        if ctrl == "idle" || ctrl == "agent" || ctrl == "human" || ctrl == "secretTaint" {
+            tab.control = ctrl
+        }
+    }
+    if acp_json_opt_bool(sf, "secretTaint") is .Some(st) { tab.secret_taint = st }
+    if acp_json_opt_field(sf, "viewport") is .Some(vf) {
+        if dbrow_parse_viewport_obj(vf) is .Ok(vp) { tab.viewport = vp }
+    }
+    tab.updated_at = acp_json_opt_i64(sf, "updatedAt") ?? now_ms
+}
+
+priv fn remote_brw_apply_comp_console(
+    mut tab: RemoteBrwTab,
+    earr: std.json.Cursor,
+    now_ms: i64,
+) {
+    if acp_json_kind_or_null(earr) != .Array { return }
+    let cur = earr
+    tab.console_errors = []
+    loop {
+        let .Some(el) = acp_json_next_elem(mut cur) else { break }
+        if acp_json_kind_or_null(el) != .Object { continue }
+        let lvl = acp_json_opt_str(el, "level") ?? "log"
+        let txt = acp_json_opt_str(el, "text") ?? ""
+        let ts = acp_json_opt_i64(el, "timestamp") ?? (acp_json_opt_i64(el, "ts") ?? now_ms)
+        if tab.console_errors.len() < REMOTE_BRW_CONSOLE_RING_CAP {
+            tab.console_errors.push(RemoteBrwConsoleEntry { level: lvl, text: txt, ts })
+        }
+    }
+}
+
+priv fn remote_brw_build_comp_command_envelope(
+    bid: str,
+    actor: str,
+    kind: str,
+    cmd: std.json.Cursor,
+) -> str {
+    let raw_cmd = ext_raw(cmd)
+    let inner_json = if kind == "navigate" {
+        match acp_json_opt_field(cmd, "action") {
+            .Some(ac) if acp_json_kind_or_null(ac) == .Object => {
+                let ak = acp_json_opt_str(ac, "kind") ?? "url"
+                let nw = std.json.Writer.with_capacity(256)
+                nw.begin_object()
+                if ak == "url" {
+                    nw.field_str("kind", "navigate")
+                    nw.field_str("url", acp_json_opt_str(ac, "url") ?? "")
+                } else {
+                    nw.field_str("kind", ak)
+                }
+                nw.end_object()
+                nw.finish()
+            },
+            _ => raw_cmd,
+        }
+    } else {
+        raw_cmd
+    }
+    let w = std.json.Writer.with_capacity(inner_json.len() + bid.len() + 96)
+    w.begin_object()
+    w.field_str("kind", "command")
+    w.field_str("browserId", bid)
+    w.field_str("actor", actor)
+    w.key("command")
+    w.raw(inner_json) ?? ()
+    w.end_object()
+    w.finish()
+}
+
+priv fn remote_brw_is_companion_engine_command(kind: str) -> bool {
+    kind == "snapshot"
+        || kind == "screenshot"
+        || kind == "click"
+        || kind == "type"
+        || kind == "evaluate"
+        || kind == "wait"
+        || kind == "readDownload"
+        || kind == "discardDownload"
+}
+
+priv fn remote_brw_is_companion_forwarded_command(kind: str) -> bool {
+    remote_brw_is_companion_engine_command(kind)
+        || kind == "navigate"
+        || kind == "input"
+        || kind == "setViewport"
+        || kind == "console"
+}
+
+priv fn remote_brw_deliver_frame_all_viewers(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    browser_id: str,
+    jpeg_b64: str,
+    cursor: Option<str>,
+    now_ms: i64,
+) {
+    let .Some(tidx) = remote_brw_find_tab(brw, browser_id) else { return }
+    let seq = brw.tabs[tidx].next_frame_seq
+    brw.tabs[tidx].next_frame_seq += 1
+    let width = brw.tabs[tidx].viewport.width
+    let height = brw.tabs[tidx].viewport.height
+    for vi in 0..brw.tabs[tidx].viewers.len() {
+        let frame = RemoteBrwDeferredFrame {
+            seq,
+            jpeg_b64: jpeg_b64.clone(),
+            width,
+            height,
+            cursor: cursor.clone(),
+            timestamp: now_ms,
+        }
+        let _ = remote_brw_try_deliver_frame(mut state, browser_id, mut brw.tabs[tidx].viewers[vi], move frame)
+    }
+}
+
+priv fn remote_brw_ingest_comp_event(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    ev_raw: str,
+    now_ms: i64,
+) {
+    let eb = host_str_bytes(if ev_raw.is_empty() { "{}" } else { ev_raw })
+    let cur = std.json.Cursor.new(eb.view_of())
+    let .Ok(ev) = host_json_parse_object(mut cur) else { return }
+    let kind = acp_json_opt_str(ev, "kind") ?? ""
+
+    if kind == "frame" || kind == "browsers.frame" {
+        let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+        let jpeg = acp_json_opt_str(ev, "jpegBase64") ?? ""
+        let cursor = acp_json_opt_str(ev, "cursor")
+        let ts = acp_json_opt_i64(ev, "timestamp") ?? now_ms
+        if !bid.is_empty() && !jpeg.is_empty() {
+            remote_brw_deliver_frame_all_viewers(mut state, mut brw, bid, jpeg, cursor, ts)
+        }
+        return
+    }
+    if kind == "state" || kind == "browsers.stateChanged" {
+        let sf_opt = acp_json_opt_field(ev, "state")
+        let bid = match sf_opt {
+            .Some(sf) => acp_json_opt_str(sf, "browserId") ?? (acp_json_opt_str(ev, "browserId") ?? ""),
+            .None => acp_json_opt_str(ev, "browserId") ?? "",
+        }
+        if remote_brw_find_tab(brw, bid) is .Some(tidx) {
+            if sf_opt is .Some(sf) {
+                remote_brw_apply_comp_tab_state(mut brw.tabs[tidx], sf, now_ms)
+            } else {
+                remote_brw_apply_comp_tab_state(mut brw.tabs[tidx], ev, now_ms)
+            }
+            remote_brw_notify_state(mut state, brw.tabs[tidx])
+        }
+        return
+    }
+    if kind == "console" || kind == "browsers.console" {
+        let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+        if remote_brw_find_tab(brw, bid) is .Some(tidx) {
+            let lvl = acp_json_opt_str(ev, "level") ?? "log"
+            let txt = acp_json_opt_str(ev, "text") ?? ""
+            let ts = acp_json_opt_i64(ev, "timestamp") ?? now_ms
+            if brw.tabs[tidx].console_errors.len() >= REMOTE_BRW_CONSOLE_RING_CAP {
+                let trimmed: Vec<RemoteBrwConsoleEntry> = []
+                for ci in 1..brw.tabs[tidx].console_errors.len() {
+                    trimmed.push(brw.tabs[tidx].console_errors[ci].clone())
+                }
+                brw.tabs[tidx].console_errors = move trimmed
+            }
+            brw.tabs[tidx].console_errors.push(RemoteBrwConsoleEntry { level: lvl.clone(), text: txt, ts })
+            if lvl == "error" {
+                remote_brw_notify_state(mut state, brw.tabs[tidx])
+            }
+        }
+        return
+    }
+    if kind == "selectPopup" {
+        let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+        let pid = acp_json_opt_str(ev, "popupId") ?? "popup-1"
+        let mult = acp_json_bool_or(ev, "multiple", false)
+        let opts = match acp_json_opt_field(ev, "options") { .Some(oc) => ext_raw(oc), .None => "[]" }
+        if !bid.is_empty() {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("browserId", bid)
+            w.field_str("popupId", pid)
+            w.field_bool("multiple", mult)
+            w.field_raw("options", opts) ?? ()
+            w.end_object()
+            remote_brw_broadcast_host(mut state, "browser.selectPopup", w.finish())
+        }
+        return
+    }
+    if kind == "download" || kind == "browsers.download" {
+        let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+        let dl_id = acp_json_opt_str(ev, "downloadId") ?? ""
+        let fname = acp_json_opt_str(ev, "filename") ?? "download.bin"
+        let dl_st = acp_json_opt_str(ev, "state") ?? "in_progress"
+        let recv_b = acp_json_opt_u64(ev, "receivedBytes") ?? 0u64
+        let total_b = acp_json_opt_u64(ev, "totalBytes")
+        if !bid.is_empty() && !dl_id.is_empty() {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("browserId", bid)
+            w.field_str("downloadId", dl_id)
+            w.field_str("filename", fname)
+            w.field_str("state", dl_st)
+            w.field_u64("receivedBytes", recv_b)
+            if total_b is .Some(tb) { w.field_u64("totalBytes", tb) }
+            w.end_object()
+            remote_brw_broadcast_host(mut state, "browser.download", w.finish())
+        }
+        return
+    }
+    if kind == "closed" || kind == "browsers.closed" {
+        let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+        let reason = acp_json_opt_str(ev, "reason") ?? "process_exited"
+        let msg = acp_json_opt_str(ev, "message")
+        if !bid.is_empty() && remote_brw_find_tab(brw, bid).is_some() {
+            let kept: Vec<RemoteBrwTab> = []
+            for tab in move std.mem.take(mut brw.tabs) {
+                if tab.browser_id != bid { kept.push(move tab) }
+            }
+            brw.tabs = move kept
+            remote_brw_comp_sync_active_tabs(mut brw, now_ms)
+            remote_brw_notify_closed(mut state, bid, reason, msg)
+        }
+    }
+}
+
+priv fn remote_brw_drain_comp_events(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    let .Some(comp) = move std.mem.replace(mut brw.companion, .None) else { return }
+    let events = remote_brw_comp_poll_events_nb(mut comp)
+    brw.companion = .Some(move comp)
+    for i in 0..events.len() {
+        remote_brw_ingest_comp_event(mut state, mut brw, events[i], now_ms)
+    }
+}
+
+priv fn remote_brw_drain_comp_events_active(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    let .Some(comp) = move std.mem.replace(mut brw.companion, .None) else { return }
+    let events = remote_brw_comp_poll_events_nb(mut comp)
+    brw.companion = .Some(move comp)
+    for i in 0..events.len() {
+        let eb = host_str_bytes(if events[i].is_empty() { "{}" } else { events[i] })
+        let cur = std.json.Cursor.new(eb.view_of())
+        if host_json_parse_object(mut cur) is .Ok(ev) {
+            let kind = acp_json_opt_str(ev, "kind") ?? ""
+            if kind == "frame" || kind == "browsers.frame" {
+                let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+                let jpeg = acp_json_opt_str(ev, "jpegBase64") ?? ""
+                let cursor = acp_json_opt_str(ev, "cursor")
+                let ts = acp_json_opt_i64(ev, "timestamp") ?? now_ms
+                if !bid.is_empty() && !jpeg.is_empty() {
+                    let _ = remote_brw_emit_frame_active(mut state, mut brw, mut client, bid, jpeg, cursor, ts)
+                }
+                continue
+            }
+        }
+        remote_brw_ingest_comp_event(mut state, mut brw, events[i], now_ms)
+    }
+}
