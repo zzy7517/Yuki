@@ -20,6 +20,7 @@ import {
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { applyMigrations, loadMigrations, openDatabase } from "./host-database";
 import {
   launchStandaloneBloodHost,
   type StandaloneBloodHostHandle,
@@ -347,6 +348,66 @@ describe("P0 Blood SSH connect live progress pushes", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(!hasBloodBin)(
+    "discards a legacy SSH connection and publishes both views online after a fresh handshake",
+    async () => {
+      const root = makeTempDir("ys-ssh-legacy-");
+      const db = openDatabase(join(root, "yuki.sqlite"));
+      try {
+        const migrations = loadMigrations(
+          join(repoRoot, "apps/host/src/migrations"),
+        );
+        applyMigrations(
+          db,
+          migrations.filter(({ id }) => id < "0085"),
+        );
+        db.exec(`
+          INSERT INTO machine (id, kind, name, status, fingerprint, created_at)
+          VALUES ('m', 'ssh', 'dev', 'offline', '', 1);
+          INSERT INTO ssh_host (id, machine_id, host, source, created_at, updated_at)
+          VALUES ('h', 'm', 'dev', 'manual', 1, 1);
+          INSERT INTO ssh_connection (host_id, status, at) VALUES ('h', 'connected', 1);
+        `);
+      } finally {
+        db.close();
+      }
+      writeGatedMockSsh(root, root, root);
+      writeFileSync(join(root, "handshake.go"), "1");
+      writeFileSync(join(root, "identity"), "dev-fingerprint\n");
+      const host = await launchStandaloneBloodHost({
+        dataDir: root,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+        env: {
+          HOME: root,
+          PATH: `${root}:/usr/bin:/bin`,
+          YUKI_SSH_CONFIG_DIR: root,
+          YUKI_SSH_IDENTITY_FILE: join(root, "identity"),
+          YUKI_SSH_BLOOD_BIN: "",
+        },
+      });
+      hosts.push(host);
+      const client = connectProgressWire(
+        host.wsUrl,
+        () => "h",
+        () => "m",
+      );
+      clients.push(client);
+      await client.greeted;
+      client.wire.subscribe("sshHosts");
+      client.wire.subscribe("machines");
+      await expect
+        .poll(() => client.hostStatus("h")?.status)
+        .toBe("disconnected");
+      await expect.poll(() => client.machineStatus("m")).toBe("offline");
+      await client.wire.call("sshHosts", "connect", { hostId: "h" });
+      await expect
+        .poll(() => client.hostStatus("h")?.status, { timeout: 10_000 })
+        .toBe("connected");
+      await expect.poll(() => client.machineStatus("m")).toBe("online");
+    },
+  );
 
   it.skipIf(!hasBloodBin)(
     "returns connecting immediately without blocking WS and pushes live connecting -> deploying -> connected frames",

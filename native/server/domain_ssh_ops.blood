@@ -386,39 +386,16 @@ priv fn dssh_handle_connect(
         .Ok(_) => return .Err { message: "sshHosts.connect requires hostId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    // Idempotent when a connection attempt is already in flight OR the host is already connected
-    // (preserving live SSH terminals by NEVER bumping `ssh_conn_gen`, M-024 / G24).
-    let already_connected = !dssh_has_dead_prior_host_pid(db) && match try dssh_get_host(db, host_id) {
-        .Ok(.Some(h)) => match try dssh_get_connection(db, host_id, h.created_at) {
-            .Ok(c) => c.status == "connected",
-            .Err(_) => false,
-        },
-        _ => false,
+    // Boot already cleared stale connections. Only this host can affect its terminal generation.
+    let connected = match try dssh_get_connection(db, host_id, now_ms) {
+        .Ok(c) => c.status == "connected",
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if dssh_has_active_connect(subs, host_id) || already_connected {
-        let rec = match try dssh_get_host(db, host_id) {
-            .Ok(.Some(h)) => h,
-            .Ok(.None) => return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") },
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let view = match try dssh_encode_host_view(db, rec) {
-            .Ok(v) => v,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        return .Ok {
-            result_json: "{\"host\":$view}",
-            events: [
-                HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
-            ],
-        }
-    }
-
-    let evs: Vec<HostWireOutboundEvent> = []
-    let dirty: Vec<str> = []
-    if !dssh_start_connect_job(db, mut subs, host_id, config_dir, now_ms, false, 0u32, 0i64, mut evs, mut dirty) {
-        if (try dssh_get_host(db, host_id)) is .Ok(.None) {
-            return .Err { message: "no SSH host of that id is registered", problem_code: .Some("unknown_host") }
-        }
+    let start = !connected && !dssh_has_active_connect(subs, host_id)
+    if start {
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        let _ = dssh_start_connect_job(db, mut subs, host_id, config_dir, now_ms, false, 0u32, 0i64, mut evs, mut dirty)
     }
     let rec = match try dssh_get_host(db, host_id) {
         .Ok(.Some(h)) => h,
@@ -431,8 +408,10 @@ priv fn dssh_handle_connect(
     }
     let out_evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
-        HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
     ]
+    if start {
+        out_evs.push(HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms })
+    }
     .Ok { result_json: "{\"host\":$view}", events: move out_evs }
 }
 

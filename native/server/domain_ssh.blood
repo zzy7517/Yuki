@@ -1228,7 +1228,7 @@ pub fn domain_ssh_apply_connection_event(
                  SET status = COALESCE(?1, status),
                      home = COALESCE(?2, home),
                      os = COALESCE(?3, os),
-                     fingerprint = COALESCE(fingerprint, ?4),
+                     fingerprint = COALESCE(?4, fingerprint),
                      last_seen_at = CASE WHEN ?1 = 'online' THEN ?5 ELSE last_seen_at END
                  WHERE id = ?6;",
             )?
@@ -1246,7 +1246,14 @@ pub fn domain_ssh_apply_connection_event(
                 .None => upd_m.bind_null(3)?,
             }
             match ev.pin_fingerprint {
-                .Some(fp) => upd_m.bind_text(4, fp)?,
+                .Some(fp) => {
+                    let pinned = dssh_get_machine_fingerprint(db, rec.machine_id)?
+                    if ssh_verify_machine_identity(pinned, fp) == .FirstSeen {
+                        upd_m.bind_text(4, fp.trim())?
+                    } else {
+                        upd_m.bind_null(4)?
+                    }
+                },
                 .None => upd_m.bind_null(4)?,
             }
             upd_m.bind_i64(5, now_ms)?
@@ -1695,11 +1702,6 @@ pub fn domain_ssh_dispatch(
         return .None
     }
     let cfg_dir = dssh_config_dir(rt)
-    if action == "list" && dssh_has_dead_prior_host_pid(db) {
-        let boot_evs: Vec<HostWireOutboundEvent> = []
-        let boot_dirty: Vec<str> = []
-        let _ = domain_ssh_boot_resume(db, mut rt.subs, cfg_dir, now_ms, mut boot_evs, mut boot_dirty)
-    }
     dssh_dispatch_mut_with_config_dir(db, mut rt, target, action, args_raw, caller, cfg_dir, now_ms)
 }
 

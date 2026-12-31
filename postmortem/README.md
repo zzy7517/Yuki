@@ -287,3 +287,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 236  | 2026-12-30 | [独立主机未读取本机 Magpie 额度](236-blood-magpie-quota.md)                                                                            | #460              |
 | 237  | 2026-12-30 | [独立主机远端 SSH 建连阻塞、缺远端额度链路且拒绝远端执行](237-blood-remote-ssh-progress-quota-chat.md)                                 | #460              |
 | 238  | 2026-12-31 | [打包版 Yuki.app 找不到内置 yuki-server 与资产，且重签破坏 darwin 远端清单](238-packaged-mac-blood-launch-and-resign-manifest.md)      | #461              |
+| 245  | 2026-12-31 | [SSH 已连接，订阅额度面板仍显示机器离线](245-ssh-connected-machine-offline.md)                                                         | 本地排查          |

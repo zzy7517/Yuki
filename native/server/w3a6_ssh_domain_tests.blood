@@ -841,6 +841,11 @@ test "W3A-6 M-024: route move clears fingerprint, idempotent connect preserves g
         assert view_c.contains("\"program\":{\"status\":\"running\"")
         assert view_c.contains("\"resources\":{\"cpuPct\":12.5}")
 
+        // A different host is reconnecting and still has the previous Host's PID.
+        let (other, _) = w3a6_add_host(db, rt, cfg_dir, "{\"host\":\"other.lab\"}", now)?
+        dssh_upsert_connection_tx(db, other, "connecting", .Some("connecting"), .None, 0i64, now, true)?
+        dssh_set_remote_meta_best_effort(db, other, "{\"hostPid\":2147483647}", now)
+
         // Idempotent `connect` while already connected MUST preserve `ssh_conn_gen` (terminals stay live!).
         let reconn = provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
