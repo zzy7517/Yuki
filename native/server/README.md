@@ -1,12 +1,14 @@
 # `native/server` — Yuki Native Blood Server
 
-The default Host runs in Node. The [native executable](main.blood) exposes these integration paths alongside its probes.
+The standalone Blood Host (`yuki-server host`) is the default Host runtime. The [native executable](main.blood) exposes these subcommands alongside its probes:
 
-- `broker --root <private-dir>` serves the local Broker protocol for opted-in sessions.
-- `acp-run` handles driver requests over stdio. The transitional OAR adapter runs separately in Node.
-- `pty-serve` runs an interactive terminal on Linux x64.
-- `memory-serve` refreshes visibility against a read-only Host database before serving memory queries. Use a separate memory database.
-- `host` and `db-check` exercise [SQLite handover](../../docs/blood-n7-sqlite-acceptance.md) in isolated directories. The N7 HTTP probes are disabled by default.
+- `host` runs the standalone Blood Host (HTTP/WS, SQLite, sessions, tasks, schedules, SSH, artifacts, memory, library, relay).
+- `remote-daemon` (including `--stdio-bridge`) runs on SSH targets with zero Node.js dependency.
+- `broker --root <private-dir>` serves the local Broker protocol.
+- `acp-run` handles ACP driver requests over stdio.
+- `pty-serve` runs an interactive terminal on POSIX.
+- `memory-serve` refreshes visibility against a read-only Host database before serving memory queries.
+- `db-check` exercises [SQLite handover](../../docs/blood-n7-sqlite-acceptance.md) in isolated directories.
 
 Run `node scripts/native.mjs server:test` from the repository root to test a freshly built executable on POSIX. Without a binary, ordinary Vitest runs skip the cases that launch it.
 
@@ -16,7 +18,7 @@ This package is isolated from the zero-import Wasm packages (`native/{core,frame
 
 | File                 | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `package.blood`      | Standalone native package manifest (`name: "yuki_server"`, `entry: "yuki_server.main"`, `toolchain: "0.0.25"`, FFI symbol allowlist `["yuki_sqlite_*"]`, C shim build config).                                                                                                                                                                                                                                                           |
+| `package.blood`      | Standalone native package manifest (`name: "yuki_server"`, `entry: "yuki_server.main"`, `toolchain: "0.0.28"`, FFI symbol allowlist `["yuki_sqlite_*"]`, C shim build config).                                                                                                                                                                                                                                                           |
 | `c/sqlite_shim.c`    | Minimal zero-header POSIX `dlopen`/`dlsym` SQLite 3 C ABI shim (`yuki_sqlite_*`).                                                                                                                                                                                                                                                                                                                                                        |
 | `error.blood`        | Typed `ServerError` domain shared across storage, IPC, framing, timers, and subprocess supervision.                                                                                                                                                                                                                                                                                                                                      |
 | `frame.blood`        | Yuki 13-byte big-endian wire frame codec (`HEADER = 13`, `MAX_FRAME = 4 MiB`, `WIRE_MAX_RETAINED_BYTES = 5,242,893`, matching `native/frame/frame.blood` and `packages/remote-protocol/src/frames.mjs`) + bounded LF/CRLF line-delimited codec.                                                                                                                                                                                          |
@@ -32,7 +34,7 @@ The poll loop reads one chunk per client before flushing replies. Cleanup compar
 
 ## Commands
 
-Requires Blood `0.0.25` and Clang (`BLOOD_CC`) on `PATH` (all commands set `BLOOD_OFFLINE=1` and `BLOOD_CPU=generic`):
+Requires Blood `0.0.28` and Clang (`BLOOD_CC`) on `PATH` (all commands set `BLOOD_OFFLINE=1` and `BLOOD_CPU=generic`):
 
 ```bash
 # Check + strict lint + dead-code check
@@ -68,7 +70,7 @@ Measured on:
 
 - **Baseline commit:** `cdd21c5315b018264ba52d2526715f40462159b8` (`origin/blood-migration-guide`, including sync `d626e135` / PR #459 `ce8eb4f5`)
 - **Host:** Linux x86_64 (`5.14.0-687.45.1.el9_8.x86_64`, GNU libc 2.34)
-- **Toolchain:** `blood 0.0.25 (store vintage #e480e909)`, `clang 21.1.8`, `node v24.22.3`, `BLOOD_OFFLINE=1`, `BLOOD_CPU=generic`
+- **Toolchain (historical N0 baseline; active toolchain is now `0.0.28`):** `blood 0.0.25 (store vintage #e480e909)`, `clang 21.1.8`, `node v24.22.3`, `BLOOD_OFFLINE=1`, `BLOOD_CPU=generic`
 
 ### 1. N0 `native/transport` Native Build Probe
 

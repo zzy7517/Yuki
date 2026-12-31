@@ -1,10 +1,10 @@
 # Relay 中继
 
-[Node 中继](../../apps/relay/src/server.ts)适合局域网或放在 TLS 反向代理后。可选的 [Workers 中继](../../apps/relay-cloudflare/src/worker.ts)将同一主机的连接分配给一个 Durable Object。两者共用[协议](../../packages/relay-contract/src/protocol.ts)、[连接引擎](../../packages/relay-core/src/engine.ts)和 [Blood 传输策略](../../native/transport/relay.blood)。主机负责执行任务。中继校验注册和连接凭据，转发端到端加密的数据帧。主机和手机都能访问中继时，手机连接无需经过 Mac。
+[Blood 原生中继](../../native/server/host_relay_server.blood)适合局域网或放在 TLS 反向代理后（旧版 Node `apps/relay` 已退场）。可选的 [Workers 中继](../../apps/relay-cloudflare/src/worker.ts)将同一主机的连接分配给一个 Durable Object。两者共用[协议](../../packages/relay-contract/src/protocol.ts)、[连接引擎](../../packages/relay-core/src/engine.ts)和 [Blood 传输策略](../../native/transport/relay.blood)。主机负责执行任务。中继校验注册和连接凭据，转发端到端加密的数据帧。主机和手机都能访问中继时，手机连接无需经过 Mac。
 
 ## 手机配对
 
-[SSH 主机菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)只在本机主机声明 `relay.devboxPair` 时显示「配对手机」。[连接器](../../apps/host/src/devbox/connector.ts)经已验证的 SSH 主机获取配对链接，使用 [Blood 配对规则](../../native/transport/pairing.blood)核对主机和中继的有效期。二维码和复制入口随较早到期的凭据一起失效。手机的[已配对主机](../../apps/client/src/pages/settings/paired-hosts.tsx)与首次连接共用扫码和粘贴逻辑。手机使用链接中的目标身份直接配对 Devbox，Mac 不参与后续流量。
+[SSH 主机菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)只在本机主机声明 `relay.devboxPair` 时显示「配对手机」。[主机配对服务](../../native/server/domain_relay_devbox.blood)经已验证的 SSH 主机获取配对链接，使用 [Blood 配对规则](../../native/transport/pairing.blood)核对主机和中继的有效期。二维码和复制入口随较早到期的凭据一起失效。手机的[已配对主机](../../apps/client/src/pages/settings/paired-hosts.tsx)与首次连接共用扫码和粘贴逻辑。手机使用链接中的目标身份直接配对 Devbox，Mac 不参与后续流量。
 
 Node 和 Workers 中继用同一 Blood 模块判断邀请是否过期、已耗尽或仍在冷却期。[账本](../../packages/relay-core/src/ledger.ts)只在允许使用时扣减次数，过期时删除记录。注册密钥不会进入二维码。
 
@@ -28,16 +28,14 @@ Node 和 Workers 中继用同一 Blood 模块判断邀请是否过期、已耗�
 
 ## 本地验证
 
-仓库根目录运行 `pnpm exec vitest run packages/relay-core/test apps/relay/test apps/relay-cloudflare/test apps/host/test/relay-e2e.test.ts`。修改 Blood 后另跑 `pnpm test:native`。
+仓库根目录运行 `pnpm exec vitest run packages/relay-core/test apps/relay-cloudflare/test apps/host/test/blood-n7-relay-devbox.test.ts apps/host/test/blood-w13-08-devbox-relay.test.ts`。修改 Blood 后另跑 `pnpm test:native` 与 `node scripts/native.mjs server:test`。
 
-可选的真实 Worker 协议测试使用本机 Wrangler 4.76.0。以下命令在 apps/relay-cloudflare 下执行，只使用本地存储和测试密钥。
+可选的真实 Worker 协议测试使用本机 Wrangler 4.76.0。以下命令在 `apps/relay-cloudflare` 下执行，只使用本地存储和测试密钥。
 
 ```sh
 wrangler deploy --dry-run --outdir dist/dry
 wrangler dev --local --ip 127.0.0.1 --port 8787 --var JOIN_SECRET:lan-secret
 ```
-
-另开终端在仓库根目录运行 `YUKI_TEST_WORKER_PORT=8787 pnpm exec vitest run apps/relay/test/relay.test.ts -t 'Workerd relay'`。测试复用 Node 握手、加密数据和撤销用例，仅连接 127.0.0.1。没有设置测试端口时，常规套件不会启动 Worker。
 
 ### 原生中继的在线判定
 

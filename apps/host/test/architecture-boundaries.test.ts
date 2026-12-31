@@ -168,8 +168,9 @@ function appImports(file: string, contents: string): string[] {
 
 const apps = new Set(readdirSync("apps"));
 
-test("retired apps/remote and scripts/remote.mjs stay deleted", () => {
+test("retired apps/remote, apps/relay, and scripts/remote.mjs stay deleted", () => {
   expect(existsSync("apps/remote")).toBe(false);
+  expect(existsSync("apps/relay")).toBe(false);
   expect(existsSync("scripts/remote.mjs")).toBe(false);
 });
 

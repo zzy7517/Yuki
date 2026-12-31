@@ -8,6 +8,7 @@
  *   host/bin/yuki-server       optional Universal (arm64 + x86_64) Blood server
  *   host/bin/libsqlite3.dylib  optional Universal SQLite >= 3.51.3 beside yuki-server
  *   host/assets/               relocated Blood runtime assets (`native/server/assets/`)
+ *   host/adapters/             optional verified LodyAI adapters (`codex`, `claude`)
  *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
  *   host/runtime/              deployed @yuki/host tree + @yuki/browser-engine companion
  *   host/remote-bins/          optional cross-platform Blood yuki-server binaries + manifest.json
@@ -28,12 +29,18 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
+import {
+  PINNED_ADAPTERS,
+  verifyAdapterBundle,
+} from "./blood-adapter-bundle.mjs";
 
 const THIN_MACH_O_MAGICS = new Set([
   "feedface", // MH_MAGIC (32-bit BE)
@@ -114,6 +121,7 @@ export function hostLayout(resources) {
     bloodServer: join(bin, "yuki-server"),
     bloodSqlite: join(bin, "libsqlite3.dylib"),
     assets: join(host, "assets"),
+    adapters: join(host, "adapters"),
     runtime: join(host, "runtime"),
     remoteBins: join(host, "remote-bins"),
     node: (arch) => join(host, "node", arch, "bin", "node"),
@@ -340,14 +348,77 @@ export function assertUniversalRuntime(runtimeDir) {
   }
 }
 
-/** Load all startup imports with the bundled Node, before opening any ports. */
-export function checkHostEntry(node, runtime, home) {
-  return execFileSync(node, ["--import", "tsx", "src/main.ts", "--version"], {
-    cwd: runtime,
-    env: { HOME: home, PATH: "/usr/bin:/bin", YUKI_PACKAGED: "1" },
-    encoding: "utf8",
-    timeout: 60_000,
-  }).trim();
+/**
+ * Load all startup imports with the bundled Node, before opening any ports.
+ * When `Contents/Resources/host/bin/yuki-server` is staged (or `expectBloodServer`
+ * is requested), also verify `resolveBloodServerBinary()` resolves the packaged
+ * binary and `resolvePackagedHostEnv()` resolves sibling `host/assets/` without
+ * any explicit env overrides.
+ */
+export function checkHostEntry(
+  node,
+  runtime,
+  home,
+  { expectBloodServer = false } = {},
+) {
+  const version = execFileSync(
+    node,
+    ["--import", "tsx", "src/main.ts", "--version"],
+    {
+      cwd: runtime,
+      env: { HOME: home, PATH: "/usr/bin:/bin", YUKI_PACKAGED: "1" },
+      encoding: "utf8",
+      timeout: 60_000,
+    },
+  ).trim();
+  const expectedBlood = resolve(runtime, "../bin/yuki-server");
+  if (expectBloodServer || existsSync(expectedBlood)) {
+    if (!existsSync(expectedBlood)) {
+      throw new Error(`Packaged host is missing ${expectedBlood}`);
+    }
+    const expectedRealBlood = realpathSync(expectedBlood);
+    const assetsDir = resolve(runtime, "../assets");
+    const expectedRealAssets = existsSync(assetsDir)
+      ? realpathSync(assetsDir)
+      : "";
+    const probe = `
+      import { realpathSync } from "node:fs";
+      import { join } from "node:path";
+      import { resolveBloodServerBinary } from "./src/blood-server.ts";
+      import { resolvePackagedHostEnv } from "./src/blood-host-launcher.ts";
+      const resolved = resolveBloodServerBinary(undefined, process.env, process.platform);
+      const expected = ${JSON.stringify(expectedRealBlood)};
+      if (resolved === null || realpathSync(resolved) !== expected) {
+        throw new Error(\`Expected packaged yuki-server \${expected}, got \${String(resolved)}\`);
+      }
+      const expectedAssets = ${JSON.stringify(expectedRealAssets)};
+      if (expectedAssets !== "") {
+        const defaults = resolvePackagedHostEnv(resolved, process.env);
+        const checks = [
+          ["YUKI_ARTIFACTS_LIBS_DIR", join(expectedAssets, "artifacts-libs")],
+          ["YUKI_ARTIFACTS_TEMPLATES_DIR", join(expectedAssets, "artifacts-templates")],
+          ["YUKI_BUNDLED_PRICES_PATH", join(expectedAssets, "bundled-prices.json.gz")],
+        ];
+        for (const [key, want] of checks) {
+          const got = defaults[key];
+          if (typeof got !== "string" || realpathSync(got) !== want) {
+            throw new Error(\`Expected \${key}=\${want}, got \${String(got)}\`);
+          }
+        }
+      }
+    `;
+    execFileSync(
+      node,
+      ["--import", "tsx", "--input-type=module", "-e", probe],
+      {
+        cwd: runtime,
+        env: { HOME: home, PATH: "/usr/bin:/bin", YUKI_PACKAGED: "1" },
+        encoding: "utf8",
+        timeout: 60_000,
+      },
+    );
+  }
+  return version;
 }
 
 /** Missing both optional PTY packages would pass the symmetry check. */
@@ -707,6 +778,246 @@ export function assertEmbeddedRemoteBins(
 }
 
 /**
+ * Recompute `sha256` and byte `size` in `<hostDir>/remote-bins/manifest.json`
+ * from the current on-disk binaries (e.g., immediately after `codesign` signs
+ * packaged `darwin-*` Mach-O payloads during `resignBundle`) and re-verify
+ * the refreshed manifest fail-closed.
+ */
+export function refreshRemoteBinsManifest(hostDir) {
+  const remoteBinsDir = join(hostDir, "remote-bins");
+  if (
+    !existsSync(remoteBinsDir) ||
+    lstatSync(remoteBinsDir).isSymbolicLink() ||
+    !statSync(remoteBinsDir).isDirectory()
+  ) {
+    throw new Error(
+      `Packaged remote-bins must be a regular directory: ${remoteBinsDir}`,
+    );
+  }
+  const manifestPath = join(remoteBinsDir, REMOTE_BINS_MANIFEST);
+  if (
+    !existsSync(manifestPath) ||
+    lstatSync(manifestPath).isSymbolicLink() ||
+    !statSync(manifestPath).isFile()
+  ) {
+    throw new Error(`Packaged host is missing ${manifestPath}`);
+  }
+  let existing = null;
+  try {
+    existing = JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (error) {
+    throw new Error(
+      `Packaged remote-bins manifest ${manifestPath} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  if (
+    typeof existing !== "object" ||
+    existing === null ||
+    typeof existing.version !== "string" ||
+    existing.version.length === 0 ||
+    typeof existing.targets !== "object" ||
+    existing.targets === null ||
+    Array.isArray(existing.targets)
+  ) {
+    throw new Error(`Invalid remote-bins manifest structure: ${manifestPath}`);
+  }
+  const targetTriples = Object.keys(existing.targets).toSorted();
+  if (targetTriples.length === 0) {
+    throw new Error(
+      `Packaged remote-bins manifest has no targets: ${manifestPath}`,
+    );
+  }
+  const targets = {};
+  for (const triple of targetTriples) {
+    if (!SUPPORTED_REMOTE_BIN_TRIPLE_SET.has(triple)) {
+      throw new Error(
+        `Unsupported remote binary target in manifest: ${triple}`,
+      );
+    }
+    const tripleDir = join(remoteBinsDir, triple);
+    if (
+      !existsSync(tripleDir) ||
+      lstatSync(tripleDir).isSymbolicLink() ||
+      !statSync(tripleDir).isDirectory()
+    ) {
+      throw new Error(
+        `Packaged remote binary directory is missing: ${tripleDir}`,
+      );
+    }
+    const binPath = join(tripleDir, REMOTE_BIN_NAME);
+    if (!existsSync(binPath) || lstatSync(binPath).isSymbolicLink()) {
+      throw new Error(
+        `Packaged remote binary is missing or symlinked: ${binPath}`,
+      );
+    }
+    if (!isMatchingRemoteBinary(binPath, triple)) {
+      throw new Error(
+        `Packaged remote binary header does not match ${triple}: ${binPath}`,
+      );
+    }
+    chmodSync(binPath, 0o644);
+    targets[triple] = {
+      sha256: sha256(binPath),
+      size: statSync(binPath).size,
+    };
+  }
+  const manifest = { version: existing.version, targets };
+  const tmpManifest = join(
+    remoteBinsDir,
+    `.${REMOTE_BINS_MANIFEST}.${String(process.pid)}.tmp`,
+  );
+  writeFileSync(tmpManifest, `${JSON.stringify(manifest, null, 2)}\n`, {
+    mode: 0o644,
+  });
+  renameSync(tmpManifest, manifestPath);
+  assertEmbeddedRemoteBins(hostDir, { requireRemoteBins: true });
+  return { manifestPath, manifest };
+}
+
+function assertTreeSymlinkFree(dir) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Symlink rejected inside adapter bundle: ${full}`);
+    }
+    if (entry.isDirectory()) {
+      assertTreeSymlinkFree(full);
+    }
+  }
+}
+
+function normalizeAdapterModes(dir) {
+  chmodSync(dir, 0o755);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      normalizeAdapterModes(full);
+    } else if (entry.isFile()) {
+      chmodSync(full, 0o644);
+    }
+  }
+}
+
+/**
+ * Copy verified LodyAI adapters (`codex`, `claude`) from
+ * `sourceAdaptersDir/<runtime>/` into `<stagedHostDir>/adapters/<runtime>/`,
+ * enforcing pinned versions, commit SHAs, zero symlinks, zero credentials, and
+ * SHA-256 integrity (symmetric with `embedRemoteBloodBinaries`).
+ */
+export function embedAdapters({ sourceAdaptersDir, stagedHostDir }) {
+  const srcRoot = resolve(sourceAdaptersDir);
+  if (
+    !existsSync(srcRoot) ||
+    lstatSync(srcRoot).isSymbolicLink() ||
+    !statSync(srcRoot).isDirectory()
+  ) {
+    throw new Error(`Adapters directory not found: ${srcRoot}`);
+  }
+  const destRoot = join(stagedHostDir, "adapters");
+  rmSync(destRoot, { recursive: true, force: true });
+  mkdirSync(destRoot, { recursive: true });
+
+  const manifests = {};
+  const entries = readdirSync(srcRoot, { withFileTypes: true }).toSorted(
+    (a, b) => a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    const pin = PINNED_ADAPTERS[entry.name];
+    if (pin === undefined) {
+      continue;
+    }
+    const srcRuntimeDir = join(srcRoot, entry.name);
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      throw new Error(
+        `Adapter entry must be a regular directory: ${srcRuntimeDir}`,
+      );
+    }
+    assertTreeSymlinkFree(srcRuntimeDir);
+    verifyAdapterBundle(srcRuntimeDir, {
+      runtime: pin.runtime,
+      expectedVersion: pin.version,
+      expectedCommit: pin.upstreamCommit,
+    });
+    const destRuntimeDir = join(destRoot, pin.runtime);
+    cpSync(srcRuntimeDir, destRuntimeDir, {
+      recursive: true,
+      dereference: false,
+    });
+    normalizeAdapterModes(destRuntimeDir);
+    const verified = verifyAdapterBundle(destRuntimeDir, {
+      runtime: pin.runtime,
+      expectedVersion: pin.version,
+      expectedCommit: pin.upstreamCommit,
+    });
+    manifests[pin.runtime] = verified.manifest;
+  }
+
+  const runtimes = Object.keys(manifests).toSorted();
+  if (runtimes.length === 0) {
+    throw new Error(`No supported Lody adapters found under ${srcRoot}`);
+  }
+  return {
+    bundled: true,
+    adaptersDir: destRoot,
+    runtimes,
+    manifests,
+  };
+}
+
+/**
+ * Verify `<hostDir>/adapters/<runtime>/` carries valid, symlink-free,
+ * SHA-256 verified pinned LodyAI adapter bundles.
+ */
+export function assertEmbeddedAdapters(
+  hostDir,
+  { requireAdapters = false } = {},
+) {
+  const adaptersDir = join(hostDir, "adapters");
+  if (!existsSync(adaptersDir)) {
+    if (requireAdapters) {
+      throw new Error(`Packaged host is missing ${adaptersDir}`);
+    }
+    return { bundled: false, runtimes: [] };
+  }
+  if (
+    lstatSync(adaptersDir).isSymbolicLink() ||
+    !statSync(adaptersDir).isDirectory()
+  ) {
+    throw new Error(
+      `Packaged adapters must be a regular directory: ${adaptersDir}`,
+    );
+  }
+  const runtimes = [];
+  const entries = readdirSync(adaptersDir, { withFileTypes: true }).toSorted(
+    (a, b) => a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    const full = join(adaptersDir, entry.name);
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      throw new Error(`Invalid entry inside packaged adapters: ${full}`);
+    }
+    const pin = PINNED_ADAPTERS[entry.name];
+    if (pin === undefined) {
+      throw new Error(`Unsupported packaged adapter runtime: ${entry.name}`);
+    }
+    assertTreeSymlinkFree(full);
+    verifyAdapterBundle(full, {
+      runtime: pin.runtime,
+      expectedVersion: pin.version,
+      expectedCommit: pin.upstreamCommit,
+    });
+    runtimes.push(pin.runtime);
+  }
+  if (runtimes.length === 0) {
+    throw new Error(
+      `Packaged adapters directory has no runtimes: ${adaptersDir}`,
+    );
+  }
+  return { bundled: true, runtimes: runtimes.toSorted() };
+}
+
+/**
  * Verify via `lipo -verify_arch` that a Mach-O binary carries every required
  * Universal macOS architecture slice (`arm64` and `x86_64` by default).
  */
@@ -920,6 +1231,7 @@ export async function embedDesktopHost({
   bloodServer,
   bloodSqlite,
   remoteBinsDir,
+  adaptersDir,
   verifyUniversal = true,
   exec = run,
 }) {
@@ -959,6 +1271,17 @@ export async function embedDesktopHost({
       root,
     });
   }
+  const resolvedAdaptersDir =
+    adaptersDir ??
+    (existsSync(join(root, "dist", "adapters"))
+      ? join(root, "dist", "adapters")
+      : undefined);
+  if (resolvedAdaptersDir !== undefined) {
+    embedAdapters({
+      sourceAdaptersDir: resolvedAdaptersDir,
+      stagedHostDir: layout.host,
+    });
+  }
   embedBloodBinaries({
     resources,
     bloodServer,
@@ -987,6 +1310,7 @@ export function assertEmbedded(bundle, options = {}) {
   }
   assertUniversalRuntime(layout.runtime);
   assertEmbeddedAssets(layout.host);
+  assertEmbeddedAdapters(layout.host, options);
   assertEmbeddedRemoteBins(layout.host, options);
   assertEmbeddedBloodBinaries(bundle, options);
   return layout;

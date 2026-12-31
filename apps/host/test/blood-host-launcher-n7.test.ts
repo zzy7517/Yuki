@@ -14,6 +14,7 @@ import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -29,6 +30,7 @@ import { WebSocket } from "ws";
 import {
   launchStandaloneBloodHost,
   resolveHostBackend,
+  resolvePackagedHostEnv,
   type ResolveHostBackendOptions,
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
@@ -204,6 +206,43 @@ describe("N7 Standalone Blood Host Launcher — resolveHostBackend", () => {
       backend: "blood",
       binaryPath: fakeBin,
       sqliteLib: fakeSqlite,
+    });
+  });
+
+  it("resolves packaged host/assets and host/adapters env defaults without overwriting explicit overrides", () => {
+    const dir = makeTempDir("yuki-n7-packaged-env-");
+    const resources = join(dir, "Yuki.app", "Contents", "Resources");
+    const hostDir = join(resources, "host");
+    const binPath = join(hostDir, "bin", "yuki-server");
+    const libsDir = join(hostDir, "assets", "artifacts-libs");
+    const templatesDir = join(hostDir, "assets", "artifacts-templates");
+    const pricesPath = join(hostDir, "assets", "bundled-prices.json.gz");
+    const adaptersDir = join(hostDir, "adapters");
+    const nodeDir = join(hostDir, "node");
+    mkdirSync(join(hostDir, "bin"), { recursive: true });
+    mkdirSync(libsDir, { recursive: true });
+    mkdirSync(templatesDir, { recursive: true });
+    mkdirSync(adaptersDir, { recursive: true });
+    mkdirSync(nodeDir, { recursive: true });
+    writeFileSync(binPath, "#!/bin/sh\nexit 0\n");
+    writeFileSync(pricesPath, "gz");
+
+    expect(resolvePackagedHostEnv(binPath, {})).toEqual({
+      YUKI_ARTIFACTS_LIBS_DIR: libsDir,
+      YUKI_ARTIFACTS_TEMPLATES_DIR: templatesDir,
+      YUKI_BUNDLED_PRICES_PATH: pricesPath,
+      YUKI_DESKTOP_RESOURCES_DIR: resources,
+    });
+
+    // Explicit env values are preserved and never overwritten.
+    expect(
+      resolvePackagedHostEnv(binPath, {
+        YUKI_ARTIFACTS_LIBS_DIR: "/custom/libs",
+        YUKI_BUNDLED_PRICES_PATH: "/custom/prices.json.gz",
+      }),
+    ).toEqual({
+      YUKI_ARTIFACTS_TEMPLATES_DIR: templatesDir,
+      YUKI_DESKTOP_RESOURCES_DIR: resources,
     });
   });
 });

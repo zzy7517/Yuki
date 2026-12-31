@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -23,10 +24,12 @@ import { cleanCheckoutHead } from "./release-checkout.mjs";
 import { writeAssets } from "./client-assets.mjs";
 import {
   assertEmbedded,
+  assertEmbeddedRemoteBins,
   checkHostEntry,
   embedDesktopHost,
   findMachOBinaries,
   hostLayout,
+  refreshRemoteBinsManifest,
 } from "./mac-desktop-host.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -163,6 +166,15 @@ export function resolveRemoteBinsInput(env = process.env) {
 }
 
 /**
+ * Resolve optional prebuilt LodyAI adapters directory (`<dir>/<runtime>/`)
+ * for `Yuki.app/Contents/Resources/host/adapters/`.
+ */
+export function resolveAdaptersInput(env = process.env) {
+  const rawDir = env.YUKI_ADAPTERS_DIR?.trim();
+  return rawDir ? resolve(rawDir) : undefined;
+}
+
+/**
  * Re-sign `Yuki.app` from the inside out after embedding Node, `@yuki/host`,
  * and optional Universal Blood binaries (`host/bin/yuki-server`,
  * `host/bin/libsqlite3.dylib`), preserving any entitlements `nsh package`
@@ -213,6 +225,14 @@ export function resignBundle({
     }
     args.push("--sign", signIdentity, binary);
     exec("codesign", ...args);
+  }
+
+  // `codesign` mutates packaged `darwin-*` Mach-O payloads inside
+  // `host/remote-bins/`. Refresh `manifest.json` SHA-256 & byte sizes BEFORE
+  // sealing the outer `Yuki.app` bundle so both `CodeResources` and runtime
+  // `ssh_bin_try_packaged()` integrity checks match the signed bytes.
+  if (existsSync(layout.remoteBins)) {
+    refreshRemoteBinsManifest(layout.host);
   }
 
   const bundleArgs = ["--force"];
@@ -313,6 +333,7 @@ async function main() {
     );
     const { bloodServer, bloodSqlite } = resolveBloodUniversalInputs();
     const remoteBinsDir = resolveRemoteBinsInput();
+    const adaptersDir = resolveAdaptersInput();
     const runArray = (cmd, args) => run(cmd, ...args);
     await embedDesktopHost({
       root,
@@ -321,17 +342,24 @@ async function main() {
       bloodServer,
       bloodSqlite,
       remoteBinsDir,
+      adaptersDir,
       verifyUniversal: true,
       exec: runArray,
     });
     const layout = assertEmbedded(bundle, {
       verifyUniversal: true,
       requireRemoteBins: Boolean(remoteBinsDir),
+      requireAdapters: Boolean(adaptersDir),
       exec: runArray,
     });
     resignBundle({ bundle, identity, entitlementsDir: dir });
     run("codesign", "--verify", "--deep", "--strict", bundle);
-    checkHostEntry(layout.node(process.arch), layout.runtime, dir);
+    assertEmbeddedRemoteBins(layout.host, {
+      requireRemoteBins: Boolean(remoteBinsDir),
+    });
+    checkHostEntry(layout.node(process.arch), layout.runtime, dir, {
+      expectBloodServer: Boolean(bloodServer),
+    });
     if (identity) {
       const submission = join(dir, "Yuki.zip");
       run("ditto", "-c", "-k", "--keepParent", bundle, submission);

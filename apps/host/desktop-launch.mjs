@@ -8,7 +8,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -52,6 +52,32 @@ function ready() {
   say(value ? { address: origin, token: value } : { address: origin });
 }
 
+function packagedEnv() {
+  const env = { ...process.env, YUKI_PACKAGED: "1" };
+  const hostDir = resolvePath(runtime, "..");
+  const assetsDir = join(hostDir, "assets");
+  const libsDir = join(assetsDir, "artifacts-libs");
+  if (!env.YUKI_ARTIFACTS_LIBS_DIR?.trim() && existsSync(libsDir)) {
+    env.YUKI_ARTIFACTS_LIBS_DIR = libsDir;
+  }
+  const templatesDir = join(assetsDir, "artifacts-templates");
+  if (!env.YUKI_ARTIFACTS_TEMPLATES_DIR?.trim() && existsSync(templatesDir)) {
+    env.YUKI_ARTIFACTS_TEMPLATES_DIR = templatesDir;
+  }
+  const pricesPath = join(assetsDir, "bundled-prices.json.gz");
+  if (!env.YUKI_BUNDLED_PRICES_PATH?.trim() && existsSync(pricesPath)) {
+    env.YUKI_BUNDLED_PRICES_PATH = pricesPath;
+  }
+  if (
+    !env.YUKI_DESKTOP_RESOURCES_DIR?.trim() &&
+    existsSync(join(hostDir, "adapters")) &&
+    existsSync(join(hostDir, "node"))
+  ) {
+    env.YUKI_DESKTOP_RESOURCES_DIR = resolvePath(hostDir, "..");
+  }
+  return env;
+}
+
 if (await yukiUp()) {
   ready();
 } else {
@@ -61,7 +87,7 @@ if (await yukiUp()) {
     ["supervisor.mjs", "--host", "127.0.0.1", "--port", "8788"],
     {
       cwd: runtime,
-      env: { ...process.env, YUKI_PACKAGED: "1" },
+      env: packagedEnv(),
       stdio: ["ignore", "ignore", "pipe"],
     },
   );
