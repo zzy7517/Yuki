@@ -7,8 +7,8 @@ import {
   type TextViewDocument,
   type TextViewSelectionEvent,
   type TextViewStyles,
-  TextView,
 } from "nsh/base";
+import { TextView } from "../../ui";
 import { createEditor as makeEditor, Editor as EditorView } from "./editor";
 import {
   type TextTheme,

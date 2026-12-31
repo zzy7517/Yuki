@@ -1,5 +1,4 @@
 import { type JSX, keymap, platform, signal, type TextStyle, View } from "nsh";
-import { ShortcutInput } from "nsh/base";
 
 import { uiText } from "../../i18n";
 import {
@@ -10,6 +9,7 @@ import {
   grow,
   Label,
   Kbd,
+  ShortcutInput,
   monospaceFont,
   opacity,
   row,
@@ -89,6 +89,7 @@ function shortcutInputStyle(
     borderWidth: border.hair,
     borderRadius: radius.sm,
     paddingHorizontal: space[8],
+    minHeight: 0,
     height: state.phone ? control.lg : control.md,
     opacity: state.ready ? 1 : opacity.disabled,
     ...(state.phone ? { flex: 1 } : { width: keycapInputWidth }),
@@ -140,7 +141,7 @@ function KeycapList(props: {
                 /
               </Label>
             </If>
-            <Kbd keys={[formatToken(token())]} size="large" />
+            <Kbd>{formatToken(token())}</Kbd>
           </>
         )}
       </Each>
@@ -363,7 +364,9 @@ export function ShortcutSettings(props: {
                       onFocus={() => {
                         error.set(undefined);
                       }}
-                      onChange={({ value }) => {
+                      size="sm"
+                      invalid={hasIssue()}
+                      onValueChange={(value) => {
                         change(action(), value);
                       }}
                       focusStyle={{

@@ -1,6 +1,6 @@
-import { colorScheme, mount, setTheme, signal, Text, View } from "nsh";
+import { colorScheme, mount, signal, Text, View } from "nsh";
 import { BackButton, Button, CloseButton, Palette } from "../../src/ui";
-import { elyColors, palette } from "../../src/components/theme";
+import { applyClientTheme, palette } from "../../src/components/theme";
 
 function App() {
   const count = signal(0);
@@ -46,18 +46,16 @@ function App() {
       <Button
         label="Apply theme"
         onPress={() => {
-          setTheme({
-            cssVars: {
-              light: {
-                ...elyColors(palette("light")),
-                secondary: palette("light").selected,
-              },
-              dark: {
-                ...elyColors(palette("dark")),
-                secondary: palette("dark").selected,
-              },
-            },
-          });
+          applyClientTheme(
+            { ...palette("light"), surface: palette("light").selected },
+            { ...palette("dark"), surface: palette("dark").selected },
+          );
+        }}
+      />
+      <Button
+        label="Reset theme"
+        onPress={() => {
+          applyClientTheme(palette("light"), palette("dark"));
         }}
       />
       <BackButton

@@ -8,6 +8,7 @@ import { Markdown } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { MermaidBlock } from "../../components/mermaid";
 import { Lightbox, PictureStage } from "../../components/picture-viewer";
+import { FullscreenImage } from "../../ui/image-viewer";
 
 import { uiText } from "../../i18n";
 import { downloadArtifactFile } from "../../services/artifacts";
@@ -416,11 +417,30 @@ export function ArtifactPreviewView(props: {
               testID="artifact-image-stage"
             />
           </View>
-          <Lightbox
-            pictures={() => [s.picture()]}
-            index={s.lightboxIndex}
-            onIndex={s.lightboxIndex.set}
-          />
+          <If when={s.lightboxIndex() !== undefined}>
+            <If
+              when={s.picture().src()}
+              else={
+                <Lightbox
+                  pictures={() => [s.picture()]}
+                  index={s.lightboxIndex}
+                  onIndex={(index) => {
+                    s.lightboxIndex.set(index);
+                  }}
+                />
+              }
+            >
+              {(src) => (
+                <FullscreenImage
+                  src={src()}
+                  caption={s.picture().caption}
+                  onClose={() => {
+                    s.lightboxIndex.set(undefined);
+                  }}
+                />
+              )}
+            </If>
+          </If>
         </View>
       </If>
 
@@ -557,6 +577,7 @@ export function ArtifactPreviewView(props: {
                 }}
               >
                 <Segmented<SvgBackgroundMode>
+                  choice
                   value={s.svgBg()}
                   height={controlSize()}
                   options={[

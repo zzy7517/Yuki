@@ -1,4 +1,10 @@
 import {
+  Breadcrumb,
+  BreadcrumbList,
+  BreadcrumbItem,
+  BreadcrumbSeparator,
+} from "../../../ui/breadcrumb";
+import {
   type JSX,
   keymap,
   cleanup,
@@ -481,47 +487,50 @@ export function FolderBrowser(props: {
             disabled={(home() ?? "") === "" || current() === home()}
             onPress={goHome}
           />
-          <SmoothScroll
-            horizontal
-            style={grow}
-            scrollbar={false}
-            accessibilityLabel={uiText("apBrowserTitle")}
-          >
-            <View style={{ ...row, gap: space[2], alignItems: "center" }}>
-              <Each of={shown()?.crumbs ?? []} key={(crumb) => crumb.path}>
-                {(crumb, index) => (
-                  <>
-                    <If when={index() > 0}>
-                      <Label variant="small" tone="faint">
-                        ›
-                      </Label>
-                    </If>
-                    <View
-                      role="button"
-                      accessibilityLabel={crumb().name}
-                      onPress={() => {
-                        enter(crumb());
-                      }}
-                      hoverStyle={{ backgroundColor: c().selected }}
-                      focusVisibleStyle={focusRing(c())}
-                      style={{
-                        paddingHorizontal: space[4],
-                        paddingVertical: space[2],
-                        cursor: "pointer",
-                      }}
-                    >
-                      <Label
-                        variant="small"
-                        tone={crumb().path === current() ? "ink" : "muted"}
-                        lines={1}
+          <SmoothScroll horizontal style={grow} scrollbar={false}>
+            <Breadcrumb accessibilityLabel={uiText("apBrowserTitle")}>
+              <BreadcrumbList style={{ flexWrap: "nowrap", gap: space[2] }}>
+                <Each of={shown()?.crumbs ?? []} key={(crumb) => crumb.path}>
+                  {(crumb, index) => (
+                    <BreadcrumbItem style={{ gap: space[2] }}>
+                      <If when={index() > 0}>
+                        <BreadcrumbSeparator>
+                          <Label variant="small" tone="faint">
+                            ›
+                          </Label>
+                        </BreadcrumbSeparator>
+                      </If>
+                      <View
+                        accessibilityState={{
+                          current:
+                            crumb().path === current() ? "page" : undefined,
+                        }}
+                        role="button"
+                        accessibilityLabel={crumb().name}
+                        onPress={() => {
+                          enter(crumb());
+                        }}
+                        hoverStyle={{ backgroundColor: c().selected }}
+                        focusVisibleStyle={focusRing(c())}
+                        style={{
+                          paddingHorizontal: space[4],
+                          paddingVertical: space[2],
+                          cursor: "pointer",
+                        }}
                       >
-                        {crumb().name}
-                      </Label>
-                    </View>
-                  </>
-                )}
-              </Each>
-            </View>
+                        <Label
+                          variant="small"
+                          tone={crumb().path === current() ? "ink" : "muted"}
+                          lines={1}
+                        >
+                          {crumb().name}
+                        </Label>
+                      </View>
+                    </BreadcrumbItem>
+                  )}
+                </Each>
+              </BreadcrumbList>
+            </Breadcrumb>
           </SmoothScroll>
         </View>
         <SearchField

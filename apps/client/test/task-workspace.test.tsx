@@ -131,6 +131,12 @@ test("desktop Files aligns compact folder and file names in the interface font a
   expect(child).toBe(root + space[8]);
   expect(nameX("src/util.ts", "util.ts")).toBe(child);
   expect(nameX("src/lib/nested.ts", "nested.ts")).toBe(child + space[8]);
+  await app.press("label:src/lib/");
+  expect(app.accessibility("label:src/lib/")?.expanded).toBe(false);
+  expect(app.shows("label:src/lib/nested.ts")).toBe(false);
+  await app.press("label:src/lib/");
+  expect(app.accessibility("label:src/lib/")?.expanded).toBe(true);
+  expect(nameX("src/lib/nested.ts", "nested.ts")).toBe(child + space[8]);
 });
 
 test("the button in the chat's bar closes the workspace and brings it back", async () => {

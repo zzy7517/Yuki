@@ -7,6 +7,7 @@ import {
   radius,
   space,
   weight,
+  PopoverPanel,
   popupSurface,
 } from "../../ui";
 import type { MessageView } from "@yuki/client-contracts";
@@ -213,7 +214,7 @@ export function ConversationOutline(props: {
       </View>
       <If when={preview() ? turns()[point()] : undefined}>
         {(turn) => (
-          <View
+          <PopoverPanel
             testID="turn-preview"
             style={{
               position: "absolute",
@@ -245,7 +246,7 @@ export function ConversationOutline(props: {
                 {turnExcerpt(turn().reply)}
               </Label>
             </If>
-          </View>
+          </PopoverPanel>
         )}
       </If>
     </View>

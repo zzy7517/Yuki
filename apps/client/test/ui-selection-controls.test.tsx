@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { expectPresent } from "../../../test/expect-present";
 
 test("CheckControl and ToggleSwitch toggle state cleanly", async () => {
   const app = await open("./fixtures/ui-selection-controls.tsx", {
@@ -34,7 +35,7 @@ test("radio cards move focus past disabled options and commit only on activation
   expect(app.shows("text:chosen:Ivy presses:2")).toBe(true);
 });
 
-test("labelled ELY controls report changes and follow external state", async () => {
+test("labelled shadcn-nsh controls report changes and follow external state", async () => {
   const app = await open("./fixtures/ui-selection-controls.tsx", {
     width: 390,
     height: 520,
@@ -44,6 +45,13 @@ test("labelled ELY controls report changes and follow external state", async () 
   expect(app.count(toggle)).toBe(1);
   expect(app.count(checkbox)).toBe(1);
   expect(app.shows("text:Includes shared folders")).toBe(true);
+  // Only the track is the switch. The text beside it still toggles the value.
+  const title = expectPresent(app.layout("text:Sync files"));
+  expect(app.layout(toggle)?.x).toBeGreaterThan(title.x + title.width);
+  await app.press("text:Sync files");
+  expect(app.accessibility(toggle)?.checked).toBe("false");
+  await app.press("text:Sync files");
+  expect(app.accessibility(toggle)?.checked).toBe("true");
   await app.press(checkbox);
   expect(app.shows("text:agreed:true enabled:true")).toBe(true);
   await app.press(toggle);

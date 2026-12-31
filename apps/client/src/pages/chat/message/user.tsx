@@ -2,6 +2,9 @@ import type { MessagePart } from "./model";
 import { type JSX, View } from "nsh";
 import { bubbleLayout, bubbleWidth, bubbleBorderAndPadding } from "./bubble";
 import {
+  Bubble,
+  BubbleContent,
+  MessageActions,
   space,
   radius,
   opacity,
@@ -28,16 +31,23 @@ export function UserMessage(input: MessagePart): JSX.Element {
   );
   return (
     <If when={item().author === "user"}>
-      <View
+      <Bubble
+        variant="secondary"
+        align="end"
         // The row is as wide as the message, whatever the bubble holds: the line's room is
         // the bubble's share of it, less the bubble's border and padding (the bubble itself
         // fits its content, so it cannot be measured for this).
         onLayout={({ bounds }) => {
           rowWidth.set(bounds.size.width);
         }}
-        style={{ alignItems: "flex-end", gap: props.delivery ? space[4] : 0 }}
+        style={{
+          width: "100%",
+          maxWidth: "100%",
+          gap: props.delivery ? space[4] : 0,
+        }}
       >
-        <View
+        <BubbleContent
+          selectable={false}
           accessibilityLabel={
             props.delivery
               ? uiText(
@@ -92,7 +102,7 @@ export function UserMessage(input: MessagePart): JSX.Element {
               pluginsFor={pluginsFor}
             />
           </LineRoom.Provider>
-        </View>
+        </BubbleContent>
         <If when={props.delivery}>
           {(delivery) => (
             <DeliveryLine
@@ -109,10 +119,11 @@ export function UserMessage(input: MessagePart): JSX.Element {
             <Label variant="caption" tone="muted" lines={1}>
               {stamp()}
             </Label>
-            <View
+            <MessageActions
+              align="end"
               testID="message-actions"
               style={{
-                ...row,
+                marginHorizontal: 0,
                 gap: space[4],
                 ...hiddenUntilRevealed(actionsShown()),
               }}
@@ -138,10 +149,10 @@ export function UserMessage(input: MessagePart): JSX.Element {
                 onInsertClose={props.onInsertClose}
                 insertPanel={props.insertPanel}
               />
-            </View>
+            </MessageActions>
           </View>
         </If>
-      </View>
+      </Bubble>
     </If>
   );
 }

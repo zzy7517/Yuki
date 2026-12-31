@@ -1,4 +1,10 @@
-import { Switch } from "ely/shadcn";
+import {
+  Field,
+  FieldContent,
+  FieldLabel,
+  FieldDescription,
+} from "shadcn-nsh/field";
+import { Switch } from "shadcn-nsh/switch";
 import { type JSX, type TextStyle, type ViewStyle, View } from "nsh";
 
 import { colors, row, Screen, textFaces, textStyle } from "./theme";
@@ -143,7 +149,7 @@ export function SettingCell(props: {
   );
 }
 
-/** ELY owns the label and hint as well as the track. Use for synchronous preferences. */
+/** Use for synchronous preferences. */
 export function SettingSwitch(props: {
   name: string;
   hint?: string;
@@ -151,6 +157,8 @@ export function SettingSwitch(props: {
   disabled?: boolean;
   onChange: (value: boolean) => void;
 }): JSX.Element {
+  // Keep the switch's focus and accessibility bounds on the track. The
+  // description may wrap or extend below the viewport while the track is visible.
   return (
     <SettingCell
       style={{
@@ -158,19 +166,26 @@ export function SettingSwitch(props: {
         paddingHorizontal: space[16],
         paddingVertical: space[8],
         justifyContent: "center",
-        flexShrink: 0,
       }}
     >
-      <Switch
-        variant="row"
-        label={props.name}
-        hint={props.hint}
-        checked={props.checked}
+      <Field
+        orientation="horizontal"
         disabled={props.disabled}
-        onChange={({ value }) => {
-          props.onChange(value);
-        }}
-      />
+        style={{ ...row, gap: space[16] }}
+      >
+        <FieldContent style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+          <FieldLabel>{props.name}</FieldLabel>
+          <If when={props.hint}>
+            {(hint) => <FieldDescription>{hint()}</FieldDescription>}
+          </If>
+        </FieldContent>
+        <Switch
+          accessibilityLabel={props.name}
+          checked={props.checked}
+          disabled={props.disabled}
+          onCheckedChange={props.onChange}
+        />
+      </Field>
     </SettingCell>
   );
 }

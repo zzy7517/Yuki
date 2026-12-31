@@ -27,6 +27,7 @@ import {
   space,
   weight,
   StatusDot,
+  ActionLink,
 } from "../../ui";
 
 import { useHost } from "../../services/host";
@@ -272,8 +273,8 @@ export function TaskSummary(props: {
         >
           <TaskGlyph status={props.task.status} size={icon.sm} />
           <Caption text={kind()} style={{ color: c().faint, flexShrink: 0 }} />
-          <View
-            role="link"
+          <ActionLink
+            openWith="app"
             accessibilityLabel={openTask()}
             onPress={() => {
               props.onPress();
@@ -298,7 +299,7 @@ export function TaskSummary(props: {
             >
               {props.task.title}
             </Label>
-          </View>
+          </ActionLink>
           <TaskSwarmMark
             executionMode={props.task.executionMode}
             labeled

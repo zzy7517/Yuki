@@ -1,16 +1,12 @@
-import {
-  computed,
-  signal,
-  View,
-  type Accessor,
-  type Signal,
-  type JSX,
-} from "nsh";
+import { computed, signal, type Accessor, type Signal, type JSX } from "nsh";
+import { Toolbar } from "shadcn-nsh/toolbar";
 import { row } from "./theme";
 import { control, space, weight } from "./tokens";
 import { uiText } from "../i18n";
 import { Button } from "./button";
 import { Label } from "./text";
+
+export { DataTable } from "shadcn-nsh/data-table";
 
 type Order = "source" | "asc" | "desc";
 
@@ -75,9 +71,11 @@ export function DataTableToolbar(props: {
           : "tableDefault",
     );
   return (
-    <View
+    <Toolbar
       style={{
         ...row,
+        borderWidth: 0,
+        backgroundColor: "transparent",
         gap: space[8],
         paddingHorizontal: space[16],
         paddingVertical: space[4],
@@ -109,6 +107,6 @@ export function DataTableToolbar(props: {
           onPress={() => props.onSort?.()}
         />
       </If>
-    </View>
+    </Toolbar>
   );
 }

@@ -157,7 +157,7 @@ describe("client test discovery and weighting", () => {
 });
 
 describe("client shard execution", () => {
-  it("passes each client file once, without moving files or starting the root Cargo suite", async () => {
+  it("passes each client file once, without moving files or starting the entire suite", async () => {
     const root = scratch();
     const app = join(root, "apps", "client");
     mkdirSync(join(root, "scripts"));
@@ -200,6 +200,23 @@ describe("client shard execution", () => {
 });
 
 describe("Commit gate workflow wiring", () => {
+  it("uses a locked TSX library with the prebuilt NSH runner", () => {
+    const readClient = (file: string): unknown =>
+      JSON.parse(readFileSync(join(repoRoot, "apps", "client", file), "utf8"));
+    const config = readClient("nsh.json");
+    expect(config).not.toHaveProperty("rust");
+    expect(config).toMatchObject({
+      dependencies: { "shadcn-nsh": { github: "aningdev/shadcn-nsh" } },
+    });
+    const commit: unknown = expect.stringMatching(/^[0-9a-f]{40}$/u);
+    const library: unknown = expect.objectContaining({
+      name: "shadcn-nsh",
+      commit,
+    });
+    const packages: unknown = expect.arrayContaining([library]);
+    expect(readClient("nsh.lock")).toMatchObject({ packages });
+  });
+
   it("shards both host and client suites with full CI concurrency and no duplicate Client UI workflow", () => {
     const checkYml = readFileSync(
       join(repoRoot, ".github", "workflows", "check.yml"),
@@ -212,11 +229,10 @@ describe("Commit gate workflow wiring", () => {
     expect(checkYml).toContain(
       "node scripts/ci-test-shard.mjs client ${{ matrix.shard }}/8",
     );
-    expect(checkYml).toContain("needs: prepare-client");
-    expect(checkYml).toContain("apps/client/target/debug");
-    expect(checkYml).toContain("lookup-only: true");
-    expect(checkYml).toContain("key: *client-test-key");
-    expect(checkYml.match(/cargo test --locked/gu)).toHaveLength(1);
+    expect(checkYml).not.toContain("prepare-client");
+    expect(checkYml).not.toContain("cargo test");
+    expect(checkYml).toContain("apps/client/nsh.lock");
+    expect(checkYml).toContain("~/.nsh/nshms/github.com/aningdev/shadcn-nsh");
     expect(checkYml).toContain('YUKI_NSH_TEST_JOBS: "4"');
     expect(checkYml).toContain('YUKI_NSH_NO_LOCK: "1"');
     expect(

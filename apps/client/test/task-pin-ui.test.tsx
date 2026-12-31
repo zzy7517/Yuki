@@ -39,6 +39,9 @@ test("sidebar classic and tasks modes sort pinned rows first, show restrained 12
   // Right-click on unpinned active task opens single-item pin menu and calls tasks.update.
   await app.rightClick(`${side}id:project-task-t-recent`);
   await app.waitFor("label:置顶");
+  expect(app.accessibility(`${side}id:project-task-t-recent`)?.expanded).toBe(
+    true,
+  );
   expect(app.shows("label:取消置顶")).toBe(false);
   expect(app.shows("label:晚点再看")).toBe(false);
   await app.press("label:置顶");
@@ -57,6 +60,9 @@ test("sidebar classic and tasks modes sort pinned rows first, show restrained 12
   expect(app.shows(`${side}id:task-pin-mark-t-recent`)).toBe(false);
 
   // Right-click on a later task does not open any pin menu.
+  expect(
+    app.accessibility(`${side}id:project-task-t-later`)?.expanded ?? null,
+  ).toBeNull();
   await app.rightClick(`${side}id:project-task-t-later`);
   await app.wait(100);
   expect(app.shows("label:置顶")).toBe(false);
@@ -86,6 +92,9 @@ test("sidebar hides pin context menu when host does not advertise tasks.update",
     urlScheme: "yuki://fixture/?view=sidebar&canUpdate=0",
   });
   await app.waitFor(`${side}id:project-task-t-recent`);
+  expect(
+    app.accessibility(`${side}id:project-task-t-recent`)?.expanded ?? null,
+  ).toBeNull();
   await app.rightClick(`${side}id:project-task-t-recent`);
   await app.wait(100);
   expect(app.shows("label:置顶")).toBe(false);

@@ -190,8 +190,8 @@ function downloadReleaseArchive(archive, dest) {
   );
 }
 
-// NSH takes classes.dex from the verified Android runtime and builds the
-// app's native library, including ELY, for each selected ABI.
+// Fetch and verify both the host nsh CLI and the pinned Android runtime so
+// packaging never cross-compiles or trusts unverified archives.
 function androidTools(dir) {
   const hostKey = `${process.platform}-${process.arch}`;
   const hostRelease = RELEASES[hostKey];

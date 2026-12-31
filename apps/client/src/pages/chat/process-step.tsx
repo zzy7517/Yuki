@@ -5,7 +5,9 @@ import { Markdown } from "../../components";
 
 import { uiText } from "../../i18n";
 import {
-  Disclosure,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
   Selectable,
   Caption,
   colors,
@@ -64,31 +66,29 @@ function Thought(props: { id: string; text: string }): JSX.Element {
     opened.set(next ? props.id : undefined);
   };
   return (
-    <View>
-      <Disclosure.Root open={open} onOpenChange={setOpen}>
-        <Disclosure.Trigger
-          label={label()}
-          style={{ paddingVertical: space[4], paddingHorizontal: space[4] }}
-        >
-          <Caption text={label()} style={{ color: c().faint }} />
-        </Disclosure.Trigger>
-        <Disclosure.Content
-          style={{
-            marginLeft: space[8],
-            paddingLeft: space[12],
-            paddingVertical: space[4],
-            borderLeftWidth: border.hair,
-            borderColor: c().border,
-          }}
-        >
-          <Selectable>
-            <Label variant="small" tone="muted">
-              {props.text}
-            </Label>
-          </Selectable>
-        </Disclosure.Content>
-      </Disclosure.Root>
-    </View>
+    <TraceCollapsible reveal={false} open={open()} onOpenChange={setOpen}>
+      <TraceCollapsibleTrigger
+        accessibilityLabel={label()}
+        style={{ paddingVertical: space[4], paddingHorizontal: space[4] }}
+      >
+        <Caption text={label()} style={{ color: c().faint }} />
+      </TraceCollapsibleTrigger>
+      <TraceCollapsibleContent
+        style={{
+          marginLeft: space[8],
+          paddingLeft: space[12],
+          paddingVertical: space[4],
+          borderLeftWidth: border.hair,
+          borderColor: c().border,
+        }}
+      >
+        <Selectable>
+          <Label variant="small" tone="muted">
+            {props.text}
+          </Label>
+        </Selectable>
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
   );
 }
 

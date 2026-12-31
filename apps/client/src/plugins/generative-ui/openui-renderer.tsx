@@ -15,7 +15,17 @@ import {
   CodeBlock,
   CheckControl,
   Segmented,
-  RowChevron,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Stat,
+  Table,
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
 } from "../../ui";
 import {
   YUKI_OPENUI_LIBRARY,
@@ -66,6 +76,19 @@ const STREAM_INTERVAL_MS = 120;
 const MAX_DRAFT_CHARS = 8192;
 const diffSkeletonHeight = 96;
 const tableCellMinWidth = 96;
+const deltaColor = {
+  neutral: "muted",
+  warning: "warningInk",
+  blue: "blue",
+  red: "red",
+  green: "green",
+} as const;
+
+function displayScalar(value: unknown): string {
+  return typeof value === "string" || typeof value === "number"
+    ? String(value)
+    : "";
+}
 const CONTROL_CHAR = /[\x00-\x1f]/u;
 
 /** Reject traversal, absolute paths, and `.git` segments before handing a model path to the workspace opener. */
@@ -201,61 +224,60 @@ function SectionNode(props: {
         backgroundColor: c().surface,
       }}
     >
-      <View
-        role="button"
-        focusable
-        accessibilityLabel={props.title}
-        accessibilityState={{ expanded: !props.collapsed }}
-        onPress={props.onToggle}
-        focusVisibleStyle={focusRing(c(), "inset")}
-        style={{
-          ...row,
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: space[8],
-          paddingHorizontal: space[12],
-          paddingVertical: space[8],
-          cursor: "pointer",
-        }}
-      >
-        <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-          <View
-            style={{
-              ...row,
-              alignItems: "center",
-              gap: space[8],
-              flexWrap: "wrap",
-            }}
-          >
-            <Label variant="small" weight={weight.strong}>
-              {props.title}
-            </Label>
-            <If when={Boolean(props.badge)}>
-              <Badge label={props.badge ?? ""} size="caption" />
-            </If>
-          </View>
-          <If when={Boolean(props.description)}>
-            <Label variant="caption" tone="muted">
-              {props.description ?? ""}
-            </Label>
-          </If>
-        </View>
-        <RowChevron open={!props.collapsed} />
-      </View>
-      <If when={!props.collapsed}>
-        <View
+      <Collapsible open={!props.collapsed} onOpenChange={props.onToggle}>
+        <CollapsibleTrigger
+          accessibilityLabel={props.title}
+          focusVisibleStyle={focusRing(c(), "inset")}
           style={{
-            paddingHorizontal: space[12],
-            paddingBottom: space[12],
-            paddingTop: space[8],
+            ...row,
+            alignItems: "center",
+            justifyContent: "space-between",
             gap: space[8],
-            borderTopWidth: border.hair,
-            borderColor: c().border,
+            paddingHorizontal: space[12],
+            paddingVertical: space[8],
+            cursor: "pointer",
           }}
         >
-          {props.children()}
-        </View>
-      </If>
+          <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+            <View
+              style={{
+                ...row,
+                alignItems: "center",
+                gap: space[8],
+                flexWrap: "wrap",
+              }}
+            >
+              <Label variant="small" weight={weight.strong}>
+                {props.title}
+              </Label>
+              <If when={Boolean(props.badge)}>
+                <Badge label={props.badge ?? ""} size="caption" />
+              </If>
+            </View>
+            <If when={Boolean(props.description)}>
+              <Label variant="caption" tone="muted">
+                {props.description ?? ""}
+              </Label>
+            </If>
+          </View>
+        </CollapsibleTrigger>
+        <CollapsibleContent reveal={false}>
+          <If when={!props.collapsed}>
+            <View
+              style={{
+                paddingHorizontal: space[12],
+                paddingBottom: space[12],
+                paddingTop: space[8],
+                gap: space[8],
+                borderTopWidth: border.hair,
+                borderColor: c().border,
+              }}
+            >
+              {props.children()}
+            </View>
+          </If>
+        </CollapsibleContent>
+      </Collapsible>
     </View>
   );
 }
@@ -844,109 +866,72 @@ export function OpenUiView(props: {
               backgroundColor: c().surface,
             }}
           >
-            <Label variant="caption" tone="muted">
-              {String(p.label ?? "")}
-            </Label>
-            <View style={{ ...row, alignItems: "baseline", gap: space[4] }}>
-              <Label variant="body" mono weight={weight.strong}>
-                {String(p.value ?? "")}
+            <Stat
+              label={displayScalar(p.label)}
+              value={displayScalar(p.value)}
+              style={{ paddingVertical: 0, gap: space[2] }}
+            />
+            <If when={typeof p.delta === "string" && p.delta.trim() !== ""}>
+              <Label variant="caption" mono tone={deltaColor[deltaTone]}>
+                {displayScalar(p.delta)}
               </Label>
-              <If when={typeof p.delta === "string" && p.delta.trim() !== ""}>
-                <Label
-                  variant="caption"
-                  mono
-                  tone={
-                    deltaTone === "neutral"
-                      ? "muted"
-                      : deltaTone === "warning"
-                        ? "warningInk"
-                        : deltaTone
-                  }
-                >
-                  {String(p.delta ?? "")}
-                </Label>
-              </If>
-            </View>
+            </If>
           </View>
         );
       }
 
       case "Table": {
-        const columns = Array.isArray(p.columns) ? p.columns.map(String) : [];
+        const columns = Array.isArray(p.columns)
+          ? p.columns.map(displayScalar)
+          : [];
         const rows = Array.isArray(p.rows)
           ? p.rows.filter((r): r is unknown[] => Array.isArray(r))
           : [];
+        const cellStyle = {
+          flex: 1,
+          minWidth: 0,
+          paddingHorizontal: space[8],
+          paddingVertical: space[8],
+        };
         return (
-          <View
+          <Table
             style={{
               borderWidth: border.hair,
               borderColor: c().border,
               borderRadius: radius.md,
-              overflow: "hidden",
               backgroundColor: c().surface,
             }}
           >
             <If when={typeof p.caption === "string" && p.caption.trim() !== ""}>
-              <View
-                style={{
-                  paddingHorizontal: space[12],
-                  paddingVertical: space[8],
-                  borderBottomWidth: border.hair,
-                  borderColor: c().border,
-                }}
-              >
-                <Label variant="caption" tone="muted" weight={weight.medium}>
-                  {String(p.caption ?? "")}
-                </Label>
-              </View>
+              <TableCaption style={{ borderTopWidth: 0, padding: space[8] }}>
+                {displayScalar(p.caption)}
+              </TableCaption>
             </If>
-            <View
-              style={{
-                ...row,
-                borderBottomWidth: border.hair,
-                borderColor: c().border,
-                backgroundColor: c().canvas,
-                paddingHorizontal: space[12],
-                paddingVertical: space[8],
-                gap: space[8],
-              }}
-            >
-              <Each of={columns} key="index">
-                {(col) => (
-                  <Label
-                    variant="caption"
-                    weight={weight.strong}
-                    tone="muted"
-                    style={{ flex: 1, minWidth: 0 }}
-                  >
-                    {col()}
-                  </Label>
+            <TableHeader style={{ backgroundColor: c().canvas }}>
+              <TableRow>
+                <Each of={columns} key="index">
+                  {(column) => (
+                    <TableHead style={cellStyle}>{column()}</TableHead>
+                  )}
+                </Each>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <Each of={rows} key="index">
+                {(cells) => (
+                  <TableRow>
+                    <Each of={cells()} key="index">
+                      {(cell) => (
+                        <TableCell style={cellStyle}>
+                          {displayScalar(cell())}
+                        </TableCell>
+                      )}
+                    </Each>
+                  </TableRow>
                 )}
               </Each>
-            </View>
-            <Each of={rows} key="index">
-              {(cells) => (
-                <View
-                  style={{
-                    ...row,
-                    borderBottomWidth: border.hair,
-                    borderColor: c().border,
-                    paddingHorizontal: space[12],
-                    paddingVertical: space[8],
-                    gap: space[8],
-                  }}
-                >
-                  <Each of={cells()} key="index">
-                    {(cell) => (
-                      <Label variant="small" style={{ flex: 1, minWidth: 0 }}>
-                        {String(cell() ?? "")}
-                      </Label>
-                    )}
-                  </Each>
-                </View>
-              )}
-            </Each>
-          </View>
+            </TableBody>
+          </Table>
         );
       }
 
@@ -992,7 +977,7 @@ export function OpenUiView(props: {
                 : "plain";
         return (
           <Button
-            label={String(p.label ?? "")}
+            label={displayScalar(p.label)}
             tone={tone}
             size={control.sm}
             onPress={() => {

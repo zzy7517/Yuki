@@ -1,8 +1,7 @@
-import { Button, Palette } from "../../src/ui";
+import { Button, Palette, TextView } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
 import type { MemberView, MessageView } from "@yuki/client-contracts";
 import { colorScheme, mount, signal, Text, View } from "nsh";
-import { TextView } from "nsh/base";
 import { palette } from "../../src/components";
 import { chatText } from "../../src/components/editor";
 import { lookCacheSize } from "../../src/components/editor/text-system";

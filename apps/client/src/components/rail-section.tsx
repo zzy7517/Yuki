@@ -2,14 +2,17 @@ import {
   colors,
   focusRing,
   row,
-  Icon,
+  Accordion,
+  AccordionItem,
+  AccordionHeader,
+  AccordionTrigger,
+  AccordionPanel,
   Label,
-  icon,
   radius,
   space,
   weight,
 } from "../ui";
-import { type JSX, View } from "nsh";
+import { type JSX } from "nsh";
 
 /** The height of a section's name, and of a row that says one thing about what the page is of. */
 const railHeadHeight = 24;
@@ -29,40 +32,45 @@ export function RailSection(props: {
 }): JSX.Element {
   const c = colors();
   return (
-    <View style={{ paddingTop: space[4] }}>
-      <View
-        role="button"
-        accessibilityLabel={props.label}
-        accessibilityState={{ expanded: !props.folded }}
-        onPress={props.onToggle}
-        hoverStyle={{ backgroundColor: c().selected }}
-        focusVisibleStyle={focusRing(c(), "inset")}
-        style={{
-          ...row,
-          alignItems: "center",
-          gap: space[4],
-          height: railHeadHeight,
-          paddingHorizontal: space[4],
-          marginLeft: -space[4],
-          borderRadius: radius.sm,
-          cursor: "pointer",
-        }}
-      >
-        <Label
-          variant="small"
-          weight={weight.strong}
-          tone={props.folded ? "muted" : "ink"}
-          lines={1}
-        >
-          {props.label}
-        </Label>
-        <Icon
-          name={props.folded ? "right" : "down"}
-          size={icon.sm}
-          tone="faint"
-        />
-      </View>
-      <If when={!props.folded}>{props.children}</If>
-    </View>
+    <Accordion
+      value={props.folded ? [] : ["section"]}
+      onValueChange={props.onToggle}
+      style={{ paddingTop: space[4] }}
+    >
+      <AccordionItem value="section">
+        <AccordionHeader>
+          <AccordionTrigger
+            accessibilityLabel={props.label}
+            start={0}
+            hoverStyle={{ backgroundColor: c().selected }}
+            focusVisibleStyle={focusRing(c(), "inset")}
+            style={{
+              ...row,
+              alignItems: "center",
+              gap: space[4],
+              height: railHeadHeight,
+              minHeight: 0,
+              paddingVertical: 0,
+              paddingHorizontal: space[4],
+              marginLeft: -space[4],
+              borderRadius: radius.sm,
+              cursor: "pointer",
+            }}
+          >
+            <Label
+              variant="small"
+              weight={weight.strong}
+              tone={props.folded ? "muted" : "ink"}
+              lines={1}
+            >
+              {props.label}
+            </Label>
+          </AccordionTrigger>
+        </AccordionHeader>
+        <AccordionPanel reveal={false} start={0} end={0}>
+          <If when={!props.folded}>{props.children}</If>
+        </AccordionPanel>
+      </AccordionItem>
+    </Accordion>
   );
 }

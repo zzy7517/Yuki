@@ -8,7 +8,8 @@
  *   summary stats (Peak, Active, Average, Cache hit rate, Cache savings).
  */
 import type { UsageActivityStats } from "../../usage/model";
-import { Image, View, type JSX } from "nsh";
+import { View, type JSX } from "nsh";
+import { CompositionRing } from "../../ui/usage-chart";
 
 import { formatLocale, uiText } from "../../i18n";
 import {
@@ -77,33 +78,6 @@ const ringLayoutBreakpoint = 640;
 const headerStackBreakpoint = 480;
 const metricsColsBreakpoint = 600;
 
-function buildDonutSvg(
-  slices: readonly TokenMixSlice[],
-  trackColor: string,
-): string {
-  const box = 168;
-  const center = box / 2;
-  const r = 64;
-  const stroke = 24;
-  const circumference = 2 * Math.PI * r;
-  const gapFraction = slices.length > 1 ? 0.008 : 0;
-
-  let start = 0;
-  const arcs = slices
-    .map((slice) => {
-      const startDeg = -90 + start * 360;
-      start += slice.share;
-      const drawFraction = Math.max(0.004, slice.share - gapFraction);
-      const len = drawFraction * circumference;
-      return `<g transform="rotate(${startDeg.toFixed(2)} ${center} ${center})"><circle cx="${center}" cy="${center}" r="${r}" fill="none" stroke="${slice.color}" stroke-width="${stroke}" stroke-dasharray="${len.toFixed(2)} ${circumference.toFixed(2)}"/></g>`;
-    })
-    .join("");
-
-  return `data:image/svg+xml,${encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${box} ${box}"><circle cx="${center}" cy="${center}" r="${r}" fill="none" stroke="${trackColor}" stroke-width="${stroke}"/>${arcs}</svg>`,
-  )}`;
-}
-
 function UsageDonutRing(props: {
   summary: UsageSummaryMetrics;
   metric: UsageMetricKey;
@@ -113,7 +87,6 @@ function UsageDonutRing(props: {
   const locale = () => formatLocale();
   const slices = (): TokenMixSlice[] =>
     buildTokenMix(props.summary, props.includeCacheReads, c());
-  const svg = (): string => buildDonutSvg(slices(), c().heatEmpty);
   const centerValue = (): string => {
     const s = props.summary;
     if (s.noData) {
@@ -132,7 +105,6 @@ function UsageDonutRing(props: {
   return (
     <View style={{ alignItems: "center", gap: space[12] }}>
       <View
-        accessibilityLabel={ariaLabel()}
         style={{
           position: "relative",
           width: donutSize,
@@ -141,10 +113,10 @@ function UsageDonutRing(props: {
           justifyContent: "center",
         }}
       >
-        <Image
-          src={svg()}
-          fadeDuration={0}
-          style={{ width: donutSize, height: donutSize }}
+        <CompositionRing
+          size={donutSize}
+          slices={slices()}
+          label={ariaLabel()}
         />
         <View
           style={{

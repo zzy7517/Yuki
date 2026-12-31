@@ -4,6 +4,7 @@ import {
   localId,
   localTheme,
   localThemes,
+  parseThemeFile,
   removeLocalTheme,
   themeFile,
 } from "../../components/local-themes";
@@ -43,7 +44,8 @@ import {
 } from "../../ui";
 import { chatWidths, type ChatWidth } from "../tasks/reading-column";
 import { SettingsPageContainer } from "./layout";
-import { pickThemeFile, rolesOf } from "./theme-file";
+import { FileButton } from "../../ui/file-button";
+import { rolesOf } from "./theme-file";
 import { ThemeTile } from "./theme-preview";
 
 const themeLabels = {
@@ -198,11 +200,8 @@ export function Appearance(
       light: rolesOf(palette("light", props.paletteId)),
       dark: rolesOf(palette("dark", props.paletteId)),
     };
-  async function importTheme(): Promise<void> {
-    const read = await pickThemeFile();
-    if (read === undefined) {
-      return;
-    }
+  async function importTheme(file: File): Promise<void> {
+    const read = parseThemeFile(await file.text());
     if ("problem" in read) {
       showToast({
         title: text("themeImportNotTheme"),
@@ -331,13 +330,10 @@ export function Appearance(
           title={text("theme")}
           actions={
             <View style={{ ...row, gap: space[4] }}>
-              <Button
+              <FileButton
                 label={text("themeImport")}
-                icon="download"
-                tone="ghost"
-                size={control.sm}
-                iconSize={icon.sm}
-                onPress={() => void importTheme()}
+                accept=".json"
+                onFile={(file) => void importTheme(file)}
               />
               <Button
                 label={text("themeExport")}

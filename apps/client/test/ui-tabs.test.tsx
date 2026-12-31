@@ -22,3 +22,17 @@ test("Tabs and Segmented switch active selection", async () => {
   expect(frame()).toEqual(before);
   expect(app.shows("text:tab:connection view:plan")).toBe(true);
 });
+
+test("segmented form choices expose checked state without changing navigation tabs", async () => {
+  const app = await open("./fixtures/ui-tabs.tsx", {
+    width: 600,
+    height: 400,
+    platform: "web",
+  });
+  expect(app.accessibility("role:radio[Send now]")?.checked).toBe("true");
+  expect(app.enabled("role:radio[Unavailable]")).toBe(false);
+  await app.press("role:radio[Queue]");
+  expect(app.shows("text:delivery:later")).toBe(true);
+  expect(app.accessibility("role:radio[Queue]")?.checked).toBe("true");
+  expect(app.accessibility("role:tab[Board]")?.selected).toBe(true);
+});

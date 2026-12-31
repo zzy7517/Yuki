@@ -4,10 +4,17 @@ import {
   type TextStyle,
   type ViewStyle,
   signal,
+  split,
 } from "nsh";
 
-import { Input } from "nsh/base";
-import { FormField as ElyFormField } from "ely/shadcn";
+import { Input, type InputProps } from "shadcn-nsh/input";
+import { PasswordInput } from "shadcn-nsh/password-input";
+import {
+  Field as ShadcnField,
+  FieldLabel,
+  FieldDescription,
+  FieldError,
+} from "shadcn-nsh/field";
 import { pickerTarget } from "./element-picker";
 import {
   colors,
@@ -29,7 +36,6 @@ type FieldInputProps = Pick<
   | "accessibilityControls"
   | "accessibilityActiveDescendant"
   | "onKeyDown"
-  | "readonly"
   | "onContentSizeChange"
   | "onSelectionChange"
   | "onFocus"
@@ -55,8 +61,26 @@ export function createFieldValidation(check: () => string | undefined) {
   };
 }
 
+function FieldControl(props: InputProps): JSX.Element {
+  const [, shared] = split(props, ["masked", "focusStyle"]);
+  return (
+    <If when={props.masked === true} else={<Input {...props} />}>
+      {/* Secrets include tokens and passphrases. Keep the field masked and
+          suppress both the optional reveal button and credential autofill. */}
+      <PasswordInput
+        {...shared}
+        focusWithinStyle={props.focusStyle}
+        visible={false}
+        autoComplete="off"
+        children={false}
+      />
+    </If>
+  );
+}
+
 export function Field(
   props: FieldInputProps & {
+    readonly?: boolean;
     label: string;
     value: string;
     placeholder?: string;
@@ -91,7 +115,7 @@ export function Field(
     return props.multiline === true ? "newline" : "blurAndSubmit";
   };
   return (
-    <Input
+    <FieldControl
       ref={(ref) => {
         picker.ref(ref);
         props.inputRef?.(ref);
@@ -102,7 +126,9 @@ export function Field(
       accessibilityControls={props.accessibilityControls}
       accessibilityActiveDescendant={props.accessibilityActiveDescendant}
       onKeyDown={props.onKeyDown}
-      readonly={props.readonly}
+      readOnly={props.readonly}
+      invalid={props.invalid}
+      size={props.compact === true ? "sm" : "md"}
       onContentSizeChange={props.onContentSizeChange}
       onSelectionChange={props.onSelectionChange}
       onFocus={props.onFocus}
@@ -121,9 +147,7 @@ export function Field(
       maxLength={props.maxLength}
       multiline={props.multiline}
       submitBehavior={resolveSubmitBehavior()}
-      onChange={({ value }) => {
-        props.onChange(value);
-      }}
+      onValueChange={props.onChange}
       onSubmit={() => {
         if (!composing) {
           props.onSubmit?.();
@@ -145,6 +169,7 @@ export function Field(
         fontFamily: fontFamily(fonts().interface),
         fontSmoothing: textSmoothing(),
         ...textStyle(type(props.compact === true ? "small" : "body")),
+        minHeight: 0,
         height: props.compact === true ? control.md : control.lg,
         paddingHorizontal: props.compact === true ? space[8] : space[12],
         paddingVertical: props.compact === true ? 0 : space[4],
@@ -177,16 +202,29 @@ export function FormField(props: {
   style?: ViewStyle;
   children?: JSX.Element;
 }): JSX.Element {
-  // The control stays a slot. ELY TextField draws another visible label and
-  // cannot forward our input ref, selection, paste and composition events.
   return (
-    <ElyFormField
-      label={props.label}
-      hint={props.hint ?? ""}
-      error={props.error ?? ""}
+    <ShadcnField
+      role="group"
+      accessibilityLabel={
+        props.error !== undefined && props.error !== ""
+          ? `${props.label}, ${props.error}`
+          : props.label
+      }
+      invalid={Boolean(props.error)}
       style={{ gap: space[4], ...props.style }}
     >
+      <FieldLabel>{props.label}</FieldLabel>
       {props.children}
-    </ElyFormField>
+      <If
+        when={props.error}
+        else={
+          <If when={props.hint}>
+            {(hint) => <FieldDescription>{hint()}</FieldDescription>}
+          </If>
+        }
+      >
+        {(message) => <FieldError>{message()}</FieldError>}
+      </If>
+    </ShadcnField>
   );
 }

@@ -50,6 +50,21 @@ test("structured tool results expose only web links and render SQL nulls", async
   await app.press("label:Documentation");
   expect(app.openedUrls()).toEqual(["https://example.org/docs"]);
   await app.press("label:sql · select name from users");
+  expect(app.shows("id:sql-preview")).toBe(true);
+  expect(app.texts()).toContain("Ada");
   expect(app.texts()).toContain("NULL");
   expect(app.texts()).toContain("Rows 2 · Columns 1");
+});
+
+test("SQL preserves duplicate aliases and multiline values", async () => {
+  const app = await open("./fixtures/process-step.tsx", {
+    width: 800,
+    height: 900,
+  });
+  await app.press("label:sql · select a.id, b.id");
+  expect(app.shows("id:sql-preview >> text:7")).toBe(true);
+  expect(app.shows("id:sql-preview >> text:42")).toBe(true);
+  await app.press("label:sql · select body");
+  expect(app.texts()).toContain("one\ntwo");
+  expect(app.count("id:sql-preview")).toBe(1);
 });

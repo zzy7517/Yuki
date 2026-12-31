@@ -7,7 +7,12 @@ import {
   type JSX,
 } from "nsh";
 
-import { SearchField as ElySearchField } from "ely/shadcn";
+import {
+  InputClear,
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "shadcn-nsh/input-group";
 import { touchScreen } from "./pointer";
 import { control, icon, space } from "./tokens";
 import { uiText } from "../i18n";
@@ -36,7 +41,7 @@ export function SearchField(props: {
   onKeyDown?: (event: KeyEvent) => void;
   onCompositionChange?: (event: { composing: boolean }) => void;
 }): JSX.Element {
-  // ELY handles basic search and Escape. Comboboxes need the original input
+  // InputGroup handles basic search and Escape. Comboboxes need the original input
   // events and active descendant, and compact/touch fields have different metrics.
   const simpleSearch = (): boolean =>
     !touchScreen &&
@@ -121,16 +126,20 @@ export function SearchField(props: {
           </>
         }
       >
-        <ElySearchField
-          label={props.label}
-          value={props.value}
-          placeholder={props.placeholder ?? props.label}
-          clear={props.clearLabel ?? uiText("close")}
-          size="small"
-          onChange={({ value }: { value: string }) => {
-            props.onChange(value);
-          }}
-        />
+        <InputGroup size="sm" style={{ height: control.lg }}>
+          <InputGroupAddon align="inline-start">
+            <Icon name="search" size={icon.md} tone="muted" />
+          </InputGroupAddon>
+          <InputGroupInput
+            accessibilityLabel={props.label}
+            value={props.value}
+            placeholder={props.placeholder ?? props.label}
+            onValueChange={props.onChange}
+          />
+          <InputClear
+            accessibilityLabel={props.clearLabel ?? uiText("close")}
+          />
+        </InputGroup>
       </If>
     </View>
   );

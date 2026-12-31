@@ -12,26 +12,24 @@ import {
   row,
   SmoothScroll,
   menuMotion,
-  screenInsets,
   control,
   icon,
   space,
   weight,
   popupSurface,
-  menuSheetSurface,
+  MenuSheet,
 } from "../../../ui";
 import { projectFailure } from "../project-failure";
 import {
   type ViewStyle,
   keymap,
   reduceMotion,
-  safeArea,
   signal,
   View,
   type JSX,
 } from "nsh";
 
-import { Popover, Sheet } from "nsh/base";
+import { Popover } from "nsh/base";
 
 import { canHover } from "../../../ui/pointer";
 
@@ -48,8 +46,6 @@ import { GitProjectDialog } from "../git-project-dialog";
 
 /** The menu's width (orca's `w-60`): a name, and the host it adds on. */
 const menuWidth = 264;
-/** How much of the screen a phone's sheet may take. */
-const sheetMaxHeight = "80%";
 
 /** The ways, as the menu lists them. */
 const ways = (
@@ -323,9 +319,6 @@ export function AddProjectMenu(props: {
     </If>
   );
 
-  const surfaceInsets = screenInsets();
-  const bottomInset = (): number =>
-    Math.max(safeArea().bottom, surfaceInsets().bottom);
   const popupStyle = (): ViewStyle => ({
     ...popupSurface(c()),
     overflow: "hidden",
@@ -372,20 +365,7 @@ export function AddProjectMenu(props: {
         }
       >
         <View style={{ minWidth: 0, alignSelf: "center" }}>{trigger()}</View>
-        <Sheet
-          side="bottom"
-          open={open()}
-          onOpenChange={(event) => {
-            show(event.open);
-          }}
-          popupStyle={{
-            width: "100%",
-            ...menuSheetSurface(c()),
-            maxHeight: sheetMaxHeight,
-            paddingBottom: space[8] + bottomInset(),
-          }}
-          backdropStyle={{ backgroundColor: c().sheetScrim }}
-        >
+        <MenuSheet open={open()} onOpenChange={show}>
           <View
             style={{
               alignItems: "center",
@@ -404,7 +384,7 @@ export function AddProjectMenu(props: {
           <SmoothScroll role="menu" style={{ flexShrink: 1 }} scrollbar={false}>
             {content()}
           </SmoothScroll>
-        </Sheet>
+        </MenuSheet>
       </If>
       <If when={gitOpen()}>
         <GitProjectDialog

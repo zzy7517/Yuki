@@ -1158,12 +1158,8 @@ export function CenterBrowserTabView(props: {
                           popup={popup}
                           viewport={() => viewport}
                           multiIndices={multiSelectIndices}
-                          onToggleMulti={(index) => {
-                            multiSelectIndices.update((cur) =>
-                              cur.includes(index)
-                                ? cur.filter((item) => item !== index)
-                                : [...cur, index],
-                            );
+                          onMultiChange={(indices) => {
+                            multiSelectIndices.set(indices);
                           }}
                           onRespond={(selectedIndices) => {
                             const activePopup = pendingSelectPopup();

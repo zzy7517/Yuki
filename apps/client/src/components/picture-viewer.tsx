@@ -1,4 +1,8 @@
 import {
+  ButtonGroup,
+  Carousel,
+  CarouselContent,
+  CarouselItem,
   NativeDialog,
   Tooltip,
   Button,
@@ -429,6 +433,20 @@ function LightboxDialog(props: {
       index: props.index() + 1,
       count: count(),
     });
+  // Keep only the active bitmap mounted. At 1:1 the image owns both pan axes.
+  const stage = (): JSX.Element => (
+    <PictureStage
+      picture={picture}
+      actual={actual}
+      onSwipe={step}
+      inset={phone() ? space[8] : space[16]}
+      fallbackWidth={stageFallbackWidth}
+      fallbackHeight={stageFallbackHeight}
+      onToggleActual={() => {
+        actual.update((was) => !was);
+      }}
+    />
+  );
   return (
     <NativeDialog
       animation="fade"
@@ -497,24 +515,26 @@ function LightboxDialog(props: {
                 </PictureCaption>
               </View>
               <If when={count() > 1}>
-                <Button
-                  label={uiText("previous")}
-                  tone="ghost"
-                  labelVariant="caption"
-                  disabled={props.index() === 0}
-                  onPress={() => {
-                    step(-1);
-                  }}
-                />
-                <Button
-                  label={uiText("next")}
-                  tone="ghost"
-                  labelVariant="caption"
-                  disabled={props.index() === count() - 1}
-                  onPress={() => {
-                    step(1);
-                  }}
-                />
+                <ButtonGroup style={{ ...row, gap: space[12] }}>
+                  <Button
+                    label={uiText("previous")}
+                    tone="ghost"
+                    labelVariant="caption"
+                    disabled={props.index() === 0}
+                    onPress={() => {
+                      step(-1);
+                    }}
+                  />
+                  <Button
+                    label={uiText("next")}
+                    tone="ghost"
+                    labelVariant="caption"
+                    disabled={props.index() === count() - 1}
+                    onPress={() => {
+                      step(1);
+                    }}
+                  />
+                </ButtonGroup>
               </If>
               <CloseButton
                 onPress={close}
@@ -532,19 +552,31 @@ function LightboxDialog(props: {
                 backgroundColor: c().surface,
               }}
             >
-              <PictureStage
-                picture={picture}
-                actual={actual}
-                inset={phone() ? space[8] : space[16]}
-                fallbackWidth={stageFallbackWidth}
-                fallbackHeight={stageFallbackHeight}
-                onToggleActual={() => {
-                  actual.update((was) => !was);
-                }}
-                onSwipe={(delta) => {
-                  step(delta);
-                }}
-              />
+              <If when={count() > 1 && !actual()} else={stage()}>
+                <Carousel
+                  index={props.index()}
+                  onChange={(index) => {
+                    if (index !== props.index()) {
+                      step(index - props.index());
+                    }
+                  }}
+                  accessibilityLabel={title()}
+                  style={{ flex: 1, minHeight: 0 }}
+                >
+                  <CarouselContent style={{ flex: 1, minHeight: 0 }}>
+                    <Each of={props.pictures()}>
+                      {(item, index) => (
+                        <CarouselItem
+                          style={{ width: "100%", height: "100%" }}
+                          accessibilityLabel={item().caption}
+                        >
+                          <If when={index() === props.index()}>{stage()}</If>
+                        </CarouselItem>
+                      )}
+                    </Each>
+                  </CarouselContent>
+                </Carousel>
+              </If>
             </View>
           </View>
         </Regular>

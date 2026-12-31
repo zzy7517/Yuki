@@ -476,7 +476,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
     });
   }
 
-  function pushSelectPopup() {
+  function pushSelectPopup(multiple = false) {
     if (!lastBrowserId) {
       return;
     }
@@ -485,7 +485,7 @@ function Fixture(props: { scenario: BrowserScenario }) {
       browserId: lastBrowserId,
       popupId: "sel-1",
       bounds: { x: 80, y: 120, width: 180, height: 32 },
-      multiple: false,
+      multiple,
       options: [
         { index: 0, label: "Staging", selected: true },
         { index: 1, label: "Production" },
@@ -636,7 +636,7 @@ function FixtureShell(props: {
   pushFrame: () => void;
   pushAgentState: () => void;
   pushDialog: () => void;
-  pushSelectPopup: () => void;
+  pushSelectPopup: (multiple?: boolean) => void;
   pushDownload: () => void;
   pushClosed: () => void;
   disconnect: () => void;
@@ -663,7 +663,18 @@ function FixtureShell(props: {
         <Button label="Push frame" onPress={props.pushFrame} />
         <Button label="Push agent state" onPress={props.pushAgentState} />
         <Button label="Push dialog" onPress={props.pushDialog} />
-        <Button label="Push select" onPress={props.pushSelectPopup} />
+        <Button
+          label="Push select"
+          onPress={() => {
+            props.pushSelectPopup();
+          }}
+        />
+        <Button
+          label="Push multi"
+          onPress={() => {
+            props.pushSelectPopup(true);
+          }}
+        />
         <Button label="Push download" onPress={props.pushDownload} />
         <Button label="Push closed" onPress={props.pushClosed} />
         <Button label="Drop host" onPress={props.disconnect} />

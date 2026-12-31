@@ -1,10 +1,9 @@
 import {
-  Button as ElyButton,
-  IconButton as ElyIconButton,
+  Button as ShadcnButton,
+  IconButton,
   type ButtonVariant,
-  type IconGlyph,
   type IconButtonVariant,
-} from "ely/shadcn";
+} from "shadcn-nsh/button";
 import {
   type AccessibilityState,
   type ViewRef,
@@ -13,7 +12,7 @@ import {
   View,
   type JSX,
 } from "nsh";
-import { elyGlyph, type IconName } from "./icons";
+import type { IconName } from "./icons";
 import {
   type light,
   type TextVariant,
@@ -34,7 +33,7 @@ import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 import { hint } from "./tooltip";
 
-/** ELY's default, outline, secondary, ghost, destructive and link faces.
+/** Yuki's default, outline, secondary, ghost, destructive and link faces.
  * Retain Yuki's names for existing callers, including plain as the default. */
 type ButtonTone =
   | "primary"
@@ -101,11 +100,10 @@ const buttonVariants: Record<ButtonTone, ButtonVariant> = {
   secondary: "secondary",
   danger: "destructive",
   ghost: "ghost",
-  link: "link",
+  link: "ghost",
 };
 
 const iconVariants: Partial<Record<ButtonTone, IconButtonVariant>> = {
-  primary: "primary",
   plain: "outline",
   secondary: "secondary",
   ghost: "ghost",
@@ -114,8 +112,7 @@ const iconVariants: Partial<Record<ButtonTone, IconButtonVariant>> = {
 /** Keep the same focus target for the entire lifetime of a busy or hold action. */
 export function Button(props: ButtonProps): JSX.Element {
   const picker = pickerTarget("Button", "apps/client/src/ui/button.tsx");
-  const glyph = (): IconGlyph | undefined => elyGlyph(props.icon);
-  const native = (): boolean =>
+  const standard = (): boolean =>
     picker.onLongPress === undefined &&
     props.busy === undefined &&
     props.spinIcon !== true &&
@@ -131,14 +128,14 @@ export function Button(props: ButtonProps): JSX.Element {
     props.hoverTone === undefined &&
     props.dimDisabled !== false &&
     props.style?.glassEffect === undefined &&
-    (props.icon === undefined ||
-      (glyph() !== undefined &&
-        (props.iconSize === undefined || props.iconSize === icon.md))) &&
+    // Destructive actions need a solid fill and contrast-aware ink in both modes.
+    props.tone !== "danger" &&
+    props.tone !== "link" &&
     (props.iconOnly !== true ||
-      (glyph() !== undefined &&
+      (props.icon !== undefined &&
         iconVariants[props.tone ?? "plain"] !== undefined));
   return (
-    <If when={native()} else={<ComposedButton {...props} picker={picker} />}>
+    <If when={standard()} else={<ComposedButton {...props} picker={picker} />}>
       <StandardButton {...props} picker={picker} />
     </If>
   );
@@ -197,31 +194,35 @@ function StandardButton(props: ButtonTarget): JSX.Element {
       }
     },
   };
+  const mark = (): JSX.Element => (
+    <If when={props.icon}>
+      {(name) => (
+        <Icon
+          name={name()}
+          size={props.iconSize ?? icon.md}
+          tone={tone() === "primary" ? "buttonInk" : "ink"}
+        />
+      )}
+    </If>
+  );
   return (
     <If
       when={props.iconOnly}
       else={
-        <ElyButton
-          {...host}
-          label={props.label}
-          variant={buttonVariants[tone()]}
-          size="small"
-          icon={elyGlyph(props.icon)}
-        />
+        <ShadcnButton {...host} variant={buttonVariants[tone()]} size="sm">
+          {mark()}
+          {props.label}
+        </ShadcnButton>
       }
     >
-      <ElyIconButton
-        {...host}
-        label={props.label}
-        variant={iconVariants[tone()]}
-        size="small"
-        glyph={elyGlyph(props.icon)}
-      />
+      <IconButton {...host} variant={iconVariants[tone()]} size="sm">
+        {mark()}
+      </IconButton>
     </If>
   );
 }
 
-/** ELY's buttons do not expose arbitrary children, a glass press target or a press/release pair. */
+/** Keep Yuki's hold, busy, selected and glass feedback on one focus target. */
 function ComposedButton(props: ButtonTarget): JSX.Element {
   const color = colors();
   const density = densityDefaults();

@@ -7,7 +7,7 @@ test("Field and FormField render label, hint, and validation error", async () =>
   });
   expect(app.shows("text:Project name")).toBe(true);
   expect(app.shows("text:Use at least 3 characters")).toBe(true);
-  // ELY labels both the group and the nested control. Target the editable child.
+  // FormField labels both the group and the nested control. Target the editable child.
   const control = "role:group >> label:Project name";
   expect(app.accessibility("role:group")?.label).toBe("Project name");
   const normal = app.viewStyle(control);

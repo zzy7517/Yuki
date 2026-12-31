@@ -1,11 +1,11 @@
 import type { MessagePart } from "./model";
-import { type JSX, signal, computed, View, Clipboard } from "nsh";
+import { type JSX, signal, computed, Clipboard } from "nsh";
 import { showToast } from "../../../components/toast";
 import { uiText } from "../../../i18n";
 import { problemText } from "../../../services/problem-text";
 import { replyFileReferences } from "../workspace-links";
 import {
-  row,
+  MessageActions as ActionBar,
   space,
   Button,
   control,
@@ -82,10 +82,10 @@ export function MessageActions(input: MessagePart): JSX.Element {
   });
 
   return (
-    <View
+    <ActionBar
       testID="reply-actions"
       style={{
-        ...row,
+        marginHorizontal: 0,
         gap: space[4],
         ...hiddenUntilRevealed(actionsShown()),
       }}
@@ -197,6 +197,6 @@ export function MessageActions(input: MessagePart): JSX.Element {
         </If>
       </If>
       <MessageFork model={model} />
-    </View>
+    </ActionBar>
   );
 }

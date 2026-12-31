@@ -1,4 +1,5 @@
-import { Divider, Frame } from "ely/shadcn";
+import { Separator as Divider } from "shadcn-nsh/separator";
+import { Card as ShadcnCard } from "shadcn-nsh/card";
 import { border, radius, shadow } from "./tokens";
 import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
 
@@ -15,7 +16,7 @@ export function Separator(props: {
   const vertical = (): boolean => props.orientation === "vertical";
   return (
     <Divider
-      variant={vertical() ? "vertical" : "horizontal"}
+      orientation={vertical() ? "vertical" : "horizontal"}
       accessibilityElementsHidden
       style={{
         flexShrink: 0,
@@ -71,14 +72,26 @@ export function Card(props: {
     ...props.style,
   });
   if (!props.onPress) {
+    // The library card always paints its surface, even with an undefined fill.
+    if (props.surface === "outline") {
+      return (
+        <View ref={props.controlRef} testID={props.testID} style={baseStyle()}>
+          {props.children}
+        </View>
+      );
+    }
     return (
-      <Frame
+      <ShadcnCard
         ref={props.controlRef}
         testID={props.testID}
-        style={{ width: "auto", ...baseStyle() }}
+        style={{
+          width: "auto",
+          paddingVertical: props.padding ?? 0,
+          ...baseStyle(),
+        }}
       >
         {props.children}
-      </Frame>
+      </ShadcnCard>
     );
   }
   return (

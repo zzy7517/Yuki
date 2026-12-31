@@ -60,29 +60,41 @@ test("lists schedules, supports pause/resume and opens run session from history"
   app.dispose();
 });
 
-test("creates a new schedule via the modal form", async () => {
-  const app = await open(fixture, {
-    platform: "web",
-    width: 1440,
-    height: 900,
-    locale: "en-US",
+for (const limit of [null, 3]) {
+  test(`creates a new schedule via the modal form with ${limit ?? "unlimited"} runs`, async () => {
+    const app = await open(fixture, {
+      platform: "web",
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+    });
+    await app.waitFor("label:Schedules");
+    await app.press("label:Schedules");
+    await app.waitFor("label:New schedule");
+    await app.press("label:New schedule");
+    await app.waitFor("label:Create");
+
+    await app.type("label:Name", "Weekly audit");
+    await app.type("label:Prompt", "Check open dependencies");
+    if (limit !== null) {
+      await app.type("label:Max runs", "0");
+      await app.press("label:Create");
+      await app.waitFor("text:Max runs must be a positive integer");
+      await app.clear("label:Max runs");
+      await app.type("label:Max runs", String(limit));
+    }
+    await app.press("label:Create");
+
+    await app.waitUntil(() =>
+      calls(app).some((line) => line.startsWith("schedules.create ")),
+    );
+    expect(
+      calls(app).find((line) => line.startsWith("schedules.create ")),
+    ).toContain(`"maxRuns":${String(limit)}`);
+    await app.waitFor("text:Weekly audit");
+    app.dispose();
   });
-  await app.waitFor("label:Schedules");
-  await app.press("label:Schedules");
-  await app.waitFor("label:New schedule");
-  await app.press("label:New schedule");
-  await app.waitFor("label:Create");
-
-  await app.type("label:Name", "Weekly audit");
-  await app.type("label:Prompt", "Check open dependencies");
-  await app.press("label:Create");
-
-  await app.waitUntil(() =>
-    calls(app).some((line) => line.startsWith("schedules.create ")),
-  );
-  await app.waitFor("text:Weekly audit");
-  app.dispose();
-});
+}
 
 test("filters schedule form agents by machine via agentsForMachine and excludes systemRole", () => {
   const base = {

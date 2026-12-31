@@ -8,6 +8,7 @@ import {
   control,
   row,
   space,
+  ActionLink,
 } from "../../../ui";
 import { uiText } from "../../../i18n";
 import { LOGIN_COMMANDS } from "./status";
@@ -144,8 +145,8 @@ export function RuntimeHints(props: {
               </If>
               <If when={props.onRuntimes}>
                 {(onRuntimes) => (
-                  <View
-                    role="link"
+                  <ActionLink
+                    openWith="app"
                     accessibilityLabel={uiText("runtimeSeeInSettings")}
                     onPress={onRuntimes()}
                     style={{ cursor: "pointer", paddingVertical: space[2] }}
@@ -157,7 +158,7 @@ export function RuntimeHints(props: {
                     >
                       {uiText("runtimeSeeInSettings")}
                     </Label>
-                  </View>
+                  </ActionLink>
                 )}
               </If>
             </View>

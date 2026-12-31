@@ -202,7 +202,7 @@ test("sidebar mode switch and section icons align with row edges and content", a
     await app.drag("label:调整侧栏宽度", { x: -40 });
     await app.press("id:chat-list-head >> label:任务");
     expect(app.accessibility("role:tab[任务]")?.selected).toBe(true);
-    // ELY's unselected tab must keep its label on the same guide.
+    // The unselected tab must keep its label on the same guide.
     check(paneLimits.sidebar.min);
     await app.press("role:button[项目]");
     expect(app.accessibility("role:button[项目]")?.selected).toBe(true);

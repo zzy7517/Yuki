@@ -28,7 +28,7 @@ export type ProgressRingTone =
   | "completion"
   | "usage";
 
-/** Keep the two inline sizes compact. Larger rings use ELY's 48 and 64 point metrics. */
+/** Keep the two inline sizes compact. Larger rings use the 48 and 64 point metrics. */
 const ringMetrics: Record<ProgressRingSize, { px: number; stroke: number }> = {
   xs: { px: space[16], stroke: border.thick },
   sm: { px: space[24], stroke: border.thick },

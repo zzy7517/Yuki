@@ -20,6 +20,7 @@ import {
   icon,
   space,
   weight,
+  ActionLink,
 } from "../../ui";
 import { TaskTableRow } from "./list";
 import { TaskPinMark } from "./priority-badge";
@@ -169,8 +170,8 @@ export function TaskWorkspaceList(props: {
                         backgroundColor: tablet() ? c().selected : c().surface,
                       }}
                     >
-                      <View
-                        role="link"
+                      <ActionLink
+                        openWith="app"
                         accessibilityLabel={group().parent.title}
                         onPress={() => {
                           props.onOpen(group().parent.id);
@@ -258,7 +259,7 @@ export function TaskWorkspaceList(props: {
                             )}
                           </Each>
                         </View>
-                      </View>
+                      </ActionLink>
                     </Disclosure.Trigger>
                     <Disclosure.Content>
                       <Each of={group().children} key={(one) => one.task.id}>

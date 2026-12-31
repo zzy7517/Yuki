@@ -12,6 +12,7 @@ import { useHost } from "../../services/host";
 import {
   ConfirmDialog,
   TabItem,
+  DockTab,
   Button,
   colors,
   focusRing,
@@ -565,63 +566,68 @@ export function CenterTabBar(props: {
                             );
                           }}
                         </If>
-                        <Label
-                          variant="small"
-                          weight={active() ? weight.strong : weight.regular}
-                          tone={active() ? "ink" : "mutedInk"}
-                          lines={1}
-                          style={{ flexShrink: 1, minWidth: 0 }}
+                        <DockTab
+                          title={label()}
+                          active={active()}
+                          style={{
+                            height: control.md,
+                            flexShrink: 1,
+                            minWidth: 0,
+                            paddingHorizontal: 0,
+                            gap: space[4],
+                          }}
                         >
-                          {label()}
-                        </Label>
-                        <If when={dirty()}>
-                          <StatusDot color={c().warning} />
-                        </If>
-                        <If when={busy()}>
-                          <View
-                            style={{
-                              width: dotSize,
-                              height: dotSize,
-                              borderRadius: radius.pill,
-                              backgroundColor: c().blue,
-                              flexShrink: 0,
-                            }}
-                          />
-                        </If>
-                        <If
-                          when={
-                            subagentStatus() === "running" ||
-                            subagentStatus() === "failed"
-                          }
-                        >
-                          <LinearStatusIcon
-                            kind={
+                          <If when={dirty()}>
+                            <StatusDot color={c().warning} />
+                          </If>
+                          <If when={busy()}>
+                            <View
+                              style={{
+                                width: dotSize,
+                                height: dotSize,
+                                borderRadius: radius.pill,
+                                backgroundColor: c().blue,
+                                flexShrink: 0,
+                              }}
+                            />
+                          </If>
+                          <If
+                            when={
+                              subagentStatus() === "running" ||
                               subagentStatus() === "failed"
-                                ? "failed"
-                                : "running"
                             }
-                            color={
-                              subagentStatus() === "failed" ? c().red : c().blue
+                          >
+                            <LinearStatusIcon
+                              kind={
+                                subagentStatus() === "failed"
+                                  ? "failed"
+                                  : "running"
+                              }
+                              color={
+                                subagentStatus() === "failed"
+                                  ? c().red
+                                  : c().blue
+                              }
+                              size={icon.sm}
+                            />
+                          </If>
+                          <If
+                            when={
+                              browserLive()?.control === "agent" ||
+                              browserLive()?.loading === true
                             }
-                            size={icon.sm}
-                          />
-                        </If>
-                        <If
-                          when={
-                            browserLive()?.control === "agent" ||
-                            browserLive()?.loading === true
-                          }
-                        >
-                          <StatusDot running color={c().blue} />
-                        </If>
-                        <If
-                          when={
-                            browserLive()?.secretTaint === true &&
-                            browserLive()?.loading !== true
-                          }
-                        >
-                          <StatusDot color={c().warning} />
-                        </If>
+                          >
+                            <StatusDot running color={c().blue} />
+                          </If>
+                          <If
+                            when={
+                              browserLive()?.secretTaint === true &&
+                              browserLive()?.loading !== true
+                            }
+                          >
+                            <StatusDot color={c().warning} />
+                          </If>
+                        </DockTab>
                       </TabItem>
                       <View
                         testID={`center-tab-close-${tab().id}`}

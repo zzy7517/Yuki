@@ -1,3 +1,4 @@
+import { Item, ItemContent } from "shadcn-nsh/item";
 import { type JSX, type ViewRef, type ViewStyle, View } from "nsh";
 
 import { colors, row } from "./theme";
@@ -38,6 +39,9 @@ export function ListRow(props: {
   const baseStyle = (): ViewStyle => ({
     ...row,
     minHeight: listRowHeight,
+    flexWrap: "nowrap",
+    borderRadius: 0,
+    borderWidth: 0,
     gap: space[12],
     paddingHorizontal: space[16],
     paddingVertical: space[8],
@@ -52,14 +56,14 @@ export function ListRow(props: {
   const inner = (): JSX.Element => (
     <>
       {props.leading}
-      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+      <ItemContent style={{ flex: 1, minWidth: 0, gap: space[2] }}>
         <Label weight={weight.medium}>{props.title}</Label>
         <If when={props.detail}>
           <Label variant="small" tone="muted" lines={props.detailLines ?? 2}>
             {props.detail}
           </Label>
         </If>
-      </View>
+      </ItemContent>
       {props.trailing}
       <If when={props.chevron ?? (props.onPress && !props.trailing)}>
         <Icon name="right" size={icon.sm} tone="muted" />
@@ -68,13 +72,14 @@ export function ListRow(props: {
   );
   if (!props.onPress) {
     return (
-      <View ref={props.controlRef} style={baseStyle()}>
+      <Item selectable={false} ref={props.controlRef} style={baseStyle()}>
         {inner()}
-      </View>
+      </Item>
     );
   }
   return (
-    <View
+    <Item
+      selectable={false}
       ref={props.controlRef}
       role="button"
       accessibilityLabel={props.accessibilityLabel ?? props.title}
@@ -87,7 +92,7 @@ export function ListRow(props: {
       style={baseStyle()}
     >
       {inner()}
-    </View>
+    </Item>
   );
 }
 

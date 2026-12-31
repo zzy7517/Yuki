@@ -73,11 +73,16 @@ for (const width of [1440, 390]) {
     expect(app.shows("label:Thinking")).toBe(false);
     expect(app.shows("id:step-check")).toBe(false);
     expect(app.shows("baseUrl: https://example.invalid")).toBe(false);
-    await app.press("id:process-window >> label:Thinking process");
+    const trigger = "id:process-window >> label:Thinking process";
+    expect(app.accessibility(trigger)?.expanded).toBe(false);
+    await app.press(trigger);
+    expect(app.accessibility(trigger)?.expanded).toBe(true);
     expect(app.shows("label:Thinking")).toBe(true);
+    expect(app.accessibility("label:Thinking")?.expanded).toBe(false);
     // A thought starts folded; its words open on a press.
     expect(app.shows("Look at the provider config.")).toBe(false);
-    await app.press("id:process-window >> label:Thinking process");
+    await app.press(trigger);
+    expect(app.accessibility(trigger)?.expanded).toBe(false);
     // Streaming answer is visible directly in reply-answer with 2px accent caret.
     expect(app.shows("id:reply-answer")).toBe(true);
     expect(app.shows("id:streaming-caret")).toBe(true);

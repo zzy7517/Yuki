@@ -41,7 +41,7 @@ for (const [mode, brand] of modes) {
     expect(app.viewStyle("id:sidebar-nav-count-chat")?.backgroundColor).toBe(
       `${brand}ff`,
     );
-    // ELY's raised tab uses the canvas in light mode and the field in dark mode.
+    // The raised segment uses the canvas in light mode and the field in dark mode.
     const c = palette(mode);
     expect(app.accessibility("role:tab[Board]")?.selected).toBe(true);
     expect(app.accessibility("role:tab[List]")?.selected).toBe(false);

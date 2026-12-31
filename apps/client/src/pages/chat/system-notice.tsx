@@ -14,6 +14,7 @@ import {
   colors,
   Icon,
   Label,
+  Marker,
   row,
   Screen,
   Selectable,
@@ -277,7 +278,6 @@ export function SystemNotice(props: {
   phone: boolean;
 }): JSX.Element {
   const host = useHost();
-  const c = colors();
   const layout = Screen();
   // A request between agents, arrived or answered: a folded card, not a line of notice.
   const event = (): AgentRequestEvent | undefined =>
@@ -378,7 +378,8 @@ export function SystemNotice(props: {
             props.item.data.nativeChildRound === undefined
           }
           else={
-            <View
+            <Marker
+              variant="separator"
               testID={
                 props.item.data.nativeChildRound !== undefined
                   ? `native-child-round-${String(props.item.data.nativeChildRound)}`
@@ -390,34 +391,18 @@ export function SystemNotice(props: {
                   : uiText("systemContextCleared")
               }
               style={{
-                ...row,
                 alignSelf: "stretch",
-                alignItems: "center",
                 gap: space[12],
                 minHeight: processRowHeight,
                 paddingHorizontal: props.phone ? 0 : space[16],
               }}
             >
-              <View
-                style={{
-                  flex: 1,
-                  height: border.hair,
-                  backgroundColor: c().border,
-                }}
-              />
               <Label variant="caption" tone="muted" lines={1}>
                 {props.item.data.nativeChildRound !== undefined
                   ? props.item.text
                   : uiText("systemContextCleared")}
               </Label>
-              <View
-                style={{
-                  flex: 1,
-                  height: border.hair,
-                  backgroundColor: c().border,
-                }}
-              />
-            </View>
+            </Marker>
           }
         >
           <View

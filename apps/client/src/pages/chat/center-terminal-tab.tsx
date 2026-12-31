@@ -7,6 +7,7 @@
  */
 import {
   Button,
+  Terminal,
   colors,
   Fonts,
   grow,
@@ -19,7 +20,7 @@ import {
 import type { WorkspaceTerminalData } from "@yuki/client-contracts";
 import { WireError } from "@yuki/client-transport";
 import { cleanup, effect, signal, untracked, View, type JSX } from "nsh";
-import { Terminal, type TerminalRef } from "nsh/base";
+import type { TerminalRef } from "nsh/base";
 
 import { EmptyState } from "../../components/empty-state";
 
@@ -341,6 +342,7 @@ export function CenterTerminalTabView(props: {
                   }}
                 >
                   <Terminal
+                    variant="ghost"
                     ref={(node) => {
                       term = node ?? undefined;
                     }}

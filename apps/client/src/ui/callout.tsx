@@ -1,3 +1,4 @@
+import { Alert } from "shadcn-nsh/alert";
 import { type JSX, type ViewStyle, View } from "nsh";
 import type { IconName } from "./icons";
 import { colors, row } from "./theme";
@@ -42,23 +43,21 @@ export function Callout(props: {
     </>
   );
   const stack = { flex: 1, minWidth: 0, gap: space[2] };
-  return (
-    <View
-      role={isAlert() ? "alert" : undefined}
-      accessibilityLiveRegion={isAlert() ? "polite" : undefined}
-      style={{
-        ...row,
-        alignItems: "flex-start",
-        gap: space[12],
-        paddingHorizontal: space[16],
-        paddingVertical: props.inline === true ? space[16] : space[12],
-        backgroundColor: props.inline === true ? undefined : c().canvas,
-        borderWidth: props.inline === true ? 0 : border.hair,
-        borderColor: c().border,
-        borderRadius: radius.lg,
-        ...props.style,
-      }}
-    >
+  const style = (): ViewStyle => ({
+    display: "flex",
+    ...row,
+    alignItems: "flex-start",
+    gap: space[12],
+    paddingHorizontal: space[16],
+    paddingVertical: props.inline === true ? space[16] : space[12],
+    backgroundColor: props.inline === true ? "transparent" : c().canvas,
+    borderWidth: props.inline === true ? 0 : border.hair,
+    borderColor: c().border,
+    borderRadius: radius.lg,
+    ...props.style,
+  });
+  const body = (): JSX.Element => (
+    <>
       <If when={glyph()}>
         {(name) => <Icon name={name()} size={icon.md} tone={palette().icon} />}
       </If>
@@ -66,7 +65,19 @@ export function Callout(props: {
         <Selectable style={stack}>{content()}</Selectable>
       </If>
       {props.actions}
-    </View>
+    </>
+  );
+  return (
+    <If when={isAlert()} else={<View style={style()}>{body()}</View>}>
+      <Alert
+        selectable={false}
+        variant={tone() === "danger" ? "destructive" : "default"}
+        accessibilityLiveRegion="polite"
+        style={style()}
+      >
+        {body()}
+      </Alert>
+    </If>
   );
 }
 

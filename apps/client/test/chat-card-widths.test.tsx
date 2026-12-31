@@ -328,6 +328,7 @@ test("the caption does not repeat the sidebar's name", async () => {
   });
   await app.waitFor(wordmark);
   const bar = expectPresent(app.layout("id:window-caption"));
+  expect(bar.height).toBe(32);
   const name = expectPresent(app.layout(wordmark));
   expect(app.shows("id:window-caption >> text:Yuki")).toBe(false);
   expect(app.shows("id:window-caption >> label:Search")).toBe(false);

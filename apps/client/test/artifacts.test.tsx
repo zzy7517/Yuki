@@ -159,6 +159,12 @@ test("Global Artifact Library supports search, filters, open viewer, and delete 
     width: 1440,
     height: 900,
     locale: "en-US",
+    network: {
+      "GET http://example.invalid/artifacts/art-img/v1/screenshot.png": {
+        headers: { "content-type": "image/png" },
+        body: "picture bytes",
+      },
+    },
   });
   await app.waitFor("id:desktop-sidebar >> label:Artifacts");
   await app.press("id:desktop-sidebar >> label:Artifacts");
@@ -179,6 +185,15 @@ test("Global Artifact Library supports search, filters, open viewer, and delete 
   );
   await app.waitFor("id:center-artifact-view-art-img");
   await app.waitFor("id:artifact-image-stage");
+  await app.waitFor("id:artifact-image-stage >> id:picture-image");
+  await app.press("label:1:1");
+  await app.press("label:Fullscreen");
+  await app.waitFor("id:fullscreen-image-ground");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:fullscreen-image-ground"));
+  expect(app.shows("label:Fit")).toBe(true);
+  await app.press("label:Fit");
+  expect(app.shows("label:1:1")).toBe(true);
 
   // Open SVG artifact and verify strict SVG sandbox frame
   await app.press(

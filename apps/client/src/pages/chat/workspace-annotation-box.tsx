@@ -243,6 +243,7 @@ function AnnotationLayer(props: {
         <If when={workerBusy()}>
           <View style={{ marginRight: "auto" }}>
             <Segmented
+              choice
               options={[
                 { value: "steer", label: uiText("sendModeSteer") },
                 { value: "queue", label: uiText("sendModeQueue") },

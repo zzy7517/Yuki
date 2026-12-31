@@ -1,4 +1,4 @@
-import { colors, densityDefaults } from "../../ui";
+import { colors, densityDefaults, RichEditor } from "../../ui";
 import {
   type ClipboardInput,
   type DocNode,
@@ -20,7 +20,6 @@ import {
   defineExtension,
   insertContent,
   insertContentAt,
-  RichEditor,
   RichEditorPlugin,
   setMeta,
 } from "nsh/base";
@@ -341,7 +340,7 @@ export function Editor(props: {
           testID="editor"
           accessibilityLabel={props.label}
           placeholder={props.placeholder}
-          editable={props.editable ?? true}
+          readOnly={props.editable === false}
           autoFocus={props.autoFocus}
           onFocus={() => {
             editor.view.focused(true);

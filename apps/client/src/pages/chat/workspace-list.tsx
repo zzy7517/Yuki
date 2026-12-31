@@ -8,12 +8,16 @@ import {
   type ListRef,
   untracked,
   View,
+  type TextStyle,
   type ViewStyle,
 } from "nsh";
 
 import { onWindows, wheelScroll } from "../../ui/scroll-follow";
 
 import {
+  TreeRow,
+  Fonts as useFonts,
+  fontFamily,
   DisclosureMark,
   grow,
   Icon,
@@ -120,6 +124,19 @@ function FolderRow<T extends { path: string }>(props: {
   onToggle: (path: string, open: boolean) => void;
 }): JSX.Element {
   const layout = Screen();
+  const fonts = useFonts();
+  // TreeRow uses a 14pt chevron instead of the 12pt mark reserved by file rows.
+  // Keep indentation on the virtual row and inherit the same font as the file labels.
+  const folderStyle = (): TextStyle => ({
+    fontFamily: fontFamily(fonts().interface),
+    marginStart: -space[2],
+    paddingStart: 0,
+    paddingEnd: 0,
+    gap: space[4],
+    flex: 1,
+    minWidth: 0,
+    height: treeRowHeight(layout()),
+  });
   const press = createPressable({
     label: () => `${props.row.path}/`,
     expanded: () => props.row.open,
@@ -130,6 +147,7 @@ function FolderRow<T extends { path: string }>(props: {
   });
   return (
     <View
+      class="group"
       role="button"
       accessibilityLabel={`${props.row.path}/`}
       accessibilityState={press.accessibilityState()}
@@ -143,8 +161,27 @@ function FolderRow<T extends { path: string }>(props: {
         ...press.fade(),
       }}
     >
-      <DisclosureMark open={props.row.open} />
-      <TreeEntryName kind="folder" name={props.row.name} />
+      <If
+        when={layout() === "desktop"}
+        else={
+          <>
+            <DisclosureMark open={props.row.open} />
+            <TreeEntryName kind="folder" name={props.row.name} />
+          </>
+        }
+      >
+        <TreeRow
+          entry={{
+            id: props.row.path,
+            label: props.row.name,
+            folder: true,
+            depth: props.row.depth,
+            disabled: false,
+          }}
+          icon={workspaceIconSource("folder", props.row.name)}
+          style={folderStyle()}
+        />
+      </If>
     </View>
   );
 }

@@ -1,4 +1,5 @@
-import { Checkbox } from "ely/shadcn";
+import { RadioGroup as ChoiceGroup } from "shadcn-nsh/radio-group";
+import { Checkbox } from "shadcn-nsh/checkbox";
 import {
   type JSX,
   type ViewRef,
@@ -52,7 +53,7 @@ function knobTravel(compact: boolean, knob: number): number {
   return track - 2 * border.hair - knob;
 }
 
-/** A labelled ELY checkbox for a local form value, with no custom content slot. */
+/** A labelled shadcn-nsh checkbox for a local form value, with no custom content slot. */
 export function FormCheckbox(props: {
   label: string;
   checked: boolean;
@@ -62,14 +63,14 @@ export function FormCheckbox(props: {
 }): JSX.Element {
   return (
     <Checkbox
-      label={props.label}
+      accessibilityLabel={props.label}
       checked={props.checked}
       disabled={props.disabled}
       style={props.style}
-      onChange={({ value }) => {
-        props.onChange(value);
-      }}
-    />
+      onCheckedChange={props.onChange}
+    >
+      {props.label}
+    </Checkbox>
   );
 }
 
@@ -191,8 +192,8 @@ export function RadioGroup(props: {
   const focus = createRovingFocus({ orientation: "vertical", items });
   bindListKeys(focus, { active });
   return (
-    <View
-      role="radiogroup"
+    <ChoiceGroup
+      axis="vertical"
       accessibilityLabel={props.label}
       onFocusIn={() => {
         active.set(true);
@@ -205,11 +206,11 @@ export function RadioGroup(props: {
       <radioGroup.Provider value={{ focus, disabled }}>
         {props.children}
       </radioGroup.Provider>
-    </View>
+    </ChoiceGroup>
   );
 }
 
-/** ELY list or card with a slot for the avatar, label and hint. */
+/** Choice list or card with a slot for the avatar, label and hint. */
 export function RadioOption(props: {
   id: string;
   label: string;

@@ -1,5 +1,6 @@
 import { AvatarMotion, type AvatarActivity } from "./bloub";
 import {
+  AvatarImage,
   colors,
   densityDefaults,
   type TextVariant,
@@ -99,7 +100,12 @@ export function AgentFace(props: {
     return logoSource(mark, c().ink);
   };
   const picture = (src: string): JSX.Element => (
-    <Image src={src} fadeDuration={0} style={box()} />
+    <AvatarImage
+      src={src}
+      style={box()}
+      imageStyle={box()}
+      accessibilityElementsHidden
+    />
   );
   // Match Orca's 14px glyph in a 16px chat avatar. Square marks keep their corners.
   const markSide = (): number => Math.max(1, Math.round(size() * 0.875));

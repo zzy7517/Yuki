@@ -1,3 +1,4 @@
+import { PaneGrip } from "../ui/pane-grip";
 import { colors, focusRing } from "../ui";
 import {
   type Pane,
@@ -57,6 +58,7 @@ export function PaneHandle(props: { pane: Pane }): JSX.Element {
   return (
     <View
       {...responder.panHandlers}
+      class="group"
       role="adjustable"
       focusable
       captureKeys={adjustable.captureKeys}
@@ -72,9 +74,13 @@ export function PaneHandle(props: { pane: Pane }): JSX.Element {
         bottom: 0,
         [props.pane === "sidebar" ? "right" : "left"]: -gripWidth / 2,
         width: gripWidth,
+        alignItems: "center",
+        justifyContent: "center",
         cursor: "col-resize",
         zIndex: 1,
       }}
-    />
+    >
+      <PaneGrip />
+    </View>
   );
 }

@@ -1,4 +1,4 @@
-import { type JSX, effect, signal, View, safeArea } from "nsh";
+import { type JSX, effect, signal, View } from "nsh";
 import { touchSlop } from "../ui/pointer";
 import { uiText } from "../i18n";
 import {
@@ -14,21 +14,17 @@ import {
   UnreadPill,
   focusRing,
   hoverFade,
-  screenInsets,
   dotSize,
   StatusDot,
   radius,
-  menuSheetSurface,
+  MenuSheet,
 } from "../ui";
 import { createDismissable } from "../ui/behaviors";
-import { Sheet } from "nsh/base";
 import { useChatActions, ChatDialogs } from "./chat-actions";
 import type { FreeChatsProps } from "./chat-list-props";
 import { useFreeChatList } from "./free-chat-list";
 import { FreeChatPicker } from "./free-chat-picker";
 
-/** How much of the screen a phone's free-chat sheet may take. */
-const sheetMaxHeight = "80%";
 /** Grabber width atop the phone sheet, matching `ui/dialog.tsx` and `ui/menu-frame.tsx`. */
 const grabberWidth = space[40] - space[4];
 
@@ -158,9 +154,6 @@ export function FreeChatsControl(props: FreeChatsProps): JSX.Element {
   const body = (): JSX.Element => (
     <FreeChatPicker control={props} list={list} actions={actions} show={show} />
   );
-  const surfaceInsets = screenInsets();
-  const bottomInset = (): number =>
-    Math.max(safeArea().bottom, surfaceInsets().bottom);
 
   return (
     <>
@@ -187,20 +180,7 @@ export function FreeChatsControl(props: FreeChatsProps): JSX.Element {
         }
       >
         <View style={{ minWidth: 0, alignSelf: "center" }}>{trigger()}</View>
-        <Sheet
-          side="bottom"
-          open={open()}
-          onOpenChange={(event) => {
-            show(event.open);
-          }}
-          popupStyle={{
-            width: "100%",
-            ...menuSheetSurface(c()),
-            maxHeight: sheetMaxHeight,
-            paddingBottom: space[8] + bottomInset(),
-          }}
-          backdropStyle={{ backgroundColor: c().sheetScrim }}
-        >
+        <MenuSheet open={open()} onOpenChange={show}>
           <View testID="free-chats-sheet" style={{ flexShrink: 1 }}>
             <View
               style={{
@@ -220,7 +200,7 @@ export function FreeChatsControl(props: FreeChatsProps): JSX.Element {
             </View>
             {body()}
           </View>
-        </Sheet>
+        </MenuSheet>
       </If>
       <ChatDialogs actions={actions} catalog={catalog} />
     </>

@@ -9,25 +9,17 @@ import {
   row,
   SmoothScroll,
   menuMotion,
-  screenInsets,
   control,
   icon,
   space,
   weight,
   popupSurface,
-  menuSheetSurface,
+  MenuSheet,
 } from "../../ui";
 import type { SshHostView } from "@yuki/client-contracts";
-import {
-  type ViewStyle,
-  reduceMotion,
-  safeArea,
-  signal,
-  View,
-  type JSX,
-} from "nsh";
+import { type ViewStyle, reduceMotion, signal, View, type JSX } from "nsh";
 
-import { Popover, Sheet } from "nsh/base";
+import { Popover } from "nsh/base";
 
 import { canHover } from "../../ui/pointer";
 
@@ -42,8 +34,6 @@ import { HostList, useHostConnect } from "./host-list";
 const popupWidth = 304;
 /** How far the popup's list grows before it scrolls within. */
 const popupMaxHeight = 360;
-/** How much of the screen a phone's sheet may take. */
-const sheetMaxHeight = "80%";
 
 /**
  * The host a project or an agent goes on (after orca's `Project host` submenu): this computer,
@@ -97,9 +87,6 @@ export function HostSelector(props: {
     />
   );
 
-  const surfaceInsets = screenInsets();
-  const bottomInset = (): number =>
-    Math.max(safeArea().bottom, surfaceInsets().bottom);
   /** The picker's trigger. A popup's is the pressable and names itself; a sheet's sits nameless in a pressable of its own. */
   const trigger = (pressable: boolean): JSX.Element => (
     <View
@@ -195,19 +182,11 @@ export function HostSelector(props: {
         >
           {trigger(false)}
         </View>
-        <Sheet
-          side="bottom"
+        <MenuSheet
           open={open()}
-          onOpenChange={(event) => {
-            open.set(event.open);
+          onOpenChange={(next) => {
+            open.set(next);
           }}
-          popupStyle={{
-            width: "100%",
-            ...menuSheetSurface(c()),
-            maxHeight: sheetMaxHeight,
-            paddingBottom: space[8] + bottomInset(),
-          }}
-          backdropStyle={{ backgroundColor: c().sheetScrim }}
         >
           <View
             style={{
@@ -251,7 +230,7 @@ export function HostSelector(props: {
           <SmoothScroll role="menu" style={{ flexShrink: 1 }} scrollbar={false}>
             {list(true)}
           </SmoothScroll>
-        </Sheet>
+        </MenuSheet>
       </If>
       <If when={adding()}>
         <SshHostForm

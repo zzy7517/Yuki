@@ -1,4 +1,4 @@
-import { Badge as ElyBadge } from "ely/shadcn";
+import { Badge as ShadcnBadge } from "shadcn-nsh/badge";
 import {
   type JSX,
   type ViewStyle,
@@ -124,11 +124,9 @@ export function Badge(props: {
         </View>
       }
     >
-      <ElyBadge
+      <ShadcnBadge
         testID={props.testID}
-        label={props.label}
-        variant="secondary"
-        size={props.size === "small" ? "default" : "small"}
+        size={props.size === "small" ? "md" : "sm"}
         style={{
           alignSelf: "center",
           minWidth: 0,
@@ -136,7 +134,9 @@ export function Badge(props: {
           ...props.style,
           ...entering.style(),
         }}
-      />
+      >
+        {props.label}
+      </ShadcnBadge>
     </If>
   );
 }

@@ -10,7 +10,11 @@ import {
   type JSX,
 } from "nsh";
 import { type SelectProps, Select } from "nsh/base";
-import { Select as ElySelect } from "ely/shadcn";
+import {
+  Select as ShadcnSelect,
+  SelectTrigger,
+  SelectContent,
+} from "shadcn-nsh/select";
 
 import {
   inSheet,
@@ -77,7 +81,7 @@ function selectStyle(value: StyleProp<TextStyle>): TextStyle {
  * desktop layouts, whatever the platform. Searchable selects, phone sheets,
  * and touch-tablet popups always render through `MenuFrame` +
  * `SearchField` + `MenuRow` with full keyboard navigation (`createRovingFocus`
- * / `createTypeahead`). Plain desktop toolbar selects use ELY's ghost trigger;
+ * / `createTypeahead`). Plain desktop toolbar selects use shadcn-nsh's ghost trigger;
  * custom triggers and glass popups need the underlying NSH Select slots.
  */
 export function LayoutSelect(
@@ -106,7 +110,7 @@ export function LayoutSelect(
     props.searchable !== true &&
     presentation() === "popup" &&
     menuEngine("popup") === "menu";
-  // ELY owns its popup. Keep the low-level API when Yuki supplies the trigger,
+  // shadcn-nsh owns its popup. Keep the low-level API when Yuki supplies the trigger,
   // menu geometry or material. The ghost variant leaves existing labels in place.
   const plainToolbar = (): boolean => {
     const surface = popupSurface(c());
@@ -624,18 +628,24 @@ export function LayoutSelect(
           />
         }
       >
-        <ElySelect
-          label={props.accessibilityLabel}
-          items={items()}
+        <ShadcnSelect
           value={props.value ?? null}
           placeholder={props.placeholder ?? ""}
-          variant="ghost"
-          size="small"
           disabled={props.disabled === true}
-          onChange={({ value }: { value: string }) => {
-            choose(value);
+          onValueChange={(value) => {
+            if (value !== null) {
+              choose(value);
+            }
           }}
-        />
+        >
+          <SelectTrigger
+            accessibilityLabel={props.accessibilityLabel}
+            variant="ghost"
+            size="sm"
+            style={{ height: space[32] }}
+          />
+          <SelectContent items={items()} />
+        </ShadcnSelect>
       </If>
     </If>
   );

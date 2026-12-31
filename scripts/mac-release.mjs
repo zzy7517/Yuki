@@ -42,24 +42,40 @@ function run(command, ...args) {
   });
 }
 
-// NSH builds both Rust runners from the app's Cargo graph. Only the build
-// machine's CLI is needed. Verify the resulting universal executable below.
+// The prebuilt CLI ships a runner for its own architecture. Use both pinned
+// distributions so a missing Rust target never changes what we sign.
 function universalTools(dir) {
-  const release = RELEASES[`darwin-${process.arch}`];
-  const archivePath = join(dir, release.archive);
-  run(
-    "curl",
-    "-fsSL",
-    "--proto",
-    "=https",
-    "--retry",
-    "3",
-    "-o",
-    archivePath,
-    `https://github.com/longbridge/nsh/releases/download/v${VERSION}/${release.archive}`,
-  );
-  const cli = installArchiveToCache({ toolsDir: dir, archivePath, release });
-  return (...args) => run(cli, ...args);
+  const runtime = join(dir, "runtime");
+  const runner = join("macos", "nsh-macos-app");
+  const bins = {};
+  const inputs = ["arm64", "x64"].map((arch) => {
+    const release = RELEASES[`darwin-${arch}`];
+    const archivePath = join(dir, release.archive);
+    run(
+      "curl",
+      "-fsSL",
+      "--proto",
+      "=https",
+      "--retry",
+      "3",
+      "-o",
+      archivePath,
+      `https://github.com/longbridge/nsh/releases/download/v${VERSION}/${release.archive}`,
+    );
+    const toolsDir = join(dir, arch);
+    bins[arch] = installArchiveToCache({ toolsDir, archivePath, release });
+    return join(toolsDir, `nsh-v${VERSION}`, "nsh", "runtime", runner);
+  });
+  mkdirSync(join(runtime, "macos"), { recursive: true });
+  const binary = join(runtime, runner);
+  run("lipo", "-create", ...inputs, "-output", binary);
+  run("lipo", binary, "-verify_arch", "arm64", "x86_64");
+  return (...args) =>
+    execFileSync(bins[process.arch], args, {
+      cwd: root,
+      stdio: "inherit",
+      env: { ...process.env, NSH_RUNTIME: runtime },
+    });
 }
 
 export async function stage(dir, commit, config) {
