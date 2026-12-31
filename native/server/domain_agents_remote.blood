@@ -1,0 +1,357 @@
+namespace yuki_server
+
+// ============================================================================
+// Remote SSH `agents.runtimes` Forwarding & `Inventory` -> `AgentRuntimeInfo`
+// Companion to `domain_agents.blood` (keeps `domain_agents*.blood <= 1,800L`).
+//
+// Translates the remote daemon's `remote-protocol` `Inventory` payload
+// (`{ id, brand: { name }, installation: { kind, via, command, version? },
+// has: { listModels, ... } }`) + `runtime.models` into the exact client
+// `AgentRuntimeInfo` contract (`{ id, label, status, version?, detail?,
+// canLead?, models: AgentRuntimeModel[] }`), while remaining compatible with
+// legacy/mock `AgentRuntimeInfo`-shaped `runtime.inventory` replies.
+// ============================================================================
+
+priv const DA_REMOTE_RUNTIMES_MODEL_BUDGET_MS: u64 = 45_000u64
+priv const DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS: u64 = 30_000u64
+priv const DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS: u64 = 15_000u64
+priv const DA_REMOTE_INVENTORY_TIMEOUT_MS: u64 = 15_000u64
+
+/// Filters a remote `runtimes` list to valid client `AgentRuntime` IDs (dropping
+/// internal/test daemon runtimes like `"acp"`, `"blood-echo"`, `"blood-script"`).
+priv fn da_filter_valid_agent_runtimes(raw_ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw_ids.len())
+    for i in 0..raw_ids.len() {
+        let id = raw_ids[i].trim()
+        if !id.is_empty() && domain_agents_is_valid_runtime(id) && !host_vec_contains_str(out, id) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn da_inventory_inst_detail(inst: std.json.Cursor) -> Option<str> {
+    if acp_json_opt_str(inst, "command") is .Some(v) && !v.is_empty() { return .Some(v) }
+    if acp_json_opt_str(inst, "detail") is .Some(v) && !v.is_empty() { return .Some(v) }
+    if acp_json_opt_str(inst, "reason") is .Some(v) && !v.is_empty() { return .Some(v) }
+    if acp_json_opt_str(inst, "via") == .Some("bundled") { return .Some("bundled") }
+    .None
+}
+
+/// Parses installation availability, version, and detail from a `runtime.inventory`
+/// reply (supports both canonical `remote-protocol` `Inventory` and legacy `AgentRuntimeInfo`).
+priv fn da_parse_remote_inventory_status(raw: str) -> (bool, Option<str>, Option<str>) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        return (false, .None, .None)
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else {
+        return (false, .None, .None)
+    }
+    if acp_json_opt_field(doc, "installation") is .Some(inst) && acp_json_kind_or_null(inst) == .Object {
+        let kind = acp_json_opt_str(inst, "kind") ?? "missing"
+        let available = kind == "available" || kind == "unauthenticated"
+        let version = acp_json_opt_str(inst, "version")
+        return (available, version, da_inventory_inst_detail(inst))
+    }
+    let st = acp_json_opt_str(doc, "status") ?? ""
+    let available = st == "available" || st == "unauthenticated"
+    (available, acp_json_opt_str(doc, "version"), acp_json_opt_str(doc, "detail"))
+}
+
+priv fn da_remote_catalog_label(runtime_id: str) -> str {
+    match da_lookup_builtin_runtime(runtime_id) {
+        .Some(item) => item.label,
+        .None => runtime_id.clone(),
+    }
+}
+
+priv fn da_remote_fetch_models_json(
+    mut client: SshRemoteClient,
+    runtime_id: str,
+    inst_raw_opt: Option<str>,
+    fresh: bool,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } {
+    if timeout_ms == 0u64 || client.is_ended() || !client.has_capability("runtime.models") {
+        return "[]"
+    }
+    let pw = std.json.Writer.with_capacity(192)
+    pw.begin_object()
+    pw.field_str("runtimeId", runtime_id)
+    if inst_raw_opt is .Some(inst_raw) && !inst_raw.is_empty() {
+        pw.field_raw("installation", inst_raw) ?? ()
+    }
+    if fresh {
+        pw.field_bool("refresh", true)
+    }
+    pw.end_object()
+    let mraw = match client.rpc_call("runtime.models", pw.finish(), timeout_ms) {
+        .Ok(r) => r,
+        .Err(_) => return "[]",
+    }
+    let trimmed = mraw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        return "[]"
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return "[]" }
+    let .Some(models_cur) = acp_json_opt_field(doc, "models") else { return "[]" }
+    if acp_json_kind_or_null(models_cur) != .Array {
+        return "[]"
+    }
+    match try acp_cursor_raw_str(models_cur) {
+        .Ok(arr_json) if !arr_json.is_empty() => arr_json,
+        _ => "[]",
+    }
+}
+
+priv fn da_normalize_remote_status(raw_status: str) -> str {
+    if raw_status == "available" || raw_status == "unauthenticated" || raw_status == "missing" || raw_status == "error" {
+        return raw_status.clone()
+    }
+    "missing"
+}
+
+/// Converts a single `runtime.inventory` object (either real `remote-protocol` `Inventory`
+/// or legacy `AgentRuntimeInfo`) into a canonical `AgentRuntimeInfo` JSON string.
+priv fn da_normalize_remote_runtime_info(
+    mut client: SshRemoteClient,
+    fallback_id: str,
+    inv_raw: str,
+    fresh: bool,
+    models_timeout_ms: u64,
+) -> Option<str> needs { std.sys.Clock } {
+    let trimmed = inv_raw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        return .None
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let id = acp_json_opt_str(doc, "id") ?? fallback_id.clone()
+    if id.is_empty() || !domain_agents_is_valid_runtime(id) {
+        return .None
+    }
+
+    // Path 1: Canonical `remote-protocol` `Inventory` (`{ id, brand, installation, has }`).
+    if acp_json_opt_field(doc, "installation") is .Some(inst_cur) && acp_json_kind_or_null(inst_cur) == .Object {
+        let brand_name: Option<str> = match acp_json_opt_field(doc, "brand") {
+            .Some(bcur) if acp_json_kind_or_null(bcur) == .Object => acp_json_opt_str(bcur, "name"),
+            _ => .None,
+        }
+        let label = match brand_name {
+            .Some(bn) if !bn.trim().is_empty() => bn.trim(),
+            _ => da_remote_catalog_label(id),
+        }
+        let status = da_normalize_remote_status(acp_json_opt_str(inst_cur, "kind") ?? "missing")
+        let version = acp_json_opt_str(inst_cur, "version")
+        let detail = da_inventory_inst_detail(inst_cur)
+        let has_list_models = match acp_json_opt_field(doc, "has") {
+            .Some(hcur) if acp_json_kind_or_null(hcur) == .Object => acp_json_bool_or(hcur, "listModels", false),
+            _ => false,
+        }
+        let inst_raw_opt: Option<str> = match try acp_cursor_raw_str(inst_cur) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        }
+        let models_json = if status == "available" && has_list_models {
+            da_remote_fetch_models_json(mut client, id, inst_raw_opt, fresh, models_timeout_ms)
+        } else {
+            "[]"
+        }
+
+        let w = std.json.Writer.with_capacity(256 + models_json.len())
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("label", label)
+        w.field_str("status", status)
+        if version is .Some(v) && !v.is_empty() { w.field_str("version", v) }
+        if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
+        if status == "available" { w.field_bool("canLead", domain_agents_can_lead(id)) }
+        w.key("models")
+        w.raw(models_json) ?? { w.begin_array(); w.end_array() }
+        w.end_object()
+        return .Some(w.finish())
+    }
+
+    // Path 2: Legacy/mock `AgentRuntimeInfo` (`{ id, label, status, version?, detail?, canLead?, models? }`).
+    let .Some(raw_status) = acp_json_opt_str(doc, "status") else { return .None }
+    let status = da_normalize_remote_status(raw_status)
+    let label = match acp_json_opt_str(doc, "label") {
+        .Some(l) if !l.trim().is_empty() => l.trim(),
+        _ => da_remote_catalog_label(id),
+    }
+    let version = acp_json_opt_str(doc, "version")
+    let detail = acp_json_opt_str(doc, "detail")
+    let can_lead: Option<bool> = match acp_json_opt_bool(doc, "canLead") {
+        .Some(cl) => .Some(cl),
+        .None => if status == "available" { .Some(domain_agents_can_lead(id)) } else { .None },
+    }
+    let models_json = match acp_json_opt_field(doc, "models") {
+        .Some(mc) if acp_json_kind_or_null(mc) == .Array => match try acp_cursor_raw_str(mc) {
+            .Ok(s) if !s.is_empty() => s,
+            _ => "[]",
+        },
+        _ => "[]",
+    }
+
+    let w = std.json.Writer.with_capacity(256 + models_json.len())
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("label", label)
+    w.field_str("status", status)
+    if version is .Some(v) && !v.is_empty() { w.field_str("version", v) }
+    if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
+    if can_lead is .Some(cl) { w.field_bool("canLead", cl) }
+    w.key("models")
+    w.raw(models_json) ?? { w.begin_array(); w.end_array() }
+    w.end_object()
+    .Some(w.finish())
+}
+
+/// Forwards `agents.runtimes` to a connected SSH machine, normalizing `remote-protocol`
+/// `Inventory` + `runtime.models` into exact client `AgentRuntimeInfo` rows.
+priv fn da_forward_remote_runtimes_impl(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    ids_only: bool,
+    filter: str,
+    fresh: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ids_only {
+        if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+            let meta_rts = da_filter_valid_agent_runtimes(da_remote_meta_str_array(meta, "runtimes"))
+            if !meta_rts.is_empty() {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.key("runtimes")
+                w.begin_array()
+                w.end_array()
+                host_json_write_str_array(mut w, "ids", meta_rts)
+                w.end_object()
+                return .Ok { result_json: w.finish(), events: [] }
+            }
+        }
+        let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+            .Ok(pair) => move pair,
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let (client, _) = move opened
+        let rts = da_filter_valid_agent_runtimes(client.hello.runtimes)
+        client.close()
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.key("runtimes")
+        w.begin_array()
+        w.end_array()
+        host_json_write_str_array(mut w, "ids", rts)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (client, _) = move opened
+
+    if !filter.is_empty() {
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("runtimeId", filter)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        let inv_res = client.rpc_call("runtime.inventory", pw.finish(), DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS)
+        let result: HostApiCallResult = match inv_res {
+            .Ok(raw) => {
+                let trimmed = raw.trim()
+                let handled: Option<HostApiCallResult> = if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+                    let cur = std.json.Cursor.new(trimmed)
+                    if (try cur.next_doc()) is .Ok(.Some(doc)) && acp_json_opt_field(doc, "runtimes").is_some() {
+                        .Some(.Ok { result_json: trimmed.clone(), events: [] })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                match handled {
+                    .Some(res) => res,
+                    .None => match da_normalize_remote_runtime_info(
+                        mut client, filter, trimmed, fresh, DA_REMOTE_SINGLE_MODELS_TIMEOUT_MS,
+                    ) {
+                        .Some(item_json) => .Ok { result_json: "{\"runtimes\":[$item_json]}", events: [] },
+                        .None => .Ok { result_json: "{\"runtimes\":[]}", events: [] },
+                    },
+                }
+            },
+            .Err(err) => {
+                if err.code == BROKER_ERR_UNKNOWN_RUNTIME {
+                    .Err { message: err.message, problem_code: .Some("unknown_runtime") }
+                } else {
+                    .Err {
+                        message: "remote daemon runtime.inventory failed on '$machine_id': ${err.message}",
+                        problem_code: .Some("machine_offline"),
+                    }
+                }
+            },
+        }
+        client.close()
+        return result
+    }
+
+    // Unfiltered remote `agents.runtimes`: enumerate each valid offered runtime with explicit `runtimeId`.
+    let raw_rts: Vec<str> = if !client.hello.runtimes.is_empty() {
+        client.hello.runtimes.clone()
+    } else if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+        da_remote_meta_str_array(meta, "runtimes")
+    } else {
+        []
+    }
+    let rts = da_filter_valid_agent_runtimes(raw_rts)
+    let model_deadline_ns = std.sys.Clock.now() + DA_REMOTE_RUNTIMES_MODEL_BUDGET_MS * 1_000_000u64
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"runtimes\":[")
+    let emitted: u64 = 0u64
+    for i in 0..rts.len() {
+        if client.is_ended() { break }
+        let rt_id = rts[i]
+        let pw = std.json.Writer.with_capacity(96)
+        pw.begin_object()
+        pw.field_str("runtimeId", rt_id)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        match client.rpc_call("runtime.inventory", pw.finish(), DA_REMOTE_INVENTORY_TIMEOUT_MS) {
+            .Ok(raw) => {
+                let now_ns = std.sys.Clock.now()
+                let rem_ms = if model_deadline_ns > now_ns {
+                    let left = (model_deadline_ns - now_ns) / 1_000_000u64
+                    if left > DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS { DA_REMOTE_UNFILTERED_MODELS_TIMEOUT_MS } else { left }
+                } else {
+                    0u64
+                }
+                if da_normalize_remote_runtime_info(mut client, rt_id, raw, fresh, rem_ms) is .Some(item_json) {
+                    if emitted > 0u64 { out.push_byte(',') }
+                    out.push_str(item_json)
+                    emitted += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    let ended_why: Option<str> = match client.ended_reason {
+        .Some(w) => .Some(w.clone()),
+        .None => .None,
+    }
+    client.close()
+    if emitted == 0u64 && ended_why is .Some(why) {
+        return .Err {
+            message: "remote daemon runtime.inventory failed on '$machine_id': $why",
+            problem_code: .Some("machine_offline"),
+        }
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}

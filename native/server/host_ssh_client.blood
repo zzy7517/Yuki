@@ -576,12 +576,23 @@ pub fn ssh_client_open_bridge(
     client_id: u64,
     sentinel_ms: u64,
 ) -> Option<SshRemoteClient> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
-    let q_bin = ssh_shell_quote(spec.binary_path)
-    let q_sock = ssh_shell_quote(spec.socket_path)
-    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
+    ssh_client_open_bridge_with_env(spec, .None, expected_sha256, client_id, sentinel_ms)?
+}
+
+priv fn ssh_client_open_bridge_with_env(
+    spec: HostRemoteSshSpec,
+    ssh_env_opt: Option<Vec<str>>,
+    expected_sha256: Option<str>,
+    client_id: u64,
+    sentinel_ms: u64,
+) -> Option<SshRemoteClient> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let bridge_script = ssh_bridge_remote_script(spec.binary_path, spec.socket_path)
     let cmd = std.sys.command(spec.ssh_bin)
     for i in 0..spec.base_args.len() { std.sys.arg(mut cmd, spec.base_args[i]) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
+    if ssh_env_opt is .Some(env_pairs) && !env_pairs.is_empty() {
+        cmd.env = .Some(env_pairs.clone())
+    }
     let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false,
     }) {
@@ -1706,26 +1717,18 @@ pub fn ssh_remote_open_for_machine(
         .RemoteSsh { owner_host_id, ssh_conn_gen, .. } => (owner_host_id, ssh_conn_gen),
         other => return .Err(api_target_unavailable_msg(other)),
     }
-    let spec = match api_resolve_remote_ssh_spec(db, rt, machine_id, owner_host_id, ssh_conn_gen) {
-        .Ok(s) => s,
+    let (spec, expected_sha, ssh_env) = match ssh_resolve_connected_spec(db, rt, machine_id, owner_host_id, ssh_conn_gen) {
+        .Ok(triple) => triple,
         .Err(e) => return .Err(e),
     }
-    let expected_sha: Option<str> = match api_ssh_read_remote_meta(db, spec.ssh_host_id) {
-        .Some(raw) => {
-            let mb = host_str_bytes(raw)
-            let mc = std.json.Cursor.new(mb.view_of())
-            match try mc.next_doc() { .Ok(.Some(md)) => acp_json_opt_str(md, "expectedSha256"), _ => .None }
-        },
-        .None => .None,
-    }
-    let opened = match try ssh_client_open_bridge(spec, expected_sha, ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+    let opened = match try ssh_client_open_bridge_with_env(spec, .Some(ssh_env.clone()), expected_sha, ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
         .Ok(.Some(c)) => move c,
         .Ok(.None) => {
             if !auto_start { return .Err(("machine_offline", "remote daemon is not running on '$machine_id'")) }
-            if api_remote_ensure_daemon_started(spec) is .Err(msg) {
+            if ssh_remote_ensure_daemon_started_env(spec, .Some(ssh_env.clone()), true) is .Err(msg) {
                 return .Err(("machine_offline", "remote daemon unavailable on '$machine_id': $msg"))
             }
-            match try ssh_client_open_bridge(spec, expected_sha, ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+            match try ssh_client_open_bridge_with_env(spec, .Some(ssh_env.clone()), expected_sha, ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
                 .Ok(.Some(c2)) => move c2,
                 .Ok(.None) => return .Err(("machine_offline", "remote daemon still unavailable after start on '$machine_id'")),
                 .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),

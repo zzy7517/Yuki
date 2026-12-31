@@ -288,3 +288,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 237  | 2026-12-30 | [独立主机远端 SSH 建连阻塞、缺远端额度链路且拒绝远端执行](237-blood-remote-ssh-progress-quota-chat.md)                                 | #460              |
 | 238  | 2026-12-31 | [打包版 Yuki.app 找不到内置 yuki-server 与资产，且重签破坏 darwin 远端清单](238-packaged-mac-blood-launch-and-resign-manifest.md)      | #461              |
 | 239  | 2026-12-31 | [独立 Blood 主机与远端守护无法拉取 Mistral Vibe、Antigravity 与远端 Cursor 订阅额度](239-blood-vibe-antigravity-cursor-quota.md)       | 本地排查          |
+| 240  | 2026-12-31 | [设置页远端 SSH 主机运行方式始终显示不可达且返回原始 Inventory 结构](240-remote-ssh-runtimes-unreachable-and-inventory-shape.md)       | 本地排查          |
