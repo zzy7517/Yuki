@@ -150,7 +150,7 @@ pub fn LocalMcpProxyPool.end_for_host(mut p: LocalMcpProxyPool, host_id: str) ne
 }
 
 /// Tears down every remaining local UDS proxy across all hosts (daemon shutdown)
-/// with a bounded ~80ms grace between `SIGTERM` and `SIGKILL` so stdio MCP children exit cleanly.
+/// with a bounded ~250ms grace between `SIGTERM` and `SIGKILL` so stdio MCP children exit cleanly.
 pub fn LocalMcpProxyPool.end_all(mut p: LocalMcpProxyPool) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
     for entry in move std.mem.take(mut p.entries) {
         if local_mcp_teardown_entry(entry) is .Some(pid) {
@@ -160,7 +160,7 @@ pub fn LocalMcpProxyPool.end_all(mut p: LocalMcpProxyPool) needs { PtyFfi, std.s
     let oc: Vec<i32> = [0]
     let os: Vec<i32> = [0]
     if !p.pending_kills.is_empty() {
-        let grace_dl = std.sys.Clock.now() + 80_000_000u64
+        let grace_dl = std.sys.Clock.now() + 250_000_000u64
         while !p.pending_kills.is_empty() && std.sys.Clock.now() < grace_dl {
             let alive: Vec<LocalMcpPendingKill> = []
             for pk in move std.mem.take(mut p.pending_kills) {
