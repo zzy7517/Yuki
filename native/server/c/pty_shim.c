@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -26,9 +27,11 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #endif
 #include <sys/types.h>
 #include <sys/un.h>
@@ -1229,4 +1232,197 @@ int32_t yuki_pty_unix_connect_nb(
     }
     *out_fd = (int32_t)fd;
     return 0;
+}
+
+/*
+ * Cross-platform filesystem & process metadata probes for LayerFS v2 (`layerfs_cli.blood`).
+ * Uses pure libc syscalls (`lstat`, `stat`, `opendir`/`readdir`, `statfs`, `access`, `getuid`)
+ * and normalizes broken FUSE mount errnos (`EIO` / `ENOTCONN`) to `-1001` across Linux & macOS.
+ */
+static int32_t yuki_pty_norm_fs_errno(int err) {
+    if (err == EIO || err == ENOTCONN) {
+        return -1001;
+    }
+    if (err == ENOENT) {
+        return -2;
+    }
+    if (err == ENOTDIR) {
+        return -20;
+    }
+    if (err == EACCES) {
+        return -13;
+    }
+    return err > 0 ? -(int32_t)err : -1;
+}
+
+static int32_t yuki_pty_stat_common(
+    const uint8_t *path,
+    size_t path_len,
+    int follow_links,
+    int64_t *out_fields
+) {
+    if (path == NULL || path_len == 0 || out_fields == NULL) {
+        return -EINVAL;
+    }
+    char *cpath = dup_checked(path, path_len);
+    if (cpath == NULL) {
+        return -EINVAL;
+    }
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    int rc = follow_links ? stat(cpath, &st) : lstat(cpath, &st);
+    int err = errno;
+    free(cpath);
+    if (rc != 0) {
+        return yuki_pty_norm_fs_errno(err);
+    }
+    int64_t kind = 4;
+    if (S_ISREG(st.st_mode)) {
+        kind = 1;
+    } else if (S_ISDIR(st.st_mode)) {
+        kind = 2;
+    } else if (S_ISLNK(st.st_mode)) {
+        kind = 3;
+    }
+    out_fields[0] = kind;
+    out_fields[1] = (int64_t)(st.st_mode & 07777);
+    out_fields[2] = (int64_t)st.st_uid;
+    out_fields[3] = (int64_t)st.st_nlink;
+    out_fields[4] = (int64_t)st.st_size;
+    out_fields[5] = (int64_t)st.st_blocks;
+    out_fields[6] = (int64_t)st.st_dev;
+    out_fields[7] = (int64_t)st.st_ino;
+    return 0;
+}
+
+int32_t yuki_pty_lstat_meta(
+    const uint8_t *path,
+    size_t path_len,
+    int64_t *out_fields
+) {
+    return yuki_pty_stat_common(path, path_len, 0, out_fields);
+}
+
+int32_t yuki_pty_stat_meta(
+    const uint8_t *path,
+    size_t path_len,
+    int64_t *out_fields
+) {
+    return yuki_pty_stat_common(path, path_len, 1, out_fields);
+}
+
+int32_t yuki_pty_probe_dir_entries(
+    const uint8_t *path,
+    size_t path_len
+) {
+    if (path == NULL || path_len == 0) {
+        return -EINVAL;
+    }
+    char *cpath = dup_checked(path, path_len);
+    if (cpath == NULL) {
+        return -EINVAL;
+    }
+    DIR *dp = opendir(cpath);
+    int open_err = errno;
+    free(cpath);
+    if (dp == NULL) {
+        return yuki_pty_norm_fs_errno(open_err);
+    }
+    int32_t result = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dp);
+        if (de == NULL) {
+            if (errno != 0) {
+                result = yuki_pty_norm_fs_errno(errno);
+            }
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        result = 1;
+        break;
+    }
+    closedir(dp);
+    return result;
+}
+
+int32_t yuki_pty_statfs_type(
+    const uint8_t *path,
+    size_t path_len,
+    uint64_t *out_ftype
+) {
+    if (path == NULL || path_len == 0 || out_ftype == NULL) {
+        return -EINVAL;
+    }
+    *out_ftype = 0ULL;
+#if defined(__linux__)
+    char *cpath = dup_checked(path, path_len);
+    if (cpath == NULL) {
+        return -EINVAL;
+    }
+    struct statfs st;
+    memset(&st, 0, sizeof(st));
+    int rc = statfs(cpath, &st);
+    int err = errno;
+    free(cpath);
+    if (rc != 0) {
+        return yuki_pty_norm_fs_errno(err);
+    }
+    *out_ftype = (uint64_t)st.f_type & 0xFFFFFFFFULL;
+    return 0;
+#else
+    (void)path;
+    (void)path_len;
+    return -38;
+#endif
+}
+
+int32_t yuki_pty_access(
+    const uint8_t *path,
+    size_t path_len,
+    int32_t mask
+) {
+    if (path == NULL || path_len == 0) {
+        return -EINVAL;
+    }
+    char *cpath = dup_checked(path, path_len);
+    if (cpath == NULL) {
+        return -EINVAL;
+    }
+    int mode = 0;
+    if ((mask & 1) != 0) {
+        mode |= R_OK;
+    }
+    if ((mask & 2) != 0) {
+        mode |= W_OK;
+    }
+    if ((mask & 4) != 0) {
+        mode |= X_OK;
+    }
+    if (mode == 0) {
+        mode = F_OK;
+    }
+    int rc = access(cpath, mode);
+    int err = errno;
+    free(cpath);
+    if (rc != 0) {
+        return yuki_pty_norm_fs_errno(err);
+    }
+    return 0;
+}
+
+int32_t yuki_pty_getuid(void) {
+    return (int32_t)getuid();
+}
+
+int32_t yuki_pty_host_arch(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return 1;
+#elif defined(__aarch64__) || defined(__arm64__)
+    return 2;
+#else
+    return 0;
+#endif
 }

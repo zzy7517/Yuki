@@ -1,0 +1,1361 @@
+namespace yuki_server
+
+// ============================================================================
+// LayerFS v2.0.1 Mounts, Recovery, Pruning & Workspace Lifecycle
+// (`native/server/layerfs_workspace.blood`)
+//
+// Faithfully ports `packages/reposcan/src/layerfs/{mount,prune,workspace}.ts`.
+// Shared single source of truth used by both local Host and Remote Daemon.
+// ============================================================================
+
+priv const LFS_PNPM_VERIFY_DEPS_ENV: str = "pnpm_config_verify_deps_before_run"
+priv const LFS_RETAINED_DETAIL: str = "LayerFS retained teardown custody; release after active mounts clear and the daemon restarts"
+priv const LFS_DEFAULT_MAX_BASELINES: u64 = 1u64
+priv const LFS_DEFAULT_MAX_UNREFERENCED: u64 = 8u64
+
+// ============================================================================
+// Public Types & Cross-File Contract (`layerfs_slots.blood` imports these)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum LayerMountState {
+    Mounted,
+    Unmounted,
+    Broken,
+}
+
+pub struct LayerDependency {
+    pub path: str
+    pub record: LayerRecord
+}
+
+pub struct LayerPruneOptions {
+    pub max_age_ms: Option<i64>
+    pub max_baselines_per_project: u64
+    pub max_unreferenced_projects: u64
+    pub protected_project: Option<str>
+    pub now_ms: i64
+}
+
+pub struct LayerPrepareInput {
+    pub wt_root: str
+    pub project_id: str
+    pub project_path: str
+    pub task_number: u64
+    pub known: Option<str>
+    pub place: Option<str>
+    pub branch_name: Option<str>
+    pub base_task_number: Option<u64>
+    pub path: str
+    pub cwd: str
+    pub branch: Option<str>
+    pub base: Option<str>
+    pub base_gone: bool
+    pub resolved_start: Option<str>
+    pub now_ms: i64
+}
+
+pub struct LayerWorktreeResult {
+    pub path: str
+    pub cwd: str
+    pub branch: str
+    pub created: bool
+    pub layerfs: bool
+    pub base_gone: bool
+}
+
+pub enum LayerPrepareOutcome {
+    Ready { worktree: LayerWorktreeResult },
+    Occupied,
+    Fallback,
+    Capacity { message: str },
+    Error { message: str },
+}
+
+pub struct LayerTakeInput {
+    pub path: str
+    pub project_path: Option<str>
+    pub branch: Option<str>
+    pub base: Option<str>
+    pub discard_changes: bool
+    pub delete_branch: bool
+    pub now_ms: i64
+}
+
+pub enum LayerTakeOutcome {
+    NotLayer,
+    Kept { why: str },
+    Removed { branch: str },
+    Error { message: str },
+}
+
+pub enum LayerUnmountResult {
+    Unmounted,
+    Skipped { reason: str, detail: Option<str> },
+    Failed { error: str },
+}
+
+// ============================================================================
+// Mount Probes, Ownership & Session Environment (`mount.ts`)
+// ============================================================================
+
+/// Probes whether `path` is live (`Mounted`), absent/empty (`Unmounted`), or stuck in FUSE
+/// I/O failure (`Broken`, i.e. `EIO`/`ENOTCONN` on `lstat` or `opendir`/`readdir`).
+pub fn layerfs_probe_mount(path: str) -> Result<LayerMountState, str> needs { PtyFfi } {
+    match pty_lstat_meta(path) {
+        .Err(rc) if rc == PTY_FS_ERR_BROKEN_MOUNT => return .Ok(.Broken),
+        .Err(rc) if rc == PTY_FS_ERR_NOENT => return .Ok(.Unmounted),
+        .Err(rc) => return .Err("lstat failed on $path (errno $rc)"),
+        .Ok(m) if m.kind != 2i64 => return .Err("Unexpected mount point"),
+        .Ok(_) => (),
+    }
+    let dir_rc = pty_probe_dir_entries(path)
+    if dir_rc == PTY_FS_ERR_BROKEN_MOUNT { return .Ok(.Broken) }
+    if dir_rc == PTY_FS_ERR_NOENT { return .Ok(.Unmounted) }
+    if dir_rc < 0i32 { return .Err("readdir failed on $path (errno $dir_rc)") }
+    if dir_rc > 0i32 { .Ok(.Mounted) } else { .Ok(.Unmounted) }
+}
+
+pub fn layerfs_is_broken_mount(path: str) -> bool needs { PtyFfi } {
+    layerfs_probe_mount(path) is .Ok(.Broken)
+}
+
+priv fn layerfs_recovery_error_msg(layer: LayerRecord, detail: str, checkpoint: Option<str>) -> str {
+    let recovery = match checkpoint {
+        .Some(cp) if !cp.is_empty() =>
+            "Saved checkpoint $cp. Recover with layerfs project export ${layer.project} <new-directory> --branch ${layer.id} --at $cp.",
+        _ =>
+            "Checkpoint not confirmed. Keep the overlay and inspect layerfs workspace doctor host:${layer.id}.",
+    }
+    "LayerFS mount unresponsive (I/O error). $recovery $detail"
+}
+
+priv struct LayerOwnedErr {
+    pub broken: bool
+    pub detail: str
+}
+
+priv fn layerfs_owned_checked(
+    wt_path: str,
+    layer: LayerRecord,
+) -> Result<(), LayerOwnedErr> needs { PtyFfi, std.sys.Fs } {
+    match pty_lstat_meta(wt_path) {
+        .Err(rc) if rc == PTY_FS_ERR_BROKEN_MOUNT =>
+            return .Err(LayerOwnedErr { broken: true, detail: layerfs_recovery_error_msg(layer, "EIO/ENOTCONN", .None) }),
+        .Ok(m) if m.kind == 2i64 => (),
+        _ => return .Err(LayerOwnedErr { broken: false, detail: "The workspace does not match its mount record" }),
+    }
+    match pty_lstat_meta(std.path.join(wt_path, ".git")) {
+        .Err(rc) if rc == PTY_FS_ERR_BROKEN_MOUNT =>
+            return .Err(LayerOwnedErr { broken: true, detail: layerfs_recovery_error_msg(layer, "EIO/ENOTCONN", .None) }),
+        .Ok(m) if m.kind == 2i64 => (),
+        _ => return .Err(LayerOwnedErr { broken: false, detail: "The workspace does not match its mount record" }),
+    }
+    let mpath = layerfs_marker_path(wt_path)
+    match pty_lstat_meta(mpath) {
+        .Err(rc) if rc == PTY_FS_ERR_BROKEN_MOUNT =>
+            return .Err(LayerOwnedErr { broken: true, detail: layerfs_recovery_error_msg(layer, "EIO/ENOTCONN", .None) }),
+        .Ok(m) if m.kind == 1i64 => (),
+        _ => return .Err(LayerOwnedErr { broken: false, detail: "The workspace does not match its mount record" }),
+    }
+    let text_res: Result<str, LayerOwnedErr> = try {
+        .Ok(std.sys.Fs.read_text(mpath)?)
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == 5i32 || code == 107i32 || code == 57i32 =>
+            .Err(LayerOwnedErr { broken: true, detail: layerfs_recovery_error_msg(layer, "EIO/ENOTCONN ($code)", .None) }),
+        std.sys.IoError { kind, .. } =>
+            .Err(LayerOwnedErr { broken: false, detail: "failed to read workspace marker: ${kind.message()}" }),
+        std.Malformed { .. } =>
+            .Err(LayerOwnedErr { broken: false, detail: "The workspace does not match its mount record" }),
+    }
+    let text = text_res?
+    if text != layer.id {
+        return .Err(LayerOwnedErr { broken: false, detail: "The workspace does not match its mount record" })
+    }
+    .Ok(())
+}
+
+pub fn layerfs_owned(wt_path: str, layer: LayerRecord) -> Result<(), str> needs { PtyFfi, std.sys.Fs } {
+    match layerfs_owned_checked(wt_path, layer) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e.detail),
+    }
+}
+
+pub fn layerfs_probe_workspace(
+    wt_path: str,
+    layer: LayerRecord,
+) -> Result<LayerMountState, str> needs { PtyFfi, std.sys.Fs } {
+    let mstate = layerfs_probe_mount(wt_path)?
+    if mstate == .Mounted && layer.ready {
+        match layerfs_owned_checked(wt_path, layer) {
+            .Ok(_) => (),
+            .Err(e) if e.broken => return .Ok(.Broken),
+            .Err(e) => return .Err(e.detail),
+        }
+    }
+    .Ok(mstate)
+}
+
+/// True when `cwd` itself or an ancestor directory (up to 64 levels) is a mounted LayerFS workspace.
+/// Uses pure `std.sys.Fs` so prompt/runtime callers do not need `PtyFfi`.
+pub fn layerfs_inside_layer_workspace(cwd: str) -> bool needs { std.sys.Fs } {
+    if cwd.is_empty() { return false }
+    let cur = std.path.normalize(cwd)
+    for _ in 0..64 {
+        if (try std.sys.Fs.lstat(layerfs_marker_path(cur))) is .Ok(st) && st.kind == .File {
+            return true
+        }
+        let parent = layerfs_dirname(cur)
+        if parent == cur { break }
+        cur = parent
+    }
+    false
+}
+
+/// Returns `Some(("pnpm_config_verify_deps_before_run", "warn"))` inside LayerFS workspaces
+/// unless `existing_env` already sets a non-empty value (case-insensitively).
+pub fn layerfs_session_env(
+    cwd: str,
+    existing_env: Map<str, str>,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !layerfs_inside_layer_workspace(cwd) { return .None }
+    let keys = existing_env.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        if std.text.ascii_lower_str(k) == LFS_PNPM_VERIFY_DEPS_ENV {
+            if existing_env.get_view(k) is .Some(v) && !v.is_empty() {
+                return .None
+            }
+        }
+    }
+    .Some((LFS_PNPM_VERIFY_DEPS_ENV, "warn"))
+}
+
+pub fn layerfs_check_orphan(wt_path: str) -> Result<(), str> needs { PtyFfi } {
+    match pty_lstat_meta(layerfs_marker_path(wt_path)) {
+        .Err(rc) if rc == PTY_FS_ERR_NOENT || rc == PTY_FS_ERR_NOTDIR => .Ok(()),
+        .Ok(_) => .Err("Missing LayerFS task record"),
+        .Err(rc) => .Err("failed to inspect LayerFS marker (errno $rc)"),
+    }
+}
+
+pub fn layerfs_has_layer(wt_path: str) -> Result<bool, str> needs { PtyFfi, std.sys.Fs } {
+    if layerfs_read_record(wt_path)?.is_some() { return .Ok(true) }
+    layerfs_check_orphan(wt_path)?
+    .Ok(false)
+}
+
+/// Lists active, ready, mounted, owned LayerFS workspace paths matching `source` (`mount.ts` `layerPaths`).
+pub fn layerfs_layer_paths(
+    wt_root: str,
+    source: str,
+) -> Result<Vec<str>, str> needs { PtyFfi, std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(std.path.join(wt_root, ".layerfs")) {
+        .Ok(es) => es,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok([]),
+        .Err(err) => return .Err("failed to list .layerfs: ${err.kind.message()}"),
+    }
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        let file = entries[i].name
+        if !file.ends_with(".json") || file.len() <= 5u64 { continue }
+        let dir_name = file[0u64..(file.len() - 5u64)].clone()
+        if layerfs_parse_worktree_dir_number(dir_name).is_none() { continue }
+        let path = std.path.join(wt_root, dir_name)
+        let .Some(layer) = layerfs_read_record(path)? else { continue }
+        if !layer.ready || layer.source != source { continue }
+        if layerfs_probe_mount(path)? != .Mounted { continue }
+        match layerfs_owned_checked(path, layer) {
+            .Ok(_) => out.push(path),
+            .Err(e) if e.broken => continue,
+            .Err(e) => return .Err(e.detail),
+        }
+    }
+    .Ok(out)
+}
+
+priv fn layerfs_task_number_from_branch(base: str) -> Option<u64> {
+    let s = base.trim()
+    if !s.starts_with("yuki/task-") || s.len() <= 10u64 { return .None }
+    let i: u64 = 10u64
+    let n = s.len()
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1u64 }
+    if i == 10u64 { return .None }
+    if i < n && s.byte(i) != '-' { return .None }
+    try { .Some(std.num.parse_u64(s[10u64..i])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn layerfs_project_mark(project_id: str) -> str {
+    let clean = project_id.replace("-", "")
+    if clean.len() <= 8u64 { clean } else { clean[0u64..8u64].clone() }
+}
+
+/// Resolves an upstream LayerFS task dependency even if currently unmounted (`mount.ts` `layerDependency`).
+pub fn layerfs_layer_dependency(
+    wt_root: str,
+    project_id: str,
+    project_path: str,
+    task_number: u64,
+    base_task_num: Option<u64>,
+    base: str,
+) -> Result<Option<LayerDependency>, str> needs { std.sys.Fs } {
+    let dep_num_opt: Option<u64> = match base_task_num {
+        .Some(n) => .Some(n),
+        .None => layerfs_task_number_from_branch(base),
+    }
+    let .Some(dep_num) = dep_num_opt else { return .Ok(.None) }
+    if dep_num == task_number { return .Ok(.None) }
+    let cands: Vec<str> = [
+        "task-$dep_num",
+        "task-$dep_num-${layerfs_project_mark(project_id)}",
+    ]
+    for i in 0..cands.len() {
+        let p = std.path.join(wt_root, cands[i])
+        if layerfs_read_record(p)? is .Some(rec) {
+            if rec.source == project_path && rec.directory == project_id
+                && (base_task_num.is_some() || rec.branch == base)
+            {
+                return .Ok(.Some(LayerDependency { path: p, record: rec }))
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+// ============================================================================
+// Commit, Broken-Mount Recovery & Checkpoint (`mount.ts`)
+// ============================================================================
+
+priv fn layerfs_cli_bin_for(wt_path: str) -> Result<(str, str), str> needs { PtyFfi, std.sys.Env, std.sys.Fs } {
+    let wt_root = layerfs_dirname(std.path.normalize(wt_path))
+    let bin_opt = layerfs_layer_binary(wt_root, true)?
+    let .Some(bin) = bin_opt else {
+        return .Err("The saved workspace needs LayerFS on this machine")
+    }
+    if bin.is_empty() { return .Err("The saved workspace needs LayerFS on this machine") }
+    .Ok((bin, layerfs_root_of(wt_path)))
+}
+
+pub fn layerfs_commit_workspace(
+    bin: str,
+    layer_root: str,
+    layer: LayerRecord,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let raw = match layerfs_cli_call(bin, layer_root, ["workspace", "commit", "host:${layer.id}", "-m", "Save task workspace"], LFS_CLI_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err.detail),
+    }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    if host_json_parse_object(mut c) is .Ok(doc) {
+        if acp_json_opt_str(doc, "commit") is .Some(cp) && !cp.is_empty() {
+            return .Ok(cp)
+        }
+    }
+    .Err("LayerFS did not confirm the checkpoint")
+}
+
+pub fn layerfs_save(
+    bin: str,
+    layer_root: str,
+    wt_path: str,
+    layer: LayerRecord,
+) -> Result<(), str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    layerfs_owned(wt_path, layer)?
+    let _ = layerfs_commit_workspace(bin, layer_root, layer)?
+    .Ok(())
+}
+
+priv fn layerfs_parsed_msg_or(parsed: Option<LayerCliError>, fallback: str) -> str {
+    if parsed is .Some(p) {
+        if p.message is .Some(m) && !m.is_empty() {
+            return m.clone()
+        }
+    }
+    fallback.clone()
+}
+
+/// Fail-closed recovery checkpoint for a broken FUSE mount: verifies host registry registration
+/// across all 5 identity fields without traversing FUSE, then commits (`mount.ts` `saveBrokenMount`).
+pub fn layerfs_save_broken_mount(
+    bin: str,
+    layer_root: str,
+    wt_path: str,
+    layer: LayerRecord,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let norm = std.path.normalize(wt_path)
+    let parent = layerfs_dirname(norm)
+    let real_parent = match try std.sys.Fs.resolve(parent) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(layerfs_recovery_error_msg(layer, "failed to resolve parent: ${err.kind.message()}", .None)),
+    }
+    let target = std.path.join(real_parent, layerfs_basename(norm))
+    let handle = "host:${layer.id}"
+    let raw = match layerfs_cli_call(bin, layer_root, ["workspace", "list", "--sandbox", "host", "--limit", "1000", "--detail"], LFS_CLI_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => {
+            let d = layerfs_parsed_msg_or(err.parsed, err.detail)
+            return .Err(layerfs_recovery_error_msg(layer, d, .None))
+        },
+    }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut c) else {
+        return .Err(layerfs_recovery_error_msg(layer, "Missing LayerFS registry", .None))
+    }
+    if acp_json_opt_field(doc, "next_cursor") is .Some(nc) {
+        if (try nc.kind()) is .Ok(nk) && nk != .Null {
+            return .Err(layerfs_recovery_error_msg(layer, "Missing LayerFS registry", .None))
+        }
+    }
+    if acp_json_opt_field(doc, "not_listed") is .Some(nl) {
+        match try nl.kind() {
+            .Ok(.Null) => (),
+            .Ok(.Array) => {
+                let nla = nl
+                if (try nla.next_elem()) is .Ok(.Some(_)) {
+                    return .Err(layerfs_recovery_error_msg(layer, "Missing LayerFS registry", .None))
+                }
+            },
+            _ => return .Err(layerfs_recovery_error_msg(layer, "Missing LayerFS registry", .None)),
+        }
+    }
+    let .Some(items_cur) = acp_json_opt_field(doc, "items") else {
+        return .Err(layerfs_recovery_error_msg(layer, "Missing LayerFS registry", .None))
+    }
+    let .Ok(ik) = try items_cur.kind() else {
+        return .Err(layerfs_recovery_error_msg(layer, "Missing LayerFS registry", .None))
+    }
+    if ik != .Array {
+        return .Err(layerfs_recovery_error_msg(layer, "Missing LayerFS registry", .None))
+    }
+
+    let match_count: u64 = 0u64
+    let verified = false
+    let arr = items_cur
+    loop {
+        let elem_opt = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(elem) = elem_opt else { break }
+        let .Ok(ek) = try elem.kind() else { continue }
+        if ek != .Object { continue }
+        let ws = acp_json_opt_str(elem, "workspace") ?? ""
+        let ep = acp_json_opt_str(elem, "path") ?? ""
+        if ws != handle && ep != target { continue }
+        match_count += 1u64
+        let eproj = acp_json_opt_str(elem, "project") ?? ""
+        let ebr = acp_json_opt_str(elem, "branch") ?? ""
+        let ecal = acp_json_opt_str(elem, "caller") ?? ""
+        verified = ws == handle && ep == target && eproj == layer.project && ebr == layer.id && ecal == "yuki"
+        continue
+    }
+    if match_count != 1u64 || !verified {
+        return .Err(layerfs_recovery_error_msg(layer, "Cannot verify the LayerFS workspace registration", .None))
+    }
+    match layerfs_commit_workspace(bin, layer_root, layer) {
+        .Ok(cp) => .Ok(cp),
+        .Err(detail) => .Err(layerfs_recovery_error_msg(layer, detail, .None)),
+    }
+}
+
+pub fn layerfs_detach_broken_mount(
+    bin: str,
+    layer_root: str,
+    wt_path: str,
+    layer: LayerRecord,
+) -> Result<(), str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let checkpoint = layerfs_save_broken_mount(bin, layer_root, wt_path, layer)?
+    let raw = match layerfs_cli_call(bin, layer_root, ["workspace", "unmount", "host:${layer.id}"], LFS_CLI_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => {
+            let d = layerfs_parsed_msg_or(err.parsed, err.detail)
+            return .Err(layerfs_recovery_error_msg(layer, d, .Some(checkpoint)))
+        },
+    }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let ok = match host_json_parse_object(mut c) {
+        .Ok(doc) => acp_json_opt_bool(doc, "ok") == .Some(true),
+        .Err(_) => false,
+    }
+    if !ok || !(layerfs_probe_mount(wt_path) is .Ok(.Unmounted)) {
+        return .Err(layerfs_recovery_error_msg(layer, "LayerFS did not confirm a clean unmount", .Some(checkpoint)))
+    }
+    .Ok(())
+}
+
+/// Saves a periodic or end-of-run checkpoint for `wt_path` without detaching under an active worker
+/// (`mount.ts` `checkpointWorkspace`).
+pub fn layerfs_checkpoint_workspace(
+    wt_path: str,
+    wt_root: str,
+) -> Result<bool, str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let norm_path = std.path.normalize(wt_path)
+    let norm_root = std.path.normalize(wt_root)
+    let parent = layerfs_dirname(norm_path)
+    let real_root = match try std.sys.Fs.resolve(norm_root) { .Ok(r) => r, .Err(_) => "" }
+    if parent != norm_root && (real_root.is_empty() || parent != real_root) {
+        return .Ok(false)
+    }
+    let in_root = std.path.join(norm_root, layerfs_basename(norm_path))
+    let .Some(layer) = layerfs_read_record(in_root)? else {
+        layerfs_check_orphan(in_root)?
+        return .Ok(false)
+    }
+    if !layer.ready { return .Err("The task workspace is not ready") }
+    let state = layerfs_probe_workspace(in_root, layer)?
+    if state == .Unmounted { return .Err("The LayerFS workspace is not mounted") }
+    let (bin, lroot) = layerfs_cli_bin_for(in_root)?
+    if state == .Broken {
+        let cp = layerfs_save_broken_mount(bin, lroot, in_root, layer)?
+        return .Err(layerfs_recovery_error_msg(layer, "Reopen the task to restore access.", .Some(cp)))
+    }
+    let _ = layerfs_commit_workspace(bin, lroot, layer)?
+    .Ok(true)
+}
+
+// ============================================================================
+// Bounded GC for Unreferenced `tasks/p*` Base Projects (`prune.ts`)
+// ============================================================================
+
+priv fn layerfs_delete_project(
+    bin: str,
+    layer_root: str,
+    project: str,
+) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    for attempt in 0..2 {
+        match layerfs_cli_call(bin, layer_root, ["project", "delete", project.clone()], LFS_CLI_TIMEOUT_MS) {
+            .Ok(raw) => {
+                let b = host_str_bytes(raw)
+                let c = std.json.Cursor.new(b.view_of())
+                let .Ok(doc) = host_json_parse_object(mut c) else { return false }
+                if attempt == 0 && acp_json_opt_bool(doc, "home_entry_kept") == .Some(true) {
+                    continue
+                }
+                return acp_json_opt_bool(doc, "ok") == .Some(true)
+            },
+            .Err(err) => return err.parsed is .Some(p) && p.error == .Some("NotFound"),
+        }
+    }
+    false
+}
+
+priv struct LayerPruneCand {
+    pub project: str
+    pub touched_at: i64
+}
+
+/// Fail-closed GC for unreferenced `tasks/p*` projects and orphan records whose source repo is gone
+/// (`prune.ts` `pruneLayerProjectsLocked`).
+pub fn layerfs_prune_projects_locked(
+    wt_root: str,
+    bin: str,
+    layer_root: str,
+    opts: LayerPruneOptions,
+) -> u64 needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let max_baselines = if opts.max_baselines_per_project > 0u64 { opts.max_baselines_per_project } else { LFS_DEFAULT_MAX_BASELINES }
+    let max_unreferenced = if opts.max_unreferenced_projects > 0u64 { opts.max_unreferenced_projects } else { LFS_DEFAULT_MAX_UNREFERENCED }
+    let entries = match try std.sys.Fs.list(layer_root) {
+        .Ok(es) => es,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => [],
+        .Err(_) => return 0u64,
+    }
+    let .Some(registry) = layerfs_read_project_registry(layer_root) else { return 0u64 }
+
+    let referenced: Set<str> = Set.new()
+    if opts.protected_project is .Some(pp) && !pp.is_empty() {
+        let _ = referenced.insert(pp.clone())
+    }
+    for i in 0..entries.len() {
+        let file = entries[i].name
+        if !file.ends_with(".json") || file == "settings.json" || file == "projects.json" || file.len() <= 5u64 {
+            continue
+        }
+        let dir_name = file[0u64..(file.len() - 5u64)].clone()
+        let task_path = std.path.join(wt_root, dir_name)
+        let parsed = match layerfs_read_record(task_path) {
+            .Ok(.Some(r)) => r,
+            .Ok(.None) => continue,
+            .Err(_) => return 0u64, // Fail-closed on unreadable/corrupt task record!
+        }
+        let has_task_dir = match pty_lstat_meta(task_path) {
+            .Ok(_) => true,
+            .Err(rc) => rc != PTY_FS_ERR_NOENT,
+        }
+        if !has_task_dir && layerfs_directory_definitely_gone(parsed.source) {
+            let _ = layerfs_cli_call(bin, layer_root, ["branch", "remove", parsed.project.clone(), parsed.id.clone()], LFS_CLI_TIMEOUT_MS)
+            std.sys.Fs.remove(std.path.join(layer_root, file)) ?? ()
+            continue
+        }
+        let _ = referenced.insert(parsed.project)
+    }
+
+    // Discover any unrecorded `tasks/p*` projects directly from LayerFS store.
+    if layerfs_cli_call(bin, layer_root, ["project", "list", "--store", "tasks"], LFS_CLI_TIMEOUT_MS) is .Ok(raw) {
+        let b = host_str_bytes(raw)
+        let c = std.json.Cursor.new(b.view_of())
+        if host_json_parse_object(mut c) is .Ok(doc) {
+            if acp_json_opt_field(doc, "items") is .Some(ic) && (try ic.kind()) is .Ok(.Array) {
+                let arr = ic
+                loop {
+                    let elem_opt = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(elem) = elem_opt else { break }
+                    if acp_json_opt_str(elem, "project") is .Some(pname) && layerfs_is_project_name(pname) && !registry.contains(pname) {
+                        registry.insert(pname.clone(), LayerProjectMeta { kind: "snapshot", group: pname, source: "", touched_at: 0i64 })
+                    }
+                    continue
+                }
+            }
+        }
+    }
+
+    let to_delete: Set<str> = Set.new()
+    let kept_by_group: Map<str, Vec<LayerPruneCand>> = Map.new()
+    let rkeys = registry.keys_view()
+    for i in 0..rkeys.len {
+        let proj = rkeys[i]
+        if referenced.contains(proj) { continue }
+        let .Some(meta) = registry.get_view(proj) else { continue }
+        if meta.kind == "snapshot" {
+            let _ = to_delete.insert(proj.clone())
+            continue
+        }
+        if opts.max_age_ms is .Some(max_age) && opts.now_ms - meta.touched_at >= max_age {
+            let _ = to_delete.insert(proj.clone())
+            continue
+        }
+        if !meta.source.is_empty() && layerfs_directory_definitely_gone(meta.source) {
+            let _ = to_delete.insert(proj.clone())
+            continue
+        }
+        let grp = meta.group.clone()
+        let list = kept_by_group.remove(grp) ?? []
+        list.push(LayerPruneCand { project: proj.clone(), touched_at: meta.touched_at })
+        kept_by_group.insert(grp.clone(), move list)
+    }
+
+    let surviving: Vec<LayerPruneCand> = []
+    let gkeys = kept_by_group.keys_view()
+    let gnames: Vec<str> = []
+    for i in 0..gkeys.len { gnames.push(gkeys[i].clone()) }
+    for gi in 0..gnames.len() {
+        let list = kept_by_group.remove(gnames[gi]) ?? []
+        list.sort_by { a, b =>
+            if a.touched_at != b.touched_at {
+                if a.touched_at > b.touched_at { .Less } else { .Greater }
+            } else {
+                a.project.cmp(b.project)
+            }
+        }
+        for idx in 0..list.len() {
+            if idx >= max_baselines {
+                let _ = to_delete.insert(list[idx].project.clone())
+            } else {
+                surviving.push(LayerPruneCand { project: list[idx].project.clone(), touched_at: list[idx].touched_at })
+            }
+        }
+    }
+    if surviving.len() > max_unreferenced {
+        surviving.sort_by { a, b =>
+            if a.touched_at != b.touched_at {
+                if a.touched_at > b.touched_at { .Less } else { .Greater }
+            } else {
+                a.project.cmp(b.project)
+            }
+        }
+        for idx in max_unreferenced..surviving.len() {
+            let _ = to_delete.insert(surviving[idx].project.clone())
+        }
+    }
+
+    let deleted: u64 = 0u64
+    let changed = false
+    let del_items = to_delete.items_view()
+    for i in 0..del_items.len {
+        let p = del_items[i]
+        if layerfs_delete_project(bin, layer_root, p) {
+            let _ = registry.remove(p)
+            deleted += 1u64
+            changed = true
+        }
+    }
+    if changed {
+        let _ = layerfs_write_project_registry(layer_root, registry)
+    }
+    deleted
+}
+
+pub fn layerfs_prune_projects(
+    wt_root: str,
+    now_ms: i64,
+) -> u64 needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let norm = std.path.normalize(wt_root)
+    let layer_root = std.path.join(norm, ".layerfs")
+    let .Ok(st) = pty_lstat_meta(layer_root) else { return 0u64 }
+    if st.kind != 2i64 { return 0u64 }
+    let .Ok(.Some(bin)) = layerfs_layer_binary(norm, true) else { return 0u64 }
+    if bin.is_empty() { return 0u64 }
+    layerfs_prune_projects_locked(
+        norm,
+        bin,
+        layer_root,
+        LayerPruneOptions {
+            max_age_ms: .None,
+            max_baselines_per_project: LFS_DEFAULT_MAX_BASELINES,
+            max_unreferenced_projects: LFS_DEFAULT_MAX_UNREFERENCED,
+            protected_project: .None,
+            now_ms,
+        },
+    )
+}
+
+// ============================================================================
+// Workspace Lifecycle: Open, Rollback, Prepare, RemoveDead, Unmount, Take
+// (`workspace.ts`)
+// ============================================================================
+
+priv fn layerfs_rmdir_empty(dir_path: str) -> Result<(), str> needs { PtyFfi, std.sys.Fs } {
+    let rc = pty_probe_dir_entries(dir_path)
+    if rc == PTY_FS_ERR_NOENT { return .Ok(()) }
+    if rc != 0i32 { return .Err("directory $dir_path is not empty or unreadable (rc=$rc)") }
+    if (try std.sys.Fs.remove(dir_path)) is .Ok(_) { return .Ok(()) }
+    if pty_probe_dir_entries(dir_path) != 0i32 {
+        return .Err("directory $dir_path is no longer empty")
+    }
+    match try std.sys.Fs.remove_tree(dir_path) {
+        .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(()),
+        .Err(err) => .Err("failed to remove empty dir $dir_path: ${err.kind.message()}"),
+    }
+}
+
+priv fn layerfs_write_exclusive_0600(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) {
+        .Ok(f) => f,
+        .Err(err) => return .Err("failed to write $path: ${err.kind.message()}"),
+    }
+    let w = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match w {
+        .Ok(_) => .Ok(()),
+        .Err(err) => {
+            std.sys.Fs.remove(path) ?? ()
+            .Err("failed to write $path: ${err.kind.message()}")
+        },
+    }
+}
+
+priv fn layerfs_write_marker(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 420u32) {
+        .Ok(f) => f,
+        .Err(err) => return .Err("failed to write marker $path: ${err.kind.message()}"),
+    }
+    let w = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match w {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err("failed to write marker $path: ${err.kind.message()}"),
+    }
+}
+
+priv fn layerfs_mkdir_p_0700(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = layerfs_dirname(dir)
+    if !parent.is_empty() && parent != dir && parent != "." {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(err) {
+            return .Err("failed to create $parent: ${err.kind.message()}")
+        }
+    }
+    match try std.sys.Fs.create_dir_mode(dir, 448u32) {
+        .Ok(_) | .Err(std.sys.IoError { kind: .Exists, .. }) => .Ok(()),
+        .Err(err) => .Err("failed to create $dir: ${err.kind.message()}"),
+    }
+}
+
+priv fn layerfs_cli_mount(
+    bin: str,
+    layer_root: str,
+    layer: LayerRecord,
+    actual: str,
+) -> Result<str, LayerCliCallError> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    layerfs_cli_call(
+        bin,
+        layer_root,
+        ["workspace", "mount", layer.project.clone(), layer.id.clone(), "--host", "--path", actual.clone(), "--name", layer.id.clone()],
+        LFS_CLI_TIMEOUT_MS,
+    )
+}
+
+/// Mounts (or reuses) a LayerFS workspace, recovering a stale `Exists` registration at most once,
+/// and initializes + commits a `ready: false` checkout (`workspace.ts` `openLayer`).
+pub fn layerfs_open_layer(
+    wt_path: str,
+    bin: str,
+    layer_root: str,
+    layer: LayerRecord,
+) -> Result<bool, str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let mstate = layerfs_probe_workspace(wt_path, layer)?
+    if mstate == .Mounted {
+        if layerfs_cli_call(bin, layer_root, ["workspace", "status", "host:${layer.id}"], LFS_CLI_TIMEOUT_MS) is .Err(err) {
+            return .Err(err.detail)
+        }
+        if layer.ready { return .Ok(false) }
+    } else {
+        if mstate == .Broken {
+            layerfs_detach_broken_mount(bin, layer_root, wt_path, layer)?
+        }
+        layerfs_mkdir_p_0700(wt_path)?
+        let actual = match try std.sys.Fs.resolve(wt_path) {
+            .Ok(a) => a,
+            .Err(err) => return .Err("failed to resolve $wt_path: ${err.kind.message()}"),
+        }
+        let mounted_raw = match layerfs_cli_mount(bin, layer_root, layer, actual) {
+            .Ok(r) => r,
+            .Err(err) => {
+                if !(err.parsed is .Some(p) && p.error == .Some("Exists")) {
+                    return .Err(err.detail)
+                }
+                if mstate == .Broken || !(layerfs_probe_mount(wt_path) is .Ok(.Unmounted)) {
+                    return .Err(layerfs_recovery_error_msg(layer, err.detail, .None))
+                }
+                layerfs_detach_broken_mount(bin, layer_root, wt_path, layer)?
+                match layerfs_cli_mount(bin, layer_root, layer, actual) {
+                    .Ok(r2) => r2,
+                    .Err(e2) => return .Err(e2.detail),
+                }
+            },
+        }
+        let mb = host_str_bytes(mounted_raw)
+        let mc = std.json.Cursor.new(mb.view_of())
+        let mount_ok = match host_json_parse_object(mut mc) {
+            .Ok(doc) => acp_json_opt_str(doc, "workspace") == .Some("host:${layer.id}")
+                && acp_json_opt_str(doc, "path") == .Some(actual),
+            .Err(_) => false,
+        }
+        if !mount_ok { return .Err("LayerFS mounted an unexpected workspace") }
+    }
+
+    if !layer.ready {
+        layerfs_initialize_checkout(wt_path, layer)?
+        layerfs_write_marker(layerfs_marker_path(wt_path), layer.id)?
+        layerfs_save(bin, layer_root, wt_path, layer)?
+        let ready_rec = LayerRecord {
+            id: layer.id.clone(),
+            project: layer.project.clone(),
+            source: layer.source.clone(),
+            directory: layer.directory.clone(),
+            branch: layer.branch.clone(),
+            sha: layer.sha.clone(),
+            ready: true,
+            sync: .None,
+        }
+        layerfs_replace_record(wt_path, ready_rec)?
+    }
+    layerfs_owned(wt_path, layer)?
+    .Ok(true)
+}
+
+/// Rolls back ONLY a brand-new `ready: false` registration when mount/init fails (e.g. `Capacity`),
+/// so retries reuse primary `task-<N>` rather than stranding orphan metadata (PM 109).
+pub fn layerfs_rollback_new_layer(
+    wt_path: str,
+    layer: LayerRecord,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let current = match layerfs_read_record(wt_path) {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    if current is .Some(cur) && (cur.id != layer.id || cur.ready) { return }
+    let cli_opt: Option<(str, str)> = match layerfs_cli_bin_for(wt_path) { .Ok(pair) => .Some(pair), .Err(_) => .None }
+    let mstate: LayerMountState = match layerfs_probe_mount(wt_path) { .Ok(s) => s, .Err(_) => .Broken }
+    if mstate == .Broken { return }
+    if cli_opt is .Some((bin, lroot)) {
+        if mstate == .Mounted {
+            let _ = layerfs_cli_call(bin, lroot, ["workspace", "commit", "host:${layer.id}", "-m", "Rollback"], LFS_CLI_TIMEOUT_MS)
+        }
+        let unmounted = match layerfs_cli_call(bin, lroot, ["workspace", "unmount", "host:${layer.id}"], LFS_CLI_TIMEOUT_MS) {
+            .Ok(raw) => {
+                let b = host_str_bytes(raw)
+                let c = std.json.Cursor.new(b.view_of())
+                match host_json_parse_object(mut c) { .Ok(d) => acp_json_opt_bool(d, "ok") == .Some(true), .Err(_) => false }
+            },
+            .Err(err) => err.parsed is .Some(p) && p.error == .Some("NotFound"),
+        }
+        if !unmounted { return }
+    } else if mstate == .Mounted {
+        return
+    }
+    let _ = layerfs_rmdir_empty(wt_path)
+    if cli_opt is .Some((bin, lroot)) {
+        let _ = layerfs_cli_call(bin, lroot, ["branch", "remove", layer.project.clone(), layer.id.clone()], LFS_CLI_TIMEOUT_MS)
+    }
+    std.sys.Fs.remove(layerfs_file_of(wt_path)) ?? ()
+}
+
+priv fn layerfs_register_task_record(
+    bin: str,
+    lroot: str,
+    wt_path: str,
+    seeded: LayerRecord,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if layerfs_cli_call(bin, lroot, ["branch", "fork", seeded.project.clone(), seeded.id.clone(), "main"], LFS_CLI_TIMEOUT_MS) is .Err(err) {
+        return .Err(err.detail)
+    }
+    if layerfs_write_exclusive_0600(layerfs_file_of(wt_path), layerfs_encode_record_json(seeded)) is .Err(werr) {
+        let _ = layerfs_cli_call(bin, lroot, ["branch", "remove", seeded.project.clone(), seeded.id.clone()], LFS_CLI_TIMEOUT_MS)
+        return .Err(werr)
+    }
+    .Ok(())
+}
+
+priv fn layerfs_open_and_branch(
+    inp: LayerPrepareInput,
+    layer: LayerRecord,
+    base_gone: bool,
+) -> Result<LayerWorktreeResult, str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let (bin, lroot) = layerfs_cli_bin_for(inp.path)?
+    let created = layerfs_open_layer(inp.path, bin, lroot, layer)?
+    let on = layerfs_git(inp.path, ["branch", "--show-current"])?
+    .Ok(LayerWorktreeResult {
+        path: inp.path.clone(),
+        cwd: inp.cwd.clone(),
+        branch: if !on.is_empty() { on } else { layer.branch.clone() },
+        created,
+        layerfs: true,
+        base_gone,
+    })
+}
+
+/// Prepares (creates or reopens) a LayerFS task workspace (`workspace.ts` `prepareLayer`).
+pub fn layerfs_prepare_layer(
+    inp: LayerPrepareInput,
+) -> LayerPrepareOutcome needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base_gone = inp.base_gone
+    let layer_opt = match layerfs_read_record(inp.path) {
+        .Ok(r) => r,
+        .Err(msg) => return .Error { message: msg.clone() },
+    }
+    let has_known = match inp.known { .Some(k) if !k.is_empty() => true, _ => false }
+    let has_bname = match inp.branch_name { .Some(b) if !b.is_empty() => true, _ => false }
+    if layer_opt is .Some(existing) && has_bname {
+        if existing.directory != inp.project_id
+            || existing.source != inp.project_path
+            || (!has_known && inp.place != .Some(inp.path.clone()))
+        {
+            return .Occupied
+        }
+    }
+
+    let newly_registered = false
+    let layer = match layer_opt {
+        .Some(rec) => rec,
+        .None => {
+            let branch = match inp.branch {
+                .Some(b) if !b.is_empty() => b.clone(),
+                _ => {
+                    if layerfs_check_orphan(inp.path) is .Err(msg) { return .Error { message: msg } }
+                    return .Fallback
+                },
+            }
+            let parent_root = layerfs_dirname(std.path.normalize(inp.path))
+            let bin_opt = match layerfs_layer_binary(parent_root, false) {
+                .Ok(b) => b,
+                .Err(msg) => return .Error { message: msg.clone() },
+            }
+            let base_str = match inp.base { .Some(b) => b.clone(), .None => "" }
+            let upstream: Option<LayerDependency> = if !base_str.is_empty() && !has_known {
+                match layerfs_layer_dependency(inp.wt_root, inp.project_id, inp.project_path, inp.task_number, inp.base_task_number, base_str) {
+                    .Ok(u) => u,
+                    .Err(msg) => return .Error { message: msg.clone() },
+                }
+            } else {
+                .None
+            }
+            let .Some(bin) = bin_opt else {
+                if upstream.is_some() { return .Error { message: "The dependency requires LayerFS" } }
+                return .Fallback
+            }
+            if bin.is_empty() {
+                if upstream.is_some() { return .Error { message: "The dependency requires LayerFS" } }
+                return .Fallback
+            }
+            let lroot = layerfs_root_of(inp.path)
+            if layerfs_mkdir_p_0700(lroot) is .Err(msg) { return .Error { message: msg } }
+            let seed_target = LayerSeedTarget {
+                project_id: inp.project_id.clone(),
+                project_path: inp.project_path.clone(),
+                wt_root: inp.wt_root.clone(),
+            }
+            let seeded_res: Result<LayerRecord, str> = if !base_str.is_empty() {
+                match upstream {
+                    .Some(dep) => {
+                        base_gone = false
+                        layerfs_from_task(dep.path, dep.record, bin, lroot, { dep_src =>
+                            layerfs_seed_layer(
+                                bin, lroot, seed_target,
+                                LayerSeedRevision { source: dep_src.clone(), base: "refs/heads/$base_str", branch: branch.clone() },
+                                inp.now_ms,
+                                { seeded, _meta => layerfs_register_task_record(bin, lroot, inp.path, seeded) },
+                            )
+                        })
+                    },
+                    .None => {
+                        let start_ref = match inp.resolved_start {
+                            .Some(rs) if !rs.is_empty() => rs.clone(),
+                            _ => if base_gone { "HEAD" } else { base_str.clone() },
+                        }
+                        layerfs_seed_layer(
+                            bin, lroot, seed_target,
+                            LayerSeedRevision { source: inp.project_path.clone(), base: start_ref, branch: branch.clone() },
+                            inp.now_ms,
+                            { seeded, _meta => layerfs_register_task_record(bin, lroot, inp.path, seeded) },
+                        )
+                    },
+                }
+            } else {
+                let start_ref = match inp.resolved_start {
+                    .Some(rs) if !rs.is_empty() => rs.clone(),
+                    _ => "HEAD",
+                }
+                layerfs_seed_layer(
+                    bin, lroot, seed_target,
+                    LayerSeedRevision { source: inp.project_path.clone(), base: start_ref, branch: branch.clone() },
+                    inp.now_ms,
+                    { seeded, _meta => layerfs_register_task_record(bin, lroot, inp.path, seeded) },
+                )
+            }
+            match seeded_res {
+                .Ok(r) => { newly_registered = true; r },
+                .Err(msg) => return if layerfs_is_capacity_detail(msg) { .Capacity { message: msg } } else { .Error { message: msg } },
+            }
+        },
+    }
+
+    if layer.source != inp.project_path || layer.directory != inp.project_id {
+        return .Error { message: "The task directory belongs to a different project" }
+    }
+    match layerfs_open_and_branch(inp, layer, base_gone) {
+        .Ok(wt) => .Ready { worktree: wt },
+        .Err(msg) => {
+            if newly_registered { layerfs_rollback_new_layer(inp.path, layer) }
+            if layerfs_is_capacity_detail(msg) { .Capacity { message: msg } } else { .Error { message: msg } }
+        },
+    }
+}
+
+priv fn layerfs_find_matching_raw_slot(
+    entries: Vec<RawSandboxSlot>,
+    cand_paths: Set<str>,
+    layer: Option<LayerRecord>,
+) -> Option<RawSandboxSlot> {
+    let handle_opt: Option<str> = match layer { .Some(l) => .Some("host:${l.id}"), .None => .None }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let path_hit = !e.path.is_empty() && cand_paths.contains(std.path.normalize(e.path))
+        let handle_hit = match handle_opt { .Some(h) => e.workspace == h, .None => false }
+        if path_hit || handle_hit {
+            return .Some(RawSandboxSlot { workspace: e.workspace.clone(), branch: e.branch.clone(), path: e.path.clone(), retained: e.retained })
+        }
+    }
+    .None
+}
+
+/// Safely checkpoints and unmounts a LayerFS workspace (including ghost slots & orphan duplicates)
+/// without deleting `ready: true` snapshots, branches, or task records (`workspace.ts` `unmountLayer`).
+/// Never passes `--force` or `--discard`, never resends unmount on `retained` slots, and fails closed
+/// on unreadable sandbox state.
+pub fn layerfs_unmount_layer(
+    wt_path: str,
+    wt_root: str,
+) -> LayerUnmountResult needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let within = std.path.normalize(wt_path)
+    let resolved_root = std.path.normalize(wt_root)
+    let canonical_root = match try std.sys.Fs.resolve(resolved_root) { .Ok(r) => r, .Err(_) => resolved_root.clone() }
+    let parent = layerfs_dirname(within)
+    if parent != resolved_root && parent != canonical_root {
+        return .Skipped { reason: "not-layerfs", detail: .None }
+    }
+    let dir_name = layerfs_basename(within)
+    let norm_in_root = std.path.join(resolved_root, dir_name)
+    let cands: Set<str> = Set.new()
+    let _ = cands.insert(within.clone())
+    let _ = cands.insert(norm_in_root.clone())
+    let _ = cands.insert(std.path.join(canonical_root, dir_name))
+
+    let layer_opt: Option<LayerRecord> = match layerfs_read_record(norm_in_root) { .Ok(r) => r, .Err(_) => .None }
+    let .Ok((bin, lroot)) = layerfs_cli_bin_for(norm_in_root) else {
+        return .Skipped { reason: "not-layerfs", detail: .None }
+    }
+    let .Some(sandbox) = layerfs_read_raw_sandbox_slots(resolved_root, bin) else {
+        return .Failed { error: "Could not read LayerFS sandbox state before unmounting" }
+    }
+    let slot_opt = layerfs_find_matching_raw_slot(sandbox.entries, cands, layer_opt)
+    if slot_opt.is_none() && layer_opt.is_none() {
+        return .Skipped { reason: "not-layerfs", detail: .None }
+    }
+    if slot_opt is .Some(sl) && sl.retained {
+        return .Skipped { reason: "retained", detail: .Some(LFS_RETAINED_DETAIL) }
+    }
+    let mstate: LayerMountState = match layerfs_probe_mount(within) { .Ok(s) => s, .Err(_) => .Broken }
+    if mstate == .Broken {
+        return .Skipped { reason: "broken", detail: .Some("The workspace mount is unresponsive (I/O error)") }
+    }
+    let .Some(slot) = slot_opt else {
+        let is_ready = match layer_opt { .Some(l) => l.ready, .None => false }
+        return .Skipped { reason: if is_ready { "not-mounted" } else { "not-layerfs" }, detail: .None }
+    }
+
+    let handle = slot.workspace.clone()
+    let record_matches = match layer_opt { .Some(l) => slot.branch == l.id, .None => false }
+    if mstate == .Mounted && record_matches {
+        if layer_opt is .Some(l) && l.ready {
+            if layerfs_save(bin, lroot, within, l) is .Err(msg) {
+                return .Failed { error: msg }
+            }
+        }
+    } else {
+        if layerfs_cli_call(bin, lroot, ["workspace", "commit", handle.clone(), "-m", "Save task workspace"], LFS_CLI_TIMEOUT_MS) is .Err(cerr) {
+            if layerfs_is_retained_teardown_error(cerr.parsed) {
+                let det = layerfs_parsed_msg_or(cerr.parsed, LFS_RETAINED_DETAIL)
+                return .Skipped { reason: "retained", detail: .Some(det) }
+            }
+        }
+    }
+
+    match layerfs_cli_call(bin, lroot, ["workspace", "unmount", handle], LFS_CLI_TIMEOUT_MS) {
+        .Ok(raw) => {
+            let b = host_str_bytes(raw)
+            let c = std.json.Cursor.new(b.view_of())
+            let ok = match host_json_parse_object(mut c) { .Ok(d) => acp_json_opt_bool(d, "ok") == .Some(true), .Err(_) => false }
+            if !ok { return .Failed { error: "LayerFS did not confirm the unmount" } }
+            let _ = layerfs_rmdir_empty(within)
+            if record_matches {
+                if layer_opt is .Some(l) && !l.ready {
+                    let _ = layerfs_cli_call(bin, lroot, ["branch", "remove", l.project.clone(), l.id.clone()], LFS_CLI_TIMEOUT_MS)
+                    std.sys.Fs.remove(layerfs_file_of(norm_in_root)) ?? ()
+                }
+            }
+            .Unmounted
+        },
+        .Err(err) => {
+            if layerfs_is_retained_teardown_error(err.parsed) {
+                let det = layerfs_parsed_msg_or(err.parsed, LFS_RETAINED_DETAIL)
+                return .Skipped { reason: "retained", detail: .Some(det) }
+            }
+            if err.parsed is .Some(p) {
+                if p.error == .Some("Busy") || p.error == .Some("Dirty") {
+                    let det: Option<str> = match p.message { .Some(m) if !m.is_empty() => .Some(m.clone()), _ => .None }
+                    return .Skipped { reason: "busy", detail: det }
+                }
+                if p.error == .Some("NotFound") {
+                    if mstate == .Unmounted { let _ = layerfs_rmdir_empty(within) }
+                    return .Skipped { reason: "not-mounted", detail: .None }
+                }
+                if p.message is .Some(m) && !m.is_empty() {
+                    return .Failed { error: m.clone() }
+                }
+            }
+            .Failed { error: err.detail }
+        },
+    }
+}
+
+/// Cleans up a dead or half-created (`ready: false`) LayerFS workspace (`workspace.ts` `removeDeadLayer`).
+pub fn layerfs_remove_dead_layer(
+    wt_path: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let within = std.path.normalize(wt_path)
+    let .Some(layer) = layerfs_read_record(within)? else {
+        layerfs_check_orphan(within)?
+        return .Ok(false)
+    }
+    let source_gone = layerfs_directory_definitely_gone(layer.source)
+    if layer.ready && !source_gone {
+        return .Err("A mounted workspace cannot be removed as plain files")
+    }
+    let wt_root = layerfs_dirname(within)
+    let bin_opt = layerfs_layer_binary(wt_root, true)?
+    let bin = match bin_opt { .Some(b) => b, .None => "" }
+    let lroot = layerfs_root_of(within)
+    let mstate = layerfs_probe_mount(within)?
+    if mstate == .Mounted {
+        if bin.is_empty() { return .Err("The saved workspace needs LayerFS on this machine") }
+        let raw = match layerfs_cli_call(bin, lroot, ["workspace", "unmount", "host:${layer.id}"], LFS_CLI_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(err) => return .Err(err.detail),
+        }
+        let b = host_str_bytes(raw)
+        let c = std.json.Cursor.new(b.view_of())
+        let ok = match host_json_parse_object(mut c) { .Ok(d) => acp_json_opt_bool(d, "ok") == .Some(true), .Err(_) => false }
+        if !ok { return .Err("LayerFS did not confirm the unmount") }
+        layerfs_rmdir_empty(within)?
+    } else if mstate == .Broken {
+        if bin.is_empty() { return .Err("The saved workspace needs LayerFS on this machine") }
+        layerfs_detach_broken_mount(bin, lroot, within, layer)?
+        let _ = layerfs_rmdir_empty(within)
+    } else {
+        if !bin.is_empty() {
+            let .Some(raw_sb) = layerfs_read_raw_sandbox_slots(wt_root, bin) else {
+                return .Err("Could not verify LayerFS sandbox state before removing dead workspace")
+            }
+            let handle = "host:${layer.id}"
+            for i in 0..raw_sb.entries.len() {
+                if raw_sb.entries[i].workspace == handle {
+                    if raw_sb.entries[i].retained { return .Err(LFS_RETAINED_DETAIL) }
+                    if layerfs_cli_call(bin, lroot, ["workspace", "unmount", handle.clone()], LFS_CLI_TIMEOUT_MS) is .Err(err) {
+                        if !(err.parsed is .Some(p) && p.error == .Some("NotFound")) {
+                            return .Err(err.detail)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        match try std.sys.Fs.remove_tree(within) {
+            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(err) => return .Err("failed to remove dead workspace $within: ${err.kind.message()}"),
+        }
+    }
+    if !bin.is_empty() {
+        let _ = layerfs_cli_call(bin, lroot, ["branch", "remove", layer.project.clone(), layer.id.clone()], LFS_CLI_TIMEOUT_MS)
+    }
+    match try std.sys.Fs.remove(layerfs_file_of(within)) {
+        .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(err) => return .Err("failed to unlink workspace record: ${err.kind.message()}"),
+    }
+    if !bin.is_empty() {
+        let _ = layerfs_prune_projects_locked(
+            wt_root,
+            bin,
+            lroot,
+            LayerPruneOptions {
+                max_age_ms: .None,
+                max_baselines_per_project: LFS_DEFAULT_MAX_BASELINES,
+                max_unreferenced_projects: LFS_DEFAULT_MAX_UNREFERENCED,
+                protected_project: .None,
+                now_ms,
+            },
+        )
+    }
+    .Ok(true)
+}
+
+/// Safely removes a LayerFS workspace (`workspace.ts` `takeLayer`): checks uncommitted work,
+/// verifies branch landing in original repo, discards dirty index cleanly via fresh snapshot when
+/// `discard_changes == true`, unmounts without `--force`, removes landed/replaced branch, and prunes.
+pub fn layerfs_take_layer(
+    inp: LayerTakeInput,
+) -> LayerTakeOutcome needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let layer_opt = match layerfs_read_record(inp.path) {
+        .Ok(r) => r,
+        .Err(msg) => return .Error { message: msg.clone() },
+    }
+    let .Some(layer) = layer_opt else {
+        if layerfs_check_orphan(inp.path) is .Err(msg) { return .Error { message: msg } }
+        return .NotLayer
+    }
+    if !layer.ready { return .Error { message: "Cannot verify the task workspace" } }
+    if inp.project_path is .Some(pp) && !pp.is_empty() && layer.source != pp {
+        return .Error { message: "Cannot verify the task workspace" }
+    }
+    let (bin, lroot) = match layerfs_cli_bin_for(inp.path) {
+        .Ok(pair) => pair,
+        .Err(msg) => return .Error { message: msg.clone() },
+    }
+    match layerfs_probe_mount(inp.path) {
+        .Ok(.Broken) => {
+            if !inp.discard_changes {
+                return .Error { message: "The LayerFS workspace mount is unresponsive (I/O error). Reopen the task to attempt recovery." }
+            }
+            if layerfs_detach_broken_mount(bin, lroot, inp.path, layer) is .Err(msg) { return .Error { message: msg } }
+            if layerfs_open_layer(inp.path, bin, lroot, layer) is .Err(msg) { return .Error { message: msg } }
+        },
+        .Ok(_) => (),
+        .Err(msg) => return .Error { message: msg.clone() },
+    }
+    if layerfs_owned(inp.path, layer) is .Err(msg) { return .Error { message: msg } }
+    let status = match layerfs_layer_status(inp.path) {
+        .Ok(s) => s,
+        .Err(msg) => return .Error { message: msg.clone() },
+    }
+    if !status.is_empty() && !inp.discard_changes {
+        return .Kept { why: "uncommitted" }
+    }
+    let tip = match layerfs_layer_tip(inp.path, inp.project_path, inp.base, inp.branch, inp.delete_branch, layer) {
+        .Ok(t) => t,
+        .Err(msg) => return .Error { message: msg.clone() },
+    }
+    if !status.is_empty() && !tip.only_task {
+        return .Kept { why: "uncommitted" }
+    }
+    if layerfs_save(bin, lroot, inp.path, layer) is .Err(msg) { return .Error { message: msg } }
+    let head2 = match layerfs_git(inp.path, ["rev-parse", "HEAD"]) { .Ok(h) => h, .Err(msg) => return .Error { message: msg } }
+    let status2 = match layerfs_layer_status(inp.path) { .Ok(s) => s, .Err(msg) => return .Error { message: msg } }
+    if head2 != tip.head || status2 != status {
+        return .Error { message: "Task changed while saving" }
+    }
+
+    let wt_root = layerfs_dirname(std.path.normalize(inp.path))
+    let fresh_opt: Option<LayerRecord> = if !status.is_empty() && !tip.landed {
+        match layerfs_seed_layer(
+            bin,
+            lroot,
+            LayerSeedTarget { project_id: layer.directory.clone(), project_path: layer.source.clone(), wt_root: wt_root.clone() },
+            LayerSeedRevision { source: inp.path.clone(), base: tip.head.clone(), branch: layer.branch.clone() },
+            inp.now_ms,
+            { _, _ => .Ok(()) },
+        ) {
+            .Ok(f) => .Some(f),
+            .Err(msg) => return .Error { message: msg.clone() },
+        }
+    } else {
+        .None
+    }
+
+    match layerfs_cli_call(bin, lroot, ["workspace", "unmount", "host:${layer.id}"], LFS_CLI_TIMEOUT_MS) {
+        .Ok(raw) => {
+            let b = host_str_bytes(raw)
+            let c = std.json.Cursor.new(b.view_of())
+            let ok = match host_json_parse_object(mut c) { .Ok(d) => acp_json_opt_bool(d, "ok") == .Some(true), .Err(_) => false }
+            if !ok { return .Error { message: "LayerFS did not confirm the unmount" } }
+        },
+        .Err(err) => return .Error { message: err.detail },
+    }
+    if layerfs_rmdir_empty(inp.path) is .Err(msg) { return .Error { message: msg } }
+
+    if fresh_opt is .Some(fresh) {
+        if layerfs_cli_call(bin, lroot, ["branch", "fork", fresh.project.clone(), fresh.id.clone(), "main"], LFS_CLI_TIMEOUT_MS) is .Err(err) {
+            return .Error { message: err.detail }
+        }
+        if layerfs_replace_record(inp.path, fresh) is .Err(msg) { return .Error { message: msg } }
+    }
+    if tip.landed || fresh_opt.is_some() {
+        match layerfs_cli_call(bin, lroot, ["branch", "remove", layer.project.clone(), layer.id.clone()], LFS_CLI_TIMEOUT_MS) {
+            .Ok(raw) => {
+                let b = host_str_bytes(raw)
+                let c = std.json.Cursor.new(b.view_of())
+                let ok = match host_json_parse_object(mut c) { .Ok(d) => acp_json_opt_bool(d, "ok") == .Some(true), .Err(_) => false }
+                if !ok { return .Error { message: "LayerFS did not confirm branch removal" } }
+            },
+            .Err(err) => return .Error { message: err.detail },
+        }
+        if tip.landed {
+            if (try std.sys.Fs.remove(layerfs_file_of(inp.path))) is .Err(err) {
+                return .Error { message: "failed to unlink landed workspace record: ${err.kind.message()}" }
+            }
+        }
+        let _ = layerfs_prune_projects_locked(
+            wt_root,
+            bin,
+            lroot,
+            LayerPruneOptions {
+                max_age_ms: .None,
+                max_baselines_per_project: LFS_DEFAULT_MAX_BASELINES,
+                max_unreferenced_projects: LFS_DEFAULT_MAX_UNREFERENCED,
+                protected_project: .None,
+                now_ms: inp.now_ms,
+            },
+        )
+    }
+    let retained = if inp.delete_branch { "kept" } else { "none" }
+    .Removed { branch: if tip.landed { "deleted" } else { retained } }
+}

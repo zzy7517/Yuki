@@ -51,7 +51,7 @@ priv fn w1309_init_repo(dir: str, marker_file: str) -> str needs { std.sys.Env, 
 }
 
 test "W13-09 multi-repo task_checkout_prepare (positions 0..2), UUID primary machine, dev:ino identity, branch collision, and per-repo upstream base" {
-    provide { std.sys.Host, SqliteFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w1309-multi")?
         defer tmp.close_quiet()
 
@@ -167,7 +167,7 @@ test "W13-09 multi-repo task_checkout_prepare (positions 0..2), UUID primary mac
 }
 
 test "W13-09 partial preparation resume preserves repo 0 checkout & user files when repo 1 fails and resumes cleanly on retry" {
-    provide { std.sys.Host, SqliteFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w1309-resume")?
         defer tmp.close_quiet()
 
@@ -240,7 +240,7 @@ test "W13-09 partial preparation resume preserves repo 0 checkout & user files w
 }
 
 test "W13-09 remote machine workspace descriptors validate SSH identity and never fall back on offline or identity_mismatch" {
-    provide { std.sys.Host, SqliteFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-w1309-remote")?
         defer tmp.close_quiet()
 
@@ -293,8 +293,8 @@ test "W13-09 remote machine workspace descriptors validate SSH identity and neve
             .RemoteDescriptor { machine_id, host_fingerprint, worktree_root, expected_worktree_path, base_ref, allocated_branch, .. } => {
                 assert machine_id == "m-ok"
                 assert host_fingerprint == "SHA256:devbox-ok"
-                assert worktree_root == "/home/devbox/.yuki/worktrees"
-                assert expected_worktree_path == "/home/devbox/.yuki/worktrees/task-10"
+                assert worktree_root == "/home/devbox/.yuki-remote/worktrees"
+                assert expected_worktree_path == "/home/devbox/.yuki-remote/worktrees/task-10"
                 assert base_ref == "main"
                 assert allocated_branch == "yuki/rem-feat-2"
             },
@@ -302,7 +302,7 @@ test "W13-09 remote machine workspace descriptors validate SSH identity and neve
         }
         match batch.entries[1].location {
             .RemoteDescriptor { expected_worktree_path, base_ref, allocated_branch, .. } => {
-                assert expected_worktree_path == "/home/devbox/.yuki/worktrees/task-10-rd1"
+                assert expected_worktree_path == "/home/devbox/.yuki-remote/worktrees/task-10-rd1"
                 assert base_ref == "develop"
                 assert allocated_branch == "yuki/rem-feat"
             },

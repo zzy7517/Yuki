@@ -1561,7 +1561,7 @@ pub fn remote_w3b1a_try_dispatch(
     mut ws: RemoteWsState,
     mut client: BrokerClient,
     payload: [u8],
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let c = std.json.Cursor.new(payload)
     let jsonrpc = try { c.str_or("jsonrpc", "")? } catch { std.json.Bad { .. } => return false }
     if jsonrpc != "2.0" { return false }
@@ -1690,7 +1690,7 @@ pub fn remote_w3b1a_dispatch_sync(
     remote: RemoteDaemonExt,
     mut client: BrokerClient,
     payload: [u8],
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let ws = remote_ws_state_new()
     let handled = remote_w3b1a_try_dispatch(mut state, remote, mut ws, mut client, payload)
     if handled && remote_ws_has_pending(ws) {

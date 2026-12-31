@@ -20,7 +20,6 @@ namespace yuki_server
 priv const REMOTE_RT_MAX_DICTATION_BYTES: u64 = 2_950_000
 priv const REMOTE_RT_DICTATION_TIMEOUT_MS: u64 = 30_000u64
 priv const REMOTE_RT_DICTATION_STDOUT_CAP: u64 = 65_536u64
-priv const REMOTE_RT_PNPM_VERIFY_DEPS_ENV: str = "pnpm_config_verify_deps_before_run"
 
 pub struct RemoteRtAcpProbe {
     pub runtime: str
@@ -434,33 +433,7 @@ pub fn remote_rt_sync_shared_assets(req: RemoteRtSharedAssetsSync) needs { std.s
 
 /// True when `cwd` or an ancestor directory contains `.git/yuki-layerfs` (LayerFS mount marker).
 pub fn remote_rt_inside_layer_workspace(cwd: str) -> bool needs { std.sys.Fs } {
-    if cwd.is_empty() || !cwd.starts_with("/") {
-        return false
-    }
-    let cur = host_trim_trailing_slash(cwd)
-    if cur.is_empty() { cur = "/" }
-    for _ in 0..64 {
-        let marker = std.path.join(std.path.join(cur, ".git"), "yuki-layerfs")
-        if (try std.sys.Fs.lstat(marker)) is .Ok(st) && st.kind == .File {
-            return true
-        }
-        if cur == "/" {
-            break
-        }
-        match std.path.OsPath.from_str(cur).parent() {
-            .Some(pbytes) => {
-                let pb = std.bytes.Bytes.with_capacity(pbytes.len)
-                pb.push_bytes(pbytes)
-                let next = pb.into_str_lossy()
-                if next.is_empty() || next == cur {
-                    break
-                }
-                cur = next
-            },
-            .None => break,
-        }
-    }
-    false
+    layerfs_inside_layer_workspace(cwd)
 }
 
 /// Computes `layerfsSessionEnv(cwd, existingEnv)` matching `packages/reposcan/src/layerfs/mount.ts`.
@@ -473,16 +446,7 @@ pub fn remote_rt_layerfs_session_env(
     if !remote_rt_inside_layer_workspace(cwd) {
         return .None
     }
-    let already_set = false
-    existing_env.for_each { k, v =>
-        if host_eq_ci(k, REMOTE_RT_PNPM_VERIFY_DEPS_ENV) && !v.is_empty() {
-            already_set = true
-        }
-    }
-    if already_set {
-        return .None
-    }
-    .Some((REMOTE_RT_PNPM_VERIFY_DEPS_ENV, "warn"))
+    layerfs_session_env(cwd, existing_env)
 }
 
 // ----------------------------------------------------------------------------

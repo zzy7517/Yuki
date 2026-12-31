@@ -3,33 +3,48 @@
 
 namespace yuki_server
 
-/// Checkpoint a single mounted LayerFS workspace (local or remote SSH). Best-effort; returns true on success.
+/// Checkpoints a single mounted LayerFS workspace (local or remote SSH).
+/// Returns `.Ok(false)` when `wt_path` is not a LayerFS workspace, `.Ok(true)` when saved,
+/// or `.Err(detail)` when LayerFS checkpoint fails (including broken FUSE mounts).
+pub fn domain_layerfs_checkpoint_workspace_checked(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    wt_path: str,
+) -> Result<bool, str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if wt_path.is_empty() { return .Ok(false) }
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
+    if machine_id == primary_id || machine_id == "primary" {
+        let wt_root = lfs_worktrees_dir(rt.subs.data_dir)
+        return layerfs_checkpoint_workspace(wt_path, wt_root)
+    }
+    let pw = std.json.Writer.with_capacity(wt_path.len() + 32)
+    pw.begin_object()
+    pw.field_str("path", wt_path)
+    pw.end_object()
+    match ssh_remote_machine_rpc(db, rt, machine_id, "worktree.checkpoint", pw.finish(), 30_000u64, .Some("worktree.checkpoint")) {
+        .Ok((raw, _)) => {
+            let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+            let cur = std.json.Cursor.new(rb.view_of())
+            match host_json_parse_object(mut cur) {
+                .Ok(doc) => .Ok(acp_json_opt_bool(doc, "saved") ?? false),
+                .Err(_) => .Err("Malformed remote worktree.checkpoint reply"),
+            }
+        },
+        .Err((code, msg)) => .Err("$code: $msg"),
+    }
+}
+
+/// Best-effort LayerFS workspace checkpoint for 60s timer and panel commit (`M-083`).
 pub fn domain_layerfs_checkpoint_workspace(
     db: SqliteDb,
     rt: HostRuntimeState,
     machine_id: str,
     wt_path: str,
-) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if wt_path.is_empty() { return false }
-    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
-    if machine_id == primary_id || machine_id == "primary" {
-        let marker = std.path.join(wt_path, ".yuki-layerfs.json")
-        if !((try std.sys.Fs.exists(marker)) is .Ok(true)) { return false }
-        let wt_dir = lfs_worktrees_dir(rt.subs.data_dir)
-        let .Some(bin) = lfs_find_local_binary(wt_dir) else { return false }
-        match try ws_cmd_run(bin, .Some(wt_path.clone()), ["workspace", "checkpoint"], [], 15_000u64, 4096u64) {
-            .Ok(r) => r.ok,
-            .Err(_) => false,
-        }
-    } else {
-        let pw = std.json.Writer.with_capacity(wt_path.len() + 32)
-        pw.begin_object()
-        pw.field_str("path", wt_path)
-        pw.end_object()
-        match ssh_remote_machine_rpc(db, rt, machine_id, "worktree.checkpoint", pw.finish(), 15_000u64, .Some("worktree.checkpoint")) {
-            .Ok(_) => true,
-            .Err(_) => false,
-        }
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match domain_layerfs_checkpoint_workspace_checked(db, rt, machine_id, wt_path) {
+        .Ok(saved) => saved,
+        .Err(_) => false,
     }
 }
 
@@ -37,7 +52,7 @@ pub fn domain_layerfs_checkpoint_workspace(
 pub fn domain_layerfs_checkpoint_active(
     db: SqliteDb,
     rt: HostRuntimeState,
-) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> u64 needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let active_wts: Vec<(str, str)> = match try {
         let out: Vec<(str, str)> = []
         let s = db.prepare(
@@ -88,6 +103,24 @@ priv fn lfs_unmount_outcome_row_json(
     w.finish()
 }
 
+priv fn lfs_map_unmount_result(res: LayerUnmountResult) -> WsLayerUnmountOutcome {
+    match res {
+        .Unmounted => WsLayerUnmountOutcome.Unmounted,
+        .Skipped { reason, .. } => {
+            if reason == "busy" {
+                WsLayerUnmountOutcome.SkippedBusy
+            } else if reason == "retained" {
+                WsLayerUnmountOutcome.SkippedRetained
+            } else if reason == "running" {
+                WsLayerUnmountOutcome.SkippedRunning
+            } else {
+                WsLayerUnmountOutcome.SkippedNotMounted
+            }
+        },
+        .Failed { error } => WsLayerUnmountOutcome.Failed { error: error.clone() },
+    }
+}
+
 /// Executes LayerFS slot reclamation across one or all online machines via `ws_reclaim_layer_slots`
 /// in `workspace_engine.blood` (Priority 1 ghosts + live recheck, Priority 2 proven orphans,
 /// Priority 3 finished idle tasks oldest-first). Used by `workspaces.unmountFinished` and capacity reclaim.
@@ -135,11 +168,12 @@ pub fn domain_layerfs_unmount_finished(
     let total_failed: u64 = 0
     let row_jsons: Vec<str> = []
     let out_events: Vec<HostWireOutboundEvent> = []
+    let wt_dir = lfs_worktrees_dir(rt.subs.data_dir)
 
     for mi in 0..machines.len() {
         let (mid, online) = machines[mi]
         if machine_id_opt is .Some(req_mid) && !req_mid.is_empty() && req_mid != mid {
-            continue
+            if !(req_mid == "primary" && mid == primary_id) { continue }
         }
         if !online {
             if machine_id_opt.is_some() {
@@ -167,6 +201,7 @@ pub fn domain_layerfs_unmount_finished(
         let slots: Vec<WsLayerSlot> = []
         let mounted_paths: Set<str> = Set.new()
         let initial_claims: Vec<WsClaim> = []
+        let claimed_path_list: Vec<str> = []
         let live_tasks: Vec<WsLayerTask> = []
 
         for ci in 0..claimed.len() {
@@ -177,15 +212,7 @@ pub fn domain_layerfs_unmount_finished(
             })
             let is_run = dws_has_live_occupancy(db, c.task_id, c.path, scope, false)
             let is_fin = c.status == "done" || c.status == "cancelled" || c.archived
-            let key = dws_task_key(c.task_id, c.directory_id)
-            if domain_layerfs_is_mounted(db, key) == .Some(true) {
-                let _ = mounted_paths.insert(c.path.clone())
-            } else if mid == primary_id {
-                let marker = std.path.join(c.path, ".yuki-layerfs.json")
-                if (try std.sys.Fs.exists(marker)) is .Ok(true) {
-                    let _ = mounted_paths.insert(c.path.clone())
-                }
-            }
+            claimed_path_list.push(c.path.clone())
             initial_claims.push(WsClaim {
                 task_id: c.task_id.clone(), directory_id: c.directory_id.clone(), path: c.path.clone(),
                 finished: is_fin, running: is_run,
@@ -201,9 +228,72 @@ pub fn domain_layerfs_unmount_finished(
             })
         }
 
-        // If remote machine, fetch live LayerFS inventory via `worktree.leftovers`
+        // Protect in-flight open tasks whose `task_workspace.path` is still NULL/empty
+        // from Priority 2 orphan slot reclamation (PM 109 / `ws_is_proven_host_orphan`).
+        let seen_open_keys: Set<str> = Set.new()
+        for li in 0..live_tasks.len() {
+            let _ = seen_open_keys.insert("${live_tasks[li].task_id}:${live_tasks[li].directory_id}")
+        }
+        if (try {
+            let os = db.prepare(
+                "SELECT tw.task_id, COALESCE(t.number, 0), tw.directory_id, COALESCE(t.updated_at, 0)
+                 FROM task_workspace tw
+                 JOIN task t ON t.id = tw.task_id
+                 JOIN directory d ON d.id = tw.directory_id
+                 WHERE (d.machine_id = ?1 OR (?1 = ?2 AND d.machine_id = 'primary'))
+                   AND (tw.path IS NULL OR tw.path = '')
+                   AND t.status NOT IN ('done', 'cancelled')
+                   AND t.archived_at IS NULL;",
+            )?
+            defer os.finalize_quiet()
+            os.bind_text(1, mid)?
+            os.bind_text(2, primary_id)?
+            while os.step()? is .Row {
+                let tid = os.column_text(0)?
+                let tnum = os.column_i64(1)
+                let did = os.column_text(2)?
+                let tup = os.column_i64(3)
+                let k = "$tid:$did"
+                if !seen_open_keys.contains(k) {
+                    let _ = seen_open_keys.insert(k)
+                    live_tasks.push(WsLayerTask {
+                        task_id: tid,
+                        number: if tnum > 0 { tnum.to_u64() } else { 0u64 },
+                        directory_id: did,
+                        path: .None,
+                        finished: false,
+                        running: false,
+                        updated_at: if tup > 0 { tup.to_u64() } else { 0u64 },
+                    })
+                }
+            }
+            ()
+        }) is .Err(_) { () }
+
         let is_local = mid == primary_id
-        if !is_local {
+        if is_local {
+            if layerfs_layer_mount_snapshot(wt_dir, false) is .Some(snap) {
+                let _ = lfs_upsert_slot_cache(db, mid, snap.slots.mounted_count, snap.slots.max_workspaces, snap.slots.daemon_running)
+                let matched = layerfs_match_layer_slots(wt_dir, claimed_path_list, [], snap)
+                let mkeys = matched.layer_mounted.keys_view()
+                for mki in 0..mkeys.len {
+                    if matched.layer_mounted.lookup(mkeys[mki]) == .Some(true) {
+                        let _ = mounted_paths.insert(mkeys[mki].clone())
+                    }
+                }
+                for si in 0..matched.layer_slot_entries.len() {
+                    let se = matched.layer_slot_entries[si]
+                    slots.push(WsLayerSlot {
+                        workspace: se.workspace.clone(),
+                        path: se.path.clone(),
+                        directory_id: se.directory_id.clone(),
+                        claimed_path: se.claimed_path.clone(),
+                        ghost: se.ghost,
+                        retained: se.retained,
+                    })
+                }
+            }
+        } else {
             let cw = std.json.Writer.with_capacity(128)
             cw.begin_object()
             cw.key("claimed")
@@ -220,7 +310,6 @@ pub fn domain_layerfs_unmount_finished(
             tasks: live_tasks,
             cleanup_guard: WsCleanupGuard.new(),
         }
-        let wt_dir = lfs_worktrees_dir(rt.subs.data_dir)
         let rep = ws_reclaim_layer_slots(
             mid,
             slots,
@@ -231,37 +320,7 @@ pub fn domain_layerfs_unmount_finished(
             mut live_state,
             { mut _ls, path =>
                 if is_local {
-                    let marker = std.path.join(path, ".yuki-layerfs.json")
-                    if !((try std.sys.Fs.exists(marker)) is .Ok(true)) {
-                        return WsLayerUnmountOutcome.SkippedNotMounted
-                    }
-                    if lfs_find_local_binary(wt_dir) is .Some(bin) {
-                        match try ws_cmd_run(bin, .Some(path.clone()), ["workspace", "checkpoint"], [], 15_000u64, 4096u64) {
-                            .Ok(_) | .Err(_) => (),
-                        }
-                        match try ws_cmd_run(bin, .None, ["workspace", "unmount", path.clone()], [], 15_000u64, 4096u64) {
-                            .Ok(r) if r.ok => WsLayerUnmountOutcome.Unmounted,
-                            .Ok(r) => {
-                                let err_low = host_ascii_lower(r.stderr_retained)
-                                if dws_contains_substr(err_low, "busy") {
-                                    WsLayerUnmountOutcome.SkippedBusy
-                                } else if dws_contains_substr(err_low, "retained") {
-                                    WsLayerUnmountOutcome.SkippedRetained
-                                } else if dws_contains_substr(err_low, "not mounted") {
-                                    WsLayerUnmountOutcome.SkippedNotMounted
-                                } else {
-                                    WsLayerUnmountOutcome.Failed { error: r.stderr_retained }
-                                }
-                            },
-                            .Err(err) => WsLayerUnmountOutcome.Failed { error: err.format() },
-                        }
-                    } else {
-                        // Local test/marker-only unmount when layerfs CLI is absent: remove marker safely
-                        match try std.sys.Fs.remove_os(std.path.OsPath.from_str(marker)) {
-                            .Ok(_) | .Err(_) => (),
-                        }
-                        WsLayerUnmountOutcome.Unmounted
-                    }
+                    lfs_map_unmount_result(layerfs_unmount_layer(path, wt_dir))
                 } else {
                     let uw = std.json.Writer.with_capacity(path.len() + 32)
                     uw.begin_object()
@@ -305,7 +364,6 @@ pub fn domain_layerfs_unmount_finished(
             let row = rep.rows[ri]
             if row.outcome is .Unmounted {
                 domain_layerfs_set_mounted_flag(db, row.key, false)
-                // If claimed task row, clear path (preserving branch) & retire idle sessions
                 if host_starts_with(row.key, "task:") {
                     for ci in 0..claimed.len() {
                         let c = claimed[ci]
@@ -328,6 +386,10 @@ pub fn domain_layerfs_unmount_finished(
                 domain_layerfs_set_mounted_flag(db, row.key, false)
             }
             row_jsons.push(lfs_unmount_outcome_row_json(row.key, mid, row.outcome))
+        }
+        if rep.unmounted > 0u64 {
+            domain_workspace_refresh_layer_slots(db, rt, .Some(mid.clone()), now_ms)
+            out_events.push(HostWireOutboundEvent { target: "workspaces", name: "workspaces:slots", data_json: "{}", at_ms: now_ms })
         }
     }
 
@@ -360,15 +422,11 @@ priv fn lfs_parse_remote_inventory(
 ) needs { SqliteFfi } {
     let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
     let cur = std.json.Cursor.new(rb.view_of())
-    let doc = match host_json_parse_object(mut cur) {
-        .Ok(d) => d,
-        .Err(_) => return,
-    }
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return }
     if acp_json_opt_field(doc, "layerSlots") is .Some(sf) && acp_json_kind_or_null(sf) == .Object {
-        let mc = acp_json_opt_i64(sf, "mountedCount") ?? 0i64
-        let mw = acp_json_opt_i64(sf, "maxWorkspaces") ?? LAYERFS_DEFAULT_WORKSPACES
-        let dr = acp_json_opt_bool(sf, "daemonRunning") ?? false
-        let _ = lfs_upsert_slot_cache(db, machine_id, mc, mw, dr)
+        if layerfs_parse_slots_json(sf) is .Some(sl) {
+            let _ = lfs_upsert_slot_cache(db, machine_id, sl.mounted_count, sl.max_workspaces, sl.daemon_running)
+        }
     }
     if acp_json_opt_field(doc, "layerMounted") is .Some(mf) && acp_json_kind_or_null(mf) == .Object {
         let obj = mf
@@ -381,17 +439,16 @@ priv fn lfs_parse_remote_inventory(
         }
     }
     if acp_json_opt_field(doc, "layerSlotEntries") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
-        let iter = arr
-        loop {
-            let .Some(el) = acp_json_next_elem(mut iter) else { break }
-            if acp_json_kind_or_null(el) != .Object { continue }
+        let parsed = layerfs_parse_slot_entries_json(arr)
+        for i in 0..parsed.len() {
+            let se = parsed[i]
             slots.push(WsLayerSlot {
-                workspace: acp_json_opt_str(el, "workspace") ?? "",
-                path: acp_json_opt_str(el, "path") ?? "",
-                directory_id: acp_json_opt_str(el, "directoryId"),
-                claimed_path: acp_json_opt_str(el, "claimedPath"),
-                ghost: acp_json_opt_bool(el, "ghost") ?? false,
-                retained: acp_json_opt_bool(el, "retained") ?? false,
+                workspace: se.workspace.clone(),
+                path: se.path.clone(),
+                directory_id: se.directory_id.clone(),
+                claimed_path: se.claimed_path.clone(),
+                ghost: se.ghost,
+                retained: se.retained,
             })
         }
     }
@@ -458,7 +515,7 @@ pub fn domain_layerfs_dispatch(
         .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
     }
     if action == "installChat" {
-        return .Some(lfs_handle_install_chat(db, rt, doc, now_ms))
+        return .Some(lfs_handle_install_chat(db, mut rt, doc, now_ms))
     }
     if action == "setLimit" {
         return .Some(lfs_handle_set_limit(db, rt, doc, now_ms))
@@ -482,13 +539,308 @@ pub fn domain_layerfs_dispatch(
         return .Some(.Err { message: "layerfs.$action requires machineId", problem_code: .Some("invalid_args") })
     }
     match lfs_execute_action(db, rt, machine_id, action) {
-        .Ok(guide) => {
+        .Ok(exec) => {
             if action == "guide" {
-                .Some(.Ok { result_json: lfs_encode_guide(guide), events: [] })
+                .Some(.Ok { result_json: layerfs_encode_guide_json(exec.guide), events: [] })
             } else {
-                .Some(.Ok { result_json: std.json.encode<str>(guide.status), events: [] })
+                .Some(.Ok { result_json: std.json.encode<str>(exec.guide.status), events: [] })
             }
         },
         .Err((code, msg)) => .Some(.Err { message: msg, problem_code: .Some(code) }),
     }
+}
+
+// ============================================================================
+// Workspace Inventory LayerFS Slot, Mounted-Flag & Overlay Size Sync
+// ============================================================================
+
+priv fn dws_update_cached_overlay_bytes(
+    db: SqliteDb,
+    ws_key: str,
+    overlay_opt: Option<i64>,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    let cur_raw = match try host_sql_query_opt_text_1(db, "SELECT facts_json FROM _domain_workspace_facts WHERE ws_key = ?1 LIMIT 1;", ws_key) {
+        .Ok(.Some(r)) => r,
+        _ => return,
+    }
+    let .Some(f) = dws_parse_cached_facts(cur_raw) else { return }
+    let updated = DwsFacts {
+        state: f.state, branch: f.branch, staged: f.staged, unstaged: f.unstaged,
+        untracked: f.untracked, has_changes: f.has_changes, ahead: f.ahead,
+        at_risk_count: f.at_risk_count, at_risk_samples: f.at_risk_samples,
+        at_risk_complete: f.at_risk_complete, has_at_risk: f.has_at_risk,
+        size_bytes: f.size_bytes, layerfs_overlay_bytes: .Some(overlay_opt),
+    }
+    let _ = dws_cache_facts(db, ws_key, updated, now_ms)
+}
+
+priv fn dws_is_dir_or_broken(path: str) -> bool needs { PtyFfi } {
+    match pty_lstat_meta(path) {
+        .Ok(m) => m.kind == 2i64,
+        .Err(rc) => rc == PTY_FS_ERR_BROKEN_MOUNT,
+    }
+}
+
+priv fn dws_parse_layer_overlays_obj(obj_cur: std.json.Cursor) -> Map<str, Option<i64>> {
+    let out: Map<str, Option<i64>> = Map.new()
+    let obj = obj_cur
+    loop {
+        let entry = match try obj.next_field() { .Ok(.Some(e)) => e, _ => break }
+        let p = entry.key_str() ?? ""
+        if p.is_empty() { continue }
+        let v: Option<i64> = match try entry.value.as_i64() { .Ok(n) => .Some(n), .Err(_) => .None }
+        out.insert(p, v)
+    }
+    out
+}
+
+priv fn dws_parse_layer_mounted_obj(obj_cur: std.json.Cursor) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    let obj = obj_cur
+    loop {
+        let entry = match try obj.next_field() { .Ok(.Some(e)) => e, _ => break }
+        let p = entry.key_str() ?? ""
+        if !p.is_empty() && (try entry.value.as_bool()) == .Ok(true) {
+            out.insert(p, true)
+        }
+    }
+    out
+}
+
+/// Lightweight LayerFS mount slot & mounted flag refresh across local/remote online machines
+/// without running per-worktree git or `du` inspection (`cleanup.ts` `refreshLayerSlots`).
+pub fn domain_workspace_refresh_layer_slots(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id_opt: Option<str>,
+    now_ms: i64,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = now_ms
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) if !id.is_empty() => id, _ => "primary" }
+    let claimed = match try dws_list_claimed_worktrees(db) { .Ok(r) => r, .Err(_) => [] }
+    let machines: Vec<(str, bool)> = match try {
+        let out: Vec<(str, bool)> = []
+        let s = db.prepare("SELECT id, COALESCE(status, 'offline') FROM machine ORDER BY created_at ASC;")?
+        defer s.finalize_quiet()
+        while s.step()? is .Row { out.push((s.column_text(0)?, s.column_text(1)? == "online")) }
+        out
+    } { .Ok(v) => v, .Err(_) => [] }
+
+    let wt_root = std.path.join(rt.subs.data_dir, "worktrees")
+    for mi in 0..machines.len() {
+        let (mid, online) = machines[mi]
+        if !online { continue }
+        if machine_id_opt is .Some(req_mid) && !req_mid.is_empty() && req_mid != mid {
+            if !(req_mid == "primary" && mid == primary_id) { continue }
+        }
+        let m_claimed_paths: Vec<str> = []
+        let m_claimed_keys: Vec<(str, str)> = []
+        for ci in 0..claimed.len() {
+            let c = claimed[ci]
+            if c.machine_id == mid {
+                m_claimed_paths.push(c.path.clone())
+                m_claimed_keys.push((dws_task_key(c.task_id, c.directory_id), c.path.clone()))
+            }
+        }
+        if mid == primary_id {
+            match layerfs_layer_mount_snapshot(wt_root, false) {
+                .Some(snap) => {
+                    let _ = domain_layerfs_upsert_slot_cache(db, mid, snap.slots.mounted_count, snap.slots.max_workspaces, snap.slots.daemon_running)
+                    let matched = layerfs_match_layer_slots(wt_root, m_claimed_paths, [], snap)
+                    for ki in 0..m_claimed_keys.len() {
+                        let (k, p) = m_claimed_keys[ki]
+                        domain_layerfs_set_mounted_flag(db, k, matched.layer_mounted.lookup(p) == .Some(true))
+                    }
+                },
+                .None => {
+                    domain_layerfs_delete_slot_cache(db, mid)
+                    for ki in 0..m_claimed_keys.len() {
+                        domain_layerfs_set_mounted_flag(db, m_claimed_keys[ki].0, false)
+                    }
+                },
+            }
+        } else {
+            let cw = std.json.Writer.with_capacity(128)
+            cw.begin_object()
+            cw.key("claimed")
+            cw.begin_array()
+            for pi in 0..m_claimed_paths.len() { cw.str(m_claimed_paths[pi]) }
+            cw.end_array()
+            cw.end_object()
+            if ssh_remote_machine_rpc(db, rt, mid, "worktree.leftovers", cw.finish(), 15_000u64, .Some("worktree.leftovers")) is .Ok((raw, _)) {
+                let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let cur = std.json.Cursor.new(rb.view_of())
+                if host_json_parse_object(mut cur) is .Ok(rdoc) {
+                    if acp_json_opt_field(rdoc, "layerSlots") is .Some(sf) && acp_json_kind_or_null(sf) == .Object {
+                        if layerfs_parse_slots_json(sf) is .Some(sl) {
+                            let _ = domain_layerfs_upsert_slot_cache(db, mid, sl.mounted_count, sl.max_workspaces, sl.daemon_running)
+                        }
+                    } else {
+                        domain_layerfs_delete_slot_cache(db, mid)
+                    }
+                    let mounted_map: Map<str, bool> = match acp_json_opt_field(rdoc, "layerMounted") {
+                        .Some(mf) if acp_json_kind_or_null(mf) == .Object => dws_parse_layer_mounted_obj(mf),
+                        _ => Map.new(),
+                    }
+                    for ki in 0..m_claimed_keys.len() {
+                        let (k, p) = m_claimed_keys[ki]
+                        domain_layerfs_set_mounted_flag(db, k, mounted_map.lookup(p) == .Some(true))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn dws_sync_local_layer_inventory(
+    db: SqliteDb,
+    primary_id: str,
+    wt_root: str,
+    claimed: Vec<DwsClaimedRow>,
+    local_leftover_pairs: Vec<(str, str)>,
+    local_leftover_paths: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let local_claimed_paths: Vec<str> = []
+    let local_all_pairs: Vec<(str, str)> = []
+    let local_all_paths: Vec<str> = []
+    for ci in 0..claimed.len() {
+        let c = claimed[ci]
+        if c.machine_id == primary_id {
+            let k = dws_task_key(c.task_id, c.directory_id)
+            local_claimed_paths.push(c.path.clone())
+            local_all_pairs.push((k, c.path.clone()))
+            local_all_paths.push(c.path.clone())
+        }
+    }
+    for li in 0..local_leftover_pairs.len() {
+        local_all_pairs.push((local_leftover_pairs[li].0.clone(), local_leftover_pairs[li].1.clone()))
+        local_all_paths.push(local_leftover_pairs[li].1.clone())
+    }
+    if layerfs_layer_overlay_sizes(wt_root, local_all_paths) is .Ok(ov_map) {
+        for pi in 0..local_all_pairs.len() {
+            let (k, p) = local_all_pairs[pi]
+            if ov_map.contains(p) {
+                let ov_opt: Option<i64> = match ov_map.lookup(p) { .Some(v) => v, .None => .None }
+                dws_update_cached_overlay_bytes(db, k, ov_opt, now_ms)
+            }
+        }
+    }
+    match layerfs_layer_mount_snapshot(wt_root, false) {
+        .Some(snap) => {
+            let _ = domain_layerfs_upsert_slot_cache(db, primary_id, snap.slots.mounted_count, snap.slots.max_workspaces, snap.slots.daemon_running)
+            let matched = layerfs_match_layer_slots(wt_root, local_claimed_paths, local_leftover_paths, snap)
+            for pi in 0..local_all_pairs.len() {
+                let (k, p) = local_all_pairs[pi]
+                domain_layerfs_set_mounted_flag(db, k, matched.layer_mounted.lookup(p) == .Some(true))
+            }
+        },
+        .None => {
+            domain_layerfs_delete_slot_cache(db, primary_id)
+            for pi in 0..local_all_pairs.len() {
+                domain_layerfs_set_mounted_flag(db, local_all_pairs[pi].0, false)
+            }
+        },
+    }
+}
+
+priv fn dws_sync_remote_layer_inventory(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    primary_id: str,
+    claimed: Vec<DwsClaimedRow>,
+    claimed_paths: Map<str, bool>,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let added: u64 = 0
+    let remote_mids: Vec<str> = match try {
+        let out: Vec<str> = []
+        let s = db.prepare("SELECT id FROM machine WHERE status = 'online' AND id <> ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, primary_id)?
+        while s.step()? is .Row { out.push(s.column_text(0)?) }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    for rmi in 0..remote_mids.len() {
+        let rmid = remote_mids[rmi]
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.key("claimed")
+        cw.begin_array()
+        for ci in 0..claimed.len() {
+            if claimed[ci].machine_id == rmid { cw.str(claimed[ci].path) }
+        }
+        cw.end_array()
+        cw.end_object()
+        if ssh_remote_machine_rpc(db, rt, rmid, "worktree.leftovers", cw.finish(), 20_000u64, .Some("worktree.leftovers")) is .Ok((inv_raw, _)) {
+            let rb = host_str_bytes(if inv_raw.is_empty() { "{}" } else { inv_raw })
+            let cur = std.json.Cursor.new(rb.view_of())
+            if host_json_parse_object(mut cur) is .Ok(rdoc) {
+                if acp_json_opt_field(rdoc, "layerSlots") is .Some(sf) && acp_json_kind_or_null(sf) == .Object {
+                    if layerfs_parse_slots_json(sf) is .Some(sl) {
+                        let _ = domain_layerfs_upsert_slot_cache(db, rmid, sl.mounted_count, sl.max_workspaces, sl.daemon_running)
+                    }
+                } else {
+                    domain_layerfs_delete_slot_cache(db, rmid)
+                }
+                let r_overlays: Map<str, Option<i64>> = match acp_json_opt_field(rdoc, "layerOverlays") {
+                    .Some(of) if acp_json_kind_or_null(of) == .Object => dws_parse_layer_overlays_obj(of),
+                    _ => Map.new(),
+                }
+                let r_mounted: Map<str, bool> = match acp_json_opt_field(rdoc, "layerMounted") {
+                    .Some(mf) if acp_json_kind_or_null(mf) == .Object => dws_parse_layer_mounted_obj(mf),
+                    _ => Map.new(),
+                }
+                for ci in 0..claimed.len() {
+                    let c = claimed[ci]
+                    if c.machine_id != rmid { continue }
+                    let ckey = dws_task_key(c.task_id, c.directory_id)
+                    domain_layerfs_set_mounted_flag(db, ckey, r_mounted.lookup(c.path) == .Some(true))
+                    if r_overlays.contains(c.path) {
+                        let ov_opt: Option<i64> = match r_overlays.lookup(c.path) { .Some(v) => v, .None => .None }
+                        dws_update_cached_overlay_bytes(db, ckey, ov_opt, now_ms)
+                    }
+                }
+                if acp_json_opt_field(rdoc, "leftovers") is .Some(larr) && acp_json_kind_or_null(larr) == .Array {
+                    let liter = larr
+                    loop {
+                        let .Some(el) = acp_json_next_elem(mut liter) else { break }
+                        let lpath = acp_json_opt_str(el, "path") ?? ""
+                        let ldir = acp_json_opt_str(el, "projectId") ?? acp_json_opt_str(el, "directoryId") ?? ""
+                        if lpath.is_empty() || claimed_paths.contains(lpath) { continue }
+                        let lkey = dws_leftover_key(rmid, lpath)
+                        let lfacts = dws_inspect_worktree_any(db, rt, rmid, primary_id, lpath, .None, .None)
+                        let lfacts_ov = if r_overlays.contains(lpath) {
+                            let ov_opt: Option<i64> = match r_overlays.lookup(lpath) { .Some(v) => v, .None => .None }
+                            DwsFacts {
+                                state: lfacts.state, branch: lfacts.branch, staged: lfacts.staged, unstaged: lfacts.unstaged,
+                                untracked: lfacts.untracked, has_changes: lfacts.has_changes, ahead: lfacts.ahead,
+                                at_risk_count: lfacts.at_risk_count, at_risk_samples: lfacts.at_risk_samples,
+                                at_risk_complete: lfacts.at_risk_complete, has_at_risk: lfacts.has_at_risk,
+                                size_bytes: lfacts.size_bytes, layerfs_overlay_bytes: .Some(ov_opt),
+                            }
+                        } else { lfacts }
+                        let _ = dws_cache_facts(db, lkey, lfacts_ov, now_ms)
+                        domain_layerfs_set_mounted_flag(db, lkey, r_mounted.lookup(lpath) == .Some(true))
+                        match try {
+                            let ins = db.prepare("INSERT OR REPLACE INTO _domain_workspace_leftovers (ws_key, machine_id, project_dir_id, path) VALUES (?1, ?2, ?3, ?4);")?
+                            defer ins.finalize_quiet()
+                            ins.bind_text(1, lkey)?
+                            ins.bind_text(2, rmid)?
+                            ins.bind_text(3, ldir)?
+                            ins.bind_text(4, lpath)?
+                            let _ = ins.step()?
+                            ()
+                        } { .Ok(_) | .Err(_) => () }
+                        added += 1
+                    }
+                }
+            }
+        }
+    }
+    added
 }

@@ -525,7 +525,7 @@ priv fn api_process_driver_events(
 pub fn host_api_poll_live_sessions(
     db: SqliteDb,
     mut rt: HostRuntimeState,
-) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let out = std.mem.replace(mut rt.recovered_events, [])
     let now_ms = host_now_ms()
     let _ = host_broker_drain_tick(mut rt.local_broker, now_ms)
@@ -699,7 +699,7 @@ priv fn api_start_acp_turn(
     schedule_run_id: Option<str>,
     move extras: HostTurnLaunchExtras,
     now_ms: i64,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let ws_guard = std.mem.replace(mut extras.schedule_workspace, .None)
     defer { if ws_guard is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) } }
     let sid = session_row.id.clone()
@@ -1088,7 +1088,7 @@ priv fn api_dispatch_acp_turn(
     schedule_run_id: Option<str>,
     move extras: HostTurnLaunchExtras,
     now_ms: i64,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     let ws_guard = std.mem.replace(mut extras.schedule_workspace, .None)
     defer { if ws_guard is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) } }
     let target = execution_resolve_target(db, config_ref.machine_id, .None, rt.writer_epoch)?
@@ -1283,7 +1283,7 @@ priv fn api_schedule_can_start(db: SqliteDb, id: str, run_id: Option<str>) -> bo
 // Both kinds of schedule have already claimed a run before opening an ACP process (`M-075`).
 priv fn api_run_schedule(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, run_id: str, at: i64,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     let .Some(row) = host_db_get_schedule(db, id)? else {
         fail ServerError.InvalidArg { detail: "schedule no longer exists" }
     }
@@ -1429,13 +1429,13 @@ pub fn host_api_tick_schedules(
 
 priv fn api_run_reply(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, at: i64,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     api_run_reply_with_mem(db, mut rt, id, .None, at)?
 }
 
 priv fn api_run_reply_with_mem(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, mem_note: Option<str>, at: i64,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     if rt.cancelled_turns.contains(id) {
         let _ = rt.cancelled_turns.remove(id)
         let _ = host_db_dispatch_cancel_pending_by_turn_id(db, id, at)?
@@ -1567,13 +1567,13 @@ priv fn api_run_reply_with_mem(
 
 priv fn api_run_task(
     db: SqliteDb, mut rt: HostRuntimeState, run: str, tid: str, at: i64,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     api_run_task_with_mem(db, mut rt, run, tid, .None, at)?
 }
 
 priv fn api_run_task_with_mem(
     db: SqliteDb, mut rt: HostRuntimeState, run: str, tid: str, mem_note: Option<str>, at: i64,
-) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     if host_task_guard_can_dispatch(db, rt, tid).is_some() { return .Ok { result_json: "{}", events: [] } }
     let dir_gate = host_task_gate(db, tid)?
     if dir_gate.code == TASK_GATE_WAITING { return .Ok { result_json: "{}", events: [] } }
@@ -1625,16 +1625,15 @@ priv fn api_run_task_with_mem(
     let swarm = q.column_text(7)? == "swarm"
     let run_role = q.column_text_opt(17)? ?? "executor"
     let is_review = run_role == "reviewer" || run_role == "bug_review"
-    let cwd = if is_remote && q.column_text(6)? == "worktree" {
-        task_checkout_remote(db, rt, tid)?
+    let (cwd, is_layerfs_opt): (str, Option<bool>) = if q.column_text(6)? == "worktree" {
+        let chk = task_checkout_run_with_reclaim(db, mut rt, tid, owner_machine, is_remote, at)?
+        (chk.cwd, .Some(chk.layerfs))
     } else if is_remote {
-        match q.column_text_opt(8)? {
+        (match q.column_text_opt(8)? {
             .Some(p) if !p.is_empty() => p,
             _ => match host_db_get_machine(db, owner_machine)? { .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." }, .None => "." },
-        }
-    } else if q.column_text(6)? == "worktree" {
-        task_checkout(db, tid, rt.worktrees_dir)?
-    } else { q.column_text_opt(8)? ?? rt.default_cwd.clone() }
+        }, .None)
+    } else { (q.column_text_opt(8)? ?? rt.default_cwd.clone(), .None) }
     let extra_words: Option<str> = .None
     if swarm {
         let input = db.prepare(
@@ -1691,6 +1690,7 @@ priv fn api_run_task_with_mem(
         HostTaskBriefingOpts {
             is_review, carries_on,
             target: HostAttachmentTarget { on_this_machine: !is_remote, machine_id: .Some(owner_machine.clone()), takes_images: !is_remote },
+            is_layerfs: is_layerfs_opt,
         },
         extra_words, mem_note, at,
     )?
@@ -1749,7 +1749,7 @@ priv fn api_start_error(move result: Result<HostApiCallResult, ServerError>) -> 
 
 pub fn host_api_dispatch_ready(
     db: SqliteDb, mut rt: HostRuntimeState, at: i64, scan_tasks: bool,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, TlsFfi } fails { ServerError } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Random, SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, TlsFfi } fails { ServerError } {
     if !rt.cancelled_turns.is_empty() {
         let cancelled = std.mem.replace(mut rt.cancelled_turns, Set.new())
         let ckeys: Vec<str> = []

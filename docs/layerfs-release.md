@@ -4,9 +4,9 @@
 
 ## 目前能分发什么
 
-[上游 v2.0.1](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.1) 为 Linux 和 macOS 的 x64、arm64 提供预编译包。上游将主机程序与 Linux bundle 分开发行，下载地址还需要重定向，不能直接填入 Yuki 的单包清单。[主机内置清单](../apps/host/src/layerfs-packages.json)当前为空。原生 Windows 没有受支持的主机挂载方式。WSL2 内运行的执行机按 Linux 实测。
+[上游 v2.0.1](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.1) 为 Linux 和 macOS 的 x64、arm64 提供预编译包。上游将主机程序与 Linux bundle 分开发行，下载地址还需要重定向，不能直接填入 Yuki 的单包清单。[主机内置清单](../native/server/layerfs_cli.blood)当前为空。原生 Windows 没有受支持的主机挂载方式。WSL2 内运行的执行机按 Linux 实测。
 
-[Yuki 主机](../apps/host/src/layerfs-ops.ts)先向执行机查询可用程序和限制。已有程序无需清单。需要包时，主机读取数据目录下的 `tools/layerfs/packages.json`，或管理员设置的 `YUKI_LAYERFS_PACKAGES` 目录。明确指定的目录或已有清单（包括空对象）独占来源，缺条目不补网包，解析失败不改用其他来源。仅在默认清单不存在时使用内置清单。目录须只允许可信发布者写入，不能在项目或任务目录内。
+[Yuki 主机](../native/server/domain_layerfs.blood)先向执行机查询可用程序和限制。已有程序无需清单。需要包时，主机读取数据目录下的 `tools/layerfs/packages.json`，或管理员设置的 `YUKI_LAYERFS_PACKAGES` 目录。明确指定的目录或已有清单（包括空对象）独占来源，缺条目不补网包，解析失败不改用其他来源。仅在默认清单不存在时使用内置清单。目录须只允许可信发布者写入，不能在项目或任务目录内。
 
 每个目标只取一项，优先用同目录的 `<sha256>.tar.gz`。离线部署直接放入清单与包，SSH 通过连接传包。否则执行机从指定 HTTPS 地址下载，拒绝重定向、凭据、查询串和片段。两种方式均在执行机校验 SHA-256 后解包，上限 2 GiB。Linux 需可读写的 /dev/fuse 和可执行、root 所有且带 setuid 的 fusermount3。不要放宽设备权限。执行机的 `YUKI_LAYERFS_BIN` 绝对路径仍为管理员实验覆盖，跳过系统预检，空值禁止使用（包括已有任务）。日常停用请用界面。
 
@@ -37,10 +37,11 @@ node scripts/layerfs-release.mjs build "$LAYERFS" "$OUT" "$BASE" "$BUILD_ID" "$S
 ```sh
 node scripts/layerfs-release.mjs catalog "$OUT" > candidate.json
 node --test scripts/layerfs-package.test.mjs
-pnpm exec vitest run packages/reposcan/test/layerfs-install.test.ts apps/host/test/layerfs-release.test.ts apps/host/test/layerfs.test.ts apps/remote/test/daemon.test.ts
+pnpm exec vitest run packages/reposcan/test/layerfs-install.test.ts
+(cd native/server && blood test --offline layerfs_cli.blood layerfs_v2_tests.blood w3c2_workspace_tests.blood w3b1a_remote_ws_tests.blood)
 pnpm --filter @yuki/client test test/layerfs.test.tsx
 ```
 
 自动化验收使用合成包、替身 CLI 和临时数据目录。它不能证明系统允许真实挂载。
 
-在系统预检可通过且未预装 LayerFS 的隔离机器上，运行 `YUKI_TEST_LAYERFS_SSH=1 pnpm exec vitest run apps/host/test/layerfs.test.ts`。它用模拟 SSH 通道启动真实远端程序，从空的临时远端目录开始，走完离线传包、校验、模拟挂载和远端设置回读。
+本机与远端守护进程的离线端到端回归（含离线传包、SHA-256 校验、完整 bundle 检验、模拟挂载与远端设置回读）由 [layerfs_v2_tests.blood](../native/server/layerfs_v2_tests.blood) 与 [w3b1a_remote_ws_tests.blood](../native/server/w3b1a_remote_ws_tests.blood) 覆盖；真实内核挂载仍需在隔离 Linux 主机按[真挂载验收](subsystems/tasks.md#现有验证命令)单独执行。

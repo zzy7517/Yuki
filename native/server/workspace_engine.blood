@@ -138,7 +138,7 @@ pub fn ws_safe_take_away_worktree_live(
     req: WsTakeRequest,
     read_live: () -> WsLivePreDeleteSnapshot fails E,
     timeout_ms: u64,
-) -> WsTakeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError, E } {
+) -> WsTakeOutcome needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError, E } {
     if !ws_try_acquire_cleanup_lock(mut guard, req.task_id) {
         return .SkippedBusy
     }
@@ -236,6 +236,23 @@ pub fn ws_safe_take_away_worktree_live(
             }
         }
         break allow_force
+    }
+
+    // LayerFS-backed worktrees MUST go through `layerfs_take_layer` (unmount without --force,
+    // git branch/landing verification, snapshot on discard, record unlink, and project pruning).
+    match layerfs_take_layer(LayerTakeInput {
+        path: wt_path.clone(),
+        project_path: match checkout { .Some(p) => .Some(p.clone()), .None => .None },
+        branch: match req.branch { .Some(b) => .Some(b.clone()), .None => .None },
+        base: .None,
+        discard_changes: force,
+        delete_branch: req.delete_branch,
+        now_ms: host_now_ms(),
+    }) {
+        .NotLayer => (),
+        .Removed { branch } => return .Removed { branch_deleted: branch == "deleted" },
+        .Kept { why } => return if why == "uncommitted" { .KeptUncommitted } else { .KeptUnreadable },
+        .Error { message } => fail ServerError.Process { detail: "layerfs take failed: $message" },
     }
 
     // Execute real `git worktree remove -- <path>`.
@@ -1003,7 +1020,7 @@ priv fn ws_git_ok(cwd: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process
 /// Runs the full T05 workspace engine live probe inside `work_dir` (never touching `~/.yuki`).
 pub fn ws_run_workspace_probe(
     work_dir: str,
-) -> WsProbeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> WsProbeReport needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
     // Proof 1: Cross-namespace symref rejection + 5,000-branch O(N) auto-base timing.
     let sym_raw = "refs/remotes/origin/main\t1111111\trefs/heads/main\nrefs/remotes/origin/trunk\t2222222\t\n"
     let sym_parsed = ws_parse_remote_refs(sym_raw)
@@ -1283,7 +1300,7 @@ pub fn ws_run_workspace_probe(
 /// CLI handler for `yuki-server workspace-probe [--dir <temp-dir>]`.
 pub fn ws_run_cli(
     args: Vec<str>,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let dir_override: Option<str> = .None
     let idx: u64 = 1
     while idx < args.len() {

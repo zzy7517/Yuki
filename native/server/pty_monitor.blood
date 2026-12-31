@@ -39,6 +39,76 @@ pub shareable extern service PtyFfi {
     fn getppid() -> i32 = "yuki_pty_getppid"
     fn set_nonblocking(fd: i32, nonblocking: i32) -> i32 = "yuki_pty_set_nonblocking"
     fn unix_connect_nb(path: [u8], timeout_ms: i32, mut out_fd: i32) -> i32 = "yuki_pty_unix_connect_nb"
+    fn lstat_meta(path: [u8], @ptr mut out_fields: [i64]) -> i32 = "yuki_pty_lstat_meta"
+    fn stat_meta(path: [u8], @ptr mut out_fields: [i64]) -> i32 = "yuki_pty_stat_meta"
+    fn probe_dir_entries(path: [u8]) -> i32 = "yuki_pty_probe_dir_entries"
+    fn statfs_type(path: [u8], mut out_ftype: u64) -> i32 = "yuki_pty_statfs_type"
+    fn access(path: [u8], mask: i32) -> i32 = "yuki_pty_access"
+    fn getuid() -> i32 = "yuki_pty_getuid"
+    fn host_arch() -> i32 = "yuki_pty_host_arch"
+}
+
+pub const PTY_FS_ERR_BROKEN_MOUNT: i32 = -1001i32
+pub const PTY_FS_ERR_NOENT: i32 = -2i32
+pub const PTY_FS_ERR_NOTDIR: i32 = -20i32
+pub const PTY_FS_ERR_NOSYS: i32 = -38i32
+pub const PTY_ACCESS_R_OK: i32 = 1i32
+pub const PTY_ACCESS_W_OK: i32 = 2i32
+pub const PTY_ACCESS_X_OK: i32 = 4i32
+
+/// Low-level POSIX `lstat`/`stat` metadata (`kind`: 1=file, 2=dir, 3=symlink, 4=other).
+@derive(Copy, Eq)
+pub struct PtyStatMeta {
+    pub kind: i64
+    pub mode: i64
+    pub uid: i64
+    pub nlink: i64
+    pub size_bytes: i64
+    pub blocks_512: i64
+    pub dev: i64
+    pub ino: i64
+}
+
+priv fn pty_decode_stat_meta(out: Vec<i64>) -> PtyStatMeta {
+    PtyStatMeta { kind: out[0], mode: out[1], uid: out[2], nlink: out[3], size_bytes: out[4], blocks_512: out[5], dev: out[6], ino: out[7] }
+}
+
+pub fn pty_lstat_meta(path: str) -> Result<PtyStatMeta, i32> needs { PtyFfi } {
+    if path.is_empty() { return .Err(-22i32) }
+    let out: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let rc = PtyFfi.lstat_meta(path, mut out.slice_mut(0, 8))
+    if rc != 0 { return .Err(rc) }
+    .Ok(pty_decode_stat_meta(out))
+}
+
+pub fn pty_stat_meta(path: str) -> Result<PtyStatMeta, i32> needs { PtyFfi } {
+    if path.is_empty() { return .Err(-22i32) }
+    let out: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let rc = PtyFfi.stat_meta(path, mut out.slice_mut(0, 8))
+    if rc != 0 { return .Err(rc) }
+    .Ok(pty_decode_stat_meta(out))
+}
+
+pub fn pty_probe_dir_entries(path: str) -> i32 needs { PtyFfi } {
+    if path.is_empty() { -22i32 } else { PtyFfi.probe_dir_entries(path) }
+}
+
+pub fn pty_statfs_type(path: str) -> Result<u64, i32> needs { PtyFfi } {
+    if path.is_empty() { return .Err(-22i32) }
+    let ft: u64 = 0u64
+    let rc = PtyFfi.statfs_type(path, mut ft)
+    if rc != 0 { .Err(rc) } else { .Ok(ft) }
+}
+
+pub fn pty_access(path: str, mask: i32) -> i32 needs { PtyFfi } {
+    if path.is_empty() { -22i32 } else { PtyFfi.access(path, mask) }
+}
+
+pub fn pty_getuid() -> i32 needs { PtyFfi } { PtyFfi.getuid() }
+
+pub fn pty_host_arch() -> str needs { PtyFfi } {
+    let c = PtyFfi.host_arch()
+    if c == 1i32 { "x64" } else if c == 2i32 { "arm64" } else { "unknown" }
 }
 
 // ---------------------------------------------------------------- Linux `/proc` sysmon

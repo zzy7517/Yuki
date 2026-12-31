@@ -1024,7 +1024,7 @@ priv fn api_open_live_session(
         extra_env_strs.push("$ek=$ev")
         env_map.insert(ek.clone(), ev.clone())
     }
-    if remote_rt_layerfs_session_env(row.cwd, env_map) is .Some((lk, lv)) {
+    if layerfs_session_env(row.cwd, env_map) is .Some((lk, lv)) {
         extra_env_strs.push("$lk=$lv")
     }
     let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: leader, is_bug_review }, row.runtime)

@@ -89,7 +89,7 @@ Worker 的宿主工具（[`tools.ts`](../../native/server/domain_tasks_mcp.blood
 
 ### 任务分支
 
-独立 Blood 主机在[创建任务](../../native/server/domain_tasks.blood)时登记项目目录和执行会话。对于工作树模式的本机任务，[重跑](../../native/server/host_api.blood)和[打开终端](../../native/server/domain_terminal.blood)共用[工作树分配逻辑](../../native/server/task_checkout.blood)。首次使用核对仓库根目录和起点，重开核对已登记的目录、仓库和分支。本机多仓库逐个分配，部分失败时保留已核实的工作树供重试。远端目录只在其所属机器上使用。清理读取不到实时占用时停止。独立 Host 尚无原生 LayerFS 卸载执行器，清理会保留挂载快照。见[复盘 211](../../postmortem/211-blood-task-create-workspace.md) 和[复盘 212](../../postmortem/212-host-turn-dispatch.md)。
+独立 Blood 主机在[创建任务](../../native/server/domain_tasks.blood)时登记项目目录和执行会话。对于工作树模式的本机任务，[重跑](../../native/server/host_api.blood)和[打开终端](../../native/server/domain_terminal.blood)共用[工作树分配逻辑](../../native/server/task_checkout.blood)。首次使用核对仓库根目录和起点，重开核对已登记的目录、仓库和分支。本机多仓库逐个分配，部分失败时保留已核实的工作树供重试。远端目录只在其所属机器上使用。清理读取不到实时占用时停止。独立 Blood Host 已接入原生 LayerFS v2 引擎（[layerfs_workspace.blood](../../native/server/layerfs_workspace.blood)、[layerfs_slots.blood](../../native/server/layerfs_slots.blood) 与 [domain_layerfs_reclaim.blood](../../native/server/domain_layerfs_reclaim.blood)），支持本机与远端守护进程的创建、重开、检查点保存、遇满自动腾槽与安全卸载，正常清理保留挂载快照供重开，仅在合入核验通过后删除分支。见[复盘 211](../../postmortem/211-blood-task-create-workspace.md)、[复盘 212](../../postmortem/212-host-turn-dispatch.md) 和[复盘 250](../../postmortem/250-blood-layerfs-v2-parity-gaps.md)。
 
 任务编号用于看板、依赖和工作树目录。Git 分支描述工作内容，例如 `yuki/fix-pr-status`。`local` 模式直接使用项目目录。
 
@@ -199,13 +199,13 @@ Worker 的宿主工具（[`tools.ts`](../../native/server/domain_tasks_mcp.blood
 
 ## LayerFS 安装会话与历史安装任务
 
-主机通过 `layerfs.installChat`（[layerfs-chat.ts](../../native/server/domain_layerfs.blood)）为在线本机或 SSH 机器打开一条独立的临时安装会话，不依赖业务项目也不创建任务。会话固定提示智能体使用 `worktrees/.layerfs/build` 和 `worktrees/.layerfs/tools/local`（[cli.ts](../../packages/reposcan/src/layerfs/cli.ts) 自动探测该托管目录，无需修改 `PATH`），并在智能体每轮回复结束后自动检测、试挂载并启用 LayerFS，安装会话和首条消息一起保存。同机检查依次执行，检查完成后仅向仍绑定该机器且未归档的原会话写入结果。见[复盘 084](../../postmortem/084-layerfs-install-chat.md)。验证运行 `pnpm exec vitest run apps/host/test/layerfs-chat.test.ts`。
+主机通过 `layerfs.installChat`（[domain_layerfs.blood](../../native/server/domain_layerfs.blood)）为在线本机或 SSH 机器打开一条独立的临时安装会话，不依赖业务项目也不创建任务。会话固定提示智能体使用 `worktrees/.layerfs/build` 和 `worktrees/.layerfs/tools/local`（[layerfs_cli.blood](../../native/server/layerfs_cli.blood) 与 [cli.ts](../../packages/reposcan/src/layerfs/cli.ts) 自动探测该托管目录，无需修改 `PATH`），推送待执行回复唤醒智能体，并在智能体每轮回复结束后经 `domain_layerfs_on_reply` 自动检测、试挂载并启用 LayerFS，安装会话和首条消息一起保存。同机检查依次执行，检查完成后仅向仍绑定该机器且未归档的原会话写入结果。见[复盘 084](../../postmortem/084-layerfs-install-chat.md)。验证见 [layerfs_v2_tests.blood](../../native/server/layerfs_v2_tests.blood)。
 
-主机不再注册创建安装任务的操作。带有 `layerfs_machine_id` 的历史任务仍在绑定的本机执行，使用原[专用目录](../../native/server/domain_layerfs.blood) `layerfs-tasks/<任务 ID>`，可继续处理问题并回看历史。隔离验证运行 `pnpm exec vitest run apps/host/test/layerfs-task.test.ts`。
+主机不再注册创建安装任务的操作。带有 `layerfs_machine_id` 的历史任务仍在绑定的本机执行，使用原[专用目录](../../native/server/domain_layerfs.blood) `layerfs-tasks/<任务 ID>`，可继续处理问题并回看历史。
 
 ## LayerFS 工作空间
 
-客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。除[安装任务](#layerfs-安装会话与兼容安装任务)外，`local` 仍在项目目录工作。已有 Git worktree 原地复用。
+客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。除[安装任务](#layerfs-安装会话与历史安装任务)外，`local` 仍在项目目录工作。已有 Git worktree 原地复用。独立 Blood Host 与远端守护进程（[remote_daemon_worktree.blood](../../native/server/remote_daemon_worktree.blood)）共用共享原生引擎 [layerfs_cli.blood](../../native/server/layerfs_cli.blood)、[layerfs_slots.blood](../../native/server/layerfs_slots.blood)、[layerfs_seed.blood](../../native/server/layerfs_seed.blood) 与 [layerfs_workspace.blood](../../native/server/layerfs_workspace.blood)，与 `@yuki/reposcan` 参考实现保持 v2.0.1 契约一致。
 
 - [系统检查](../../packages/reposcan/src/layerfs/checks.ts)由任务分配和安装引导共用。引导通过 [layerGuide](../../packages/reposcan/src/layerfs/install.ts) 额外识别执行机的发行版、FUSE 设备和工具。第一次查看时按最近的已有父目录检查磁盘，不创建任务目录、下载安装包或试挂载。
 - 选择引擎见 [layerfs/cli.ts](../../packages/reposcan/src/layerfs/cli.ts)。新任务在普通用户的 Linux 执行机上检查本地任务盘（ext4、XFS、Btrfs），并查找 [LayerFS CLI](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/docs/install/README.md)、配套 daemon 和 Linux bundle、setuid fusermount3 及可读写的 /dev/fuse。自动探测只检查文件和执行条件，不校验版本。缺少条件时沿用 Git。macOS 默认沿用 Git。执行机可用环境变量 `YUKI_LAYERFS_BIN` 指向实验 CLI 的绝对路径，空值禁用 CLI，连已有 LayerFS 任务也无法打开。已有 LayerFS 记录必须用原引擎恢复，无法打开时保留现场，禁止改用空检出。
@@ -244,7 +244,7 @@ Worker 的宿主工具（[`tools.ts`](../../native/server/domain_tasks_mcp.blood
 
 - `pnpm test` 里的 `apps/host/test/task-runs.test.ts`、`cross-host-workers.test.ts`、`tasks.test.ts`、`worktree.test.ts`、`worktree-sync.test.ts`、`ssh-agents-worktrees.test.ts`、`cleanup.test.ts`、`cleanup-run.test.ts`、`workspaces.test.ts`。
 - 规则本身：`packages/reposcan/test/worktree.test.ts`、`packages/reposcan/test/cleanup.test.ts`。
-- LayerFS 离线验证用临时目录、真实 Git 和模拟 v2 CLI。运行 `pnpm exec vitest run packages/reposcan/test/layerfs.test.ts apps/host/test/blood-w13-05-tasks-schedules.test.ts apps/host/test/blood-w13-09-workspace.test.ts`。这组测试没有调用内核挂载。
+- LayerFS 离线验证用临时目录、真实 Git 和模拟 v2.0.1 CLI。TS 参考层运行 `pnpm exec vitest run packages/reposcan/test/layerfs.test.ts apps/host/test/blood-w13-05-tasks-schedules.test.ts apps/host/test/blood-w13-09-workspace.test.ts`；独立 Blood Host 与远端守护进程原生验证在 `native/server/` 下运行 `blood test --offline layerfs_cli.blood layerfs_v2_tests.blood task_checkout.blood workspace_engine_tests.blood workspace_w13_tests.blood w3c2_workspace_tests.blood w3b1a_remote_ws_tests.blood`。这组测试没有调用内核挂载。
 - 真挂载验收需在已准备好的 Linux 上单独运行 `YUKI_TEST_LAYERFS_NATIVE=1 pnpm exec vitest run packages/reposcan/test/layerfs.test.ts -t "native LayerFS"`。它在临时目录创建合成仓库，并行挂载两个任务，分别暂存、提交、卸载和重开。指定的临时盘也要满足 Store 要求。结束后会打印并保留测试目录，确认挂载解除且 daemon 退出后再清理。断连挂载若仍报 I/O 错误则停止，保留记录供人工检查。
 - 状态机：`pnpm tla`。
 

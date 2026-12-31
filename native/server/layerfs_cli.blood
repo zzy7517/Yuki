@@ -1,0 +1,1486 @@
+namespace yuki_server
+
+// ============================================================================
+// LayerFS v2.0.1 Shared Foundation (`native/server/layerfs_cli.blood`)
+//
+// Single-source-of-truth LayerFS checks, binary discovery, CLI execution,
+// workspace records, project registry, package catalog, and SQLite block
+// storage accounting shared by local Host and Remote Daemon.
+// Mirrors `packages/reposcan/src/layerfs/{checks,cli,records,storage,install}.ts`.
+// ============================================================================
+
+pub const LFS_RELEASE_VERSION: str = "2.0.1"
+pub const LFS_VERSION: str = "v2.0.1"
+pub const LFS_MIN_WORKSPACES: i64 = 1i64
+pub const LFS_MAX_WORKSPACES: i64 = 256i64
+pub const LFS_DEFAULT_WORKSPACES: i64 = 16i64
+pub const LFS_GIT_BLOB_TIMEOUT_MS: u64 = 15_000u64
+pub const LFS_CLI_TIMEOUT_MS: u64 = 120_000u64
+pub const LFS_CLI_MAX_STDOUT: u64 = 1_048_576u64
+pub const LFS_DEPS_CACHE_VERSION: i64 = 3i64
+
+// Linux statfs filesystem types for ext (0xEF53), XFS (0x58465342), and Btrfs (0x9123683E).
+priv const LFS_STATFS_EXT: u64 = 61_267u64
+priv const LFS_STATFS_XFS: u64 = 1_481_003_842u64
+priv const LFS_STATFS_BTRFS: u64 = 2_435_016_766u64
+
+// ============================================================================
+// Core Types
+// ============================================================================
+
+pub struct LayerSystem {
+    pub system: str
+    pub manager: Option<str>
+}
+
+pub struct LayerChecks {
+    pub system: str
+    pub manager: Option<str>
+    pub block: Option<str>
+    pub device: Option<bool>
+    pub helper: Option<str>
+}
+
+pub struct LayerSettings {
+    pub enabled: bool
+    pub package_id: Option<str>
+}
+
+pub struct LayerCliError {
+    pub error: Option<str>
+    pub message: Option<str>
+    pub fix: Option<str>
+}
+
+pub struct LayerCliCallError {
+    pub exit_code: i32
+    pub timed_out: bool
+    pub stdout: str
+    pub stderr: str
+    pub parsed: Option<LayerCliError>
+    pub detail: str
+}
+
+pub struct LayerRecord {
+    pub id: str
+    pub project: str
+    pub source: str
+    pub directory: str
+    pub branch: str
+    pub sha: str
+    pub ready: bool
+    pub sync: Option<bool>
+}
+
+pub struct LayerProjectMeta {
+    pub kind: str
+    pub group: str
+    pub source: str
+    pub touched_at: i64
+}
+
+pub struct LayerPackagePin {
+    pub url: str
+    pub sha256: str
+}
+
+pub struct LayerOverlayTotals {
+    pub count: u64
+    pub bytes: i64
+}
+
+pub struct LayerStorage {
+    pub shared_bytes: i64
+    pub overlays: Option<LayerOverlayTotals>
+}
+
+// ============================================================================
+// Path, Hex & Atomic File Primitives
+// ============================================================================
+
+pub fn layerfs_dirname(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "." }
+    let end = n
+    while end > 1u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end == 1u64 && path.byte(0u64) == '/' { return "/" }
+    let idx = end
+    while idx > 0u64 {
+        idx -= 1u64
+        if path.byte(idx) == '/' {
+            if idx == 0u64 { return "/" }
+            let cut = idx
+            while cut > 1u64 && path.byte(cut - 1u64) == '/' { cut -= 1u64 }
+            return path[0u64..cut].clone()
+        }
+    }
+    "."
+}
+
+pub fn layerfs_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 { return "" }
+    let end = n
+    while end > 1u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end == 1u64 && path.byte(0u64) == '/' { return "/" }
+    let idx = end
+    while idx > 0u64 {
+        idx -= 1u64
+        if path.byte(idx) == '/' { return path[(idx + 1u64)..end].clone() }
+    }
+    path[0u64..end].clone()
+}
+
+pub fn layerfs_is_lower_hex_len(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    for i in 0..expected_len {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn layerfs_is_sha256_hex(s: str) -> bool {
+    layerfs_is_lower_hex_len(s, 64u64)
+}
+
+pub fn layerfs_is_project_name(name: str) -> bool {
+    name.len() == 39u64 && name.starts_with("tasks/p") && layerfs_is_lower_hex_len(name[7u64..39u64], 32u64)
+}
+
+pub fn layerfs_is_layer_id(id: str) -> bool {
+    id.len() == 33u64 && id.starts_with("w") && layerfs_is_lower_hex_len(id[1u64..33u64], 32u64)
+}
+
+/// Parses `task-<N>` or `task-<N>-<alnum>` matching `packages/reposcan/src/branches.ts` `parseWorktreeDir`.
+pub fn layerfs_parse_worktree_dir_number(name: str) -> Option<u64> {
+    if !name.starts_with("task-") || name.len() <= 5u64 { return .None }
+    let i: u64 = 5u64
+    let n = name.len()
+    while i < n && name.byte(i) >= '0' && name.byte(i) <= '9' { i += 1u64 }
+    if i == 5u64 { return .None }
+    let num_opt: Option<u64> = try { .Some(std.num.parse_u64(name[5u64..i])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    let .Some(num) = num_opt else { return .None }
+    if i == n { return .Some(num) }
+    if name.byte(i) != '-' || i + 1u64 >= n { return .None }
+    let j = i + 1u64
+    while j < n {
+        let b = name.byte(j)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None }
+        j += 1u64
+    }
+    .Some(num)
+}
+
+priv fn layerfs_read_text_opt(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.read_text(path)?))
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok(.None),
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+        std.Malformed { .. } => .Err("invalid UTF-8"),
+    }
+}
+
+priv fn layerfs_write_atomic_0600(
+    target: str,
+    content: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let suffix = match try host_random_id("", 8u64) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.format()),
+    }
+    let tmp = "$target.$suffix"
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32) {
+        .Ok(f) => f,
+        .Err(err) => return .Err("failed to create $tmp: ${err.kind.message()}"),
+    }
+    let w_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    if w_res is .Err(err) {
+        std.sys.Fs.remove(tmp) ?? ()
+        return .Err("failed to write $tmp: ${err.kind.message()}")
+    }
+    if (try std.sys.Fs.rename(tmp, target)) is .Err(err) {
+        std.sys.Fs.remove(tmp) ?? ()
+        return .Err("failed to rename $tmp to $target: ${err.kind.message()}")
+    }
+    .Ok(())
+}
+
+priv fn layerfs_ensure_dir_0700(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = layerfs_dirname(dir)
+    if !parent.is_empty() && parent != dir && parent != "." {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(err) {
+            return .Err("failed to create parent dir $parent: ${err.kind.message()}")
+        }
+    }
+    match try std.sys.Fs.create_dir_mode(dir, 448u32) {
+        .Ok(_) | .Err(std.sys.IoError { kind: .Exists, .. }) => .Ok(()),
+        .Err(err) => .Err("failed to create dir $dir: ${err.kind.message()}"),
+    }
+}
+
+// ============================================================================
+// System, Disk & FUSE Checks (`checks.ts`)
+// ============================================================================
+
+priv fn layerfs_strip_os_release_quotes(raw: str) -> str {
+    let s = raw.clone()
+    if s.len() >= 1u64 && s.byte(s.len() - 1u64) == '\r' { s = s[0u64..(s.len() - 1u64)].clone() }
+    if s.len() >= 1u64 && (s.byte(0u64) == '"' || s.byte(0u64) == '\'') { s = s[1u64..s.len()].clone() }
+    if s.len() >= 1u64 && (s.byte(s.len() - 1u64) == '"' || s.byte(s.len() - 1u64) == '\'') { s = s[0u64..(s.len() - 1u64)].clone() }
+    s
+}
+
+priv fn layerfs_is_valid_os_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn layerfs_is_valid_os_ver(s: str) -> bool {
+    if s.is_empty() || s.len() > 20u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.') { return false }
+    }
+    true
+}
+
+priv fn layerfs_fmt_os(base: str, ver: str) -> str {
+    if !ver.is_empty() { "$base $ver" } else { base.clone() }
+}
+
+pub fn layerfs_linux_distribution(release: str) -> LayerSystem {
+    let id = ""
+    let ver = ""
+    let lines = release.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if id.is_empty() && line.starts_with("ID=") {
+            let cand = layerfs_strip_os_release_quotes(line[3u64..line.len()].clone())
+            if layerfs_is_valid_os_id(cand) { id = cand }
+        } else if ver.is_empty() && line.starts_with("VERSION_ID=") {
+            let cand = layerfs_strip_os_release_quotes(line[11u64..line.len()].clone())
+            if layerfs_is_valid_os_ver(cand) { ver = cand }
+        }
+    }
+    match id {
+        "rocky" => LayerSystem { system: layerfs_fmt_os("Rocky Linux", ver), manager: .Some("dnf") },
+        "almalinux" => LayerSystem { system: layerfs_fmt_os("AlmaLinux", ver), manager: .Some("dnf") },
+        "fedora" => LayerSystem { system: layerfs_fmt_os("Fedora", ver), manager: .Some("dnf") },
+        "rhel" => LayerSystem { system: layerfs_fmt_os("RHEL", ver), manager: .Some("dnf") },
+        "centos" => LayerSystem { system: layerfs_fmt_os("CentOS", ver), manager: .Some("dnf") },
+        "ubuntu" => LayerSystem { system: layerfs_fmt_os("Ubuntu", ver), manager: .Some("apt") },
+        "debian" => LayerSystem { system: layerfs_fmt_os("Debian", ver), manager: .Some("apt") },
+        _ => LayerSystem { system: "Linux", manager: .None },
+    }
+}
+
+pub fn layerfs_layer_system() -> LayerSystem needs { std.sys.Fs } {
+    let plat = server_platform()
+    if plat != "linux" {
+        return LayerSystem { system: if plat == "darwin" { "macOS" } else { plat }, manager: .None }
+    }
+    let raw = match layerfs_read_text_opt("/etc/os-release") {
+        .Ok(.Some(t)) => t,
+        _ => "",
+    }
+    layerfs_linux_distribution(raw)
+}
+
+pub fn layerfs_helper_state_in_path(path_env: str) -> str needs { PtyFfi } {
+    let found = false
+    let dirs = path_env.split(":")
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        if !dir.starts_with("/") { continue }
+        let file = std.path.join(dir, "fusermount3")
+        let .Ok(info) = pty_stat_meta(file) else { continue }
+        if info.kind != 1i64 { continue }
+        found = true
+        if pty_access(file, PTY_ACCESS_X_OK) != 0i32 { continue }
+        // 0o4000 (S_ISUID) == 2048
+        if info.uid == 0i64 && (info.mode & 2048i64) != 0i64 { return "ready" }
+        return "permissions"
+    }
+    if found { "permissions" } else { "missing" }
+}
+
+pub fn layerfs_helper_state() -> str needs { std.sys.Env, PtyFfi } {
+    layerfs_helper_state_in_path(std.sys.Env.var("PATH") ?? "")
+}
+
+/// Walks upward on `ENOENT` to inspect the containing filesystem without creating `root`.
+pub fn layerfs_task_volume(root: str) -> Option<u64> needs { PtyFfi } {
+    if root.is_empty() { return .None }
+    let cur = std.path.normalize(root)
+    loop {
+        match pty_statfs_type(cur) {
+            .Ok(ft) => return .Some(ft),
+            .Err(rc) if rc == PTY_FS_ERR_NOENT => {
+                let parent = layerfs_dirname(cur)
+                if parent == cur { return .None }
+                cur = parent
+                continue
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+pub fn layerfs_is_supported_volume(ftype: u64) -> bool {
+    ftype == LFS_STATFS_EXT || ftype == LFS_STATFS_XFS || ftype == LFS_STATFS_BTRFS
+}
+
+pub fn layerfs_layer_checks(root: str) -> LayerChecks needs { std.sys.Env, PtyFfi } {
+    let plat = server_platform()
+    let arch = layerfs_detect_host_arch()
+    let system = if plat == "darwin" { "macOS" } else { plat.clone() }
+    if (plat != "linux" && plat != "darwin") || (arch != "x64" && arch != "arm64") {
+        return LayerChecks { system, manager: .None, block: .Some("platform"), device: .None, helper: .None }
+    }
+    if pty_getuid() == 0i32 {
+        return LayerChecks { system, manager: .None, block: .Some("user"), device: .None, helper: .None }
+    }
+    if plat == "darwin" {
+        return LayerChecks { system, manager: .None, block: .None, device: .None, helper: .None }
+    }
+    match layerfs_task_volume(root) {
+        .Some(ft) if layerfs_is_supported_volume(ft) => (),
+        _ => return LayerChecks { system, manager: .None, block: .Some("disk"), device: .None, helper: .None },
+    }
+    let dev_ok = pty_access("/dev/fuse", PTY_ACCESS_R_OK | PTY_ACCESS_W_OK) == 0i32
+    LayerChecks { system, manager: .None, block: .None, device: .Some(dev_ok), helper: .Some(layerfs_helper_state()) }
+}
+
+pub fn layerfs_layer_issue(checks: LayerChecks) -> Option<str> {
+    if checks.block.is_some() { return .Some("unsupported") }
+    if checks.device == .Some(false) { return .Some("needsFuse") }
+    if checks.helper is .Some(h) && !h.is_empty() && h != "ready" { return .Some("needsFuse") }
+    .None
+}
+
+pub fn layerfs_layer_requirements(root: str) -> Option<str> needs { std.sys.Env, PtyFfi } {
+    layerfs_layer_issue(layerfs_layer_checks(root))
+}
+
+// ============================================================================
+// Binary Discovery, Settings & CLI Invocation (`cli.ts`)
+// ============================================================================
+
+pub fn layerfs_host_machine_name_for(platform: str) -> Option<str> {
+    if platform == "linux" { .Some("linux-host") } else if platform == "darwin" { .Some("macos-host") } else { .None }
+}
+
+pub fn layerfs_host_machine_name() -> Option<str> {
+    layerfs_host_machine_name_for(server_platform())
+}
+
+pub fn layerfs_detect_host_arch() -> str needs { PtyFfi } {
+    pty_host_arch()
+}
+
+/// Maps host arch (`x64`/`arm64`) to LayerFS Linux bundle arch (`x86_64`/`aarch64`).
+pub fn layerfs_linux_bundle_arch(arch: str) -> str {
+    if arch == "x64" || arch == "x86_64" { return "x86_64" }
+    if arch == "arm64" || arch == "aarch64" { return "aarch64" }
+    arch.clone()
+}
+
+pub fn layerfs_package_folder(wt_root: str, id: str) -> str {
+    std.path.join(std.path.join(std.path.join(wt_root, ".layerfs"), "tools"), id)
+}
+
+pub fn layerfs_managed_dir(wt_root: str) -> str {
+    std.path.join(std.path.join(std.path.join(wt_root, ".layerfs"), "tools"), "local")
+}
+
+pub fn layerfs_managed_bin(wt_root: str) -> str {
+    std.path.join(std.path.join(layerfs_managed_dir(wt_root), "bin"), "layerfs")
+}
+
+pub fn layerfs_managed_build_dir(wt_root: str) -> str {
+    std.path.join(std.path.join(wt_root, ".layerfs"), "build")
+}
+
+pub fn layerfs_layer_settings(wt_root: str) -> Result<Option<LayerSettings>, str> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(wt_root, ".layerfs"), "settings.json")
+    let raw_opt = match layerfs_read_text_opt(path) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err("failed to read LayerFS settings: $msg"),
+    }
+    let .Some(raw) = raw_opt else { return .Ok(.None) }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .Err("Invalid LayerFS settings") }
+    let .Ok(.Some(enabled)) = host_json_opt_bool_checked(doc, "enabled") else {
+        return .Err("Invalid LayerFS settings")
+    }
+    let pkg_id_opt: Option<str> = match host_json_opt_str_checked(doc, "packageId") {
+        .Ok(.None) => .None,
+        .Ok(.Some(pid)) if layerfs_is_sha256_hex(pid) => .Some(pid),
+        _ => return .Err("Invalid LayerFS package"),
+    }
+    .Ok(.Some(LayerSettings { enabled, package_id: pkg_id_opt }))
+}
+
+pub fn layerfs_persist_settings(
+    wt_root: str,
+    settings: LayerSettings,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if settings.package_id is .Some(pid) && !layerfs_is_sha256_hex(pid) {
+        return .Err("Invalid LayerFS package")
+    }
+    let dir = std.path.join(wt_root, ".layerfs")
+    layerfs_ensure_dir_0700(dir)?
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("enabled", settings.enabled)
+    if settings.package_id is .Some(pid) { w.field_str("packageId", pid) }
+    w.end_object()
+    layerfs_write_atomic_0600(std.path.join(dir, "settings.json"), w.finish())
+}
+
+priv fn layerfs_is_executable_file(path: str) -> bool needs { PtyFfi } {
+    if pty_access(path, PTY_ACCESS_X_OK) != 0i32 { return false }
+    match pty_stat_meta(path) { .Ok(m) => m.kind == 1i64, .Err(_) => false }
+}
+
+priv fn layerfs_is_regular_file(path: str) -> bool needs { PtyFfi } {
+    match pty_stat_meta(path) { .Ok(m) => m.kind == 1i64, .Err(_) => false }
+}
+
+pub fn layerfs_complete_layer_binary(cli_path: str, existing: bool) -> bool needs { std.sys.Fs, PtyFfi } {
+    if cli_path.is_empty() || !layerfs_is_executable_file(cli_path) { return false }
+    let .Ok(resolved) = try std.sys.Fs.resolve(cli_path) else { return false }
+    let folder = layerfs_dirname(resolved)
+    if std.os.target() is .MacOs {
+        return layerfs_is_executable_file(std.path.join(folder, "layerfs-daemon"))
+    }
+    let arch = layerfs_linux_bundle_arch(layerfs_detect_host_arch())
+    let bundle = std.path.join(std.path.join(layerfs_dirname(folder), "bundle"), "linux-$arch")
+    if existing {
+        return layerfs_is_executable_file(std.path.join(bundle, "layerfs-daemon"))
+            && layerfs_is_regular_file(std.path.join(bundle, "bundle.json"))
+    }
+    layerfs_is_executable_file(std.path.join(bundle, "layerfs"))
+        && layerfs_is_executable_file(std.path.join(bundle, "layerfs-daemon"))
+        && layerfs_is_executable_file(std.path.join(bundle, "layerfs-sandbox-helper"))
+        && layerfs_is_regular_file(std.path.join(bundle, "bundle.json"))
+        && layerfs_is_regular_file(std.path.join(bundle, "sandbox-image.tar"))
+}
+
+priv fn layerfs_find_in_path(name: str, path_env: str) -> Option<str> needs { PtyFfi } {
+    let dirs = path_env.split(":")
+    for i in 0..dirs.len() {
+        let dir = dirs[i]
+        if !dir.starts_with("/") { continue }
+        let candidate = std.path.join(dir, name)
+        if layerfs_is_executable_file(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+pub fn layerfs_installed_layer_with_env(
+    wt_root: str,
+    settings: Option<LayerSettings>,
+    existing: bool,
+    env_bin: Option<str>,
+    path_env: str,
+) -> Result<Option<str>, str> needs { std.sys.Fs, PtyFfi } {
+    if env_bin is .Some(selected) {
+        if selected.is_empty() { return .Ok(.None) }
+        if !selected.starts_with("/") { return .Err("Expected an absolute LayerFS executable path") }
+        return .Ok(.Some(selected.clone()))
+    }
+    if settings is .Some(s) {
+        if s.package_id is .Some(pid) && !pid.is_empty() {
+            let pkg_bin = std.path.join(std.path.join(layerfs_package_folder(wt_root, pid), "bin"), "layerfs")
+            if layerfs_complete_layer_binary(pkg_bin, existing) { return .Ok(.Some(pkg_bin)) }
+        }
+    }
+    let managed = layerfs_managed_bin(wt_root)
+    if layerfs_complete_layer_binary(managed, existing) { return .Ok(.Some(managed)) }
+    if layerfs_find_in_path("layerfs", path_env) is .Some(cli) && !cli.is_empty() {
+        if layerfs_complete_layer_binary(cli, existing) { return .Ok(.Some(cli)) }
+    }
+    .Ok(.None)
+}
+
+pub fn layerfs_installed_layer(
+    wt_root: str,
+    settings: Option<LayerSettings>,
+    existing: bool,
+) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, PtyFfi } {
+    layerfs_installed_layer_with_env(
+        wt_root,
+        settings,
+        existing,
+        std.sys.Env.var("YUKI_LAYERFS_BIN"),
+        std.sys.Env.var("PATH") ?? "",
+    )
+}
+
+/// Resolves the LayerFS executable for `wt_root`; disabling never strands existing layers (`existing = true`).
+pub fn layerfs_layer_binary(
+    wt_root: str,
+    existing: bool,
+) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, PtyFfi } {
+    let settings = layerfs_layer_settings(wt_root)?
+    if !existing {
+        if settings is .Some(s) && !s.enabled { return .Ok(.None) }
+    }
+    let env_bin = std.sys.Env.var("YUKI_LAYERFS_BIN")
+    if settings.is_none() && !(std.os.target() is .Linux) && env_bin.is_none() && !existing {
+        return .Ok(.None)
+    }
+    let bin_opt = layerfs_installed_layer(wt_root, settings, existing)?
+    if bin_opt is .Some(bin) && !bin.is_empty() && !existing && env_bin.is_none() {
+        if layerfs_layer_requirements(wt_root).is_some() { return .Ok(.None) }
+    }
+    .Ok(bin_opt)
+}
+
+// ============================================================================
+// CLI Environment Scrubbing, Execution & Exit-125 Error Parsing
+// ============================================================================
+
+priv fn layerfs_is_stripped_env_key(key: str) -> bool {
+    key == "LAYERFS_HOME" || key == "LAYERFS_ROOT" || key == "LAYERFS_CALLER"
+        || key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_INDEX_FILE"
+        || key == "GIT_COMMON_DIR" || key == "GIT_OBJECT_DIRECTORY"
+        || key == "GIT_ALTERNATE_OBJECT_DIRECTORIES" || key == "GIT_NAMESPACE"
+        || key == "GIT_PREFIX" || key == "LANGUAGE" || key == "LANG" || key.starts_with("LC_")
+        || key == "GIT_TERMINAL_PROMPT" || key == "GIT_ASKPASS" || key == "SSH_ASKPASS"
+        || key == "SSH_ASKPASS_REQUIRE" || key == "GCM_INTERACTIVE" || key == "GIT_OPTIONAL_LOCKS"
+}
+
+pub fn layerfs_clean_cli_env_from(base_env: Map<str, str>, layer_root: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_env.len() + 10u64)
+    let keys = base_env.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        if layerfs_is_stripped_env_key(k) { continue }
+        if base_env.get_view(k) is .Some(v) { out.push("$k=$v") }
+    }
+    out.push("LC_ALL=C")
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out.push("GIT_ASKPASS=")
+    out.push("SSH_ASKPASS=")
+    out.push("SSH_ASKPASS_REQUIRE=never")
+    out.push("GCM_INTERACTIVE=never")
+    out.push("GIT_OPTIONAL_LOCKS=0")
+    out.push("LAYERFS_ROOT=${std.path.join(layer_root, "runtime")}")
+    out.push("LAYERFS_CALLER=yuki")
+    out
+}
+
+pub fn layerfs_clean_cli_env(layer_root: str) -> Vec<str> needs { std.sys.Env } {
+    layerfs_clean_cli_env_from(login_env_current_map(), layer_root)
+}
+
+priv fn layerfs_trim_start(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') { i += 1u64 }
+    s[i..n].clone()
+}
+
+pub fn layerfs_parse_cli_error(exit_code: i32, stdout: str, stderr: str) -> Option<LayerCliError> {
+    if exit_code != 125i32 { return .None }
+    let streams: Vec<str> = [stderr.clone(), stdout.clone()]
+    for i in 0..streams.len() {
+        let trimmed = layerfs_trim_start(streams[i])
+        if !trimmed.starts_with("{") { continue }
+        let bytes = host_str_bytes(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let .Ok(doc) = host_json_parse_object(mut cur) else { continue }
+        return .Some(LayerCliError {
+            error: acp_json_opt_str(doc, "error"),
+            message: acp_json_opt_str(doc, "message"),
+            fix: acp_json_opt_str(doc, "fix"),
+        })
+    }
+    .None
+}
+
+/// True when a serialized error detail string carries a LayerFS `Capacity` refusal.
+pub fn layerfs_is_capacity_detail(detail: str) -> bool {
+    let trimmed = layerfs_trim_start(detail)
+    if trimmed.starts_with("{") {
+        let bytes = host_str_bytes(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if host_json_parse_object(mut cur) is .Ok(doc) {
+            if acp_json_opt_str(doc, "error") == .Some("Capacity") { return true }
+        }
+    }
+    let n = detail.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let found = try { detail.find_from("\"error\"", pos)? } catch { NotFound => return false }
+        let j = found + 7u64
+        while j < n && (detail.byte(j) == ' ' || detail.byte(j) == '\t' || detail.byte(j) == '\r' || detail.byte(j) == '\n') { j += 1u64 }
+        if j < n && detail.byte(j) == ':' {
+            j += 1u64
+            while j < n && (detail.byte(j) == ' ' || detail.byte(j) == '\t' || detail.byte(j) == '\r' || detail.byte(j) == '\n') { j += 1u64 }
+            if j + 10u64 <= n && detail[j..(j + 10u64)] == "\"Capacity\"" { return true }
+        }
+        pos = found + 7u64
+    }
+    false
+}
+
+/// True when LayerFS reports retained teardown custody (`do not resend`).
+pub fn layerfs_is_retained_teardown_error(parsed: Option<LayerCliError>) -> bool {
+    let .Some(err) = parsed else { return false }
+    if err.error != .Some("Failed") { return false }
+    let .Some(msg) = err.message else { return false }
+    let lower = std.text.ascii_lower_str(msg)
+    lower.contains("teardown custody retained") || lower.contains("do not resend")
+}
+
+priv fn layerfs_mk_cli_err(
+    exit_code: i32,
+    timed_out: bool,
+    stdout: str,
+    stderr: str,
+    move parsed: Option<LayerCliError>,
+    detail: str,
+) -> LayerCliCallError {
+    LayerCliCallError {
+        exit_code,
+        timed_out,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        parsed: move parsed,
+        detail: detail.clone(),
+    }
+}
+
+/// Invokes `bin <args...> --json` in `layer_root` with clean env (`LAYERFS_HOME` unset,
+/// `LAYERFS_ROOT=<layer_root>/runtime`, `LAYERFS_CALLER=yuki`).
+pub fn layerfs_cli_call(
+    bin: str,
+    layer_root: str,
+    args: Vec<str>,
+    timeout_ms: u64,
+) -> Result<str, LayerCliCallError> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.arg(mut cmd, "--json")
+    if !layer_root.is_empty() { std.sys.in_dir(mut cmd, layer_root) }
+    cmd.env = .Some(layerfs_clean_cli_env(layer_root))
+
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false }
+    let child = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(layerfs_mk_cli_err(-1i32, false, "", "", .None, "failed to spawn LayerFS CLI: ${err.kind.message()}")),
+    }
+
+    let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { LFS_CLI_TIMEOUT_MS }
+    let stdout = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = BoundedStderr.new(65_536u64)
+    let overflowed = false
+    let timed_out = false
+    let read_err: Option<str> = .None
+    let scratch_out = std.bytes.Bytes.with_capacity(4096)
+    let scratch_err = std.bytes.Bytes.with_capacity(2048)
+    let deadline = std.sys.Clock.now() + eff_timeout * 1_000_000u64
+    let out_eof = false
+    let err_eof = false
+    while !out_eof || !err_eof {
+        let now = std.sys.Clock.now()
+        if now >= deadline { timed_out = true; break }
+        let rem = deadline - now
+        let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        if !out_eof {
+            scratch_out.clear()
+            match try child.read_stdout_within(mut scratch_out, step) {
+                .Ok(0) => out_eof = true,
+                .Ok(_) => {
+                    if stdout.len() + scratch_out.len() > LFS_CLI_MAX_STDOUT { overflowed = true; break }
+                    stdout.push_bytes(scratch_out.view_of())
+                },
+                .Err(err) => match ws_pipe_read_action(err) {
+                    .Retry => (),
+                    .Fail => { read_err = .Some("LayerFS CLI stdout read failed: ${err.kind.message()}"); break },
+                },
+            }
+        }
+        let wait = if out_eof { step } else { 0u64 }
+        while !err_eof && std.sys.Clock.now() < deadline {
+            scratch_err.clear()
+            match try child.read_stderr_within(mut scratch_err, wait) {
+                .Ok(0) => err_eof = true,
+                .Ok(_) => { stderr_buf.push(scratch_err.view_of()); wait = 0u64 },
+                .Err(err) => match ws_pipe_read_action(err) {
+                    .Retry => break,
+                    .Fail => { read_err = .Some("LayerFS CLI stderr read failed: ${err.kind.message()}"); break },
+                },
+            }
+        }
+        if read_err.is_some() { break }
+    }
+
+    let out_str = stdout.into_str_lossy()
+    let err_str = stderr_buf.retained.into_str_lossy()
+    if read_err is .Some(msg) {
+        child.abort()
+        return .Err(layerfs_mk_cli_err(-1i32, false, out_str, err_str, .None, msg))
+    }
+    if timed_out || overflowed {
+        child.abort()
+        let msg = if overflowed { "LayerFS CLI output exceeded 1 MiB limit" } else { "LayerFS CLI command timed out" }
+        return .Err(layerfs_mk_cli_err(-1i32, timed_out, out_str, err_str, .None, msg))
+    }
+    let exit_code: i32 = match try child.wait() {
+        .Ok(.Code { code }) => code.to_i32(),
+        .Ok(.Signal { number }) => -(number.to_i32()),
+        _ => -1i32,
+    }
+    if exit_code != 0i32 {
+        let parsed = layerfs_parse_cli_error(exit_code, out_str, err_str)
+        let s_err = err_str.trim()
+        let s_out = out_str.trim()
+        let detail = if !s_err.is_empty() { s_err } else if !s_out.is_empty() { s_out } else { "LayerFS CLI exited with code $exit_code" }
+        return .Err(layerfs_mk_cli_err(exit_code, false, out_str, err_str, move parsed, detail))
+    }
+    let out_bytes = host_str_bytes(out_str)
+    let cur = std.json.Cursor.new(out_bytes.view_of())
+    if host_json_parse_object(mut cur) is .Err(_) {
+        return .Err(layerfs_mk_cli_err(0i32, false, out_str, err_str, .None, "Invalid LayerFS reply"))
+    }
+    .Ok(out_str)
+}
+
+priv fn layerfs_cli_resource_exists(
+    bin: str,
+    layer_root: str,
+    kind: str,
+    name: str,
+) -> Result<bool, LayerCliCallError> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match layerfs_cli_call(bin, layer_root, [kind.clone(), "get", name.clone()], LFS_CLI_TIMEOUT_MS) {
+        .Ok(raw) => {
+            let bytes = host_str_bytes(raw)
+            let cur = std.json.Cursor.new(bytes.view_of())
+            if host_json_parse_object(mut cur) is .Ok(doc) && acp_json_opt_str(doc, "state") == .Some("ready") {
+                return .Ok(true)
+            }
+            .Err(layerfs_mk_cli_err(0i32, false, raw, "", .None, "LayerFS $kind is not ready"))
+        },
+        .Err(err) => if err.parsed is .Some(p) && p.error == .Some("NotFound") { .Ok(false) } else { .Err(err) },
+    }
+}
+
+/// Ensures LayerFS home, `tasks` store, and `project` exist; invokes `create_source` lazily
+/// only when `project` does not yet exist. Returns `true` when freshly initialized.
+pub fn layerfs_cli_seed(
+    bin: str,
+    layer_root: str,
+    project: str,
+    create_source: () -> Result<str, str>,
+) -> Result<bool, LayerCliCallError> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = layerfs_cli_call(bin, layer_root, ["home", "init"], LFS_CLI_TIMEOUT_MS)?
+    if !layerfs_cli_resource_exists(bin, layer_root, "store", "tasks")? {
+        let _ = layerfs_cli_call(bin, layer_root, ["store", "create", "tasks"], LFS_CLI_TIMEOUT_MS)?
+    }
+    if !layerfs_cli_resource_exists(bin, layer_root, "project", project)? {
+        let source_dir = match create_source() {
+            .Ok(dir) => dir,
+            .Err(msg) => return .Err(layerfs_mk_cli_err(-1i32, false, "", "", .None, msg)),
+        }
+        let _ = layerfs_cli_call(bin, layer_root, ["project", "init", project.clone(), source_dir], LFS_CLI_TIMEOUT_MS)?
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+// ============================================================================
+// Workspace Records & Project Registry (`records.ts`)
+// ============================================================================
+
+pub fn layerfs_root_of(wt_path: str) -> str {
+    std.path.join(layerfs_dirname(std.path.normalize(wt_path)), ".layerfs")
+}
+
+pub fn layerfs_file_of(wt_path: str) -> str {
+    let norm = std.path.normalize(wt_path)
+    std.path.join(layerfs_root_of(norm), "${layerfs_basename(norm)}.json")
+}
+
+pub fn layerfs_marker_path(wt_path: str) -> str {
+    std.path.join(std.path.join(wt_path, ".git"), "yuki-layerfs")
+}
+
+/// True ONLY when `lstat` proves `path` is absent (`ENOENT`/`ENOTDIR`) or not a directory;
+/// NEVER true on `EIO`/`ENOTCONN`/`EACCES`.
+pub fn layerfs_directory_definitely_gone(path: str) -> bool needs { PtyFfi } {
+    match pty_lstat_meta(path) {
+        .Ok(m) => m.kind != 2i64,
+        .Err(rc) => rc == PTY_FS_ERR_NOENT || rc == PTY_FS_ERR_NOTDIR,
+    }
+}
+
+pub fn layerfs_new_layer_id() -> str needs { std.sys.Random } fails { ServerError } {
+    host_random_id("w", 16u64)?
+}
+
+pub fn layerfs_parse_record_data(doc: std.json.Cursor) -> Option<LayerRecord> {
+    let .Ok(.Some(id)) = host_json_opt_str_checked(doc, "id") else { return .None }
+    let .Ok(.Some(project)) = host_json_opt_str_checked(doc, "project") else { return .None }
+    let .Ok(.Some(source)) = host_json_opt_str_checked(doc, "source") else { return .None }
+    let .Ok(.Some(directory)) = host_json_opt_str_checked(doc, "directory") else { return .None }
+    let .Ok(.Some(branch)) = host_json_opt_str_checked(doc, "branch") else { return .None }
+    let .Ok(.Some(sha)) = host_json_opt_str_checked(doc, "sha") else { return .None }
+    let .Ok(.Some(ready)) = host_json_opt_bool_checked(doc, "ready") else { return .None }
+    let .Ok(sync) = host_json_opt_bool_checked(doc, "sync") else { return .None }
+    if !layerfs_is_layer_id(id) || !layerfs_is_project_name(project) { return .None }
+    .Some(LayerRecord { id, project, source, directory, branch, sha, ready, sync })
+}
+
+pub fn layerfs_encode_record_json(rec: LayerRecord) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", rec.id)
+    w.field_str("project", rec.project)
+    w.field_str("source", rec.source)
+    w.field_str("directory", rec.directory)
+    w.field_str("branch", rec.branch)
+    w.field_str("sha", rec.sha)
+    w.field_bool("ready", rec.ready)
+    if rec.sync is .Some(s) { w.field_bool("sync", s) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn layerfs_read_record(wt_path: str) -> Result<Option<LayerRecord>, str> needs { std.sys.Fs } {
+    let raw_opt = match layerfs_read_text_opt(layerfs_file_of(wt_path)) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err("failed to read workspace record: $msg"),
+    }
+    let .Some(raw) = raw_opt else { return .Ok(.None) }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .Err("Unreadable workspace record") }
+    match layerfs_parse_record_data(doc) {
+        .Some(rec) => .Ok(.Some(rec)),
+        .None => .Err("Unreadable workspace record"),
+    }
+}
+
+pub fn layerfs_replace_record(
+    wt_path: str,
+    rec: LayerRecord,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let target = layerfs_file_of(wt_path)
+    layerfs_ensure_dir_0700(layerfs_dirname(target))?
+    layerfs_write_atomic_0600(target, layerfs_encode_record_json(rec))
+}
+
+priv fn layerfs_parse_project_meta(doc: std.json.Cursor) -> Option<LayerProjectMeta> {
+    let .Ok(.Some(kind)) = host_json_opt_str_checked(doc, "kind") else { return .None }
+    if kind != "baseline" && kind != "snapshot" { return .None }
+    let .Ok(.Some(group)) = host_json_opt_str_checked(doc, "group") else { return .None }
+    let .Ok(.Some(source)) = host_json_opt_str_checked(doc, "source") else { return .None }
+    let .Ok(.Some(touched_at)) = host_json_opt_i64_checked(doc, "touchedAt") else { return .None }
+    .Some(LayerProjectMeta { kind, group, source, touched_at })
+}
+
+pub fn layerfs_read_project_registry(
+    layer_root: str,
+) -> Option<Map<str, LayerProjectMeta>> needs { std.sys.Fs } {
+    let .Ok(raw_opt) = layerfs_read_text_opt(std.path.join(layer_root, "projects.json")) else { return .None }
+    let .Some(raw) = raw_opt else { return .Some(Map.new()) }
+    if raw.is_empty() { return .Some(Map.new()) }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .None }
+    let out: Map<str, LayerProjectMeta> = Map.new()
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(entry) = entry_opt else { break }
+        let k = entry.key_str() ?? ""
+        if !layerfs_is_project_name(k) { continue }
+        let .Ok(vkind) = try entry.value.kind() else { continue }
+        if vkind != .Object { continue }
+        if layerfs_parse_project_meta(entry.value) is .Some(meta) { out.insert(k, meta) }
+        continue
+    }
+    .Some(out)
+}
+
+pub fn layerfs_write_project_registry(
+    layer_root: str,
+    reg: Map<str, LayerProjectMeta>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    layerfs_ensure_dir_0700(layer_root)?
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    let keys = reg.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        let .Some(m) = reg.get_view(k) else { continue }
+        w.key(k)
+        w.begin_object()
+        w.field_str("kind", m.kind)
+        w.field_str("group", m.group)
+        w.field_str("source", m.source)
+        w.field_i64("touchedAt", m.touched_at)
+        w.end_object()
+    }
+    w.end_object()
+    layerfs_write_atomic_0600(std.path.join(layer_root, "projects.json"), w.finish())
+}
+
+pub fn layerfs_touch_project(
+    layer_root: str,
+    project: str,
+    meta: LayerProjectMeta,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let reg = layerfs_read_project_registry(layer_root) ?? Map.new()
+    reg.insert(
+        project.clone(),
+        LayerProjectMeta {
+            kind: meta.kind.clone(),
+            group: meta.group.clone(),
+            source: meta.source.clone(),
+            touched_at: meta.touched_at,
+        },
+    )
+    layerfs_write_project_registry(layer_root, reg)
+}
+
+// ============================================================================
+// Package Catalog (`install.ts`)
+// ============================================================================
+
+pub fn layerfs_package_dir(data_dir: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("YUKI_LAYERFS_PACKAGES") is .Some(v) && !v.is_empty() { return v }
+    std.path.join(std.path.join(data_dir, "tools"), "layerfs")
+}
+
+priv fn layerfs_is_valid_package_target(key: str) -> bool {
+    key == "linux-arm64" || key == "linux-x64" || key == "darwin-arm64" || key == "darwin-x64"
+}
+
+pub fn layerfs_valid_package_pin(url: str, sha256: str) -> bool {
+    if !layerfs_is_sha256_hex(sha256) { return false }
+    if url.is_empty() { return true }
+    if !url.starts_with("https://") || url.len() <= 8u64 { return false }
+    let authority_end = url.len()
+    for i in 8u64..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '?' || b == '#' || b == '\\' { return false }
+        if b == '/' && authority_end == url.len() { authority_end = i }
+    }
+    if authority_end <= 8u64 { return false }
+    for i in 8u64..authority_end {
+        if url.byte(i) == '@' { return false }
+    }
+    true
+}
+
+pub fn layerfs_parse_packages_json(raw: str) -> Result<Map<str, LayerPackagePin>, str> {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return .Err("Invalid LayerFS catalog") }
+    let out: Map<str, LayerPackagePin> = Map.new()
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Err("Invalid LayerFS catalog") }
+        let .Some(entry) = entry_opt else { break }
+        let target = entry.key_str() ?? ""
+        if !layerfs_is_valid_package_target(target) { return .Err("Invalid LayerFS package") }
+        let .Ok(vkind) = try entry.value.kind() else { return .Err("Invalid LayerFS package") }
+        if vkind != .Object { return .Err("Invalid LayerFS package") }
+        let .Ok(.Some(url)) = host_json_opt_str_checked(entry.value, "url") else { return .Err("Invalid LayerFS package") }
+        let .Ok(.Some(sha256)) = host_json_opt_str_checked(entry.value, "sha256") else { return .Err("Invalid LayerFS package") }
+        if !layerfs_valid_package_pin(url, sha256) { return .Err("Invalid LayerFS package") }
+        out.insert(target, LayerPackagePin { url, sha256 })
+        continue
+    }
+    .Ok(out)
+}
+
+pub fn layerfs_layer_packages_in(
+    pkg_dir: str,
+    env_override_set: bool,
+    fallback_release_json: Option<str>,
+) -> Result<Map<str, LayerPackagePin>, str> needs { std.sys.Fs, PtyFfi } {
+    let raw_opt = match layerfs_read_text_opt(std.path.join(pkg_dir, "packages.json")) {
+        .Ok(r) => r,
+        .Err(msg) => return .Err("failed to read LayerFS packages.json: $msg"),
+    }
+    let parsed = match raw_opt {
+        .Some(raw) => layerfs_parse_packages_json(raw)?,
+        .None => if env_override_set {
+            Map.new()
+        } else {
+            match fallback_release_json {
+                .Some(fj) if !fj.is_empty() => layerfs_parse_packages_json(fj)?,
+                _ => Map.new(),
+            }
+        },
+    }
+    let out: Map<str, LayerPackagePin> = Map.new()
+    let keys = parsed.keys_view()
+    for i in 0..keys.len {
+        let target = keys[i]
+        let .Some(pin) = parsed.get_view(target) else { continue }
+        let archive_path = std.path.join(pkg_dir, "${pin.sha256}.tar.gz")
+        match pty_stat_meta(archive_path) {
+            .Ok(m) if m.kind == 1i64 => out.insert(target.clone(), LayerPackagePin { url: "", sha256: pin.sha256.clone() }),
+            .Ok(_) => if !pin.url.is_empty() { out.insert(target.clone(), LayerPackagePin { url: pin.url.clone(), sha256: pin.sha256.clone() }) },
+            .Err(rc) if rc == PTY_FS_ERR_NOENT => if !pin.url.is_empty() { out.insert(target.clone(), LayerPackagePin { url: pin.url.clone(), sha256: pin.sha256.clone() }) },
+            .Err(rc) => return .Err("failed to stat LayerFS archive $archive_path (errno $rc)"),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn layerfs_layer_packages(
+    data_dir: str,
+    fallback_release_json: Option<str>,
+) -> Result<Map<str, LayerPackagePin>, str> needs { std.sys.Env, std.sys.Fs, PtyFfi } {
+    layerfs_layer_packages_in(layerfs_package_dir(data_dir), std.sys.Env.var("YUKI_LAYERFS_PACKAGES").is_some(), fallback_release_json)
+}
+
+// ============================================================================
+// SQLite Block Storage & Overlay Attribution (`storage.ts`)
+// ============================================================================
+
+priv fn layerfs_dir_checked(base: str, parts: Vec<str>) -> Result<str, str> needs { PtyFfi } {
+    let cur = base.clone()
+    for i in 0..parts.len() {
+        cur = std.path.join(cur, parts[i])
+        match pty_lstat_meta(cur) {
+            .Ok(m) if m.kind == 2i64 => (),
+            _ => return .Err("Unexpected LayerFS directory"),
+        }
+    }
+    .Ok(cur)
+}
+
+pub fn layerfs_read_json_record(path: str) -> Result<str, str> needs { std.sys.Fs, PtyFfi } {
+    let .Ok(m) = pty_lstat_meta(path) else { return .Err("Unexpected LayerFS record") }
+    if m.kind != 1i64 || m.size_bytes > 65_536i64 { return .Err("Unexpected LayerFS record") }
+    let .Ok(.Some(raw)) = layerfs_read_text_opt(path) else { return .Err("Unexpected LayerFS record") }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if host_json_parse_object(mut cur) is .Err(_) { return .Err("Invalid LayerFS record") }
+    .Ok(raw)
+}
+
+priv fn layerfs_list_names_set(dir: str) -> Result<Set<str>, str> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(err) => return .Err("failed to list $dir: ${err.kind.message()}"),
+    }
+    let out: Set<str> = Set.new()
+    for i in 0..entries.len() { let _ = out.insert(entries[i].name.clone()) }
+    .Ok(out)
+}
+
+/// Sums allocated 512-byte filesystem blocks across `<name>` plus `-wal`/`-shm`/`-journal`.
+/// Rejects symlinks, non-regular files, and hardlinks (`nlink != 1`).
+pub fn layerfs_allocated_bytes(dir: str, files: Set<str>, name: str) -> Result<i64, str> needs { PtyFfi } {
+    let suffixes: Vec<str> = ["", "-wal", "-shm", "-journal"]
+    let bytes: i64 = 0i64
+    for i in 0..suffixes.len() {
+        let suf = suffixes[i]
+        let fname = "$name$suf"
+        if !suf.is_empty() && !files.contains(fname) { continue }
+        let .Ok(m) = pty_lstat_meta(std.path.join(dir, fname)) else { return .Err("Unexpected LayerFS database") }
+        if m.kind != 1i64 || m.nlink != 1i64 { return .Err("Unexpected LayerFS database") }
+        if m.blocks_512 < 0i64 { return .Err("Invalid block count") }
+        bytes += m.blocks_512 * 512i64
+    }
+    if bytes < 0i64 { return .Err("Invalid block count") }
+    .Ok(bytes)
+}
+
+priv fn layerfs_is_valid_daemon_name(name: str) -> bool {
+    if !name.starts_with("layerfs-") || !name.ends_with("-host") || name.len() <= 13u64 { return false }
+    let mid = name[8u64..(name.len() - 5u64)]
+    for i in 0..mid.len() {
+        let b = mid.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn layerfs_is_positive_sqlite_file(file: str) -> bool {
+    if !file.ends_with(".sqlite") || file.len() <= 7u64 { return false }
+    let num = file[0u64..(file.len() - 7u64)]
+    if num.byte(0u64) < '1' || num.byte(0u64) > '9' { return false }
+    for i in 1u64..num.len() {
+        let b = num.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn layerfs_overlay_directory(home: str, host: str) -> Result<str, str> needs { std.sys.Fs, PtyFfi } {
+    let sb_raw = layerfs_read_json_record(std.path.join(host, "record.json"))?
+    let daemon_dir = layerfs_dir_checked(host, ["daemon", "tasks"])?
+    let dm_raw = layerfs_read_json_record(std.path.join(daemon_dir, "record.json"))?
+    let sb_b = host_str_bytes(sb_raw)
+    let sb_c = std.json.Cursor.new(sb_b.view_of())
+    let sb = host_json_parse_object(mut sb_c)?
+    let dm_b = host_str_bytes(dm_raw)
+    let dm_c = std.json.Cursor.new(dm_b.view_of())
+    let dm = host_json_parse_object(mut dm_c)?
+    let dm_name = acp_json_opt_str(dm, "name") ?? ""
+    if acp_json_opt_i64(sb, "v") != .Some(1i64) || acp_json_opt_i64(sb, "layout") != .Some(4i64)
+        || acp_json_opt_str(sb, "name") != .Some("host") || acp_json_opt_str(sb, "machine") != .Some("linux-host")
+        || acp_json_opt_str(sb, "runtime") != .Some("process") || acp_json_opt_i64(dm, "v") != .Some(1i64)
+        || acp_json_opt_str(dm, "store") != .Some("tasks") || acp_json_opt_str(dm, "runtime") != .Some("process")
+        || acp_json_opt_str(dm, "platform") != .Some("linux") || !layerfs_is_valid_daemon_name(dm_name)
+    {
+        return .Err("Unknown LayerFS layout")
+    }
+    layerfs_dir_checked(home, ["machine", "linux-host", "run", dm_name, "daemon", "tasks", "overlay"])
+}
+
+priv fn layerfs_overlay_totals(home: str) -> Result<LayerOverlayTotals, str> needs { std.sys.Fs, PtyFfi } {
+    let host = layerfs_dir_checked(home, ["sandbox", "host"])?
+    let path = layerfs_overlay_directory(home, host)?
+    let files = layerfs_list_names_set(path)?
+    let items = files.items_view()
+    let bytes: i64 = 0i64
+    let count: u64 = 0u64
+    for i in 0..items.len {
+        if !layerfs_is_positive_sqlite_file(items[i]) { continue }
+        bytes += layerfs_allocated_bytes(path, files, items[i])?
+        count += 1u64
+    }
+    .Ok(LayerOverlayTotals { count, bytes })
+}
+
+/// Best-effort SQLite block storage measurement for `LayerGuide` (`storage.ts` `layerStorage`).
+pub fn layerfs_layer_storage(wt_root: str) -> Option<LayerStorage> needs { std.sys.Fs, PtyFfi } {
+    let .Ok(home) = layerfs_dir_checked(wt_root, [".layerfs", "runtime", "home"]) else { return .None }
+    let .Ok(store) = layerfs_dir_checked(home, ["store", "tasks"]) else { return .None }
+    let .Ok(store_files) = layerfs_list_names_set(store) else { return .None }
+    let .Ok(shared_bytes) = layerfs_allocated_bytes(store, store_files, "store.sqlite") else { return .None }
+    let overlays: Option<LayerOverlayTotals> = match layerfs_overlay_totals(home) { .Ok(o) => .Some(o), .Err(_) => .None }
+    .Some(LayerStorage { shared_bytes, overlays })
+}
+
+priv struct LayerOverlayTaskTarget {
+    pub path: str
+    pub project: str
+    pub id: str
+}
+
+/// Joins `.layerfs/<name>.json` with `sandbox/host/workspace/<64hex>.json` once per scan.
+/// Returns `path -> .Some(bytes)` when uniquely attributable, or `path -> .None` when unmeasured/ambiguous.
+pub fn layerfs_layer_overlay_sizes(
+    wt_root: str,
+    paths: Vec<str>,
+) -> Result<Map<str, Option<i64>>, str> needs { std.sys.Fs, PtyFfi } {
+    let result: Map<str, Option<i64>> = Map.new()
+    let layer = layerfs_dir_checked(wt_root, [".layerfs"])?
+    let resolved_root = std.path.normalize(wt_root)
+    let canonical = match try std.sys.Fs.resolve(wt_root) {
+        .Ok(c) => c,
+        .Err(err) => return .Err("failed to resolve worktrees root: ${err.kind.message()}"),
+    }
+    let tasks: Map<str, LayerOverlayTaskTarget> = Map.new()
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let norm_p = std.path.normalize(p)
+        let parent = layerfs_dirname(norm_p)
+        let name = layerfs_basename(norm_p)
+        if (parent != resolved_root && parent != canonical) || layerfs_parse_worktree_dir_number(name).is_none() { continue }
+        let .Ok(rec_raw) = layerfs_read_json_record(std.path.join(layer, "$name.json")) else { continue }
+        let rec_b = host_str_bytes(rec_raw)
+        let rec_c = std.json.Cursor.new(rec_b.view_of())
+        let .Ok(rec_doc) = host_json_parse_object(mut rec_c) else { continue }
+        let .Some(task_rec) = layerfs_parse_record_data(rec_doc) else { continue }
+        if !task_rec.ready { continue }
+        result.insert(p.clone(), .None)
+        tasks.insert(std.path.join(canonical, name), LayerOverlayTaskTarget { path: p.clone(), project: task_rec.project, id: task_rec.id })
+    }
+    if tasks.is_empty() { return .Ok(result) }
+    let .Ok(home) = layerfs_dir_checked(layer, ["runtime", "home"]) else { return .Ok(result) }
+    let .Ok(host) = layerfs_dir_checked(home, ["sandbox", "host"]) else { return .Ok(result) }
+    let .Ok(overlays) = layerfs_overlay_directory(home, host) else { return .Ok(result) }
+    let .Ok(registry) = layerfs_dir_checked(host, ["workspace"]) else { return .Ok(result) }
+    let .Ok(overlay_files) = layerfs_list_names_set(overlays) else { return .Ok(result) }
+    let .Ok(reg_entries) = try std.sys.Fs.list(registry) else { return .Ok(result) }
+
+    let seen: Set<str> = Set.new()
+    let owners: Map<i64, str> = Map.new()
+    for i in 0..reg_entries.len() {
+        let fname = reg_entries[i].name
+        if fname.len() != 69u64 || !fname.ends_with(".json") || !layerfs_is_sha256_hex(fname[0u64..64u64]) { continue }
+        let .Ok(eraw) = layerfs_read_json_record(std.path.join(registry, fname)) else { continue }
+        let eb = host_str_bytes(eraw)
+        let ec = std.json.Cursor.new(eb.view_of())
+        let .Ok(edoc) = host_json_parse_object(mut ec) else { continue }
+        let .Some(e_path) = acp_json_opt_str(edoc, "path") else { continue }
+        let .Some(e_project) = acp_json_opt_str(edoc, "project") else { continue }
+        let .Some(e_branch) = acp_json_opt_str(edoc, "branch") else { continue }
+        let .Some(e_ns) = acp_json_opt_i64(edoc, "namespace") else { continue }
+        if acp_json_opt_i64(edoc, "v") != .Some(1i64) || acp_json_opt_str(edoc, "store") != .Some("tasks")
+            || acp_json_opt_str(edoc, "caller") != .Some("yuki") || e_ns <= 0i64
+        {
+            continue
+        }
+        let .Some(task_view) = tasks.get_view(e_path) else { continue }
+        if task_view.id != e_branch || task_view.project != "tasks/$e_project" { continue }
+        let task_path = task_view.path.clone()
+        let prev_owner: Option<str> = match owners.get_view(e_ns) { .Some(o) => .Some(o.to_owned()), .None => .None }
+        if prev_owner is .Some(prev) { result.insert(prev.clone(), .None) }
+        if prev_owner.is_some() || seen.contains(task_path) {
+            result.insert(task_path.clone(), .None)
+        } else {
+            let sz: Option<i64> = match layerfs_allocated_bytes(overlays, overlay_files, "$e_ns.sqlite") { .Ok(b) => .Some(b), .Err(_) => .None }
+            result.insert(task_path.clone(), sz)
+        }
+        let _ = seen.insert(task_path.clone())
+        owners.insert(e_ns, task_path)
+    }
+    .Ok(result)
+}
+
+// ============================================================================
+// Unit Tests (Isolated TempDir Only — Never Touches `~/.yuki`)
+// ============================================================================
+
+priv fn lfs_test_write_file(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let w = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    w?
+}
+
+test "layerfs_cli C FFI helpers probe lstat, stat, dir entries, statfs, access, getuid, arch" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-ffi")?
+        defer tmp.close_quiet()
+
+        assert pty_probe_dir_entries(tmp.path()) == 0i32
+        let fpath = std.path.join(tmp.path(), "sample.bin")
+        lfs_test_write_file(fpath, "hello-layerfs", 493u32)?
+        assert pty_probe_dir_entries(tmp.path()) == 1i32
+        assert pty_probe_dir_entries(std.path.join(tmp.path(), "missing")) == PTY_FS_ERR_NOENT
+        assert pty_probe_dir_entries(fpath) == PTY_FS_ERR_NOTDIR
+
+        let sym = std.path.join(tmp.path(), "link.bin")
+        std.sys.Fs.symlink(fpath, sym)?
+        let .Ok(lm) = pty_lstat_meta(sym) else { assert false; return }
+        assert lm.kind == 3i64
+        let .Ok(sm) = pty_stat_meta(sym) else { assert false; return }
+        assert sm.kind == 1i64 && sm.size_bytes == 13i64 && sm.nlink == 1i64
+        assert pty_access(fpath, PTY_ACCESS_R_OK | PTY_ACCESS_W_OK | PTY_ACCESS_X_OK) == 0i32
+        assert pty_getuid() >= 0i32
+        let arch = layerfs_detect_host_arch()
+        assert arch == "x64" || arch == "arm64"
+        assert layerfs_linux_bundle_arch("x64") == "x86_64" && layerfs_linux_bundle_arch("arm64") == "aarch64"
+
+        let deep = std.path.join(std.path.join(tmp.path(), "no-such-a"), "no-such-b")
+        if std.os.target() is .Linux {
+            assert layerfs_task_volume(deep).is_some()
+        } else {
+            assert pty_statfs_type(tmp.path()) is .Err(rc) && rc == PTY_FS_ERR_NOSYS
+        }
+    }
+}
+
+test "layerfs_cli linuxDistribution, checks, helperState, and completeLayerBinary" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-checks")?
+        defer tmp.close_quiet()
+
+        let rocky = layerfs_linux_distribution("NAME=\"Rocky Linux\"\nID=\"rocky\"\nVERSION_ID=\"9.4\"\n")
+        assert rocky.system == "Rocky Linux 9.4" && rocky.manager == .Some("dnf")
+        let ubuntu = layerfs_linux_distribution("ID=ubuntu\nVERSION_ID=\"24.04\"\n")
+        assert ubuntu.system == "Ubuntu 24.04" && ubuntu.manager == .Some("apt")
+        let weird = layerfs_linux_distribution("ID=\"$$(rm -rf /)\"\nVERSION_ID=\"1;2\"\n")
+        assert weird.system == "Linux" && weird.manager.is_none()
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        assert layerfs_helper_state_in_path(bin_dir) == "missing"
+        lfs_test_write_file(std.path.join(bin_dir, "fusermount3"), "#!/bin/sh\n", 493u32)?
+        assert layerfs_helper_state_in_path(bin_dir) == "permissions"
+
+        let tool_root = std.path.join(tmp.path(), "tool")
+        let tbin = std.path.join(tool_root, "bin")
+        std.sys.Fs.make_dir_all(tbin)?
+        let cli = std.path.join(tbin, "layerfs")
+        lfs_test_write_file(cli, "#!/bin/sh\n", 493u32)?
+        assert !layerfs_complete_layer_binary(cli, false) && !layerfs_complete_layer_binary(cli, true)
+
+        if std.os.target() is .Linux {
+            let barch = layerfs_linux_bundle_arch(layerfs_detect_host_arch())
+            let bundle = std.path.join(std.path.join(tool_root, "bundle"), "linux-$barch")
+            std.sys.Fs.make_dir_all(bundle)?
+            lfs_test_write_file(std.path.join(bundle, "layerfs-daemon"), "#!/bin/sh\n", 493u32)?
+            lfs_test_write_file(std.path.join(bundle, "bundle.json"), "{}", 420u32)?
+            assert layerfs_complete_layer_binary(cli, true) && !layerfs_complete_layer_binary(cli, false)
+            lfs_test_write_file(std.path.join(bundle, "layerfs"), "#!/bin/sh\n", 493u32)?
+            lfs_test_write_file(std.path.join(bundle, "layerfs-sandbox-helper"), "#!/bin/sh\n", 493u32)?
+            lfs_test_write_file(std.path.join(bundle, "sandbox-image.tar"), "tar", 420u32)?
+            assert layerfs_complete_layer_binary(cli, false)
+        } else {
+            lfs_test_write_file(std.path.join(tbin, "layerfs-daemon"), "#!/bin/sh\n", 493u32)?
+            assert layerfs_complete_layer_binary(cli, false)
+        }
+    }
+}
+
+test "layerfs_cli YUKI_LAYERFS_BIN override, clean env, exit-125 parsing, and CLI seed" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-cli")?
+        defer tmp.close_quiet()
+
+        assert layerfs_installed_layer_with_env(tmp.path(), .None, true, .Some(""), "") is .Ok(.None)
+        assert layerfs_installed_layer_with_env(tmp.path(), .None, false, .Some("rel/layerfs"), "").is_err()
+        assert layerfs_installed_layer_with_env(tmp.path(), .None, false, .Some("/custom/layerfs"), "") is .Ok(.Some("/custom/layerfs"))
+
+        let dirty: Map<str, str> = Map.new()
+        dirty.insert("LAYERFS_HOME", "/wrong/home")
+        dirty.insert("GIT_DIR", "/wrong/git")
+        dirty.insert("LC_MESSAGES", "zh_CN.UTF-8")
+        dirty.insert("KEEP_ME", "yes")
+        let lroot = std.path.join(tmp.path(), ".layerfs")
+        let clean = layerfs_clean_cli_env_from(dirty, lroot)
+        let saw_keep = false
+        let saw_root = false
+        let saw_caller = false
+        for i in 0..clean.len() {
+            let kv = clean[i]
+            assert !kv.starts_with("LAYERFS_HOME=") && !kv.starts_with("GIT_DIR=") && !kv.starts_with("LC_MESSAGES=")
+            if kv == "KEEP_ME=yes" { saw_keep = true }
+            if kv == "LAYERFS_ROOT=${std.path.join(lroot, "runtime")}" { saw_root = true }
+            if kv == "LAYERFS_CALLER=yuki" { saw_caller = true }
+        }
+        assert saw_keep && saw_root && saw_caller
+
+        let cap_json = "{\"error\":\"Capacity\",\"message\":\"at max workspaces\",\"fix\":\"unmount one\"}"
+        let .Some(parsed) = layerfs_parse_cli_error(125i32, "", cap_json) else { assert false; return }
+        assert parsed.error == .Some("Capacity") && parsed.fix == .Some("unmount one")
+        assert layerfs_parse_cli_error(1i32, "", cap_json).is_none()
+        assert layerfs_is_capacity_detail(cap_json) && layerfs_is_capacity_detail("prefix: { \"error\" : \"Capacity\" }")
+        assert !layerfs_is_capacity_detail("{\"error\":\"Busy\"}")
+        let ret = layerfs_parse_cli_error(125i32, "", "{\"error\":\"Failed\",\"message\":\"teardown custody retained; do not resend\"}")
+        assert layerfs_is_retained_teardown_error(ret)
+
+        std.sys.Fs.make_dir_all(lroot)?
+        let fake_bin = std.path.join(tmp.path(), "fake-layerfs.sh")
+        let expected_rt = std.path.join(lroot, "runtime")
+        let sb = std.bytes.Bytes.with_capacity(512)
+        sb.push_str("#!/bin/sh\n")
+        sb.push_str("if [ -n \"$${LAYERFS_HOME+x}\" ]; then echo '{\"error\":\"BadEnv\",\"message\":\"LAYERFS_HOME set\"}' >&2; exit 125; fi\n")
+        sb.push_str("if [ \"$$LAYERFS_CALLER\" != \"yuki\" ]; then echo '{\"error\":\"BadEnv\",\"message\":\"missing caller\"}' >&2; exit 125; fi\n")
+        sb.push_str("if [ \"$$LAYERFS_ROOT\" != \"$expected_rt\" ]; then echo '{\"error\":\"BadEnv\",\"message\":\"bad root\"}' >&2; exit 125; fi\n")
+        sb.push_str("if [ \"$$1\" = \"home\" ] && [ \"$$2\" = \"init\" ]; then echo '{\"ok\":true}'; exit 0; fi\n")
+        sb.push_str("if [ \"$$1\" = \"store\" ] && [ \"$$2\" = \"get\" ]; then echo '{\"error\":\"NotFound\"}' >&2; exit 125; fi\n")
+        sb.push_str("if [ \"$$1\" = \"store\" ] && [ \"$$2\" = \"create\" ]; then echo '{\"ok\":true}'; exit 0; fi\n")
+        sb.push_str("if [ \"$$1\" = \"project\" ] && [ \"$$2\" = \"get\" ]; then echo '{\"error\":\"NotFound\"}' >&2; exit 125; fi\n")
+        sb.push_str("if [ \"$$1\" = \"project\" ] && [ \"$$2\" = \"init\" ]; then echo '{\"ok\":true}'; exit 0; fi\n")
+        sb.push_str("echo '{\"error\":\"Unknown\"}' >&2; exit 125\n")
+        lfs_test_write_file(fake_bin, sb.into_str_lossy(), 493u32)?
+        let called_create = false
+        let seeded = layerfs_cli_seed(fake_bin, lroot, "tasks/p0123456789abcdef0123456789abcdef", { =>
+            called_create = true
+            .Ok(tmp.path())
+        })
+        assert seeded is .Ok(true) && called_create
+    }
+}
+
+test "layerfs_cli settings, records, project registry, packages, and sparse SQLite storage" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-store")?
+        defer tmp.close_quiet()
+
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert layerfs_persist_settings(tmp.path(), LayerSettings { enabled: true, package_id: .Some(sha.clone()) }).is_ok()
+        let .Ok(.Some(st)) = layerfs_layer_settings(tmp.path()) else { assert false; return }
+        assert st.enabled && st.package_id == .Some(sha.clone())
+        lfs_test_write_file(std.path.join(std.path.join(tmp.path(), ".layerfs"), "settings.json"), "{\"enabled\":true,\"packageId\":\"bad\"}", 384u32)?
+        assert layerfs_layer_settings(tmp.path()).is_err()
+
+        let wt = std.path.join(tmp.path(), "task-42")
+        let lid = layerfs_new_layer_id()?
+        assert layerfs_is_layer_id(lid)
+        let proj = "tasks/p0123456789abcdef0123456789abcdef"
+        let rec = LayerRecord { id: lid.clone(), project: proj.clone(), source: "/repo", directory: "dir-1", branch: "yuki/task-42", sha: "deadbeef", ready: true, sync: .Some(false) }
+        assert layerfs_replace_record(wt, rec).is_ok()
+        let .Ok(.Some(got)) = layerfs_read_record(wt) else { assert false; return }
+        assert got.id == lid && got.project == proj && got.ready && got.sync == .Some(false)
+
+        let lroot = layerfs_root_of(wt)
+        assert layerfs_touch_project(lroot, proj, LayerProjectMeta { kind: "baseline", group: "g1", source: "/repo", touched_at: 1700000000000i64 }).is_ok()
+        let .Some(reg) = layerfs_read_project_registry(lroot) else { assert false; return }
+        assert reg.contains(proj)
+
+        let pdir = std.path.join(tmp.path(), "pkgs")
+        std.sys.Fs.make_dir_all(pdir)?
+        lfs_test_write_file(std.path.join(pdir, "packages.json"), "{\"linux-x64\":{\"url\":\"https://example.com/layerfs.tar.gz\",\"sha256\":\"$sha\"}}", 420u32)?
+        lfs_test_write_file(std.path.join(pdir, "$sha.tar.gz"), "archive", 420u32)?
+        let .Ok(pkgs) = layerfs_layer_packages_in(pdir, true, .None) else { assert false; return }
+        let .Some(pin) = pkgs.get_view("linux-x64") else { assert false; return }
+        assert pin.url.is_empty() && pin.sha256 == sha
+        assert !layerfs_valid_package_pin("http://insecure.example/x.tar.gz", sha)
+        assert !layerfs_valid_package_pin("https://user:pass@example.com/x.tar.gz", sha)
+        assert !layerfs_valid_package_pin("https://example.com/x.tar.gz?tok=1", sha)
+
+        let home = std.path.join(std.path.join(lroot, "runtime"), "home")
+        let store_dir = std.path.join(std.path.join(home, "store"), "tasks")
+        let host_dir = std.path.join(std.path.join(home, "sandbox"), "host")
+        let daemon_dir = std.path.join(std.path.join(host_dir, "daemon"), "tasks")
+        let ws_reg = std.path.join(host_dir, "workspace")
+        let ov_dir = std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(home, "machine"), "linux-host"), "run"), "layerfs-abcd-host"), "daemon"), std.path.join("tasks", "overlay"))
+        std.sys.Fs.make_dir_all(store_dir)?
+        std.sys.Fs.make_dir_all(daemon_dir)?
+        std.sys.Fs.make_dir_all(ws_reg)?
+        std.sys.Fs.make_dir_all(ov_dir)?
+
+        let payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        lfs_test_write_file(std.path.join(store_dir, "store.sqlite"), payload, 420u32)?
+        lfs_test_write_file(std.path.join(store_dir, "store.sqlite-wal"), payload, 420u32)?
+        lfs_test_write_file(std.path.join(host_dir, "record.json"), "{\"v\":1,\"layout\":4,\"name\":\"host\",\"machine\":\"linux-host\",\"runtime\":\"process\"}", 420u32)?
+        lfs_test_write_file(std.path.join(daemon_dir, "record.json"), "{\"v\":1,\"store\":\"tasks\",\"runtime\":\"process\",\"platform\":\"linux\",\"name\":\"layerfs-abcd-host\"}", 420u32)?
+        lfs_test_write_file(std.path.join(ov_dir, "7.sqlite"), payload, 420u32)?
+        let canonical_wt = std.path.join(std.sys.Fs.resolve(tmp.path())?, "task-42")
+        let ws_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        lfs_test_write_file(std.path.join(ws_reg, "$ws_hash.json"), "{\"v\":1,\"store\":\"tasks\",\"caller\":\"yuki\",\"path\":\"$canonical_wt\",\"project\":\"p0123456789abcdef0123456789abcdef\",\"branch\":\"$lid\",\"namespace\":7}", 420u32)?
+
+        let .Some(storage) = layerfs_layer_storage(tmp.path()) else { assert false; return }
+        assert storage.shared_bytes > 0i64
+        let .Some(ov) = storage.overlays else { assert false; return }
+        assert ov.count == 1u64 && ov.bytes > 0i64
+
+        let .Ok(ov_map) = layerfs_layer_overlay_sizes(tmp.path(), [wt.clone()]) else { assert false; return }
+        let .Some(sz_opt) = ov_map.lookup(wt) else { assert false; return }
+        assert sz_opt is .Some(sz) && sz == ov.bytes
+
+        let ws_hash2 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        lfs_test_write_file(std.path.join(ws_reg, "$ws_hash2.json"), "{\"v\":1,\"store\":\"tasks\",\"caller\":\"yuki\",\"path\":\"$canonical_wt\",\"project\":\"p0123456789abcdef0123456789abcdef\",\"branch\":\"$lid\",\"namespace\":7}", 420u32)?
+        let .Ok(ov_map2) = layerfs_layer_overlay_sizes(tmp.path(), [wt.clone()]) else { assert false; return }
+        let .Some(sz_opt2) = ov_map2.lookup(wt) else { assert false; return }
+        assert sz_opt2.is_none()
+
+        // Extra record/path safety invariants: directory_definitely_gone, symlink rejection, worktree dir parser.
+        assert !layerfs_directory_definitely_gone(tmp.path())
+        assert layerfs_directory_definitely_gone(std.path.join(tmp.path(), "does-not-exist"))
+        assert layerfs_parse_worktree_dir_number("task-12") == .Some(12u64)
+        assert layerfs_parse_worktree_dir_number("task-12-abc9") == .Some(12u64)
+        assert layerfs_parse_worktree_dir_number("task-12-bad_mark").is_none()
+        let sym_rec = std.path.join(tmp.path(), "sym.json")
+        std.sys.Fs.symlink(std.path.join(host_dir, "record.json"), sym_rec)?
+        assert layerfs_read_json_record(sym_rec).is_err()
+    }
+}

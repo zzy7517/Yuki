@@ -6,7 +6,7 @@ priv fn ws_safe_take_away_worktree(
     req: WsTakeRequest,
     live_claims: Vec<WsClaim>,
     timeout_ms: u64,
-) -> WsTakeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> WsTakeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, PtyFfi } fails { ServerError } {
     ws_safe_take_away_worktree_live(
         mut guard,
         req,
@@ -165,7 +165,7 @@ test "ignored-file filter, at-risk ranking, cleanup counts, and compare state cl
 }
 
 test "real temp git worktree: late .env.local preserved with keepIgnoredFiles, removed without, and re-claim aborts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-git")?
         defer tmp.close_quiet()
         let repo = std.path.join(tmp.path(), "repo")
@@ -447,7 +447,7 @@ test "project archive and delete enforce injected ADR-0013 remote schedule guard
 }
 
 test "trailing-slash symlink bypass, root path, trailing-slash live_claims, and project-root deletion are rejected" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-sec")?
         defer tmp.close_quiet()
         let repo = std.path.join(tmp.path(), "repo")
@@ -526,7 +526,7 @@ test "trailing-slash symlink bypass, root path, trailing-slash live_claims, and 
 }
 
 test "absent project_path falls back cleanly in at-risk scan and worktree removal with delete_branch=true" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-abs")?
         defer tmp.close_quiet()
         let repo = std.path.join(tmp.path(), "repo")
@@ -631,7 +631,7 @@ test "main-checkout symlink pointing back into worktree is still at-risk under k
 }
 
 test "pre-delete live re-check aborts on mid-status replacement, mid-status reclaim, and tightened retention policy" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-predelete")?
         defer tmp.close_quiet()
         let repo = std.path.join(tmp.path(), "repo")
@@ -771,7 +771,7 @@ test "non-timeout pipe read failure and incomplete ignored listing fail closed" 
 
     // Non-git directory causes `ls-files` to fail -> `ws_at_risk_ignored_files` returns complete=false
     // and `ws_safe_take_away_worktree` refuses deletion (`.KeptUnreadable`).
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-failclosed")?
         defer tmp.close_quiet()
         let plain = std.path.join(tmp.path(), "not-a-repo")
@@ -799,7 +799,7 @@ test "non-timeout pipe read failure and incomplete ignored listing fail closed" 
 }
 
 test "end-to-end workspace probe runs cleanly in isolated temp directory" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-ws-probe")?
         defer tmp.close_quiet()
         let r = ws_run_workspace_probe(tmp.path())?
@@ -817,7 +817,7 @@ test "end-to-end workspace probe runs cleanly in isolated temp directory" {
 }
 
 test "worktree cleanup keeps dirty files after discard consent is revoked during the ignored scan" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-revoke")?
         defer tmp.close_quiet()
         let repo = std.path.join(tmp.path(), "main")

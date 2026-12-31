@@ -1341,10 +1341,10 @@ priv fn dterm_handle_open(
         }
         let prepare = try {
             let q = db.prepare(
-                "SELECT w.task_id FROM task_workspace w JOIN task t ON t.id=w.task_id
+                "SELECT d.machine_id FROM task_workspace w JOIN task t ON t.id=w.task_id
+                 JOIN directory d ON d.id=w.directory_id
                  JOIN project p ON p.id=t.project_id WHERE t.id=?1 AND t.workspace_mode='worktree'
                  AND t.archived_at IS NULL AND p.archived=0 AND p.deleted_at IS NULL
-                 AND p.machine_id IN ('primary', ?4) AND COALESCE(t.machine_id, ?4) IN ('primary', ?4)
                  AND w.position=0 AND w.path IS NULL
                  AND (?2='' OR ?2=w.directory_id) AND (?3='' OR ?3=p.id OR ?3=w.directory_id);",
             )?
@@ -1352,8 +1352,12 @@ priv fn dterm_handle_open(
             q.bind_text(1, task)?
             q.bind_text(2, acp_json_opt_str(doc, "directoryId") ?? "")?
             q.bind_text(3, acp_json_opt_str(doc, "projectId") ?? "")?
-            q.bind_text(4, primary_id)?
-            if q.step()? is .Row { let _ = task_checkout(db, task, rt.worktrees_dir)? }
+            if q.step()? is .Row {
+                let dm = q.column_text(0)?
+                let is_remote = !api_same_machine(dm, primary_id, primary_id)
+                let owner_mid = if is_remote { dm } else { primary_id.clone() }
+                let _ = task_checkout_run_with_reclaim(db, mut rt, task, owner_mid, is_remote, now_ms)?
+            }
         }
         if prepare is .Err(_) {
             return .Err { message: "Could not prepare the task worktree", problem_code: .Some("no_workspace") }

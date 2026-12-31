@@ -1,0 +1,1331 @@
+namespace yuki_server
+
+// ============================================================================
+// LayerFS v2.0.1 Slots, Limit Updates, Install/Verify, Guide & JSON Codecs
+// (`native/server/layerfs_slots.blood`)
+//
+// Single-source-of-truth slot snapshot/matching, machine limit updates,
+// package unpack + real v2.0.1 mount/write/commit/unmount verification,
+// guide inspection, and canonical wire/client JSON codecs shared by local
+// Host and Remote Daemon.
+// Mirrors `packages/reposcan/src/layerfs/{slots,install}.ts`.
+// ============================================================================
+
+priv const LFS_PROC_MOUNTS_CAP: u64 = 524_288u64
+priv const LFS_MAX_PACKAGE_BYTES: i64 = 2_147_483_648i64
+priv const LFS_TAR_TIMEOUT_MS: u64 = 180_000u64
+priv const LFS_TAR_MAX_STDOUT: u64 = 8_388_608u64
+priv const LFS_CURL_TIMEOUT_MS: u64 = 900_000u64
+
+// ============================================================================
+// Public Structs (Shared Across Host, Remote Daemon & `layerfs_workspace.blood`)
+// ============================================================================
+
+pub struct RawSandboxSlot {
+    pub workspace: str
+    pub branch: str
+    pub path: str
+    pub retained: bool
+}
+
+pub struct RawSandboxState {
+    pub daemon_running: bool
+    pub daemon_tasks_mounted: i64
+    pub sandbox_capacity: Option<i64>
+    pub is_fuse_route: bool
+    pub entries: Vec<RawSandboxSlot>
+}
+
+pub struct LayerMountSlots {
+    pub mounted_count: i64
+    pub max_workspaces: i64
+    pub daemon_running: bool
+}
+
+pub struct LayerMountSlot {
+    pub workspace: str
+    pub branch: str
+    pub path: str
+    pub claimed_path: Option<str>
+    pub directory_id: Option<str>
+    pub ready: Option<bool>
+    pub ghost: bool
+    pub retained: bool
+}
+
+pub struct LayerMountSnapshot {
+    pub slots: LayerMountSlots
+    pub slot_entries: Vec<LayerMountSlot>
+}
+
+pub struct LayerMatchedSlots {
+    pub layer_mounted: Map<str, bool>
+    pub layer_slot_entries: Vec<LayerMountSlot>
+}
+
+pub struct LayerUpdateLimitResult {
+    pub ok: bool
+    pub max_workspaces: Option<i64>
+    pub reason: Option<str>
+    pub detail: Option<str>
+    pub slots: Option<LayerMountSlots>
+}
+
+pub struct LayerManageResult {
+    pub status: str
+    pub detail: Option<str>
+}
+
+pub struct LayerGuideResult {
+    pub status: str
+    pub checks: Option<LayerChecks>
+    pub installed: Option<bool>
+    pub storage: Option<LayerStorage>
+    pub slots: Option<LayerMountSlots>
+    pub install_dir: Option<str>
+    pub build_dir: Option<str>
+}
+
+// ============================================================================
+// Local Helpers
+// ============================================================================
+
+priv fn lfs_slots_valid_limit(v: i64) -> bool {
+    v >= LFS_MIN_WORKSPACES && v <= LFS_MAX_WORKSPACES
+}
+
+priv fn lfs_slots_ensure_dir_0700(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = layerfs_dirname(dir)
+    if !parent.is_empty() && parent != dir && parent != "." {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(err) {
+            return .Err("failed to create parent dir $parent: ${err.kind.message()}")
+        }
+    }
+    match try std.sys.Fs.create_dir_mode(dir, 448u32) {
+        .Ok(_) | .Err(std.sys.IoError { kind: .Exists, .. }) => .Ok(()),
+        .Err(err) => .Err("failed to create dir $dir: ${err.kind.message()}"),
+    }
+}
+
+priv fn lfs_slots_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+priv fn lfs_slots_write_file(path: str, content: str, mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode) {
+        .Ok(f) => f,
+        .Err(err) => return .Err("failed to open $path: ${err.kind.message()}"),
+    }
+    let w = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match w {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err("failed to write $path: ${err.kind.message()}"),
+    }
+}
+
+priv fn lfs_slots_error_summary(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(if raw.len() < 400u64 { raw.len() } else { 400u64 })
+    let prev_ws = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if is_ws {
+            if !prev_ws && out.len() < 400u64 { out.push_byte(' ') }
+            prev_ws = true
+        } else {
+            if out.len() >= 400u64 { break }
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    let text = out.into_str_lossy().trim()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn lfs_slots_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn lfs_slots_contains_word(haystack: str, word: str) -> bool {
+    let n = haystack.len()
+    let m = word.len()
+    if m == 0u64 || m > n { return false }
+    let pos: u64 = 0u64
+    while pos + m <= n {
+        let idx = try { haystack.find_from(word, pos)? } catch { NotFound => return false }
+        let left_ok = idx == 0u64 || !lfs_slots_is_word_byte(haystack.byte(idx - 1u64))
+        let right_ok = idx + m >= n || !lfs_slots_is_word_byte(haystack.byte(idx + m))
+        if left_ok && right_ok { return true }
+        pos = idx + 1u64
+    }
+    false
+}
+
+// ============================================================================
+// `/proc/mounts`, `.unmount` Sidecar & Raw Sandbox Slots (`slots.ts`)
+// ============================================================================
+
+/// Decodes Linux `/proc/mounts` octal escape sequences such as `\040` -> `' '`.
+pub fn layerfs_unescape_mount_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == '\\' && i + 3u64 < n {
+            let d0 = raw.byte(i + 1u64)
+            let d1 = raw.byte(i + 2u64)
+            let d2 = raw.byte(i + 3u64)
+            if d0 >= '0' && d0 <= '7' && d1 >= '0' && d1 <= '7' && d2 >= '0' && d2 <= '7' {
+                let val = ((d0 - '0').to_u64() * 64u64) + ((d1 - '0').to_u64() * 8u64) + (d2 - '0').to_u64()
+                if val <= 255u64 {
+                    out.push_byte(val.to_u8())
+                    i += 4u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Reads active Linux mountpoints from `/proc/mounts` without trusting procfs `st_size`.
+/// Returns `.None` outside Linux or if `/proc/mounts` cannot be read.
+pub fn layerfs_read_linux_mount_points() -> Option<Set<str>> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let .Ok(fd) = try std.sys.Fs.open("/proc/mounts", .Read) else { return .None }
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let ok = loop {
+        if buf.len() >= LFS_PROC_MOUNTS_CAP { break true }
+        let got: i64 = try { std.sys.Fs.read_some(fd, mut buf)?.to_i64() } catch { std.sys.IoError { .. } => -1i64 }
+        if got < 0i64 { break false }
+        if got == 0i64 { break true }
+        continue
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { return .None }
+    let text = buf.into_str_lossy()
+    let points: Set<str> = Set.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let fields = line.split(" ")
+        if fields.len() >= 2u64 && !fields[1].is_empty() {
+            let _ = points.insert(std.path.normalize(layerfs_unescape_mount_path(fields[1])))
+        }
+    }
+    .Some(points)
+}
+
+/// Fail-closed check of a `<sha256>.unmount` sidecar: unreadable/oversized/non-file => `true` (retained).
+pub fn layerfs_is_unmount_file_retained(file_path: str) -> bool needs { std.sys.Fs, PtyFfi } {
+    let .Ok(info) = pty_lstat_meta(file_path) else { return true }
+    if info.kind != 1i64 || info.size_bytes > 65_536i64 { return true }
+    let .Some(raw) = lfs_slots_read_text(file_path) else { return true }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if host_json_parse_object(mut cur) is .Ok(doc) {
+        if acp_json_opt_str(doc, "state") is .Some(st) {
+            return st == "Retained"
+        }
+    }
+    lfs_slots_contains_word(raw, "Retained")
+}
+
+priv fn lfs_slots_read_configured_max(wt_root: str, machine: str) -> Option<i64> needs { std.sys.Fs, PtyFfi } {
+    let rec_path = std.path.join(
+        std.path.join(std.path.join(std.path.join(std.path.join(std.path.join(wt_root, ".layerfs"), "runtime"), "home"), "machine"), machine),
+        "record.json",
+    )
+    let .Ok(raw) = layerfs_read_json_record(rec_path) else { return .None }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut c) else { return .None }
+    match acp_json_opt_i64(doc, "workspaces") {
+        .Some(v) if lfs_slots_valid_limit(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn lfs_slots_read_workspace_records(wt_root: str) -> Map<str, RawSandboxSlot> needs { std.sys.Fs, PtyFfi } {
+    let out: Map<str, RawSandboxSlot> = Map.new()
+    let registry = std.path.join(
+        std.path.join(std.path.join(std.path.join(std.path.join(wt_root, ".layerfs"), "runtime"), "home"), "sandbox"),
+        std.path.join("host", "workspace"),
+    )
+    let .Ok(entries) = try std.sys.Fs.list(registry) else { return out }
+    let file_set: Set<str> = Set.new()
+    for i in 0..entries.len() { let _ = file_set.insert(entries[i].name.clone()) }
+    for i in 0..entries.len() {
+        let fname = entries[i].name
+        if fname.len() != 69u64 || !fname.ends_with(".json") || !layerfs_is_sha256_hex(fname[0u64..64u64]) { continue }
+        let .Ok(raw) = layerfs_read_json_record(std.path.join(registry, fname)) else { continue }
+        let b = host_str_bytes(raw)
+        let c = std.json.Cursor.new(b.view_of())
+        let .Ok(doc) = host_json_parse_object(mut c) else { continue }
+        let .Some(name) = acp_json_opt_str(doc, "name") else { continue }
+        if name.is_empty() || acp_json_opt_i64(doc, "v") != .Some(1i64) || acp_json_opt_str(doc, "store") != .Some("tasks") { continue }
+        let workspace = "host:$name"
+        let branch = match acp_json_opt_str(doc, "branch") {
+            .Some(br) if !br.is_empty() => br,
+            _ => name.clone(),
+        }
+        let raw_path = match acp_json_opt_str(doc, "path") {
+            .Some(p) if !p.is_empty() => std.path.normalize(p),
+            _ => "",
+        }
+        let unmount_name = "${fname[0u64..64u64]}.unmount"
+        let retained = if file_set.contains(unmount_name) {
+            layerfs_is_unmount_file_retained(std.path.join(registry, unmount_name))
+        } else { false }
+        out.insert(workspace.clone(), RawSandboxSlot { workspace, branch, path: raw_path, retained })
+    }
+    out
+}
+
+priv fn lfs_slots_is_retained_item(doc: std.json.Cursor) -> bool {
+    if acp_json_opt_str(doc, "state") == .Some("busy") {
+        if acp_json_opt_field(doc, "op") is .Some(op_cur) {
+            if acp_json_opt_str(op_cur, "name") == .Some("unmount") { return true }
+        }
+    }
+    if acp_json_opt_str(doc, "reason") is .Some(reason) {
+        return std.text.ascii_lower_str(reason).contains("retained")
+    }
+    false
+}
+
+/// Combines `sandbox get host --detail --json` with on-disk `workspace/*.json` + `.unmount` records
+/// without probing any sibling mountpoints. Fail-closed (`.None`) on non-`NotFound` CLI errors.
+pub fn layerfs_read_raw_sandbox_slots(
+    wt_root: str,
+    bin: str,
+) -> Option<RawSandboxState> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let by_handle: Map<str, RawSandboxSlot> = Map.new()
+    let daemon_running = false
+    let daemon_tasks_mounted: i64 = 0i64
+    let sandbox_capacity: Option<i64> = .None
+    let is_fuse_route = false
+
+    let layer_dir = std.path.join(wt_root, ".layerfs")
+    match layerfs_cli_call(bin, layer_dir, ["sandbox", "get", "host", "--detail"], LFS_CLI_TIMEOUT_MS) {
+        .Ok(raw) => {
+            let b = host_str_bytes(raw)
+            let c = std.json.Cursor.new(b.view_of())
+            if host_json_parse_object(mut c) is .Ok(doc) {
+                if acp_json_opt_i64(doc, "workspace_capacity") is .Some(cap) && lfs_slots_valid_limit(cap) {
+                    sandbox_capacity = .Some(cap)
+                }
+                if acp_json_opt_str(doc, "route") is .Some(rt) && rt.starts_with("fuse") {
+                    is_fuse_route = true
+                }
+                if acp_json_opt_field(doc, "daemons") is .Some(daemons_cur) {
+                    let arr = daemons_cur
+                    loop {
+                        let .Ok(.Some(el)) = try arr.next_elem() else { break }
+                        if acp_json_opt_bool(el, "started") == .Some(true) && acp_json_opt_bool(el, "ended") == .Some(false) {
+                            daemon_running = true
+                        }
+                        if acp_json_opt_str(el, "store") == .Some("tasks") {
+                            if acp_json_opt_i64(el, "mounted") is .Some(m) && m > daemon_tasks_mounted {
+                                daemon_tasks_mounted = m
+                            }
+                        }
+                        continue
+                    }
+                }
+                if acp_json_opt_field(doc, "workspaces") is .Some(ws_cur) {
+                    let arr = ws_cur
+                    loop {
+                        let .Ok(.Some(el)) = try arr.next_elem() else { break }
+                        let .Some(workspace) = acp_json_opt_str(el, "workspace") else { continue }
+                        let branch = match acp_json_opt_str(el, "branch") {
+                            .Some(br) if !br.is_empty() => br,
+                            _ => if workspace.starts_with("host:") { workspace[5u64..workspace.len()].clone() } else { workspace.clone() },
+                        }
+                        let raw_path = match acp_json_opt_str(el, "path") {
+                            .Some(p) if !p.is_empty() => std.path.normalize(p),
+                            _ => "",
+                        }
+                        let retained = lfs_slots_is_retained_item(el)
+                        by_handle.insert(workspace.clone(), RawSandboxSlot { workspace, branch, path: raw_path, retained })
+                        continue
+                    }
+                }
+            }
+        },
+        .Err(err) => {
+            if !(err.parsed is .Some(p) && p.error == .Some("NotFound")) {
+                return .None
+            }
+        },
+    }
+
+    let disk = lfs_slots_read_workspace_records(wt_root)
+    let dkeys = disk.keys_view()
+    for i in 0..dkeys.len {
+        let h = dkeys[i]
+        let .Some(de) = disk.get_view(h) else { continue }
+        match by_handle.get_view(h) {
+            .None => {
+                by_handle.insert(h.clone(), RawSandboxSlot {
+                    workspace: de.workspace.clone(),
+                    branch: de.branch.clone(),
+                    path: de.path.clone(),
+                    retained: de.retained,
+                })
+            },
+            .Some(ex) => {
+                let merged_path = if ex.path.is_empty() && !de.path.is_empty() { de.path.clone() } else { ex.path.clone() }
+                let merged_ret = ex.retained || de.retained
+                by_handle.insert(h.clone(), RawSandboxSlot {
+                    workspace: ex.workspace.clone(),
+                    branch: ex.branch.clone(),
+                    path: merged_path,
+                    retained: merged_ret,
+                })
+            },
+        }
+    }
+
+    let entries: Vec<RawSandboxSlot> = Vec.with_capacity(by_handle.len())
+    let keys = by_handle.keys_view()
+    for i in 0..keys.len {
+        if by_handle.get_view(keys[i]) is .Some(s) {
+            entries.push(RawSandboxSlot {
+                workspace: s.workspace.clone(),
+                branch: s.branch.clone(),
+                path: s.path.clone(),
+                retained: s.retained,
+            })
+        }
+    }
+    .Some(RawSandboxState { daemon_running, daemon_tasks_mounted, sandbox_capacity, is_fuse_route, entries })
+}
+
+priv fn lfs_slots_normalize_path(slot_path: str, root: str, canonical_root: str) -> str {
+    if slot_path.is_empty() { return "" }
+    let norm = std.path.normalize(slot_path)
+    let parent = layerfs_dirname(norm)
+    if parent == root || parent == canonical_root {
+        std.path.join(root, layerfs_basename(norm))
+    } else {
+        norm
+    }
+}
+
+priv fn lfs_slots_canonicalize_parent(slot_path: str) -> str needs { std.sys.Fs } {
+    let norm = std.path.normalize(slot_path)
+    let parent = layerfs_dirname(norm)
+    let real_parent = match try std.sys.Fs.resolve(parent) { .Ok(r) => r, .Err(_) => parent }
+    std.path.join(real_parent, layerfs_basename(norm))
+}
+
+priv fn lfs_slots_read_record_meta(
+    norm_path: str,
+    root: str,
+    canonical_root: str,
+    layer_dir: str,
+    branch: str,
+) -> (Option<str>, Option<bool>) needs { std.sys.Fs, PtyFfi } {
+    if norm_path.is_empty() { return (.None, .None) }
+    let parent = layerfs_dirname(norm_path)
+    let name = layerfs_basename(norm_path)
+    if (parent != root && parent != canonical_root) || layerfs_parse_worktree_dir_number(name).is_none() {
+        return (.None, .None)
+    }
+    let .Ok(raw) = layerfs_read_json_record(std.path.join(layer_dir, "$name.json")) else { return (.None, .None) }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut c) else { return (.None, .None) }
+    let .Some(rec) = layerfs_parse_record_data(doc) else { return (.None, .None) }
+    if rec.id != branch { return (.None, .None) }
+    (.Some(rec.directory), .Some(rec.ready))
+}
+
+/// Read-only probe of LayerFS host-sandbox mount slot usage and configured capacity.
+/// Never initializes `home` and never creates directories.
+pub fn layerfs_layer_mount_snapshot(
+    wt_root: str,
+    include_when_inactive: bool,
+) -> Option<LayerMountSnapshot> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(machine) = layerfs_host_machine_name() else { return .None }
+    let root = std.path.normalize(wt_root)
+    let settings: Option<LayerSettings> = match layerfs_layer_settings(root) { .Ok(s) => s, .Err(_) => .None }
+    let .Ok(.Some(bin)) = layerfs_installed_layer(root, settings, true) else { return .None }
+    if bin.is_empty() { return .None }
+
+    let home_dir = std.path.join(std.path.join(std.path.join(root, ".layerfs"), "runtime"), "home")
+    let home_is_dir = match pty_lstat_meta(home_dir) { .Ok(m) => m.kind == 2i64, .Err(_) => false }
+    if !home_is_dir {
+        if !include_when_inactive {
+            let active = match layerfs_layer_binary(root, false) { .Ok(.Some(_)) => true, _ => false }
+            if !active { return .None }
+        }
+        return .Some(LayerMountSnapshot {
+            slots: LayerMountSlots { mounted_count: 0i64, max_workspaces: LFS_DEFAULT_WORKSPACES, daemon_running: false },
+            slot_entries: [],
+        })
+    }
+
+    let configured_max = lfs_slots_read_configured_max(root, machine)
+    let .Some(raw) = layerfs_read_raw_sandbox_slots(root, bin) else { return .None }
+    let canonical_root = match try std.sys.Fs.resolve(root) { .Ok(r) => r, .Err(_) => root.clone() }
+    let layer_dir = std.path.join(root, ".layerfs")
+    let linux_mounts: Option<Set<str>> = if raw.is_fuse_route { layerfs_read_linux_mount_points() } else { .None }
+
+    let slot_entries: Vec<LayerMountSlot> = Vec.with_capacity(raw.entries.len())
+    for i in 0..raw.entries.len() {
+        let e = raw.entries[i]
+        let norm_path = lfs_slots_normalize_path(e.path, root, canonical_root)
+        let ghost = false
+        if e.path.is_empty() {
+            ghost = true
+        } else {
+            let st: LayerMountState = match layerfs_probe_mount(e.path) { .Ok(s) => s, .Err(_) => .Broken }
+            if st == .Unmounted {
+                ghost = true
+            } else if st == .Mounted {
+                if linux_mounts is .Some(lm) {
+                    let canon_slot = lfs_slots_canonicalize_parent(e.path)
+                    if !lm.contains(std.path.normalize(e.path)) && !lm.contains(canon_slot) {
+                        ghost = true
+                    }
+                }
+            }
+        }
+        let (dir_id, ready_opt) = lfs_slots_read_record_meta(norm_path, root, canonical_root, layer_dir, e.branch)
+        let out_path = if !norm_path.is_empty() { norm_path } else { e.path.clone() }
+        slot_entries.push(LayerMountSlot {
+            workspace: e.workspace.clone(),
+            branch: e.branch.clone(),
+            path: out_path,
+            claimed_path: .None,
+            directory_id: dir_id,
+            ready: ready_opt,
+            ghost,
+            retained: e.retained,
+        })
+    }
+
+    let entry_count = slot_entries.len().to_i64()
+    let mounted_count = if entry_count > raw.daemon_tasks_mounted { entry_count } else { raw.daemon_tasks_mounted }
+    if !include_when_inactive && mounted_count == 0i64 {
+        let active = match layerfs_layer_binary(root, false) { .Ok(.Some(_)) => true, _ => false }
+        if !active { return .None }
+    }
+    let max_workspaces = if !raw.daemon_running && configured_max is .Some(cm) {
+        cm
+    } else {
+        raw.sandbox_capacity ?? configured_max ?? LFS_DEFAULT_WORKSPACES
+    }
+    .Some(LayerMountSnapshot {
+        slots: LayerMountSlots { mounted_count, max_workspaces, daemon_running: raw.daemon_running },
+        slot_entries,
+    })
+}
+
+priv fn lfs_slots_find_index(
+    raw_path: str,
+    root: str,
+    canonical_root: str,
+    layer_dir: str,
+    by_path: Map<str, u64>,
+    by_handle: Map<str, u64>,
+    mut rec_cache: Map<str, Option<str>>,
+) -> Option<u64> needs { std.sys.Fs, PtyFfi } {
+    let norm = std.path.normalize(raw_path)
+    if by_path.lookup(norm) is .Some(idx) { return .Some(idx) }
+    let parent = layerfs_dirname(norm)
+    let name = layerfs_basename(norm)
+    if parent != root && parent != canonical_root { return .None }
+    if by_path.lookup(std.path.join(canonical_root, name)) is .Some(idx) { return .Some(idx) }
+    if layerfs_parse_worktree_dir_number(name).is_none() { return .None }
+    let handle_opt: Option<str> = match rec_cache.get_view(name) {
+        .Some(cached) => match cached { .Some(h) => .Some(h.clone()), .None => .None },
+        .None => {
+            let resolved: Option<str> = match layerfs_read_json_record(std.path.join(layer_dir, "$name.json")) {
+                .Ok(raw) => {
+                    let b = host_str_bytes(raw)
+                    let c = std.json.Cursor.new(b.view_of())
+                    match host_json_parse_object(mut c) {
+                        .Ok(doc) => match layerfs_parse_record_data(doc) {
+                            .Some(rec) => .Some("host:${rec.id}"),
+                            .None => .None,
+                        },
+                        .Err(_) => .None,
+                    }
+                },
+                .Err(_) => .None,
+            }
+            rec_cache.insert(name.clone(), match resolved { .Some(h) => .Some(h.clone()), .None => .None })
+            resolved
+        },
+    }
+    match handle_opt {
+        .Some(h) => by_handle.lookup(h),
+        .None => .None,
+    }
+}
+
+/// Single-pass attribution joining host-provided `claimed` and `leftover_paths` against `snap.slot_entries`.
+pub fn layerfs_match_layer_slots(
+    wt_root: str,
+    claimed: Vec<str>,
+    leftover_paths: Vec<str>,
+    snap: LayerMountSnapshot,
+) -> LayerMatchedSlots needs { std.sys.Fs, PtyFfi } {
+    let layer_mounted: Map<str, bool> = Map.new()
+    if snap.slot_entries.is_empty() {
+        return LayerMatchedSlots { layer_mounted, layer_slot_entries: [] }
+    }
+    let root = std.path.normalize(wt_root)
+    let canonical_root = match try std.sys.Fs.resolve(root) { .Ok(r) => r, .Err(_) => root.clone() }
+    let layer_dir = std.path.join(root, ".layerfs")
+
+    let by_path: Map<str, u64> = Map.new()
+    let by_handle: Map<str, u64> = Map.new()
+    for i in 0..snap.slot_entries.len() {
+        let s = snap.slot_entries[i]
+        by_handle.insert(s.workspace.clone(), i)
+        if !s.path.is_empty() {
+            let norm = std.path.normalize(s.path)
+            by_path.insert(norm.clone(), i)
+            let parent = layerfs_dirname(norm)
+            let name = layerfs_basename(norm)
+            if parent == root || parent == canonical_root {
+                by_path.insert(std.path.join(root, name), i)
+                by_path.insert(std.path.join(canonical_root, name), i)
+            }
+        }
+    }
+
+    let rec_cache: Map<str, Option<str>> = Map.new()
+    let claimed_by_slot: Map<u64, str> = Map.new()
+    for i in 0..claimed.len() {
+        let p = claimed[i]
+        if lfs_slots_find_index(p, root, canonical_root, layer_dir, by_path, by_handle, mut rec_cache) is .Some(idx) {
+            layer_mounted.insert(p.clone(), true)
+            if !claimed_by_slot.contains(idx) { claimed_by_slot.insert(idx, p.clone()) }
+        }
+    }
+    for i in 0..leftover_paths.len() {
+        let p = leftover_paths[i]
+        if lfs_slots_find_index(p, root, canonical_root, layer_dir, by_path, by_handle, mut rec_cache) is .Some(_) {
+            layer_mounted.insert(p.clone(), true)
+        }
+    }
+
+    let out_entries: Vec<LayerMountSlot> = Vec.with_capacity(snap.slot_entries.len())
+    for i in 0..snap.slot_entries.len() {
+        let s = snap.slot_entries[i]
+        let cp: Option<str> = match claimed_by_slot.get_view(i) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => match s.claimed_path { .Some(old) => .Some(old.clone()), .None => .None },
+        }
+        let did: Option<str> = match s.directory_id { .Some(d) => .Some(d.clone()), .None => .None }
+        out_entries.push(LayerMountSlot {
+            workspace: s.workspace.clone(),
+            branch: s.branch.clone(),
+            path: s.path.clone(),
+            claimed_path: cp,
+            directory_id: did,
+            ready: s.ready,
+            ghost: s.ghost,
+            retained: s.retained,
+        })
+    }
+    LayerMatchedSlots { layer_mounted, layer_slot_entries: out_entries }
+}
+
+// ============================================================================
+// Workspace Capacity Limit Update (`slots.ts:602-673`)
+// ============================================================================
+
+/// Updates per-daemon max workspaces (1..=256) via `layerfs machine update <linux-host|macos-host> --workspaces <K> --detail --json`.
+pub fn layerfs_set_max_workspaces(
+    wt_root: str,
+    max_ws: i64,
+) -> LayerUpdateLimitResult needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !lfs_slots_valid_limit(max_ws) {
+        return LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some("invalid"), detail: .None, slots: .None }
+    }
+    let .Some(machine) = layerfs_host_machine_name() else {
+        return LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some("unavailable"), detail: .None, slots: .None }
+    }
+    let root = std.path.normalize(wt_root)
+    let settings: Option<LayerSettings> = match layerfs_layer_settings(root) { .Ok(s) => s, .Err(_) => .None }
+    let .Ok(.Some(bin)) = layerfs_installed_layer(root, settings, true) else {
+        return LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some("unavailable"), detail: .None, slots: .None }
+    }
+    if bin.is_empty() {
+        return LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some("unavailable"), detail: .None, slots: .None }
+    }
+    let layer_dir = std.path.join(root, ".layerfs")
+    if lfs_slots_ensure_dir_0700(layer_dir) is .Err(msg) {
+        return LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some("failed"), detail: .Some(msg), slots: .None }
+    }
+    if layerfs_cli_call(bin, layer_dir, ["home", "init"], LFS_CLI_TIMEOUT_MS) is .Err(err) {
+        let slots: Option<LayerMountSlots> = match layerfs_layer_mount_snapshot(root, true) { .Some(s) => .Some(s.slots), .None => .None }
+        let fallback = err.detail.clone()
+        let det = match err.parsed { .Some(p) => p.message ?? fallback, .None => fallback }
+        return LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some("failed"), detail: .Some(det), slots }
+    }
+    match layerfs_cli_call(bin, layer_dir, ["machine", "update", machine, "--workspaces", "$max_ws", "--detail"], LFS_CLI_TIMEOUT_MS) {
+        .Ok(raw) => {
+            let b = host_str_bytes(raw)
+            let c = std.json.Cursor.new(b.view_of())
+            let ok_flag = match host_json_parse_object(mut c) {
+                .Ok(doc) => acp_json_opt_bool(doc, "ok") == .Some(true),
+                .Err(_) => false,
+            }
+            if !ok_flag {
+                return LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some("failed"), detail: .None, slots: .None }
+            }
+            let slots = match layerfs_layer_mount_snapshot(root, true) {
+                .Some(s) => s.slots,
+                .None => LayerMountSlots { mounted_count: 0i64, max_workspaces: max_ws, daemon_running: false },
+            }
+            LayerUpdateLimitResult { ok: true, max_workspaces: .Some(slots.max_workspaces), reason: .None, detail: .None, slots: .Some(slots) }
+        },
+        .Err(err) => {
+            let slots: Option<LayerMountSlots> = match layerfs_layer_mount_snapshot(root, true) { .Some(s) => .Some(s.slots), .None => .None }
+            let fallback = err.detail.clone()
+            let (reason, det): (str, Option<str>) = match err.parsed {
+                .Some(p) => {
+                    let r = match p.error {
+                        .Some("InUse") => "inUse",
+                        .Some("InvalidInput") => "invalid",
+                        _ => "failed",
+                    }
+                    let d: Option<str> = match p.message {
+                        .Some(m) if !m.is_empty() => .Some(m),
+                        _ => if fallback.is_empty() { .None } else { .Some(fallback) },
+                    }
+                    (r, d)
+                },
+                .None => ("failed", if fallback.is_empty() { .None } else { .Some(fallback) }),
+            }
+            LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some(reason), detail: det, slots }
+        },
+    }
+}
+
+// ============================================================================
+// Package Unpack, Real v2.0.1 Mount Verification, Manage & Guide (`install.ts`)
+// ============================================================================
+
+priv fn lfs_tar_entry_valid(name: str) -> bool {
+    if !(name.starts_with("bin/") || name.starts_with("bundle/") || name == "LICENSE") { return false }
+    for i in 0..name.len() {
+        if name.byte(i) == '\\' { return false }
+    }
+    let segs = name.split("/")
+    for i in 0..segs.len() {
+        if segs[i] == ".." { return false }
+    }
+    true
+}
+
+/// Downloads (HTTPS, no redirects, <= 2 GiB) or reads local `<package_dir>/<sha256>.tar.gz`,
+/// verifies SHA-256, validates tar entries & file modes, extracts into a temp dir, verifies
+/// `layerfs_complete_layer_binary(build/bin/layerfs, false)`, and atomically renames to `tools/<sha256>`.
+/// Returns `.None` on success, or `.Some("checksumFailed" | "downloadFailed")`.
+pub fn layerfs_unpack_package(
+    wt_root: str,
+    package_dir: str,
+    pin: LayerPackagePin,
+) -> Option<str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !layerfs_valid_package_pin(pin.url, pin.sha256) { return .Some("checksumFailed") }
+    let final_dir = layerfs_package_folder(wt_root, pin.sha256)
+    let tools_dir = std.path.join(std.path.join(wt_root, ".layerfs"), "tools")
+    if lfs_slots_ensure_dir_0700(tools_dir) is .Err(_) { return .Some("downloadFailed") }
+    let rand_id = match try host_random_id("download-", 8u64) { .Ok(s) => s, .Err(_) => return .Some("downloadFailed") }
+    let temp = std.path.join(tools_dir, rand_id)
+    if lfs_slots_ensure_dir_0700(temp) is .Err(_) { return .Some("downloadFailed") }
+    defer { std.sys.Fs.remove_tree(temp) ?? () }
+
+    let archive = std.path.join(temp, "layerfs.tar.gz")
+    let build = std.path.join(temp, "build")
+    if !pin.url.is_empty() {
+        let dl_ok = match try ws_cmd_run(
+            "curl",
+            .None,
+            ["-q", "--proto", "=https", "--tlsv1.2", "-fsS", "--max-redirs", "0", "--max-filesize", "2147483648", "-o", archive.clone(), pin.url.clone()],
+            [],
+            LFS_CURL_TIMEOUT_MS,
+            4096u64,
+        ) {
+            .Ok(r) if r.ok => true,
+            _ => false,
+        }
+        if !dl_ok { return .Some("downloadFailed") }
+    } else {
+        let src = std.path.join(package_dir, "${pin.sha256}.tar.gz")
+        let .Ok(st) = pty_stat_meta(src) else { return .Some("downloadFailed") }
+        if st.kind != 1i64 || st.size_bytes <= 0i64 || st.size_bytes > LFS_MAX_PACKAGE_BYTES { return .Some("downloadFailed") }
+        let .Ok(raw_local) = try std.sys.Fs.read(src) else { return .Some("downloadFailed") }
+        let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(archive), .CreateNew, 384u32) else { return .Some("downloadFailed") }
+        let w = try std.sys.Fs.write_all(fd, raw_local.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        if w is .Err(_) { return .Some("downloadFailed") }
+    }
+
+    let .Ok(arch_st) = pty_stat_meta(archive) else { return .Some("downloadFailed") }
+    if arch_st.kind != 1i64 || arch_st.size_bytes > LFS_MAX_PACKAGE_BYTES { return .Some("downloadFailed") }
+    let .Ok(raw_bytes) = try std.sys.Fs.read(archive) else { return .Some("downloadFailed") }
+    if host_sha256_hex(raw_bytes.view_of()) != pin.sha256 { return .Some("checksumFailed") }
+
+    let tar_env: Vec<(str, str)> = [("TAR_OPTIONS", ""), ("LC_ALL", "C")]
+    let list_out = match try ws_cmd_run("tar", .None, ["-tzf", archive.clone()], tar_env.clone(), LFS_TAR_TIMEOUT_MS, LFS_TAR_MAX_STDOUT) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Some("checksumFailed"),
+    }
+    let types_out = match try ws_cmd_run("tar", .None, ["-tvzf", archive.clone()], tar_env.clone(), LFS_TAR_TIMEOUT_MS, LFS_TAR_MAX_STDOUT) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Some("checksumFailed"),
+    }
+    let l_lines = list_out.lines()
+    for i in 0..l_lines.len() {
+        let nm = l_lines[i]
+        if nm.is_empty() { continue }
+        if !lfs_tar_entry_valid(nm) { return .Some("checksumFailed") }
+    }
+    let t_lines = types_out.lines()
+    for i in 0..t_lines.len() {
+        let ln = t_lines[i]
+        if ln.is_empty() { continue }
+        let ch = ln.byte(0u64)
+        if ch != '-' && ch != 'd' { return .Some("checksumFailed") }
+    }
+
+    if lfs_slots_ensure_dir_0700(build) is .Err(_) { return .Some("downloadFailed") }
+    let ext_ok = match try ws_cmd_run("tar", .None, ["-xzf", archive, "-C", build.clone()], tar_env, LFS_TAR_TIMEOUT_MS, 65_536u64) {
+        .Ok(r) if r.ok => true,
+        _ => false,
+    }
+    if !ext_ok { return .Some("downloadFailed") }
+    let extracted_bin = std.path.join(std.path.join(build, "bin"), "layerfs")
+    if !layerfs_complete_layer_binary(extracted_bin, false) { return .Some("checksumFailed") }
+    if (try std.sys.Fs.rename(build, final_dir)) is .Err(_) { return .Some("downloadFailed") }
+    .None
+}
+
+/// Real end-to-end v2.0.1 mount/read/write/commit/unmount/cleanup probe (`install.ts:204-273`).
+/// Rejects version mismatch (e.g. `2.0.0` != `2.0.1`) and keeps a busy mount intact on failure.
+pub fn layerfs_verify_mount(
+    wt_root: str,
+    bin: str,
+) -> Result<(), str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base = std.path.join(wt_root, ".layerfs")
+    lfs_slots_ensure_dir_0700(base)?
+    let project = "tasks/check"
+    let src_id = match try host_random_id("source-", 8u64) { .Ok(s) => s, .Err(e) => return .Err(e.format()) }
+    let source = std.path.join(base, src_id)
+    lfs_slots_ensure_dir_0700(source)?
+    let seed_res: Result<bool, str> = match lfs_slots_write_file(std.path.join(source, "check"), "ready", 384u32) {
+        .Ok(_) => match layerfs_cli_seed(bin, base, project, { => .Ok(source.clone()) }) {
+            .Ok(b) => .Ok(b),
+            .Err(err) => .Err(err.detail),
+        },
+        .Err(msg) => .Err(msg),
+    }
+    std.sys.Fs.remove_tree(source) ?? ()
+    let _ = seed_res?
+
+    let home_raw = match layerfs_cli_call(bin, base, ["home", "get"], LFS_CLI_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(err.detail),
+    }
+    let hb = host_str_bytes(home_raw)
+    let hc = std.json.Cursor.new(hb.view_of())
+    let .Ok(hdoc) = host_json_parse_object(mut hc) else { return .Err("Invalid LayerFS home reply") }
+    if acp_json_opt_str(hdoc, "state") != .Some("ready") { return .Err("LayerFS home is not ready") }
+    if acp_json_opt_str(hdoc, "version") != .Some(LFS_RELEASE_VERSION) {
+        return .Err("LayerFS version mismatch: expected $LFS_VERSION")
+    }
+
+    let name = match try host_random_id("check", 16u64) { .Ok(s) => s, .Err(e) => return .Err(e.format()) }
+    let chk_dir_name = match try host_random_id("check-", 8u64) { .Ok(s) => s, .Err(e) => return .Err(e.format()) }
+    let target_raw = std.path.join(base, chk_dir_name)
+    lfs_slots_ensure_dir_0700(target_raw)?
+    let target = match try std.sys.Fs.resolve(target_raw) {
+        .Ok(r) => r,
+        .Err(err) => {
+            std.sys.Fs.remove(target_raw) ?? ()
+            return .Err("failed to resolve verify dir: ${err.kind.message()}")
+        },
+    }
+    let handle = "host:$name"
+
+    if layerfs_cli_call(bin, base, ["branch", "fork", project.clone(), name.clone(), "main"], LFS_CLI_TIMEOUT_MS) is .Err(err) {
+        std.sys.Fs.remove(target) ?? ()
+        return .Err(err.detail)
+    }
+    let mount_raw = match layerfs_cli_call(
+        bin,
+        base,
+        ["workspace", "mount", project.clone(), name.clone(), "--host", "--path", target.clone(), "--name", name.clone()],
+        LFS_CLI_TIMEOUT_MS,
+    ) {
+        .Ok(r) => r,
+        .Err(err) => {
+            std.sys.Fs.remove(target) ?? ()
+            let _ = layerfs_cli_call(bin, base, ["branch", "remove", project.clone(), name.clone()], LFS_CLI_TIMEOUT_MS)
+            return .Err(err.detail)
+        },
+    }
+    let mb = host_str_bytes(mount_raw)
+    let mc = std.json.Cursor.new(mb.view_of())
+    let mount_ok = match host_json_parse_object(mut mc) {
+        .Ok(mdoc) => acp_json_opt_str(mdoc, "workspace") == .Some(handle.clone()) && acp_json_opt_str(mdoc, "path") == .Some(target.clone()),
+        .Err(_) => false,
+    }
+    let body_err: Option<str> = if !mount_ok {
+        .Some("Unexpected LayerFS mount")
+    } else {
+        let chk_file = std.path.join(target, "check")
+        if lfs_slots_read_text(chk_file) != .Some("ready") {
+            .Some("Invalid mount")
+        } else if lfs_slots_write_file(chk_file, name, 384u32) is .Err(msg) {
+            .Some(msg)
+        } else {
+            match layerfs_cli_call(bin, base, ["workspace", "commit", handle.clone(), "-m", "Check workspace"], LFS_CLI_TIMEOUT_MS) {
+                .Ok(c_raw) => {
+                    let cb = host_str_bytes(c_raw)
+                    let cc = std.json.Cursor.new(cb.view_of())
+                    let commit_ok = match host_json_parse_object(mut cc) {
+                        .Ok(cdoc) => match acp_json_opt_str(cdoc, "commit") { .Some(cs) if !cs.is_empty() => true, _ => false },
+                        .Err(_) => false,
+                    }
+                    if !commit_ok || lfs_slots_read_text(chk_file) != .Some(name.clone()) { .Some("Invalid save") } else { .None }
+                },
+                .Err(err) => .Some(err.detail),
+            }
+        }
+    }
+
+    // Unmount and tear down temp directory & branch (matching `install.ts:264-272` `finally`).
+    let cleanup_err: Option<str> = match layerfs_cli_call(bin, base, ["workspace", "unmount", handle], LFS_CLI_TIMEOUT_MS) {
+        .Ok(u_raw) => {
+            let ub = host_str_bytes(u_raw)
+            let uc = std.json.Cursor.new(ub.view_of())
+            let u_ok = match host_json_parse_object(mut uc) { .Ok(udoc) => acp_json_opt_bool(udoc, "ok") == .Some(true), .Err(_) => false }
+            if !u_ok {
+                .Some("Unmount failed")
+            } else if (try std.sys.Fs.remove(target)) is .Err(err) {
+                .Some("rmdir verify target failed: ${err.kind.message()}")
+            } else {
+                match layerfs_cli_call(bin, base, ["branch", "remove", project.clone(), name.clone()], LFS_CLI_TIMEOUT_MS) {
+                    .Ok(_) => .None,
+                    .Err(err) => .Some(err.detail),
+                }
+            }
+        },
+        .Err(err) => .Some(err.detail),
+    }
+
+    if body_err is .Some(msg) { return .Err(msg) }
+    if cleanup_err is .Some(msg) { return .Err(msg) }
+    .Ok(())
+}
+
+priv fn lfs_slots_selection(
+    bin_opt: Option<str>,
+    settings: Option<LayerSettings>,
+    packages: Map<str, LayerPackagePin>,
+) -> str needs { PtyFfi, std.sys.Env } {
+    let has_bin = match bin_opt { .Some(b) if !b.is_empty() => true, _ => false }
+    if !has_bin {
+        let key = "${server_platform()}-${layerfs_detect_host_arch()}"
+        let has_valid = match packages.get_view(key) {
+            .Some(pin) => layerfs_valid_package_pin(pin.url, pin.sha256),
+            .None => false,
+        }
+        return if has_valid { "installable" } else { "noPackage" }
+    }
+    if settings is .Some(s) {
+        return if s.enabled { "enabled" } else { "disabled" }
+    }
+    let env_nonempty = match std.sys.Env.var("YUKI_LAYERFS_BIN") { .Some(v) if !v.is_empty() => true, _ => false }
+    if (std.os.target() is .Linux) || env_nonempty { "automatic" } else { "available" }
+}
+
+/// Full LayerFS action state machine (`"status" | "install" | "disable"`) mirroring `install.ts:341-424`.
+pub fn layerfs_manage_detailed(
+    wt_root: str,
+    action: str,
+    packages: Map<str, LayerPackagePin>,
+    package_dir: str,
+    mut busy: Set<str>,
+) -> LayerManageResult needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let root = std.path.normalize(wt_root)
+    if busy.contains(root) {
+        return LayerManageResult { status: "installing", detail: .None }
+    }
+    if action != "status" { let _ = busy.insert(root.clone()) }
+    let res = lfs_manage_inner(root, action, packages, package_dir)
+    if action != "status" { let _ = busy.remove(root) }
+    res
+}
+
+priv fn lfs_manage_inner(
+    root: str,
+    action: str,
+    packages: Map<str, LayerPackagePin>,
+    package_dir: str,
+) -> LayerManageResult needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let settings = match layerfs_layer_settings(root) {
+        .Ok(s) => s,
+        .Err(msg) => return LayerManageResult { status: "failed", detail: lfs_slots_error_summary(msg) },
+    }
+    if action == "disable" {
+        let pkg_id: Option<str> = match settings {
+            .Some(s) => match s.package_id { .Some(p) => .Some(p.clone()), .None => .None },
+            .None => .None,
+        }
+        if layerfs_persist_settings(root, LayerSettings { enabled: false, package_id: pkg_id }) is .Err(msg) {
+            return LayerManageResult { status: "failed", detail: lfs_slots_error_summary(msg) }
+        }
+        return LayerManageResult { status: "disabled", detail: .None }
+    }
+    let env_bin = std.sys.Env.var("YUKI_LAYERFS_BIN")
+    if env_bin == .Some("") {
+        return LayerManageResult { status: "locked", detail: .None }
+    }
+    if env_bin.is_none() {
+        if action == "install" {
+            if lfs_slots_ensure_dir_0700(root) is .Err(msg) {
+                return LayerManageResult { status: "failed", detail: lfs_slots_error_summary(msg) }
+            }
+        }
+        if layerfs_layer_requirements(root) is .Some(issue) {
+            return LayerManageResult { status: issue, detail: .None }
+        }
+    }
+    let bin_opt = match layerfs_installed_layer(root, settings, false) {
+        .Ok(b) => b,
+        .Err(msg) => return LayerManageResult { status: "failed", detail: lfs_slots_error_summary(msg) },
+    }
+    if action == "status" {
+        return LayerManageResult { status: lfs_slots_selection(bin_opt, settings, packages), detail: .None }
+    }
+    if bin_opt is .Some(b) && !b.is_empty() {
+        if settings is .Some(s) && s.enabled {
+            return LayerManageResult { status: "enabled", detail: .None }
+        }
+    }
+    if lfs_slots_ensure_dir_0700(std.path.join(root, ".layerfs")) is .Err(msg) {
+        return LayerManageResult { status: "failed", detail: lfs_slots_error_summary(msg) }
+    }
+    let pkg_id: Option<str> = match settings {
+        .Some(s) => match s.package_id { .Some(p) => .Some(p.clone()), .None => .None },
+        .None => .None,
+    }
+    let bin = match bin_opt { .Some(b) => b.clone(), .None => "" }
+    if bin.is_empty() {
+        let key = "${server_platform()}-${layerfs_detect_host_arch()}"
+        let .Some(pin_view) = packages.get_view(key) else {
+            return LayerManageResult { status: "noPackage", detail: .None }
+        }
+        let pin = LayerPackagePin { url: pin_view.url.clone(), sha256: pin_view.sha256.clone() }
+        if !layerfs_valid_package_pin(pin.url, pin.sha256) {
+            return LayerManageResult { status: "noPackage", detail: .None }
+        }
+        pkg_id = .Some(pin.sha256.clone())
+        bin = std.path.join(std.path.join(layerfs_package_folder(root, pin.sha256), "bin"), "layerfs")
+        if !layerfs_complete_layer_binary(bin, false) {
+            if layerfs_unpack_package(root, package_dir, pin) is .Some(fail_status) {
+                return LayerManageResult { status: fail_status, detail: .None }
+            }
+        }
+    }
+    if layerfs_verify_mount(root, bin) is .Err(msg) {
+        return LayerManageResult { status: "verifyFailed", detail: lfs_slots_error_summary(msg) }
+    }
+    if layerfs_persist_settings(root, LayerSettings { enabled: true, package_id: pkg_id }) is .Err(msg) {
+        return LayerManageResult { status: "failed", detail: lfs_slots_error_summary(msg) }
+    }
+    LayerManageResult { status: "enabled", detail: .None }
+}
+
+/// Full machine guide mirroring `install.ts:447-495` (`checks`, `system`, `installed`, `storage`, `slots`, `installDir`, `buildDir`).
+pub fn layerfs_layer_guide(
+    wt_root: str,
+    packages: Map<str, LayerPackagePin>,
+    package_dir: str,
+    mut busy: Set<str>,
+) -> LayerGuideResult needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let root = std.path.normalize(wt_root)
+    let install_dir = layerfs_managed_dir(root)
+    let build_dir = layerfs_managed_build_dir(root)
+    let env_bin = std.sys.Env.var("YUKI_LAYERFS_BIN")
+    if busy.contains(root) || env_bin == .Some("") {
+        let m = layerfs_manage_detailed(root, "status", packages, package_dir, mut busy)
+        return LayerGuideResult {
+            status: m.status,
+            checks: .None,
+            installed: .None,
+            storage: .None,
+            slots: .None,
+            install_dir: .Some(install_dir),
+            build_dir: .Some(build_dir),
+        }
+    }
+    let settings = match layerfs_layer_settings(root) {
+        .Ok(s) => s,
+        .Err(_) => return LayerGuideResult {
+            status: "failed",
+            checks: .None,
+            installed: .None,
+            storage: .None,
+            slots: .None,
+            install_dir: .Some(install_dir),
+            build_dir: .Some(build_dir),
+        },
+    }
+    let reqs = layerfs_layer_checks(root)
+    let sys = layerfs_layer_system()
+    let bin_opt: Option<str> = match layerfs_installed_layer(root, settings, false) { .Ok(b) => b, .Err(_) => .None }
+    let storage = layerfs_layer_storage(root)
+    let slots: Option<LayerMountSlots> = match layerfs_layer_mount_snapshot(root, true) {
+        .Some(s) => .Some(s.slots),
+        .None => .None,
+    }
+    let installed_flag = bin_opt.is_some()
+    let sel = lfs_slots_selection(bin_opt, settings, packages)
+    let status = if env_bin.is_some() { sel } else { layerfs_layer_issue(reqs) ?? sel }
+    let merged_checks = LayerChecks {
+        system: sys.system,
+        manager: sys.manager,
+        block: reqs.block,
+        device: reqs.device,
+        helper: reqs.helper,
+    }
+    LayerGuideResult {
+        status,
+        checks: .Some(merged_checks),
+        installed: .Some(installed_flag),
+        storage,
+        slots,
+        install_dir: .Some(install_dir),
+        build_dir: .Some(build_dir),
+    }
+}
+
+// ============================================================================
+// Canonical Wire & Client JSON Codecs (Exact Contract From #10)
+// ============================================================================
+
+priv fn lfs_write_slots_into(mut w: std.json.Writer, slots: LayerMountSlots) {
+    w.begin_object()
+    w.field_i64("mountedCount", slots.mounted_count)
+    w.field_i64("maxWorkspaces", slots.max_workspaces)
+    w.field_bool("daemonRunning", slots.daemon_running)
+    w.end_object()
+}
+
+pub fn layerfs_encode_slots_json(slots: LayerMountSlots) -> str {
+    let w = std.json.Writer.with_capacity(96)
+    lfs_write_slots_into(mut w, slots)
+    w.finish()
+}
+
+pub fn layerfs_parse_slots_json(doc: std.json.Cursor) -> Option<LayerMountSlots> {
+    let .Some(mc) = acp_json_opt_i64(doc, "mountedCount") else { return .None }
+    let .Some(mw) = acp_json_opt_i64(doc, "maxWorkspaces") else { return .None }
+    let .Some(dr) = acp_json_opt_bool(doc, "daemonRunning") else { return .None }
+    .Some(LayerMountSlots { mounted_count: mc, max_workspaces: mw, daemon_running: dr })
+}
+
+pub fn layerfs_encode_slot_entries_json(entries: Vec<LayerMountSlot>) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        w.begin_object()
+        w.field_str("workspace", e.workspace)
+        w.field_str("branch", e.branch)
+        w.field_str("path", e.path)
+        if e.claimed_path is .Some(cp) { w.field_str("claimedPath", cp) }
+        if e.directory_id is .Some(did) { w.field_str("directoryId", did) }
+        if e.ready is .Some(r) { w.field_bool("ready", r) }
+        w.field_bool("ghost", e.ghost)
+        w.field_bool("retained", e.retained)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn layerfs_parse_slot_entries_json(arr: std.json.Cursor) -> Vec<LayerMountSlot> {
+    let out: Vec<LayerMountSlot> = []
+    let cur = arr
+    loop {
+        let .Ok(.Some(el)) = try cur.next_elem() else { break }
+        let .Some(workspace) = acp_json_opt_str(el, "workspace") else { continue }
+        let .Some(branch) = acp_json_opt_str(el, "branch") else { continue }
+        let .Some(path) = acp_json_opt_str(el, "path") else { continue }
+        let ghost = acp_json_opt_bool(el, "ghost") ?? false
+        let retained = acp_json_opt_bool(el, "retained") ?? false
+        out.push(LayerMountSlot {
+            workspace,
+            branch,
+            path,
+            claimed_path: acp_json_opt_str(el, "claimedPath"),
+            directory_id: acp_json_opt_str(el, "directoryId"),
+            ready: acp_json_opt_bool(el, "ready"),
+            ghost,
+            retained,
+        })
+        continue
+    }
+    out
+}
+
+pub fn layerfs_encode_guide_json(g: LayerGuideResult) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("status", g.status)
+    if g.checks is .Some(ch) {
+        w.key("checks")
+        w.begin_object()
+        w.field_str("system", ch.system)
+        if ch.manager is .Some(m) { w.field_str("manager", m) }
+        if ch.block is .Some(b) { w.field_str("block", b) }
+        if ch.device is .Some(d) { w.field_bool("device", d) }
+        if ch.helper is .Some(h) { w.field_str("helper", h) }
+        w.field_bool("installed", g.installed ?? false)
+        if g.storage is .Some(st) {
+            w.key("storage")
+            w.begin_object()
+            w.field_i64("sharedBytes", st.shared_bytes)
+            if st.overlays is .Some(ov) {
+                w.key("overlays")
+                w.begin_object()
+                w.field_u64("count", ov.count)
+                w.field_i64("bytes", ov.bytes)
+                w.end_object()
+            }
+            w.end_object()
+        }
+        if g.slots is .Some(sl) {
+            w.key("slots")
+            lfs_write_slots_into(mut w, sl)
+        }
+        w.end_object()
+    }
+    if g.install_dir is .Some(id) { w.field_str("installDir", id) }
+    if g.build_dir is .Some(bd) { w.field_str("buildDir", bd) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn layerfs_parse_guide_json(doc: std.json.Cursor) -> Option<LayerGuideResult> {
+    let .Some(status) = acp_json_opt_str(doc, "status") else { return .None }
+    let checks: Option<LayerChecks> = .None
+    let installed: Option<bool> = .None
+    let storage: Option<LayerStorage> = .None
+    let slots: Option<LayerMountSlots> = .None
+    if acp_json_opt_field(doc, "checks") is .Some(cc) {
+        if acp_json_opt_str(cc, "system") is .Some(sys) {
+            checks = .Some(LayerChecks {
+                system: sys,
+                manager: acp_json_opt_str(cc, "manager"),
+                block: acp_json_opt_str(cc, "block"),
+                device: acp_json_opt_bool(cc, "device"),
+                helper: acp_json_opt_str(cc, "helper"),
+            })
+            installed = acp_json_opt_bool(cc, "installed")
+            if acp_json_opt_field(cc, "storage") is .Some(sc) {
+                if acp_json_opt_i64(sc, "sharedBytes") is .Some(sb) {
+                    let ov: Option<LayerOverlayTotals> = match acp_json_opt_field(sc, "overlays") {
+                        .Some(oc) => match (acp_json_opt_u64(oc, "count"), acp_json_opt_i64(oc, "bytes")) {
+                            (.Some(cnt), .Some(bts)) => .Some(LayerOverlayTotals { count: cnt, bytes: bts }),
+                            _ => .None,
+                        },
+                        .None => .None,
+                    }
+                    storage = .Some(LayerStorage { shared_bytes: sb, overlays: ov })
+                }
+            }
+            if acp_json_opt_field(cc, "slots") is .Some(slc) {
+                slots = layerfs_parse_slots_json(slc)
+            }
+        }
+    }
+    .Some(LayerGuideResult {
+        status,
+        checks,
+        installed,
+        storage,
+        slots,
+        install_dir: acp_json_opt_str(doc, "installDir"),
+        build_dir: acp_json_opt_str(doc, "buildDir"),
+    })
+}
+
+pub fn layerfs_encode_limit_result_json(r: LayerUpdateLimitResult) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_bool("ok", r.ok)
+    if r.ok {
+        w.field_i64("maxWorkspaces", r.max_workspaces ?? LFS_DEFAULT_WORKSPACES)
+    } else {
+        w.field_str("reason", r.reason ?? "failed")
+        if r.detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
+    }
+    if r.slots is .Some(sl) {
+        w.key("slots")
+        lfs_write_slots_into(mut w, sl)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn layerfs_parse_limit_result_json(doc: std.json.Cursor) -> Option<LayerUpdateLimitResult> {
+    let .Some(ok) = acp_json_opt_bool(doc, "ok") else { return .None }
+    let slots: Option<LayerMountSlots> = match acp_json_opt_field(doc, "slots") {
+        .Some(sc) => layerfs_parse_slots_json(sc),
+        .None => .None,
+    }
+    if ok {
+        let .Some(mw) = acp_json_opt_i64(doc, "maxWorkspaces") else { return .None }
+        return .Some(LayerUpdateLimitResult { ok: true, max_workspaces: .Some(mw), reason: .None, detail: .None, slots })
+    }
+    let reason = acp_json_opt_str(doc, "reason") ?? "failed"
+    .Some(LayerUpdateLimitResult { ok: false, max_workspaces: .None, reason: .Some(reason), detail: acp_json_opt_str(doc, "detail"), slots })
+}
+
+pub fn layerfs_encode_overlay_sizes_json(m: Map<str, Option<i64>>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    let keys = m.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        w.key(k)
+        match m.get_view(k) {
+            .Some(.Some(b)) => w.i64(b),
+            _ => w.null(),
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn layerfs_encode_mounted_map_json(m: Map<str, bool>) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    let keys = m.keys_view()
+    for i in 0..keys.len {
+        let k = keys[i]
+        if m.lookup(k) == .Some(true) {
+            w.field_bool(k, true)
+        }
+    }
+    w.end_object()
+    w.finish()
+}

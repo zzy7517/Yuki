@@ -709,44 +709,35 @@ test "M-036: rust.{status,install,update,rollback,uninstall}, SHA256 failure kee
 
 test "W3B-1A #1044 regressions: LayerFS local unpack/checksum, removeDead confinement, drain/stop active-clone guard" {
     provide { std.sys.Host, PtyFfi } {
-        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-1044-wt")?
+        let sup_tmp = lfs_v2_supported_tmpdir()
+        provide { LfsTestEnv(.None, .None, .None, sup_tmp) } {
+            let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-1044-wt")?
         defer tmp.close_quiet()
         let root = tmp.path()
         let (state, drivers, remote, cli) = w3b1a_make_broker(root)
         defer remote_shutdown_all_ptys(move remote)
         defer drivers.shutdown_all(mut state.driver_registry)
 
-        // 1. LayerFS install unpacks <daemon_root>/tools/layerfs/<sha256>.tar.gz and rejects bad checksum
-        let key = "${server_platform()}-${broker_arch_str()}"
+        // 1. LayerFS install unpacks complete v2.0.1 bundle from <daemon_root>/tools/layerfs/<sha256>.tar.gz,
+        //    verifies SHA-256 & real 2.0.1 mount/commit/unmount, and rejects bad checksum
+        let key = "${server_platform()}-${layerfs_detect_host_arch()}"
         let stage = std.path.join(root, "lfs-stage")
-        std.sys.Fs.make_dir_all(std.path.join(stage, "bin"))?
-        w3b1a_write_exec(std.path.join(std.path.join(stage, "bin"), "layerfs"), "#!/bin/sh\necho '{\"ok\":true}'\n")?
         let pkg_dir = std.path.join(std.path.join(root, "tools"), "layerfs")
-        std.sys.Fs.make_dir_all(pkg_dir)?
-        let raw_tar = std.path.join(root, "raw-layerfs.tar.gz")
-        let tcmd = std.sys.command("tar")
-        std.sys.arg(mut tcmd, "-czf")
-        std.sys.arg(mut tcmd, raw_tar)
-        std.sys.arg(mut tcmd, "-C")
-        std.sys.arg(mut tcmd, stage)
-        std.sys.arg(mut tcmd, "bin/layerfs")
-        let _ = std.sys.Process.run(tcmd)?
-        let tb = std.sys.Fs.read(raw_tar)?
-        let tbytes = std.bytes.Bytes.with_capacity(tb.len())
-        for i in 0..tb.len() { tbytes.push_byte(tb[i]) }
-        let good_sha = host_sha256_hex(tbytes.view_of())
-        std.sys.Fs.write(std.path.join(pkg_dir, "$good_sha.tar.gz"), tb)?
+        let good_sha = lfs_v2_pack_fake_package(stage, pkg_dir)?
 
         let bad_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         std.sys.Fs.write(std.path.join(pkg_dir, "$bad_sha.tar.gz"), std.bytes.of_str("corrupted-archive"))?
-        let bad_inst = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"install\",\"packages\":{\"$key\":{\"url\":\"\",\"sha256\":\"$bad_sha\"}}}}")?
-        assert dws_contains_substr(bad_inst, "\"checksumFailed\"")
-
-        let ok_inst = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"install\",\"packages\":{\"$key\":{\"url\":\"\",\"sha256\":\"$good_sha\"}}}}")?
-        assert dws_contains_substr(ok_inst, "\"enabled\"")
         let wt_root = std.path.join(root, "worktrees")
-        let settings_txt = std.sys.Fs.read_text(std.path.join(std.path.join(wt_root, ".layerfs"), "settings.json"))?
-        assert dws_contains_substr(settings_txt, good_sha)
+        provide { LfsTestEnv(.Some(.None), .None, .None, .None) } {
+            let bad_inst = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"install\",\"packages\":{\"$key\":{\"url\":\"\",\"sha256\":\"$bad_sha\"}}}}")?
+            assert dws_contains_substr(bad_inst, "\"checksumFailed\"")
+
+            let ok_inst = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"install\",\"packages\":{\"$key\":{\"url\":\"\",\"sha256\":\"$good_sha\"}}}}")?
+            assert dws_contains_substr(ok_inst, "\"enabled\"")
+            let settings_txt = std.sys.Fs.read_text(std.path.join(std.path.join(wt_root, ".layerfs"), "settings.json"))?
+            assert dws_contains_substr(settings_txt, good_sha)
+            lfs_v2_assert_no_force_or_discard(std.path.join(std.path.join(wt_root, ".layerfs"), "runtime"))
+        }
 
         // 2. worktree.removeDead rejects .deps/task-N, .layerfs/task-N, and symlink escape
         let deps_fake = std.path.join(std.path.join(wt_root, ".deps"), "task-99")
@@ -791,6 +782,7 @@ test "W3B-1A #1044 regressions: LayerFS local unpack/checksum, removeDead confin
         let sf = w3b1a_pop_all_frames(mut cli)?
         assert dws_contains_substr(sf[0], "-32007")
         assert !state.stopping
+        }
     }
 }
 

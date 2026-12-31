@@ -19,9 +19,6 @@ priv const RWT_DEPS_TIDY_INTERVAL_MS: i64 = 3_600_000i64
 priv const RWT_DEPS_KEEP_FOR_MS: i64 = 2_592_000_000i64       // 30 days
 priv const RWT_DEPS_HOLD_STALE_MS: i64 = 1_200_000i64         // 20 minutes
 priv const RWT_DEPS_MAX_KEPT_PER_DIR: u64 = 3
-priv const RWT_LAYERFS_MIN_WORKSPACES: i64 = 1
-priv const RWT_LAYERFS_MAX_WORKSPACES: i64 = 256
-priv const RWT_LAYERFS_VERSION: str = "v2.0.1"
 priv const RWT_WORDS_REMOTE: str = "See the SSH host's Details for what git said."
 
 pub struct RemoteWorktreeFailure {
@@ -158,74 +155,18 @@ priv fn rwt_branch_exists(cwd: str, branch: str) -> bool needs { std.sys.Env, st
 }
 
 // ============================================================================
-// LayerFS Helpers (`layerGuide`, `layerfs`, `layerLimit`, `unmountLayer`, `checkpoint`)
+// LayerFS Request Helpers (delegating to shared `layerfs_{cli,slots,seed,workspace}.blood`)
 // ============================================================================
 
-priv fn rwt_layer_dir(worktrees_root: str) -> str {
-    std.path.join(worktrees_root, ".layerfs")
+priv fn rwt_layer_pkg_dir(daemon_root: str) -> str {
+    std.path.join(std.path.join(daemon_root, "tools"), "layerfs")
 }
 
-priv fn rwt_layer_record_path(wt_path: str) -> str {
-    let root = dws_dirname(wt_path)
-    let name = dws_basename(wt_path)
-    std.path.join(rwt_layer_dir(root), "$name.json")
-}
-
-priv fn rwt_layer_read_settings(worktrees_root: str) -> (Option<bool>, Option<str>) needs { std.sys.Fs } {
-    let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(std.path.join(rwt_layer_dir(worktrees_root), "settings.json"))?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None,
-    }
-    let .Some(raw) = raw_opt else { return (.None, .None) }
-    let b = host_str_bytes(raw)
-    let c = std.json.Cursor.new(b.view_of())
-    let .Ok(doc) = host_json_parse_object(mut c) else { return (.None, .None) }
-    (acp_json_opt_bool(doc, "enabled"), acp_json_opt_str(doc, "packageId"))
-}
-
-priv fn rwt_layer_write_settings(
-    worktrees_root: str,
-    enabled: bool,
-    package_id: Option<str>,
-) -> Result<(), str> needs { std.sys.Fs } {
-    let dir = rwt_layer_dir(worktrees_root)
-    if (try std.sys.Fs.make_dir_all(dir)) is .Err(err) {
-        return .Err("Failed to create .layerfs dir: ${err.kind.message()}")
-    }
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.field_bool("enabled", enabled)
-    if package_id is .Some(pid) && !pid.is_empty() {
-        w.field_str("packageId", pid)
-    }
-    w.end_object()
-    match try std.sys.Fs.write_atomic(std.path.join(dir, "settings.json"), host_str_bytes(w.finish()).view_of()) {
-        .Ok(_) => .Ok(()),
-        .Err(err) => .Err("Failed to persist LayerFS settings: ${err.kind.message()}"),
-    }
-}
-
-priv fn rwt_layer_installed_bin(worktrees_root: str, package_id: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("YUKI_LAYERFS_BIN") is .Some(env_bin) {
-        if env_bin.is_empty() { return .None }
-        if places_is_exec_file(env_bin) { return .Some(env_bin) }
-        return .None
-    }
-    if package_id is .Some(pid) && !pid.is_empty() {
-        let p = std.path.join(std.path.join(std.path.join(std.path.join(rwt_layer_dir(worktrees_root), "tools"), pid), "bin"), "layerfs")
-        if places_is_exec_file(p) { return .Some(p) }
-    }
-    let managed = std.path.join(std.path.join(std.path.join(dws_dirname(worktrees_root), "tools"), "layerfs"), "layerfs")
-    if places_is_exec_file(managed) { return .Some(managed) }
-    places_find_in_path("layerfs")
-}
-
-priv fn rwt_validate_layer_packages(params: std.json.Cursor) -> Result<Map<str, (str, str)>, str> {
+priv fn rwt_validate_layer_packages(params: std.json.Cursor) -> Result<Map<str, LayerPackagePin>, str> {
     let .Some(pkg_cur) = acp_json_opt_field(params, "packages") else { return .Err("Invalid LayerFS catalog") }
     let is_obj = try { pkg_cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
     if !is_obj { return .Err("Invalid LayerFS catalog") }
-    let out: Map<str, (str, str)> = Map.new()
+    let out: Map<str, LayerPackagePin> = Map.new()
     let it = pkg_cur
     loop {
         let entry_opt = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err("Invalid LayerFS catalog") }
@@ -235,86 +176,93 @@ priv fn rwt_validate_layer_packages(params: std.json.Cursor) -> Result<Map<str, 
         if !valid_key { return .Err("Invalid LayerFS package") }
         let .Some(url) = acp_json_opt_str(entry.value, "url") else { return .Err("Invalid LayerFS package") }
         let .Some(sha) = acp_json_opt_str(entry.value, "sha256") else { return .Err("Invalid LayerFS package") }
-        if sha.len() != 64 { return .Err("Invalid LayerFS package") }
-        for i in 0..64 {
-            let b = sha.byte(i)
-            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .Err("Invalid LayerFS package") }
-        }
-        if !url.is_empty() && (!url.starts_with("https://") || host_str_contains_byte(url, '?') || host_str_contains_byte(url, '#')) {
-            return .Err("Invalid LayerFS package")
-        }
-        out.insert(k, (url, sha))
+        if !layerfs_valid_package_pin(url, sha) { return .Err("Invalid LayerFS package") }
+        out.insert(k, LayerPackagePin { url, sha256: sha })
     }
     .Ok(out)
 }
 
-priv fn rwt_layer_cli_call(
-    bin: str,
-    layer_root: str,
-    args: Vec<str>,
-) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let env = login_env_current_map()
-    env.insert("LAYERFS_HOME", std.path.join(layer_root, "runtime"))
-    let full_args: Vec<str> = []
-    for i in 0..args.len() { full_args.push(args[i].clone()) }
-    full_args.push("--json")
-    let out = remote_rust_run_cmd(bin, full_args, env, 30_000u64, 2_097_152u64)
-    if out.missing { return .Err("layerfs binary not found") }
-    let stdout = out.stdout.into_str_lossy()
-    if out.code == .Some(0) {
-        .Ok(stdout)
+priv fn rwt_format_create_reply(
+    wt_path: str,
+    cwd: str,
+    branch: str,
+    created: bool,
+    layerfs: bool,
+    base_gone: bool,
+) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let head_oid = match try ws_git_run(wt_path, ["rev-parse", "--verify", "HEAD"], RWT_WORKTREE_GIT_MS) {
+        .Ok(hr) if hr.ok => hr.stdout.into_str_lossy().trim(),
+        _ => "",
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("path", wt_path)
+    w.field_str("cwd", cwd)
+    w.field_str("branch", branch)
+    w.field_bool("created", created)
+    if layerfs { w.field_bool("layerfs", true) }
+    if !head_oid.is_empty() { w.field_str("commit", head_oid) }
+    if base_gone { w.field_bool("baseGone", true) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn rwt_resolve_default_start(
+    project_path: str,
+    default_branch_opt: Option<str>,
+    remote_name_opt: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(db_raw) = default_branch_opt else { return .None }
+    let db = db_raw.trim()
+    if db.is_empty() { return .None }
+    let remote = match remote_name_opt {
+        .Some(r) if !r.trim().is_empty() => r.trim().clone(),
+        _ => "origin",
+    }
+    let cands: Vec<str> = []
+    if !db.contains("/") {
+        cands.push("refs/remotes/$remote/$db")
+        cands.push("refs/heads/$db")
     } else {
-        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { stdout.trim() }
-        .Err(if detail.is_empty() { "layerfs exited with error" } else { detail })
+        cands.push("refs/remotes/$db")
+        cands.push(db.clone())
     }
+    for i in 0..cands.len() {
+        if (try ws_git_run(project_path, ["rev-parse", "--verify", "--quiet", "${cands[i]}^{commit}"], RWT_WORKTREE_GIT_MS)) is .Ok(r) && r.ok {
+            return .Some(cands[i].clone())
+        }
+    }
+    .None
 }
 
-priv fn rwt_layer_read_record(wt_path: str) -> Option<(str, str, str, bool)> needs { std.sys.Fs } {
-    // Returns (id, project, source, ready)
-    let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(rwt_layer_record_path(wt_path))?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None,
-    }
-    let .Some(raw) = raw_opt else { return .None }
-    let b = host_str_bytes(raw)
-    let c = std.json.Cursor.new(b.view_of())
-    let .Ok(doc) = host_json_parse_object(mut c) else { return .None }
-    let id = acp_json_opt_str(doc, "id") ?? ""
-    let proj = acp_json_opt_str(doc, "project") ?? ""
-    let src = acp_json_opt_str(doc, "source") ?? ""
-    let ready = acp_json_bool_or(doc, "ready", false)
-    if id.is_empty() || proj.is_empty() { .None } else { .Some((id, proj, src, ready)) }
-}
-
-priv fn rwt_layer_checkpoint(wt_path: str, worktrees_root: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let .Some((id, _, _, ready)) = rwt_layer_read_record(wt_path) else { return false }
-    if !ready { return false }
-    let (_, pkg_id) = rwt_layer_read_settings(worktrees_root)
-    let .Some(bin) = rwt_layer_installed_bin(worktrees_root, pkg_id) else { return false }
-    match rwt_layer_cli_call(bin, rwt_layer_dir(worktrees_root), ["workspace", "commit", "host:$id", "-m", "Checkpoint"]) {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-}
-
-priv fn rwt_layer_status_for(
-    worktrees_root: str,
-    packages: Map<str, (str, str)>,
-    layer_guard: Set<str>,
-) -> str needs { std.sys.Env, std.sys.Fs } {
-    if layer_guard.contains(worktrees_root) { return "installing" }
-    if std.sys.Env.var("YUKI_LAYERFS_BIN") == .Some("") { return "locked" }
-    let (enabled_opt, pkg_id) = rwt_layer_read_settings(worktrees_root)
-    let bin = rwt_layer_installed_bin(worktrees_root, pkg_id)
-    if bin.is_none() {
-        let key = "${server_platform()}-${broker_arch_str()}"
-        return if packages.contains(key) { "installable" } else { "noPackage" }
-    }
-    match enabled_opt {
-        .Some(true) => "enabled",
-        .Some(false) => "disabled",
-        .None => if std.os.target() is .Linux || std.sys.Env.var("YUKI_LAYERFS_BIN").is_some() { "automatic" } else { "available" },
+priv fn rwt_encode_take_reply(
+    outcome: LayerTakeOutcome,
+    delete_branch: bool,
+) -> Result<str, Result<RemoteWorktreeFailure, str>> {
+    match outcome {
+        .Removed { branch } => {
+            if !delete_branch {
+                return .Ok("{\"result\":\"removed\"}")
+            }
+            let w = std.json.Writer.with_capacity(96)
+            w.begin_object()
+            w.field_str("result", "removed")
+            w.field_str("branch", branch)
+            w.end_object()
+            .Ok(w.finish())
+        },
+        .Kept { why } => {
+            let w = std.json.Writer.with_capacity(96)
+            w.begin_object()
+            w.field_str("result", "kept")
+            if !why.is_empty() {
+                w.field_str("why", why)
+            }
+            w.end_object()
+            .Ok(w.finish())
+        },
+        .Error { message } => .Err(.Ok(rwt_fail(message.clone(), message))),
+        .NotLayer => .Err(.Err("not_layer")),
     }
 }
 
@@ -325,7 +273,7 @@ priv fn rwt_layer_status_for(
 priv fn rwt_handle_create(
     daemon_root: str,
     params: std.json.Cursor,
-) -> Result<str, Result<RemoteWorktreeFailure, str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<str, Result<RemoteWorktreeFailure, str>> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let project_path = match rwt_require_dir(params, "projectPath") {
         .Ok(p) => p,
         .Err(m) => return .Err(.Err(m)),
@@ -338,9 +286,21 @@ priv fn rwt_handle_create(
     let branch_name_opt = acp_json_opt_str(params, "branchName")
     let reserved = remote_parse_str_array(params, "reservedBranches")
     let base_task_num = acp_json_opt_i64(params, "baseTaskNumber")
+    let base_task_u64: Option<u64> = match base_task_num {
+        .Some(n) if n > 0 => .Some(n.to_u64()),
+        _ => .None,
+    }
     let wt_root = rwt_root_of(params, daemon_root)
     let base_opt: Option<str> = match acp_json_opt_str(params, "base") {
         .Some(b) if !b.trim().is_empty() => .Some(b.trim().clone()),
+        _ => .None,
+    }
+    let default_branch_opt: Option<str> = match acp_json_opt_str(params, "defaultBranch") {
+        .Some(b) if !b.trim().is_empty() => .Some(b.trim().clone()),
+        _ => .None,
+    }
+    let remote_name_opt: Option<str> = match acp_json_opt_str(params, "remoteName") {
+        .Some(r) if !r.trim().is_empty() => .Some(r.trim().clone()),
         _ => .None,
     }
     let known_opt: Option<str> = match acp_json_opt_str(params, "known") {
@@ -382,48 +342,112 @@ priv fn rwt_handle_create(
     }
 
     let allocated = std.path.join(wt_root, rwt_worktree_dir_name(number, project_id, primary))
+    let alt_path = std.path.join(wt_root, rwt_worktree_dir_name(number, project_id, false))
     let remembered = place_opt ?? ""
-    let wt_path = if !remembered.is_empty() && remembered != allocated && rwt_is_dir(remembered) && rws_is_worktree_checkout(remembered) {
+    let remembered_has_layer = !remembered.is_empty() && (layerfs_read_record(remembered) is .Ok(.Some(_)))
+    let wt_path = if !remembered.is_empty() && remembered != allocated && (remembered_has_layer || (rwt_is_dir(remembered) && rws_is_worktree_checkout(remembered))) {
         remembered.clone()
     } else {
         allocated.clone()
     }
     let cwd = if prefix.is_empty() { wt_path.clone() } else { std.path.join(wt_path, prefix) }
+    let now_ms = host_now_ms()
 
-    // Reuse existing valid worktree checkout if present
+    // Phase A: Try reopening an existing LayerFS workspace (handles mounted, unmounted, broken mount, & PM 053 occupied).
+    let tried_alt = false
+    loop {
+        match layerfs_read_record(wt_path) {
+            .Err(msg) => return .Err(.Ok(rwt_fail(msg.clone(), msg))),
+            .Ok(.Some(_)) => {
+                let reopen = layerfs_prepare_layer(LayerPrepareInput {
+                    wt_root: wt_root.clone(),
+                    project_id: project_id.clone(),
+                    project_path: project_path.clone(),
+                    task_number: number.to_u64(),
+                    known: known_opt.clone(),
+                    place: place_opt.clone(),
+                    branch_name: branch_name_opt.clone(),
+                    base_task_number: base_task_u64,
+                    path: wt_path.clone(),
+                    cwd: cwd.clone(),
+                    branch: .None,
+                    base: base_opt.clone(),
+                    base_gone: false,
+                    resolved_start: .None,
+                    now_ms,
+                })
+                match reopen {
+                    .Ready { worktree } => return .Ok(rwt_format_create_reply(worktree.path, worktree.cwd, worktree.branch, worktree.created, true, worktree.base_gone)),
+                    .Occupied => {
+                        if primary && remembered != wt_path && !tried_alt && alt_path != wt_path {
+                            tried_alt = true
+                            wt_path = alt_path.clone()
+                            cwd = if prefix.is_empty() { wt_path.clone() } else { std.path.join(wt_path, prefix) }
+                            continue
+                        }
+                        return .Err(.Ok(rwt_fail("The task's worktree directory is occupied by another task.", wt_path)))
+                    },
+                    .Capacity { message } => return .Err(.Ok(rwt_fail("LayerFS workspace mount capacity reached.", message))),
+                    .Error { message } => return .Err(.Ok(rwt_fail(message.clone(), message))),
+                    .Fallback => break,
+                }
+            },
+            .Ok(.None) => break,
+        }
+    }
+
+    // Phase B: Reuse existing valid plain git worktree checkout (or advance to alternate slot on PM 053 occupied).
+    if layerfs_is_broken_mount(wt_path) {
+        return .Err(.Ok(rwt_fail("The LayerFS workspace mount is unresponsive (I/O error).", "broken mount at $wt_path")))
+    }
     if rwt_is_dir(wt_path) {
         if rws_is_worktree_checkout(wt_path) {
-            if branch_name_opt.is_some() && remembered != wt_path && primary {
-                // Occupied by another task on the primary slot: use alternate `task-<N>-<mark>`.
-                wt_path = std.path.join(wt_root, rwt_worktree_dir_name(number, project_id, false))
+            if branch_name_opt.is_some() && remembered != wt_path && primary && !tried_alt && alt_path != wt_path {
+                tried_alt = true
+                wt_path = alt_path.clone()
                 cwd = if prefix.is_empty() { wt_path.clone() } else { std.path.join(wt_path, prefix) }
+                // Re-check if the alternate slot already holds a LayerFS record.
+                if layerfs_read_record(wt_path) is .Ok(.Some(_)) {
+                    match layerfs_prepare_layer(LayerPrepareInput {
+                        wt_root: wt_root.clone(),
+                        project_id: project_id.clone(),
+                        project_path: project_path.clone(),
+                        task_number: number.to_u64(),
+                        known: known_opt.clone(),
+                        place: place_opt.clone(),
+                        branch_name: branch_name_opt.clone(),
+                        base_task_number: base_task_u64,
+                        path: wt_path.clone(),
+                        cwd: cwd.clone(),
+                        branch: .None,
+                        base: base_opt.clone(),
+                        base_gone: false,
+                        resolved_start: .None,
+                        now_ms,
+                    }) {
+                        .Ready { worktree } => return .Ok(rwt_format_create_reply(worktree.path, worktree.cwd, worktree.branch, worktree.created, true, worktree.base_gone)),
+                        .Occupied => return .Err(.Ok(rwt_fail("The task's worktree directory is occupied by another task.", wt_path))),
+                        .Capacity { message } => return .Err(.Ok(rwt_fail("LayerFS workspace mount capacity reached.", message))),
+                        .Error { message } => return .Err(.Ok(rwt_fail(message.clone(), message))),
+                        .Fallback => (),
+                    }
+                }
             } else {
                 let on = match try ws_git_run(wt_path, ["branch", "--show-current"], RWT_WORKTREE_GIT_MS) {
                     .Ok(r) if r.ok => r.stdout.into_str_lossy().trim().clone(),
                     _ => "",
                 }
                 let br = if on.is_empty() || on == "HEAD" { known_opt ?? "yuki/task-$number" } else { on }
-                let head_oid = match try ws_git_run(wt_path, ["rev-parse", "--verify", "HEAD"], RWT_WORKTREE_GIT_MS) {
-                    .Ok(r) if r.ok => r.stdout.into_str_lossy().trim(),
-                    _ => "",
-                }
-                let w = std.json.Writer.with_capacity(256)
-                w.begin_object()
-                w.field_str("path", wt_path)
-                w.field_str("cwd", cwd)
-                w.field_str("branch", br)
-                w.field_bool("created", false)
-                if !head_oid.is_empty() { w.field_str("commit", head_oid) }
-                w.end_object()
-                return .Ok(w.finish())
+                return .Ok(rwt_format_create_reply(wt_path, cwd, br, false, false, false))
             }
         } else if !rwt_is_empty_dir(wt_path) {
+            if layerfs_check_orphan(wt_path) is .Err(msg) {
+                return .Err(.Ok(rwt_fail(msg.clone(), msg)))
+            }
             return .Err(.Ok(rwt_fail(
                 "The task's worktree directory is already there and is not a checkout, and it holds files, so it was left in place.",
                 "not a checkout and not empty: $wt_path",
             )))
-        } else {
-            std.sys.Fs.remove(wt_path) ?? ()
         }
     }
 
@@ -478,6 +502,70 @@ priv fn rwt_handle_create(
         }
     }
 
+    // Phase C: Attempt LayerFS creation FIRST on the first usable candidate branch.
+    let first_br: Option<str> = .None
+    for ci in 0..candidates.len() {
+        let br = candidates[ci]
+        let exists = rwt_branch_exists(project_path, br)
+        if !exists || known_opt == .Some(br.clone()) {
+            first_br = .Some(br.clone())
+            break
+        }
+    }
+    if first_br is .Some(chosen_br) {
+        let known_exists = known_opt == .Some(chosen_br.clone()) && rwt_branch_exists(project_path, chosen_br)
+        let task_base_gone = match base_opt {
+            .Some(b) => (base_task_num.is_some() || b.starts_with("yuki/task-")) && !rwt_branch_exists(project_path, b),
+            .None => false,
+        }
+        let resolved_start: Option<str> = if known_exists {
+            .Some("refs/heads/$chosen_br")
+        } else if base_opt.is_none() {
+            rwt_resolve_default_start(project_path, default_branch_opt, remote_name_opt)
+        } else {
+            .None
+        }
+        loop {
+            let prep = layerfs_prepare_layer(LayerPrepareInput {
+                wt_root: wt_root.clone(),
+                project_id: project_id.clone(),
+                project_path: project_path.clone(),
+                task_number: number.to_u64(),
+                known: known_opt.clone(),
+                place: place_opt.clone(),
+                branch_name: branch_name_opt.clone(),
+                base_task_number: base_task_u64,
+                path: wt_path.clone(),
+                cwd: cwd.clone(),
+                branch: .Some(chosen_br.clone()),
+                base: base_opt.clone(),
+                base_gone: task_base_gone,
+                resolved_start: resolved_start.clone(),
+                now_ms,
+            })
+            match prep {
+                .Ready { worktree } => return .Ok(rwt_format_create_reply(worktree.path, worktree.cwd, worktree.branch, worktree.created, true, worktree.base_gone)),
+                .Occupied => {
+                    if primary && remembered != wt_path && !tried_alt && alt_path != wt_path {
+                        tried_alt = true
+                        wt_path = alt_path.clone()
+                        cwd = if prefix.is_empty() { wt_path.clone() } else { std.path.join(wt_path, prefix) }
+                        continue
+                    }
+                    return .Err(.Ok(rwt_fail("The task's worktree directory is occupied by another task.", wt_path)))
+                },
+                .Capacity { message } => return .Err(.Ok(rwt_fail("LayerFS workspace mount capacity reached.", message))),
+                .Error { message } => return .Err(.Ok(rwt_fail(message.clone(), message))),
+                .Fallback => break,
+            }
+        }
+    }
+
+    // Fallback: plain git worktree add (remove empty placeholder dir if present).
+    if rwt_is_dir(wt_path) && rwt_is_empty_dir(wt_path) {
+        std.sys.Fs.remove(wt_path) ?? ()
+    }
+
     for ci in 0..candidates.len() {
         let br = candidates[ci]
         let exists = rwt_branch_exists(project_path, br)
@@ -503,20 +591,7 @@ priv fn rwt_handle_create(
         }
         match try ws_git_run(project_path, args, RWT_WORKTREE_GIT_MS) {
             .Ok(r) if r.ok => {
-                let head_oid = match try ws_git_run(wt_path, ["rev-parse", "--verify", "HEAD"], RWT_WORKTREE_GIT_MS) {
-                    .Ok(hr) if hr.ok => hr.stdout.into_str_lossy().trim(),
-                    _ => "",
-                }
-                let w = std.json.Writer.with_capacity(256)
-                w.begin_object()
-                w.field_str("path", wt_path)
-                w.field_str("cwd", cwd)
-                w.field_str("branch", br)
-                w.field_bool("created", true)
-                if !head_oid.is_empty() { w.field_str("commit", head_oid) }
-                if base_gone { w.field_bool("baseGone", true) }
-                w.end_object()
-                return .Ok(w.finish())
+                return .Ok(rwt_format_create_reply(wt_path, cwd, br, true, false, base_gone))
             },
             .Ok(r) => {
                 let said = r.stderr_retained.trim()
@@ -546,7 +621,7 @@ priv fn rwt_handle_create(
 
 priv fn rwt_handle_remove(
     params: std.json.Cursor,
-) -> Result<str, Result<RemoteWorktreeFailure, str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<str, Result<RemoteWorktreeFailure, str>> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let wt_path = match rwt_require_dir(params, "path") { .Ok(p) => p, .Err(m) => return .Err(.Err(m)) }
     let project_path_opt = match rwt_maybe_dir(params, "projectPath") { .Ok(p) => p, .Err(m) => return .Err(.Err(m)) }
     let branch_opt: Option<str> = match acp_json_opt_str(params, "branch") {
@@ -560,6 +635,30 @@ priv fn rwt_handle_remove(
     let discard_changes = acp_json_bool_or(params, "discardChanges", false)
     let delete_branch = acp_json_bool_or(params, "deleteBranch", false)
     let keep_ignored = acp_json_bool_or(params, "keepIgnoredFiles", false)
+    let now_ms = host_now_ms()
+
+    // Broken FUSE mount must be handled BEFORE `rwt_is_dir` (stat fails with EIO!).
+    if layerfs_is_broken_mount(wt_path) {
+        if discard_changes && keep_ignored {
+            return .Ok("{\"result\":\"kept\",\"why\":\"ignored-files\"}")
+        }
+        let take = layerfs_take_layer(LayerTakeInput {
+            path: wt_path.clone(),
+            project_path: project_path_opt.clone(),
+            branch: branch_opt.clone(),
+            base: base_opt.clone(),
+            discard_changes,
+            delete_branch,
+            now_ms,
+        })
+        match take {
+            .NotLayer => return .Err(.Ok(rwt_fail(
+                "The workspace mount is unresponsive (I/O error)",
+                "broken mount at $wt_path",
+            ))),
+            other => return rwt_encode_take_reply(other, delete_branch),
+        }
+    }
 
     if !rwt_is_dir(wt_path) {
         return .Ok("{\"result\":\"absent\"}")
@@ -575,7 +674,7 @@ priv fn rwt_handle_remove(
         .Err(f) => return .Err(.Ok(f)),
     }
     if !st_out.trim().is_empty() && !discard_changes {
-        return .Ok("{\"result\":\"kept\"}")
+        return .Ok("{\"result\":\"kept\",\"why\":\"uncommitted\"}")
     }
     if keep_ignored {
         let risk_ok = match try ws_at_risk_ignored_files(wt_path, checkout, RWT_WORKTREE_GIT_MS) {
@@ -586,6 +685,22 @@ priv fn rwt_handle_remove(
             return .Ok("{\"result\":\"kept\",\"why\":\"ignored-files\"}")
         }
     }
+
+    // LayerFS path (`cleanup.ts:492-495`): unmount/snapshot/prune via shared engine.
+    let take = layerfs_take_layer(LayerTakeInput {
+        path: wt_path.clone(),
+        project_path: checkout.clone(),
+        branch: branch_opt.clone(),
+        base: base_opt.clone(),
+        discard_changes,
+        delete_branch,
+        now_ms,
+    })
+    match take {
+        .NotLayer => (),
+        other => return rwt_encode_take_reply(other, delete_branch),
+    }
+
     let rm_args: Vec<str> = ["-c", "status.showUntrackedFiles=normal", "worktree", "remove"]
     if discard_changes { rm_args.push("--force") }
     rm_args.push("--")
@@ -634,8 +749,14 @@ priv fn rwt_inspect_worktree_facts(
     wt_path: str,
     project_path_opt: Option<str>,
     base_opt: Option<str>,
-) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> (str, str) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Returns (state_str, json)
+    if layerfs_is_broken_mount(wt_path) {
+        return (
+            "unreadable",
+            "{\"state\":\"unreadable\",\"branch\":null,\"head\":null,\"changed\":null,\"ahead\":null,\"atRisk\":null,\"sizeBytes\":null,\"said\":\"The LayerFS workspace mount is unresponsive (I/O error)\"}",
+        )
+    }
     if !rwt_is_dir(wt_path) {
         return (
             "missing",
@@ -727,7 +848,21 @@ priv fn rwt_inspect_worktree_facts(
                 match try ws_git_run(ref_cwd, ["rev-parse", "--verify", "--quiet", "$br^{commit}"], RWT_WORKTREE_GIT_MS) {
                     .Ok(bc) if bc.ok => {
                         let base_oid = bc.stdout.into_str_lossy().trim()
-                        match try ws_git_run(wt_path, ["rev-list", "--count", "$base_oid..HEAD"], RWT_WORKTREE_GIT_MS) {
+                        let in_project = match (checkout, head) {
+                            (.Some(co), .Some(hd)) =>
+                                if layerfs_has_layer(wt_path) is .Ok(true) {
+                                    match try ws_git_run(co, ["cat-file", "-e", "$hd^{commit}"], RWT_WORKTREE_GIT_MS) {
+                                        .Ok(cr) => cr.ok,
+                                        .Err(_) => false,
+                                    }
+                                } else {
+                                    false
+                                },
+                            _ => false,
+                        }
+                        let rev_cwd = if in_project { checkout ?? wt_path.clone() } else { wt_path.clone() }
+                        let tip_ref = if in_project { head ?? "HEAD" } else { "HEAD" }
+                        match try ws_git_run(rev_cwd, ["rev-list", "--count", "$base_oid..$tip_ref"], RWT_WORKTREE_GIT_MS) {
                             .Ok(cnt) if cnt.ok => dws_parse_i64(cnt.stdout.into_str_lossy().trim()),
                             _ => .None,
                         }
@@ -1169,7 +1304,7 @@ pub fn remote_wt_maybe_tidy_deps(
     daemon_root: str,
     log_file: str,
     now_ms: i64,
-) needs { std.sys.Fs } {
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if ws.last_deps_tidy_ms > 0 && now_ms - ws.last_deps_tidy_ms < RWT_DEPS_TIDY_INTERVAL_MS {
         return
     }
@@ -1179,94 +1314,15 @@ pub fn remote_wt_maybe_tidy_deps(
     if evicted > 0 && !log_file.is_empty() {
         broker_append_daemon_log(log_file, now_ms, "deps", "evicted $evicted stale cache entries", .None)
     }
+    let pruned = layerfs_prune_projects(wt_root, now_ms)
+    if pruned > 0 && !log_file.is_empty() {
+        broker_append_daemon_log(log_file, now_ms, "layerfs", "pruned $pruned unreferenced base projects", .None)
+    }
 }
 
 // ============================================================================
 // Public Dispatcher for All 13 `worktree.*` RPCs
 // ============================================================================
-
-priv fn rwt_layer_valid_tar_entry(name: str) -> bool {
-    if name.is_empty() { return false }
-    let ok_prefix = name.starts_with("bin/") || name.starts_with("bundle/") || name == "LICENSE"
-    if !ok_prefix || dws_contains_substr(name, "\\") { return false }
-    if name == ".." || name.starts_with("../") || dws_contains_substr(name, "/../") || name.ends_with("/..") {
-        return false
-    }
-    true
-}
-
-priv fn rwt_layer_unpack_package(
-    wt_root: str,
-    daemon_root: str,
-    pin: (str, str),
-) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let (url, sha256) = pin
-    let tools = std.path.join(rwt_layer_dir(wt_root), "tools")
-    let final_dir = std.path.join(tools, sha256)
-    if (try std.sys.Fs.make_dir_all(tools)) is .Err(_) { return .Err("downloadFailed") }
-    let rand_hex = host_str_slice(host_sha256_str("${std.sys.Clock.now()}-$sha256"), 0u64, 16u64)
-    let tmp = std.path.join(tools, "download-$rand_hex")
-    if (try std.sys.Fs.make_dir_all(tmp)) is .Err(_) { return .Err("downloadFailed") }
-    defer std.sys.Fs.remove_tree(tmp) ?? ()
-    let archive = std.path.join(tmp, "layerfs.tar.gz")
-    let build = std.path.join(tmp, "build")
-
-    let bytes = if url.is_empty() {
-        let pkg_path = std.path.join(std.path.join(std.path.join(daemon_root, "tools"), "layerfs"), "$sha256.tar.gz")
-        match try std.sys.Fs.read_regular_bounded_nofollow(pkg_path, REMOTE_RUST_MAX_ARCHIVE_BYTES) {
-            .Ok(b) => move b,
-            .Err(_) => return .Err("downloadFailed"),
-        }
-    } else {
-        match remote_rust_download_bytes(url, login_env_current_map(), 900_000u64) {
-            .Ok((b, _)) => move b,
-            .Err(_) => return .Err("downloadFailed"),
-        }
-    }
-    if host_sha256_hex(bytes.view_of()) != sha256 {
-        return .Err("checksumFailed")
-    }
-    if (try std.sys.Fs.write(archive, bytes.into_vec())) is .Err(_) {
-        return .Err("downloadFailed")
-    }
-    let tar_env = login_env_current_map()
-    tar_env.insert("TAR_OPTIONS", "")
-    tar_env.insert("LC_ALL", "C")
-    let listing = remote_rust_run_cmd("tar", ["-tzf", archive.clone()], tar_env, 180_000u64, 8_388_608u64)
-    let types = remote_rust_run_cmd("tar", ["-tvzf", archive.clone()], tar_env, 180_000u64, 8_388_608u64)
-    if listing.code != .Some(0) || types.code != .Some(0) {
-        return .Err("checksumFailed")
-    }
-    let list_s = listing.stdout.into_str_lossy()
-    let list_lines = art_dom_split_lines(list_s)
-    for i in 0..list_lines.len() {
-        let ln = list_lines[i]
-        if ln.is_empty() { continue }
-        if !rwt_layer_valid_tar_entry(ln) { return .Err("checksumFailed") }
-    }
-    let type_s = types.stdout.into_str_lossy()
-    let type_lines = art_dom_split_lines(type_s)
-    for i in 0..type_lines.len() {
-        let ln = type_lines[i]
-        if ln.is_empty() { continue }
-        let lead = ln.byte(0)
-        if lead != '-' && lead != 'd' { return .Err("checksumFailed") }
-    }
-    if (try std.sys.Fs.make_dir_all(build)) is .Err(_) { return .Err("downloadFailed") }
-    let ext = remote_rust_run_cmd("tar", ["-xzf", archive, "-C", build.clone()], tar_env, 180_000u64, 1_048_576u64)
-    if ext.code != .Some(0) { return .Err("checksumFailed") }
-    let staged_bin = std.path.join(std.path.join(build, "bin"), "layerfs")
-    let ok_bin = match try std.sys.Fs.stat(staged_bin) {
-        .Ok(st) => st.kind == .File && (st.mode & 73u16) != 0u16,
-        .Err(_) => false,
-    }
-    if !ok_bin { return .Err("checksumFailed") }
-    std.sys.Fs.remove_tree(final_dir) ?? ()
-    if (try std.sys.Fs.rename(build, final_dir)) is .Err(_) {
-        return .Err("downloadFailed")
-    }
-    .Ok(std.path.join(std.path.join(final_dir, "bin"), "layerfs"))
-}
 
 pub fn remote_wt_dispatch(
     mut state: BrokerState,
@@ -1275,12 +1331,13 @@ pub fn remote_wt_dispatch(
     req_id: i64,
     method: str,
     params: std.json.Cursor,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if !method.starts_with("worktree.") {
         return false
     }
     let daemon_root = state.paths.root
     let default_wt_root = rwt_default_worktrees_root(daemon_root)
+    let pkg_dir = rwt_layer_pkg_dir(daemon_root)
 
     if method == "worktree.create" {
         match rwt_handle_create(daemon_root, params) {
@@ -1308,27 +1365,8 @@ pub fn remote_wt_dispatch(
                 return true
             },
         }
-        let status = rwt_layer_status_for(default_wt_root, packages, ws.layer_guard)
-        let install_dir = std.path.join(std.path.join(daemon_root, "tools"), "layerfs")
-        let build_dir = std.path.join(rwt_layer_dir(default_wt_root), "tools")
-        let (_, pkg_id) = rwt_layer_read_settings(default_wt_root)
-        let installed = rwt_layer_installed_bin(default_wt_root, pkg_id).is_some()
-        let w = std.json.Writer.with_capacity(384)
-        w.begin_object()
-        w.field_str("status", status)
-        if !ws.layer_guard.contains(default_wt_root) && std.sys.Env.var("YUKI_LAYERFS_BIN") != .Some("") {
-            w.key("checks")
-            w.begin_object()
-            w.field_str("platform", server_platform())
-            w.field_str("arch", broker_arch_str())
-            w.field_bool("installed", installed)
-            w.field_str("version", RWT_LAYERFS_VERSION)
-            w.end_object()
-        }
-        w.field_str("installDir", install_dir)
-        w.field_str("buildDir", build_dir)
-        w.end_object()
-        remote_send_result(mut state, mut client, req_id, w.finish())
+        let guide = layerfs_layer_guide(default_wt_root, packages, pkg_dir, mut ws.layer_guard)
+        remote_send_result(mut state, mut client, req_id, layerfs_encode_guide_json(guide))
         return true
     }
 
@@ -1345,69 +1383,8 @@ pub fn remote_wt_dispatch(
                 return true
             },
         }
-        if ws.layer_guard.contains(default_wt_root) {
-            remote_send_result(mut state, mut client, req_id, "\"installing\"")
-            return true
-        }
-        if action == "status" {
-            let st = rwt_layer_status_for(default_wt_root, packages, ws.layer_guard)
-            remote_send_result(mut state, mut client, req_id, std.json.encode<str>(st))
-            return true
-        }
-        let _ = ws.layer_guard.insert(default_wt_root.clone())
-        defer { let _ = ws.layer_guard.remove(default_wt_root) }
-
-        if action == "disable" {
-            let (_, pkg_id) = rwt_layer_read_settings(default_wt_root)
-            match rwt_layer_write_settings(default_wt_root, false, pkg_id) {
-                .Ok(_) => remote_send_result(mut state, mut client, req_id, "\"disabled\""),
-                .Err(msg) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None),
-            }
-            return true
-        }
-        // action == "install"
-        if std.sys.Env.var("YUKI_LAYERFS_BIN") == .Some("") {
-            remote_send_result(mut state, mut client, req_id, "\"locked\"")
-            return true
-        }
-        let (enabled_opt, pkg_id) = rwt_layer_read_settings(default_wt_root)
-        let bin_opt = rwt_layer_installed_bin(default_wt_root, pkg_id)
-        if bin_opt.is_some() && enabled_opt == .Some(true) {
-            remote_send_result(mut state, mut client, req_id, "\"enabled\"")
-            return true
-        }
-        let key = "${server_platform()}-${broker_arch_str()}"
-        let eff_pkg_id = pkg_id
-        let eff_bin_opt = bin_opt
-        if eff_bin_opt.is_none() {
-            let .Some((pkg_url, pkg_sha)) = packages.lookup(key) else {
-                remote_send_result(mut state, mut client, req_id, "\"noPackage\"")
-                return true
-            }
-            match rwt_layer_unpack_package(default_wt_root, daemon_root, (pkg_url, pkg_sha.clone())) {
-                .Ok(unpacked_bin) => {
-                    eff_bin_opt = .Some(unpacked_bin)
-                    eff_pkg_id = .Some(pkg_sha)
-                },
-                .Err(code) => {
-                    remote_send_result(mut state, mut client, req_id, std.json.encode<str>(code))
-                    return true
-                },
-            }
-        }
-        // Verify installed binary via `home get` if present
-        let .Some(bin) = eff_bin_opt else {
-            remote_send_result(mut state, mut client, req_id, "\"noPackage\"")
-            return true
-        }
-        if rwt_layer_cli_call(bin, rwt_layer_dir(default_wt_root), ["home", "get"]) is .Err(_) {
-            remote_send_result(mut state, mut client, req_id, "\"verifyFailed\"")
-            return true
-        }
-        match rwt_layer_write_settings(default_wt_root, true, eff_pkg_id) {
-            .Ok(_) => remote_send_result(mut state, mut client, req_id, "\"enabled\""),
-            .Err(_) => remote_send_result(mut state, mut client, req_id, "\"failed\""),
-        }
+        let res = layerfs_manage_detailed(default_wt_root, action, packages, pkg_dir, mut ws.layer_guard)
+        remote_send_result(mut state, mut client, req_id, std.json.encode<str>(res.status))
         return true
     }
 
@@ -1416,7 +1393,13 @@ pub fn remote_wt_dispatch(
             .Ok(p) => p,
             .Err(m) => { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, m, .None); return true },
         }
-        let layer_saved = rwt_layer_checkpoint(wt_path, default_wt_root)
+        let layer_saved = match layerfs_checkpoint_workspace(wt_path, default_wt_root) {
+            .Ok(v) => v,
+            .Err(e) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, e, .None)
+                return true
+            },
+        }
         match rwt_inspect_snapshot(wt_path, .None, state.paths.run_dir) {
             .Ok(snap) => {
                 let w = std.json.Writer.with_capacity(320)
@@ -1471,9 +1454,18 @@ pub fn remote_wt_dispatch(
                         },
                     }
                 }
-                if saved.layer && !rwt_layer_checkpoint(wt_path, default_wt_root) {
-                    remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, "Could not save the restored LayerFS workspace", .None)
-                    return true
+                if saved.layer {
+                    match layerfs_checkpoint_workspace(wt_path, default_wt_root) {
+                        .Ok(true) => (),
+                        .Ok(false) => {
+                            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, "Could not save the restored LayerFS workspace", .None)
+                            return true
+                        },
+                        .Err(e) => {
+                            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, e, .None)
+                            return true
+                        },
+                    }
                 }
                 remote_send_result(mut state, mut client, req_id, if mutated { "{\"mutated\":true}" } else { "{\"mutated\":false}" })
             },
@@ -1490,61 +1482,8 @@ pub fn remote_wt_dispatch(
                 return true
             },
         }
-        if max_ws < RWT_LAYERFS_MIN_WORKSPACES || max_ws > RWT_LAYERFS_MAX_WORKSPACES {
-            remote_send_result(mut state, mut client, req_id, "{\"ok\":false,\"reason\":\"invalid\"}")
-            return true
-        }
-        let machine = if std.os.target() is .Linux {
-            "linux-host"
-        } else if std.os.target() is .MacOs {
-            "macos-host"
-        } else {
-            ""
-        }
-        if machine.is_empty() {
-            remote_send_result(mut state, mut client, req_id, "{\"ok\":false,\"reason\":\"unavailable\"}")
-            return true
-        }
-        let (_, pkg_id) = rwt_layer_read_settings(default_wt_root)
-        let .Some(bin) = rwt_layer_installed_bin(default_wt_root, pkg_id) else {
-            remote_send_result(mut state, mut client, req_id, "{\"ok\":false,\"reason\":\"unavailable\"}")
-            return true
-        }
-        let ldir = rwt_layer_dir(default_wt_root)
-        std.sys.Fs.make_dir_all(ldir) ?? ()
-        let _ = rwt_layer_cli_call(bin, ldir, ["home", "init"])
-        match rwt_layer_cli_call(bin, ldir, ["machine", "update", machine, "--workspaces", "$max_ws", "--detail"]) {
-            .Ok(_) => {
-                let w = std.json.Writer.with_capacity(192)
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.field_i64("maxWorkspaces", max_ws)
-                w.key("slots")
-                w.begin_object()
-                w.field_i64("mountedCount", 0)
-                w.field_i64("maxWorkspaces", max_ws)
-                w.field_bool("daemonRunning", false)
-                w.end_object()
-                w.end_object()
-                remote_send_result(mut state, mut client, req_id, w.finish())
-            },
-            .Err(detail) => {
-                let reason = if dws_contains_substr(detail, "InUse") {
-                    "inUse"
-                } else if dws_contains_substr(detail, "InvalidInput") {
-                    "invalid"
-                } else {
-                    "failed"
-                }
-                let w = std.json.Writer.with_capacity(192)
-                w.begin_object()
-                w.field_bool("ok", false)
-                w.field_str("reason", reason)
-                w.field_str("detail", detail)
-                w.end_object()
-                remote_send_result(mut state, mut client, req_id, w.finish())
-            },
-        }
+        let res = layerfs_set_max_workspaces(default_wt_root, max_ws)
+        remote_send_result(mut state, mut client, req_id, layerfs_encode_limit_result_json(res))
         return true
     }
 
@@ -1554,57 +1493,22 @@ pub fn remote_wt_dispatch(
             .Err(m) => { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, m, .None); return true },
         }
         let wt_root = rwt_root_of(params, daemon_root)
-        let parent = dws_dirname(wt_path)
-        let canon_root = match try std.sys.Fs.resolve(wt_root) { .Ok(r) => r, .Err(_) => wt_root.clone() }
-        if parent != wt_root && parent != canon_root {
-            remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"skipped\",\"reason\":\"not-layerfs\"}")
-            return true
-        }
-        let rec_opt = rwt_layer_read_record(wt_path)
-        let (_, pkg_id) = rwt_layer_read_settings(wt_root)
-        let bin_opt = rwt_layer_installed_bin(wt_root, pkg_id)
-        let .Some(bin) = bin_opt else {
-            remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"skipped\",\"reason\":\"not-layerfs\"}")
-            return true
-        }
-        let .Some((id, proj, _, ready)) = rec_opt else {
-            remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"skipped\",\"reason\":\"not-layerfs\"}")
-            return true
-        }
-        let ldir = rwt_layer_dir(wt_root)
-        let handle = "host:$id"
-        if rwt_layer_cli_call(bin, ldir, ["workspace", "commit", handle.clone(), "-m", "Save task workspace"]) is .Err(e) {
-            if dws_contains_substr(e, "Retained") {
-                remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"skipped\",\"reason\":\"retained\"}")
-                return true
-            }
-        }
-        match rwt_layer_cli_call(bin, ldir, ["workspace", "unmount", handle]) {
-            .Ok(_) => {
-                std.sys.Fs.remove(wt_path) ?? ()
-                if !ready {
-                    let _ = rwt_layer_cli_call(bin, ldir, ["branch", "remove", proj, id])
-                    std.sys.Fs.remove(rwt_layer_record_path(wt_path)) ?? ()
-                }
-                remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"unmounted\"}")
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        match layerfs_unmount_layer(wt_path, wt_root) {
+            .Unmounted => w.field_str("outcome", "unmounted"),
+            .Skipped { reason, detail } => {
+                w.field_str("outcome", "skipped")
+                w.field_str("reason", reason)
+                if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
             },
-            .Err(e) => {
-                if dws_contains_substr(e, "Busy") || dws_contains_substr(e, "Dirty") {
-                    remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"skipped\",\"reason\":\"busy\"}")
-                } else if dws_contains_substr(e, "NotFound") {
-                    remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"skipped\",\"reason\":\"not-mounted\"}")
-                } else if dws_contains_substr(e, "Retained") {
-                    remote_send_result(mut state, mut client, req_id, "{\"outcome\":\"skipped\",\"reason\":\"retained\"}")
-                } else {
-                    let w = std.json.Writer.with_capacity(160)
-                    w.begin_object()
-                    w.field_str("outcome", "failed")
-                    w.field_str("error", e)
-                    w.end_object()
-                    remote_send_result(mut state, mut client, req_id, w.finish())
-                }
+            .Failed { error } => {
+                w.field_str("outcome", "failed")
+                w.field_str("error", error)
             },
         }
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
         return true
     }
 
@@ -1613,8 +1517,10 @@ pub fn remote_wt_dispatch(
             .Ok(p) => p,
             .Err(m) => { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, m, .None); return true },
         }
-        let saved = rwt_layer_checkpoint(wt_path, default_wt_root)
-        remote_send_result(mut state, mut client, req_id, if saved { "{\"saved\":true}" } else { "{\"saved\":false}" })
+        match layerfs_checkpoint_workspace(wt_path, default_wt_root) {
+            .Ok(saved) => remote_send_result(mut state, mut client, req_id, if saved { "{\"saved\":true}" } else { "{\"saved\":false}" }),
+            .Err(e) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, e, .None),
+        }
         return true
     }
 
@@ -1634,15 +1540,10 @@ pub fn remote_wt_dispatch(
                         paths.push(places_normalize_posix_abs(host_str_slice(l, 9u64, l.len()).trim()))
                     }
                 }
-                // Append any saved LayerFS workspace paths matching project_path
-                if (try std.sys.Fs.list(rwt_layer_dir(wt_root))) is .Ok(es) {
-                    for ei in 0..es.len() {
-                        let nm = es[ei].name
-                        if !nm.ends_with(".json") || nm == "settings.json" || nm == "projects.json" { continue }
-                        let wt_cand = std.path.join(wt_root, host_str_slice(nm, 0u64, nm.len() - 5))
-                        if rwt_layer_read_record(wt_cand) is .Some((_, _, src, _)) && src == project_path {
-                            if !host_vec_contains_str(paths, wt_cand) { paths.push(wt_cand) }
-                        }
+                if layerfs_layer_paths(wt_root, project_path) is .Ok(lpaths) {
+                    for li in 0..lpaths.len() {
+                        let lp = places_normalize_posix_abs(lpaths[li])
+                        if !host_vec_contains_str(paths, lp) { paths.push(lp) }
                     }
                 }
                 let w = std.json.Writer.with_capacity(256)
@@ -1686,8 +1587,11 @@ pub fn remote_wt_dispatch(
                 let nm = es[i].name
                 if nm == "." || nm == ".." || nm == ".deps" || nm == ".layerfs" { continue }
                 let full = std.path.join(wt_root, nm)
-                let st = match try std.sys.Fs.lstat(full) { .Ok(s) => s, .Err(_) => continue }
-                if st.kind != .Dir { continue }
+                let is_dir_or_broken = match pty_lstat_meta(full) {
+                    .Ok(m) => m.kind == 2i64,
+                    .Err(rc) => rc == PTY_FS_ERR_BROKEN_MOUNT,
+                }
+                if !is_dir_or_broken { continue }
                 if rwt_parse_worktree_dir_num(nm) is .Some(num) {
                     if !taken.contains(places_normalize_posix_abs(full)) {
                         leftovers.push((full, "", num))
@@ -1699,8 +1603,11 @@ pub fn remote_wt_dispatch(
                         let cnm = children[ci].name
                         if cnm == "." || cnm == ".." { continue }
                         let cfull = std.path.join(full, cnm)
-                        let cst = match try std.sys.Fs.lstat(cfull) { .Ok(s) => s, .Err(_) => continue }
-                        if cst.kind != .Dir { continue }
+                        let child_dir_or_broken = match pty_lstat_meta(cfull) {
+                            .Ok(cm) => cm.kind == 2i64,
+                            .Err(rc) => rc == PTY_FS_ERR_BROKEN_MOUNT,
+                        }
+                        if !child_dir_or_broken { continue }
                         if rwt_parse_worktree_dir_num(cnm) is .Some(cnum) {
                             if !taken.contains(places_normalize_posix_abs(cfull)) {
                                 leftovers.push((cfull, nm.clone(), cnum))
@@ -1715,7 +1622,21 @@ pub fn remote_wt_dispatch(
             let lb = host_ascii_lower(b.0)
             if la != lb { la.cmp(lb) } else { a.0.cmp(b.0) }
         }
-        let w = std.json.Writer.with_capacity(256 + leftovers.len() * 80)
+
+        let leftover_paths: Vec<str> = []
+        let all_paths: Vec<str> = []
+        for i in 0..claimed.len() { all_paths.push(claimed[i].clone()) }
+        for i in 0..leftovers.len() {
+            leftover_paths.push(leftovers[i].0.clone())
+            all_paths.push(leftovers[i].0.clone())
+        }
+        let overlays_opt: Option<Map<str, Option<i64>>> = match layerfs_layer_overlay_sizes(wt_root, all_paths) {
+            .Ok(m) if !m.is_empty() => .Some(m),
+            _ => .None,
+        }
+        let snap_opt = layerfs_layer_mount_snapshot(wt_root, false)
+
+        let w = std.json.Writer.with_capacity(384 + leftovers.len() * 80)
         w.begin_object()
         w.key("leftovers")
         w.begin_array()
@@ -1727,6 +1648,23 @@ pub fn remote_wt_dispatch(
             w.end_object()
         }
         w.end_array()
+        if overlays_opt is .Some(overlays) {
+            w.key("layerOverlays")
+            w.raw(layerfs_encode_overlay_sizes_json(overlays)) ?? ()
+        }
+        if snap_opt is .Some(snap) {
+            let matched = layerfs_match_layer_slots(wt_root, claimed, leftover_paths, snap)
+            if !matched.layer_mounted.is_empty() {
+                w.key("layerMounted")
+                w.raw(layerfs_encode_mounted_map_json(matched.layer_mounted)) ?? ()
+            }
+            w.key("layerSlots")
+            w.raw(layerfs_encode_slots_json(snap.slots)) ?? ()
+            if !matched.layer_slot_entries.is_empty() {
+                w.key("layerSlotEntries")
+                w.raw(layerfs_encode_slot_entries_json(matched.layer_slot_entries)) ?? ()
+            }
+        }
         w.end_object()
         remote_send_result(mut state, mut client, req_id, w.finish())
         return true
@@ -1755,9 +1693,9 @@ pub fn remote_wt_dispatch(
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, "not a worktree of $norm_root: $norm_wt", .None)
             return true
         }
-        let wt_is_real_dir = match try std.sys.Fs.lstat(norm_wt) {
-            .Ok(st) => st.kind == .Dir,
-            .Err(_) => false,
+        let wt_is_real_dir = match pty_lstat_meta(norm_wt) {
+            .Ok(m) => m.kind == 2i64,
+            .Err(rc) => rc == PTY_FS_ERR_BROKEN_MOUNT,
         }
         let parent_is_real_dir = !nested || match try std.sys.Fs.lstat(parent) {
             .Ok(st) => st.kind == .Dir,
@@ -1781,12 +1719,16 @@ pub fn remote_wt_dispatch(
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
             return true
         }
-        if rwt_layer_read_record(norm_wt) is .Some((_, _, src, ready)) {
-            if ready && rwt_is_dir(src) {
-                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, "A mounted workspace cannot be removed as plain files", .None)
+        match layerfs_remove_dead_layer(norm_wt, host_now_ms()) {
+            .Ok(true) => {
+                remote_send_result(mut state, mut client, req_id, "{\"removed\":true}")
                 return true
-            }
-            std.sys.Fs.remove(rwt_layer_record_path(norm_wt)) ?? ()
+            },
+            .Err(msg) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+                return true
+            },
+            .Ok(false) => (),
         }
         match try std.sys.Fs.remove_tree(norm_wt) {
             .Ok(_) => remote_send_result(mut state, mut client, req_id, "{\"removed\":true}"),

@@ -1,0 +1,823 @@
+namespace yuki_server
+
+// ============================================================================
+// LayerFS v2.0.1 Git Operations, Dependency Digest & Seeding
+// (`native/server/layerfs_seed.blood`)
+//
+// Faithfully ports `packages/reposcan/src/layerfs/{git,seed,seed-digest}.ts`
+// and cached-only `.deps` v3 prefill from `packages/reposcan/src/deps*.ts`.
+// ============================================================================
+
+priv const LFS_CRED_ERR: str = "Use a credential helper for the project remote before creating a snapshot"
+priv const LFS_SEED_GIT_TIMEOUT_MS: u64 = 120_000u64
+
+pub struct LayerValidatedRemote {
+    pub name: str
+    pub url: str
+}
+
+pub struct LayerTipInfo {
+    pub head: str
+    pub only_task: bool
+    pub landed: bool
+}
+
+pub struct LayerSeedTarget {
+    pub project_id: str
+    pub project_path: str
+    pub wt_root: str
+}
+
+pub struct LayerSeedRevision {
+    pub source: str
+    pub base: str
+    pub branch: str
+}
+
+// ============================================================================
+// Non-Interactive Git Runners & Remote Credential Validation (`git.ts`)
+// ============================================================================
+
+pub fn layerfs_git_ask(
+    cwd: str,
+    args: Vec<str>,
+    timeout_ms: u64,
+) -> Result<WsGitResult, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let eff = if timeout_ms > 0u64 { timeout_ms } else { LFS_SEED_GIT_TIMEOUT_MS }
+    match try ws_git_run(cwd, args, eff) {
+        .Ok(r) => .Ok(r),
+        .Err(err) => .Err(err.format()),
+    }
+}
+
+pub fn layerfs_git(
+    cwd: str,
+    args: Vec<str>,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let res = layerfs_git_ask(cwd, args, LFS_SEED_GIT_TIMEOUT_MS)?
+    if !res.ok {
+        let err_s = res.stderr_retained.trim()
+        if !err_s.is_empty() { return .Err(err_s) }
+        let out_s = res.stdout.into_str_lossy().trim()
+        if !out_s.is_empty() { return .Err(out_s) }
+        return .Err("git failed with exit code ${res.exit_code}")
+    }
+    .Ok(res.stdout.into_str_lossy().trim())
+}
+
+priv fn layerfs_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn layerfs_has_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        if layerfs_is_ws_byte(s.byte(i)) { return true }
+    }
+    false
+}
+
+/// Validates a single Git remote URL / pushurl has no embedded plaintext credentials,
+/// query string, or fragment (`git.ts` `assertCredentialFreeRemoteUrl`).
+pub fn layerfs_assert_credential_free_remote_url(url: str) -> Result<(), str> {
+    let n = url.len()
+    // 1. Check scheme URL: `^[a-zA-Z][a-zA-Z0-9+.-]*://`
+    let scheme_end: Option<u64> = .None
+    if n >= 4u64 {
+        let c0 = url.byte(0u64)
+        let alpha0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')
+        if alpha0 {
+            let i: u64 = 1u64
+            while i < n {
+                let b = url.byte(i)
+                if b == ':' {
+                    if i + 2u64 < n && url.byte(i + 1u64) == '/' && url.byte(i + 2u64) == '/' {
+                        scheme_end = .Some(i)
+                    }
+                    break
+                }
+                let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-'
+                if !ok { break }
+                i += 1u64
+            }
+        }
+    }
+    if scheme_end is .Some(se) {
+        let scheme = std.text.ascii_lower_str(url[0u64..se].clone())
+        let auth_start = se + 3u64
+        if auth_start >= n { return .Err(LFS_CRED_ERR) }
+        let auth_end = n
+        for i in auth_start..n {
+            let b = url.byte(i)
+            if b == '?' || b == '#' || b <= 31u8 || b == 127u8 || b == ' ' {
+                return .Err(LFS_CRED_ERR)
+            }
+            if b == '/' && auth_end == n { auth_end = i }
+        }
+        // Reject empty host on non-file URLs.
+        let at_pos: Option<u64> = .None
+        for i in auth_start..auth_end {
+            if url.byte(i) == '@' { at_pos = .Some(i) }
+        }
+        if at_pos is .Some(ap) {
+            let userinfo = url[auth_start..ap]
+            if userinfo.contains(":") { return .Err(LFS_CRED_ERR) }
+            if !userinfo.is_empty() && scheme != "ssh" { return .Err(LFS_CRED_ERR) }
+            if ap + 1u64 >= auth_end && scheme != "file" { return .Err(LFS_CRED_ERR) }
+        } else if auth_start == auth_end && scheme != "file" {
+            return .Err(LFS_CRED_ERR)
+        }
+        return .Ok(())
+    }
+
+    // 2. Check scp-like credential syntax: `^[^/\s:@]+:[^/\s@]+@[^/\s:]+:`
+    let first_at: Option<u64> = .None
+    for i in 0..n {
+        let b = url.byte(i)
+        if b == '/' || layerfs_is_ws_byte(b) { break }
+        if b == '@' { first_at = .Some(i); break }
+    }
+    if first_at is .Some(ap) {
+        let user_colon: Option<u64> = .None
+        for i in 0..ap {
+            if url.byte(i) == ':' { user_colon = .Some(i); break }
+        }
+        if user_colon is .Some(cp) && cp > 0u64 && cp + 1u64 < ap {
+            let host_end = n
+            for j in (ap + 1u64)..n {
+                let b = url.byte(j)
+                if b == '/' || layerfs_is_ws_byte(b) { break }
+                if b == ':' {
+                    if j > ap + 1u64 { return .Err(LFS_CRED_ERR) }
+                    break
+                }
+                host_end = j
+            }
+            let _ = host_end
+        }
+    }
+    .Ok(())
+}
+
+priv fn layerfs_is_valid_remote_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b0 = name.byte(0u64)
+    let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')
+        || (b0 >= '0' && b0 <= '9') || b0 == '_' || b0 == '.'
+    if !ok0 { return false }
+    for i in 1u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates EVERY configured `remote.*.url` and `remote.*.pushurl` in `source` and returns
+/// all configured remotes with their primary URLs (`git.ts` `validatedRemotesOf`).
+pub fn layerfs_validated_remotes_of(
+    source: str,
+) -> Result<Vec<LayerValidatedRemote>, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let raw_cfg = layerfs_git_ask(source, ["config", "--get-regexp", "^remote\\..*\\.(url|pushurl)$"], LFS_SEED_GIT_TIMEOUT_MS)?
+    if raw_cfg.ok {
+        let lines = raw_cfg.stdout.into_str_lossy().lines()
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.is_empty() { continue }
+            let sep = try { line.find(" ")? } catch { NotFound => continue }
+            let val = line[(sep + 1u64)..line.len()].trim()
+            if !val.is_empty() { layerfs_assert_credential_free_remote_url(val)? }
+        }
+    } else if !(raw_cfg.exit_code == 1i32 && !raw_cfg.timed_out) {
+        let msg = raw_cfg.stderr_retained.trim()
+        return .Err(if !msg.is_empty() { msg } else { "reading project remote URLs failed" })
+    }
+
+    let names_out = layerfs_git(source, ["remote"])?
+    let name_lines = names_out.lines()
+    let remotes: Vec<LayerValidatedRemote> = []
+    for i in 0..name_lines.len() {
+        let name = name_lines[i].trim()
+        if !layerfs_is_valid_remote_name(name) { continue }
+        let urls_res = layerfs_git_ask(source, ["config", "--get-all", "remote.$name.url"], LFS_SEED_GIT_TIMEOUT_MS)?
+        if !urls_res.ok { continue }
+        let url_lines = urls_res.stdout.into_str_lossy().lines()
+        let primary_opt: Option<str> = .None
+        for j in 0..url_lines.len() {
+            let u = url_lines[j].trim()
+            if u.is_empty() { continue }
+            layerfs_assert_credential_free_remote_url(u)?
+            if primary_opt.is_none() { primary_opt = .Some(u) }
+        }
+        if primary_opt is .Some(primary_url) {
+            remotes.push(LayerValidatedRemote { name, url: primary_url.clone() })
+        }
+    }
+    .Ok(remotes)
+}
+
+/// Syncs `refs/remotes/<name>/HEAD` symbolic refs for all remotes present in `source`.
+pub fn layerfs_sync_default_remote_heads(
+    source: str,
+    target: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let reply = layerfs_git_ask(
+        source,
+        ["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes"],
+        LFS_SEED_GIT_TIMEOUT_MS,
+    )?
+    if !reply.ok { return .Ok(()) }
+    let lines = reply.stdout.into_str_lossy().lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let tab = try { line.find("\t")? } catch { NotFound => continue }
+        let ref_name = line[0u64..tab].clone()
+        let symref = line[(tab + 1u64)..line.len()].trim()
+        if ref_name.is_empty() || symref.is_empty() { continue }
+        if !ref_name.starts_with("refs/remotes/") || !ref_name.ends_with("/HEAD") || ref_name.len() <= 18u64 {
+            continue
+        }
+        let remote_name = ref_name[13u64..(ref_name.len() - 5u64)]
+        if remote_name.contains("/") || layerfs_has_ws(remote_name) { continue }
+        if symref.starts_with("refs/remotes/$remote_name/") && !layerfs_has_ws(symref) {
+            let _ = layerfs_git(target, ["symbolic-ref", ref_name, symref])?
+        }
+    }
+    .Ok(())
+}
+
+/// Recreates only the verified revision, local project git identity, and credential-free remotes.
+pub fn layerfs_initialize_checkout(
+    wt_path: str,
+    layer: LayerRecord,
+) -> Result<(), str> needs { PtyFfi, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Ok(dot_git) = pty_lstat_meta(std.path.join(wt_path, ".git")) else {
+        return .Err("Workspace base changed during creation")
+    }
+    if dot_git.kind != 2i64 { return .Err("Workspace base changed during creation") }
+
+    if layer.sync == .Some(true) {
+        let top = layerfs_git(layer.source, ["rev-parse", "--show-toplevel"])?
+        let _ = layerfs_git(
+            wt_path,
+            [
+                "fetch", "--quiet", "--prune", "--no-tags", "--no-write-fetch-head",
+                "--no-recurse-submodules", "--", top, layer.sha.clone(),
+                "+refs/remotes/*:refs/remotes/*",
+            ],
+        )?
+        layerfs_sync_default_remote_heads(layer.source, wt_path)?
+        if layerfs_git(wt_path, ["rev-parse", "HEAD"])? != layer.sha {
+            let _ = layerfs_git(wt_path, ["checkout", "--detach", "-q", layer.sha.clone()])?
+        }
+    }
+    if layerfs_git(wt_path, ["rev-parse", "HEAD"])? != layer.sha {
+        return .Err("Workspace base changed during creation")
+    }
+    let current = layerfs_git(wt_path, ["branch", "--show-current"])?
+    if current.is_empty() {
+        let _ = layerfs_git(wt_path, ["switch", "-c", layer.branch.clone()])?
+    } else if current != layer.branch {
+        return .Err("Unexpected task branch")
+    }
+    let id_keys: Vec<str> = ["user.name", "user.email"]
+    for i in 0..id_keys.len() {
+        let k = id_keys[i]
+        let ident = layerfs_git_ask(layer.source, ["config", "--local", "--get", k.clone()], LFS_SEED_GIT_TIMEOUT_MS)?
+        if ident.ok {
+            let _ = layerfs_git(wt_path, ["config", "--local", k.clone(), ident.stdout.into_str_lossy().trim()])?
+        }
+    }
+    let remotes = layerfs_validated_remotes_of(layer.source)?
+    for i in 0..remotes.len() {
+        let r = remotes[i]
+        let _ = layerfs_git(wt_path, ["config", "remote.${r.name}.url", r.url.clone()])?
+        let _ = layerfs_git(wt_path, ["config", "remote.${r.name}.fetch", "+refs/heads/*:refs/remotes/${r.name}/*"])?
+    }
+    layerfs_sync_default_remote_heads(layer.source, wt_path)?
+    .Ok(())
+}
+
+pub fn layerfs_layer_status(
+    wt_path: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    layerfs_git(wt_path, ["status", "--porcelain", "--untracked-files=all"])
+}
+
+priv fn layerfs_is_hex_oid(s: str) -> bool {
+    if s.len() != 40u64 && s.len() != 64u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Resolves an unambiguous base ref for cleanup ancestry verification (`packages/reposcan/src/git.ts` `cleanupBaseRef`).
+pub fn layerfs_cleanup_base_ref(
+    cwd: str,
+    base: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if base.is_empty() || base.starts_with("-") { return .None }
+    if base == "HEAD" || base.starts_with("refs/") || layerfs_is_hex_oid(base) {
+        return .Some(base.clone())
+    }
+    let .Ok(res) = layerfs_git_ask(
+        cwd,
+        ["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", base.clone()],
+        LFS_SEED_GIT_TIMEOUT_MS,
+    ) else { return .None }
+    if !res.ok { return .None }
+    let ref_name = res.stdout.into_str_lossy().trim()
+    if ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/remotes/") {
+        .Some(ref_name)
+    } else {
+        .None
+    }
+}
+
+/// Verifies whether the LayerFS workspace only holds the task branch and whether its HEAD
+/// has landed in the original project repository (`git.ts` `layerTip`).
+pub fn layerfs_layer_tip(
+    wt_path: str,
+    project_path_opt: Option<str>,
+    base_opt: Option<str>,
+    req_branch_opt: Option<str>,
+    delete_branch: bool,
+    layer: LayerRecord,
+) -> Result<LayerTipInfo, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let head = layerfs_git(wt_path, ["rev-parse", "HEAD"])?
+    let branch_ref = "refs/heads/${layer.branch}"
+    let refs_out = layerfs_git(wt_path, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags", "refs/stash"])?
+    let cur_branch = layerfs_git(wt_path, ["branch", "--show-current"])?
+    let only_task = refs_out == branch_ref && cur_branch == layer.branch
+    let project_path = match project_path_opt { .Some(p) => p.clone(), .None => "" }
+    let named = match base_opt { .Some(b) => b.trim(), .None => "" }
+    let want_landed = delete_branch && only_task && req_branch_opt == .Some(layer.branch.clone()) && !project_path.is_empty()
+    if !want_landed {
+        return .Ok(LayerTipInfo { head, only_task, landed: false })
+    }
+    let base_ref_opt = layerfs_cleanup_base_ref(project_path, if named.is_empty() { "HEAD" } else { named })
+    let .Some(base_ref) = base_ref_opt else {
+        return .Ok(LayerTipInfo { head, only_task, landed: false })
+    }
+    let check = layerfs_git_ask(project_path, ["merge-base", "--is-ancestor", head.clone(), base_ref], LFS_SEED_GIT_TIMEOUT_MS)?
+    .Ok(LayerTipInfo { head, only_task, landed: check.ok })
+}
+
+// ============================================================================
+// Seed Digest & Dependency Cache v3 (`seed-digest.ts` + cached-only `deps.ts`)
+// ============================================================================
+
+/// First 32 hex chars of SHA-256 over the JSON-encoded string array (`seed-digest.ts` `seedHash`).
+pub fn layerfs_seed_hash(parts: Vec<str>) -> str {
+    let hex = host_sha256_str(host_json_encode_str_array(parts))
+    hex[0u64..32u64].clone()
+}
+
+priv fn layerfs_deps_built_from() -> Vec<str> {
+    ["pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json", "npm-shrinkwrap.json", "package.json"]
+}
+
+priv fn layerfs_deps_lockfiles() -> Vec<str> {
+    ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json", "npm-shrinkwrap.json"]
+}
+
+priv struct LayerCachedDepEntry {
+    pub directory: str
+    pub lockfile: str
+    pub key: str
+    pub workspace_dirs: Vec<str>
+    pub entry_path: str
+}
+
+priv fn layerfs_read_utf8_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn layerfs_parse_workspace_dirs(doc: std.json.Cursor) -> Option<Vec<str>> {
+    let .Some(cur) = acp_json_opt_field(doc, "workspaceDirs") else { return .Some([]) }
+    let .Ok(kind) = try cur.kind() else { return .None }
+    if kind != .Array { return .None }
+    let out: Vec<str> = []
+    let arr = cur
+    loop {
+        let elem_opt = try { arr.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(elem) = elem_opt else { break }
+        let .Ok(s) = try elem.as_str() else { return .None }
+        if s.is_empty() || s.starts_with("/") || s.contains("..") || s.contains("\\") { return .None }
+        out.push(s)
+        continue
+    }
+    .Some(out)
+}
+
+priv fn layerfs_list_cached_deps(
+    cache_root: str,
+    project_id: str,
+) -> Vec<LayerCachedDepEntry> needs { PtyFfi, std.sys.Fs } {
+    let proj_dir = std.path.join(cache_root, project_id)
+    let .Ok(entries) = try std.sys.Fs.list(proj_dir) else { return [] }
+    let found: Vec<LayerCachedDepEntry> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let entry_path = std.path.join(proj_dir, name)
+        let .Ok(st) = pty_lstat_meta(entry_path) else { continue }
+        if st.kind != 2i64 { continue }
+        let split_at: Option<u64> = .None
+        for j in 0..name.len() {
+            if name.byte(j) == '@' { split_at = .Some(j) }
+        }
+        let .Some(sa) = split_at else { continue }
+        let .Some(raw) = layerfs_read_utf8_opt(std.path.join(entry_path, ".yuki-deps.json")) else { continue }
+        let b = host_str_bytes(raw)
+        let c = std.json.Cursor.new(b.view_of())
+        let .Ok(doc) = host_json_parse_object(mut c) else { continue }
+        if acp_json_opt_i64(doc, "version") != .Some(LFS_DEPS_CACHE_VERSION) { continue }
+        let .Some(dir) = acp_json_opt_str(doc, "directory") else { continue }
+        let .Some(lockfile) = acp_json_opt_str(doc, "lockfile") else { continue }
+        let .Some(ws_dirs) = layerfs_parse_workspace_dirs(doc) else { continue }
+        let key = name[(sa + 1u64)..name.len()].clone()
+        found.push(LayerCachedDepEntry { directory: dir, lockfile, key, workspace_dirs: ws_dirs, entry_path })
+    }
+    found
+}
+
+priv fn layerfs_repo_rel_path(prefix: str, directory: str, name: str) -> str {
+    let parts: Vec<str> = []
+    if !prefix.is_empty() {
+        let p = if prefix.ends_with("/") { prefix[0u64..(prefix.len() - 1u64)].clone() } else { prefix.clone() }
+        if !p.is_empty() { parts.push(p) }
+    }
+    if directory != "." && !directory.is_empty() {
+        parts.push(directory.replace("\\", "/"))
+    }
+    parts.push(name.clone())
+    std.text.join(parts, "/")
+}
+
+priv struct LayerGitBlob {
+    pub size: u64
+    pub oid: str
+}
+
+priv fn layerfs_read_git_blob(
+    source: str,
+    oid: str,
+    expected_size: u64,
+) -> Result<std.bytes.Bytes, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let res = layerfs_git_ask(
+        source,
+        [
+            "-c", "credential.helper=", "-c", "core.askPass=", "-c", "core.sshCommand=false",
+            "cat-file", "blob", oid.clone(),
+        ],
+        LFS_GIT_BLOB_TIMEOUT_MS,
+    )?
+    if !res.ok {
+        return .Err("git cat-file blob $oid failed: ${res.stderr_retained.trim()}")
+    }
+    if res.stdout.len() != expected_size {
+        return .Err("git cat-file blob $oid size mismatch (expected $expected_size, got ${res.stdout.len()})")
+    }
+    .Ok(res.stdout)
+}
+
+/// Computes the LayerFS baseline dependency fingerprint at `sha` against completed `.deps` v3 entries
+/// (`seed-digest.ts` `depsSignature`).
+pub fn layerfs_deps_signature(
+    source: str,
+    sha: str,
+    prefix: str,
+    cache_root: str,
+    project_id: str,
+) -> Result<str, str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cached = layerfs_list_cached_deps(cache_root, project_id)
+    if cached.is_empty() { return .Ok("") }
+
+    let cached_by_dir: Map<str, Set<str>> = Map.new()
+    for i in 0..cached.len() {
+        let e = cached[i]
+        let bucket = cached_by_dir.remove(e.directory) ?? Set.new()
+        let key_tag = std.bytes.Bytes.with_capacity(e.lockfile.len() + e.key.len() + 1u64)
+        key_tag.push_str(e.lockfile)
+        key_tag.push_byte(0u8)
+        key_tag.push_str(e.key)
+        let _ = bucket.insert(key_tag.into_str_lossy())
+        cached_by_dir.insert(e.directory.clone(), move bucket)
+    }
+
+    let dirs: Vec<str> = []
+    let dkeys = cached_by_dir.keys_view()
+    for i in 0..dkeys.len { dirs.push(dkeys[i].clone()) }
+    dirs.sort()
+
+    let built_from = layerfs_deps_built_from()
+    let ls_args: Vec<str> = ["ls-tree", "--format=%(objecttype)\t%(objectsize)\t%(objectname)\t%(path)", sha.clone(), "--"]
+    for di in 0..dirs.len() {
+        for bi in 0..built_from.len() {
+            ls_args.push(layerfs_repo_rel_path(prefix, dirs[di], built_from[bi]))
+        }
+    }
+    let tree = layerfs_git(source, ls_args)?
+    let blobs: Map<str, LayerGitBlob> = Map.new()
+    let tlines = tree.lines()
+    for i in 0..tlines.len() {
+        let line = tlines[i]
+        if line.is_empty() { continue }
+        let cols = line.split("\t")
+        if cols.len() < 4u64 || cols[0] != "blob" { continue }
+        let sz_opt: Option<u64> = try { .Some(std.num.parse_u64(cols[1])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        let .Some(sz) = sz_opt else { continue }
+        blobs.insert(cols[3].clone(), LayerGitBlob { size: sz, oid: cols[2].clone() })
+    }
+
+    let lockfiles = layerfs_deps_lockfiles()
+    let pw = std.json.Writer.with_capacity(256)
+    pw.begin_array()
+    let part_count: u64 = 0u64
+    for di in 0..dirs.len() {
+        let directory = dirs[di]
+        let matched_opt: Option<str> = .None
+        for li in 0..lockfiles.len() {
+            if blobs.contains(layerfs_repo_rel_path(prefix, directory, lockfiles[li])) {
+                matched_opt = .Some(lockfiles[li].clone())
+                break
+            }
+        }
+        let .Some(matched_lf) = matched_opt else { continue }
+        let oids: Vec<str> = []
+        for bi in 0..built_from.len() {
+            let bname = built_from[bi]
+            let rpath = layerfs_repo_rel_path(prefix, directory, bname)
+            match blobs.get_view(rpath) {
+                .Some(bl) => oids.push("$bname:${bl.oid}"),
+                .None => oids.push("$bname:-"),
+            }
+        }
+        let lf_prefix_b = std.bytes.Bytes.with_capacity(matched_lf.len() + 1u64)
+        lf_prefix_b.push_str(matched_lf)
+        lf_prefix_b.push_byte(0u8)
+        let lf_prefix = lf_prefix_b.into_str_lossy()
+        let has_mgr_cache = false
+        if cached_by_dir.get_view(directory) is .Some(bset) {
+            let bitems = bset.items_view()
+            for ki in 0..bitems.len {
+                if bitems[ki].starts_with(lf_prefix) { has_mgr_cache = true; break }
+            }
+        }
+        let hit = false
+        if has_mgr_cache {
+            let hbuf = std.bytes.Bytes.with_capacity(4096)
+            for bi in 0..built_from.len() {
+                let bname = built_from[bi]
+                let rpath = layerfs_repo_rel_path(prefix, directory, bname)
+                match blobs.get_view(rpath) {
+                    .Some(bl) => {
+                        let blob_bytes = layerfs_read_git_blob(source, bl.oid, bl.size)?
+                        hbuf.push_str(bname)
+                        hbuf.push_byte(0u8)
+                        hbuf.push_u64(bl.size)
+                        hbuf.push_byte(0u8)
+                        hbuf.push_bytes(blob_bytes.view_of())
+                    },
+                    .None => {
+                        hbuf.push_str(bname)
+                        hbuf.push_byte(0u8)
+                        hbuf.push_str("-")
+                        hbuf.push_byte(0u8)
+                    },
+                }
+            }
+            let key16 = host_sha256_hex(hbuf.view_of())[0u64..16u64].clone()
+            let lookup_b = std.bytes.Bytes.with_capacity(lf_prefix.len() + 16u64)
+            lookup_b.push_str(lf_prefix)
+            lookup_b.push_str(key16)
+            let lookup_key = lookup_b.into_str_lossy()
+            if cached_by_dir.get_view(directory) is .Some(bset) {
+                hit = bset.contains(lookup_key)
+            }
+        }
+        pw.begin_array()
+        pw.str(directory)
+        pw.str(matched_lf)
+        pw.begin_array()
+        for oi in 0..oids.len() { pw.str(oids[oi]) }
+        pw.end_array()
+        pw.str(if hit { "cached:v$LFS_DEPS_CACHE_VERSION" } else { "uncached" })
+        pw.end_array()
+        part_count += 1u64
+    }
+    pw.end_array()
+    if part_count == 0u64 { return .Ok("") }
+    .Ok(layerfs_seed_hash([pw.finish()]))
+}
+
+priv fn layerfs_copy_tree_best_effort(
+    src: str,
+    dst: str,
+) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = if std.os.target() is .MacOs {
+        ["-Rc", src.clone(), dst.clone()]
+    } else {
+        ["-a", "--reflink=auto", src.clone(), dst.clone()]
+    }
+    if (try ws_cmd_run("cp", .None, args, [], 120_000u64, 4096u64)) is .Ok(r) && r.ok {
+        return true
+    }
+    if (try ws_cmd_run("cp", .None, ["-a", src.clone(), dst.clone()], [], 120_000u64, 4096u64)) is .Ok(r) && r.ok {
+        return true
+    }
+    false
+}
+
+priv fn layerfs_lockfile_key_on_disk(dir_path: str) -> str needs { std.sys.Fs } {
+    let built_from = layerfs_deps_built_from()
+    let hbuf = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..built_from.len() {
+        let name = built_from[i]
+        match try std.sys.Fs.read(std.path.join(dir_path, name)) {
+            .Ok(raw) => {
+                hbuf.push_str(name)
+                hbuf.push_byte(0u8)
+                hbuf.push_u64(raw.len())
+                hbuf.push_byte(0u8)
+                hbuf.push_bytes(raw.view_of())
+            },
+            .Err(_) => {
+                hbuf.push_str(name)
+                hbuf.push_byte(0u8)
+                hbuf.push_str("-")
+                hbuf.push_byte(0u8)
+            },
+        }
+    }
+    host_sha256_hex(hbuf.view_of())[0u64..16u64].clone()
+}
+
+priv fn layerfs_seed_cached_dep_entry(
+    e: LayerCachedDepEntry,
+    at: str,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if pty_lstat_meta(std.path.join(at, "node_modules")).is_ok() { return }
+    if pty_lstat_meta(std.path.join(at, e.lockfile)).is_err() { return }
+    if layerfs_lockfile_key_on_disk(at) != e.key { return }
+    let src_nm = std.path.join(e.entry_path, "node_modules")
+    if pty_lstat_meta(src_nm) is .Ok(m) && m.kind == 2i64 {
+        let _ = layerfs_copy_tree_best_effort(src_nm, std.path.join(at, "node_modules"))
+        for wi in 0..e.workspace_dirs.len() {
+            let wdir = e.workspace_dirs[wi]
+            let ws_src = std.path.join(std.path.join(std.path.join(e.entry_path, "workspaces"), wdir), "node_modules")
+            let ws_dst_parent = std.path.join(at, wdir)
+            let ws_dst = std.path.join(ws_dst_parent, "node_modules")
+            if pty_lstat_meta(ws_dst).is_err() && pty_lstat_meta(ws_src) is .Ok(wm) && wm.kind == 2i64 {
+                if pty_lstat_meta(ws_dst_parent) is .Ok(pm) && pm.kind == 2i64 {
+                    let _ = layerfs_copy_tree_best_effort(ws_src, ws_dst)
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort cached-only `.deps` v3 prefill during `seedLayer` (never runs package managers).
+priv fn layerfs_seed_cached_deps(
+    cache_root: str,
+    project_id: str,
+    worktree_dir: str,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cached = layerfs_list_cached_deps(cache_root, project_id)
+    if cached.is_empty() { return }
+    for i in 0..cached.len() {
+        let e = cached[i]
+        if e.directory.starts_with("/") || e.directory.contains("..") { continue }
+        if e.directory == "." {
+            layerfs_seed_cached_dep_entry(e, worktree_dir)
+        } else {
+            layerfs_seed_cached_dep_entry(e, std.path.join(worktree_dir, e.directory))
+        }
+    }
+}
+
+priv fn layerfs_make_temp_seed_dir(layer_root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    if (try std.sys.Fs.make_dir_all(layer_root)) is .Err(err) {
+        return .Err("failed to create $layer_root: ${err.kind.message()}")
+    }
+    let suffix = match try host_random_id("seed-", 8u64) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err.format()),
+    }
+    let dir = std.path.join(layer_root, suffix)
+    match try std.sys.Fs.create_dir_mode(dir, 448u32) {
+        .Ok(_) => .Ok(dir),
+        .Err(err) => .Err("failed to create temp seed dir $dir: ${err.kind.message()}"),
+    }
+}
+
+/// Provides a readable git source directory from an upstream LayerFS task (directly if mounted,
+/// or via `layerfs project export <project> <tmp> --branch <id>` if unmounted) (`seed.ts` `fromTask`).
+pub fn layerfs_from_task<T>(
+    dep_path: str,
+    dep_rec: LayerRecord,
+    bin: str,
+    layer_root: str,
+    use_source: (str) -> Result<T, str>,
+) -> Result<T, str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !dep_rec.ready { return .Err("The dependency is not ready") }
+    let mstate = layerfs_probe_mount(dep_path)?
+    if mstate == .Mounted {
+        layerfs_owned(dep_path, dep_rec)?
+        return use_source(dep_path)
+    }
+    let tmp = layerfs_make_temp_seed_dir(layer_root)?
+    defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    if layerfs_cli_call(bin, layer_root, ["project", "export", dep_rec.project.clone(), tmp.clone(), "--branch", dep_rec.id.clone()], LFS_CLI_TIMEOUT_MS) is .Err(err) {
+        return .Err(err.detail)
+    }
+    layerfs_owned(tmp, dep_rec)?
+    use_source(tmp)
+}
+
+/// Seeds (or reuses) a LayerFS base project for `target` at `rev`, records project metadata,
+/// and invokes `on_seeded` before returning the new `ready: false` `LayerRecord` (`seed.ts` `seedLayer`).
+pub fn layerfs_seed_layer(
+    bin: str,
+    layer_root: str,
+    target: LayerSeedTarget,
+    rev: LayerSeedRevision,
+    now_ms: i64,
+    on_seeded: (LayerRecord, LayerProjectMeta) -> Result<(), str>,
+) -> Result<LayerRecord, str> needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sha = layerfs_git(rev.source, ["rev-parse", "--verify", "--end-of-options", "${rev.base}^{commit}"])?
+    let _ = layerfs_validated_remotes_of(target.project_path)?
+    let prefix = layerfs_git(target.project_path, ["rev-parse", "--show-prefix"])?
+    let obj_fmt = if sha.len() == 64u64 { "sha256" } else { "sha1" }
+    let shared_baseline = rev.source == target.project_path
+    let deps_root = std.path.join(target.wt_root, ".deps")
+    let deps_key = if shared_baseline {
+        layerfs_deps_signature(rev.source, sha, prefix, deps_root, target.project_id)?
+    } else {
+        ""
+    }
+    let project = if shared_baseline {
+        "tasks/p${layerfs_seed_hash(["v2", target.project_id.clone(), target.project_path.clone(), obj_fmt.clone(), deps_key])}"
+    } else {
+        "tasks/p${layerfs_seed_hash(["snapshot", target.project_id.clone(), target.project_path.clone(), obj_fmt.clone(), sha.clone()])}"
+    }
+    let grp_b = std.bytes.Bytes.with_capacity(target.project_id.len() + target.project_path.len() + 1u64)
+    grp_b.push_str(target.project_id)
+    grp_b.push_byte(0u8)
+    grp_b.push_str(target.project_path)
+    let meta = LayerProjectMeta {
+        kind: if shared_baseline { "baseline" } else { "snapshot" },
+        group: grp_b.into_str_lossy(),
+        source: target.project_path.clone(),
+        touched_at: now_ms,
+    }
+
+    let tmp = layerfs_make_temp_seed_dir(layer_root)?
+    defer { std.sys.Fs.remove_tree(tmp) ?? () }
+    let created = match layerfs_cli_seed(bin, layer_root, project, { =>
+        let _ = layerfs_git(tmp, ["init", "-q", "--object-format=$obj_fmt"])?
+        let top = layerfs_git(rev.source, ["rev-parse", "--show-toplevel"])?
+        let _ = layerfs_git(
+            tmp,
+            [
+                "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                "--", top, sha.clone(), "+refs/remotes/*:refs/remotes/*",
+            ],
+        )?
+        layerfs_sync_default_remote_heads(rev.source, tmp)?
+        let _ = layerfs_git(tmp, ["checkout", "--detach", "-q", sha.clone()])?
+        let wt_sub = if prefix.is_empty() { tmp.clone() } else { std.path.join(tmp, prefix) }
+        layerfs_seed_cached_deps(deps_root, target.project_id, wt_sub)
+        .Ok(tmp.clone())
+    }) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(err.detail),
+    }
+
+    let lid = match try layerfs_new_layer_id() {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err.format()),
+    }
+    let layer = LayerRecord {
+        id: lid,
+        project: project.clone(),
+        source: target.project_path.clone(),
+        directory: target.project_id.clone(),
+        branch: rev.branch.clone(),
+        sha,
+        ready: false,
+        sync: if shared_baseline && !created { .Some(true) } else { .None },
+    }
+    layerfs_touch_project(layer_root, project, meta)?
+    on_seeded(layer, meta)?
+    .Ok(layer)
+}

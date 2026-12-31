@@ -512,6 +512,74 @@ pub struct HostTurnLaunchExtras {
 }
 
 /// Runs post-settlement hooks for a session whose turn just finished (either synchronously inside
+priv fn host_api_checkpoint_task_workspaces(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    tid: str,
+    rid: str,
+    status: str,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let targets: Vec<(str, str)> = []
+    if (try {
+        let q = db.prepare(
+            "SELECT COALESCE(d.machine_id, 'primary'), w.path
+             FROM task_workspace w
+             JOIN directory d ON d.id = w.directory_id
+             WHERE w.task_id = ?1 AND w.path IS NOT NULL
+             ORDER BY w.position ASC;",
+        )?
+        defer q.finalize_quiet()
+        q.bind_text(1, tid)?
+        while q.step()? is .Row {
+            let mid = q.column_text(0)?
+            let wpath = q.column_text(1)?
+            if !wpath.is_empty() { targets.push((mid, wpath)) }
+        }
+        ()
+    }) is .Err(_) { return }
+    let any_failed = false
+    for i in 0..targets.len() {
+        let mid = targets[i].0
+        let wpath = targets[i].1
+        if domain_layerfs_checkpoint_workspace_checked(db, rt, mid, wpath) is .Err(detail) {
+            std.sys.Stdio.eprintln("[tasks] workspace checkpoint failed ($tid/$rid $wpath): $detail")
+            any_failed = true
+        }
+    }
+    if any_failed && status == "completed" {
+        let ckpt_err = "The LayerFS workspace needs attention. Keep it open and check the host log for the checkpoint result before retrying."
+        let tx_res = try db.with_transaction() {
+            let ur = db.prepare(
+                "UPDATE task_run
+                 SET status = 'failed', error = ?1, last_event_at = ?2, finished_at = COALESCE(finished_at, ?2)
+                 WHERE id = ?3 AND task_id = ?4 AND status = 'completed';",
+            )?
+            defer ur.finalize_quiet()
+            ur.bind_text(1, ckpt_err)?
+            ur.bind_i64(2, now_ms)?
+            ur.bind_text(3, rid)?
+            ur.bind_text(4, tid)?
+            let _ = ur.step()?
+            let ch = db.query_i64("SELECT changes();")?
+            if ch > 0i64 {
+                let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2 AND status = 'in_review';")?
+                defer ut.finalize_quiet()
+                ut.bind_i64(1, now_ms)?
+                ut.bind_text(2, tid)?
+                let _ = ut.step()?
+            }
+            ch > 0i64
+        }
+        let flipped = match tx_res { .Ok(v) => v, .Err(_) => false }
+        if flipped {
+            out.push(HostWireOutboundEvent { target: "tasks", name: "task:failed", data_json: "{}", at_ms: now_ms })
+            out.push(HostWireOutboundEvent { target: "tasks.$tid", name: "task:failed", data_json: "{}", at_ms: now_ms })
+        }
+    }
+}
+
 /// `api_start_acp_turn` or asynchronously inside `host_api_poll_live_sessions`).
 pub fn host_api_finish_settled_session(
     db: SqliteDb,
@@ -520,8 +588,10 @@ pub fn host_api_finish_settled_session(
     settled_turn_id: str,
     now_ms: i64,
     mut out: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let pre_cid = sess.conversation_id.clone()
+    let pre_task_id = sess.task_id.clone()
+    let pre_task_run_id = sess.task_run_id.clone()
     let pre_sch_id = sess.schedule_id.clone()
     let pre_srun_id = sess.schedule_run_id.clone()
     if pre_cid is .Some(scid) { let _ = rt.retirement.end_run(scid) }
@@ -537,6 +607,15 @@ pub fn host_api_finish_settled_session(
         db, mut rt, pre_cid, settled_turn_id, pre_sch_id, pre_srun_id, st_str, snap.text, err_str,
         snaps, rep_cur, ws_opt, now_ms, mut out,
     )
+    if pre_cid is .Some(cid) && !cid.is_empty() && pre_task_id.is_none() {
+        let lfs_evs = domain_layerfs_on_reply(db, rt, cid, now_ms)
+        for ev in move lfs_evs { out.push(move ev) }
+    }
+    if pre_task_id is .Some(tid) && !tid.is_empty() {
+        if pre_task_run_id is .Some(rid) && !rid.is_empty() {
+            host_api_checkpoint_task_workspaces(db, rt, tid, rid, st_str, now_ms, mut out)
+        }
+    }
 }
 
 /// Actively reaps a schedule session that hit its 30m timeout OR requested interactive input

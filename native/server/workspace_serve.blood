@@ -329,7 +329,7 @@ priv fn ws_serve_handle_compare(
 priv fn ws_serve_handle_safe_take_away(
     mut state: WsServeState,
     params_opt: Option<std.json.Cursor>,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> str needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
     let p = ws_serve_require_params(params_opt, "workspace.safeTakeAway")?
     let .Some(task_id) = ws_serve_opt_nonempty_str(p, "taskId") else {
         fail ServerError.InvalidArg { detail: "workspace.safeTakeAway requires taskId" }
@@ -652,7 +652,7 @@ priv fn ws_serve_handle_reclaim_layer_step(
 priv fn ws_serve_dispatch_line(
     mut state: WsServeState,
     line: str,
-) -> WsServeDispatchOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> WsServeDispatchOutcome needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let bytes = std.bytes.Bytes.with_capacity(line.len())
     bytes.push_str(line)
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -770,7 +770,7 @@ priv fn ws_serve_drain_buffer(
     mut state: WsServeState,
     mut stdin_buf: std.bytes.Bytes,
     discard_in: bool,
-) -> WsServeDrainResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> WsServeDrainResult needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let replies: Vec<str> = []
     let discard_until_newline = discard_in
     let should_shutdown = false
@@ -837,10 +837,12 @@ priv fn ws_serve_watch(
 }
 
 priv fn ws_serve_run_loop() needs {
+    PtyFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
     std.sys.Poll,
     std.sys.Signals,
     std.sys.Stdio,
@@ -969,10 +971,12 @@ priv fn ws_serve_run_loop() needs {
 pub fn ws_serve_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
+    PtyFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
     std.sys.Poll,
     std.sys.Signals,
     std.sys.Stdio,
@@ -986,7 +990,7 @@ pub fn ws_serve_run_cli(
 }
 
 test "workspace-serve RPC enforces PM-147 pre-delete live recheck, PM-131 LayerFS ghost step, and line resync" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("yw-srv")?
         defer tmp.close_quiet()
         let repo = std.path.join(tmp.path(), "repo")

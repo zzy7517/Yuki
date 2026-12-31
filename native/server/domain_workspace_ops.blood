@@ -1282,7 +1282,7 @@ priv fn dws_handle_commit(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let task_id = acp_json_opt_str(doc, "taskId") ?? ""
     if task_id.is_empty() {
         return .Err { message: "taskWorkspace.commit requires taskId", problem_code: .Some("bad_args") }

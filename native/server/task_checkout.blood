@@ -34,7 +34,17 @@ pub struct TaskWorkspaceCheckoutEntry {
     pub base_ref: str
     pub base_commit: str
     pub resumed: bool
+    pub layerfs: bool
     pub location: TaskWorkspaceLocation
+}
+
+/// Summary returned by `task_checkout_with_info`, `task_checkout_remote_with_info`,
+/// and `task_checkout_run_with_reclaim`.
+pub struct TaskCheckoutResult {
+    pub cwd: str
+    pub layerfs: bool
+    pub created: bool
+    pub directory_id: str
 }
 
 /// Result of multi-repo / remote-capable task workspace preparation.
@@ -375,6 +385,7 @@ priv struct CheckoutWorkspaceSpec {
     bound: str
     prefix: str
     mark: str
+    base_task_number: Option<i64>
     task_base: bool
     task_machine_id: str
     base_sync: Option<str>
@@ -422,7 +433,7 @@ priv fn checkout_path_matches_candidates(path: str, dir: str, cands: Vec<str>) -
 ///   fails after repo `0..k-1` succeeded, confirmed prior checkouts are preserved and cleanly
 ///   resumed on retry without duplication or corruption (PM 040 / PM 051 / PM 132).
 pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutBatch
-    needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
     let primary_mid = host_db_primary_machine_id(db)?
     let total_ws = {
         let cs = db.prepare("SELECT count(*) FROM task_workspace WHERE task_id = ?1;")?
@@ -478,6 +489,7 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
             bound: q.column_text(11)?,
             prefix: q.column_text(12)?,
             mark: q.column_text(13)?,
+            base_task_number: q.column_i64_opt(14)?,
             task_base: q.column_i64_opt(14)?.is_some(),
             task_machine_id: q.column_text(15)?,
             base_sync: q.column_text_opt(16)?,
@@ -536,7 +548,7 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                 let remote_root = match remote_home {
                     .Some(h) if checkout_is_safe_posix_abs(h) => {
                         let trimmed = if h.len() > 1 && h.ends_with("/") { h[0..(h.len() - 1)].clone() } else { h }
-                        "$trimmed/.yuki/worktrees"
+                        "$trimmed/.yuki-remote/worktrees"
                     },
                     _ => "/tmp/yuki-worktrees",
                 }
@@ -558,6 +570,7 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                         base_ref: base_ref.clone(),
                         base_commit: "",
                         resumed: true,
+                        layerfs: false,
                         location: .RemoteDescriptor {
                             machine_id,
                             host_fingerprint,
@@ -566,6 +579,35 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                             repo_path: sp.repo.clone(),
                             worktree_root: remote_root,
                             expected_worktree_path: saved_p,
+                            base_ref,
+                            allocated_branch: sp.saved_branch.clone(),
+                        },
+                    })
+                    continue
+                }
+                if saved_p.is_empty() && !sp.saved_branch.is_empty() {
+                    if !ws_is_valid_branch_ref(sp.saved_branch) {
+                        fail ServerError.InvalidArg { detail: "invalid saved remote task branch" }
+                    }
+                    let base_ref = checkout_remote_base(db, plan)?
+                    entries.push(TaskWorkspaceCheckoutEntry {
+                        position: sp.position,
+                        directory_id: sp.directory_id.clone(),
+                        machine_id: machine_id.clone(),
+                        repo_path: sp.repo.clone(),
+                        branch: sp.saved_branch.clone(),
+                        base_ref: base_ref.clone(),
+                        base_commit: "",
+                        resumed: true,
+                        layerfs: false,
+                        location: .RemoteDescriptor {
+                            machine_id,
+                            host_fingerprint,
+                            owner_host_id,
+                            ssh_conn_gen,
+                            repo_path: sp.repo.clone(),
+                            worktree_root: remote_root,
+                            expected_worktree_path: "",
                             base_ref,
                             allocated_branch: sp.saved_branch.clone(),
                         },
@@ -632,6 +674,7 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                     base_ref: base_ref.clone(),
                     base_commit: "",
                     resumed: false,
+                    layerfs: false,
                     location: .RemoteDescriptor {
                         machine_id,
                         host_fingerprint,
@@ -668,71 +711,272 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                 let oid = ""
                 let status = ""
                 let resumed = !path.is_empty()
-                if path.is_empty() {
-                    if !branch.is_empty() { fail ServerError.InvalidArg { detail: "unverified existing task branch" } }
-                    let (b, hash, sync) = checkout_base(db, plan)?
-                    base = b
-                    oid = hash
-                    status = sync
-                    branch = checkout_name(db, plan, preferred)?
+                let now_ms = host_now_ms()
+                let base_task_u64: Option<u64> = match sp.base_task_number {
+                    .Some(n) if n > 0i64 => .Some(n.to_u64()),
+                    _ => .None,
+                }
+                let used_layerfs = false
+                if !path.is_empty() {
+                    // Existing saved path: if owned by LayerFS, MUST reopen via `layerfs_prepare_layer`
+                    // (never fall back to plain Git worktree when `.layerfs/<name>.json` exists).
+                    let is_lfs = match layerfs_has_layer(path) {
+                        .Ok(b) => b,
+                        .Err(msg) => fail ServerError.Process { detail: msg },
+                    }
+                    if is_lfs {
+                        let lout = layerfs_prepare_layer(LayerPrepareInput {
+                            wt_root: dir.clone(),
+                            project_id: sp.directory_id.clone(),
+                            project_path: repo.clone(),
+                            task_number: if sp.number > 0i64 { sp.number.to_u64() } else { 0u64 },
+                            known: if !branch.is_empty() { .Some(branch.clone()) } else { .None },
+                            place: .Some(path.clone()),
+                            branch_name: .Some(preferred.clone()),
+                            base_task_number: base_task_u64,
+                            path: path.clone(),
+                            cwd: path.clone(),
+                            branch: if !branch.is_empty() { .Some(branch.clone()) } else { .None },
+                            base: .None,
+                            base_gone: false,
+                            resolved_start: .None,
+                            now_ms,
+                        })
+                        match lout {
+                            .Ready { worktree } => {
+                                used_layerfs = true
+                                path = worktree.path
+                                branch = worktree.branch
+                                resumed = !worktree.created
+                            },
+                            .Capacity { message } => fail ServerError.Process { detail: "layerfs_capacity: $message" },
+                            .Error { message } => fail ServerError.Process { detail: message },
+                            .Occupied => fail ServerError.InvalidArg { detail: "task checkout ownership or branch changed" },
+                            .Fallback => fail ServerError.Process { detail: "The saved workspace needs LayerFS on this machine" },
+                        }
+                    }
+                } else if !branch.is_empty() {
+                    // When an unmounted LayerFS workspace had `task_workspace.path` cleared to NULL
+                    // while preserving `task_workspace.branch` (cleanup.ts / unmountFinished / reclaim),
+                    // scan candidate worktree paths for its saved `.layerfs/<name>.json` record and
+                    // reopen via `layerfs_prepare_layer`. Only reject when no saved LayerFS record matches.
                     for ci in 0..cands.len() {
                         let name = cands[ci]
                         if name.contains("/") || name.contains("\\") { fail ServerError.InvalidArg { detail: "invalid worktree name" } }
                         let dest = std.path.join(dir, name)
-                        let claim = db.prepare("SELECT 1 FROM task_workspace WHERE path = ?1;")?
+                        let claim = db.prepare("SELECT 1 FROM task_workspace WHERE path = ?1 AND task_id <> ?2;")?
                         defer claim.finalize_quiet()
                         claim.bind_text(1, dest)?
+                        claim.bind_text(2, tid)?
                         if claim.step()? is .Row { continue }
-                        match try std.sys.Fs.create_dir_mode(dest, 448u32) {
-                            .Ok(_) => { path = dest; break },
-                            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
-                            .Err(err) => fail io_err("worktree allocation", err),
+                        let rec_opt = match layerfs_read_record(dest) {
+                            .Ok(r) => r,
+                            .Err(msg) => fail ServerError.Process { detail: msg },
                         }
-                    }
-                    if path.is_empty() { fail ServerError.InvalidArg { detail: "task worktree path occupied" } }
-                    let identity = match ws_directory_identity(path) {
-                        .Some(id) => id,
-                        .None => fail ServerError.InvalidArg { detail: "invalid worktree directory" },
-                    }
-                    let add_res = try checkout_git(repo, ["worktree", "add", "-b", branch.clone(), "--", path.clone(), oid.clone()])
-                    if add_res is .Err(err) {
-                        // Roll back ONLY the newly created empty directory guarded by pinned dev:ino (PM 040/051/132).
-                        match try ws_safe_rollback_directory(path, identity) {
-                            .Ok(_) => fail err,
-                            .Err(rb_err) => fail ServerError.Process {
-                                detail: "${err.format()} (rollback: ${rb_err.format()})",
+                        let .Some(rec) = rec_opt else { continue }
+                        if rec.directory != sp.directory_id || rec.source != repo || rec.branch != branch {
+                            continue
+                        }
+                        let lout = layerfs_prepare_layer(LayerPrepareInput {
+                            wt_root: dir.clone(),
+                            project_id: sp.directory_id.clone(),
+                            project_path: repo.clone(),
+                            task_number: if sp.number > 0i64 { sp.number.to_u64() } else { 0u64 },
+                            known: .Some(branch.clone()),
+                            place: .None,
+                            branch_name: .Some(preferred.clone()),
+                            base_task_number: base_task_u64,
+                            path: dest.clone(),
+                            cwd: dest.clone(),
+                            branch: .Some(branch.clone()),
+                            base: .None,
+                            base_gone: false,
+                            resolved_start: .None,
+                            now_ms,
+                        })
+                        match lout {
+                            .Ready { worktree } => {
+                                used_layerfs = true
+                                path = worktree.path
+                                branch = worktree.branch
+                                resumed = !worktree.created
+                                oid = checkout_git(path, ["rev-parse", "HEAD"])?
+                                status = "reopened"
+                                break
                             },
+                            .Capacity { message } => fail ServerError.Process { detail: "layerfs_capacity: $message" },
+                            .Error { message } => fail ServerError.Process { detail: message },
+                            .Occupied => continue,
+                            .Fallback => fail ServerError.Process { detail: "The saved workspace needs LayerFS on this machine" },
                         }
                     }
-                    if ws_directory_identity(path) != .Some(identity) {
-                        fail ServerError.InvalidArg { detail: "worktree directory replaced" }
+                    if !used_layerfs {
+                        fail ServerError.InvalidArg { detail: "unverified existing task branch" }
+                    }
+                } else {
+                    let up_br_opt = checkout_lookup_upstream_branch(db, plan.task, plan.directory)?
+                    let up_base_cand = match up_br_opt {
+                        .Some(ub) if !ub.is_empty() => ub,
+                        _ => plan.explicit.clone(),
+                    }
+                    let upstream_dep: Option<LayerDependency> = if !up_base_cand.is_empty() || base_task_u64.is_some() {
+                        match layerfs_layer_dependency(
+                            dir,
+                            sp.directory_id,
+                            repo,
+                            if sp.number > 0i64 { sp.number.to_u64() } else { 0u64 },
+                            base_task_u64,
+                            up_base_cand,
+                        ) {
+                            .Ok(d) => d,
+                            .Err(msg) => fail ServerError.Process { detail: msg },
+                        }
+                    } else {
+                        .None
+                    }
+                    if upstream_dep.is_some() {
+                        base = if !up_base_cand.is_empty() { up_base_cand } else { "" }
+                        oid = ""
+                        status = "layerfs_upstream"
+                    } else {
+                        let (b, hash, sync) = checkout_base(db, plan)?
+                        base = b
+                        oid = hash
+                        status = sync
+                    }
+                    branch = checkout_name(db, plan, preferred)?
+                    let try_layerfs = match layerfs_layer_binary(dir, false) {
+                        .Ok(.Some(b)) if !b.is_empty() => true,
+                        .Ok(_) => upstream_dep.is_some(),
+                        .Err(msg) => fail ServerError.Process { detail: msg },
+                    }
+                    let layerfs_fallback = false
+                    if try_layerfs {
+                        for ci in 0..cands.len() {
+                            let name = cands[ci]
+                            if name.contains("/") || name.contains("\\") { fail ServerError.InvalidArg { detail: "invalid worktree name" } }
+                            let dest = std.path.join(dir, name)
+                            let claim = db.prepare("SELECT 1 FROM task_workspace WHERE path = ?1;")?
+                            defer claim.finalize_quiet()
+                            claim.bind_text(1, dest)?
+                            if claim.step()? is .Row { continue }
+                            // Skip non-LayerFS existing directories so collision fallback preserves them.
+                            if pty_lstat_meta(dest).is_ok() {
+                                match layerfs_read_record(dest) {
+                                    .Ok(.None) => continue,
+                                    _ => (),
+                                }
+                            }
+                            let lout = layerfs_prepare_layer(LayerPrepareInput {
+                                wt_root: dir.clone(),
+                                project_id: sp.directory_id.clone(),
+                                project_path: repo.clone(),
+                                task_number: if sp.number > 0i64 { sp.number.to_u64() } else { 0u64 },
+                                known: .None,
+                                place: .None,
+                                branch_name: .Some(branch.clone()),
+                                base_task_number: base_task_u64,
+                                path: dest.clone(),
+                                cwd: dest.clone(),
+                                branch: .Some(branch.clone()),
+                                base: if !base.is_empty() { .Some(base.clone()) } else { .None },
+                                base_gone: upstream_dep.is_some(),
+                                resolved_start: if !oid.is_empty() { .Some(oid.clone()) } else { .None },
+                                now_ms,
+                            })
+                            match lout {
+                                .Ready { worktree } => {
+                                    used_layerfs = true
+                                    path = worktree.path
+                                    branch = worktree.branch
+                                    if oid.is_empty() {
+                                        oid = checkout_git(path, ["rev-parse", "HEAD"])?
+                                    }
+                                    break
+                                },
+                                .Occupied => continue,
+                                .Fallback => { layerfs_fallback = true; break },
+                                .Capacity { message } => fail ServerError.Process { detail: "layerfs_capacity: $message" },
+                                .Error { message } => fail ServerError.Process { detail: message },
+                            }
+                        }
+                    }
+                    if try_layerfs && !used_layerfs && !layerfs_fallback {
+                        fail ServerError.InvalidArg { detail: "task worktree path occupied" }
+                    }
+                    if !used_layerfs {
+                        if oid.is_empty() {
+                            let (b, hash, sync) = checkout_base(db, plan)?
+                            base = b
+                            oid = hash
+                            status = sync
+                        }
+                        for ci in 0..cands.len() {
+                            let name = cands[ci]
+                            if name.contains("/") || name.contains("\\") { fail ServerError.InvalidArg { detail: "invalid worktree name" } }
+                            let dest = std.path.join(dir, name)
+                            let claim = db.prepare("SELECT 1 FROM task_workspace WHERE path = ?1;")?
+                            defer claim.finalize_quiet()
+                            claim.bind_text(1, dest)?
+                            if claim.step()? is .Row { continue }
+                            match try std.sys.Fs.create_dir_mode(dest, 448u32) {
+                                .Ok(_) => { path = dest; break },
+                                .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+                                .Err(err) => fail io_err("worktree allocation", err),
+                            }
+                        }
+                        if path.is_empty() { fail ServerError.InvalidArg { detail: "task worktree path occupied" } }
+                        let identity = match ws_directory_identity(path) {
+                            .Some(id) => id,
+                            .None => fail ServerError.InvalidArg { detail: "invalid worktree directory" },
+                        }
+                        let add_res = try checkout_git(repo, ["worktree", "add", "-b", branch.clone(), "--", path.clone(), oid.clone()])
+                        if add_res is .Err(err) {
+                            // Roll back ONLY the newly created empty directory guarded by pinned dev:ino (PM 040/051/132).
+                            match try ws_safe_rollback_directory(path, identity) {
+                                .Ok(_) => fail err,
+                                .Err(rb_err) => fail ServerError.Process {
+                                    detail: "${err.format()} (rollback: ${rb_err.format()})",
+                                },
+                            }
+                        }
+                        if ws_directory_identity(path) != .Some(identity) {
+                            fail ServerError.InvalidArg { detail: "worktree directory replaced" }
+                        }
                     }
                 }
                 let verified_id = match ws_directory_identity(path) {
                     .Some(id) => id,
                     .None => fail ServerError.InvalidArg { detail: "task checkout ownership or branch changed" },
                 }
-                if !checkout_path_matches_candidates(path, dir, cands)
-                    || branch.is_empty()
-                    || ws_directory_identity(path) == ws_directory_identity(repo)
-                    || checkout_git(path, ["rev-parse", "--show-toplevel"])? != path
-                    || checkout_git(path, ["symbolic-ref", "HEAD"])? != "refs/heads/$branch"
-                    || checkout_git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
-                        != checkout_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])? {
-                    fail ServerError.InvalidArg { detail: "task checkout ownership or branch changed" }
-                }
-                let registered = false
-                for item in ws_discover_worktrees(repo, 15_000)? {
-                    if item.path == path && item.branch is .Some(actual) && actual == branch && (oid.is_empty() || item.head == oid) {
-                        registered = true
+                if !used_layerfs {
+                    if !checkout_path_matches_candidates(path, dir, cands)
+                        || branch.is_empty()
+                        || ws_directory_identity(path) == ws_directory_identity(repo)
+                        || checkout_git(path, ["rev-parse", "--show-toplevel"])? != path
+                        || checkout_git(path, ["symbolic-ref", "HEAD"])? != "refs/heads/$branch"
+                        || checkout_git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+                            != checkout_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])? {
+                        fail ServerError.InvalidArg { detail: "task checkout ownership or branch changed" }
+                    }
+                    let registered = false
+                    for item in ws_discover_worktrees(repo, 15_000)? {
+                        if item.path == path && item.branch is .Some(actual) && actual == branch && (oid.is_empty() || item.head == oid) {
+                            registered = true
+                        }
+                    }
+                    if !registered { fail ServerError.InvalidArg { detail: "unregistered task checkout" } }
+                } else {
+                    if branch.is_empty() || ws_directory_identity(path) == ws_directory_identity(repo) {
+                        fail ServerError.InvalidArg { detail: "task checkout ownership or branch changed" }
                     }
                 }
-                if !registered { fail ServerError.InvalidArg { detail: "unregistered task checkout" } }
+                let sync_note = if used_layerfs { "LayerFS workspace" } else { "Git worktree" }
                 let write = db.prepare(
                     "UPDATE task_workspace SET path=?2, branch=?3, allocated_branch=CASE WHEN path IS NULL THEN ?3 ELSE allocated_branch END,
-                            base_ref=CASE WHEN path IS NULL THEN ?4 ELSE base_ref END,
-                            base_commit=CASE WHEN path IS NULL THEN ?5 ELSE base_commit END,
-                            base_sync=CASE WHEN path IS NULL THEN json_object('status',?6,'baseRef',?4,'startCommit',?5,'note','Git worktree') ELSE base_sync END
+                            base_ref=CASE WHEN path IS NULL AND (?4<>'' OR base_ref IS NULL) THEN ?4 ELSE base_ref END,
+                            base_commit=CASE WHEN path IS NULL AND (?5<>'' OR base_commit IS NULL) THEN ?5 ELSE base_commit END,
+                            base_sync=CASE WHEN path IS NULL AND (base_sync IS NULL OR base_sync='') THEN json_object('status',?6,'baseRef',?4,'startCommit',?5,'note',?8) ELSE base_sync END
                      WHERE task_id=?1 AND directory_id=?7 AND (path IS NULL OR (path=?2 AND branch=?3))
                      AND NOT EXISTS(SELECT 1 FROM task_workspace WHERE task_id<>?1 AND path=?2);",
                 )?
@@ -745,6 +989,7 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                 write.bind_text(5, oid)?
                 write.bind_text(6, status)?
                 write.bind_text(7, sp.directory_id)?
+                write.bind_text(8, sync_note)?
                 db.with_transaction() {
                     let _ = write.step()?
                     if db.query_i64("SELECT changes();")? != 1 { fail ServerError.InvalidArg { detail: "worktree claim changed" } }
@@ -766,6 +1011,7 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
                     base_ref: base,
                     base_commit: oid,
                     resumed,
+                    layerfs: used_layerfs,
                     location: .LocalWorktree { path: path.clone(), dir_identity: verified_id },
                 })
             },
@@ -787,17 +1033,25 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
 /// authorizes deleting a branch or directory (postmortems 040 and 051).
 /// Supports multi-repo (`task_workspace` positions `0..N-1`), partial preparation resume,
 /// remote machine workspace descriptors.
-pub fn task_checkout(db: SqliteDb, tid: str, root: str) -> str
-    needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+pub fn task_checkout_with_info(db: SqliteDb, tid: str, root: str) -> TaskCheckoutResult
+    needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
     let batch = task_checkout_prepare(db, tid, root)?
-    batch.primary_path
+    let layerfs = batch.entries[0].layerfs
+    let created = !batch.entries[0].resumed
+    let directory_id = batch.entries[0].directory_id.clone()
+    TaskCheckoutResult {
+        cwd: batch.primary_path,
+        layerfs,
+        created,
+        directory_id,
+    }
 }
 
 /// Materializes all bound remote SSH `worktree` slots for task `tid` by calling `worktree.create`
 /// on the remote daemon and persisting the verified remote `path` / `branch` into `task_workspace`
 /// (and `task.worktree_path` / `worktree_branch` for position 0).
-pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
-    needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+pub fn task_checkout_remote_with_info(db: SqliteDb, rt: HostRuntimeState, tid: str) -> TaskCheckoutResult
+    needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
     let batch = task_checkout_prepare(db, tid, rt.worktrees_dir)?
     let (task_number, project_id, explicit_base_opt, base_task_num_opt): (i64, str, Option<str>, Option<i64>) = {
         let s = db.prepare("SELECT number, COALESCE(project_id, ''), base_branch, base_task_number FROM task WHERE id = ?1 LIMIT 1;")?
@@ -814,11 +1068,19 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
         _ => base_task_num_opt.is_some(),
     }
     let primary_cwd = ""
+    let primary_layerfs = false
+    let primary_created = false
+    let primary_dir_id = ""
     for i in 0..batch.entries.len() {
         let entry = batch.entries[i]
         match entry.location {
             .LocalWorktree { path, .. } => {
-                if entry.position == 0 { primary_cwd = path.clone() }
+                if entry.position == 0 {
+                    primary_cwd = path.clone()
+                    primary_layerfs = entry.layerfs
+                    primary_created = !entry.resumed
+                    primary_dir_id = entry.directory_id.clone()
+                }
             },
             .RemoteDescriptor {
                 machine_id,
@@ -842,6 +1104,20 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                 while rs.step()? is .Row {
                     let b = rs.column_text(0)?
                     if !b.is_empty() { reserved.push(b) }
+                }
+                let (default_branch, remote_name): (str, str) = {
+                    let ds = db.prepare(
+                        "SELECT COALESCE(r.default_branch, pd.default_branch, d.git_default_branch, ''), COALESCE(c.remote_name, '')
+                         FROM directory d
+                         LEFT JOIN project_directory pd ON pd.project_id = ?1 AND pd.directory_id = d.id
+                         LEFT JOIN project_repo_checkout c ON c.project_id = ?1 AND c.directory_id = d.id AND c.machine_id = d.machine_id
+                         LEFT JOIN project_repo r ON r.id = c.repo_id AND r.project_id = ?1
+                         WHERE d.id = ?2 LIMIT 1;",
+                    )?
+                    defer ds.finalize_quiet()
+                    ds.bind_text(1, project_id)?
+                    ds.bind_text(2, entry.directory_id)?
+                    if ds.step()? is .Row { (ds.column_text(0)?, ds.column_text(1)?) } else { ("", "") }
                 }
                 // For implicit default baselines (no explicit `base_branch` or `base_task_number`), verify the
                 // remote ref actually exists before passing `base`; otherwise let `worktree.create` start from HEAD.
@@ -874,19 +1150,28 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                 pw.field_i64("number", task_number)
                 if entry.resumed {
                     pw.field_str("known", allocated_branch)
-                    pw.field_str("place", expected_worktree_path)
+                    if !expected_worktree_path.is_empty() {
+                        pw.field_str("place", expected_worktree_path)
+                    }
                 } else {
                     pw.field_str("branchName", allocated_branch)
                 }
                 host_json_write_str_array(mut pw, "reservedBranches", reserved)
                 if !eff_base.is_empty() { pw.field_str("base", eff_base) }
+                if !default_branch.is_empty() { pw.field_str("defaultBranch", default_branch) }
+                if !remote_name.is_empty() { pw.field_str("remoteName", remote_name) }
                 if base_task_num_opt is .Some(btn) { pw.field_i64("baseTaskNumber", btn) }
                 pw.field_bool("primary", entry.position == 0)
                 pw.end_object()
 
                 let (raw, _) = match ssh_remote_machine_rpc(db, rt, machine_id, "worktree.create", pw.finish(), 60_000u64, .Some("worktree.create")) {
                     .Ok(pair) => pair,
-                    .Err((code, msg)) => fail ServerError.Process { detail: "$code: $msg" },
+                    .Err((code, msg)) => {
+                        if code == "layerfs_capacity" || layerfs_is_capacity_detail(msg) {
+                            fail ServerError.Process { detail: "layerfs_capacity: $msg" }
+                        }
+                        fail ServerError.Process { detail: "$code: $msg" }
+                    },
                 }
                 let rb = host_str_bytes(raw)
                 let rcur = std.json.Cursor.new(rb.view_of())
@@ -897,9 +1182,12 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                 let remote_cwd = acp_json_opt_str(rdoc, "cwd") ?? acp_json_opt_str(rdoc, "path") ?? ""
                 let remote_branch = acp_json_opt_str(rdoc, "branch") ?? allocated_branch.clone()
                 let remote_commit = acp_json_opt_str(rdoc, "commit") ?? ""
+                let remote_layerfs = acp_json_opt_bool(rdoc, "layerfs") ?? false
+                let remote_created = acp_json_opt_bool(rdoc, "created") ?? !entry.resumed
                 if !checkout_is_safe_posix_abs(remote_cwd) || !ws_is_valid_branch_ref(remote_branch) {
                     fail ServerError.Process { detail: "Invalid remote worktree.create path or branch" }
                 }
+                let sync_note = if remote_layerfs { "LayerFS workspace" } else { "Git worktree" }
                 let write = db.prepare(
                     "UPDATE task_workspace
                      SET path = ?2,
@@ -914,7 +1202,8 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                            'ownerHostId', ?7,
                            'sshConnGen', ?8,
                            'baseRef', ?4,
-                           'startCommit', ?10
+                           'startCommit', ?10,
+                           'note', ?11
                          )
                      WHERE task_id = ?1 AND directory_id = ?9 AND (path IS NULL OR path = ?2)
                        AND NOT EXISTS(SELECT 1 FROM task_workspace WHERE task_id <> ?1 AND path = ?2);",
@@ -930,6 +1219,7 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                 write.bind_i64(8, ssh_conn_gen.to_i64())?
                 write.bind_text(9, entry.directory_id)?
                 write.bind_text(10, remote_commit)?
+                write.bind_text(11, sync_note)?
                 db.with_transaction() {
                     let _ = write.step()?
                     if db.query_i64("SELECT changes();")? != 1 {
@@ -944,18 +1234,82 @@ pub fn task_checkout_remote(db: SqliteDb, rt: HostRuntimeState, tid: str) -> str
                         let _ = t.step()?
                     }
                 }?
-                if entry.position == 0 { primary_cwd = remote_cwd }
+                if entry.position == 0 {
+                    primary_cwd = remote_cwd
+                    primary_layerfs = remote_layerfs
+                    primary_created = remote_created
+                    primary_dir_id = entry.directory_id.clone()
+                }
             },
         }
     }
     if primary_cwd.is_empty() {
         fail ServerError.InvalidArg { detail: "remote worktree checkout produced no primary path" }
     }
-    primary_cwd
+    TaskCheckoutResult {
+        cwd: primary_cwd,
+        layerfs: primary_layerfs,
+        created: primary_created,
+        directory_id: primary_dir_id,
+    }
+}
+
+priv fn checkout_parse_reclaim_unmounted(result_json: str) -> i64 {
+    let b = host_str_bytes(result_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut c) else { return 0i64 }
+    let .Some(counts) = acp_json_opt_field(doc, "counts") else { return 0i64 }
+    acp_json_opt_i64(counts, "unmounted") ?? 0i64
+}
+
+/// Runs local or remote worktree checkout with a single PM 109 `Capacity` auto-reclaim retry,
+/// then marks the LayerFS mounted flag and refreshes slot counts when `layerfs == true`.
+pub fn task_checkout_run_with_reclaim(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    tid: str,
+    owner_machine: str,
+    is_remote: bool,
+    at: i64,
+) -> TaskCheckoutResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
+    let first = if is_remote {
+        try task_checkout_remote_with_info(db, rt, tid)
+    } else {
+        try task_checkout_with_info(db, tid, rt.worktrees_dir)
+    }
+    let res = match move first {
+        .Ok(r) => r,
+        .Err(err) => {
+            let detail = err.format()
+            if !(layerfs_is_capacity_detail(detail) || detail.contains("layerfs_capacity")) {
+                fail err
+            }
+            let reclaimed = domain_layerfs_reclaim_slot(db, mut rt, owner_machine, at)
+            let unmounted = match reclaimed {
+                .Ok { result_json, .. } => checkout_parse_reclaim_unmounted(result_json),
+                .Err { .. } => 0i64,
+            }
+            if unmounted <= 0i64 {
+                fail err
+            }
+            if is_remote {
+                task_checkout_remote_with_info(db, rt, tid)?
+            } else {
+                task_checkout_with_info(db, tid, rt.worktrees_dir)?
+            }
+        },
+    }
+    if res.layerfs {
+        if !res.directory_id.is_empty() {
+            domain_layerfs_set_mounted_flag(db, "task:$tid:${res.directory_id}", true)
+        }
+        domain_workspace_refresh_layer_slots(db, rt, .Some(owner_machine.clone()), at)
+    }
+    res
 }
 
 test "task_checkout isolates first run, preserves collisions and rechecks a saved checkout" {
-    provide { std.sys.Host, SqliteFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-task-checkout")?
         defer tmp.close_quiet()
         let repo = std.path.join(tmp.path(), "repo")
@@ -980,21 +1334,21 @@ test "task_checkout isolates first run, preserves collisions and rechecks a save
              INSERT INTO task_workspace(task_id,directory_id,position) VALUES ('t','directory',0),('u','directory',0);
              UPDATE task_workspace SET allocated_branch='yuki/try-branch-2' WHERE task_id='u';",
         )?
-        let path = task_checkout(db, "t", root)?
+        let path = task_checkout_with_info(db, "t", root)?.cwd
         assert path.ends_with("/task-1-director")
         assert checkout_git(path, ["branch", "--show-current"])? == "yuki/try-branch-3"
         assert checkout_git(repo, ["branch", "--show-current"])? == "main"
         assert checkout_git(path, ["rev-parse", "HEAD"])? == start
         assert db.query_i64("SELECT count(*) FROM task_workspace WHERE base_commit='$start' AND allocated_branch=branch;")? == 1
-        assert task_checkout(db, "t", root)? == path
+        assert task_checkout_with_info(db, "t", root)?.cwd == path
         let _ = checkout_git(path, ["switch", "-c", "foreign"])?
-        assert (try task_checkout(db, "t", root)) is .Err(_)
+        assert (try task_checkout_with_info(db, "t", root)) is .Err(_)
         assert checkout_git(path, ["branch", "--show-current"])? == "foreign"
         db.exec("UPDATE task SET base_branch='missing' WHERE id='u';")?
-        assert (try task_checkout(db, "u", root)) is .Err(_)
+        assert (try task_checkout_with_info(db, "u", root)) is .Err(_)
         assert !(std.sys.Fs.exists(std.path.join(root, "task-2"))?)
         db.exec("UPDATE task SET base_branch=NULL, base_task_number=1 WHERE id='u';")?
-        let second = task_checkout(db, "u", root)?
+        let second = task_checkout_with_info(db, "u", root)?.cwd
         assert second != path && checkout_git(second, ["branch", "--show-current"])? == "yuki/try-branch-2"
         assert db.query_i64("SELECT count(*) FROM task_workspace WHERE task_id='u' AND base_ref='yuki/try-branch-3';")? == 1
         assert checkout_git(path, ["branch", "--show-current"])? == "foreign"

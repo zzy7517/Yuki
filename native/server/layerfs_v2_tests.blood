@@ -1,0 +1,1248 @@
+//! End-to-end LayerFS v2.0.1 verification and revert-fails regression suite
+//! (`native/server/layerfs_v2_tests.blood`).
+//!
+//! Uses ONLY isolated `std.r#test.TempDir` directories and a self-contained
+//! fake LayerFS v2.0.1 CLI fixture (`#!/usr/bin/env python3`) mirroring
+//! `packages/reposcan/test/fixtures/layerfs.cjs`. NEVER touches `~/.yuki`,
+//! `~/.yuki-remote`, or `/data/yuki-remote`.
+
+namespace yuki_server
+
+// ============================================================================
+// Scoped Test Layers (No Global Env Mutation; Deterministic on tmpfs / CI)
+// ============================================================================
+
+priv layer LfsTestEnv(
+    bin_override: Option<Option<str>>,
+    pkg_dir_override: Option<Option<str>>,
+    inject_layerfs_home: Option<str>,
+    tmpdir_override: Option<str>,
+): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "YUKI_LAYERFS_BIN" {
+            if bin_override is .Some(v) { return v.clone() }
+        }
+        if name == "YUKI_LAYERFS_PACKAGES" {
+            if pkg_dir_override is .Some(v) { return v.clone() }
+        }
+        if name == "LAYERFS_HOME" {
+            if inject_layerfs_home is .Some(h) { return .Some(h.clone()) }
+        }
+        if name == "TMPDIR" {
+            if tmpdir_override is .Some(td) { return .Some(td.clone()) }
+        }
+        std.sys.Env.var(name)
+    }
+
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let base = std.sys.Env.vars_bytes()
+        let out: Vec<std.sys.EnvEntryBytes> = Vec.with_capacity(base.len() + 4u64)
+        for i in 0..base.len() {
+            let k = std.text.from_utf8_slice(base[i].key.view_of()) ?? ""
+            if k == "YUKI_LAYERFS_BIN" && bin_override.is_some() { continue }
+            if k == "YUKI_LAYERFS_PACKAGES" && pkg_dir_override.is_some() { continue }
+            if k == "LAYERFS_HOME" && inject_layerfs_home.is_some() { continue }
+            if k == "TMPDIR" && tmpdir_override.is_some() { continue }
+            out.push(std.sys.EnvEntryBytes {
+                key: base[i].key.clone(),
+                value: base[i].value.clone(),
+            })
+        }
+        if bin_override is .Some(.Some(v)) {
+            out.push(std.sys.EnvEntryBytes {
+                key: host_str_bytes("YUKI_LAYERFS_BIN"),
+                value: host_str_bytes(v),
+            })
+        }
+        if pkg_dir_override is .Some(.Some(v)) {
+            out.push(std.sys.EnvEntryBytes {
+                key: host_str_bytes("YUKI_LAYERFS_PACKAGES"),
+                value: host_str_bytes(v),
+            })
+        }
+        if inject_layerfs_home is .Some(h) {
+            out.push(std.sys.EnvEntryBytes {
+                key: host_str_bytes("LAYERFS_HOME"),
+                value: host_str_bytes(h),
+            })
+        }
+        if tmpdir_override is .Some(td) {
+            out.push(std.sys.EnvEntryBytes {
+                key: host_str_bytes("TMPDIR"),
+                value: host_str_bytes(td),
+            })
+        }
+        out
+    }
+
+    ..
+}
+
+/// On Linux hosts where `/tmp` is `tmpfs` (rejected by LayerFS `statfs` check), selects
+/// persistent `/var/tmp` (ext4/XFS/Btrfs) for `TempDir` so real unmocked C FFI volume checks pass.
+priv fn lfs_v2_supported_tmpdir() -> Option<str> needs { std.sys.Env, PtyFfi } {
+    if !(std.os.target() is .Linux) { return .None }
+    let cur = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    if layerfs_task_volume(cur) is .Some(ft) && layerfs_is_supported_volume(ft) {
+        return .None
+    }
+    if layerfs_task_volume("/var/tmp") is .Some(ft) && layerfs_is_supported_volume(ft)
+        && pty_access("/var/tmp", PTY_ACCESS_R_OK | PTY_ACCESS_W_OK | PTY_ACCESS_X_OK) == 0i32
+    {
+        return .Some("/var/tmp")
+    }
+    .None
+}
+
+// ============================================================================
+// Self-Contained Fake LayerFS v2.0.1 CLI Fixture (Strict Contract Enforcer)
+// ============================================================================
+
+priv fn lfs_v2_fake_cli_source() -> str {
+    let b = std.bytes.Bytes.with_capacity(8192)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import hashlib, json, os, shutil, sys\n")
+    b.push_str("argv = sys.argv[1:]\n")
+    b.push_str("if '--version' in argv:\n")
+    b.push_str("    print('layerfs 2.0.1')\n")
+    b.push_str("    sys.exit(0)\n")
+    b.push_str("def answer(data):\n")
+    b.push_str("    print(json.dumps(data))\n")
+    b.push_str("    sys.exit(0)\n")
+    b.push_str("def refuse(err, msg=None):\n")
+    b.push_str("    sys.stderr.write(json.dumps({'error': err, 'message': msg or err}) + '\\n')\n")
+    b.push_str("    sys.exit(125)\n")
+    b.push_str("if 'LAYERFS_HOME' in os.environ:\n")
+    b.push_str("    refuse('InvalidInput', 'LAYERFS_HOME must be unset')\n")
+    b.push_str("root = os.environ.get('LAYERFS_ROOT', '')\n")
+    b.push_str("if not root or os.environ.get('LAYERFS_CALLER') != 'yuki' or '--json' not in argv:\n")
+    b.push_str("    refuse('InvalidInput', 'missing LAYERFS_ROOT, LAYERFS_CALLER=yuki, or --json')\n")
+    b.push_str("os.makedirs(root, exist_ok=True)\n")
+    b.push_str("host_machine = 'macos-host' if sys.platform == 'darwin' else 'linux-host'\n")
+    b.push_str("def at(*parts):\n")
+    b.push_str("    for p in parts:\n")
+    b.push_str("        if not p: refuse('InvalidInput')\n")
+    b.push_str("    return os.path.join(root, *parts)\n")
+    b.push_str("def copy_tree(src, dst):\n")
+    b.push_str("    if os.path.exists(dst):\n")
+    b.push_str("        for entry in os.listdir(dst):\n")
+    b.push_str("            p = os.path.join(dst, entry)\n")
+    b.push_str("            if os.path.isdir(p) and not os.path.islink(p): shutil.rmtree(p)\n")
+    b.push_str("            else: os.unlink(p)\n")
+    b.push_str("        for entry in os.listdir(src):\n")
+    b.push_str("            sp, dp = os.path.join(src, entry), os.path.join(dst, entry)\n")
+    b.push_str("            if os.path.isdir(sp) and not os.path.islink(sp): shutil.copytree(sp, dp, symlinks=True)\n")
+    b.push_str("            else: shutil.copy2(sp, dp, follow_symlinks=False)\n")
+    b.push_str("    else:\n")
+    b.push_str("        shutil.copytree(src, dst, symlinks=True)\n")
+    b.push_str("def mrec_path(m=host_machine): return at('home', 'machine', m, 'record.json')\n")
+    b.push_str("def read_obj(p):\n")
+    b.push_str("    if not os.path.exists(p): return None\n")
+    b.push_str("    try:\n")
+    b.push_str("        d = json.load(open(p, 'r', encoding='utf-8'))\n")
+    b.push_str("        return d if isinstance(d, dict) else None\n")
+    b.push_str("    except Exception: return None\n")
+    b.push_str("def write_obj(p, d):\n")
+    b.push_str("    os.makedirs(os.path.dirname(p), exist_ok=True)\n")
+    b.push_str("    json.dump(d, open(p, 'w', encoding='utf-8'))\n")
+    b.push_str("def list_mounted():\n")
+    b.push_str("    items = []\n")
+    b.push_str("    if not os.path.exists(root): return items\n")
+    b.push_str("    for fn in sorted(os.listdir(root)):\n")
+    b.push_str("        if not fn.endswith('.json'): continue\n")
+    b.push_str("        d = read_obj(at(fn))\n")
+    b.push_str("        if d and all(isinstance(d.get(k), str) and d.get(k) for k in ('workspace', 'path', 'project', 'branch')):\n")
+    b.push_str("            items.append(d)\n")
+    b.push_str("    return items\n")
+    b.push_str("def cap():\n")
+    b.push_str("    r = read_obj(mrec_path())\n")
+    b.push_str("    return r['workspaces'] if r and isinstance(r.get('workspaces'), int) else 16\n")
+    b.push_str("def alive(): return len(list_mounted()) > 0 or os.path.exists(at('daemon-running'))\n")
+    b.push_str("def st_file(ident): return at(ident.replace('host:', '') + '.json')\n")
+    b.push_str("def ws_reg_file(name_only):\n")
+    b.push_str("    h = hashlib.sha256(name_only.encode('utf-8')).hexdigest()\n")
+    b.push_str("    return at('home', 'sandbox', 'host', 'workspace', h + '.json')\n")
+    b.push_str("def load_ws(ident):\n")
+    b.push_str("    d = read_obj(st_file(ident))\n")
+    b.push_str("    if not d: refuse('NotFound')\n")
+    b.push_str("    return d\n")
+    b.push_str("fam = argv[0] if len(argv) > 0 else ''\n")
+    b.push_str("op = argv[1] if len(argv) > 1 else ''\n")
+    b.push_str("name = argv[2] if len(argv) > 2 else ''\n")
+    b.push_str("arg = argv[3] if len(argv) > 3 else ''\n")
+    b.push_str("key = fam + '.' + op\n")
+    b.push_str("commit = 'a' * 64\n")
+    b.push_str("if key == 'home.get':\n")
+    b.push_str("    ver = '2.0.0' if os.path.exists(at('old-version')) else '2.0.1'\n")
+    b.push_str("    answer({'home': at('home'), 'state': 'ready', 'version': ver})\n")
+    b.push_str("elif key == 'home.init':\n")
+    b.push_str("    if not os.path.exists(mrec_path()): write_obj(mrec_path(), {'v': 1, 'name': host_machine, 'platform': 'host'})\n")
+    b.push_str("    answer({'home': at('home')})\n")
+    b.push_str("elif key == 'machine.update':\n")
+    b.push_str("    if name not in ('linux-host', 'macos-host'): refuse('NotFound')\n")
+    b.push_str("    if '--workspaces' not in argv: refuse('InvalidInput')\n")
+    b.push_str("    raw_ws = int(argv[argv.index('--workspaces') + 1])\n")
+    b.push_str("    if raw_ws < 1 or raw_ws > 256: refuse('InvalidInput')\n")
+    b.push_str("    if alive(): refuse('InUse', f'Sandbox host runs on machine {name}: unmount its Workspaces')\n")
+    b.push_str("    prev = read_obj(mrec_path(name)) or {'v': 1, 'name': name, 'platform': 'host'}\n")
+    b.push_str("    prev['workspaces'] = raw_ws\n")
+    b.push_str("    write_obj(mrec_path(name), prev)\n")
+    b.push_str("    answer({'ok': True, 'outcome': 'updated', 'machine': name, 'platform': 'host', 'workspaces': None})\n")
+    b.push_str("elif key == 'sandbox.get':\n")
+    b.push_str("    if name != 'host': refuse('NotFound')\n")
+    b.push_str("    mounted = list_mounted()\n")
+    b.push_str("    if not mounted and not os.path.exists(at('home', 'sandbox', 'host')): refuse('NotFound', 'no Sandbox named host')\n")
+    b.push_str("    mx = cap()\n")
+    b.push_str("    al = alive()\n")
+    b.push_str("    omit = set(open(at('omit-sandbox-workspaces')).read().split()) if os.path.exists(at('omit-sandbox-workspaces')) else set()\n")
+    b.push_str("    ws_list = []\n")
+    b.push_str("    for it in mounted:\n")
+    b.push_str("        if it['branch'] in omit: continue\n")
+    b.push_str("        if os.path.exists(at('retained-' + it['branch'])):\n")
+    b.push_str("            ws_list.append({'workspace': it['workspace'], 'branch': it['branch'], 'path': it['path'], 'state': 'busy', 'op': {'name': 'unmount', 'phase': 'closing'}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            ws_list.append({'workspace': it['workspace'], 'branch': it['branch'], 'path': it['path'], 'state': 'ready'})\n")
+    b.push_str("    answer({'state': 'ready', 'sandbox': 'host', 'machine': host_machine, 'workspace_capacity': mx, 'workspaces': ws_list, 'daemons': [{'store': 'tasks', 'workspaces': mx, 'started': True, 'mounted': len(mounted) if al else None, 'ended': not al}]})\n")
+    b.push_str("elif key == 'workspace.list':\n")
+    b.push_str("    mounted = list_mounted()\n")
+    b.push_str("    if not mounted and not os.path.exists(at('home', 'sandbox', 'host')): refuse('NotFound', 'no Sandbox named host')\n")
+    b.push_str("    caller_val = 'other' if os.path.exists(at('list-wrong-caller')) else 'yuki'\n")
+    b.push_str("    res = {'items': [{'workspace': it['workspace'], 'branch': it['branch'], 'project': it['project'], 'path': it['path'], 'caller': caller_val} for it in mounted]}\n")
+    b.push_str("    if os.path.exists(at('list-next-cursor')): res['next_cursor'] = 'cursor-2'\n")
+    b.push_str("    if os.path.exists(at('list-not-listed')): res['not_listed'] = ['host:extra']\n")
+    b.push_str("    answer(res)\n")
+    b.push_str("elif key in ('store.get', 'project.get'):\n")
+    b.push_str("    if not os.path.exists(at(name)): refuse('NotFound')\n")
+    b.push_str("    answer({'state': 'ready', 'commit': commit})\n")
+    b.push_str("elif key == 'store.create':\n")
+    b.push_str("    os.makedirs(at(name), exist_ok=True)\n")
+    b.push_str("    answer({'ok': True})\n")
+    b.push_str("elif key == 'project.init':\n")
+    b.push_str("    copy_tree(arg, at(name, 'main'))\n")
+    b.push_str("    answer({'commit': commit})\n")
+    b.push_str("elif key == 'project.export':\n")
+    b.push_str("    br = argv[argv.index('--branch') + 1]\n")
+    b.push_str("    copy_tree(at(name, br), arg)\n")
+    b.push_str("    answer({'commit': commit, 'file_count': 1, 'size': 1})\n")
+    b.push_str("elif key == 'project.list':\n")
+    b.push_str("    st = argv[argv.index('--store') + 1] if '--store' in argv else 'tasks'\n")
+    b.push_str("    items = [{'project': st + '/' + e, 'state': 'ready', 'store': st, 'commit': commit} for e in sorted(os.listdir(at(st)))] if os.path.exists(at(st)) else []\n")
+    b.push_str("    answer({'items': items})\n")
+    b.push_str("elif key == 'project.delete':\n")
+    b.push_str("    if not os.path.exists(at(name)): refuse('NotFound')\n")
+    b.push_str("    if [b for b in os.listdir(at(name)) if b != 'main']: refuse('Busy')\n")
+    b.push_str("    for it in list_mounted():\n")
+    b.push_str("        if it['project'] == name: refuse('Busy')\n")
+    b.push_str("    shutil.rmtree(at(name), ignore_errors=True)\n")
+    b.push_str("    answer({'ok': True})\n")
+    b.push_str("elif key == 'branch.fork':\n")
+    b.push_str("    copy_tree(at(name, 'main'), at(name, arg))\n")
+    b.push_str("    answer({'commit': commit})\n")
+    b.push_str("elif key == 'branch.remove':\n")
+    b.push_str("    p = at(name, arg)\n")
+    b.push_str("    if os.path.exists(p): shutil.rmtree(p)\n")
+    b.push_str("    answer({'ok': True})\n")
+    b.push_str("elif key == 'workspace.mount':\n")
+    b.push_str("    mpath = argv[argv.index('--path') + 1]\n")
+    b.push_str("    mname = argv[argv.index('--name') + 1]\n")
+    b.push_str("    ws_id = 'host:' + mname\n")
+    b.push_str("    if os.path.exists(st_file(ws_id)): refuse('Exists')\n")
+    b.push_str("    if os.path.exists(at('fail-mount')): refuse('Unavailable', 'simulated mount failure')\n")
+    b.push_str("    if len(list_mounted()) >= cap(): refuse('Capacity', 'at max workspaces')\n")
+    b.push_str("    copy_tree(at(name, arg), mpath)\n")
+    b.push_str("    os.makedirs(at('home', 'sandbox', 'host', 'workspace'), exist_ok=True)\n")
+    b.push_str("    write_obj(st_file(ws_id), {'path': mpath, 'workspace': ws_id, 'branch': arg, 'project': name})\n")
+    b.push_str("    proj_short = name.split('/', 1)[1] if '/' in name else name\n")
+    b.push_str("    write_obj(ws_reg_file(mname), {'v': 1, 'name': mname, 'store': 'tasks', 'caller': 'yuki', 'path': mpath, 'project': proj_short, 'branch': arg, 'namespace': 1})\n")
+    b.push_str("    answer({'workspace': ws_id, 'path': mpath})\n")
+    b.push_str("elif key == 'workspace.status':\n")
+    b.push_str("    load_ws(name)\n")
+    b.push_str("    answer({'changes': []})\n")
+    b.push_str("elif key == 'workspace.commit':\n")
+    b.push_str("    rec = load_ws(name)\n")
+    b.push_str("    if os.path.exists(at('retained')) and not os.path.exists(os.path.join(rec['path'], '.git')):\n")
+    b.push_str("        refuse('Failed', 'teardown custody retained at Requests; do not resend')\n")
+    b.push_str("    if os.path.exists(at('fail-save')): refuse('Busy')\n")
+    b.push_str("    if os.path.exists(rec['path']):\n")
+    b.push_str("        shutil.rmtree(at(rec['project'], rec['branch']), ignore_errors=True)\n")
+    b.push_str("        copy_tree(rec['path'], at(rec['project'], rec['branch']))\n")
+    b.push_str("    answer({'commit': commit})\n")
+    b.push_str("elif key == 'workspace.unmount':\n")
+    b.push_str("    rec = load_ws(name)\n")
+    b.push_str("    force = '--force' in argv\n")
+    b.push_str("    discard = '--discard' in argv\n")
+    b.push_str("    with open(at('unmounts.log'), 'a', encoding='utf-8') as f:\n")
+    b.push_str("        f.write(json.dumps({'name': name, 'force': force, 'discard': discard}) + '\\n')\n")
+    b.push_str("    br = rec['branch']\n")
+    b.push_str("    if os.path.exists(at('retained')) or os.path.exists(at('retained-' + br)):\n")
+    b.push_str("        refuse('Failed', 'teardown custody retained at Requests; do not resend')\n")
+    b.push_str("    if not force and (os.path.exists(at('busy')) or os.path.exists(at('busy-' + br))):\n")
+    b.push_str("        refuse('Busy', 'workspace busy')\n")
+    b.push_str("    if not discard and os.path.exists(at('dirty-on-unmount')):\n")
+    b.push_str("        refuse('Dirty', 'workspace dirty')\n")
+    b.push_str("    if os.path.exists(rec['path']):\n")
+    b.push_str("        for entry in os.listdir(rec['path']):\n")
+    b.push_str("            p = os.path.join(rec['path'], entry)\n")
+    b.push_str("            if os.path.isdir(p) and not os.path.islink(p): shutil.rmtree(p)\n")
+    b.push_str("            else: os.unlink(p)\n")
+    b.push_str("    os.unlink(st_file(name))\n")
+    b.push_str("    rf = ws_reg_file(name.replace('host:', ''))\n")
+    b.push_str("    if os.path.exists(rf): os.unlink(rf)\n")
+    b.push_str("    answer({'ok': True})\n")
+    b.push_str("else:\n")
+    b.push_str("    refuse('InvalidInput', 'unknown op ' + key)\n")
+    b.into_str_lossy()
+}
+
+priv fn lfs_v2_write_mode(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = layerfs_dirname(path)
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.remove(path) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let w = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    w?
+}
+
+/// Installs a complete fake LayerFS v2.0.1 bundle under `tool_root` (`bin/layerfs` +
+/// platform-specific daemon / sealed Linux bundle files). Returns path to `bin/layerfs`.
+priv fn lfs_v2_install_fake_bundle(tool_root: str) -> str needs { std.sys.Fs, PtyFfi } fails { std.sys.IoError } {
+    let bin_dir = std.path.join(tool_root, "bin")
+    let cli = std.path.join(bin_dir, "layerfs")
+    lfs_v2_write_mode(cli, lfs_v2_fake_cli_source(), 493u32)?
+    if std.os.target() is .MacOs {
+        lfs_v2_write_mode(std.path.join(bin_dir, "layerfs-daemon"), "#!/bin/sh\nexit 0\n", 493u32)?
+    } else {
+        let barch = layerfs_linux_bundle_arch(layerfs_detect_host_arch())
+        let bdir = std.path.join(std.path.join(tool_root, "bundle"), "linux-$barch")
+        lfs_v2_write_mode(std.path.join(bdir, "layerfs"), "#!/bin/sh\nexit 0\n", 493u32)?
+        lfs_v2_write_mode(std.path.join(bdir, "layerfs-daemon"), "#!/bin/sh\nexit 0\n", 493u32)?
+        lfs_v2_write_mode(std.path.join(bdir, "layerfs-sandbox-helper"), "#!/bin/sh\nexit 0\n", 493u32)?
+        lfs_v2_write_mode(std.path.join(bdir, "bundle.json"), "{\"v\":1,\"arch\":\"$barch\"}\n", 420u32)?
+        lfs_v2_write_mode(std.path.join(bdir, "sandbox-image.tar"), "fake-sandbox-image\n", 420u32)?
+    }
+    cli
+}
+
+/// Packs a complete fake LayerFS v2.0.1 `.tar.gz` into `pkg_dir/<sha256>.tar.gz` and returns `<sha256>`.
+priv fn lfs_v2_pack_fake_package(stage_root: str, pkg_dir: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, PtyFfi,
+} fails { ServerError } {
+    let _ = try { lfs_v2_install_fake_bundle(stage_root)? } catch { err => fail io_err("lfs_v2.bundle", err) }
+    try { std.sys.Fs.make_dir_all(pkg_dir)? } catch { err => fail io_err("lfs_v2.pkg_dir", err) }
+    let raw_tar = std.path.join(pkg_dir, "staging-layerfs.tar.gz")
+    let tar_args: Vec<str> = if std.os.target() is .MacOs {
+        ["-czf", raw_tar.clone(), "-C", stage_root.clone(), "bin/layerfs", "bin/layerfs-daemon"]
+    } else {
+        let barch = layerfs_linux_bundle_arch(layerfs_detect_host_arch())
+        ["-czf", raw_tar.clone(), "-C", stage_root.clone(), "bin/layerfs", "bundle/linux-$barch"]
+    }
+    let tr = ws_cmd_run("tar", .None, tar_args, [], 30_000u64, 4096u64)?
+    if !tr.ok { fail ServerError.Process { detail: "tar failed: ${tr.stderr_retained}" } }
+    let raw = try { std.sys.Fs.read(raw_tar)? } catch { err => fail io_err("lfs_v2.read_tar", err) }
+    let sha = host_sha256_hex(raw.view_of())
+    let final_tar = std.path.join(pkg_dir, "$sha.tar.gz")
+    try {
+        std.sys.Fs.write(final_tar, raw)?
+        std.sys.Fs.remove(raw_tar) ?? ()
+    } catch { err => fail io_err("lfs_v2.write_tar", err) }
+    sha
+}
+
+priv fn lfs_v2_init_git_repo(repo_dir: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} fails { ServerError } {
+    try { std.sys.Fs.make_dir_all(repo_dir)? } catch { err => fail io_err("lfs_v2.repo_dir", err) }
+    let r1 = ws_git_run(repo_dir, ["init", "-q", "-b", "main"], 15_000u64)?
+    assert r1.ok
+    let _ = ws_git_run(repo_dir, ["config", "user.name", "LayerFS Test"], 15_000u64)?
+    let _ = ws_git_run(repo_dir, ["config", "user.email", "layerfs@example.invalid"], 15_000u64)?
+    try {
+        std.sys.Fs.write(std.path.join(repo_dir, "README.md"), std.bytes.of_str("base-content\n"))?
+        std.sys.Fs.write(std.path.join(repo_dir, ".gitignore"), std.bytes.of_str(".env\n"))?
+    } catch { err => fail io_err("lfs_v2.repo_write", err) }
+    let _ = ws_git_run(repo_dir, ["add", "."], 15_000u64)?
+    let _ = ws_git_run(repo_dir, ["commit", "-qm", "initial"], 15_000u64)?
+    let head = ws_git_run(repo_dir, ["rev-parse", "HEAD"], 15_000u64)?
+    assert head.ok
+    head.stdout.into_str_lossy().trim()
+}
+
+priv fn lfs_v2_open_db(tmp_path: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(tmp_path, "yuki.sqlite"), 5000)?
+    match try host_apply_migrations(db, host_embedded_migrations()) {
+        .Ok(_) => db,
+        .Err(err) => { db.close_quiet(); fail err },
+    }
+}
+
+priv fn lfs_v2_assert_no_force_or_discard(runtime_dir: str) needs { std.sys.Fs } {
+    let log_path = std.path.join(runtime_dir, "unmounts.log")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(log_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(raw) {
+        let lines = raw.lines()
+        for i in 0..lines.len() {
+            let ln = lines[i]
+            if ln.is_empty() { continue }
+            assert !ln.contains("\"force\": true") && !ln.contains("\"force\":true")
+            assert !ln.contains("\"discard\": true") && !ln.contains("\"discard\":true")
+        }
+    }
+}
+
+// ============================================================================
+// Test 1: Env Contract, Exit-125 JSON, Bundle Arch, completeLayerBinary, YUKI_LAYERFS_BIN
+// ============================================================================
+
+test "LayerFS v2: env contract strips LAYERFS_HOME, sets LAYERFS_ROOT+LAYERFS_CALLER=yuki, completeLayerBinary & YUKI_LAYERFS_BIN lock" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-env")?
+        defer tmp.close_quiet()
+
+        let wt_root = std.path.join(tmp.path(), "worktrees")
+        let lroot = std.path.join(wt_root, ".layerfs")
+        std.sys.Fs.make_dir_all(lroot)?
+        let tool_root = layerfs_managed_dir(wt_root)
+        let bin = lfs_v2_install_fake_bundle(tool_root)?
+
+        // 1. Even if parent process has LAYERFS_HOME=/poison, layerfs_cli_call strips it
+        //    and sets LAYERFS_ROOT=<lroot>/runtime + LAYERFS_CALLER=yuki + --json!
+        provide { LfsTestEnv(.None, .None, .Some("/poison/layerfs-home"), .None) } {
+            let res = layerfs_cli_call(bin, lroot, ["home", "init"], 15_000u64)
+            assert res.is_ok()
+            let hg = layerfs_cli_call(bin, lroot, ["home", "get"], 15_000u64)
+            assert hg is .Ok(body) && body.contains("\"2.0.1\"")
+
+            // Exit-125 JSON refusal parsed cleanly (store get missing -> NotFound)
+            match layerfs_cli_call(bin, lroot, ["store", "get", "missing-store"], 15_000u64) {
+                .Err(e) => {
+                    assert e.exit_code == 125i32
+                    assert e.parsed is .Some(p) && p.error == .Some("NotFound")
+                },
+                .Ok(_) => assert false,
+            }
+        }
+
+        // 2. Arch mapping & completeLayerBinary (strict vs existing=true)
+        assert layerfs_linux_bundle_arch("x64") == "x86_64"
+        assert layerfs_linux_bundle_arch("arm64") == "aarch64"
+        assert layerfs_complete_layer_binary(bin, false)
+        assert layerfs_complete_layer_binary(bin, true)
+        if std.os.target() is .Linux {
+            let barch = layerfs_linux_bundle_arch(layerfs_detect_host_arch())
+            let img = std.path.join(std.path.join(std.path.join(tool_root, "bundle"), "linux-$barch"), "sandbox-image.tar")
+            std.sys.Fs.remove(img)?
+            assert !layerfs_complete_layer_binary(bin, false)
+            assert layerfs_complete_layer_binary(bin, true)
+            lfs_v2_write_mode(img, "restored\n", 420u32)?
+        }
+
+        // 3. YUKI_LAYERFS_BIN="" admin lock disables even existing=true; relative path rejected; abs path wins
+        provide { LfsTestEnv(.Some(.Some("")), .None, .None, .None) } {
+            assert layerfs_layer_binary(wt_root, false) is .Ok(.None)
+            assert layerfs_layer_binary(wt_root, true) is .Ok(.None)
+        }
+        provide { LfsTestEnv(.Some(.Some("relative/layerfs")), .None, .None, .None) } {
+            assert layerfs_layer_binary(wt_root, false).is_err()
+        }
+        provide { LfsTestEnv(.Some(.Some(bin.clone())), .None, .None, .None) } {
+            assert layerfs_layer_binary(wt_root, false) == .Ok(.Some(bin.clone()))
+        }
+    }
+}
+
+// ============================================================================
+// Test 2: Real Unlayered C FFI Checks & Sparse SQLite Block Storage Accounting
+// ============================================================================
+
+test "LayerFS v2: real unlayered C FFI statfs/access/getuid/lstat_meta blocks_512*512 sparse storage and overlay sizes" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-ffi")?
+        defer tmp.close_quiet()
+
+        assert pty_getuid() >= 0i32
+        let wt_root = std.path.join(tmp.path(), "worktrees")
+        let lroot = std.path.join(wt_root, ".layerfs")
+        let home = std.path.join(std.path.join(lroot, "runtime"), "home")
+        let store_dir = std.path.join(std.path.join(home, "store"), "tasks")
+        let host_dir = std.path.join(std.path.join(home, "sandbox"), "host")
+        let daemon_dir = std.path.join(std.path.join(host_dir, "daemon"), "tasks")
+        let ws_reg = std.path.join(host_dir, "workspace")
+        let ov_dir = std.path.join(
+            std.path.join(std.path.join(std.path.join(std.path.join(home, "machine"), "linux-host"), "run"), "layerfs-1a2b-host"),
+            std.path.join("daemon", std.path.join("tasks", "overlay")),
+        )
+        std.sys.Fs.make_dir_all(store_dir)?
+        std.sys.Fs.make_dir_all(daemon_dir)?
+        std.sys.Fs.make_dir_all(ws_reg)?
+        std.sys.Fs.make_dir_all(ov_dir)?
+
+        let payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        lfs_v2_write_mode(std.path.join(store_dir, "store.sqlite"), payload, 420u32)?
+        lfs_v2_write_mode(std.path.join(store_dir, "store.sqlite-wal"), payload, 420u32)?
+        lfs_v2_write_mode(std.path.join(store_dir, "store.sqlite-shm"), payload, 420u32)?
+        lfs_v2_write_mode(std.path.join(host_dir, "record.json"), "{\"v\":1,\"layout\":4,\"name\":\"host\",\"machine\":\"linux-host\",\"runtime\":\"process\"}", 420u32)?
+        lfs_v2_write_mode(std.path.join(daemon_dir, "record.json"), "{\"v\":1,\"store\":\"tasks\",\"runtime\":\"process\",\"platform\":\"linux\",\"name\":\"layerfs-1a2b-host\"}", 420u32)?
+        lfs_v2_write_mode(std.path.join(ov_dir, "3.sqlite"), payload, 420u32)?
+        lfs_v2_write_mode(std.path.join(ov_dir, "3.sqlite-wal"), payload, 420u32)?
+
+        // Verify exact blocks_512 * 512 math via real pty_lstat_meta
+        let .Ok(m_db) = pty_lstat_meta(std.path.join(ov_dir, "3.sqlite")) else { assert false; return }
+        let .Ok(m_wal) = pty_lstat_meta(std.path.join(ov_dir, "3.sqlite-wal")) else { assert false; return }
+        let expected_ov = (m_db.blocks_512 + m_wal.blocks_512) * 512i64
+        assert expected_ov > 0i64
+
+        let wt = std.path.join(wt_root, "task-7")
+        let lid = layerfs_new_layer_id()?
+        let proj = "tasks/p0123456789abcdef0123456789abcdef"
+        assert layerfs_replace_record(wt, LayerRecord {
+            id: lid.clone(), project: proj, source: "/repo", directory: "d1",
+            branch: "yuki/t7", sha: "deadbeef", ready: true, sync: .None,
+        }).is_ok()
+        let canon_wt = std.path.join(std.sys.Fs.resolve(wt_root)?, "task-7")
+        let h64 = "1111111111111111111111111111111111111111111111111111111111111111"
+        lfs_v2_write_mode(
+            std.path.join(ws_reg, "$h64.json"),
+            "{\"v\":1,\"store\":\"tasks\",\"caller\":\"yuki\",\"path\":${std.json.encode<str>(canon_wt)},\"project\":\"p0123456789abcdef0123456789abcdef\",\"branch\":\"$lid\",\"namespace\":3}",
+            420u32,
+        )?
+
+        let .Some(storage) = layerfs_layer_storage(wt_root) else { assert false; return }
+        assert storage.shared_bytes > 0i64
+        let .Some(ov) = storage.overlays else { assert false; return }
+        assert ov.count == 1u64 && ov.bytes == expected_ov
+
+        let .Ok(ov_map) = layerfs_layer_overlay_sizes(wt_root, [wt.clone()]) else { assert false; return }
+        assert ov_map.lookup(wt) == .Some(.Some(expected_ov))
+
+        if std.os.target() is .Linux {
+            assert layerfs_task_volume(tmp.path()).is_some()
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: layerfs.install (verify 2.0.0 reject, 2.0.1 accept, packageId), setLimit, guide
+// ============================================================================
+
+test "LayerFS v2: layerfs.install verifies 2.0.1 (rejects 2.0.0), preserves packageId, setLimit calls machine update (no daemon.json), guide returns full checks/slots" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let sup_tmp = lfs_v2_supported_tmpdir()
+        provide { LfsTestEnv(.None, .None, .None, sup_tmp) } {
+            let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-ops")?
+            defer tmp.close_quiet()
+
+            let data_dir = std.path.join(tmp.path(), "data")
+            let wt_root = std.path.join(data_dir, "worktrees")
+            let pkg_dir = std.path.join(std.path.join(data_dir, "tools"), "layerfs")
+            let stage = std.path.join(tmp.path(), "stage")
+            std.sys.Fs.make_dir_all(wt_root)?
+
+            let sha = lfs_v2_pack_fake_package(stage, pkg_dir)?
+            let target_key = "${server_platform()}-${layerfs_detect_host_arch()}"
+            lfs_v2_write_mode(
+                std.path.join(pkg_dir, "packages.json"),
+                "{\"$target_key\":{\"url\":\"\",\"sha256\":\"$sha\"}}",
+                420u32,
+            )?
+
+            let db = lfs_v2_open_db(tmp.path())?
+            defer db.close_quiet()
+            let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let caller = CallerContext.local(1u64, 1000i64)
+
+            // Use a UUID primary machine to ALSO verify `"primary"` alias normalization!
+            db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-uuid-1', 'primary', 'Workstation', 'online', 100);")?
+
+            let host_ready = layerfs_layer_requirements(wt_root).is_none()
+            assert host_ready
+            provide { LfsTestEnv(.Some(.None), .Some(.Some(pkg_dir.clone())), .Some("/poison"), .None) } {
+                // 1. Guide before install sees `installable`, `checks`, `installDir`, `buildDir`
+                let g0 = domain_workspace_dispatch(db, mut rt, "layerfs", "guide", "{\"machineId\":\"mach-uuid-1\"}", caller, 1000i64)
+                let .Some(.Ok { result_json: g0j, .. }) = g0 else { assert false; return }
+                assert g0j.contains("\"status\":\"installable\"")
+                assert g0j.contains("\"checks\":{") && g0j.contains("\"installed\":false")
+                assert g0j.contains("\"installDir\":") && g0j.contains("\"buildDir\":")
+
+                // 2. Reject 2.0.0 CLI during `layerfs.install` -> `verifyFailed` & NO settings.json enabled!
+                let rt_dir = std.path.join(std.path.join(wt_root, ".layerfs"), "runtime")
+                lfs_v2_write_mode(std.path.join(rt_dir, "old-version"), "1\n", 420u32)?
+                let inst_old = domain_workspace_dispatch(db, mut rt, "layerfs", "install", "{\"machineId\":\"mach-uuid-1\"}", caller, 1010i64)
+                let .Some(.Ok { result_json: old_j, .. }) = inst_old else { assert false; return }
+                assert old_j == "\"verifyFailed\""
+                assert !(std.sys.Fs.exists(std.path.join(std.path.join(wt_root, ".layerfs"), "settings.json"))?)
+
+                // 3. Remove `old-version` -> `layerfs.install` succeeds with real 2.0.1 mount/write/commit/unmount!
+                std.sys.Fs.remove(std.path.join(rt_dir, "old-version"))?
+                let inst_ok = domain_workspace_dispatch(db, mut rt, "layerfs", "install", "{\"machineId\":\"mach-uuid-1\"}", caller, 1020i64)
+                let .Some(.Ok { result_json: ok_j, .. }) = inst_ok else { assert false; return }
+                assert ok_j == "\"enabled\""
+                let .Ok(.Some(st)) = layerfs_layer_settings(wt_root) else { assert false; return }
+                assert st.enabled && st.package_id == .Some(sha.clone())
+                lfs_v2_assert_no_force_or_discard(rt_dir)
+
+                // 4. `layerfs.disable` preserves `packageId` in settings.json!
+                let dis = domain_workspace_dispatch(db, mut rt, "layerfs", "disable", "{\"machineId\":\"mach-uuid-1\"}", caller, 1030i64)
+                assert dis is .Some(.Ok { result_json: "\"disabled\"", .. })
+                let .Ok(.Some(st_dis)) = layerfs_layer_settings(wt_root) else { assert false; return }
+                assert !st_dis.enabled && st_dis.package_id == .Some(sha.clone())
+                // Re-enable cleanly
+                assert domain_workspace_dispatch(db, mut rt, "layerfs", "install", "{\"machineId\":\"mach-uuid-1\"}", caller, 1040i64)
+                    is .Some(.Ok { result_json: "\"enabled\"", .. })
+
+                // 5. `layerfs.setLimit`: bounds 1..=256, InUse refusal with fresh slots, and real `machine update` (NO daemon.json!)
+                assert domain_workspace_dispatch(db, mut rt, "layerfs", "setLimit", "{\"machineId\":\"mach-uuid-1\",\"maxWorkspaces\":0}", caller, 1050i64)
+                    is .Some(.Ok { result_json: j0, .. }) && j0.contains("\"reason\":\"invalid\"")
+                assert domain_workspace_dispatch(db, mut rt, "layerfs", "setLimit", "{\"machineId\":\"mach-uuid-1\",\"maxWorkspaces\":257}", caller, 1051i64)
+                    is .Some(.Ok { result_json: j257, .. }) && j257.contains("\"reason\":\"invalid\"")
+
+                // Simulate running daemon -> `InUse` with fresh `slots`
+                std.sys.Fs.make_dir_all(std.path.join(std.path.join(rt_dir, "home"), std.path.join("sandbox", "host")))?
+                lfs_v2_write_mode(std.path.join(rt_dir, "daemon-running"), "1\n", 420u32)?
+                let in_use = domain_workspace_dispatch(db, mut rt, "layerfs", "setLimit", "{\"machineId\":\"mach-uuid-1\",\"maxWorkspaces\":24}", caller, 1052i64)
+                let .Some(.Ok { result_json: iu_j, .. }) = in_use else { assert false; return }
+                assert iu_j.contains("\"ok\":false") && iu_j.contains("\"reason\":\"inUse\"") && iu_j.contains("\"daemonRunning\":true")
+
+                // Stop daemon -> `machine update` succeeds via `"primary"` alias and writes machine/record.json (NEVER `.layerfs/daemon.json`!)
+                std.sys.Fs.remove(std.path.join(rt_dir, "daemon-running"))?
+                let lim_ok = domain_workspace_dispatch(db, mut rt, "layerfs", "setLimit", "{\"machineId\":\"primary\",\"maxWorkspaces\":24}", caller, 1053i64)
+                let .Some(.Ok { result_json: lim_j, .. }) = lim_ok else { assert false; return }
+                assert lim_j.contains("\"ok\":true") && lim_j.contains("\"maxWorkspaces\":24")
+                assert !(std.sys.Fs.exists(std.path.join(std.path.join(wt_root, ".layerfs"), "daemon.json"))?)
+
+                // 6. Guide after install & setLimit returns `installed: true` and `slots.maxWorkspaces: 24`,
+                //    and `workspaces` projection has exactly 1 canonical `mach-uuid-1` row (no duplicate `"primary"` row!)
+                let g1 = domain_workspace_dispatch(db, mut rt, "layerfs", "guide", "{\"machineId\":\"mach-uuid-1\"}", caller, 1060i64)
+                let .Some(.Ok { result_json: g1j, .. }) = g1 else { assert false; return }
+                assert g1j.contains("\"status\":\"enabled\"") && g1j.contains("\"installed\":true") && g1j.contains("\"maxWorkspaces\":24")
+                let slots_proj = domain_layerfs_project_slots_json(db) ?? ""
+                assert slots_proj.contains("\"machineId\":\"mach-uuid-1\"") && !slots_proj.contains("\"machineId\":\"primary\"")
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 4: task_checkout_prepare + fromTask + PM 053 Collision + Rollback + PM 109 Capacity Reclaim
+// ============================================================================
+
+test "LayerFS v2: task_checkout creates LayerFS workspace, reopens after unmount, PM 053 collision, fromTask export, rollbackNewLayer, and PM 109 Capacity auto-reclaim" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-chk")?
+        defer tmp.close_quiet()
+
+        let data_dir = std.path.join(tmp.path(), "data")
+        let wt_root = std.path.join(data_dir, "worktrees")
+        let repo = std.path.join(tmp.path(), "repo")
+        let _ = lfs_v2_init_git_repo(repo)?
+        let bin = lfs_v2_install_fake_bundle(layerfs_managed_dir(wt_root))?
+        let rt_dir = std.path.join(std.path.join(wt_root, ".layerfs"), "runtime")
+
+        let db = lfs_v2_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'Local', 'online', 100);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p1', 'm1', 'App', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at)
+               VALUES ('d1', 'm1', '$repo', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (number, id, title, status, project_id, workspace_mode, branch_slug, created_at, updated_at) VALUES
+               (1, 't1', 'Parent Task', 'in_progress', 'p1', 'worktree', 'parent-feat', 100, 100),
+               (2, 't2', 'Child Upstream Dep', 'in_progress', 'p1', 'worktree', 'child-feat', 100, 200),
+               (3, 't3', 'Capacity Retry Task', 'in_progress', 'p1', 'worktree', 'cap-retry', 100, 300);
+             UPDATE task SET base_task_number = 1 WHERE id = 't2';
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES
+               ('t1', 'd1', 0), ('t2', 'd1', 0), ('t3', 'd1', 0);",
+        )?
+
+        provide { LfsTestEnv(.Some(.Some(bin.clone())), .None, .Some("/poison"), .None) } {
+            // 1. First checkout creates a real LayerFS workspace (.git/yuki-layerfs, .layerfs/task-1.json, 'LayerFS workspace')
+            let r1 = task_checkout_run_with_reclaim(db, mut rt, "t1", "m1", false, 1000i64)?
+            assert r1.layerfs && r1.created && r1.cwd.ends_with("/task-1")
+            assert std.sys.Fs.exists(layerfs_marker_path(r1.cwd))?
+            let .Ok(.Some(rec1)) = layerfs_read_record(r1.cwd) else { assert false; return }
+            assert rec1.ready && rec1.branch == "yuki/parent-feat"
+            let sync1 = db.query_text("SELECT base_sync FROM task_workspace WHERE task_id = 't1' AND directory_id = 'd1';")?
+            assert sync1.contains("LayerFS workspace")
+
+            // Commit a distinct file on t1's LayerFS branch so child t2 can inherit it even after t1 unmounts!
+            lfs_v2_write_mode(std.path.join(r1.cwd, "upstream.txt"), "from-parent-layer\n", 420u32)?
+            let _ = ws_git_run(r1.cwd, ["add", "upstream.txt"], 15_000u64)?
+            let _ = ws_git_run(r1.cwd, ["commit", "-qm", "upstream commit"], 15_000u64)?
+            let up_tip = ws_git_run(r1.cwd, ["rev-parse", "HEAD"], 15_000u64)?.stdout.into_str_lossy().trim()
+
+            // 2. Unmount t1 (saves commit + unmounts without deleting .layerfs/task-1.json)
+            assert layerfs_unmount_layer(r1.cwd, wt_root) is .Unmounted
+            assert std.sys.Fs.exists(layerfs_file_of(r1.cwd))?
+
+            // 3. Downstream child task t2 with base_task_number=1 exports from UNMOUNTED t1 via `project export --branch`!
+            let r2 = task_checkout_run_with_reclaim(db, mut rt, "t2", "m1", false, 1100i64)?
+            assert r2.layerfs && r2.created
+            assert std.sys.Fs.read_text(std.path.join(r2.cwd, "upstream.txt"))? == "from-parent-layer\n"
+            let t2_base = ws_git_run(r2.cwd, ["rev-parse", "HEAD"], 15_000u64)?.stdout.into_str_lossy().trim()
+            assert t2_base == up_tip
+
+            // 4. Reopen unmounted t1 cleanly (even when task_workspace.path was cleared on unmount!)
+            db.exec("UPDATE task_workspace SET path = NULL WHERE task_id = 't1';")?
+            let r1_reopen = task_checkout_run_with_reclaim(db, mut rt, "t1", "m1", false, 1200i64)?
+            assert r1_reopen.layerfs && r1_reopen.cwd == r1.cwd
+            assert std.sys.Fs.read_text(std.path.join(r1_reopen.cwd, "upstream.txt"))? == "from-parent-layer\n"
+
+            // 5. PM 053 same-number collision: another project with same task number 1 MUST hit `.Occupied` on `task-1`
+            let col_out = layerfs_prepare_layer(LayerPrepareInput {
+                wt_root: wt_root.clone(),
+                project_id: "d-other",
+                project_path: repo.clone(),
+                task_number: 1u64,
+                known: .None,
+                place: .None,
+                branch_name: .Some("yuki/other-1"),
+                base_task_number: .None,
+                path: r1.cwd.clone(),
+                cwd: r1.cwd.clone(),
+                branch: .Some("yuki/other-1"),
+                base: .None,
+                base_gone: false,
+                resolved_start: .None,
+                now_ms: 1250i64,
+            })
+            assert col_out is .Occupied
+
+            // 6. rollbackNewLayer on failed mount leaves zero orphan `.layerfs/task-3.json` so retry uses primary `task-3`!
+            lfs_v2_write_mode(std.path.join(rt_dir, "fail-mount"), "1\n", 420u32)?
+            let fail_t3 = try task_checkout_run_with_reclaim(db, mut rt, "t3", "m1", false, 1300i64)
+            assert fail_t3 is .Err(_)
+            let t3_primary = std.path.join(wt_root, "task-3")
+            assert !(std.sys.Fs.exists(layerfs_file_of(t3_primary))?)
+            std.sys.Fs.remove(std.path.join(rt_dir, "fail-mount"))?
+
+            // 7. PM 109 Capacity auto-reclaim: unmount t2, lower machine limit to 1 while idle, remount t1 (mark done),
+            //    then run t3 via `task_checkout_run_with_reclaim` -> hits Capacity, frees finished t1, succeeds on retry!
+            assert layerfs_unmount_layer(r2.cwd, wt_root) is .Unmounted
+            assert layerfs_unmount_layer(r1_reopen.cwd, wt_root) is .Unmounted
+            let lim1 = layerfs_set_max_workspaces(wt_root, 1i64)
+            assert lim1.ok && lim1.max_workspaces == .Some(1i64)
+
+            // Remount t1 (takes the single 1/1 slot), then mark t1 as finished (`done`)
+            let _ = task_checkout_run_with_reclaim(db, mut rt, "t1", "m1", false, 1350i64)?
+            db.exec("UPDATE task SET status = 'done', updated_at = 1360 WHERE id = 't1';")?
+
+            let r3 = task_checkout_run_with_reclaim(db, mut rt, "t3", "m1", false, 1400i64)?
+            assert r3.layerfs && r3.cwd == t3_primary
+            assert std.sys.Fs.exists(layerfs_marker_path(r3.cwd))?
+            // t1's slot was reclaimed and its saved record remains intact for future reopen!
+            let t1_path_after = host_sql_query_opt_text_1(db, "SELECT path FROM task_workspace WHERE task_id = ?1 AND directory_id = 'd1';", "t1")?
+            assert t1_path_after.is_none()
+            assert std.sys.Fs.exists(layerfs_file_of(r1.cwd))?
+            lfs_v2_assert_no_force_or_discard(rt_dir)
+        }
+    }
+}
+
+// ============================================================================
+// Test 5: ws_safe_take_away_worktree_live + layerfs_take_layer + layerfs_prune_projects
+// ============================================================================
+
+test "LayerFS v2: ws_safe_take_away_worktree_live & takeLayer handle uncommitted keep, clean unmount, dirty discard snapshot, and landed delete + prune" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-take")?
+        defer tmp.close_quiet()
+
+        let wt_root = std.path.join(tmp.path(), "worktrees")
+        let repo = std.path.join(tmp.path(), "repo")
+        let _ = lfs_v2_init_git_repo(repo)?
+        let bin = lfs_v2_install_fake_bundle(layerfs_managed_dir(wt_root))?
+        let rt_dir = std.path.join(std.path.join(wt_root, ".layerfs"), "runtime")
+
+        provide { LfsTestEnv(.Some(.Some(bin.clone())), .None, .None, .None) } {
+            let wt = std.path.join(wt_root, "task-10")
+            let prep = layerfs_prepare_layer(LayerPrepareInput {
+                wt_root: wt_root.clone(), project_id: "d1", project_path: repo.clone(), task_number: 10u64,
+                known: .None, place: .None, branch_name: .Some("yuki/take-10"), base_task_number: .None,
+                path: wt.clone(), cwd: wt.clone(), branch: .Some("yuki/take-10"), base: .None,
+                base_gone: false, resolved_start: .None, now_ms: 1000i64,
+            })
+            assert prep is .Ready { .. }
+            let .Ok(.Some(rec_orig)) = layerfs_read_record(wt) else { assert false; return }
+
+            // 1. Uncommitted change -> kept when discard_changes=false
+            lfs_v2_write_mode(std.path.join(wt, "dirty.txt"), "unsaved\n", 420u32)?
+            let guard = WsCleanupGuard.new()
+            let base_req = WsTakeRequest {
+                task_id: "t10", directory_id: "d1", worktree_path: wt.clone(),
+                project_path: .Some(repo.clone()), expected_dir_identity: ws_directory_identity(wt),
+                discard_changes: false, keep_ignored_files: false, delete_branch: false,
+                branch: .Some("yuki/take-10"),
+            }
+            let k_out = ws_safe_take_away_worktree_live(mut guard, base_req.clone(), { =>
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: false }
+            }, 15_000u64)?
+            assert k_out == .KeptUncommitted
+            assert std.sys.Fs.exists(std.path.join(wt, "dirty.txt"))?
+
+            // 2. Dirty discard -> replaces record with fresh clean snapshot ID & removes old branch!
+            let disc_req = WsTakeRequest { discard_changes: true, ..base_req.clone() }
+            let d_out = ws_safe_take_away_worktree_live(mut guard, disc_req, { =>
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: true }
+            }, 15_000u64)?
+            assert d_out == .Removed { branch_deleted: false }
+            let .Ok(.Some(rec_fresh)) = layerfs_read_record(wt) else { assert false; return }
+            assert rec_fresh.id != rec_orig.id && !rec_fresh.ready
+
+            // Reopen fresh snapshot -> dirty.txt is GONE!
+            let reopen = layerfs_prepare_layer(LayerPrepareInput {
+                wt_root: wt_root.clone(), project_id: "d1", project_path: repo.clone(), task_number: 10u64,
+                known: .Some("yuki/take-10"), place: .Some(wt.clone()), branch_name: .Some("yuki/take-10"),
+                base_task_number: .None, path: wt.clone(), cwd: wt.clone(), branch: .Some("yuki/take-10"),
+                base: .None, base_gone: false, resolved_start: .None, now_ms: 1100i64,
+            })
+            assert reopen is .Ready { .. }
+            assert !(std.sys.Fs.exists(std.path.join(wt, "dirty.txt"))?)
+
+            // 3. Clean unmount WITHOUT delete_branch preserves snapshot record on disk
+            let clean_req = WsTakeRequest {
+                expected_dir_identity: ws_directory_identity(wt),
+                discard_changes: false, delete_branch: false,
+                ..base_req.clone()
+            }
+            let c_out = ws_safe_take_away_worktree_live(mut guard, clean_req, { =>
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: false }
+            }, 15_000u64)?
+            assert c_out == .Removed { branch_deleted: false }
+            assert std.sys.Fs.exists(layerfs_file_of(wt))?
+
+            // 4. Reopen and remove with delete_branch=true (commit is HEAD of main -> landed!) -> deletes branch, unlinks record, prunes!
+            let _ = layerfs_prepare_layer(LayerPrepareInput {
+                wt_root: wt_root.clone(), project_id: "d1", project_path: repo.clone(), task_number: 10u64,
+                known: .Some("yuki/take-10"), place: .Some(wt.clone()), branch_name: .Some("yuki/take-10"),
+                base_task_number: .None, path: wt.clone(), cwd: wt.clone(), branch: .Some("yuki/take-10"),
+                base: .None, base_gone: false, resolved_start: .None, now_ms: 1200i64,
+            })
+            let land_req = WsTakeRequest {
+                expected_dir_identity: ws_directory_identity(wt),
+                discard_changes: false, delete_branch: true,
+                ..base_req
+            }
+            let l_out = ws_safe_take_away_worktree_live(mut guard, land_req, { =>
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: false }
+            }, 15_000u64)?
+            assert l_out == .Removed { branch_deleted: true }
+            assert !(std.sys.Fs.exists(layerfs_file_of(wt))?)
+            let _ = layerfs_prune_projects(wt_root, 1300i64)
+            lfs_v2_assert_no_force_or_discard(rt_dir)
+        }
+    }
+}
+
+// ============================================================================
+// Test 6: Ghost Slot, Retained Sidecar (No Resend), Busy Continue, Never --force/--discard
+// ============================================================================
+
+test "LayerFS v2: unmountFinished reclaims ghost slot, skips Retained sidecar without resending, skips Busy and continues" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-reclaim")?
+        defer tmp.close_quiet()
+
+        let data_dir = std.path.join(tmp.path(), "data")
+        let wt_root = std.path.join(data_dir, "worktrees")
+        let repo = std.path.join(tmp.path(), "repo")
+        let _ = lfs_v2_init_git_repo(repo)?
+        let bin = lfs_v2_install_fake_bundle(layerfs_managed_dir(wt_root))?
+        let rt_dir = std.path.join(std.path.join(wt_root, ".layerfs"), "runtime")
+
+        let db = lfs_v2_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-u', 'primary', 'Local', 'online', 100);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p1', 'mach-u', 'App', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at)
+               VALUES ('d1', 'mach-u', '$repo', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (number, id, title, status, project_id, workspace_mode, branch_slug, created_at, updated_at) VALUES
+               (1, 't-ghost', 'Ghost', 'done', 'p1', 'worktree', 'ghost', 100, 100),
+               (2, 't-ret', 'Retained', 'done', 'p1', 'worktree', 'ret', 100, 200),
+               (3, 't-busy', 'Busy', 'done', 'p1', 'worktree', 'busy', 100, 300),
+               (4, 't-ok', 'Idle OK', 'done', 'p1', 'worktree', 'idle-ok', 100, 400);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES
+               ('t-ghost', 'd1', 0), ('t-ret', 'd1', 0), ('t-busy', 'd1', 0), ('t-ok', 'd1', 0);",
+        )?
+
+        provide { LfsTestEnv(.Some(.Some(bin.clone())), .None, .None, .None) } {
+            let rg = task_checkout_run_with_reclaim(db, mut rt, "t-ghost", "mach-u", false, 1000i64)?
+            let rr = task_checkout_run_with_reclaim(db, mut rt, "t-ret", "mach-u", false, 1010i64)?
+            let rb = task_checkout_run_with_reclaim(db, mut rt, "t-busy", "mach-u", false, 1020i64)?
+            let ro = task_checkout_run_with_reclaim(db, mut rt, "t-ok", "mach-u", false, 1030i64)?
+
+            let .Ok(.Some(rec_r)) = layerfs_read_record(rr.cwd) else { assert false; return }
+            let .Ok(.Some(rec_b)) = layerfs_read_record(rb.cwd) else { assert false; return }
+
+            // 1. Make t-ghost a real ghost slot (remove dir on disk while daemon slot stays registered; also unclaim in DB)
+            std.sys.Fs.remove_tree(rg.cwd)?
+            db.exec("UPDATE task_workspace SET path = NULL WHERE task_id = 't-ghost';")?
+
+            // 2. Plant a real `<sha256>.unmount` Retained sidecar for t-ret!
+            let ret_hash = host_sha256_str(rec_r.id)
+            let ws_reg = std.path.join(std.path.join(std.path.join(rt_dir, "home"), "sandbox"), std.path.join("host", "workspace"))
+            lfs_v2_write_mode(std.path.join(ws_reg, "$ret_hash.unmount"), "{\"state\":\"Retained\"}\n", 420u32)?
+
+            // 3. Mark t-busy as Busy in fake CLI
+            lfs_v2_write_mode(std.path.join(rt_dir, "busy-${rec_b.id}"), "1\n", 420u32)?
+
+            // 4. Call `workspaces.unmountFinished` with `"primary"` alias (verifying UUID-primary match!)
+            let res = domain_workspace_dispatch(db, mut rt, "workspaces", "unmountFinished", "{\"machineId\":\"primary\"}", caller, 2000i64)
+            let .Some(.Ok { result_json: uj, .. }) = res else { assert false; return }
+            // Ghost + Idle OK unmounted (2); Busy skipped (1); Retained skipped (1)
+            assert uj.contains("\"unmounted\":2")
+            assert uj.contains("\"skippedBusy\":1")
+            assert uj.contains("\"reason\":\"retained\"")
+
+            // CRITICAL PM 022 / PM 109 check: Retained slot MUST NEVER have received a `workspace unmount` call!
+            let log_txt = std.sys.Fs.read_text(std.path.join(rt_dir, "unmounts.log"))?
+            assert !log_txt.contains("host:${rec_r.id}")
+            assert log_txt.contains("host:${rec_b.id}")
+            lfs_v2_assert_no_force_or_discard(rt_dir)
+            // t-ok was unmounted & cleared; t-busy & t-ret remain claimed
+            assert host_sql_query_opt_text_1(db, "SELECT path FROM task_workspace WHERE task_id = ?1;", "t-ok")?.is_none()
+            assert host_sql_query_opt_text_1(db, "SELECT path FROM task_workspace WHERE task_id = ?1;", "t-busy")? == .Some(rb.cwd)
+            assert host_sql_query_opt_text_1(db, "SELECT path FROM task_workspace WHERE task_id = ?1;", "t-ret")? == .Some(rr.cwd)
+            let _ = ro
+        }
+    }
+}
+
+// ============================================================================
+// Test 7: Checkpoint (Normal + Broken Mount) & Remote Prompt (Never Probes Local Disk)
+// ============================================================================
+
+test "LayerFS v2: checkpoint_workspace_checked commits live mount, refuses broken mount, and remote prompt never probes local disk" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-ckpt")?
+        defer tmp.close_quiet()
+
+        let data_dir = std.path.join(tmp.path(), "data")
+        let wt_root = std.path.join(data_dir, "worktrees")
+        let repo = std.path.join(tmp.path(), "repo")
+        let _ = lfs_v2_init_git_repo(repo)?
+        let bin = lfs_v2_install_fake_bundle(layerfs_managed_dir(wt_root))?
+        let rt_dir = std.path.join(std.path.join(wt_root, ".layerfs"), "runtime")
+
+        let db = lfs_v2_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'Local', 'online', 100);
+             INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-rem', 'ssh', 'Remote', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p1', 'm1', 'App', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at)
+               VALUES ('d1', 'm1', '$repo', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (number, id, title, description, status, assignee_agent, project_id, workspace_mode, branch_slug, created_at, updated_at)
+               VALUES (1, 't1', 'Checkpointed', 'do work', 'in_progress', 'a1', 'p1', 'worktree', 'ckpt', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t1', 'd1', 0);",
+        )?
+
+        provide { LfsTestEnv(.Some(.Some(bin.clone())), .None, .None, .None) } {
+            let r1 = task_checkout_run_with_reclaim(db, mut rt, "t1", "m1", false, 1000i64)?
+            lfs_v2_write_mode(std.path.join(r1.cwd, "saved.txt"), "checkpoint-data\n", 420u32)?
+            let .Ok(.Some(rec)) = layerfs_read_record(r1.cwd) else { assert false; return }
+
+            // 1. Live checkpoint succeeds & persists file to store branch!
+            assert domain_layerfs_checkpoint_workspace_checked(db, rt, "m1", r1.cwd) is .Ok(true)
+            let store_copy = std.path.join(std.path.join(std.path.join(rt_dir, rec.project), rec.id), "saved.txt")
+            assert std.sys.Fs.read_text(store_copy)? == "checkpoint-data\n"
+
+            // 2. Broken-mount fail-closed recovery checks (`layerfs_save_broken_mount` rejects next_cursor,
+            //    not_listed, and wrong caller; succeeds when all 5 fields match; unmounted checkpoint refuses!)
+            let lroot = std.path.join(wt_root, ".layerfs")
+            lfs_v2_write_mode(std.path.join(rt_dir, "list-next-cursor"), "1\n", 420u32)?
+            assert layerfs_save_broken_mount(bin, lroot, r1.cwd, rec).is_err()
+            std.sys.Fs.remove(std.path.join(rt_dir, "list-next-cursor"))?
+
+            lfs_v2_write_mode(std.path.join(rt_dir, "list-not-listed"), "1\n", 420u32)?
+            assert layerfs_save_broken_mount(bin, lroot, r1.cwd, rec).is_err()
+            std.sys.Fs.remove(std.path.join(rt_dir, "list-not-listed"))?
+
+            lfs_v2_write_mode(std.path.join(rt_dir, "list-wrong-caller"), "1\n", 420u32)?
+            assert layerfs_save_broken_mount(bin, lroot, r1.cwd, rec).is_err()
+            std.sys.Fs.remove(std.path.join(rt_dir, "list-wrong-caller"))?
+
+            // All 5 fields valid -> saveBrokenMount confirms checkpoint SHA, and detachBrokenMount unmounts cleanly!
+            let saved_cp = layerfs_save_broken_mount(bin, lroot, r1.cwd, rec)
+            assert saved_cp is .Ok(sha_cp) && !sha_cp.is_empty()
+            assert layerfs_detach_broken_mount(bin, lroot, r1.cwd, rec).is_ok()
+            // Unmounted LayerFS workspace MUST refuse checkpoint (never falsely report Ok(true)!)
+            assert domain_layerfs_checkpoint_workspace_checked(db, rt, "m1", r1.cwd) is .Err(msg) && msg.contains("not mounted")
+            // Remount so r1.cwd has `.git/yuki-layerfs` on local disk for the remote prompt test below
+            let _ = task_checkout_run_with_reclaim(db, mut rt, "t1", "m1", false, 1050i64)?
+
+            // 3. host_build_task_briefing with on_this_machine=false MUST NOT probe local disk!
+            //    Even though `r1.cwd` HAS `.git/yuki-layerfs` on local disk, remote briefing with `is_layerfs: .None`
+            //    MUST NOT inject the LayerFS prompt note or local `pnpm_config_verify_deps_before_run`!
+            let .Some(ag1) = host_db_get_agent(db, "a1")? else { assert false; return }
+            let (rem_none_prompt, _, rem_none_env, _) = host_build_task_briefing(
+                db, mut rt, "t1", ag1, r1.cwd, .Some("yuki/ckpt"),
+                HostTaskBriefingOpts {
+                    is_review: false, carries_on: false,
+                    target: HostAttachmentTarget { on_this_machine: false, machine_id: .Some("m-rem"), takes_images: false },
+                    is_layerfs: .None,
+                },
+                .None, .None, 1100i64,
+            )?
+            assert !rem_none_prompt.contains("LayerFS")
+            for i in 0..rem_none_env.len() {
+                assert rem_none_env[i].0 != "pnpm_config_verify_deps_before_run"
+            }
+
+            // Explicit `is_layerfs: .Some(true)` on remote DOES include the LayerFS prompt note!
+            let (rem_true_prompt, _, _, _) = host_build_task_briefing(
+                db, mut rt, "t1", ag1, r1.cwd, .Some("yuki/ckpt"),
+                HostTaskBriefingOpts {
+                    is_review: false, carries_on: false,
+                    target: HostAttachmentTarget { on_this_machine: false, machine_id: .Some("m-rem"), takes_images: false },
+                    is_layerfs: .Some(true),
+                },
+                .None, .None, 1101i64,
+            )?
+            assert rem_true_prompt.contains("LayerFS")
+        }
+    }
+}
+
+// ============================================================================
+// Test 8: layerfs.installChat Wakeup + PM 084 Binding + domain_layerfs_on_reply Auto-Enable
+// ============================================================================
+
+test "LayerFS v2: layerfs.installChat wakes agent via pending_replies, uses target arch, enforces PM 084, and domain_layerfs_on_reply auto-verifies & enables" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let sup_tmp = lfs_v2_supported_tmpdir()
+        provide { LfsTestEnv(.None, .None, .None, sup_tmp) } {
+            let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-chat")?
+            defer tmp.close_quiet()
+
+            let data_dir = std.path.join(tmp.path(), "data")
+            let wt_root = std.path.join(data_dir, "worktrees")
+            let empty_pkgs = std.path.join(tmp.path(), "empty-pkgs")
+            std.sys.Fs.make_dir_all(wt_root)?
+            std.sys.Fs.make_dir_all(empty_pkgs)?
+            lfs_v2_write_mode(std.path.join(empty_pkgs, "packages.json"), "{}", 420u32)?
+
+            let db = lfs_v2_open_db(tmp.path())?
+            defer db.close_quiet()
+            let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+            let caller = CallerContext.local(1u64, 1000i64)
+
+            db.exec(
+                "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'Workstation', 'online', 100);
+                 INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Helper', 'claude', 'm1', 100, 100);
+                 INSERT INTO project (id, machine_id, name, kind, owner_agent_id, created_at, updated_at)
+                   VALUES ('p-home', 'm1', 'Helper Home', 'agent_home', 'a1', 100, 100);",
+            )?
+
+            // Verify remote platform/arch prompt formatting (`linux` + `arm64` -> `linux-aarch64`)
+            let arm_prompt = domain_layerfs_build_install_prompt(LayerInstallPromptArgs {
+                locale: "en", machine_name: "arm-box", platform: "linux", arch: "arm64",
+                install_dir: "/srv/i", build_dir: "/srv/b", checks_opt: .None,
+            })
+            assert arm_prompt.contains("bundle/linux-aarch64/") && arm_prompt.contains("v2.0.1")
+
+            provide { LfsTestEnv(.Some(.None), .Some(.Some(empty_pkgs.clone())), .None, .None) } {
+                // 1. Open installChat when status == noPackage -> creates chat + working reply + pushes rt.pending_replies!
+                let ic = domain_workspace_dispatch(db, mut rt, "layerfs", "installChat", "{\"machineId\":\"m1\",\"agentId\":\"a1\",\"locale\":\"en\"}", caller, 1000i64)
+                let .Some(.Ok { result_json: icj, .. }) = ic else { assert false; return }
+                assert icj.contains("\"kind\":\"chat\"") && icj.contains("\"created\":true")
+                assert rt.pending_replies.len() == 1u64
+
+                let icb = host_str_bytes(icj)
+                let icc = std.json.Cursor.new(icb.view_of())
+                let .Ok(icdoc) = host_json_parse_object(mut icc) else { assert false; return }
+                let cid = acp_json_opt_str(icdoc, "conversationId") ?? ""
+                assert !cid.is_empty()
+                assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = '$cid' AND author = 'agent' AND status = 'working';")? == 1i64
+                let bound = host_db_get_setting(db, "layerfs.installChats")?
+                assert bound is .Some(row) && row.value.contains(cid)
+
+                // 2. Agent finishes installing LayerFS v2.0.1 into managed `tools/local/`
+                let _ = lfs_v2_install_fake_bundle(layerfs_managed_dir(wt_root))?
+
+                // 3. `domain_layerfs_on_reply` auto-verifies & enables LayerFS, posts system notice, clears binding!
+                let evs = domain_layerfs_on_reply(db, rt, cid, 1500i64)
+                assert evs.len() == 1u64 && evs[0].name == "layerfs:enabled"
+                let .Ok(.Some(st)) = layerfs_layer_settings(wt_root) else { assert false; return }
+                assert st.enabled
+                assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = '$cid' AND kind = 'system' AND text LIKE '%verified and enabled%';")? == 1i64
+                let bound_after = host_db_get_setting(db, "layerfs.installChats")?
+                assert !(bound_after is .Some(r2) && r2.value.contains(cid))
+
+                // 4. PM 084 guard: an archived install chat MUST NOT post a system message on late reply!
+                db.exec("UPDATE conversation SET archived = 1 WHERE id = '$cid';")?
+                let _ = host_db_set_setting(db, "layerfs.installChats", "{\"m1\":\"$cid\"}", 1600i64)?
+                let stale_evs = domain_layerfs_on_reply(db, rt, cid, 1700i64)
+                assert stale_evs.is_empty()
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 9: Remote Daemon `worktree.*` LayerFS RPCs & `workspaces.scan` Projections
+// ============================================================================
+
+test "LayerFS v2: remote_daemon_worktree full LayerFS RPC lifecycle and workspaces.scan layerfsOverlayBytes/layerfsMounted/layerfsMachines" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let sup_tmp = lfs_v2_supported_tmpdir()
+        provide { LfsTestEnv(.None, .None, .None, sup_tmp) } {
+            let tmp = std.r#test.TempDir.with_prefix("ys-lfs-v2-rem")?
+            defer tmp.close_quiet()
+
+            let root = tmp.path()
+            let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+            defer remote_shutdown_all_ptys(move remote)
+            defer drivers.shutdown_all(mut state.driver_registry)
+
+            let repo = std.path.join(root, "repo")
+            let wt_root = std.path.join(root, "worktrees")
+            let pkg_dir = std.path.join(std.path.join(root, "tools"), "layerfs")
+            let stage = std.path.join(root, "stage")
+            let _ = lfs_v2_init_git_repo(repo)?
+            let sha = lfs_v2_pack_fake_package(stage, pkg_dir)?
+            let target_key = "${server_platform()}-${layerfs_detect_host_arch()}"
+            let rt_dir = std.path.join(std.path.join(wt_root, ".layerfs"), "runtime")
+
+            provide { LfsTestEnv(.Some(.None), .None, .Some("/poison"), .None) } {
+                // 1. worktree.layerfs install with real complete bundle + v2.0.1 verify
+                let inst = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"worktree.layerfs\",\"params\":{\"action\":\"install\",\"packages\":{\"$target_key\":{\"url\":\"\",\"sha256\":\"$sha\"}}}}")?
+                assert dws_contains_substr(inst, "\"enabled\"")
+
+                // 2. worktree.layerGuide returns full checks + slots + installDir + buildDir
+                let guide = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"worktree.layerGuide\",\"params\":{\"packages\":{}}}")?
+                assert dws_contains_substr(guide, "\"status\":\"enabled\"")
+                assert dws_contains_substr(guide, "\"installed\":true")
+                assert dws_contains_substr(guide, "\"maxWorkspaces\":16")
+
+                // 3. worktree.layerLimit updates via real machine update
+                let lim = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"worktree.layerLimit\",\"params\":{\"maxWorkspaces\":20}}")?
+                assert dws_contains_substr(lim, "\"ok\":true") && dws_contains_substr(lim, "\"maxWorkspaces\":20")
+
+                // 4. worktree.create creates LayerFS workspace (`layerfs: true` + `commit` SHA!)
+                let cr = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"worktree.create\",\"params\":{\"projectPath\":${std.json.encode<str>(repo)},\"projectId\":\"proj-r\",\"number\":5,\"branchName\":\"yuki/rem-5\"}}")?
+                assert dws_contains_substr(cr, "\"layerfs\":true")
+                assert dws_contains_substr(cr, "\"commit\":")
+                assert dws_contains_substr(cr, "\"created\":true")
+                let wt5 = std.path.join(wt_root, "task-5")
+                assert std.sys.Fs.exists(layerfs_marker_path(wt5))?
+
+                // 5. worktree.checkpoint saves cleanly
+                let ck = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"worktree.checkpoint\",\"params\":{\"path\":${std.json.encode<str>(wt5)}}}")?
+                assert dws_contains_substr(ck, "\"saved\":true")
+
+                // 6. worktree.leftovers returns exact #10 contract fields: layerOverlays, layerMounted, layerSlots, layerSlotEntries
+                let lo = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"worktree.leftovers\",\"params\":{\"claimed\":[${std.json.encode<str>(wt5)}]}}")?
+                assert dws_contains_substr(lo, "\"layerOverlays\":{")
+                assert dws_contains_substr(lo, "\"layerMounted\":{")
+                assert dws_contains_substr(lo, "\"layerSlots\":{\"mountedCount\":1,\"maxWorkspaces\":20,\"daemonRunning\":true}")
+                assert dws_contains_substr(lo, "\"layerSlotEntries\":[")
+
+                // 7. worktree.remove on dirty LayerFS workspace returns `kept` with `why: "uncommitted"`
+                lfs_v2_write_mode(std.path.join(wt5, "uncomm.txt"), "keep-me\n", 420u32)?
+                let rm_dirty = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"worktree.remove\",\"params\":{\"path\":${std.json.encode<str>(wt5)},\"projectPath\":${std.json.encode<str>(repo)},\"discardChanges\":false}}")?
+                assert dws_contains_substr(rm_dirty, "\"result\":\"kept\"") && dws_contains_substr(rm_dirty, "\"why\":\"uncommitted\"")
+
+                // 8. worktree.removeDead refuses live ready:true LayerFS workspace
+                let rd_live = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"worktree.removeDead\",\"params\":{\"path\":${std.json.encode<str>(wt5)}}}")?
+                assert dws_contains_substr(rd_live, "not removed as plain files")
+
+                // 9. worktree.unmountLayer cleanly unmounts without --force/--discard, and removeDead refuses empty dir with ready:true record!
+                let unm = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"worktree.unmountLayer\",\"params\":{\"path\":${std.json.encode<str>(wt5)}}}")?
+                assert dws_contains_substr(unm, "\"outcome\":\"unmounted\"")
+                std.sys.Fs.make_dir_all(wt5)?
+                let rd_ready = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"worktree.removeDead\",\"params\":{\"path\":${std.json.encode<str>(wt5)}}}")?
+                assert dws_contains_substr(rd_ready, "cannot be removed as plain files")
+                std.sys.Fs.remove(wt5)?
+
+                // 10. Reopen via worktree.create (`known` set) then clean worktree.remove with discardChanges=true
+                let cr2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"worktree.create\",\"params\":{\"projectPath\":${std.json.encode<str>(repo)},\"projectId\":\"proj-r\",\"number\":5,\"known\":\"yuki/rem-5\"}}")?
+                assert dws_contains_substr(cr2, "\"layerfs\":true")
+                let rm_ok = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"worktree.remove\",\"params\":{\"path\":${std.json.encode<str>(wt5)},\"projectPath\":${std.json.encode<str>(repo)},\"discardChanges\":true}}")?
+                assert dws_contains_substr(rm_ok, "\"result\":\"removed\"")
+                lfs_v2_assert_no_force_or_discard(rt_dir)
+            }
+
+            // 11. Host `workspaces.scan` populates `layerfsOverlayBytes`, `layerfsMounted`, and `layerfsMachines`!
+            let hdata = std.path.join(tmp.path(), "host-data")
+            let hwt_root = std.path.join(hdata, "worktrees")
+            let hbin = lfs_v2_install_fake_bundle(layerfs_managed_dir(hwt_root))?
+            let hdb_dir = std.path.join(tmp.path(), "host-db")
+            std.sys.Fs.make_dir_all(hdb_dir)?
+            let db = lfs_v2_open_db(hdb_dir)?
+            defer db.close_quiet()
+            let hrt = HostRuntimeState.new(false, .None, [], hdata, .None, [])
+            defer { let _ = host_api_shutdown_all(db, move hrt) }
+            let caller = CallerContext.local(1u64, 3000i64)
+            db.exec(
+                "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-scan', 'primary', 'ScanBox', 'online', 100);
+                 INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p-s', 'm-scan', 'ScanProj', 100, 100);
+                 INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at)
+                   VALUES ('d-s', 'm-scan', '$repo', 1, 'main', 100, 100);
+                 INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-s', 'd-s', 0);
+                 INSERT INTO task (number, id, title, status, project_id, workspace_mode, branch_slug, created_at, updated_at)
+                   VALUES (8, 't-scan', 'Scan Task', 'in_progress', 'p-s', 'worktree', 'scan-8', 100, 100);
+                 INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t-scan', 'd-s', 0);",
+            )?
+            provide { LfsTestEnv(.Some(.Some(hbin.clone())), .None, .None, .None) } {
+                let chk = task_checkout_run_with_reclaim(db, mut hrt, "t-scan", "m-scan", false, 3000i64)?
+                assert chk.layerfs
+                // Seed host/daemon record + 1.sqlite overlay so real block storage bytes > 0!
+                let hhome = std.path.join(std.path.join(std.path.join(hwt_root, ".layerfs"), "runtime"), "home")
+                let hhost = std.path.join(std.path.join(hhome, "sandbox"), "host")
+                let hdaemon = std.path.join(std.path.join(hhost, "daemon"), "tasks")
+                let hov = std.path.join(
+                    std.path.join(std.path.join(std.path.join(std.path.join(hhome, "machine"), "linux-host"), "run"), "layerfs-abcd-host"),
+                    std.path.join("daemon", std.path.join("tasks", "overlay")),
+                )
+                lfs_v2_write_mode(std.path.join(hhost, "record.json"), "{\"v\":1,\"layout\":4,\"name\":\"host\",\"machine\":\"linux-host\",\"runtime\":\"process\"}", 420u32)?
+                lfs_v2_write_mode(std.path.join(hdaemon, "record.json"), "{\"v\":1,\"store\":\"tasks\",\"runtime\":\"process\",\"platform\":\"linux\",\"name\":\"layerfs-abcd-host\"}", 420u32)?
+                lfs_v2_write_mode(std.path.join(hov, "1.sqlite"), "sqlite-overlay-payload-bytes-for-scan-test-1234567890", 420u32)?
+
+                let scan_r = domain_workspace_dispatch(db, mut hrt, "workspaces", "scan", "{}", caller, 3100i64)
+                assert scan_r is .Some(.Ok { .. })
+                let .Some(snap) = domain_workspace_project_state(db, hrt, "workspaces", false, 3200i64) else { assert false; return }
+                let saw_overlay = false
+                let saw_mounted = false
+                let saw_machines = false
+                for i in 0..snap.sections.len() {
+                    let sec = snap.sections[i]
+                    if sec.name == "list" {
+                        if sec.json.contains("\"layerfsOverlayBytes\":") && !sec.json.contains("\"layerfsOverlayBytes\":null") {
+                            saw_overlay = true
+                        }
+                        if sec.json.contains("\"layerfsMounted\":true") {
+                            saw_mounted = true
+                        }
+                    }
+                    if sec.name == "report" && sec.json.contains("\"layerfsMachines\"") && sec.json.contains("\"mountedCount\":1") {
+                        saw_machines = true
+                    }
+                }
+                assert saw_overlay && saw_mounted && saw_machines
+            }
+        }
+    }
+}
