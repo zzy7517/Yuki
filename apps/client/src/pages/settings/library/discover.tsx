@@ -126,6 +126,7 @@ export function Discover<I extends DiscoverItem>(props: {
       <SectionHeader title={props.title} />
       <View style={{ paddingHorizontal: space[16] }}>
         <SearchField
+          testID="discover-search"
           label={props.searchLabel}
           placeholder={props.searchLabel}
           value={query()}

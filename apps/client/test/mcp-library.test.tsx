@@ -903,7 +903,14 @@ test("Discover opens in the detail pane, lays cards in columns without overflow,
   const second = expectPresent(app.layout("id:discover-card-1"));
   expect(second.y).toBe(first.y);
   expect(second.x).toBeGreaterThanOrEqual(first.x + first.width);
-  const search = expectPresent(app.layout("label:Search the MCP Registry"));
+  // The search label identifies the editable text inside ELY's leading icon and padding.
+  const search = expectPresent(app.layout("id:discover-search"));
+  const input = expectPresent(app.layout("label:Search the MCP Registry"));
+  expect(input.x).toBeGreaterThanOrEqual(search.x);
+  expect(input.x + input.width).toBeLessThanOrEqual(
+    search.x + search.width + 1,
+  );
+  expect(first.x).toBe(search.x);
   expect(second.x + second.width).toBeLessThanOrEqual(
     search.x + search.width + 1,
   );

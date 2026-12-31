@@ -19,6 +19,7 @@ import { Icon } from "./text";
  * Keep the search glyph and caret fixed when a clear action appears.
  */
 export function SearchField(props: {
+  testID?: string;
   label: string;
   placeholder?: string;
   value: string;
@@ -51,7 +52,10 @@ export function SearchField(props: {
   const showClear = (): boolean =>
     props.clearable !== false && props.value.length > 0;
   return (
-    <View style={{ position: "relative", minWidth: 0, ...props.style }}>
+    <View
+      testID={props.testID}
+      style={{ position: "relative", minWidth: 0, ...props.style }}
+    >
       <If
         when={simpleSearch()}
         else={
