@@ -108,7 +108,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | `canvas`                                                            | 页面                                                                                                                                              | `#fdfdfc`                                               | `#131416`                                               |
 | `input`                                                             | 输入框和聊天输入区                                                                                                                                | `#ffffff`                                               | `#1e2023`                                               |
 | `surface`                                                           | 外壳、侧栏、顶栏、段头这些安静的面                                                                                                                | `#f6f5f2`                                               | `#191a1d`                                               |
-| `chrome`                                                            | 桌面透明侧栏与顶栏背后的半透明烟熏玻璃底                                                                                                          | `#f6f5f2`                                               | `#191a1da8`                                             |
+| `chrome`                                                            | 桌面透明侧栏与顶栏背后的半透明烟熏玻璃底                                                                                                          | `#f6f5f2a8`                                             | `#191a1da8`                                             |
 | `selected`                                                          | 选中的行、chip、菜单项的底                                                                                                                        | `#ebe9e3`                                               | `#292d33`                                               |
 | `selectedSoft`                                                      | 列表里悬停或按下的一行                                                                                                                            | `#ebe9e380`                                             | `#292d3380`                                             |
 | `ink`                                                               | 正文；也是正在输入的框、选中的 chip 的线                                                                                                          | `#1c1b18`                                               | `#e4e5e7`                                               |
@@ -231,10 +231,16 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 [阴影](../apps/client/src/ui/tokens.ts)按 ELY 的四档层级绘制。带框的按钮和输入控件取 `control`，实体卡片取 `card`，菜单取 `popover`，对话框和浮动通知分别取 `modal` 和 `float`。深色模式加深阴影。主按钮使用品牌实色。危险操作取主题的 `red` 作为 `destructiveFill`，按相对亮度选择黑或白的 `destructiveInk`，包括用户导入的主题。
 
-**局部玻璃。** 按 [nsh #9376](https://github.com/longbridge/nsh/pull/9376) 在 [glass.ts](../apps/client/src/ui/glass.ts) 集中处理。菜单、下拉、浮层和富提示共用 [popupSurface](../apps/client/src/ui/popup-surface.ts)。聊天输入区、浮动工具条、通知、回到底部和悬浮状态胶囊各自只画一层。正文、整页抽屉和表单对话框保持实色。macOS 26 起关闭整窗和侧栏材质，避免滚动时重算整窗。
+**桌面窗口。** 采用 [nsh #9376 的透出桌面方案](https://github.com/longbridge/nsh/blob/2b364e9576cff8331239488f87405c087b81d5f6/website/zh-CN/docs/design-guides.md#L1259-L1269)。[AppFrame](../apps/client/src/app/app-frame.tsx) 在主窗口打开前设置单层系统材质，明暗模式共用。两侧栏和停靠的工作区透出同一层窗口底色。中央阅读区、编辑器、终端和弹出抽屉保留实色，窗口失焦时底层恢复为 `surface`。
 
-- macOS / iOS 26 起和 Android API 33 起使用 `regular`。背景透明，主题色只进 `glassTintColor`。浅色和深色菜单分别取 34% 和 42%，输入区取 32% 和 58%，聚焦时取 50% 和 64%。暗色的亮边放在内侧。发送与停止键使用 88% 的黑色（日间）或白色（夜间）着色。
-- 返回键、浮动胶囊、侧栏和工具栏的选中标签、分段控件的选中项将 `regular interactive` 直接放在点击目标上。次要控件的白色着色在日间为 56%，夜间为 8%。交互玻璃不叠实线、填充和投影，禁用时切换为 `regular`。关闭标签的按钮独立接收点击。
+- macOS 26 起使用窗口的 `sidebar` 材质，不给视图设置 `macos.backdrop`。明暗模式都用 `chrome` 着色（约 66%），保留桌面色彩。窗口材质会增加滚动时的合成开销。
+- macOS 14–15 使用透明窗口，根视图仅设一层 `underWindowBackground`、`behindWindow`、`active`，主题底色取 80%。小浮层使用 24 点模糊和 1.4 倍饱和度。
+- Windows 使用窗口的 `popover` 材质（支持 Acrylic 的系统），共享 `chrome` 着色。Linux 和窄屏手机布局保留实色。
+
+**局部玻璃。** 按 [nsh #9376](https://github.com/longbridge/nsh/pull/9376) 在 [glass.ts](../apps/client/src/ui/glass.ts) 集中处理。菜单、下拉、浮层和富提示共用 [popupSurface](../apps/client/src/ui/popup-surface.ts)。聊天输入区、浮动工具条、通知、回到底部和悬浮状态胶囊各自只画一层。正文、整页抽屉和表单对话框保持实色。
+
+- macOS / iOS 26 起和 Android API 33 起使用 `regular`。背景透明，主题色只进 `glassTintColor`。浅色菜单取白色 34%，深色菜单取深色底色 42%，输入区取 32% 和 58%，聚焦时取 50% 和 64%。暗色的亮边放在内侧。发送与停止键使用 88% 的黑色（日间）或白色（夜间）着色。
+- 返回键、浮动胶囊、侧栏和工具栏的选中标签、分段控件的选中项将 `regular interactive` 直接放在点击目标上。次要控件的白色着色在日间为 56%，夜间为 8%。交互玻璃不叠实线、填充和投影，禁用时切换为 `regular`。胶囊使用圆形曲线。选中的 ELY 标签移除 1 点描边时，左右内边距各加 1 点，原本无边框的标签保持原间距。关闭标签的按钮独立接收点击。
 - macOS 26 起，只有不含额外内容的轻量确认框用单层玻璃、22 点圆角和等宽胶囊按钮。保留取消在先的键盘顺序。
 - iOS 26 起限高的系统菜单抽屉只叠一层浅色 50% 或深色 60% 的底色。全高页面沿用实色。
 - 早期 Apple 系统、Android API 31–32 和支持模糊的 Web 使用 78% 底色加模糊。Windows 浮窗取 96%。Linux、低版本 Android、缺少滤镜支持或要求减少透明度的 Web 使用实色和常规阴影。Linux 窗口和侧栏也保持实色。

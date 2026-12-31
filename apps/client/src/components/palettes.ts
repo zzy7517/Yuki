@@ -82,7 +82,7 @@ function modeExtras(
   mode: "light" | "dark",
 ): { scrim: string; sheetScrim: string; chrome: string } {
   return mode === "light"
-    ? { scrim: "#0000001e", sheetScrim: `${t.text}29`, chrome: t.mantle }
+    ? { scrim: "#0000001e", sheetScrim: `${t.text}29`, chrome: `${t.mantle}a8` }
     : {
         scrim: "#00000048",
         sheetScrim: `${t.base}99`,

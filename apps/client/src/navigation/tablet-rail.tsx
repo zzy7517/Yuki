@@ -4,7 +4,6 @@ import { type Navigation, sectionsOf } from "./routes";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 import {
-  chromeBackdrop,
   chromeSurface,
   WindowChrome as useWindowChrome,
 } from "../ui/desktop-frame";
@@ -27,7 +26,6 @@ export function TabletRail(props: Navigation): JSX.Element {
   return (
     <View
       web={{ element: "nav" }}
-      {...chromeBackdrop()}
       style={{
         width: sizes.rail,
         height: "100%",

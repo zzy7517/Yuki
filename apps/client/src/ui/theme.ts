@@ -33,7 +33,7 @@ const warm = {
   canvas: "#fdfdfc",
   input: "#ffffff",
   surface: "#f6f5f2",
-  chrome: "#f6f5f2",
+  chrome: "#f6f5f2a8",
   selected: "#ebe9e3",
   ink: "#1c1b18",
   muted: "#605d56",

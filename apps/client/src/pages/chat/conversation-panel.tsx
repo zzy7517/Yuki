@@ -20,7 +20,7 @@ import { useFocusArea } from "../../app/focus-areas";
 
 import { ModelSelect } from "../../components/host-model-picker";
 
-import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
+import { chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
@@ -336,7 +336,6 @@ export function ConversationPanel(props: {
           role="region"
           focusable
           accessibilityLabel={uiText("panel")}
-          {...chromeBackdrop(!props.drawer)}
           ref={(node) => {
             panelNode = node;
           }}

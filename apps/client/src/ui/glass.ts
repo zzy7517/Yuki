@@ -1,10 +1,15 @@
-import { colorScheme, platform, type ViewStyle } from "nsh";
+import type { WindowAttributes } from "nsh/desktop";
+import { colorScheme, platform, type ViewProps, type ViewStyle } from "nsh";
 import type { light } from "./theme";
 
 type Material = "liquid" | "blur" | "denseBlur" | "opaque";
 type Surface = "menu" | "bar" | "typing" | "pill";
 type System = Pick<typeof platform, "os" | "version">;
-const blur = "blur(24px) saturate(1.6)";
+// design-value: NSH #9376 uses a gentler saturation for pre-Liquid Glass macOS.
+const blur =
+  platform.os === "macos"
+    ? "blur(24px) saturate(1.4)"
+    : "blur(24px) saturate(1.6)";
 
 function browserBlur(): boolean {
   const browser: typeof globalThis & {
@@ -60,6 +65,44 @@ function wash(color: string, alpha: number): string {
   );
 }
 
+interface WindowGlass {
+  window: Partial<Pick<WindowAttributes, "transparent" | "backdrop">>;
+  macos?: ViewProps["macos"];
+}
+
+/** Set the system material when opening the window. Only older Macs need a view backdrop. */
+export function windowGlass(system: System): WindowGlass {
+  if (system.os === "macos") {
+    return glassMaterial(system) === "liquid"
+      ? { window: { transparent: true, backdrop: "sidebar" } }
+      : {
+          window: { transparent: true },
+          macos: {
+            backdrop: {
+              material: "underWindowBackground",
+              blending: "behindWindow",
+              state: "active",
+            },
+          },
+        };
+  }
+  return { window: system.os === "windows" ? { backdrop: "popover" } : {} };
+}
+
+export const desktopGlass = windowGlass(platform);
+
+/** A single wash behind both rails. Cover it with the unmodified theme on blur. */
+export function windowSurface(
+  c: typeof light,
+  focused: boolean,
+  glass = desktopGlass,
+): string {
+  if (!focused) {
+    return c.surface;
+  }
+  return glass.macos ? wash(c.surface, 0.8) : c.chrome;
+}
+
 export const nativeGlass = material === "liquid";
 
 /** Only simple macOS confirmations float as one glass card. */
@@ -76,7 +119,7 @@ function interactiveGlass(disabled: boolean, color: string): ViewStyle {
   return {
     backgroundColor: "transparent",
     borderWidth: 0,
-    borderCurve: "continuous",
+    borderCurve: "circular",
     boxShadow: "none",
     glassEffect: disabled ? "regular" : "regular interactive",
     glassTintColor: color,
@@ -118,7 +161,10 @@ export function floatingGlass(
       ...edge,
       backgroundColor: "transparent",
       glassEffect: "regular",
-      glassTintColor: wash(ground, tint[mode][surface]),
+      glassTintColor: wash(
+        mode === "light" ? white : ground,
+        tint[mode][surface],
+      ),
     };
   }
   return {

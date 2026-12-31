@@ -31,7 +31,6 @@ import {
   weight,
 } from "../../ui";
 import {
-  chromeBackdrop,
   chromeSurface,
   noWindowChrome,
   WindowChrome,
@@ -140,7 +139,6 @@ export function WorkspaceDock(props: DockProps): JSX.Element {
       }
     >
       <View
-        {...chromeBackdrop()}
         style={{
           width: paneWidth("panel"),
           borderLeftWidth: 1,
