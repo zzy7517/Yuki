@@ -545,7 +545,7 @@ describe("BrowserEngine lifecycle, contexts, limits, and idle reaping", () => {
     const esbuildBin = resolvePath(
       repoRoot,
       "apps",
-      "remote",
+      "host",
       "node_modules",
       ".bin",
       process.platform === "win32" ? "esbuild.cmd" : "esbuild",
