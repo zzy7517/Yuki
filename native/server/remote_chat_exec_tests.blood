@@ -370,7 +370,7 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
-        assert codex_plan.executable == .Some("acp-extension-codex")
+        assert codex_plan.executable.is_none() && codex_plan.args.is_empty()
         assert !codex_plan.restricted
         assert codex_plan.has_profile_env
         assert codex_plan.env_pairs.len() == 1u64
@@ -381,7 +381,7 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
             .Ok(p) => p,
             .Err(_) => { assert false; return },
         }
-        assert claude_plan.executable == .Some("acp-extension-claude")
+        assert claude_plan.executable.is_none() && claude_plan.args.is_empty()
         assert claude_plan.has_profile_env
         assert claude_plan.env_pairs.len() == 1u64
         assert claude_plan.env_pairs[0] == "CLAUDE_CONFIG_DIR=/home/dev/.yuki-remote/agent-profiles/claude/prof-2/home"

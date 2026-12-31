@@ -768,3 +768,106 @@ test "Track2: Lody-exact native auth subcommands for claude, codex, antigravity,
     let grok_out = da_native_logout_args("grok", .None)
     assert grok_out.len() == 1 && grok_out[0] == "logout"
 }
+
+test "W13-02 remote SSH deployment root, managed runtimes/node discovery, and local bundle payload verification" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-adp")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let plat = server_platform()
+        let arch = broker_arch_str()
+
+        // 1. `adapter_locate_deployment_from_env("remote", remote_root)` MUST resolve directly to `remote_root`
+        //    (NOT `<remote_root>/remote-cache/remote`).
+        let remote_root = std.path.join(root, "remote-root")
+        std.sys.Fs.make_dir_all(remote_root)?
+        let dep = adapter_locate_deployment_from_env("remote", remote_root)
+        match dep {
+            .SshRemoteCache { cache_root, platform, arch: darch } => {
+                assert cache_root == remote_root
+                assert platform == plat && darch == arch
+            },
+            _ => { assert false; return },
+        }
+
+        // 2. `.SshRemoteCache` discovers `<remote_root>/runtimes/node-*-<plat>-<arch>/bin/node`
+        //    and picks the highest version deterministically.
+        let adp_dir = std.path.join(remote_root, "adapters/codex/${ADAPTER_CODEX_VERSION}/dist")
+        std.sys.Fs.make_dir_all(adp_dir)?
+        let entry_src = abt_make_acp_adapter_script("ok", false)
+        std.sys.write_text(std.path.join(adp_dir, "index.js"), entry_src)?
+        std.sys.write_text(
+            std.path.join(remote_root, "adapters/codex/${ADAPTER_CODEX_VERSION}/manifest.json"),
+            abt_manifest_json("codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "dist/index.js", host_sha256_str(entry_src)),
+        )?
+
+        let old_node_dir = std.path.join(remote_root, "runtimes/node-v22.22.3-${plat}-${arch}/bin")
+        let new_node_dir = std.path.join(remote_root, "runtimes/node-v24.22.3-${plat}-${arch}/bin")
+        std.sys.Fs.make_dir_all(old_node_dir)?
+        std.sys.Fs.make_dir_all(new_node_dir)?
+        let old_node = std.path.join(old_node_dir, "node")
+        let new_node = std.path.join(new_node_dir, "node")
+        abt_make_fake_node(old_node, "v22.22.3")?
+        abt_make_fake_node(new_node, "v24.22.3")?
+
+        let loc = adapter_locate_bundle(
+            "codex",
+            adapter_locate_deployment_from_env("remote", remote_root),
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            false,
+        )
+        let .Ok(.BundledReady { js_runtime_path, entrypoint_path, manifest }) = loc else {
+            assert false
+            return
+        }
+        assert js_runtime_path == new_node
+        assert entrypoint_path == std.path.join(adp_dir, "index.js")
+        assert manifest.version == ADAPTER_CODEX_VERSION
+
+        // Symlinked `runtimes/` directory MUST NOT be accepted as a bundled JS runtime!
+        let sym_root = std.path.join(root, "sym-remote-root")
+        let sym_adp = std.path.join(sym_root, "adapters/codex/${ADAPTER_CODEX_VERSION}/dist")
+        std.sys.Fs.make_dir_all(sym_adp)?
+        std.sys.write_text(std.path.join(sym_adp, "index.js"), entry_src)?
+        std.sys.write_text(
+            std.path.join(sym_root, "adapters/codex/${ADAPTER_CODEX_VERSION}/manifest.json"),
+            abt_manifest_json("codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "dist/index.js", host_sha256_str(entry_src)),
+        )?
+        std.sys.Fs.symlink(std.path.join(remote_root, "runtimes"), std.path.join(sym_root, "runtimes"))?
+        let sym_loc = adapter_locate_bundle(
+            "codex",
+            .SshRemoteCache { cache_root: sym_root, platform: plat, arch },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            false,
+        )
+        assert sym_loc is .Err(.MissingJsRuntime { .. }) || sym_loc is .Err(.SymlinkBlocked { .. })
+
+        // 3. `adapter_locate_local_bundle_payload` verifies local bundle offline and fails closed on tampering/symlinks.
+        let host_data = std.path.join(root, "host-data")
+        let local_adp = std.path.join(host_data, "adapters/codex/dist")
+        std.sys.Fs.make_dir_all(local_adp)?
+        assert adapter_locate_local_bundle_payload("codex", host_data, .None) is .Ok(.None)
+
+        std.sys.write_text(std.path.join(local_adp, "index.js"), entry_src)?
+        let expected_sha = host_sha256_str(entry_src)
+        std.sys.write_text(
+            std.path.join(host_data, "adapters/codex/manifest.json"),
+            abt_manifest_json("codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "dist/index.js", expected_sha),
+        )?
+        let .Ok(.Some(payload)) = adapter_locate_local_bundle_payload("codex", host_data, .None) else {
+            assert false
+            return
+        }
+        assert payload.manifest.runtime == "codex"
+        assert payload.manifest.version == ADAPTER_CODEX_VERSION
+        assert payload.manifest.entrypoint_rel == "dist/index.js"
+        assert payload.manifest.artifact_sha256 == expected_sha
+        assert payload.entrypoint_bytes.into_str_lossy() == entry_src
+
+        // Tampered local entrypoint MUST fail closed with DigestMismatch!
+        std.sys.write_text(std.path.join(local_adp, "index.js"), "tampered-body")?
+        assert adapter_locate_local_bundle_payload("codex", host_data, .None) is .Err(.DigestMismatch { .. })
+    }
+}

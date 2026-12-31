@@ -16,6 +16,7 @@
  * Uses isolated temporary directories only. NEVER touches `~/.yuki` or `~/.ssh`.
  */
 import { Wire, initialWireState, type WireState } from "@yuki/client-transport";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -342,6 +343,250 @@ describe.skipIf(!hasBloodBin)(
       async () => runScenario("acp.devbox"),
       60_000,
     );
+    it("syncs verified local Lody adapter bundle over SSH and runs remote codex chat via remote bundled Node without --acp-cmd override", async () => {
+      const homeDir = makeTempDir("yuki-adp-home-");
+      const dataDir = makeTempDir("yuki-adp-data-");
+      const sshCfgDir = makeTempDir("yuki-adp-sshcfg-");
+      const binDir = makeTempDir("yuki-adp-bin-");
+      const controlDir = makeTempDir("yuki-adp-ctrl-");
+      const remoteHome = makeTempDir("yuki-adp-remhome-");
+      const remoteRoot = join(remoteHome, ".yuki-remote");
+      const remoteRepo = join(remoteHome, "devbox-repo");
+      mkdirSync(remoteRoot, { recursive: true });
+      mkdirSync(remoteRepo, { recursive: true });
+      writeFileSync(
+        join(remoteRepo, "README.md"),
+        "# Remote Adapter\n",
+        "utf8",
+      );
+      const identityFile = join(remoteRoot, "machine-id");
+      writeFileSync(identityFile, "fp-devbox-adp-001\n", "utf8");
+      writeFileSync(join(controlDir, "mode"), "ok", "utf8");
+      writeMockSsh(binDir, controlDir, remoteHome);
+
+      // Stage remote managed Node under `<remoteRoot>/runtimes/node-v24.22.3-<plat>-<arch>/bin/node`
+      // (mirrors existing devboxes where `~/.yuki-remote/runtimes/node-...` is installed).
+      const platArch = `${process.platform}-${process.arch}`;
+      const remoteNodeDir = join(
+        remoteRoot,
+        "runtimes",
+        `node-v24.22.3-${platArch}`,
+        "bin",
+      );
+      mkdirSync(remoteNodeDir, { recursive: true });
+      writeFileSync(
+        join(remoteNodeDir, "node"),
+        `#!/bin/sh\nexport YUKI_TEST_BUNDLED_NODE=1\nexec ${JSON.stringify(process.execPath)} "$@"\n`,
+        { mode: 0o700 },
+      );
+
+      // Stage fake `codex` CLI on remote PATH (NO `acp-extension-codex` anywhere!).
+      const fakeCodexPath = join(binDir, "codex");
+      writeFileSync(fakeCodexPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+      // Stage locally verified LodyAI Codex adapter bundle on the Host (`<dataDir>/adapters/codex/`).
+      const markerLog = join(controlDir, "bundled-adapter-spawns.jsonl");
+      const localAdpDir = join(dataDir, "adapters", "codex");
+      mkdirSync(join(localAdpDir, "dist"), { recursive: true });
+      const adapterEntrySource = `const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(markerLog)}, JSON.stringify({
+  remoteExec: process.env.YUKI_TEST_REMOTE_EXEC === "1",
+  bundledNode: process.env.YUKI_TEST_BUNDLED_NODE === "1",
+  codexPath: process.env.CODEX_PATH ?? "",
+  cwd: process.cwd(),
+}) + "\\n");
+import(${JSON.stringify(`file://${mockAcpPath}`)});
+`;
+      writeFileSync(
+        join(localAdpDir, "dist", "index.js"),
+        adapterEntrySource,
+        "utf8",
+      );
+      const artifactSha = createHash("sha256")
+        .update(adapterEntrySource, "utf8")
+        .digest("hex");
+      const lockSha = createHash("sha256")
+        .update("test-codex-lockfile", "utf8")
+        .digest("hex");
+      writeFileSync(
+        join(localAdpDir, "manifest.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runtime: "codex",
+          packageName: "@lodyai/acp-extension-codex",
+          version: "1.12.0",
+          upstreamCommit: "7ff0aa3f9a15c08204bab4625c16ae0c591300a8",
+          lockfileSha256: lockSha,
+          entrypoint: "dist/index.js",
+          artifactSha256: artifactSha,
+          license: "Apache-2.0",
+          attribution:
+            "LodyAI/acp-extension-codex (Apache-2.0) + LodyAI/acp-extension-core 0.4.0 (MIT)",
+          minNodeMajor: 20,
+        }),
+        "utf8",
+      );
+
+      const sqliteLib = resolveTestSqliteLib();
+      const baseEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: homeDir,
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        YUKI_SSH_CONFIG_DIR: sshCfgDir,
+        YUKI_SSH_REMOTE_ROOT: remoteRoot,
+        YUKI_SSH_BLOOD_BIN: bloodServerBin,
+        YUKI_SSH_IDENTITY_FILE: identityFile,
+        ...(sqliteLib !== undefined ? { YUKI_SQLITE_LIB: sqliteLib } : {}),
+      };
+
+      // IMPORTANT: launch WITHOUT `acpCmd` override to exercise the real production path!
+      const host = await launchStandaloneBloodHost({
+        dataDir,
+        port: 0,
+        bloodServerBin,
+        sqliteLib,
+        env: baseEnv,
+      });
+      hosts.push(host);
+      const client = connectRealWire(host.wsUrl);
+      clients.push(client);
+      await client.greeted;
+
+      const added = await wireCall(client, "sshHosts", "add", {
+        host: "devbox-adp.internal",
+        username: "dev",
+        label: "DevboxAdapter",
+      });
+      const hostObj = isRecord(added.host) ? added.host : {};
+      const sshHostId = strOf(hostObj, "id");
+      const remoteMachineId = strOf(hostObj, "machineId");
+      await wireCall(client, "sshHosts", "connect", { hostId: sshHostId });
+
+      const db = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        await waitUntil(
+          () =>
+            db
+              .prepare("SELECT status FROM ssh_connection WHERE host_id = ?")
+              .get(sshHostId)?.status === "connected",
+          "adapter ssh host connected",
+        );
+        const metaRow = db
+          .prepare(
+            "SELECT remote_meta_json AS value FROM ssh_host_runtime WHERE host_id = ?",
+          )
+          .get(sshHostId);
+        const meta =
+          isRecord(metaRow) && typeof metaRow.value === "string"
+            ? parseJsonRecord(metaRow.value)
+            : {};
+        if (typeof meta.daemonPid === "number" && meta.daemonPid > 0) {
+          remotePids.add(meta.daemonPid);
+        }
+
+        const projRes = await wireCall(client, "projects", "add", {
+          name: "DevboxAdapterProject",
+          machineId: remoteMachineId,
+          path: remoteRepo,
+        });
+        const projObj = isRecord(projRes.project) ? projRes.project : {};
+        const remoteProjectId = strOf(projObj, "id");
+        const nowMs = Date.now();
+        const remoteAgentId = "agent-devbox-adp";
+        db.prepare(
+          `INSERT INTO agent (id, name, instructions, persona, runtime, model, machine_id, created_at, updated_at)
+             VALUES (?, 'DevboxCodex', '', '', 'codex', 'gpt-5', ?, ?, ?)`,
+        ).run(remoteAgentId, remoteMachineId, nowMs, nowMs);
+
+        const chatRes = await wireCall(
+          client,
+          "conversations",
+          "openProjectChat",
+          { projectId: remoteProjectId, agentId: remoteAgentId },
+        );
+        const convId = strOf(chatRes.conversation, "id");
+
+        const sendRes = await wireCall(client, "conversations", "send", {
+          conversationId: convId,
+          text: "hello-bundled-remote-codex",
+        });
+        const replyId =
+          Array.isArray(sendRes.replies) && isRecord(sendRes.replies[0])
+            ? strOf(sendRes.replies[0], "id")
+            : "";
+        const replyStmt = db.prepare(
+          "SELECT status, text FROM message WHERE id=?",
+        );
+        await waitUntil(() => {
+          const r = replyStmt.get(replyId);
+          if (r?.status === "failed") {
+            throw new Error(`Remote bundled codex failed: ${String(r.text)}`);
+          }
+          return r?.status === "done";
+        }, "remote bundled codex reply committed");
+        expect(String(replyStmt.get(replyId)?.text ?? "")).toContain(
+          "hello-bundled-remote-codex",
+        );
+
+        // Verify Host synced verified bundle to `<remoteRoot>/adapters/codex/1.12.0/`.
+        expect(
+          existsSync(
+            join(remoteRoot, "adapters", "codex", "1.12.0", "manifest.json"),
+          ),
+        ).toBe(true);
+        expect(
+          existsSync(
+            join(remoteRoot, "adapters", "codex", "1.12.0", "dist", "index.js"),
+          ),
+        ).toBe(true);
+
+        // Verify remote daemon executed the synced bundle via `<remoteRoot>/runtimes/node-.../bin/node` with CODEX_PATH!
+        const spawns = readFileSync(markerLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => parseJsonRecord(line));
+        expect(spawns.length).toBeGreaterThanOrEqual(1);
+        expect(spawns[0].remoteExec).toBe(true);
+        expect(spawns[0].bundledNode).toBe(true);
+        expect(spawns[0].codexPath).toBe(fakeCodexPath);
+        expect(spawns[0].cwd).toBe(remoteRepo);
+
+        // Fail-closed: remove local AND remote bundles -> fresh conversation fails with actionable error (NOT ENOENT!).
+        rmSync(join(dataDir, "adapters"), { recursive: true, force: true });
+        rmSync(join(remoteRoot, "adapters"), {
+          recursive: true,
+          force: true,
+        });
+        const chat2 = await wireCall(
+          client,
+          "conversations",
+          "openProjectChat",
+          {
+            projectId: remoteProjectId,
+            agentId: remoteAgentId,
+            fresh: true,
+          },
+        );
+        const conv2Id = strOf(chat2.conversation, "id");
+        const send2 = await wireCall(client, "conversations", "send", {
+          conversationId: conv2Id,
+          text: "must-fail-missing-bundle",
+        });
+        const reply2Id =
+          Array.isArray(send2.replies) && isRecord(send2.replies[0])
+            ? strOf(send2.replies[0], "id")
+            : "";
+        await waitUntil(
+          () => replyStmt.get(reply2Id)?.status === "failed",
+          "missing remote adapter bundle fails closed",
+        );
+        const errText = String(replyStmt.get(reply2Id)?.text ?? "");
+        expect(errText).toMatch(/missing.*adapter/iu);
+        expect(errText).not.toContain("No such file or directory");
+      } finally {
+        db.close();
+      }
+    }, 60_000);
 
     async function runScenario(runtime: "codex" | "acp.devbox"): Promise<void> {
       const homeDir = makeTempDir("yuki-p0-home-");

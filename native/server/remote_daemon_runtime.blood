@@ -162,6 +162,7 @@ pub fn remote_rt_augment_hello_json(base_hello_json: str) -> str {
         "runtime.inventory",
         "runtime.inventory.batch",
         "runtime.configure",
+        "runtime.managedAdapter",
         "runtime.commands",
         "runtime.skills",
         "runtime.mcpServers",
@@ -1306,18 +1307,29 @@ priv fn remote_rt_rewrite_session_start(
     host_str_bytes(w.finish())
 }
 
+priv fn remote_rt_is_bare_managed_adapter_cmd(runtime_id: str, cmd: str) -> bool {
+    (runtime_id == "codex" && cmd == "acp-extension-codex")
+        || (runtime_id == "claude" && cmd == "acp-extension-claude")
+}
+
+priv fn remote_rt_managed_adapter_bin_name(runtime_id: str) -> str {
+    if runtime_id == "codex" { "acp-extension-codex" } else { "acp-extension-claude" }
+}
+
 /// Applies daemon-side `session.start` launch policies (`M-033`) before delegating to
 /// `broker_dispatch_json_frame`:
 /// 1. Leader sandbox verification (`claude` / `codex` / `antigravity`; refuses unsupported ACP runtimes).
-/// 2. Daemon-side `profile` preparation (`0700` dirs + optional `sharedHostAssets`) & isolated env.
-/// 3. `layerfsSessionEnv(cwd, env)` injection (`pnpm_config_verify_deps_before_run=warn`).
-/// 4. `options.env` + `login.overlay` layering (layerfs < login < options.env < profile).
+/// 2. Remote managed adapter resolution for `codex` / `claude` (bundled Lody adapter + bundled Node,
+///    or explicit `customAcpCommand`, or PATH `acp-extension-<runtime>` fallback ONLY on `MissingBundle`).
+/// 3. Daemon-side `profile` preparation (`0700` dirs + optional `sharedHostAssets`) & isolated env.
+/// 4. `layerfsSessionEnv(cwd, env)` injection (`pnpm_config_verify_deps_before_run=warn`).
+/// 5. `options.env` + `login.overlay` layering (layerfs < login < options.env < profile).
 /// Returns `.Ok(.Some(rewritten))`, `.Ok(.None)` (use original payload), or `.Err((code, msg))`.
 pub fn remote_rt_prepare_session_start(
     state: BrokerState,
     remote: RemoteDaemonExt,
     payload: [u8],
-) -> Result<Option<std.bytes.Bytes>, (i64, str)> needs { std.sys.Env, std.sys.Fs } {
+) -> Result<Option<std.bytes.Bytes>, (i64, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let root = std.json.Cursor.new(payload)
     let .Some(params) = acp_json_opt_field(root, "params") else { return .Ok(.None) }
     let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
@@ -1327,6 +1339,7 @@ pub fn remote_rt_prepare_session_start(
 
     let driver_proto: Option<str> = .None
     let has_acp_cmd = false
+    let caller_acp_cmd: Option<str> = .None
     let cwd = ""
     let restricted = false
     let has_explicit_leader_enforcement = false
@@ -1336,7 +1349,10 @@ pub fn remote_rt_prepare_session_start(
 
     if acp_json_opt_field(params, "options") is .Some(opts) && acp_json_kind_or_null(opts) == .Object {
         if acp_json_opt_str(opts, "driverProtocol") is .Some(dp) { driver_proto = .Some(dp) }
-        if acp_json_opt_str(opts, "acpCommand").is_some() { has_acp_cmd = true }
+        if acp_json_opt_str(opts, "acpCommand") is .Some(ac) && !ac.is_empty() {
+            has_acp_cmd = true
+            caller_acp_cmd = .Some(ac)
+        }
         if acp_json_opt_str(opts, "cwd") is .Some(c) { cwd = c }
         if acp_json_bool_or(opts, "restricted", false) || acp_json_bool_or(opts, "leader", false) {
             restricted = true
@@ -1357,7 +1373,10 @@ pub fn remote_rt_prepare_session_start(
     }
     if acp_json_opt_field(params, "blood") is .Some(bopts) && acp_json_kind_or_null(bopts) == .Object {
         if acp_json_opt_str(bopts, "driverProtocol") is .Some(dp) { driver_proto = .Some(dp) }
-        if acp_json_opt_str(bopts, "acpCommand").is_some() { has_acp_cmd = true }
+        if acp_json_opt_str(bopts, "acpCommand") is .Some(ac) && !ac.is_empty() {
+            has_acp_cmd = true
+            caller_acp_cmd = .Some(ac)
+        }
         if acp_json_bool_or(bopts, "restricted", false) { restricted = true }
         if acp_json_bool_or(bopts, "hasProfileEnv", false) { has_profile_env_flag = true }
         if acp_json_opt_str(bopts, "leaderEnforcement") is .Some(le) && !le.is_empty() {
@@ -1385,16 +1404,27 @@ pub fn remote_rt_prepare_session_start(
         .Ok(cfgs) => cfgs.lookup(runtime_id),
         .Err(msg) => return .Err((BROKER_ERR_RUNTIME_ERROR, msg)),
     }
+    let env_for_cfg = remote_rt_daemon_env_map(remote, state.config.home)
+    let home_for_cfg = remote_rt_daemon_home(remote, state.config.home)
+    let item_opt = remote_rt_lookup_runtime(runtime_id)
+    let has_remote_custom_cmd = match cfg_opt {
+        .Some(c) => match c.custom_acp_command { .Some(cc) if !cc.trim().is_empty() => true, _ => false },
+        .None => false,
+    }
     if cfg_opt is .Some(rcfg) {
-        let env_for_cfg = remote_rt_daemon_env_map(remote, state.config.home)
-        let home_for_cfg = remote_rt_daemon_home(remote, state.config.home)
-        let item_opt = remote_rt_lookup_runtime(runtime_id)
-        if mcli_is_managed_vendor_runtime(runtime_id) && rcfg.explicit_cli_path.is_none() && !rcfg.reuse_local_cli {
+        if mcli_is_managed_vendor_runtime(runtime_id)
+            && rcfg.explicit_cli_path.is_none()
+            && !has_remote_custom_cmd
+            && !rcfg.reuse_local_cli
+        {
             return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
         }
-        if runtime_id.starts_with("acp.") {
-            let (cmd_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, .None, .Some(rcfg.clone()), env_for_cfg, home_for_cfg)
-            let .Some(resolved_cmd) = cmd_opt else {
+        if runtime_id.starts_with("acp.") || has_remote_custom_cmd {
+            let custom_cmd = rcfg.custom_acp_command ?? ""
+            let aug_env = env_for_cfg.clone()
+            let cur_p = aug_env.lookup("PATH") ?? ""
+            aug_env.insert("PATH", remote_rt_augment_path(cur_p, home_for_cfg))
+            let .Some(resolved_cmd) = remote_rt_resolve_exec_in_env(custom_cmd, remote_rt_map_to_pairs(aug_env)) else {
                 return .Err((BROKER_ERR_BAD_REQUEST, "Configured custom ACP command for '$runtime_id' was not found"))
             }
             inject_acp_cmd = .Some(resolved_cmd)
@@ -1429,6 +1459,81 @@ pub fn remote_rt_prepare_session_start(
             )))
         }
         return .Ok(.None)
+    }
+
+    // Managed BundledLodyAdapter resolution (`codex`, `claude`) on the execution machine:
+    // resolves vendor CLI (`CODEX_PATH` / `CLAUDE_CODE_EXECUTABLE`) and verified bundled adapter
+    // (`<remoteRoot>/adapters/<runtime>/<version>/` + bundled Node) when caller did not pass an
+    // explicit non-default override (e.g. `--acp-cmd` test harness or restricted `leader-acp`).
+    let needs_managed_adapter = !restricted
+        && inject_acp_cmd.is_none()
+        && mcli_is_managed_vendor_runtime(runtime_id)
+        && match caller_acp_cmd {
+            .None => true,
+            .Some(c) => remote_rt_is_bare_managed_adapter_cmd(runtime_id, c),
+        }
+    if needs_managed_adapter {
+        let .Some(entry) = item_opt else {
+            return .Err((BROKER_ERR_UNKNOWN_RUNTIME, "unknown runtime '$runtime_id'"))
+        }
+        let (cli_opt, _, _, cli_err) = remote_rt_resolve_cli_with_config(
+            runtime_id, .Some(entry.clone()), cfg_opt, env_for_cfg, home_for_cfg,
+        )
+        let .Some(cli_path) = cli_opt else {
+            if cli_err == .Some("local_cli_unapproved") {
+                return .Err((BROKER_ERR_BAD_REQUEST, "local_cli_unapproved: $runtime_id"))
+            }
+            return .Err((
+                BROKER_ERR_RUNTIME_ERROR,
+                "missing vendor CLI '${entry.primary_cmd}' for '$runtime_id' on remote machine. Next step: install '${entry.primary_cmd}' or configure its path in Settings.",
+            ))
+        }
+        if runtime_id == "claude" {
+            config_locator_env.insert("CLAUDE_CODE_EXECUTABLE", cli_path)
+        } else if runtime_id == "codex" {
+            config_locator_env.insert("CODEX_PATH", cli_path)
+        }
+
+        let deployment = adapter_locate_deployment_from_env("remote", state.config.root)
+        match adapter_locate_bundle(
+            runtime_id,
+            deployment,
+            entry.pinned_version,
+            entry.pinned_commit,
+            true,
+        ) {
+            .Ok(.BundledReady { entrypoint_path, js_runtime_path, .. }) => {
+                inject_acp_cmd = .Some(js_runtime_path)
+                inject_acp_args = .Some([entrypoint_path])
+                has_acp_cmd = true
+            },
+            .Err(.MissingBundle { .. }) => {
+                let adapter_bin = remote_rt_managed_adapter_bin_name(runtime_id)
+                let aug_env = env_for_cfg.clone()
+                let cur_p = aug_env.lookup("PATH") ?? ""
+                aug_env.insert("PATH", remote_rt_augment_path(cur_p, home_for_cfg))
+                if remote_rt_resolve_exec_in_env(adapter_bin, remote_rt_map_to_pairs(aug_env)) is .Some(found_bin) {
+                    inject_acp_cmd = .Some(found_bin)
+                    inject_acp_args = .Some([])
+                    has_acp_cmd = true
+                } else {
+                    return .Err((
+                        BROKER_ERR_RUNTIME_ERROR,
+                        "missing adapter bundle for '$runtime_id': no verified bundle under '${state.config.root}/adapters/$runtime_id' and '$adapter_bin' not found on remote PATH. Next step: deploy a verified Lody adapter bundle or configure a custom ACP command for '$runtime_id' on this remote machine.",
+                    ))
+                }
+            },
+            .Err(.MissingJsRuntime { detail }) => {
+                let plat_arch = "${server_platform()}-${broker_arch_str()}"
+                return .Err((
+                    BROKER_ERR_RUNTIME_ERROR,
+                    "compatible bundled JS runtime missing for '$runtime_id': $detail (expected Node.js >= 20 under '${state.config.root}/node/$plat_arch/bin/node' or '${state.config.root}/runtimes/'). Next step: stage a compatible Node.js runtime under '${state.config.root}' or configure a custom ACP command for '$runtime_id'.",
+                ))
+            },
+            .Err(err) => {
+                return .Err((BROKER_ERR_RUNTIME_ERROR, err.message()))
+            },
+        }
     }
 
     // 1. Leader sandbox verification for ACP launches.
