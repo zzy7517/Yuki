@@ -2,6 +2,8 @@ Package {
     name: "yuki_server"
     entry: "yuki_server.main"
     toolchain: "0.0.28"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     ffi: Ffi {
         symbols: ["yuki_sqlite_*", "yuki_pty_*", "yuki_tls_*"]
         common: Link {

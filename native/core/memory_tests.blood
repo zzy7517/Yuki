@@ -1,0 +1,233 @@
+namespace yuki
+
+priv fn ascii_u16(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..b.len() { out.push(b[i].to_u16()) }
+    out
+}
+
+test "estimate tokens matches CJK, ASCII, surrogate pairs, and lone surrogates" {
+    let empty: Vec<u16> = []
+    assert mem_estimate_tokens(empty) == 0
+    let emoji4: Vec<u16> = [0xD83D, 0xDE80, 0xD83D, 0xDE80, 0xD83D, 0xDE80, 0xD83D, 0xDE80]
+    assert mem_estimate_tokens(emoji4) == 2
+    let zh4: Vec<u16> = [0x4E2D, 0x6587, 0x6D4B, 0x8BD5]
+    assert mem_estimate_tokens(zh4) == 5
+    let mixed: Vec<u16> = [0x4E2D, 0x6587, 0xD83D, 0xDE80, 116, 101, 115, 116]
+    assert mem_estimate_tokens(mixed) == 4
+    let lone: Vec<u16> = [0xD83D, 97, 98, 99]
+    assert mem_estimate_tokens(lone) == 2
+}
+
+test "recall cue detection covers ZH phrases, EN /iu word boundaries, and U+017F/U+212A" {
+    let empty: Vec<u16> = []
+    assert mem_has_recall_cue(empty) == 0
+    let zh: Vec<u16> = [0x4E0A, 0x6B21, 0x804A] // 上次聊
+    assert mem_has_recall_cue(zh) == 1
+    let zh3: Vec<u16> = [0x6392, 0x67E5, 0x8FC7] // 排查过
+    assert mem_has_recall_cue(zh3) == 1
+    assert mem_has_recall_cue(ascii_u16(b"What did we decide?")) == 1
+    assert mem_has_recall_cue(ascii_u16(b"last   time we talked")) == 1
+    assert mem_has_recall_cue(ascii_u16(b"Deploy staging cluster")) == 0
+    assert mem_has_recall_cue(ascii_u16(b"historically")) == 0
+    // U+017F (ſ) folds to 's' and U+212A (K) folds to 'k' in /iu
+    let long_s: Vec<u16> = [104, 105, 0x017F, 116, 111, 114, 121]
+    assert mem_has_recall_cue(long_s) == 1
+    let kelvin: Vec<u16> = [98, 97, 99, 0x212A, 32, 119, 104, 101, 110]
+    assert mem_has_recall_cue(kelvin) == 1
+}
+
+test "mandatory identifier recognition and boundary-safe finder" {
+    let packed_ids = ascii_u16(b"#450task-450p1.cnapps/host/src/precheck.ts12:30p1.123")
+    let packed_offs: Vec<u32> = [0, 4, 12, 17, 42, 47, 53]
+    let packed_out: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    assert mem_filter_mandatory_ids(packed_ids, packed_offs, mut packed_out.slice_mut(0, 6)) == 4
+    assert packed_out[0] == 1 && packed_out[1] == 1 && packed_out[2] == 1 && packed_out[3] == 1
+    assert packed_out[4] == 0 && packed_out[5] == 0
+
+    let content = ascii_u16(b"operation bot fixed P1.CN yesterday")
+    let bad = ascii_u16(b"operation bot old-p1.cn and p1.cn2 and p1.cn.org")
+    let ids = ascii_u16(b"p1.cn")
+    let offs: Vec<u32> = [0, 5]
+    let out: Vec<u32> = [0, 0]
+    assert mem_find_identifier(content, ids, offs, 0, mut out.slice_mut(0, 2)) == 0
+    assert mem_find_identifier(content, ids, offs, 1, mut out.slice_mut(0, 2)) == 1
+    assert out[0] == 0 && out[1] == 20
+    assert mem_find_identifier(bad, ids, offs, 1, mut out.slice_mut(0, 2)) == 0
+    // Malformed offsets or unknown fold flag fail closed
+    let bad_offs: Vec<u32> = [5, 2]
+    assert mem_find_identifier(content, ids, bad_offs, 0, mut out.slice_mut(0, 2)) == 4294967295
+    assert mem_find_identifier(content, ids, offs, 2, mut out.slice_mut(0, 2)) == 4294967295
+}
+
+test "term extraction handles quotes, ASCII entities, CJK splitting/subterms, and fail-closed guards" {
+    let empty_u16: Vec<u16> = []
+    let empty_u32: Vec<u32> = []
+    let out_terms: Vec<u32> = []
+    for _ in 0..112 { out_terms.push(0) }
+    let out_subs: Vec<u32> = []
+    for _ in 0..256 { out_subs.push(0) }
+
+    // Quoted + ASCII entities + stopwords
+    let q = ascii_u16(b"check `  NebulaCore  ` Deploy Tailscale #450 2026")
+    let n = mem_extract_terms(q, empty_u16, empty_u32, 0, mut out_terms.slice_mut(0, 112), mut out_subs.slice_mut(0, 256))
+    assert n == 4
+    // Term 0: NebulaCore (slice 9..19, span 7..17, entity=1, mode=u61=0)
+    assert out_terms[0] == 9 && out_terms[1] == 19 && out_terms[2] == 7 && out_terms[3] == 17 && out_terms[4] == 1
+    // Term 1: Deploy (mid-sentence after quoted text -> entity=1)
+    assert out_terms[7] == 23 && out_terms[8] == 29 && out_terms[11] == 1
+    // Term 2: Tailscale (entity=1)
+    assert out_terms[14] == 30 && out_terms[15] == 39 && out_terms[18] == 1
+    // Term 3: #450 (entity=1, mode=tri=1 -> flags=3)
+    assert out_terms[21] == 40 && out_terms[22] == 44 && out_terms[25] == 3
+
+    // CJK 5-char chunk -> 1 main term + 4 sub-terms
+    let cjk5: Vec<u16> = [0x7384, 0x6B66, 0x9650, 0x5236, 0x5668] // 玄武限制器
+    let nc = mem_extract_terms(cjk5, empty_u16, empty_u32, 0, mut out_terms.slice_mut(0, 112), mut out_subs.slice_mut(0, 256))
+    assert nc == 1
+    assert out_terms[0] == 0 && out_terms[1] == 5 && out_terms[4] == 2 && out_terms[5] == 0 && out_terms[6] == 4
+    assert out_subs[0] == 0 && out_subs[1] == 4
+    assert out_subs[2] == 1 && out_subs[3] == 5
+    assert out_subs[4] == 0 && out_subs[5] == 3
+    assert out_subs[6] == 2 && out_subs[7] == 5
+
+    // Fail closed on unknown flags or undersized output buffers
+    assert mem_extract_terms(q, empty_u16, empty_u32, 9, mut out_terms.slice_mut(0, 112), mut out_subs.slice_mut(0, 256)) == 4294967295
+    assert mem_extract_terms(q, empty_u16, empty_u32, 0, mut out_terms.slice_mut(0, 10), mut out_subs.slice_mut(0, 256)) == 4294967295
+}
+
+test "build snippet collapses whitespace, centers on focus, and reports truncation" {
+    let raw = ascii_u16(b"Short   line\nwith   spaces")
+    let low = ascii_u16(b"short   line\nwith   spaces")
+    let terms = ascii_u16(b"short")
+    let spans: Vec<u32> = [0, 5]
+    let out_t: Vec<u16> = []
+    for _ in 0..64 { out_t.push(0) }
+    let meta: Vec<u32> = [0, 0]
+    assert mem_build_snippet(raw, low, terms, 0, 0, spans, 0, 26.0, 180, mut out_t.slice_mut(0, 64), mut meta.slice_mut(0, 2)) == 1
+    assert meta[0] == 22 && meta[1] == 0
+
+    // Archived blob with short preview still appends ellipsis and sets truncated=1
+    let preview = ascii_u16(b"Head preview text")
+    let preview_l = ascii_u16(b"head preview text")
+    assert mem_build_snippet(preview, preview_l, terms, 0, 0, spans, 1, 24000.0, 180, mut out_t.slice_mut(0, 64), mut meta.slice_mut(0, 2)) == 1
+    assert meta[0] == 18 && meta[1] == 1 && out_t[17] == 0x2026
+
+    // Malformed flags fail closed
+    assert mem_build_snippet(preview, preview_l, terms, 0, 0, spans, 2, 100.0, 180, mut out_t.slice_mut(0, 64), mut meta.slice_mut(0, 2)) == 4294967295
+}
+
+test "format clues selects and shrinks within strict token budget in one batch" {
+    // Build a single buffer: header + prefix + tail + snippet(60 chars) + lower(60 chars) + term("shard")
+    let buf: Vec<u16> = []
+    let h = b"Header:"
+    for i in 0..h.len() { buf.push(h[i].to_u16()) }
+    let pre_off = buf.len().to_u32()
+    let pre = b"- s1: "
+    for i in 0..pre.len() { buf.push(pre[i].to_u16()) }
+    let tail_off = buf.len().to_u32()
+    let tail = b"(orig 200)"
+    for i in 0..tail.len() { buf.push(tail[i].to_u16()) }
+    let snip_off = buf.len().to_u32()
+    let snip = b"aaaa bbbb cccc dddd eeee ffff gggg hhhh shard iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq"
+    for i in 0..snip.len() { buf.push(snip[i].to_u16()) }
+    let ls_off = buf.len().to_u32()
+    for i in 0..snip.len() { buf.push(snip[i].to_u16()) }
+    let term_off = buf.len().to_u32()
+    let term = b"shard"
+    for i in 0..term.len() { buf.push(term[i].to_u16()) }
+
+    let meta: Vec<u32> = [
+        pre_off, pre.len().to_u32(),
+        tail_off, tail.len().to_u32(),
+        snip_off, snip.len().to_u32(),
+        ls_off, snip.len().to_u32(),
+        0, 0,
+        0, 1,
+        0, 0,
+    ]
+    let term_spans: Vec<u32> = [term_off, term.len().to_u32()]
+    let out_clues: Vec<u32> = [0, 0, 0]
+    let out_text: Vec<u16> = []
+    for _ in 0..128 { out_text.push(0) }
+    let summary: Vec<u32> = [0, 0]
+
+    // Generous budget keeps snippet unchanged
+    assert mem_format_clues(buf, h.len().to_u32(), meta, term_spans, 100, mut out_clues.slice_mut(0, 3), mut out_text.slice_mut(0, 128), mut summary.slice_mut(0, 2)) == 1
+    assert summary[0] == 1 && out_clues[0] == 0 && summary[1] <= 100
+
+    // Tight budget (25 tokens: unshrunk=30 > 25, overhead=7, rem=18 >= 16) forces shrink loop while staying <= 25
+    assert mem_format_clues(buf, h.len().to_u32(), meta, term_spans, 25, mut out_clues.slice_mut(0, 3), mut out_text.slice_mut(0, 128), mut summary.slice_mut(0, 2)) == 1
+    assert summary[0] == 1 && out_clues[0] == 1 && summary[1] <= 25 && out_clues[2] >= 24
+
+    // Impossible budget returns 0 clues
+    assert mem_format_clues(buf, h.len().to_u32(), meta, term_spans, 2, mut out_clues.slice_mut(0, 3), mut out_text.slice_mut(0, 128), mut summary.slice_mut(0, 2)) == 1
+    assert summary[0] == 0 && summary[1] == 0
+}
+
+test "independent hits dedup overlapping subterms and fail closed on malformed input" {
+    let overlap: Vec<u32> = [1,0,4,3, 2,1,5,3, 3,0,3,3, 4,2,5,3]
+    assert mem_count_independent(overlap) == 1
+    let adjacent: Vec<u32> = [1,0,3,3, 2,3,6,3]
+    assert mem_count_independent(adjacent) == 2
+    let optimal: Vec<u32> = [1,0,10,1, 2,1,4,3, 3,5,9,3]
+    assert mem_count_independent(optimal) == 2
+    let dup: Vec<u32> = [7,0,6,4, 7,10,16,2]
+    assert mem_count_independent(dup) == 1
+    let bad_len: Vec<u32> = [1,0,4]
+    assert mem_count_independent(bad_len) == 4294967295
+    let inverted: Vec<u32> = [1,10,2,1]
+    assert mem_count_independent(inverted) == 4294967295
+}
+
+test "batch rank candidates enforces gates, f64 scores, total order on NaN, and sentinels" {
+    let terms: Vec<u32> = [0,0,9,1, 1,10,18,1]
+    let hits: Vec<u32> = [0,1, 0,1, 0,1, 0,2, 1,3, 1,3]
+    let cands: Vec<u32> = [
+        0,1,2, // e1: score 44, ts 1000, id 1
+        1,1,2, // e2: score 44, ts 6000, id 2
+        2,1,2, // e3: score 44, ts 6000, id 9
+        3,2,1, // e4: score 61, ts 0, id 4
+        5,1,0, // e5: df=3 single entity, no recall cue -> rejected
+    ]
+    let ts_id: Vec<f64> = [1000.0,1.0, 6000.0,2.0, 6000.0,9.0, 0.0,4.0, 9000.0,5.0]
+    let out: Vec<u32> = [0,0, 0,0, 0,0]
+    let scores: Vec<f64> = [0.0, 0.0, 0.0]
+    let n = mem_rank_candidates(terms, hits, cands, ts_id, 0, 5, 2, 3, mut out.slice_mut(0, 6), mut scores.slice_mut(0, 3))
+    assert n == 3
+    assert out[0] == 3 && scores[0] == 61.0 && out[1] == 2
+    assert out[2] == 2 && scores[1] == 44.0 && out[3] == 1
+    assert out[4] == 1 && scores[2] == 44.0 && out[5] == 1
+
+    // Recall cue relaxes single df=3 non-ultra-rare hit
+    let recall_out: Vec<u32> = [0,0]
+    let recall_scores: Vec<f64> = [0.0]
+    assert mem_rank_candidates(terms, hits, cands.slice(12, 15), ts_id.slice(8, 10), 1, 5, 2, 1, mut recall_out.slice_mut(0, 2), mut recall_scores.slice_mut(0, 1)) == 1
+    assert recall_out[0] == 0 && recall_scores[0] == 22.0 && recall_out[1] == 1
+
+    // Strict total order: finite ts/id always precede NaN/Infinity without cycles
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let nan_terms: Vec<u32> = [0,0,5,1]
+    let nan_hits: Vec<u32> = [0,1, 0,1, 0,1, 0,1]
+    let nan_cands: Vec<u32> = [0,1,2, 1,1,2, 2,1,2, 3,1,2]
+    let nan_ts_id: Vec<f64> = [1000.0,10.0, nan,5.0, 2000.0,1.0, inf,99.0]
+    let nan_out: Vec<u32> = [0,0, 0,0, 0,0, 0,0]
+    let nan_scores: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let nn = mem_rank_candidates(nan_terms, nan_hits, nan_cands, nan_ts_id, 0, 5, 2, 4, mut nan_out.slice_mut(0, 8), mut nan_scores.slice_mut(0, 4))
+    assert nn == 4
+    assert nan_out[0] == 2 && nan_out[2] == 0 && nan_out[4] == 3 && nan_out[6] == 1
+
+    // Large max_df preserves exact f64 score without i32 wraparound
+    let big_out: Vec<u32> = [0,0]
+    let big_scores: Vec<f64> = [0.0]
+    assert mem_rank_candidates(nan_terms, nan_hits.slice(0, 2), nan_cands.slice(0, 3), nan_ts_id.slice(0, 2), 0, 600000000, 2, 1, mut big_out.slice_mut(0, 2), mut big_scores.slice_mut(0, 1)) == 1
+    assert big_scores[0] == 2400000024.0
+
+    // Malformed slice lengths, out-of-range term_id/hit slice, unknown kind_tag, inverted span -> 0xFFFF_FFFF
+    assert mem_rank_candidates(nan_terms.slice(0, 3), nan_hits, nan_cands, nan_ts_id, 0, 5, 2, 4, mut nan_out.slice_mut(0, 8), mut nan_scores.slice_mut(0, 4)) == 4294967295
+    let bad_kind: Vec<u32> = [0,1,9]
+    assert mem_rank_candidates(nan_terms, nan_hits.slice(0, 2), bad_kind, nan_ts_id.slice(0, 2), 0, 5, 2, 1, mut big_out.slice_mut(0, 2), mut big_scores.slice_mut(0, 1)) == 4294967295
+    let bad_hit: Vec<u32> = [5,1]
+    assert mem_rank_candidates(nan_terms, bad_hit, nan_cands.slice(0, 3), nan_ts_id.slice(0, 2), 0, 5, 2, 1, mut big_out.slice_mut(0, 2), mut big_scores.slice_mut(0, 1)) == 4294967295
+}

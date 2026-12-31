@@ -109,9 +109,12 @@ export function createMemoryPrecheck({
   let scratch = null;
 
   function ensureScratch() {
-    if (scratch === null) {
+    const memory = shared.memory;
+    if (scratch === null || scratch.memory !== memory) {
       const ptr = allocate(shared, SCRATCH_BYTES);
+      const liveMemory = shared.memory;
       scratch = {
+        memory: liveMemory,
         ptr,
         buf: liveView(() =>
           Buffer.from(shared.memory.buffer, ptr, SCRATCH_BYTES),

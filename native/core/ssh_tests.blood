@@ -1,0 +1,171 @@
+namespace yuki
+
+priv fn to_u16s(bytes: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for b in bytes { out.push(b.to_u16()) }
+    out
+}
+
+test "open_ssh and quoted_include diverge on backslashes inside double quotes" {
+    let w1 = to_u16s(b"\"C:\\Users\\a\"")
+    let n1 = w1.len()
+    let lens1: Vec<u32> = [0, 0]
+    assert ssh_split_args(mut w1.slice_mut(0, n1), 1, mut lens1.slice_mut(0, 2)) == 1
+    assert lens1[0] == 10
+    assert ascii_at(w1.slice(0, n1), 0, b"C:\\Users\\a")
+
+    let w0 = to_u16s(b"\"C:\\Users\\a\"")
+    let n0 = w0.len()
+    let lens0: Vec<u32> = [0, 0]
+    assert ssh_split_args(mut w0.slice_mut(0, n0), 0, mut lens0.slice_mut(0, 2)) == 1
+    assert lens0[0] == 8
+    assert ascii_at(w0.slice(0, n0), 0, b"C:Usersa")
+
+    let d0 = to_u16s(b"\"foo\\\\\" bar")
+    let dn0 = d0.len()
+    let dl0: Vec<u32> = [0, 0, 0]
+    assert ssh_split_args(mut d0.slice_mut(0, dn0), 0, mut dl0.slice_mut(0, 3)) == 2
+    assert dl0[0] == 4 && dl0[1] == 3
+    assert ascii_at(d0.slice(0, dn0), 0, b"foo\\bar")
+
+    let d1 = to_u16s(b"\"foo\\\\\" bar")
+    let dn1 = d1.len()
+    let dl1: Vec<u32> = [0, 0, 0]
+    assert ssh_split_args(mut d1.slice_mut(0, dn1), 1, mut dl1.slice_mut(0, 3)) == 1
+    assert dl1[0] == 9
+    assert ascii_at(d1.slice(0, dn1), 0, b"foo\\\" bar")
+}
+
+test "inline comments, empty quotes, unicode whitespace, trailing backslash, and overflow" {
+    let s = to_u16s(b"\"\" lab \"has # hash\" # tail")
+    let n = s.len()
+    let lens: Vec<u32> = [0, 0, 0, 0]
+    assert ssh_split_args(mut s.slice_mut(0, n), 0, mut lens.slice_mut(0, 4)) == 2
+    assert lens[0] == 3 && lens[1] == 10
+    assert ascii_at(s.slice(0, n), 0, b"labhas # hash")
+
+    let t0 = to_u16s(b"\"abc\\")
+    let tn0 = t0.len()
+    let tl0: Vec<u32> = [0]
+    assert ssh_split_args(mut t0.slice_mut(0, tn0), 0, mut tl0.slice_mut(0, 1)) == 1
+    assert tl0[0] == 3
+
+    let t1 = to_u16s(b"\"abc\\")
+    let tn1 = t1.len()
+    let tl1: Vec<u32> = [0]
+    assert ssh_split_args(mut t1.slice_mut(0, tn1), 1, mut tl1.slice_mut(0, 1)) == 1
+    assert tl1[0] == 4
+
+    let u: Vec<u16> = [97, 160, 98, 12288, 99]
+    let ul: Vec<u32> = [0, 0, 0]
+    assert ssh_split_args(mut u.slice_mut(0, 5), 0, mut ul.slice_mut(0, 3)) == 3
+    assert ul[0] == 1 && ul[1] == 1 && ul[2] == 1
+
+    let ov = to_u16s(b"a b c")
+    let ovn = ov.len()
+    let ovl: Vec<u32> = [0, 0]
+    assert ssh_split_args(mut ov.slice_mut(0, ovn), 2, mut ovl.slice_mut(0, 2)) == SSH_ERR
+    assert ssh_split_args(mut ov.slice_mut(0, ovn), 0, mut ovl.slice_mut(0, 2)) == SSH_ERR
+}
+
+test "directive, Include, config blocks, and ssh -G parsing" {
+    let dir_line = to_u16s(b"HostName = 10.0.0.1  ")
+    let dir_out: Vec<u32> = [0, 0, 0, 0]
+    assert ssh_parse_directive(dir_line.slice(0, dir_line.len()), mut dir_out.slice_mut(0, 4)) == 1
+    assert dir_out[0] == 0 && dir_out[1] == 8 && dir_out[2] == 11 && dir_out[3] == 19
+    let tiny: Vec<u32> = [0, 0]
+    assert ssh_parse_directive(dir_line.slice(0, dir_line.len()), mut tiny.slice_mut(0, 2)) == SSH_ERR
+    // Embedded line terminators (\n, \r, \u2028, \u2029) fail to match, matching JS regex `.`.
+    let nl_line = to_u16s(b"HostName foo\nbar")
+    assert ssh_parse_directive(nl_line.slice(0, nl_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+    let cr_line = to_u16s(b"HostName foo\rbar")
+    assert ssh_parse_directive(cr_line.slice(0, cr_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+    let ls_line: Vec<u16> = [72, 111, 115, 116, 32, 97, 8232, 98]
+    assert ssh_parse_directive(ls_line.slice(0, ls_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+    let ps_line: Vec<u16> = [72, 111, 115, 116, 32, 97, 8233, 98]
+    assert ssh_parse_directive(ps_line.slice(0, ps_line.len()), mut dir_out.slice_mut(0, 4)) == 0
+
+    let inc = to_u16s(b"  Include conf.d/* \"C:\\Users\\a\\*\" # local")
+    let inc_n = inc.len()
+    let inc_spans: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    assert ssh_parse_include(mut inc.slice_mut(0, inc_n), mut inc_spans.slice_mut(0, 6)) == 2
+    assert ascii_at(inc.slice(0, inc_n), inc_spans[0].to_u64(), b"conf.d/*")
+    assert ascii_at(inc.slice(0, inc_n), inc_spans[2].to_u64(), b"C:\\Users\\a\\*")
+
+    let cfg = to_u16s(b"Host lab *.wild !neg nas\n  HostName \"10.1.2.3\" # c\n  HostName 9.9.9.9\n  Port=2222\n  IdentityFile ~/.ssh/a\n  IdentityFile ~/.ssh/b\n  ProxyCommand ssh -W \"%h:%p\" # keep\nMatch host *\n  User ignored\nHost zero\n  Port 0\n")
+    let cfg_n = cfg.len()
+    let out_u32: Vec<u32> = []
+    for _ in 0..128 { out_u32.push(0) }
+    let out_ports: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    assert ssh_parse_config(mut cfg.slice_mut(0, cfg_n), mut out_u32.slice_mut(0, 128), mut out_ports.slice_mut(0, 4)) == 2
+    // Block 0: lab, nas; flags = hostname|port|identity|proxycmd = 1+2+8+16 = 27
+    assert out_u32[0] == 27 && out_u32[1] == 2 && out_ports[0] == 2222.0
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[2].to_u64(), b"10.1.2.3")
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[6].to_u64(), b"~/.ssh/b")
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[12].to_u64(), b"lab")
+    assert ascii_at(cfg.slice(0, cfg_n), out_u32[14].to_u64(), b"nas")
+    // Block 1: zero; port 0 -> 22
+    assert out_u32[16] == CFG_PORT && out_u32[17] == 1 && out_ports[1] == 22.0
+
+    let g = to_u16s(b"identityfile ~/.ssh/a\nidentityfile none\nhostname 10.0.0.1\nport 2222\nproxycommand none\nuserknownhostsfile ~/.ssh/kh1  /etc/kh2\nstricthostkeychecking true\nhostname \x00poison\n")
+    let g_hdr: Vec<u32> = []
+    for _ in 0..16 { g_hdr.push(0) }
+    let g_port: Vec<f64> = [0.0]
+    let g_lists: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert ssh_parse_g(g.slice(0, g.len()), mut g_hdr.slice_mut(0, 16), mut g_port.slice_mut(0, 1), mut g_lists.slice_mut(0, 8)) == 0
+    assert g_hdr[1] == 2 && g_port[0] == 2222.0 && g_hdr[14] == 1 && g_hdr[15] == 2
+    assert (g_hdr[0] & G_PROXY_CMD) == 0 && (g_hdr[0] & G_KNOWN_HOSTS) != 0
+}
+
+test "connection recovery, readiness clock, and status flags fail closed" {
+    // Auth and host-key NEVER retry; unknown kind fails closed to stop(error).
+    assert ssh_is_retryable_kind(KIND_HOST_KEY) == 0
+    assert ssh_is_retryable_kind(KIND_AUTH) == 0
+    assert ssh_is_retryable_kind(2) == 1
+    assert ssh_is_retryable_kind(7) == 0
+    assert ssh_attempt_failure(0, 1, KIND_AUTH, 9) == 0
+    assert ssh_attempt_failure(0, 1, KIND_HOST_KEY, 9) == 1
+    assert ssh_attempt_failure(0, 1, 99, 9) == 1
+    assert ssh_attempt_failure(7, 1, 2, 9) == 3
+    assert ssh_attempt_failure(8, 1, 2, 9) == 2
+    // u32 saturation prevents wraparound back below ladder_len.
+    assert ssh_attempt_failure(SSH_ERR, 1, 2, 9) == 2
+    assert ssh_attempt_failure(0, 1, 2, 0) == 2
+
+    assert ssh_ladder_index(-5, 9) == 0
+    assert ssh_ladder_index(99, 9) == 8
+    assert ssh_ladder_index(0, 0) == SSH_ERR
+
+    // Drop generation fencing including NaN / Infinity fail-closed.
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert ssh_connection_drop(1.0, 2.0, 1) == 0
+    assert ssh_connection_drop(nan, nan, 1) == 0
+    assert ssh_connection_drop(inf, inf, 1) == 0
+    assert ssh_connection_drop(2.0, 2.0, 0) == 1
+    assert ssh_connection_drop(2.0, 2.0, 1) == 2
+
+    // Readiness poll priority + side-effect-free clock + sleep clamping + undersized output fail-closed.
+    let out_sleep: Vec<f64> = [0.0]
+    let empty_sleep: Vec<f64> = []
+    assert ssh_ready_poll(1.0, 1.0, 0, 0, 0, 1000.0, 0.0, 1, 100.0, 250.0, mut empty_sleep.slice_mut(0, 0)) == SSH_ERR
+    assert ssh_ready_poll(1.0, 2.0, 1, 1, 1, 1000.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 0
+    assert ssh_ready_poll(2.0, 2.0, 1, 1, 1, 0.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 1
+    assert ssh_ready_poll(2.0, 2.0, 0, 1, 1, 0.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 2
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 1, 0.0, 0.0, 1, 500.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 3
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, 1000.0, 10000.0, 1, 11000.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 4
+    // Non-finite clock fails closed to timeout (never hangs silently).
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, nan, 0.0, 1, 100.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 4
+    // Paused clock preserves remaining budget across arbitrarily late now_ms.
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, 400.0, 10000.0, 0, 999999.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 5
+    assert out_sleep[0] == 250.0
+    // Remaining < poll_ms clamps down to remaining (and >= 1.0).
+    assert ssh_ready_poll(2.0, 2.0, 0, 0, 0, 400.0, 10000.0, 1, 10350.0, 250.0, mut out_sleep.slice_mut(0, 1)) == 5
+    assert out_sleep[0] == 50.0
+
+    // Status flags fail closed on unknown status (>= 8).
+    assert ssh_status_flags(STATUS_AUTH_FAILED) == 1
+    assert ssh_status_flags(STATUS_DEPLOYING) == 6
+    assert ssh_status_flags(STATUS_CONNECTED) == 4
+    assert ssh_status_flags(99) == 0
+}

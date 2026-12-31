@@ -1148,7 +1148,7 @@ priv fn relay_send_e2ee_text(
     payload_type: u8,
     text: str,
     max_outbox: u64,
-) -> bool needs { std.sys.Random } {
+) -> bool needs { TlsFfi, std.sys.Random } {
     let tb = host_str_bytes(text)
     let sealed = match try leg.e2ee.encrypt(payload_type, tb.view_of()) {
         .Ok(b) => b,

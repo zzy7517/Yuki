@@ -6,13 +6,9 @@ const LAYOUT_ERRORS = [
   "file_as_folder",
 ];
 
-export function createArtifactLayout({
-  shared,
-  withBuffer,
-  scratch,
-  liveView,
-}) {
+export function createArtifactLayout({ shared, withBuffer, scratch }) {
   let utf8Tail = null;
+  let pathScratch = null;
   let pathBuf = null;
 
   function ensureUtf8Tail() {
@@ -21,14 +17,17 @@ export function createArtifactLayout({
   }
 
   function ensurePathBuf() {
-    if (pathBuf === null) {
-      const pathScratch = scratch(Uint8Array, 1024);
-      pathBuf = liveView(() => {
-        const view = pathScratch();
-        return Buffer.from(view.buffer, view.byteOffset, 1024);
-      });
+    pathScratch ??= scratch(Uint8Array, 1024);
+    const view = pathScratch();
+    if (
+      pathBuf === null ||
+      pathBuf.buffer !== view.buffer ||
+      pathBuf.byteOffset !== view.byteOffset ||
+      !pathBuf.byteLength
+    ) {
+      pathBuf = Buffer.from(view.buffer, view.byteOffset, 1024);
     }
-    return pathBuf();
+    return pathBuf;
   }
 
   function trimIncompleteUtf8Length(bytes) {

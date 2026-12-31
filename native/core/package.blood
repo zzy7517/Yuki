@@ -2,6 +2,7 @@ Package {
     name: "yuki"
     entry: "yuki.main"
     toolchain: "0.0.28"
+    caps: []
     ffi: Ffi {
         symbols: ["yuki_*"]
     }

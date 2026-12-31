@@ -227,12 +227,12 @@ pub struct BrokerState {
     pub next_instance_id: u64
     pub sessions: Map<str, BrokerSession>
     pub starting_host_ids: Set<str>
-    pub clients: Map<i32, BrokerClient>
+    pub clients: std.SecureMap<i32, BrokerClient>
     pub mcp_bridges: BrokerMcpBridges
     pub session_efforts: Map<str, str>
     pub session_native_files: Map<str, str>
     pub scheduled: Vec<BrokerScheduledChunk>
-    pub dispatches: Map<str, BrokerDispatchRecord>
+    pub dispatches: std.SecureMap<str, BrokerDispatchRecord>
     pub sealed_run_tokens: Set<str>
     pub driver_registry: DriverRegistry
     pub resources: BrokerResourceBaseline
@@ -243,6 +243,21 @@ pub struct BrokerState {
     pub stop_reason: str
 }
 
+priv fn broker_runtime_sip_key(pid: u32, now_ms: i64, now_ns: u64, salt: u64) -> std.crypto.SipKey {
+    let perf_ns = std.perf.now_ns()
+    let seed = std.bytes.Bytes.with_capacity(32)
+    seed.push_u64_le(perf_ns ^ salt)
+    seed.push_u64_le(now_ns ^ (pid.to_u64() << 32))
+    seed.push_u64_le(now_ms.to_u64())
+    seed.push_u64_le(salt)
+    let digest = std.crypto.sha256(seed.view_of())
+    let key_bytes: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        key_bytes[i] = digest[i]
+    }
+    std.crypto.SipKey.from_bytes(key_bytes)
+}
+
 pub fn BrokerState.new(
     move config: BrokerConfig,
     move paths: BrokerPaths,
@@ -251,6 +266,8 @@ pub fn BrokerState.new(
     now_ns: u64,
 ) -> BrokerState {
     let hold_ms = config.mcp_hold_ms
+    let clients_key = broker_runtime_sip_key(pid, now_ms, now_ns, 0x636C_6965_6E74_7331u64)
+    let dispatches_key = broker_runtime_sip_key(pid, now_ms, now_ns, 0x6469_7370_6174_6368u64)
     BrokerState {
         config,
         paths,
@@ -264,12 +281,12 @@ pub fn BrokerState.new(
         next_instance_id: 1,
         sessions: Map.new(),
         starting_host_ids: Set.new(),
-        clients: Map.new(),
+        clients: std.SecureMap.with_key(clients_key),
         mcp_bridges: BrokerMcpBridges.new(hold_ms),
         session_efforts: Map.new(),
         session_native_files: Map.new(),
         scheduled: [],
-        dispatches: Map.new(),
+        dispatches: std.SecureMap.with_key(dispatches_key),
         sealed_run_tokens: Set.new(),
         driver_registry: DriverRegistry.new(),
         resources: BrokerResourceBaseline.new(),

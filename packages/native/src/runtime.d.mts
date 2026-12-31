@@ -14,6 +14,24 @@ export function createBufferPool<T extends BloodWasmBufferApi>(
   ) => R;
 };
 
+export function createSharedRuntime<
+  T extends BloodWasmBufferApi & {
+    readonly memory: { readonly buffer: ArrayBuffer };
+  },
+>(
+  createInstance: () => T,
+): {
+  readonly shared: T;
+  readonly scratch: <V extends ArrayBufferView>(
+    Type: {
+      readonly BYTES_PER_ELEMENT: number;
+      new (buffer: ArrayBuffer, byteOffset: number, length: number): V;
+    },
+    length: number,
+  ) => () => V;
+  readonly retire: () => void;
+};
+
 export function searchLines(
   lines: readonly string[],
   query: string,

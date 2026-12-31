@@ -55,7 +55,7 @@ priv fn w3d1_seed_base_db(db: SqliteDb, tmp_path: str, now_ms: i64) needs { Sqli
 }
 
 test "W3D1-1: canonical 325-op registry mounts layerfs, rustAcceleration, sshHosts.{sessions,stopSession}, projects rustAcceleration, and excludes unlisted upgrade target" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
         let tmp = std.r#test.TempDir.with_prefix("ys-w3d1-reg")?

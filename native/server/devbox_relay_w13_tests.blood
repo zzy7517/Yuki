@@ -6,7 +6,7 @@ namespace yuki_server
 // ============================================================================
 
 test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SSH host online, isolates DB, preserves Mac-owned runs, and enforces PM 126" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return
@@ -172,7 +172,7 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
 }
 
 test "W13-08 R2: Live RelayLiveSnapshot pairing code, TTL/scopes validation, revocation propagation & clean re-pairing" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return
@@ -325,7 +325,7 @@ test "W13-08 R2: Live RelayLiveSnapshot pairing code, TTL/scopes validation, rev
 }
 
 test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits and local_only isolation" {
-    provide { std.sys.Host, SqliteFfi } {
+    provide { std.sys.Host, SqliteFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return
@@ -485,7 +485,7 @@ test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits an
 }
 
 test "W13-08 Verifier P1 regression: auto-setup preserves pre-staged remote Devbox offers and expands machine.home (never literal ~)" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
         let ver_num = sqlite_version_number()?
         if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
             return

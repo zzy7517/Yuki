@@ -10,7 +10,6 @@ import { factory } from "./wasm.mjs";
 import { createWorkspace } from "./workspace.mjs";
 
 const instantiate = factory(core);
-const shared = instantiate();
 
 function allocate(api, length) {
   const ptr = api.blood_alloc(length, 16) >>> 0;
@@ -19,6 +18,69 @@ function allocate(api, length) {
   }
   return ptr;
 }
+
+// Blood 0.0.27+ permanently retires a freestanding wasm32 instance after any
+// trap; lazily discard and recreate the singleton instance and its scratch
+// buffers on any escaping WebAssembly.RuntimeError so a trap never bricks exports.
+export function createSharedRuntime(createInstance) {
+  let current = createInstance();
+  let epoch = 0;
+
+  function get() {
+    current ??= createInstance();
+    return current;
+  }
+
+  function retire() {
+    current = null;
+    epoch += 1;
+  }
+
+  const sharedApi = {};
+  for (const key of Object.keys(current)) {
+    if (typeof current[key] === "function") {
+      sharedApi[key] = (...args) => {
+        const api = get();
+        try {
+          return api[key](...args);
+        } catch (error) {
+          if (error instanceof WebAssembly.RuntimeError) {
+            retire();
+          }
+          throw error;
+        }
+      };
+    } else {
+      Object.defineProperty(sharedApi, key, {
+        enumerable: true,
+        get() {
+          return get()[key];
+        },
+      });
+    }
+  }
+
+  function scratch(Type, length) {
+    let boundEpoch = -1;
+    let ptr = 0;
+    let view = null;
+    return () => {
+      const api = get();
+      if (boundEpoch !== epoch || view === null) {
+        ptr = allocate(sharedApi, length * Type.BYTES_PER_ELEMENT);
+        boundEpoch = epoch;
+        view = new Type(sharedApi.memory.buffer, ptr, length);
+      } else if (view.buffer !== api.memory.buffer || !view.byteLength) {
+        view = new Type(api.memory.buffer, ptr, length);
+      }
+      return view;
+    };
+  }
+
+  return { shared: sharedApi, scratch, retire };
+}
+
+const { shared, scratch } = createSharedRuntime(instantiate);
 
 // Blood 0.0.27+ permanently retires a freestanding wasm32 instance after any
 // trap; re-entering blood_free would re-trap and mask the original error.
@@ -106,11 +168,6 @@ function liveView(create) {
     }
     return view;
   };
-}
-
-function scratch(Type, length) {
-  const ptr = allocate(shared, length * Type.BYTES_PER_ELEMENT);
-  return liveView(() => new Type(shared.memory.buffer, ptr, length));
 }
 
 const batchSize = 128;

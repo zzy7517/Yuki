@@ -11,6 +11,7 @@ pub fn host_api_target_snapshot(
 ) -> Option<WireTargetSnapshot> needs {
     SqliteFfi,
     PtyFfi,
+    TlsFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -29,6 +30,7 @@ pub fn host_eager_snapshots(
 ) -> Vec<(str, WireTargetSnapshot)> needs {
     SqliteFfi,
     PtyFfi,
+    TlsFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
