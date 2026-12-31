@@ -1613,7 +1613,7 @@ pub fn SessionChargedBaseline.to_json(b: SessionChargedBaseline) -> str {
         let keys = b.children.keys_view()
         for i in 0..keys.len() {
             let k = keys[i]
-            if b.children.lookup(k) is .Some(ct) {
+            if b.children.get_view(k) is .Some(ct) {
                 w.key(k)
                 fold_write_token_totals_json(mut w, ct)
             }

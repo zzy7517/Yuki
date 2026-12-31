@@ -594,7 +594,7 @@ pub fn domain_terminal_kept_env_pairs(
     kept.insert("COLORTERM", "truecolor")
     if shell_path is .Some(sh) && !sh.is_empty() && !host_str_has_nul(sh) {
         kept.insert("SHELL", sh.clone())
-        let has_path = match kept.lookup("PATH") {
+        let has_path = match kept.get_view("PATH") {
             .Some(p) => !p.is_empty(),
             .None => false,
         }
@@ -608,7 +608,7 @@ pub fn domain_terminal_kept_env_pairs(
     let out: Vec<str> = Vec.with_capacity(keys.len())
     for i in 0..keys.len() {
         let k = keys[i]
-        if kept.lookup(k) is .Some(v) {
+        if kept.get_view(k) is .Some(v) {
             out.push("$k=$v")
         }
     }
@@ -827,8 +827,11 @@ priv fn dterm_account_shell(
     env: Map<str, str>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if std.os.target() is .MacOs {
-        let user = env.lookup("USER") ?? env.lookup("LOGNAME") ?? ""
-        if !user.is_empty() && !host_str_contains_byte(user, '/') && !host_str_has_nul(user) {
+        let user_opt: Option<view str> = match env.get_view("USER") {
+            .Some(u) => .Some(u),
+            .None => env.get_view("LOGNAME"),
+        }
+        if user_opt is .Some(user) && !user.is_empty() && !host_str_contains_byte(user, '/') && !host_str_has_nul(user) {
             if dterm_run_probe_cmd("/usr/bin/dscl", [".", "-read", "/Users/$user", "UserShell"], 3_000_000_000u64) is .Some(ans) {
                 if domain_terminal_parse_dscl_shell(ans) is .Some(sh) {
                     return .Some(sh)
@@ -872,11 +875,11 @@ pub fn domain_terminal_resolve_shell_with_probe(
     runnable_override: Option<Set<str>>,
 ) -> DomainTerminalShell needs { std.sys.Fs } {
     let candidates: Vec<str> = Vec.with_capacity(12)
-    if env.lookup("YUKI_TERMINAL_SHELL") is .Some(ov) && !ov.trim().is_empty() {
-        candidates.push(ov.trim().clone())
+    if env.get_view("YUKI_TERMINAL_SHELL") is .Some(ov) && !ov.trim().is_empty() {
+        candidates.push(ov.trim())
     }
-    if env.lookup("SHELL") is .Some(sh) && !sh.trim().is_empty() {
-        candidates.push(sh.trim().clone())
+    if env.get_view("SHELL") is .Some(sh) && !sh.trim().is_empty() {
+        candidates.push(sh.trim())
     }
     if account_shell_opt is .Some(acc) && !acc.trim().is_empty() {
         candidates.push(acc.trim().clone())

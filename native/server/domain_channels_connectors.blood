@@ -975,7 +975,7 @@ pub fn ch_dingtalk_access_token(
     now_ms: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if app_key.is_empty() { return .None }
-    if token_cache.lookup(app_key) is .Some(cached) {
+    if token_cache.get_view(app_key) is .Some(cached) {
         if cached.until_ms > now_ms {
             return .Some(cached.token.clone())
         }

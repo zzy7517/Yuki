@@ -1280,7 +1280,7 @@ test "Track3 PartB: live SSH connect deploys darwin-arm64 cache binary, glibc<2.
             host_subsystems_capture_ssh_config(mut fresh_subs)
         }
         assert fresh_subs.ssh_remote_root_override == .Some(custom_rroot.clone())
-        assert fresh_subs.ssh_remote_bin_overrides.lookup("YUKI_SSH_BLOOD_BIN_LINUX_X86_64").is_some()
+        assert fresh_subs.ssh_remote_bin_overrides.contains("YUKI_SSH_BLOOD_BIN_LINUX_X86_64")
         let evs_r: Vec<HostWireOutboundEvent> = []
         let dirty_r: Vec<str> = []
         let started = dssh_start_reconnect_job_no_env(

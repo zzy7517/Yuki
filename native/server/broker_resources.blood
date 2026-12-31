@@ -35,13 +35,13 @@ pub struct BrokerMachineSnapshot {
 /// CPU deltas belong to the broker, not the requesting client. Keep only the
 /// previous snapshot and match the full process identity before using a delta.
 pub struct BrokerResourceBaseline {
-    at_ns: u64
-    machine: Option<SysmonCpuTicks>
-    last_cpu_cores: f64
-    daemon_at_ns: u64
-    daemon_cpu_micros: Option<u64>
-    trees: Map<str, (u64, u64)>
-    root_starts: Map<str, u64>
+    pub at_ns: u64
+    pub machine: Option<SysmonCpuTicks>
+    pub last_cpu_cores: f64
+    pub daemon_at_ns: u64
+    pub daemon_cpu_micros: Option<u64>
+    pub trees: Map<str, (u64, u64)>
+    pub root_starts: Map<str, u64>
     pub last_push_at_ms: i64
     pub last_pushed: Option<BrokerMachineSnapshot>
 }
@@ -176,9 +176,9 @@ pub struct BrokerTreeUsage {
 
 priv fn br_parent_safe(cur: SysmonProcEntry, table: Map<u32, SysmonProcEntry>) -> Option<SysmonProcEntry> {
     if cur.ppid <= 1 { return .None }
-    let .Some(parent) = table.lookup(cur.ppid) else { return .None }
+    let .Some(parent) = table.get_view(cur.ppid) else { return .None }
     if parent.id.starttime_ticks > cur.id.starttime_ticks { return .None }
-    .Some(parent)
+    .Some(parent.to_owned())
 }
 
 /// Resolves a session's root runtime PID from an MCP shim's `(shim_pid, shim_ppid)`
@@ -194,12 +194,13 @@ pub fn broker_resolve_session_root_pid(
     if start <= 1 || start == daemon_pid {
         let sp = shim_pid ?? 0u32
         if sp <= 1 || sp == daemon_pid { return .None }
-        let .Some(shim) = table.lookup(sp) else { return .None }
+        let .Some(shim) = table.get_view(sp) else { return .None }
         let .Some(parent) = br_parent_safe(shim, table) else { return .None }
         start = parent.id.pid
     }
     if start <= 1 || start == daemon_pid { return .None }
-    let .Some(cur) = table.lookup(start) else { return .None }
+    let .Some(first) = table.get_view(start) else { return .None }
+    let cur: SysmonProcEntry = first.to_owned()
     let seen: Set<u32> = Set.new()
     while cur.ppid != daemon_pid && seen.insert(cur.id.pid) {
         let .Some(parent) = br_parent_safe(cur, table) else { break }
@@ -214,29 +215,29 @@ priv fn br_find_exclusive_owner(
     root_owner: Map<u32, (u64, u64)>,
     table: Map<u32, SysmonProcEntry>,
 ) -> Option<u64> {
-    if root_owner.lookup(entry.id.pid) is .Some((idx, exp_start)) {
-        if exp_start == 0 || entry.id.starttime_ticks == exp_start {
-            return .Some(idx)
+    if root_owner.get_view(entry.id.pid) is .Some(ro) {
+        if ro.1 == 0 || entry.id.starttime_ticks == ro.1 {
+            return .Some(ro.0)
         }
         return .None
     }
-    if root_owner.lookup(entry.pgid) is .Some((idx, exp_start)) {
-        if exp_start == 0 || entry.id.starttime_ticks >= exp_start {
-            return .Some(idx)
+    if root_owner.get_view(entry.pgid) is .Some(ro) {
+        if ro.1 == 0 || entry.id.starttime_ticks >= ro.1 {
+            return .Some(ro.0)
         }
     }
-    if root_owner.lookup(entry.sid) is .Some((idx, exp_start)) {
-        if exp_start == 0 || entry.id.starttime_ticks >= exp_start {
-            return .Some(idx)
+    if root_owner.get_view(entry.sid) is .Some(ro) {
+        if ro.1 == 0 || entry.id.starttime_ticks >= ro.1 {
+            return .Some(ro.0)
         }
     }
     let cur = entry
     let seen: Set<u32> = Set.new()
     while seen.insert(cur.id.pid) {
         let .Some(parent) = br_parent_safe(cur, table) else { break }
-        if root_owner.lookup(parent.id.pid) is .Some((idx, exp_start)) {
-            if exp_start == 0 || parent.id.starttime_ticks == exp_start {
-                return .Some(idx)
+        if root_owner.get_view(parent.id.pid) is .Some(ro) {
+            if ro.1 == 0 || parent.id.starttime_ticks == ro.1 {
+                return .Some(ro.0)
             }
             return .None
         }
@@ -265,7 +266,7 @@ pub fn broker_attribute_trees_exclusive(
             let rid = t.root_pids[r]
             if rid.pid <= 1 || rid.pid == daemon_pid { continue }
             // Verify root still matches starttime if starttime was recorded.
-            if table.lookup(rid.pid) is .Some(entry) {
+            if table.get_view(rid.pid) is .Some(entry) {
                 if rid.starttime_ticks > 0 && entry.id.starttime_ticks != rid.starttime_ticks {
                     continue
                 }
@@ -275,21 +276,21 @@ pub fn broker_attribute_trees_exclusive(
             if !root_owner.contains(rid.pid) {
                 root_owner.insert(rid.pid, (i, rid.starttime_ticks))
             }
-            let c = root_ref_counts.lookup(rid.pid) ?? 0u64
+            let c = root_ref_counts.get_view(rid.pid) ?? 0u64
             root_ref_counts.insert(rid.pid, c + 1u64)
             resolved_list.push(rid.pid)
             if primary_root == 0 { primary_root = rid.pid }
         }
         if resolved_list.is_empty() && (t.shim_pid.is_some() || t.shim_ppid.is_some()) {
             if broker_resolve_session_root_pid(table, t.shim_pid, t.shim_ppid, daemon_pid) is .Some(rpid) {
-                let start = match table.lookup(rpid) {
+                let start = match table.get_view(rpid) {
                     .Some(e) => e.id.starttime_ticks,
                     .None => 0u64,
                 }
                 if !root_owner.contains(rpid) {
                     root_owner.insert(rpid, (i, start))
                 }
-                let c = root_ref_counts.lookup(rpid) ?? 0u64
+                let c = root_ref_counts.get_view(rpid) ?? 0u64
                 root_ref_counts.insert(rpid, c + 1u64)
                 resolved_list.push(rpid)
                 primary_root = rpid
@@ -309,14 +310,14 @@ pub fn broker_attribute_trees_exclusive(
     for i in 0..target_roots.len() {
         for j in 0..target_roots[i].len() {
             let pid = target_roots[i][j]
-            if (root_ref_counts.lookup(pid) ?? 0u64) > 1u64 {
+            if root_ref_counts.get_view(pid) is .Some(rc) && rc > 1u64 {
                 rows[i].shared_root = true
             }
         }
     }
 
     for pid in table.keys_view() {
-        let .Some(item) = table.lookup(pid) else { continue }
+        let .Some(item) = table.get_view(pid) else { continue }
         let .Some(owner_idx) = br_find_exclusive_owner(item, root_owner, table) else { continue }
         rows[owner_idx].process_count += 1
         rows[owner_idx].cpu_micros += item.cpu_micros
@@ -523,8 +524,8 @@ pub fn broker_resources_with_disk(
     // Daemon self-usage (memoryBytes + CPU delta cores).
     let daemon_mem = 0u64
     let daemon_cpu_cores = -1.0
-    let own_stat: Option<SysmonProcEntry> = match table.lookup(own_pid) {
-        .Some(e) => .Some(e),
+    let own_stat: Option<SysmonProcEntry> = match table.get_view(own_pid) {
+        .Some(e) => .Some(e.to_owned()),
         .None => sysmon_read_proc_stat(own_pid),
     }
     if own_stat is .Some(own_e) {
@@ -632,7 +633,7 @@ pub fn broker_resources_with_disk(
             .None => 0u64,
         }
 
-        if cg_readings.lookup(id) is .Some(cg) {
+        if cg_readings.get_view(id) is .Some(cg) {
             rss = cg.memory_bytes.to_i64()
             procs = match cg.process_count {
                 .Some(pc) => pc.to_i64(),
@@ -641,7 +642,7 @@ pub fn broker_resources_with_disk(
             cur_micros = cg.cpu_micros
             mem_kind = "cgroup-current"
             quality = "exact-cgroup"
-        } else if tree_by_id.lookup(id) is .Some(tr) && tr.process_count > 0 {
+        } else if tree_by_id.get_view(id) is .Some(tr) && tr.process_count > 0 {
             rss = tr.memory_bytes.to_i64()
             procs = tr.process_count.to_i64()
             cur_micros = .Some(tr.cpu_micros)
@@ -651,14 +652,14 @@ pub fn broker_resources_with_disk(
         }
 
         if cur_micros is .Some(micros) {
-            let start_ok = match baseline.root_starts.lookup(id) {
+            let start_ok = match baseline.root_starts.get_view(id) {
                 .Some(ps) => ps == cur_start,
                 .None => true,
             }
             if start_ok {
-                if baseline.trees.lookup(id) is .Some((prev_ns, prev_us)) {
-                    if micros >= prev_us && now_ns > prev_ns {
-                        cpu = (micros - prev_us).to_f64() * 1000.0 / (now_ns - prev_ns).to_f64()
+                if baseline.trees.get_view(id) is .Some(prev) {
+                    if micros >= prev.1 && now_ns > prev.0 {
+                        cpu = (micros - prev.1).to_f64() * 1000.0 / (now_ns - prev.0).to_f64()
                     }
                 }
             }

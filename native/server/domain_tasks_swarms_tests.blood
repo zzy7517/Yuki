@@ -1464,11 +1464,11 @@ test "D16 terminal ops catalog exposes exact 6 canonical ops" {
     for i in 0..ops.len() {
         names.insert(ops[i].name.clone(), true)
     }
-    assert names.lookup("taskWorkspace.terminalOpen").is_some()
-    assert names.lookup("taskWorkspace.terminalAttach").is_some()
-    assert names.lookup("taskWorkspace.terminalInput").is_some()
-    assert names.lookup("taskWorkspace.terminalResize").is_some()
-    assert names.lookup("taskWorkspace.terminalClose").is_some()
+    assert names.contains("taskWorkspace.terminalOpen")
+    assert names.contains("taskWorkspace.terminalAttach")
+    assert names.contains("taskWorkspace.terminalInput")
+    assert names.contains("taskWorkspace.terminalResize")
+    assert names.contains("taskWorkspace.terminalClose")
 }
 
 

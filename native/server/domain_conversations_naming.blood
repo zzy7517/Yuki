@@ -1175,7 +1175,7 @@ pub fn conv_handle_commands_live(
                 if act.actions[j].slash is .Some(sl) {
                     let clean = conv_strip_leading_slashes(sl)
                     let key = host_ascii_lower(clean)
-                    if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+                    if conv_usable_slash_name(clean) && !seen.contains(key) {
                         seen.insert(key, true)
                         w.begin_object()
                         w.field_str("name", clean)
@@ -1197,7 +1197,7 @@ pub fn conv_handle_commands_live(
             let (slug, desc) = ps_list[i]
             let clean = conv_strip_leading_slashes(slug)
             let key = host_ascii_lower(clean)
-            if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+            if conv_usable_slash_name(clean) && !seen.contains(key) {
                 seen.insert(key, true)
                 w.begin_object()
                 w.field_str("name", clean)
@@ -1215,7 +1215,7 @@ pub fn conv_handle_commands_live(
                     let cmd = cached.entries[ci]
                     let clean = conv_strip_leading_slashes(cmd.name)
                     let key = host_ascii_lower(clean)
-                    if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+                    if conv_usable_slash_name(clean) && !seen.contains(key) {
                         seen.insert(key, true)
                         w.begin_object()
                         w.field_str("name", clean)
@@ -1234,7 +1234,7 @@ pub fn conv_handle_commands_live(
         while ss.step()? is .Row {
             let clean = conv_strip_leading_slashes(ss.column_text(0)?)
             let key = host_ascii_lower(clean)
-            if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+            if conv_usable_slash_name(clean) && !seen.contains(key) {
                 seen.insert(key, true)
                 w.begin_object()
                 w.field_str("name", clean)
@@ -1353,7 +1353,7 @@ pub fn conv_handle_inventory_live(
             for i in 0..ps_list.len() {
                 let (slug, desc) = ps_list[i]
                 let key = host_ascii_lower(slug)
-                if seen.lookup(key).is_none() {
+                if !seen.contains(key) {
                     seen.insert(key, true)
                     w.begin_object()
                     w.field_str("name", slug)
@@ -1366,7 +1366,7 @@ pub fn conv_handle_inventory_live(
                 for ci in 0..cached.entries.len() {
                     let cmd = cached.entries[ci]
                     let key = host_ascii_lower(cmd.name)
-                    if seen.lookup(key).is_none() {
+                    if !seen.contains(key) {
                         seen.insert(key, true)
                         w.begin_object()
                         w.field_str("name", cmd.name)

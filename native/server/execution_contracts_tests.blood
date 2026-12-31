@@ -204,7 +204,7 @@ test "W13-00 #2: admission rollback discards pending dispatch row, overlay, fram
 
         let (ov_c, dt_c, ev_c, io_c) = stager.staged_counts()
         assert ov_c == 0u64 && dt_c == 0u64 && ev_c == 0u64 && io_c == 0u64
-        assert overlay.live_sessions.lookup("sess-rb").is_none()
+        assert !overlay.live_sessions.contains("sess-rb")
         assert host_db_dispatch_get(db, dk)?.is_none()
     }
 }

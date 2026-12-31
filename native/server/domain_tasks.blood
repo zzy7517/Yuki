@@ -552,7 +552,7 @@ pub fn dt_task_gate_inherited(db: SqliteDb, task_id: str) -> DtInheritedGate nee
             let dep_title = es.column_text(2)?
             let dep_status = es.column_text(3)?
             let rdone = es.column_i64(4) != 0
-            if target_req_done.lookup(dep_id) is .Some(prev_rd) {
+            if target_req_done.get_view(dep_id) is .Some(prev_rd) {
                 if rdone && !prev_rd {
                     target_req_done.insert(dep_id.clone(), true)
                 }
@@ -570,21 +570,21 @@ pub fn dt_task_gate_inherited(db: SqliteDb, task_id: str) -> DtInheritedGate nee
     let broken_by: Vec<str> = []
     for ti in 0..target_order.len() {
         let dep_id = target_order[ti]
-        let rdone = target_req_done.lookup(dep_id) ?? false
-        let via = target_via.lookup(dep_id) ?? .None
-        let .Some((dnum, dtitle, dstatus)) = target_info.lookup(dep_id) else { continue }
-        let estate = task_edge_state(dt_status_to_u32(dstatus), rdone)
+        let rdone = target_req_done.get_view(dep_id) ?? false
+        let .Some(info) = target_info.get_view(dep_id) else { continue }
+        let estate = task_edge_state(dt_status_to_u32(info.2), rdone)
         code = task_gate_add_edge(code, estate)
         if estate != TASK_EDGE_RESOLVED {
             let st_str = if estate == TASK_EDGE_CANCELLED { "cancelled" } else { "waiting" }
             if estate == TASK_EDGE_CANCELLED {
                 broken_by.push(dep_id.clone())
             }
+            let via = target_via.lookup(dep_id) ?? .None
             waiting_on.push(DtInheritedWaitEdge {
                 task_id: dep_id.clone(),
-                number: dnum,
-                title: dtitle.clone(),
-                status: dstatus.clone(),
+                number: info.0,
+                title: info.1.clone(),
+                status: info.2.clone(),
                 state: st_str,
                 via,
             })
@@ -1037,7 +1037,7 @@ pub fn domain_tasks_propagate_parents_tx(
         let parents: Vec<u32> = Vec.with_capacity(n)
         for i in 0..n {
             let p = match parent_strs[i] {
-                .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+                .Some(pid) => idx_by_id.get_view(pid) ?? TASK_NO_PARENT,
                 .None => TASK_NO_PARENT,
             }
             parents.push(p)
@@ -1239,14 +1239,14 @@ priv fn dt_check_edge_in_tx(
     for i in 0..nodes.len() {
         idx_by_id.insert(nodes[i].id.clone(), i.to_u32())
     }
-    let .Some(subject_idx) = idx_by_id.lookup(task_id) else { return .TaskNotFound }
-    let .Some(target_idx) = idx_by_id.lookup(depends_on_id) else { return .DepNotFound }
+    let .Some(subject_idx) = idx_by_id.get_view(task_id) else { return .TaskNotFound }
+    let .Some(target_idx) = idx_by_id.get_view(depends_on_id) else { return .DepNotFound }
     let n = nodes.len()
     let parents: Vec<u32> = Vec.with_capacity(n)
     let runs_with_children: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n {
         let p_idx = match nodes[i].parent_id {
-            .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+            .Some(pid) => idx_by_id.get_view(pid) ?? TASK_NO_PARENT,
             .None => TASK_NO_PARENT,
         }
         parents.push(p_idx)
@@ -1255,8 +1255,8 @@ priv fn dt_check_edge_in_tx(
     let existing_deps = host_db_list_task_dependencies(db)?
     let graph_edges: Vec<u32> = []
     for i in 0..existing_deps.len() {
-        if idx_by_id.lookup(existing_deps[i].task_id) is .Some(si) {
-            if idx_by_id.lookup(existing_deps[i].depends_on_id) is .Some(ti) {
+        if idx_by_id.get_view(existing_deps[i].task_id) is .Some(si) {
+            if idx_by_id.get_view(existing_deps[i].depends_on_id) is .Some(ti) {
                 graph_edges.push(si)
                 graph_edges.push(ti)
             }

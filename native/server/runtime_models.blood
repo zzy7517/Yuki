@@ -430,7 +430,7 @@ pub fn model_parse_cursor_stdout(stdout_raw: str, stderr_raw: str, exit_ok: bool
     for i in 0..rows.len() {
         let r = rows[i]
         let (fam, eff) = model_split_cursor_id(r.id)
-        if idx_by_family.lookup(fam) is .Some(gi) {
+        if idx_by_family.get_view(fam) is .Some(gi) {
             groups[gi].variants.push(CursorListedRow { id: r.id.clone(), name: r.name.clone(), is_default: r.is_default })
             groups[gi].efforts.push(eff)
         } else {

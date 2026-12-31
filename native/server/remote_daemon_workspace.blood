@@ -937,7 +937,7 @@ priv fn rws_place_fail(code: str, detail: Option<str>) -> str {
 }
 
 priv fn rws_daemon_home(state: BrokerState, remote: RemoteDaemonExt) -> str needs { std.sys.Env } {
-    if remote.login_env.overlay.lookup("HOME") is .Some(h) && h.starts_with("/") { return places_normalize_posix_abs(h) }
+    if remote.login_env.overlay.get_view("HOME") is .Some(h) && h.starts_with("/") { return places_normalize_posix_abs(h) }
     if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { return places_normalize_posix_abs(h) }
     if state.config.home.starts_with("/") { return places_normalize_posix_abs(state.config.home) }
     "/"

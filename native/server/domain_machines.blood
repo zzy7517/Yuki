@@ -203,12 +203,12 @@ priv fn dmach_save_baseline(data_dir: str, base: DmachResourceBaseline) needs { 
     let keys = base.trees.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
-        if base.trees.lookup(k) is .Some((tns, tus, tst)) {
+        if base.trees.get_view(k) is .Some(tr) {
             w.begin_object()
             w.field_str("id", k)
-            w.field_u64("atNs", tns)
-            w.field_u64("cpuMicros", tus)
-            w.field_u64("startTicks", tst)
+            w.field_u64("atNs", tr.0)
+            w.field_u64("cpuMicros", tr.1)
+            w.field_u64("startTicks", tr.2)
             w.end_object()
         }
     }
@@ -868,7 +868,7 @@ priv fn dmach_enrich_direct_sessions_from_proc_table(
     let child_by_cwd: Map<str, Vec<SysmonProcId>> = Map.new()
     if is_linux {
         for pid in proc_table.keys_view() {
-            let .Some(entry) = proc_table.lookup(pid) else { continue }
+            let .Some(entry) = proc_table.get_view(pid) else { continue }
             if entry.ppid != own_pid { continue }
             if (try std.sys.Fs.resolve("/proc/${pid.to_u64()}/cwd")) is .Ok(cwd_path) {
                 let norm = host_trim_trailing_slash(cwd_path)
@@ -884,8 +884,8 @@ priv fn dmach_enrich_direct_sessions_from_proc_table(
         let roots: Vec<SysmonProcId> = match sessions[i].cwd {
             .Some(cwd) if !cwd.is_empty() => {
                 let norm = host_trim_trailing_slash(cwd)
-                match child_by_cwd.lookup(norm) {
-                    .Some(pids) => pids.clone(),
+                match child_by_cwd.get_view(norm) {
+                    .Some(pids) => pids.to_owned(),
                     .None => [],
                 }
             },
@@ -949,9 +949,9 @@ priv fn dmach_enrich_direct_sessions_from_proc_table(
         }
 
         if cur_micros is .Some(micros) {
-            if base.trees.lookup(sid) is .Some((prev_ns, prev_us, prev_start)) {
-                if (prev_start == 0u64 || prev_start == cur_start) && micros >= prev_us && now_ns > prev_ns {
-                    sessions[i].cpu_cores = (micros - prev_us).to_f64() * 1000.0 / (now_ns - prev_ns).to_f64()
+            if base.trees.get_view(sid) is .Some(prev) {
+                if (prev.2 == 0u64 || prev.2 == cur_start) && micros >= prev.1 && now_ns > prev.0 {
+                    sessions[i].cpu_cores = (micros - prev.1).to_f64() * 1000.0 / (now_ns - prev.0).to_f64()
                 }
             }
             next_trees.insert(sid.clone(), (now_ns, micros, cur_start))

@@ -962,7 +962,7 @@ priv fn dt_br_parse_previous_trees(prev_raw: Option<str>) -> Map<str, str> {
         if !p.is_empty() {
             if acp_json_opt_field(el, "snapshot") is .Some(sc) {
                 let toid = acp_json_opt_str(sc, "treeOid") ?? ""
-                if !toid.is_empty() && out.lookup(p).is_none() {
+                if !toid.is_empty() && !out.contains(p) {
                     out.insert(p, toid)
                 }
             }

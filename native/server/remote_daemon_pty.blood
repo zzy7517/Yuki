@@ -167,7 +167,7 @@ priv fn remote_reconcile_pending_starts(mut remote: RemoteDaemonExt, state: Brok
                     && s.host_id == hid
                     && s.dead
                     && s.started_at_ms >= meta_started_at_ms
-                    && remote.session_owner_gens.lookup(sid).is_none()
+                    && !remote.session_owner_gens.contains(sid)
                 {
                     published_sid = .Some(sid.clone())
                 }
@@ -847,10 +847,7 @@ priv fn remote_session_owner_gen(state: BrokerState, remote: RemoteDaemonExt, se
         },
         .None => 0u64,
     }
-    let tracked = match remote.session_owner_gens.lookup(session_id) {
-        .Some(g) => g,
-        .None => 0u64,
-    }
+    let tracked = remote.session_owner_gens.get_view(session_id) ?? 0u64
     if eng_gen > tracked { eng_gen } else { tracked }
 }
 

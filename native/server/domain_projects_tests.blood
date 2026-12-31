@@ -11,19 +11,19 @@ test "D11 domain_projects_ops exports exact 23 canonical ops (13 P0 + 10 P1)" {
     for i in 0..ops.len() {
         assert ops[i].target == "projects"
         assert ops[i].name == "projects.${ops[i].action}"
-        assert seen.lookup(ops[i].name).is_none()
+        assert !seen.contains(ops[i].name)
         seen.insert(ops[i].name.clone(), true)
     }
-    assert seen.lookup("projects.createGit").is_some()
-    assert seen.lookup("projects.addRepo").is_some()
-    assert seen.lookup("projects.updateRepo").is_some()
-    assert seen.lookup("projects.removeRepo").is_some()
-    assert seen.lookup("projects.listRemoteBranches").is_some()
-    assert seen.lookup("projects.discoverCheckouts").is_some()
-    assert seen.lookup("projects.bindCheckout").is_some()
-    assert seen.lookup("projects.unbindCheckout").is_some()
-    assert seen.lookup("projects.setMachineConfig").is_some()
-    assert seen.lookup("projects.convertToGit").is_some()
+    assert seen.contains("projects.createGit")
+    assert seen.contains("projects.addRepo")
+    assert seen.contains("projects.updateRepo")
+    assert seen.contains("projects.removeRepo")
+    assert seen.contains("projects.listRemoteBranches")
+    assert seen.contains("projects.discoverCheckouts")
+    assert seen.contains("projects.bindCheckout")
+    assert seen.contains("projects.unbindCheckout")
+    assert seen.contains("projects.setMachineConfig")
+    assert seen.contains("projects.convertToGit")
 }
 
 test "D11 domain_projects P1: Git URL security sanitizer rejects ext::, fd::, file://, option injection, and embedded creds" {

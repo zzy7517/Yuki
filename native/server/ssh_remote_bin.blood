@@ -474,14 +474,14 @@ pub fn ssh_remote_bin_resolve(
     let env_name = ssh_target_env_override_name(norm_os, norm_arch)
 
     // Step 1a: Target-specific env override (`YUKI_SSH_BLOOD_BIN_<OS>_<ARCH>`), strictly magic-verified.
-    if cfg.overrides.lookup(env_name) is .Some(p) && !p.is_empty() {
+    if cfg.overrides.get_view(env_name) is .Some(p) && !p.is_empty() {
         let is_file = match try std.sys.Fs.stat(p) {
             .Ok(st) => st.kind == .File,
             .Err(_) => false,
         }
         if is_file && ssh_binary_matches_triple(p, target_triple, false) {
             if ssh_bin_hash_file(p) is .Some((sha, _)) {
-                return .Ok(SshResolvedRemoteBin { path: p, sha256: sha, triple: target_triple.clone(), source: "env" })
+                return .Ok(SshResolvedRemoteBin { path: p.to_owned(), sha256: sha, triple: target_triple.clone(), source: "env" })
             }
         }
         return .Err("SSH binary override $env_name='$p' is missing or does not match target '$target_triple'.")
@@ -489,14 +489,14 @@ pub fn ssh_remote_bin_resolve(
 
     // Step 1b: Generic env override (`YUKI_SSH_BLOOD_BIN`); header-verified against target triple
     // (permits `#!` mock scripts in hermetic tests, rejects wrong-arch ELF/Mach-O or unknown bytes).
-    if cfg.overrides.lookup("YUKI_SSH_BLOOD_BIN") is .Some(p) && !p.is_empty() {
+    if cfg.overrides.get_view("YUKI_SSH_BLOOD_BIN") is .Some(p) && !p.is_empty() {
         let is_file = match try std.sys.Fs.stat(p) {
             .Ok(st) => st.kind == .File,
             .Err(_) => false,
         }
         if is_file && ssh_binary_matches_triple(p, target_triple, true) {
             if ssh_bin_hash_file(p) is .Some((sha, _)) {
-                return .Ok(SshResolvedRemoteBin { path: p, sha256: sha, triple: target_triple.clone(), source: "env" })
+                return .Ok(SshResolvedRemoteBin { path: p.to_owned(), sha256: sha, triple: target_triple.clone(), source: "env" })
             }
         }
     }

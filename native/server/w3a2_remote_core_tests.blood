@@ -111,11 +111,11 @@ test "M-002: login_env parsers handle NUL framing, multiline values, ANSI PATH f
     parsed.insert("UNCHANGED", "same")
     let ov = login_env_overlay_of(parsed, cur)
     assert ov.lookup("API_KEY") == .Some("line1\nline2")
-    assert ov.lookup("PATH").is_none()
-    assert ov.lookup("YUKI_SHELL_PROBE").is_none()
-    assert ov.lookup("ORCA_SHELL_PATH_PROBE").is_none()
-    assert ov.lookup("EMPTY_VAR").is_none()
-    assert ov.lookup("UNCHANGED").is_none()
+    assert !ov.contains("PATH")
+    assert !ov.contains("YUKI_SHELL_PROBE")
+    assert !ov.contains("ORCA_SHELL_PATH_PROBE")
+    assert !ov.contains("EMPTY_VAR")
+    assert !ov.contains("UNCHANGED")
 
     // ANSI stripping + PATH fallback dedup + login-first merge.
     let noisy = "\u{1b}[32mhello\u{1b}[0m\u{1b}]0;title\u{7}__YUKI_SHELL_PATH__\u{1b}[1m/opt/volta/bin:/usr/local/bin:/opt/volta/bin\u{1b}[0m__YUKI_SHELL_PATH__"
@@ -159,7 +159,7 @@ test "M-002: live login_env_capture discovers rc vars/PATH, respects probe marke
         assert !cap.timed_out
         assert cap.overlay.lookup("YUKI_W3A2_RC_SECRET") == .Some("from-login-rc")
         assert cap.overlay.lookup("YUKI_W3A2_SEEN_MARKER") == .Some("1:1")
-        assert cap.overlay.lookup("YUKI_SHELL_PROBE").is_none()
+        assert !cap.overlay.contains("YUKI_SHELL_PROBE")
         let path_val = cap.overlay.lookup("PATH") ?? ""
         assert path_val.starts_with("/tmp/yuki-w3a2-nvm-bin:")
 
@@ -1014,7 +1014,7 @@ test "M-004 regression: async ACP immediate-exit race still reconciles pending_s
         remote_reconcile_pending_starts(mut remote, state)
         assert remote.pending_starts.is_empty()
         assert remote.session_owner_gens.lookup("s-fast-dead") == .Some(3u64)
-        assert remote.session_owner_gens.lookup("s-old-dead").is_none()
+        assert !remote.session_owner_gens.contains("s-old-dead")
 
         let cli = BrokerClient.new(1u64, 10i32, now_ms)
         let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?

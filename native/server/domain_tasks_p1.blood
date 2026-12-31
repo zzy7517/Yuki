@@ -598,7 +598,7 @@ priv fn dt_handle_unarchive(
             let .Some(tid) = domain_tasks_find_id(db, raw_ids[i])? else {
                 return .Err(("not_found", "task '${raw_ids[i]}' not found"))
             }
-            if seen.lookup(tid).is_none() {
+            if !seen.contains(tid) {
                 seen.insert(tid.clone(), 1u32)
                 resolved_ids.push(tid)
             }
@@ -1280,17 +1280,17 @@ priv fn dt_handle_skip_bug_review(
                             let affected_ids: Vec<str> = []
                             seen_ids.insert(parent_tid.clone(), 1u32)
                             affected_ids.push(parent_tid.clone())
-                            if review_tid_opt is .Some(rtid) && seen_ids.lookup(rtid).is_none() {
+                            if review_tid_opt is .Some(rtid) && !seen_ids.contains(rtid) {
                                 seen_ids.insert(rtid.clone(), 1u32)
                                 affected_ids.push(rtid.clone())
                             }
-                            if seen_ids.lookup(req_tid).is_none() {
+                            if !seen_ids.contains(req_tid) {
                                 seen_ids.insert(req_tid.clone(), 1u32)
                                 affected_ids.push(req_tid.clone())
                             }
                             for pi in 0..prop_ids.len() {
                                 let pid = prop_ids[pi]
-                                if seen_ids.lookup(pid).is_none() {
+                                if !seen_ids.contains(pid) {
                                     seen_ids.insert(pid.clone(), 1u32)
                                     affected_ids.push(pid.clone())
                                 }

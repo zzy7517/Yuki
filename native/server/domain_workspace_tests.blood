@@ -11,10 +11,10 @@ test "D15 P1 domain_workspace_ops exports exact 22 canonical non-browser ops" {
     for i in 0..ops.len() {
         seen.insert(ops[i].name.clone(), true)
     }
-    assert seen.lookup("taskWorkspace.pullRequest").is_some()
-    assert seen.lookup("taskWorkspace.pullRequestDetails").is_some()
-    assert seen.lookup("taskWorkspace.delivery").is_some()
-    assert seen.lookup("taskWorkspace.requestDelivery").is_some()
+    assert seen.contains("taskWorkspace.pullRequest")
+    assert seen.contains("taskWorkspace.pullRequestDetails")
+    assert seen.contains("taskWorkspace.delivery")
+    assert seen.contains("taskWorkspace.requestDelivery")
 }
 
 test "D15 P1 taskWorkspace pullRequest, pullRequestDetails, delivery, and requestDelivery lifecycle" {

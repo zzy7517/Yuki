@@ -103,7 +103,7 @@ pub struct RemoteSchedState {
     pub raw_unknown_runs: Vec<str>
     pub claims: Map<str, bool>          // schedule_id -> aborted flag
     pub in_flight: Vec<RemoteSchedInFlightJob>
-    held: Vec<RemoteSchedHeldGuard>
+    pub held: Vec<RemoteSchedHeldGuard>
     pub max_concurrent_runs: i64
     pub run_timeout_ms: i64
     pub stopped: bool
@@ -693,7 +693,7 @@ priv fn remote_sched_find_idx(st: RemoteSchedState, id: str) -> Option<u64> {
 }
 
 priv fn remote_sched_abort_claim(mut st: RemoteSchedState, id: str) {
-    if st.claims.lookup(id).is_some() {
+    if st.claims.contains(id) {
         st.claims.insert(id.clone(), true)
     }
 }
@@ -720,7 +720,7 @@ priv fn remote_sched_merge_spec(mut st: RemoteSchedState, move incoming_in: Remo
     }
     let existing = st.schedules[idx]
     let run_count = if existing.run_count > incoming.run_count { existing.run_count } else { incoming.run_count }
-    let has_active_claim = match st.claims.lookup(incoming.id) {
+    let has_active_claim = match st.claims.get_view(incoming.id) {
         .Some(aborted) => !aborted,
         .None => false,
     }
@@ -786,7 +786,7 @@ priv fn remote_sched_notify_scope(
     for i in 0..fds.len() {
         let fd = fds[i]
         if state.clients.remove(fd) is .Some(cli) {
-            if !cli.closed && cli.kind == "host" && st.client_scopes.lookup(cli.id) == .Some(scope.clone()) {
+            if !cli.closed && cli.kind == "host" && (st.client_scopes.get_view(cli.id) is .Some(cs) && cs == scope) {
                 broker_send_notify(mut state, mut cli, method, params_json)
             }
             state.clients.insert(fd, move cli)
@@ -814,7 +814,7 @@ priv fn remote_sched_notify_single_client(
     run: RemoteSchedRun,
 ) {
     let .Some(scope) = scope_opt else { return }
-    if !client.closed && client.kind == "host" && st.client_scopes.lookup(client.id) == .Some(scope.clone()) {
+    if !client.closed && client.kind == "host" && (st.client_scopes.get_view(client.id) is .Some(cs) && cs == scope) {
         let w = std.json.Writer.with_capacity(512)
         w.begin_object(); w.key("run"); remote_sched_write_run(mut w, run); w.field_str("scope", scope); w.end_object()
         broker_send_notify(mut state, mut client, "schedules.runUpdated", w.finish())
@@ -858,7 +858,7 @@ priv fn remote_sched_notify_run_discarded_active(
     w.field_str("reason", reason)
     w.end_object()
     let payload = w.finish()
-    if !client.closed && client.kind == "host" && st.client_scopes.lookup(client.id) == .Some(scope.clone()) {
+    if !client.closed && client.kind == "host" && (st.client_scopes.get_view(client.id) is .Some(cs) && cs == scope) {
         broker_send_notify(mut state, mut client, "schedules.runDiscarded", payload)
     }
     let active_id = client.id
@@ -866,7 +866,7 @@ priv fn remote_sched_notify_run_discarded_active(
     for i in 0..fds.len() {
         let fd = fds[i]
         if state.clients.remove(fd) is .Some(cli) {
-            if cli.id != active_id && !cli.closed && cli.kind == "host" && st.client_scopes.lookup(cli.id) == .Some(scope.clone()) {
+            if cli.id != active_id && !cli.closed && cli.kind == "host" && (st.client_scopes.get_view(cli.id) is .Some(cs) && cs == scope) {
                 broker_send_notify(mut state, mut cli, "schedules.runDiscarded", payload)
             }
             state.clients.insert(fd, move cli)
@@ -1036,10 +1036,10 @@ priv fn remote_sched_handle_guard(
         let known = remote_sched_live_ids(st)
         for i in 0..ids.len() {
             let id = ids[i]
-            if host_vec_contains_str(known, id) && st.owners.lookup(id) != .Some(scope.clone()) {
+            if host_vec_contains_str(known, id) && !(st.owners.get_view(id) is .Some(ow) && ow == scope) {
                 reply_status = "unknown"; break
             }
-            if remote_sched_is_guarded(st, id) || (op == "delete" && st.claims.lookup(id).is_some()) {
+            if remote_sched_is_guarded(st, id) || (op == "delete" && st.claims.contains(id)) {
                 reply_status = "busy"; break
             }
         }
@@ -1049,7 +1049,7 @@ priv fn remote_sched_handle_guard(
                 let linked = host_vec_contains_str(ids, run.schedule_id)
                 let prof_hit = match (profile_id, run.profile_id) { (.Some(a), .Some(b)) => a == b, _ => false }
                 if !linked && !prof_hit { continue }
-                if st.owners.lookup(run.schedule_id) != .Some(scope.clone()) { reply_status = "unknown"; break }
+                if !(st.owners.get_view(run.schedule_id) is .Some(ow) && ow == scope) { reply_status = "unknown"; break }
                 if op == "delete" && run.status == "running" { reply_status = "busy"; break }
             }
         }
@@ -1101,7 +1101,7 @@ pub fn remote_sched_handle_rpc(
             )
             return true
         }
-        if st.client_scopes.lookup(client.id) is .Some(existing_scope) && existing_scope != scope {
+        if st.client_scopes.get_view(client.id) is .Some(existing_scope) && existing_scope != scope {
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Schedule host already bound", .None)
             return true
         }
@@ -1110,7 +1110,7 @@ pub fn remote_sched_handle_rpc(
         let changed = false
         for i in 0..local_ids.len() {
             let lid = local_ids[i]
-            if host_vec_contains_str(live, lid) && st.owners.lookup(lid).is_none() {
+            if host_vec_contains_str(live, lid) && !st.owners.contains(lid) {
                 st.owners.insert(lid.clone(), scope.clone())
                 changed = true
             }
@@ -1173,7 +1173,7 @@ pub fn remote_sched_handle_rpc(
                 remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
                 return true
             }
-            if host_vec_contains_str(known, spec.id) && st.owners.lookup(spec.id) != .Some(scope.clone()) {
+            if host_vec_contains_str(known, spec.id) && !(st.owners.get_view(spec.id) is .Some(ow) && ow == scope) {
                 remote_send_error(
                     mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
                     "Schedule belongs to another host or has not been claimed", .None,
@@ -1201,7 +1201,7 @@ pub fn remote_sched_handle_rpc(
         for i in 0..st.schedules.len() { existing_ids.push(st.schedules[i].id.clone()) }
         for i in 0..existing_ids.len() {
             let eid = existing_ids[i]
-            if st.owners.lookup(eid) == .Some(scope.clone()) && !host_vec_contains_str(seen, eid) {
+            if (st.owners.get_view(eid) is .Some(ow) && ow == scope) && !host_vec_contains_str(seen, eid) {
                 let _ = remote_sched_remove_spec(mut st, eid)
                 remote_sched_abort_in_flight_active(
                     mut state, mut st, mut client, eid, "Schedule removed during sync",
@@ -1266,7 +1266,7 @@ pub fn remote_sched_handle_rpc(
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
             return true
         }
-        if st.owners.lookup(id) != .Some(scope.clone()) {
+        if !(st.owners.get_view(id) is .Some(ow) && ow == scope) {
             remote_send_result(mut state, mut client, req_id, "{\"deleted\":false}")
             return true
         }
@@ -1297,7 +1297,7 @@ pub fn remote_sched_handle_rpc(
             )
             return true
         }
-        if st.owners.lookup(id) != .Some(scope.clone()) {
+        if !(st.owners.get_view(id) is .Some(ow) && ow == scope) {
             remote_send_error(
                 mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
                 "Schedule '$id' is not registered on this remote machine", .None,
@@ -1312,7 +1312,7 @@ pub fn remote_sched_handle_rpc(
             )
             return true
         }
-        if st.claims.lookup(id).is_some() || remote_sched_is_guarded(st, id) {
+        if st.claims.contains(id) || remote_sched_is_guarded(st, id) {
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BUSY, "Schedule '$id' is already running", .None)
             return true
         }
@@ -1355,7 +1355,7 @@ pub fn remote_sched_handle_rpc(
             let kept: Vec<RemoteSchedRun> = []
             for r in move std.mem.take(mut st.pending_runs) {
                 let should_drop = host_vec_contains_str(ack_ids, r.id)
-                    && st.owners.lookup(r.schedule_id) == .Some(scope.clone())
+                    && (st.owners.get_view(r.schedule_id) is .Some(ow) && ow == scope)
                     && r.status != "running"
                 if should_drop {
                     dirty = true
@@ -1370,7 +1370,7 @@ pub fn remote_sched_handle_rpc(
         }
         let owned_runs: Vec<RemoteSchedRun> = []
         for i in 0..st.pending_runs.len() {
-            if st.owners.lookup(st.pending_runs[i].schedule_id) == .Some(scope.clone()) {
+            if st.owners.get_view(st.pending_runs[i].schedule_id) is .Some(ow) && ow == scope {
                 owned_runs.push(st.pending_runs[i].clone())
             }
         }
@@ -1399,7 +1399,7 @@ pub fn remote_sched_handle_rpc(
         w.key("schedules")
         w.begin_array()
         for i in 0..st.schedules.len() {
-            if st.owners.lookup(st.schedules[i].id) == .Some(scope.clone()) {
+            if st.owners.get_view(st.schedules[i].id) is .Some(ow) && ow == scope {
                 remote_sched_write_spec(mut w, st.schedules[i])
             }
         }

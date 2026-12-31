@@ -10,7 +10,7 @@ test "D19 P1 domain_conversations_ops exports exact 50 canonical ops (30 P0 + 20
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         assert ops[i].target == "conversations"
-        assert seen.lookup(ops[i].name).is_none()
+        assert !seen.contains(ops[i].name)
         seen.insert(ops[i].name.clone(), true)
     }
     let p1 = [
@@ -36,7 +36,7 @@ test "D19 P1 domain_conversations_ops exports exact 50 canonical ops (30 P0 + 20
         "conversations.restoreMemoryCache",
     ]
     for i in 0..p1.len() {
-        assert seen.lookup(p1[i]).is_some()
+        assert seen.contains(p1[i])
     }
 }
 

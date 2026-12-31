@@ -912,7 +912,7 @@ pub fn host_devbox_serve(
             }
 
             // ---- Case 2: Upstream Loopback Host Wire WebSocket FD ----
-            if upstream_to_client.lookup(fd) is .Some(cfd) {
+            if upstream_to_client.get_view(fd) is .Some(cfd) {
                 if conns.remove(cfd) is .Some(conn) {
                     let keep = !ev.error || ev.readable
                     if keep && conn.upstream_stage == .TcpConnecting {

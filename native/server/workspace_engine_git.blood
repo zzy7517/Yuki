@@ -956,15 +956,15 @@ pub fn ws_cmd_run(
     }
     for ki in 0..inherited_keys.len() {
         let k = inherited_keys[ki]
-        if overridden.lookup(k).is_some() { continue }
+        if overridden.contains(k) { continue }
         if std.sys.Env.var(k) is .Some(v) {
             env.push("$k=$v")
         }
     }
-    if overridden.lookup("LC_ALL").is_none() { env.push("LC_ALL=C") }
-    if overridden.lookup("GIT_TERMINAL_PROMPT").is_none() { env.push("GIT_TERMINAL_PROMPT=0") }
-    if overridden.lookup("GH_PROMPT_DISABLED").is_none() { env.push("GH_PROMPT_DISABLED=1") }
-    if overridden.lookup("GLAB_NO_PROMPT").is_none() { env.push("GLAB_NO_PROMPT=1") }
+    if !overridden.contains("LC_ALL") { env.push("LC_ALL=C") }
+    if !overridden.contains("GIT_TERMINAL_PROMPT") { env.push("GIT_TERMINAL_PROMPT=0") }
+    if !overridden.contains("GH_PROMPT_DISABLED") { env.push("GH_PROMPT_DISABLED=1") }
+    if !overridden.contains("GLAB_NO_PROMPT") { env.push("GLAB_NO_PROMPT=1") }
     for oi in 0..env_overrides.len() {
         let (k, v) = env_overrides[oi]
         env.push("$k=$v")

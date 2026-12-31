@@ -1425,7 +1425,7 @@ priv fn dp_parse_git_remotes(stdout: str) -> Vec<DpInspectedRemote> {
         if !is_fetch && !is_push {
             continue
         }
-        if urls.lookup(rname).is_none() {
+        if !urls.contains(rname) {
             names.push(rname.clone())
             urls.insert(rname.clone(), rurl)
         } else if is_fetch {
@@ -1444,8 +1444,11 @@ priv fn dp_parse_git_remotes(stdout: str) -> Vec<DpInspectedRemote> {
     let out: Vec<DpInspectedRemote> = Vec.with_capacity(names.len())
     for i in 0..names.len() {
         let nm = names[i]
-        let raw_url = urls.lookup(nm) ?? ""
-        match dp_sanitize_git_remote(raw_url) {
+        let san_res = match urls.get_view(nm) {
+            .Some(raw_url) => dp_sanitize_git_remote(raw_url),
+            .None => dp_sanitize_git_remote(""),
+        }
+        match san_res {
             .Ok(san) => out.push(DpInspectedRemote { name: nm.clone(), sanitized: .Some(san), problem_code: .None }),
             .Err((code, _)) => out.push(DpInspectedRemote { name: nm.clone(), sanitized: .None, problem_code: .Some(code) }),
         }
@@ -1574,7 +1577,7 @@ priv fn dp_parse_ls_remote_heads(stdout: str) -> (Vec<str>, Option<str>) {
         let ref_part = host_str_slice(line, sp, line.len()).trim()
         if host_starts_with(ref_part, "refs/heads/") {
             let bname = host_str_slice(ref_part, 11u64, ref_part.len())
-            if !bname.is_empty() && !host_ends_with(bname, "^{}") && seen.lookup(bname).is_none() {
+            if !bname.is_empty() && !host_ends_with(bname, "^{}") && !seen.contains(bname) {
                 seen.insert(bname.clone(), true)
                 rest.push(bname)
             }
@@ -1582,7 +1585,7 @@ priv fn dp_parse_ls_remote_heads(stdout: str) -> (Vec<str>, Option<str>) {
     }
     rest.sort_by { a, b => a.cmp(b) }
     let branches: Vec<str> = Vec.with_capacity(rest.len())
-    if default_branch is .Some(db_name) && seen.lookup(db_name).is_some() {
+    if default_branch is .Some(db_name) && seen.contains(db_name) {
         branches.push(db_name.clone())
         for i in 0..rest.len() {
             if rest[i] != db_name {

@@ -1222,7 +1222,7 @@ pub fn host_relay_run_bridge(
                                                                     if !leg.authenticated {
                                                                         continue
                                                                     }
-                                                                    if pending_installs.lookup(req_id).is_some() {
+                                                                    if pending_installs.contains(req_id) {
                                                                         continue
                                                                     }
                                                                     let .Some(dev_id) = leg.device_id else { continue }
@@ -1295,7 +1295,7 @@ pub fn host_relay_run_bridge(
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unexpected_auth")
                                                                         break
                                                                     }
-                                                                    if pending_installs.lookup(install_req_id).is_some() {
+                                                                    if pending_installs.contains(install_req_id) {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "duplicate_req_id")
                                                                         break
                                                                     }

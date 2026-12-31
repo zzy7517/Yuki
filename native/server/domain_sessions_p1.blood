@@ -740,7 +740,7 @@ priv fn domain_sess_validate_schema_node(node: std.json.Cursor, depth: u32) -> R
                     .Ok(s) => s,
                     .Err(_) => return .Err("Check the schema properties, required list and additionalProperties flag"),
                 }
-                if prop_names.lookup(rk).is_none() || rseen.lookup(rk).is_some() {
+                if !prop_names.contains(rk) || rseen.contains(rk) {
                     return .Err("Check the schema properties, required list and additionalProperties flag")
                 }
                 rseen.insert(rk.clone(), true)

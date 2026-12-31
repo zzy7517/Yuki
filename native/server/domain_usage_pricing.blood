@@ -599,22 +599,22 @@ priv fn dusage_catalog_index_normalized(
     let dashed = dusage_dashed(bare)
     let p_bare = "$p_key/$bare"
     let p_dashed = "$p_key/$dashed"
-    if cat.by_provider_bare.lookup(p_bare).is_none() {
+    if !cat.by_provider_bare.contains(p_bare) {
         cat.by_provider_bare.insert(p_bare, price_idx)
     }
-    if cat.by_bare.lookup(bare).is_none() {
+    if !cat.by_bare.contains(bare) {
         cat.by_bare.insert(bare, price_idx)
     }
-    if cat.by_provider_dashed.lookup(p_dashed).is_none() {
+    if !cat.by_provider_dashed.contains(p_dashed) {
         cat.by_provider_dashed.insert(p_dashed, price_idx)
     }
-    if cat.by_dashed.lookup(dashed).is_none() {
+    if !cat.by_dashed.contains(dashed) {
         cat.by_dashed.insert(dashed.clone(), price_idx)
     }
     let snap = dusage_strip_date_suffix(dashed)
     if snap != dashed {
         let p_snap = "$p_key/$snap"
-        match cat.by_provider_snap.lookup(p_snap) {
+        match cat.by_provider_snap.get_view(p_snap) {
             .None => {
                 cat.by_provider_snap.insert(p_snap, price_idx.to_i64())
             },
@@ -625,7 +625,7 @@ priv fn dusage_catalog_index_normalized(
             },
             .Some(_) => (),
         }
-        if cat.by_snap.lookup(snap).is_none() {
+        if !cat.by_snap.contains(snap) {
             cat.by_snap.insert(snap, price_idx)
         }
     }
@@ -707,11 +707,11 @@ priv fn dusage_parse_models_dev_api(raw_json: str) -> DusageCatalog {
 
             let m_key = host_ascii_lower(id)
             let pm_key = "$p_key/$m_key"
-            if cat.by_provider_model.lookup(pm_key).is_none() {
+            if !cat.by_provider_model.contains(pm_key) {
                 cat.count += 1u64
             }
             cat.by_provider_model.insert(pm_key, price_idx)
-            if cat.by_model.lookup(m_key).is_none() {
+            if !cat.by_model.contains(m_key) {
                 cat.by_model.insert(m_key.clone(), price_idx)
             }
             dusage_catalog_index_normalized(mut cat, p_key, id, price_idx)
@@ -875,11 +875,11 @@ priv fn dusage_match_catalog_index(
     // 1. Exact catalog match on raw model ID.
     for pi in 0..norm.providers.len() {
         let p = norm.providers[pi]
-        if cat.by_provider_model.lookup("$p/${norm.raw_model}") is .Some(idx) {
+        if cat.by_provider_model.get_view("$p/${norm.raw_model}") is .Some(idx) {
             return .Some(idx)
         }
     }
-    if cat.by_model.lookup(norm.raw_model) is .Some(idx) {
+    if cat.by_model.get_view(norm.raw_model) is .Some(idx) {
         return .Some(idx)
     }
 
@@ -889,13 +889,13 @@ priv fn dusage_match_catalog_index(
         for pi in 0..norm.providers.len() {
             let p = norm.providers[pi]
             let key = "$p/$cand"
-            if cat.by_provider_bare.lookup(key) is .Some(idx) {
+            if cat.by_provider_bare.get_view(key) is .Some(idx) {
                 return .Some(idx)
             }
-            if cat.by_provider_dashed.lookup(key) is .Some(idx) {
+            if cat.by_provider_dashed.get_view(key) is .Some(idx) {
                 return .Some(idx)
             }
-            if cat.by_provider_snap.lookup(key) is .Some(sidx) && sidx >= 0i64 {
+            if cat.by_provider_snap.get_view(key) is .Some(sidx) && sidx >= 0i64 {
                 return .Some(sidx.to_u64())
             }
         }
@@ -904,13 +904,13 @@ priv fn dusage_match_catalog_index(
     // 3. Cross-provider fallback (canonical makers indexed first).
     for ci in 0..candidates.len() {
         let cand = candidates[ci]
-        if cat.by_bare.lookup(cand) is .Some(idx) {
+        if cat.by_bare.get_view(cand) is .Some(idx) {
             return .Some(idx)
         }
-        if cat.by_dashed.lookup(cand) is .Some(idx) {
+        if cat.by_dashed.get_view(cand) is .Some(idx) {
             return .Some(idx)
         }
-        if cat.by_snap.lookup(cand) is .Some(idx) {
+        if cat.by_snap.get_view(cand) is .Some(idx) {
             return .Some(idx)
         }
     }

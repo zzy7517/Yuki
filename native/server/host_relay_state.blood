@@ -890,7 +890,7 @@ priv fn relay_sync_db_commands(
             relay_delete_pending_invite(db, row.req_id)
             continue
         }
-        if row.registered || pending_db_invites.lookup(row.req_id).is_some() {
+        if row.registered || pending_db_invites.contains(row.req_id) {
             continue
         }
         let scopes = relay_parse_str_array_json(row.scopes_json)
@@ -943,7 +943,7 @@ priv fn relay_sync_db_commands(
             relay_delete_pending_revoke(db, dev_id)
             continue
         }
-        if pending_db_revokes.lookup(req_id).is_some() {
+        if pending_db_revokes.contains(req_id) {
             continue
         }
         let rw = std.json.Writer.with_capacity(160)
@@ -1189,7 +1189,7 @@ priv fn relay_handle_upstream_event(
     config: HostRelayBridgeConfig,
     tick_ms: i64,
 ) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
-    let .Some(leg_fd) = upstream_to_leg.lookup(fd) else { return }
+    let .Some(leg_fd) = upstream_to_leg.get_view(fd) else { return }
     let .Some(leg) = legs.remove(leg_fd) else { return }
     let keep = !ev.error || ev.readable
     if keep && leg.upstream_stage == .TcpConnecting {
