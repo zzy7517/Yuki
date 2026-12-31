@@ -86,12 +86,14 @@ test("the built-in pair keeps warm light surfaces and softens dark reading contr
   }
 });
 
-test("text uses lighter smoothing only in dark mode", () => {
+test("prose keeps platform strokes while dark controls use lighter smoothing", () => {
   try {
     setColorScheme("dark");
     expect(textSmoothing()).toBe("antialiased");
+    expect(textSmoothing("prose")).toBe("auto");
     setColorScheme("light");
     expect(textSmoothing()).toBe("auto");
+    expect(textSmoothing("prose")).toBe("auto");
   } finally {
     setColorScheme("system");
   }

@@ -1203,7 +1203,7 @@ export function ConversationTimeline(
                 );
               }}
             >
-              {(message) => {
+              {(message, index) => {
                 const entry = (
                   <If
                     when={!isSystemNotice(message())}
@@ -1211,6 +1211,7 @@ export function ConversationTimeline(
                   >
                     <Message
                       item={message()}
+                      previousAuthor={rows()[index() - 1]?.author}
                       taskStartedAt={taskReplyStart(
                         message(),
                         props.taskRunStarts,

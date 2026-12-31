@@ -26,10 +26,11 @@ function Reading() {
           text={{ text: "正文 **强调** 和 `inline`" }}
         />
         <Markdown
-          value="说明 **重点** 和 `example`"
+          value={"# 过程标题\n\n说明 **重点** 和 `example`\n\n> 引用段落"}
           variant="reading"
           compactHeadings
         />
+        <chatText.View label="Block" text={{ text: "```\nsampleCode\n```" }} />
         <Markdown value="[owner/name#32](https://github.com/owner/name/pull/32)" />
         <chatText.View
           label="URL"

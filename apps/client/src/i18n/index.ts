@@ -88,8 +88,8 @@ const messages = {
     "窗口窄时，几个选项看起来可能一样。",
   ],
   comfortableWidthHint: [
-    "Comfortable adds side margins and limits text to 720 px.",
-    "舒适模式两侧留白，正文最宽 720 像素。",
+    "Comfortable adds side margins and limits text to 800 px.",
+    "舒适模式两侧留白，正文最宽 800 像素。",
   ],
   picturesInMessages: ["Images in messages", "消息里的图片"],
   picturesInMessagesHint: [

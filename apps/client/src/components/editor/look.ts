@@ -4,6 +4,8 @@ import {
   type TextVariant,
   colors,
   fontFamily,
+  readingFont,
+  readingFaces,
   Fonts,
   monoFontFamily,
   textFaces,
@@ -31,6 +33,7 @@ export interface TextTheme {
   face: (variant: TextVariant) => TextFace;
   /** The interface font's family stack. */
   font: string;
+  proseFont: string;
   /** The monospace family stack. */
   mono: string;
 }
@@ -45,25 +48,79 @@ export function useTextTheme(): () => TextTheme {
     tokens,
     face: type,
     font: fontFamily(fonts().interface),
+    proseFont: fontFamily(fonts().interface, readingFont),
     mono: monoFontFamily(fonts()),
   });
 }
 
-/** The text's own face, in the editor and in the view: the interface font at the variant's size
- * and its running-text line height, in ink. */
+/** Input fields and compact tool text use the interface face. */
 export function baseText(
   theme: TextTheme,
   variant: "body" | "small" = "body",
-  usage: "ui" | "prose" = "ui",
 ): TextStyle {
   return {
-    color: usage === "prose" ? theme.colors.ink : theme.colors.foreground,
+    color: theme.colors.foreground,
     fontFamily: theme.font,
     fontSmoothing: textSmoothing(),
-    ...textStyle(
-      theme.face(usage === "prose" && variant === "body" ? "reading" : variant),
-      "prose",
-    ),
+    ...textStyle(theme.face(variant), "prose"),
+  };
+}
+
+/** Both the live reply and its Markdown process notes use the same reading hierarchy. */
+export function readingStyles(
+  c: typeof light,
+  font: string,
+  mono: string,
+): TextViewStyles {
+  const section = {
+    color: c.strongInk,
+    fontWeight: weight.strong,
+    letterSpacing: 0,
+    marginBottom: 0,
+  };
+  return {
+    root: {
+      ...textStyle(readingFaces.body),
+      fontFamily: font,
+      fontSmoothing: textSmoothing("prose"),
+      fontWeight: weight.regular,
+      color: c.ink,
+      gap: space[12],
+    },
+    heading1: {
+      ...section,
+      ...textStyle(readingFaces.title),
+      marginTop: space[12],
+    },
+    heading2: {
+      ...section,
+      ...textStyle(readingFaces.section),
+      marginTop: space[8],
+    },
+    heading3: {
+      ...section,
+      ...textStyle(readingFaces.body),
+      marginTop: space[4],
+    },
+    strong: { color: c.strongInk, fontWeight: weight.strong },
+    blockquote: {
+      borderLeftWidth: border.thick,
+      borderColor: c.strong,
+      paddingLeft: space[12],
+      marginVertical: 0,
+      gap: 0,
+      color: c.muted,
+    },
+    code: {
+      fontFamily: mono,
+      fontSize: readingFaces.inline.size,
+      color: c.ink,
+      backgroundColor: c.inlineCode,
+    },
+    codeBlockCode: { fontFamily: mono, ...textStyle(readingFaces.code) },
+    listItem: { marginVertical: 0, gap: 0 },
+    listItemContent: { gap: 0 },
+    list: { marginVertical: 0, paddingLeft: 0, gap: space[2] },
   };
 }
 

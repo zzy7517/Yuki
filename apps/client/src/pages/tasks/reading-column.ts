@@ -13,7 +13,7 @@ export const defaultChatWidth: ChatWidth = "comfortable";
 /** Widths describe the text itself, independent of side panels and the optional message index. */
 const readingWidths = {
   compact: 600,
-  comfortable: 720,
+  comfortable: 800,
   standard: 960,
 } as const;
 const readingShare = "92%";

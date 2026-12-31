@@ -169,9 +169,7 @@ for (const width of [1200, 390]) {
       expect(app.count("text:Checking the configuration.")).toBe(1);
       expect(app.count("text:The check ran.")).toBe(1);
       const prose = app.spanStyle("text:Checking the configuration.");
-      expect([prose.fontSize, prose.lineHeight]).toEqual(
-        width === 390 ? [15, 26] : [15, 24],
-      );
+      expect([prose.fontSize, prose.lineHeight]).toEqual([14, 24]);
       expect(
         expectPresent(app.layout("text:Checking the configuration.")).y,
       ).toBeLessThan(expectPresent(app.layout("text:The check ran.")).y);

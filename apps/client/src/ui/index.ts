@@ -78,6 +78,8 @@ export {
   type TextFace,
   inCompact,
   textSmoothing,
+  readingFont,
+  readingFaces,
   dark,
   media,
   monospaceFont,

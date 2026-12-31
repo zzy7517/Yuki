@@ -1,5 +1,5 @@
 import type { MessageProps } from "./message/props";
-import { type JSX, View } from "nsh";
+import { type JSX, type ViewStyle, View } from "nsh";
 import { createMessageModel } from "./message/model";
 import { useMessageTextActions as MessageTextActions } from "./message/content";
 import { space, radius } from "../../ui";
@@ -12,14 +12,28 @@ import { MessageRunPanel } from "./message/panel";
 export function Message(props: MessageProps): JSX.Element {
   const model = createMessageModel(props);
   const { item, c, card, review, reveal, operation, isActiveSearchHit } = model;
-  const padding = (): number => {
+  // Count each action row inside the gap. The list already contributes 12pt.
+  const spacing = (): ViewStyle => {
     if (card()) {
-      return 0;
+      return { paddingVertical: 0 };
     }
     if (review() !== undefined || item().status === "failed") {
-      return space[8];
+      return { paddingVertical: space[8] };
     }
-    return props.phone ? 0 : space[4];
+    const inset = props.phone ? 0 : space[4];
+    if (item().author === "user") {
+      // Reply to next bubble: 8 + 24 for actions, 12 for the list and 12 split across the rows.
+      return {
+        paddingTop:
+          props.previousAuthor === "agent" ? space[12] - inset : inset,
+        paddingBottom: 0,
+      };
+    }
+    // Bubble to reply: the timestamp and controls take 24pt, then the list's gap.
+    return {
+      paddingTop: props.previousAuthor === "user" ? 0 : inset,
+      paddingBottom: inset,
+    };
   };
   return (
     <MessageTextActions.Provider
@@ -37,8 +51,7 @@ export function Message(props: MessageProps): JSX.Element {
         style={{
           alignSelf: "stretch",
           gap: item().author === "user" || card() ? space[4] : space[8],
-          // A review card and a failed reply are one block each, 24 apart.
-          paddingVertical: padding(),
+          ...spacing(),
           ...(isActiveSearchHit()
             ? {
                 backgroundColor: c().overlay,

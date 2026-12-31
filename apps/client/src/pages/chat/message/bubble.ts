@@ -10,7 +10,7 @@ export const bubbleWidth = {
   phone: `${bubbleShare.phone * 100}%`,
   desktop: `${bubbleShare.desktop * 100}%`,
 } as const;
-export const bubbleBorderAndPadding = 2 * (space[12] + border.hair);
+export const bubbleBorderAndPadding = 2 * (space[16] + border.hair);
 
 export function bubbleLayout(
   phone: () => boolean,

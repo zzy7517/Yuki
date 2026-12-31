@@ -45,7 +45,7 @@ function assertAligned(
 
 for (const [setting, expectedWidth] of [
   ["compact", 632],
-  ["comfortable", 752],
+  ["comfortable", 832],
   ["standard", 992],
   ["wide", undefined],
 ] as const) {
@@ -99,7 +99,7 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
   for (const [choice, expectedWidth] of [
     ["Full", undefined],
     ["Narrow", 632],
-    ["Comfortable", 752],
+    ["Comfortable", 832],
     ["Standard", 992],
   ] as const) {
     await app.press("label:Settings");
@@ -136,9 +136,9 @@ test("comfortable adds equal margins in a three-pane window even below the cap",
   expect(box.x + box.width - reply().x - reply().width).toBe(16);
   assertAligned(app, taskCardLabel);
   await app.press("label:Hide panel");
-  await app.waitUntil(() => reply().width === 720);
+  await app.waitUntil(() => reply().width === 800);
   await app.press("label:Show panel");
-  await app.waitUntil(() => reply().width < 720);
+  await app.waitUntil(() => reply().width < 800);
   app.dispose();
 });
 

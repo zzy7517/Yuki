@@ -8,6 +8,7 @@ import type { TextSelection } from "../../../components/editor";
 
 export interface MessageProps {
   item: MessageView;
+  previousAuthor?: MessageView["author"];
   taskStartedAt?: number;
   onOpenFile?: OpenReference;
   onOpenFileInCenter?: OpenReference;
