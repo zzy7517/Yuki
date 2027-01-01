@@ -482,6 +482,18 @@ pub fn HostRelayBootConfig.disabled() -> HostRelayBootConfig {
     }
 }
 
+// Node stored JSON scalars. Earlier native builds also accepted plain strings.
+priv fn relay_legacy_string(raw: str) -> Option<str> {
+    let value = raw.trim()
+    if value.is_empty() || value == "null" { return .None }
+    if value.byte(0) != '"' { return .Some(value) }
+    try {
+        std.json.Value.parse(value)?.as_str()
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
 /// Loads persisted relay configuration from `yuki.sqlite` at host boot (when `--relay` is omitted)
 /// and on dynamic bridge reconfigure ticks. Never mutates the database.
 pub fn host_relay_boot_load_config(
@@ -522,24 +534,27 @@ pub fn host_relay_boot_load_config(
         }
     }
     let leg_mode = match host_db_get_setting(db, "relay.mode")? {
-        .Some(r) => r.value.trim(),
+        .Some(r) => relay_legacy_string(r.value) ?? "",
         .None => "",
     }
     let leg_url_row = host_db_get_setting(db, "relay.url")?
     let leg_url: Option<str> = match leg_url_row {
-        .Some(r) if !r.value.trim().is_empty() => match drelay_normalize_url(r.value.trim()) {
-            .Ok(norm) => .Some(norm),
-            .Err(_) => .None,
+        .Some(r) => match relay_legacy_string(r.value) {
+            .Some(raw) => match drelay_normalize_url(raw) {
+                .Ok(norm) => .Some(norm),
+                .Err(_) => .None,
+            },
+            .None => .None,
         },
-        _ => .None,
+        .None => .None,
     }
     let leg_updated = match leg_url_row {
         .Some(r) => r.updated_at,
         .None => 0i64,
     }
     let leg_secret: Option<str> = match host_db_get_setting(db, "relay.joinSecret")? {
-        .Some(r) if !r.value.is_empty() => .Some(r.value),
-        _ => .None,
+        .Some(r) => relay_legacy_string(r.value),
+        .None => .None,
     }
     if leg_mode == "local" {
         return HostRelayBootConfig {

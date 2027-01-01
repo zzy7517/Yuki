@@ -1144,7 +1144,7 @@ priv fn lib_mcp_market_fetch_live(
         return ([], .None)
     }
     let cache_dir = std.path.join(data_dir, "cache/market")
-    let cache_file = std.path.join(cache_dir, "mcp-${host_str_slice(host_sha256_str("$endpoint\n$q"), 0u64, 16u64)}.json")
+    let cache_file = std.path.join(cache_dir, "mcp-v2-${host_str_slice(host_sha256_str("$endpoint\n$q"), 0u64, 16u64)}.json")
     let cached_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(cache_file)?)
     } catch {

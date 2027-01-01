@@ -109,10 +109,10 @@ pub fn domain_relay_devbox_dispatch(
         return .Some(drelay_handle_devices(db))
     }
     if action == "configure" {
-        return .Some(drelay_handle_configure(db, rt, data_dir, doc, now_ms))
+        return .Some(drelay_handle_configure(db, data_dir, doc, now_ms))
     }
     if action == "startLocal" {
-        return .Some(drelay_handle_start_local(db, rt, data_dir, now_ms))
+        return .Some(drelay_handle_start_local(db, data_dir, now_ms))
     }
     if action == "createPairingCode" {
         return .Some(drelay_handle_create_pairing_code(db, rt, data_dir, doc, now_ms))
@@ -650,7 +650,7 @@ priv fn drelay_encode_autosetup_json(
 /// Record the launch plan only (in `devbox_autosetup`). The remote Host owns its identity, nonces and invitations.
 priv fn drelay_plan_ssh_host(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    cfg: DrelayPersistedConfig,
     mac_data_dir: str,
     info: DrelaySshHostInfo,
     now_ms: i64,
@@ -658,9 +658,9 @@ priv fn drelay_plan_ssh_host(
     if info.machine_status != "online" || info.ssh_last_test_ok != .Some(true) {
         return .None
     }
-    let .Some((relay_url, relay_epoch)) = drelay_resolve_active_relay(db, rt)? else {
-        return .None
-    }
+    // A launch plan follows the saved destination, even while the bridge is reconnecting.
+    let .Some(relay_url) = cfg.url else { return .None }
+    let relay_epoch = cfg.relay_epoch
     let mac_identity = drelay_load_identity(mac_data_dir)?
 
     // Reuse only a plan for this target and relay generation.
@@ -807,7 +807,6 @@ priv fn drelay_handle_devices(db: SqliteDb) -> HostApiCallResult needs { SqliteF
 
 priv fn drelay_handle_configure(
     db: SqliteDb,
-    rt: HostRuntimeState,
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
@@ -862,17 +861,28 @@ priv fn drelay_handle_configure(
     }
     // M-027: Notify live relay bridge immediately so it starts/stops/reconfigures without restart.
     let _ = host_relay_ctl_call(data_dir, "\"op\":\"reconfigure\"", 1_500u64)
-    let status_json = drelay_encode_status_json(next_cfg, identity.relay_host_id, 0u64)
+    drelay_config_reply(db, next_cfg, data_dir, identity.relay_host_id, "relay:configured", now_ms)
+}
+
+priv fn drelay_config_reply(
+    db: SqliteDb,
+    next_cfg: DrelayPersistedConfig,
+    data_dir: str,
+    relay_host_id: str,
+    event_name: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Random } {
+    let status_json = drelay_encode_status_json(next_cfg, relay_host_id, 0u64)
     let evs: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
         target: "relay",
-        name: "relay:configured",
+        name: event_name.clone(),
         data_json: status_json.clone(),
         at_ms: now_ms,
     }]
     if next_cfg.configured {
         if (try drelay_list_online_ssh_hosts(db)) is .Ok(hosts) {
             for hi in 0..hosts.len() {
-                if (try drelay_plan_ssh_host(db, rt, data_dir, hosts[hi], now_ms)) is .Ok(.Some(setup_json)) {
+                if (try drelay_plan_ssh_host(db, next_cfg, data_dir, hosts[hi], now_ms)) is .Ok(.Some(setup_json)) {
                     evs.push(HostWireOutboundEvent {
                         target: "relay",
                         name: "devbox:setup_pending",
@@ -891,7 +901,6 @@ priv fn drelay_handle_configure(
 
 priv fn drelay_handle_start_local(
     db: SqliteDb,
-    rt: HostRuntimeState,
     data_dir: str,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -941,21 +950,10 @@ priv fn drelay_handle_start_local(
             _ => return .Err { message: "Built-in local relay did not become ready", problem_code: .Some("local_relay_failed") },
         }
     } else {
-        // Offline / no live bridge thread: bind real TCP socket on 0.0.0.0 (fallback 0 on EADDRINUSE)
-        // and use real physical LAN IPv4 (never fake `127.0.0.1:8799`).
-        let lan_ip = match picked_lan_ip {
-            .Some(ip) => ip,
-            .None => return .Err {
-                message: "No LAN IP address found. Join a Wi-Fi or Ethernet LAN, or configure a custom Relay address.",
-                problem_code: .Some("no_lan_network"),
-            },
+        return .Err {
+            message: "The local relay did not confirm startup.",
+            problem_code: .Some("local_relay_failed"),
         }
-        let bound_port = match try host_relay_server_probe_local_port(HOST_RELAY_DEFAULT_PORT) {
-            .Ok(p) => p,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("local_relay_failed") },
-        }
-        advertised_url = "ws://$lan_ip:$bound_port"
-        connect_url_opt = .Some("ws://127.0.0.1:$bound_port")
     }
 
     let next_cfg = DrelayPersistedConfig {
@@ -971,29 +969,7 @@ priv fn drelay_handle_start_local(
     if (try drelay_save_config_with_connect(db, next_cfg, connect_url_opt, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    let status_json = drelay_encode_status_json(next_cfg, identity.relay_host_id, 0u64)
-    let evs: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
-        target: "relay",
-        name: "relay:local_started",
-        data_json: status_json.clone(),
-        at_ms: now_ms,
-    }]
-    if (try drelay_list_online_ssh_hosts(db)) is .Ok(hosts) {
-        for hi in 0..hosts.len() {
-            if (try drelay_plan_ssh_host(db, rt, data_dir, hosts[hi], now_ms)) is .Ok(.Some(setup_json)) {
-                evs.push(HostWireOutboundEvent {
-                    target: "relay",
-                    name: "devbox:setup_pending",
-                    data_json: setup_json,
-                    at_ms: now_ms,
-                })
-            }
-        }
-    }
-    .Ok {
-        result_json: status_json,
-        events: evs,
-    }
+    drelay_config_reply(db, next_cfg, data_dir, identity.relay_host_id, "relay:local_started", now_ms)
 }
 
 priv fn drelay_opt_scopes_checked(doc: std.json.Cursor) -> Result<Option<Vec<str>>, str> {

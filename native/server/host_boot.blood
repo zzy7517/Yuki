@@ -489,14 +489,29 @@ pub fn host_boot_server(
     let relay_stop = std.sync.Shared.new_atomic<bool>(false)
     let relay_snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(eff_relay_url ?? ""))
     let devbox_stop = std.sync.Shared.new_atomic<bool>(false)
-    let relay_wake_r: i32 = -1
-    let relay_wake_w: i32 = -1
-    let relay_cfg_opt: Option<HostRelayBridgeConfig> = .None
 
     // Pre-initialize relay-keypair.json ONCE before forking in-process relay & devbox workers
     // so neither worker races on keypair creation (and any corrupt keypair fails closed at boot).
-    if eff_relay_url.is_some() || config.devbox {
-        if (try host_relay_load_or_create_identity(config.data_dir)) is .Err(err) {
+    if (try host_relay_load_or_create_identity(config.data_dir)) is .Err(err) {
+        std.sync.Shared.release_atomic(move relay_stop)
+        std.sync.Shared.release_mutex(move relay_snap)
+        std.sync.Shared.release_atomic(move devbox_stop)
+        match move sig_watcher_opt {
+            .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+            .None => (),
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+        host_fd_close(listener_raw)
+        let _ = host_api_shutdown_all(db, move runtime)
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
+    let (wr, ww) = try {
+        std.sys.Unix.pair_nonblocking()?
+    } catch {
+        err => {
             std.sync.Shared.release_atomic(move relay_stop)
             std.sync.Shared.release_mutex(move relay_snap)
             std.sync.Shared.release_atomic(move devbox_stop)
@@ -509,45 +524,18 @@ pub fn host_boot_server(
             let _ = host_api_shutdown_all(db, move runtime)
             db.close_quiet()
             lock.release()
-            fail err
-        }
+            fail io_err("host.relay_wake_pair", err)
+        },
     }
-
-    if eff_relay_url is .Some(r_url) {
-        let (wr, ww) = try {
-            std.sys.Unix.pair_nonblocking()?
-        } catch {
-            err => {
-                std.sync.Shared.release_atomic(move relay_stop)
-                std.sync.Shared.release_mutex(move relay_snap)
-                std.sync.Shared.release_atomic(move devbox_stop)
-                match move sig_watcher_opt {
-                    .Some(sw) => std.sys.Signals.close(move sw) ?? (),
-                    .None => (),
-                }
-                std.sys.Poll.close(mut poll) ?? ()
-                host_fd_close(listener_raw)
-                let _ = host_api_shutdown_all(db, move runtime)
-                db.close_quiet()
-                lock.release()
-                fail io_err("host.relay_wake_pair", err)
-            },
-        }
-        relay_wake_r = std.os.into_raw(move wr)
-        relay_wake_w = std.os.into_raw(move ww)
-        relay_cfg_opt = .Some(HostRelayBridgeConfig {
-            relay_url: r_url.clone(),
-            join_secret: match eff_relay_join_secret {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
-            },
-            data_dir: config.data_dir.clone(),
-            host_ws_url: local_ws_url.clone(),
-            host_auth_token: match meta.auth_token {
-                .Some(t) => .Some(t.clone()),
-                .None => .None,
-            },
-        })
+    let relay_wake_r = std.os.into_raw(move wr)
+    let relay_wake_w = std.os.into_raw(move ww)
+    // An empty URL keeps only the private control endpoint ready for relay.startLocal.
+    let relay_cfg = HostRelayBridgeConfig {
+        relay_url: eff_relay_url ?? "",
+        join_secret: eff_relay_join_secret,
+        data_dir: config.data_dir.clone(),
+        host_ws_url: local_ws_url.clone(),
+        host_auth_token: meta.auth_token.clone(),
     }
 
     let devbox_wake_r: i32 = -1
@@ -610,21 +598,17 @@ pub fn host_boot_server(
     scope {
         let relay_wr_fd = relay_wake_r
         let relay_task = fork {
-            if relay_cfg_opt is .Some(rcfg) {
-                match try host_relay_run_bridge(
-                    rcfg,
-                    move .Some(relay_stop.share()),
-                    .Some(relay_wr_fd),
-                    move .Some(relay_snap.share()),
-                ) {
-                    .Ok(code) => code,
-                    .Err(err) => {
-                        std.sys.Stdio.eprintln("yuki-server host relay worker: ${err.format()}")
-                        1u8
-                    },
-                }
-            } else {
-                0u8
+            match try host_relay_run_bridge(
+                relay_cfg,
+                move .Some(relay_stop.share()),
+                .Some(relay_wr_fd),
+                move .Some(relay_snap.share()),
+            ) {
+                .Ok(code) => code,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("yuki-server host relay worker: ${err.format()}")
+                    1u8
+                },
             }
         }
 
@@ -686,9 +670,6 @@ pub fn host_boot_server(
             }
         }
 
-        let last_relay_connected = false
-        let last_relay_legs = 0u64
-        let last_relay_epoch = 0i64
 
         loop {
             if stopping {
@@ -720,35 +701,32 @@ pub fn host_boot_server(
             let pending_events: Vec<HostWireOutboundEvent> = []
             let pending_dirty: Vec<str> = []
 
-            if relay_enabled {
-                let live_copy = relay_snap.with_mutex({ s =>
-                    RelayLiveSnapshot {
-                        connected: s.connected,
-                        relay_url: s.relay_url.clone(),
-                        relay_host_id: s.relay_host_id.clone(),
-                        host_x25519_pub_b64: s.host_x25519_pub_b64.clone(),
-                        host_ed25519_pub_b64: s.host_ed25519_pub_b64.clone(),
-                        relay_epoch: s.relay_epoch,
-                        generation: s.generation,
-                        reconnect_count: s.reconnect_count,
-                        active_legs: s.active_legs,
-                        active_devices: s.active_devices,
-                        connected_since_ms: s.connected_since_ms,
-                        last_close_code: s.last_close_code,
-                        updated_at_ms: s.updated_at_ms,
-                    }
-                })
-                if live_copy.connected != last_relay_connected
-                    || live_copy.active_legs != last_relay_legs
-                    || live_copy.relay_epoch != last_relay_epoch
-                {
-                    last_relay_connected = live_copy.connected
-                    last_relay_legs = live_copy.active_legs
-                    last_relay_epoch = live_copy.relay_epoch
-                    pending_dirty.push("relay")
+            let live_copy = relay_snap.with_mutex({ s =>
+                RelayLiveSnapshot {
+                    connected: s.connected,
+                    relay_url: s.relay_url.clone(),
+                    relay_host_id: s.relay_host_id.clone(),
+                    host_x25519_pub_b64: s.host_x25519_pub_b64.clone(),
+                    host_ed25519_pub_b64: s.host_ed25519_pub_b64.clone(),
+                    relay_epoch: s.relay_epoch,
+                    generation: s.generation,
+                    reconnect_count: s.reconnect_count,
+                    active_legs: s.active_legs,
+                    active_devices: s.active_devices,
+                    connected_since_ms: s.connected_since_ms,
+                    last_close_code: s.last_close_code,
+                    updated_at_ms: s.updated_at_ms,
                 }
-                runtime.relay_live = .Some(live_copy)
+            })
+            let changed = match runtime.relay_live {
+                .Some(prev) => prev.connected != live_copy.connected
+                    || prev.relay_url != live_copy.relay_url
+                    || prev.active_legs != live_copy.active_legs
+                    || prev.relay_epoch != live_copy.relay_epoch,
+                .None => !live_copy.relay_url.is_empty(),
             }
+            if changed { pending_dirty.push("relay") }
+            runtime.relay_live = if live_copy.relay_url.is_empty() { .None } else { .Some(live_copy) }
 
             for i in 0..ready.len() {
                 let ev = ready[i]

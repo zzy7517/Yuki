@@ -1255,7 +1255,7 @@ priv fn lib_http_request_curl(
     let cmd = std.sys.command(curl_bin)
     for arg in [
         "-q", "--silent", "--show-error", "--tlsv1.2",
-        "--include", "--max-filesize", "4194304",
+        "--include", "--suppress-connect-headers", "--max-filesize", "4194304",
         "--max-time", "$max_sec",
         "-X", method.clone(),
         "-K", "-",

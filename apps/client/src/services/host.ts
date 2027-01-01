@@ -17,6 +17,7 @@ import type {
   UpgradeCheckView,
 } from "@yuki/client-contracts";
 import {
+  type WireCallOptions,
   type WireEvent,
   type WireSocket,
   type WireSocketEvents,
@@ -1057,13 +1058,13 @@ export function createHost(options: HostOptions = {}) {
     target: Target,
     action: Action,
     args?: OperationArgsOf<Target, Action>,
-    options?: { timeoutMs?: number },
+    options?: WireCallOptions,
   ): Promise<CallResult<Given, Target, Action>>;
   async function call(
     target: string,
     chosenAction: string,
     args?: unknown,
-    settings?: { timeoutMs?: number },
+    settings?: WireCallOptions,
   ): Promise<unknown> {
     if (!wire) {
       throw new Error(uiText("connectHostFirst"));

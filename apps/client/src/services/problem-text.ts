@@ -27,7 +27,13 @@ export function problemDetail(problem: unknown): string {
 
 /** Text a host or a runtime wrote for people: a sentence, not a code, a stack or a dump. */
 function readable(text: string): boolean {
-  if (text.length > 240 || text.includes("\n")) {
+  if (
+    text.length > 240 ||
+    text.includes("\n") ||
+    /^(?:not connected|connection (?:closed|lost|refused|reset)|socket hang up|fetch failed|failed to fetch)$/iu.test(
+      text.trim(),
+    )
+  ) {
     return false;
   }
   if (/\b(?:E[A-Z]{3,}|[A-Za-z]*Error|undefined|null|NaN)\b/u.test(text)) {
@@ -57,8 +63,8 @@ export function hostSentence(problem: unknown): string | undefined {
 
 /** Whether the failure is the connection's: no host to ask, or it went away mid-call. */
 function offlineProblem(problem: unknown): boolean {
-  if (problem instanceof WireError && problem.code === "disconnected") {
-    return true;
+  if (problem instanceof WireError) {
+    return problem.code === "disconnected";
   }
   const text = problemDetail(problem);
   return /not connected|connection (?:closed|lost|refused|reset)|socket|ECONN|ENOTCONN|EPIPE|network|fetch failed|failed to fetch|connect to a yuki host first/iu.test(
@@ -87,6 +93,12 @@ export function problemText(
 ): string {
   if (problem instanceof WireError && problem.problem !== undefined) {
     switch (problem.problem.code) {
+      case "no_lan_network":
+        return uiText("relayNoLan");
+      case "local_relay_failed":
+        return uiText("relayStartFailed");
+      case "relay_not_connected":
+        return uiText("relayPairRequiresConnection");
       case "task_subtasks_changed":
         return uiText("taskSubtasksChanged");
       case "runtime_id_taken":

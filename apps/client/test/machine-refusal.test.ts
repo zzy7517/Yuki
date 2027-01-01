@@ -155,3 +155,14 @@ test("a session the machine no longer has is said to have ended, and is no refus
     problemText(refused("unknown_session", { sessionId: "rs-1" }), names),
   ).toBe("That session has ended already.");
 });
+
+test("a network error returned by the host does not mean the host disconnected", () => {
+  const network = "The remote network is unreachable.";
+  expect(problemText(new WireError("server", network))).toBe(network);
+  expect(problemText(new WireError("disconnected", network))).toContain(
+    "Can't reach the host",
+  );
+  expect(problemText(new WireError("server", "connection closed"))).toContain(
+    "The host reported a problem",
+  );
+});

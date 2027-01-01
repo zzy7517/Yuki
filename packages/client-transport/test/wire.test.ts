@@ -363,6 +363,69 @@ describe("the heartbeat", () => {
     expect(sockets).toHaveLength(1);
   });
 
+  it("keeps a delete queued behind a synchronous SSH inventory until the host replies", async () => {
+    const { wire, last, state } = greeted();
+    const socket = last();
+    const inventory = wire.call(
+      "agents",
+      "runtimes",
+      { machineId: "lab" },
+      { timeoutMs: 3000, blocksHeartbeat: true },
+    );
+    const removal = wire.call("agents", "delete", { agentId: "alice" });
+    vi.advanceTimersByTime(1600);
+    expect(pings(socket)).toBe(1);
+    socket.receive({
+      type: "reply",
+      requestId: "c1",
+      ok: true,
+      result: { runtimes: [] },
+    });
+    socket.receive({
+      type: "reply",
+      requestId: "c2",
+      ok: true,
+      result: { deleted: true },
+    });
+    await expect(Promise.all([inventory, removal])).resolves.toEqual([
+      { runtimes: [] },
+      { deleted: true },
+    ]);
+    expect(state().status).toBe("open");
+    expect(socket.sent.filter((frame) => frame.op === "call")).toHaveLength(2);
+    vi.advanceTimersByTime(1500);
+    expect(state().status).toBe("reconnecting");
+  });
+
+  it("a silent blocking call cannot extend a ping beyond its original request deadline", async () => {
+    const { wire, state } = greeted();
+    const waiting = wire.call(
+      "agents",
+      "runtimes",
+      {},
+      { timeoutMs: 2500, blocksHeartbeat: true },
+    );
+    vi.advanceTimersByTime(2499);
+    expect(state().status).toBe("open");
+    vi.advanceTimersByTime(1);
+    await expect(waiting).rejects.toMatchObject({ code: "timeout" });
+    expect(state().status).toBe("reconnecting");
+  });
+
+  it("a real close still rejects a blocking request immediately", async () => {
+    const { wire, last, state } = greeted();
+    const waiting = wire.call(
+      "agents",
+      "delete",
+      {},
+      { blocksHeartbeat: true },
+    );
+    vi.advanceTimersByTime(1000);
+    last().events.close();
+    await expect(waiting).rejects.toMatchObject({ code: "disconnected" });
+    expect(state().status).toBe("reconnecting");
+  });
+
   it("counts a connection that stops answering as dropped, and reconnects", async () => {
     const { wire, sockets, last, state, seen } = greeted();
     const socket = last();

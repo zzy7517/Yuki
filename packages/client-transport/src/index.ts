@@ -263,7 +263,14 @@ function applyState(
   };
 }
 
+export interface WireCallOptions {
+  timeoutMs?: number;
+  /** A synchronous host operation can hold the same event loop that answers pings. */
+  blocksHeartbeat?: boolean;
+}
+
 interface Pending {
+  blockingUntil?: number;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -444,7 +451,7 @@ export class Wire<Store extends WireStore = WireStore> {
     target: string,
     action: string,
     args?: unknown,
-    options: { timeoutMs?: number } = {},
+    options: WireCallOptions = {},
   ): Promise<unknown> {
     const socket = this.socket;
     if (socket === undefined || !this.greeted) {
@@ -465,7 +472,14 @@ export class Wire<Store extends WireStore = WireStore> {
         this.pending.delete(requestId);
         reject(new WireError("timeout", `${target}.${action} timed out`));
       }, timeoutMs);
-      this.pending.set(requestId, { resolve, reject, timer });
+      this.pending.set(requestId, {
+        resolve,
+        reject,
+        timer,
+        ...(options.blocksHeartbeat === true
+          ? { blockingUntil: Date.now() + timeoutMs }
+          : {}),
+      });
       try {
         socket.send(JSON.stringify(frame));
       } catch (error) {
@@ -761,7 +775,20 @@ export class Wire<Store extends WireStore = WireStore> {
     if (this.deadline !== undefined) {
       return;
     }
-    this.expect(socket);
+    // A ping queued behind a blocking call cannot run first. Use the
+    // earliest such deadline once. Later calls cannot keep a dead socket open.
+    let until = Infinity;
+    for (const call of this.pending.values()) {
+      if (call.blockingUntil !== undefined) {
+        until = Math.min(until, call.blockingUntil);
+      }
+    }
+    this.expect(
+      socket,
+      until === Infinity
+        ? this.heartbeatTimeoutMs
+        : Math.max(this.heartbeatTimeoutMs, until - Date.now()),
+    );
     try {
       const frame: ClientFrame = { op: "ping" };
       socket.send(JSON.stringify(frame));

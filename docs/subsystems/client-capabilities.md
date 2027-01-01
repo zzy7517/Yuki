@@ -36,6 +36,8 @@
 
 SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都按机器离线处理。[机器资源库](../../apps/client/src/pages/settings/library/machine-library.tsx)在写入期间锁定目标，离开后丢弃旧页面的授权跳转与通知。同一机器短暂离线时保留打开的表单并阻止提交，重连后重新读取列表，保留草稿，等待用户主动保存。[远端程序](../../packages/machine-library/src/index.ts)重启后响应序号会重置，客户端按连接区分新旧响应。预览文件时只消费读取结果，避免更新列表再次触发读取。移除机器、切换主服务或关闭设置会结束编辑，草稿不落盘。
 
+[发现页](../../apps/client/src/pages/settings/library/machine-library.tsx)使用当前主服务声明的 `mcp.market` 和 `skills.market` 搜索公开目录。选择 SSH 机器后，已添加标记按该机器的清单名称判断，忽略主服务本机的安装别名。安装、编辑和移除仍发给所选机器。见[跨机器测试](../../apps/client/test/machine-library.test.tsx)。
+
 [运行方式列表](../../apps/client/src/pages/settings/runtimes/runtime-list.tsx)、[技能与 MCP 共享库](../../apps/client/src/pages/settings/library/machine-library.tsx)及[智能体编辑器运行方式下拉](../../apps/client/src/pages/settings/agents/form.ts)统一按 `status !== "missing"`（`isInstalledRuntime`）过滤主列表中的未安装运行方式，保留已登录、未登录、待批准本机 CLI（`errorCode === "local_cli_unapproved"`）与探测异常项；运行方式页底部以默认折叠的「未安装 · N」分组承接未安装内置项；已有智能体若停留在未安装运行方式仍可读且可重试，技能与 MCP 切换或「全部」操作保留隐藏运行方式的底层配置。
 
 [运行方式连接与自定义 ACP 配置](../../apps/client/src/pages/settings/runtimes/connection-dialog.tsx)由 `features.runtimeConfig`（主机在 `hello.ops` 中声明 `agents.configureRuntime`）门控；连接旧主机时隐藏页头「添加运行方式」、一键「使用本机 CLI」及弹窗内「程序路径」覆盖区块，平稳退化为零报错只读体验。主机声明 `agents.runtimeAdmin` 时，行内「登录」与[智能体编辑器](../../apps/client/src/pages/settings/agents/editor.tsx)中的「去登录…」直接打开统一连接弹窗并进入交互登录（[auth-flow.tsx](../../apps/client/src/pages/settings/runtimes/auth-flow.tsx)），无需额外确认步骤或离开表单；完成登录或批准本机 CLI 后自动刷新账号与模型列表，不丢失表单草稿。
@@ -176,7 +178,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 手机配对
 
-[主机上的本地中继](../../apps/host/src/relay/lan.ts)在控制连接断线重连期间保持原监听端口。停止时等待正在绑定的服务完成关闭，重新启动才会占用端口。见[本地中继生命周期测试](../../apps/host/test/relay-local.test.ts)。
+[手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)按主机声明的操作提供配对方式。未配置时优先选「同一 Wi-Fi」，一次点击启动本机中转并生成二维码。跨网使用「公网中转」，首次填写自建中转地址，连接后可更换。切换选项只清除当前二维码，点击连接或启动才会改动主机。配对码先到时等待对应地址的连接状态，断开后撤下。见[配对交互测试](../../apps/client/test/remote-access-settings.test.tsx)。
 
 [手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx) 按主机配对码和中转邀请中较早的过期时间撤下二维码和复制入口。扫码、粘贴和从系统链接打开都由 [createRelayProfileFromOffer](../../apps/client/src/services/relay-transport.ts) 检查有效期。新配对码过期，或启动时已没有可用的恢复凭据，手机会提示在电脑上生成新的二维码。
 

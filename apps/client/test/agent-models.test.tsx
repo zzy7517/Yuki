@@ -97,6 +97,7 @@ test("a late retry failure cannot overwrite another machine's successful respons
   await expectPresent(app.clock).runFor(500);
   await app.press("label:Runs on");
   await app.press("label:Lab");
+  expect(app.texts()).toContain("batch");
   await expectPresent(app.clock).runFor(500);
   expect(app.shows(spinner)).toBe(true);
   await expectPresent(app.clock).runFor(550);

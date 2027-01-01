@@ -31,6 +31,7 @@ const claude = {
 function Fixture() {
   const variant = UrlScheme.url() ?? "";
   const phone = windowSize().width < 600;
+  const remoteRequests = signal<string[]>([]);
   const saved = signal("");
   const host = createHost();
   const list = (list: unknown[]) => ({
@@ -73,6 +74,12 @@ function Fixture() {
       runtime?: string;
       ids?: boolean;
     };
+    if (machineId === "lab") {
+      remoteRequests.update((calls) => [
+        ...calls,
+        runtime ?? (ids === true ? "ids" : "batch"),
+      ]);
+    }
     // Names only: the form asks each runtime on its own after this.
     if (ids === true) {
       return {
@@ -137,6 +144,7 @@ function Fixture() {
         <Palette.Provider value={() => palette(colorScheme())}>
           <View style={{ flex: 1 }}>
             <Text>{saved()}</Text>
+            <Text>{remoteRequests().join(",")}</Text>
             <AgentEditor
               id={variant.includes("edit") ? "saved" : undefined}
               phone={phone}

@@ -178,6 +178,7 @@ function Fixture() {
     ];
     if (
       mode === "local-disabled" ||
+      mode === "local-delayed" ||
       mode === "local-fail" ||
       mode === "local-switch"
     ) {
@@ -269,10 +270,9 @@ function Fixture() {
     }
     if (target === "relay" && action === "startLocal") {
       if (mode === "local-fail") {
-        throw new WireError(
-          "server",
-          "No LAN IP address found. Join a Wi-Fi or Ethernet LAN, or configure a custom Relay address.",
-        );
+        throw new WireError("server", "No LAN IP address found.", {
+          code: "no_lan_network",
+        });
       }
       relayStatus.set({
         ...relayStatus(),
@@ -283,7 +283,11 @@ function Fixture() {
         activeClients: 0,
         error: null,
       });
-      sync();
+      if (mode === "local-delayed") {
+        setTimeout(sync, 120);
+      } else {
+        sync();
+      }
       return relayStatus() as T;
     }
     if (target === "relay" && action === "createPairingCode") {

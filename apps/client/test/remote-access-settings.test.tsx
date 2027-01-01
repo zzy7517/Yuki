@@ -96,7 +96,7 @@ test("connects a Relay address, generates QR in both modes, copies link, and dis
     initial: "Remote access",
   });
   await app.waitFor("id:remote-access-settings");
-  expect(app.shows("id:relay-pairing-disabled")).toBe(true);
+  expect(app.shows("label:Connect relay")).toBe(true);
   expect(app.shows("id:relay-devices-empty")).toBe(true);
   expect(app.enabled("label:Connect relay")).toBe(false);
 
@@ -124,8 +124,8 @@ test("connects a Relay address, generates QR in both modes, copies link, and dis
   await app.press("label:Copy link");
   await app.waitFor("label:Copied");
 
-  // Switch off force relay route -> creates an "auto" mode pairing code.
-  await app.press("label:Force relay route");
+  // Opt in to direct LAN first for the next pairing.
+  await app.press("label:Prefer a direct LAN connection");
   await app.press("label:New pairing QR");
   await app.waitUntil(() =>
     calls(app).some((line) =>
@@ -135,7 +135,7 @@ test("connects a Relay address, generates QR in both modes, copies link, and dis
 
   // Disconnect clears configuration and hides pairing controls.
   await app.press("label:Disconnect");
-  await app.waitFor("id:relay-pairing-disabled");
+  await app.waitFor("label:Connect relay");
   expect(
     calls(app).some((line) => line.includes('relay.configure {"url":null}')),
   ).toBe(true);
@@ -210,7 +210,7 @@ test("displays host Relay errors, configure failures, and oversized QR fallback"
   expect(oversized.shows("id:relay-pairing-qr")).toBe(false);
   expect(
     oversized.shows(
-      "text:This pairing link is too long for a QR code. Copy the link below instead",
+      "text:This pairing link is too long for a QR code. Use Copy link instead",
     ),
   ).toBe(true);
   expect(oversized.shows("label:Copy link")).toBe(true);
@@ -250,9 +250,9 @@ test("capability gating hides Remote access, falls back to first section in Sett
     initial: "Remote access",
   });
   await externalDrop.waitFor("label:New pairing QR");
-  expect(externalDrop.enabled("label:Connect relay")).toBe(true);
+  expect(externalDrop.shows("label:Relay address")).toBe(false);
   await externalDrop.keyboard.press("x");
-  await externalDrop.waitFor("id:relay-pairing-disabled");
+  await externalDrop.waitFor("label:Connect relay");
   expect(externalDrop.enabled("label:Connect relay")).toBe(false);
   externalDrop.dispose();
 
@@ -289,11 +289,10 @@ test("renders complete Chinese copy on desktop and phone", async () => {
   await desktop.press("label:手机远程连接");
   await desktop.waitFor("id:remote-access-settings");
   for (const label of [
-    "中转连接",
-    "连接状态",
-    "中转地址",
     "手机配对",
-    "强制走中转",
+    "连接状态",
+    "更换地址",
+    "优先局域网直连",
     "生成配对二维码",
     "已配对设备",
   ]) {
@@ -317,10 +316,18 @@ test("one-click built-in local relay starts and renders pairing QR directly from
     mode: "local-disabled",
     initial: "Remote access",
   });
-  await app.waitFor("id:relay-pairing-local-start");
-  expect(app.shows("label:Start & show pairing QR")).toBe(true);
-  expect(app.shows("id:relay-pairing-disabled")).toBe(false);
+  await app.waitFor("label:Start & show pairing QR");
+  expect(app.enabled("label:Start & show pairing QR")).toBe(true);
+  expect(app.shows("label:Connect relay")).toBe(false);
 
+  expect(app.shows("label:Relay address")).toBe(false);
+  await app.press("role:tab[Public relay]");
+  await app.waitFor("label:Relay address");
+  expect(app.shows("label:Start & show pairing QR")).toBe(false);
+  expect(calls(app).some((line) => line.includes("relay.configure"))).toBe(
+    false,
+  );
+  await app.press("role:tab[Same Wi-Fi]");
   await app.press("label:Start & show pairing QR");
   await app.waitFor("id:relay-pairing-qr");
   expect(calls(app).some((line) => line.includes("relay.startLocal {}"))).toBe(
@@ -335,7 +342,7 @@ test("one-click built-in local relay starts and renders pairing QR directly from
   expect(app.shows("label:Disconnect")).toBe(true);
 
   await app.press("label:Disconnect");
-  await app.waitFor("id:relay-pairing-local-start");
+  await app.waitFor("label:Start & show pairing QR");
   expect(app.shows("id:relay-pairing-qr")).toBe(false);
   app.dispose();
 
@@ -345,6 +352,8 @@ test("one-click built-in local relay starts and renders pairing QR directly from
     initial: "Remote access",
     locale: "zh-CN",
   });
+  await zh.waitFor("role:tab[同一 Wi-Fi]");
+  expect(zh.shows("label:中转地址")).toBe(false);
   await zh.waitFor("label:开启并生成二维码");
   await zh.press("label:开启并生成二维码");
   await zh.waitFor("id:relay-pairing-qr");
@@ -359,7 +368,7 @@ test("one-click built-in local relay starts and renders pairing QR directly from
   await failed.waitFor("label:Start & show pairing QR");
   await failed.press("label:Start & show pairing QR");
   await failed.waitFor("id:relay-error");
-  expect(failed.shows("text:/No LAN IP address found/")).toBe(true);
+  expect(failed.shows("text:/Connect this computer to Wi-Fi/")).toBe(true);
   failed.dispose();
 
   // Switching from custom external relay back to built-in local Wi-Fi relay.
@@ -367,8 +376,10 @@ test("one-click built-in local relay starts and renders pairing QR directly from
     mode: "local-switch",
     initial: "Remote access",
   });
-  await switcher.waitFor("label:Use local Wi-Fi");
-  await switcher.press("label:Use local Wi-Fi");
+  await switcher.waitFor("label:New pairing QR");
+  await switcher.press("role:tab[Same Wi-Fi]");
+  expect(switcher.shows("label:New pairing QR")).toBe(false);
+  await switcher.press("label:Start & show pairing QR");
   await switcher.waitUntil(() =>
     switcher.texts().includes("Local Wi-Fi · ws://192.168.1.42:8799"),
   );
@@ -401,5 +412,23 @@ test("a connected phone can scan another host from Remote access without disconn
   expect(
     calls(app).some((line) => line.includes("relay.createPairingCode")),
   ).toBe(false);
+  app.dispose();
+});
+
+test("the local QR survives a late status snapshot on a narrow screen", async () => {
+  const app = await openSettings({
+    mode: "local-delayed",
+    standalone: true,
+    width: 390,
+    height: 844,
+    locale: "zh-CN",
+  });
+  await app.waitFor("label:开启并生成二维码");
+  expect(app.layout("role:tab[公网中转]")?.clipped).toBe(false);
+  await app.press("label:开启并生成二维码");
+  await app.waitFor("id:relay-pairing-qr");
+  expect(app.shows("label:复制链接")).toBe(true);
+  await app.keyboard.press("x");
+  await app.waitUntil(() => !app.shows("id:relay-pairing-qr"));
   app.dispose();
 });
