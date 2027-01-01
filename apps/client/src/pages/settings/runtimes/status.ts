@@ -221,11 +221,12 @@ export async function callConfigureRuntime(
 }
 
 /** Parse space/quote-delimited CLI arguments into argv tokens. */
-export function parseCommandArgs(raw: string): string[] {
+export function parseCommandArgs(raw: string): string[] | undefined {
   const tokens: string[] = [];
   let current = "";
   let quote: "'" | '"' | undefined = undefined;
   let escaped = false;
+  let started = false;
   for (const ch of raw) {
     if (escaped) {
       current += ch;
@@ -245,11 +246,13 @@ export function parseCommandArgs(raw: string): string[] {
       continue;
     }
     if (ch === "'" || ch === '"') {
+      started = true;
       quote = ch;
       continue;
     }
     if (/\s/u.test(ch)) {
-      if (current.length > 0) {
+      if (started || current.length > 0) {
+        started = false;
         tokens.push(current);
         current = "";
       }
@@ -257,7 +260,10 @@ export function parseCommandArgs(raw: string): string[] {
     }
     current += ch;
   }
-  if (current.length > 0) {
+  if (quote !== undefined || escaped) {
+    return undefined;
+  }
+  if (started || current.length > 0) {
     tokens.push(current);
   }
   return tokens;
@@ -269,6 +275,8 @@ export function formatCommandArgs(args: readonly string[] | undefined): string {
     return "";
   }
   return args
-    .map((arg) => (/[\s"'\\]/u.test(arg) ? JSON.stringify(arg) : arg))
+    .map((arg) =>
+      arg === "" || /[\s"'\\]/u.test(arg) ? JSON.stringify(arg) : arg,
+    )
     .join(" ");
 }

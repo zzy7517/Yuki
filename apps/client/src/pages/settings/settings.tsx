@@ -115,7 +115,7 @@ function SettingsSession(props: SettingsProps): JSX.Element {
   );
   const logHostId = signal<string>();
   const agent = signal<string | undefined>();
-  const addCustomAcp = signal(false);
+  const addRuntime = signal(false);
   const phone = (): boolean => props.layout === "phone";
   const { available, machines, runtimes, summary, scope, people } =
     useSettingsOverview(() => onlyMode(props.paletteId) ?? props.theme);
@@ -229,13 +229,17 @@ function SettingsSession(props: SettingsProps): JSX.Element {
             />
             <If when={host.can("agents.configureRuntime") && scope.online()}>
               <Button
-                label={uiText("runtimeAddCustomAcp")}
+                label={uiText("runtimeAdd")}
+                disabled={
+                  host.can("agents.runtimes") &&
+                  !Array.isArray(runtimes.runtimes(machine()))
+                }
                 size={actionSize()}
                 style={actionStyle()}
                 icon="plus"
                 tone="plain"
                 onPress={() => {
-                  addCustomAcp.set(true);
+                  addRuntime.set(true);
                 }}
               />
             </If>
@@ -514,7 +518,7 @@ function SettingsSession(props: SettingsProps): JSX.Element {
                       listing={runtimes}
                       phone={phone()}
                       header={pageHeader(current())}
-                      addCustomOpen={addCustomAcp}
+                      addOpen={addRuntime}
                     />
                   </SmoothScroll>
                 )}

@@ -105,7 +105,7 @@ pub fn ac_find_in_augmented_path(
     }
     for i in 0..cmd.len() {
         if cmd.byte(i) == '/' {
-            return if places_is_exec_file(cmd) { .Some(cmd.clone()) } else { .None }
+            return if mcli_is_user_executable(cmd) { .Some(cmd.clone()) } else { .None }
         }
     }
     let norm_managed = match exclude_managed_data_dir {
@@ -123,7 +123,7 @@ pub fn ac_find_in_augmented_path(
             }
         }
         let cand = std.path.join(dir, cmd)
-        if places_is_exec_file(cand) {
+        if mcli_is_user_executable(cand) {
             return .Some(cand)
         }
     }

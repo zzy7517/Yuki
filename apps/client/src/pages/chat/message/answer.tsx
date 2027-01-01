@@ -1,6 +1,15 @@
+import type {
+  AgentRuntime,
+  AgentRuntimeInfo,
+  MachineView,
+} from "@yuki/client-contracts";
+import { runtimeName } from "../../../services/machine-refusal";
+import { RuntimeConnectionDialog } from "../../settings/runtimes/connection-dialog";
+import { createRuntimeListing } from "../../settings/runtimes/listing";
 import {
   type JSX,
   createMotion,
+  signal,
   effect,
   reduceMotion,
   cleanup,
@@ -23,7 +32,7 @@ import {
 } from "../../../ui";
 import type { MessagePart } from "./model";
 import { latestPlanOf, InlinePlan } from "./plan";
-import { replyFailure } from "../reply-failure";
+import { missingRemoteCli, replyFailure } from "../reply-failure";
 import { uiText } from "../../../i18n";
 import { chatText } from "../../../components/editor";
 import { CaptainReview } from "../captain-review";
@@ -66,6 +75,48 @@ function StreamingCaret(): JSX.Element {
     />
   );
 }
+function ConfigureRuntime(props: {
+  machine: MachineView;
+  runtime: AgentRuntime;
+  phone: boolean;
+}): JSX.Element {
+  const listing = createRuntimeListing();
+  const opened = signal<AgentRuntimeInfo | undefined>();
+  const check = async (): Promise<void> => {
+    const info = await listing.refreshRuntime(props.machine, props.runtime);
+    if (info) {
+      opened.set(info);
+    }
+  };
+  return (
+    <>
+      <Button
+        label={uiText("replyConfigureRuntime")}
+        size={control.sm}
+        labelVariant="caption"
+        busy={listing.probing(props.machine, props.runtime)}
+        onPress={() => void check()}
+      />
+      <If when={listing.error(props.machine)}>
+        {(error) => <WarningLine text={error()} />}
+      </If>
+      <If when={opened()}>
+        {(runtime) => (
+          <RuntimeConnectionDialog
+            mode={{ kind: "builtin", runtime: runtime() }}
+            machine={props.machine}
+            listing={listing}
+            phone={props.phone}
+            onClose={() => {
+              opened.set(undefined);
+            }}
+          />
+        )}
+      </If>
+    </>
+  );
+}
+
 export function MessageAnswer(input: MessagePart): JSX.Element {
   const model = input.model;
   const {
@@ -87,7 +138,55 @@ export function MessageAnswer(input: MessagePart): JSX.Element {
   } = model;
   let reply: ViewRef | undefined = undefined;
   const activePlan = computed(() => latestPlanOf(content().steps));
-  const failure = (): string => replyFailure(item(), props.sameFailureAsNext);
+  const missing = computed(() =>
+    item().status === "failed" ? missingRemoteCli(item()) : undefined,
+  );
+  const remote = (): MachineView | undefined => {
+    const agent = model.host.agent(item().agentId);
+    if (
+      agent?.machineId === undefined ||
+      agent.runtime !== missing()?.runtime
+    ) {
+      return undefined;
+    }
+    return model.host
+      .list<MachineView>("machines")
+      .find(
+        (machine) =>
+          machine.kind !== "primary" && machine.id === agent.machineId,
+      );
+  };
+  const setup = computed(
+    (): { machine: MachineView; runtime: AgentRuntime } | undefined => {
+      const cli = missing();
+      if (
+        !cli ||
+        props.readOnly === true ||
+        !model.host.can("agents.runtimes") ||
+        !model.host.can("agents.configureRuntime")
+      ) {
+        return undefined;
+      }
+      const machine = remote();
+      return machine?.status === "online"
+        ? { machine, runtime: cli.runtime }
+        : undefined;
+    },
+  );
+  const failure = (): string => {
+    const cli = missing();
+    if (!cli) {
+      return replyFailure(item(), props.sameFailureAsNext);
+    }
+    const machine = remote();
+    return machine
+      ? uiText("replyMissingCli", {
+          machine: machine.name,
+          runtime: runtimeName(cli.runtime),
+          command: cli.command,
+        })
+      : uiText("replyMissingRemoteCli", { command: cli.command });
+  };
 
   return (
     <>
@@ -98,7 +197,16 @@ export function MessageAnswer(input: MessagePart): JSX.Element {
         <View style={{ gap: space[8], paddingHorizontal: space[2] }}>
           <WarningLine text={failure()} />
           <If when={props.onRetry}>
-            <View style={row}>
+            <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+              <If when={setup()}>
+                {(target) => (
+                  <ConfigureRuntime
+                    machine={target().machine}
+                    runtime={target().runtime}
+                    phone={props.phone}
+                  />
+                )}
+              </If>
               <Button
                 label={uiText("retry")}
                 icon="refresh"

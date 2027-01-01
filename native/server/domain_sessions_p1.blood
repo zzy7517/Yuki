@@ -169,7 +169,7 @@ priv fn domain_sess_probe_native_actions(
         _ => match try host_db_primary_machine_id(db) { .Ok(pm) => pm, .Err(_) => "primary" },
     }
     if (try mcli_load_config(db, machine_id, rec.runtime)) is .Ok(cfg) {
-        if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() && !places_is_exec_file(exp.trim()) {
+        if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() && !mcli_is_user_executable(exp.trim()) {
             return (false, false)
         }
     }

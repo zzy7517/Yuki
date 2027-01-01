@@ -501,6 +501,15 @@ export const chatMessages = {
     "Pi still gave no final answer after one follow-up. Check the work already done before switching models.",
     "已追问一次，Pi 仍未给出最终答复。请先检查已有改动，再换个模型继续。",
   ],
+  replyMissingCli: [
+    "{{machine}} couldn’t start {{runtime}} because it couldn’t find {{command}}.",
+    "{{machine}} 上找不到 {{command}}，无法启动 {{runtime}}。",
+  ],
+  replyMissingRemoteCli: [
+    "The remote machine couldn’t find {{command}}. Check the path in Settings › Runtimes.",
+    "远端机器上找不到 {{command}}，请在「设置 → 运行方式」里检查程序路径。",
+  ],
+  replyConfigureRuntime: ["Configure runtime", "配置运行方式"],
   replyFailed: ["Reply failed.", "回复失败。"],
   replyRestart: [
     "The host restarted before this reply was finished.",

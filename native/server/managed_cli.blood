@@ -804,6 +804,19 @@ priv fn mcli_install_blocking(
 // Execution-Machine Runtime Resolution (Strict 4-Tier Order)
 // ============================================================================
 
+// User-installed commands often link into an npm package or a versioned directory.
+// Blood 0.0.28 returns the leaf link's mode here. Inspect its target but launch
+// with the original name. Never use this for verified managed assets.
+priv fn mcli_user_cli_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .Symlink { return st }
+    std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)?
+}
+
+priv fn mcli_is_user_executable(path: str) -> bool needs { std.sys.Fs } {
+    (try mcli_user_cli_stat(path)) is .Ok(st) && st.kind == .File && (st.mode & 73u16) != 0u16
+}
+
 /// Validates an explicit user-supplied CLI path (supports spaces, symlinks to real executables).
 /// Fails closed if missing, a directory, NUL-containing, or non-executable.
 priv fn mcli_validate_explicit_path(raw_path: str) -> Result<str, (str, str)> needs { std.sys.Fs } {
@@ -811,7 +824,7 @@ priv fn mcli_validate_explicit_path(raw_path: str) -> Result<str, (str, str)> ne
     if trimmed.is_empty() || host_str_has_nul(trimmed) {
         return .Err(("invalid_cli_path", "explicit CLI path cannot be empty or contain NUL"))
     }
-    match try std.sys.Fs.stat(trimmed) {
+    match try mcli_user_cli_stat(trimmed) {
         .Ok(st) => {
             if st.kind != .File {
                 return .Err(("invalid_cli_path", "explicit CLI path is not a regular file: $trimmed"))

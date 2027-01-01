@@ -689,7 +689,11 @@ describe.skipIf(!hasBloodBin)(
 
       // Stage fake `codex` CLI on remote PATH (NO `acp-extension-codex` anywhere!).
       const fakeCodexPath = join(binDir, "codex");
-      writeFileSync(fakeCodexPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      // npm exposes the command through a relative link. Keep that name in CODEX_PATH.
+      writeFileSync(join(binDir, "codex.js"), "#!/bin/sh\nexit 0\n", {
+        mode: 0o700,
+      });
+      symlinkSync("codex.js", fakeCodexPath);
 
       // Stage locally verified LodyAI Codex adapter bundle on the Host (`<dataDir>/adapters/codex/`).
       const markerLog = join(controlDir, "bundled-adapter-spawns.jsonl");

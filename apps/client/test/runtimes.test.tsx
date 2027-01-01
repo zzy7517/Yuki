@@ -296,16 +296,20 @@ test("Add custom ACP tests connection live (testOnly: true) and saves into the r
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Add custom ACP");
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
   await app.waitFor("label:Save custom ACP");
-  await app.type("label:Runtime ID", "deepseek");
   await app.type("label:Display name", "DeepSeek ACP");
-  await app.type("label:Command", "/usr/local/bin/deepseek-acp");
-  await app.type("label:Arguments", "--acp --stdio");
+  await app.type(
+    "label:Launch command",
+    "/usr/local/bin/deepseek-acp --acp --stdio",
+  );
   await app.press("label:Test connection");
   await app.waitFor("text:Connected · 1 model");
   expect(app.texts()[0]).toContain('"testOnly":true');
-  await app.type("label:Arguments", " --quiet");
+  expect(app.texts()[0]).toContain('"runtime":"acp.deepseek-acp"');
+  expect(app.texts()[0]).toContain('"customAcpArgs":["--acp","--stdio"]');
+  await app.type("label:Launch command", " --quiet");
   expect(app.shows("text:Connected · 1 model")).toBe(false);
   await app.press("label:Save custom ACP");
   await app.waitFor("label:DeepSeek ACP, Available");
@@ -321,7 +325,7 @@ test("hosts without agents.configureRuntime gracefully hide custom ACP, local ap
     locale: "en-US",
     urlScheme: "yuki://fixture/no-config",
   });
-  expect(app.shows("label:Add custom ACP")).toBe(false);
+  expect(app.shows("label:Add runtime")).toBe(false);
   expect(app.shows("label:Use local CLI")).toBe(false);
   await app.press("label:Claude Code, Available");
   await app.waitFor("text:Signed in · ada@example.com · max · claude.ai");
@@ -377,7 +381,7 @@ test("switching host tabs probes gpu-box lazily and shows calm offline banner fo
     "The runtimes on attic are listed here once it's back online.",
   );
   expect(app.shows("label:Check again")).toBe(false);
-  expect(app.shows("label:Add custom ACP")).toBe(false);
+  expect(app.shows("label:Add runtime")).toBe(false);
 });
 
 test("checking for an upgrade makes no change until confirmed", async () => {
@@ -560,4 +564,143 @@ test("After approval a slow probe finishes on the same machine without a manual 
   expect(app.texts()[0]).toContain('agents.runtimes {"runtime":"grok"}');
   await app.press("label:Grok Build, Available");
   await app.waitFor("text:Grok Code");
+});
+
+for (const [width, height] of [...sizes, [640, 480] as const]) {
+  test(`Add runtime searches the selected host and offers only its install actions at ${width}`, async () => {
+    const app = await open("./fixtures/runtimes.tsx", {
+      width,
+      height,
+      locale: "en-US",
+    });
+    await app.press("role:tab[gpu-box]");
+    await app.waitFor("label:Codex, Available");
+    await app.press("label:Add runtime");
+    await app.waitFor("label:Search runtimes");
+    await app.type("label:Search runtimes", "pi");
+    expect(app.shows("label:Custom ACP")).toBe(false);
+    await app.press("label:Pi");
+    await app.waitFor("label:Preview install");
+    expect(app.texts()[0]).toContain(
+      'agents.runtimeAccount {"runtime":"pi","machineId":"m-gpu"}',
+    );
+    await app.press("label:Preview install");
+    await app.waitFor("text:Install on this machine");
+    expect(app.shows("label:Confirm")).toBe(false);
+    expect(app.texts()[0]).not.toContain('"action":"install"');
+    const field = expectPresent(app.layout("label:Explicit CLI path >> nth=0"));
+    expect(field.width).toBeGreaterThan(100);
+    expect(field.x + field.width).toBeLessThanOrEqual(width);
+    if (width <= 640) {
+      await app.press("label:All runtimes");
+      await app.waitFor("label:Pi");
+      expect(app.shows("label:Custom ACP")).toBe(false);
+    }
+    app.dispose();
+  });
+}
+
+test("Add runtime previews and confirms managed installation before checking again", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/empty",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Claude Code");
+  await app.waitFor("label:Preview install");
+  await app.press("label:Preview install");
+  await app.waitFor("label:Confirm");
+  expect(app.texts()[0]).not.toContain('"action":"install"');
+  await app.press("label:Confirm");
+  await app.waitFor("text:Sonnet");
+  expect(app.texts()[0]).toContain('"action":"install","confirmed":true');
+  expect(app.texts()[0]).toContain(
+    'agents.runtimes {"runtime":"claude","fresh":true}',
+  );
+});
+
+test("a malformed command or failed test cannot publish a new runtime", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
+  await app.type("label:Launch command", '"missing tool');
+  await app.press("label:Save custom ACP");
+  await app.waitFor(
+    "text:Close the quote or finish the escape in the launch command.",
+  );
+  expect(app.texts()[0]).not.toContain("agents.configureRuntime");
+  await app.type("label:Launch command", '" --stdio ""');
+  await app.press("label:Save custom ACP");
+  await app.waitFor("text:Executable not found");
+  expect(app.texts()[0]).toContain(
+    '"customAcpCommand":"missing tool","customAcpArgs":["--stdio",""],"testOnly":true',
+  );
+  expect(
+    expectPresent(app.texts()[0]).split("agents.configureRuntime"),
+  ).toHaveLength(2);
+  expect(app.shows("label:Save custom ACP")).toBe(true);
+});
+
+test("saving a remote path probes the selected machine before writing to it", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await app.press("role:tab[gpu-box]");
+  await app.waitFor("label:Codex, Available");
+  await app.press("label:Add runtime");
+  await app.press("label:Pi");
+  await app.type("label:Explicit CLI path", "/opt/tools/pi");
+  await app.press("label:Save path");
+  await app.waitFor("text:Sonnet");
+  const calls = expectPresent(app.texts()[0]).split("agents.configureRuntime ");
+  expect(calls).toHaveLength(3);
+  expect(calls[1]).toContain(
+    '{"runtime":"pi","explicitCliPath":"/opt/tools/pi","testOnly":true,"machineId":"m-gpu"}',
+  );
+  expect(calls[2]).toContain(
+    '{"runtime":"pi","explicitCliPath":"/opt/tools/pi","machineId":"m-gpu"}',
+  );
+});
+
+test("an inferred custom runtime ID cannot overwrite an existing command", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
+  await app.type("label:Launch command", "/opt/bin/gemini --acp");
+  await app.press("label:Save custom ACP");
+  await app.waitFor("text:This ID is already in use. Choose another one.");
+  expect(app.texts()[0]).not.toContain("agents.configureRuntime");
+});
+
+test("switching runtimes during a slow connection test cancels the pending save", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
+  await app.type("label:Launch command", "slow-probe");
+  await app.press("label:Save custom ACP");
+  await app.waitFor("label:Testing…");
+  await app.press("label:Claude Code");
+  await app.waitFor("text:Sonnet");
+  await app.wait(650);
+  expect(
+    expectPresent(app.texts()[0]).split("agents.configureRuntime"),
+  ).toHaveLength(2);
+  expect(app.shows("label:Search runtimes")).toBe(true);
+  expect(app.shows("text:Connected · 1 model")).toBe(false);
 });

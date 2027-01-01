@@ -66,7 +66,7 @@ priv fn dsub_find_in_path_str(command: str, path_env: str) -> Option<str> needs 
     }
     for i in 0..command.len() {
         if command.byte(i) == '/' {
-            return if places_is_exec_file(command) { .Some(command.clone()) } else { .None }
+            return if mcli_is_user_executable(command) { .Some(command.clone()) } else { .None }
         }
     }
     let n = path_env.len()
@@ -79,7 +79,7 @@ priv fn dsub_find_in_path_str(command: str, path_env: str) -> Option<str> needs 
         let dir = host_str_slice(path_env, pos, end)
         if !dir.is_empty() {
             let cand = std.path.join(dir, command)
-            if places_is_exec_file(cand) {
+            if mcli_is_user_executable(cand) {
                 return .Some(cand)
             }
         }
@@ -346,7 +346,7 @@ priv fn dsub_start_antigravity_probe(
     let cli_bin: Option<str> = match cli_override {
         .Some(p) if !p.trim().is_empty() => {
             let trimmed = p.trim().clone()
-            if places_is_exec_file(trimmed) { .Some(trimmed) } else { .None }
+            if mcli_is_user_executable(trimmed) { .Some(trimmed) } else { .None }
         },
         _ => dsub_find_in_env_path("agy", env_pairs),
     }
@@ -588,7 +588,7 @@ priv fn dsub_start_vibe_probe(
     timeout_ns: u64,
 ) -> Result<DsubStartedProbe, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let installed = match cli_override {
-        .Some(p) if !p.trim().is_empty() => places_is_exec_file(p.trim()),
+        .Some(p) if !p.trim().is_empty() => mcli_is_user_executable(p.trim()),
         _ => dsub_find_in_env_path("vibe-acp", env_pairs).is_some()
             || dsub_find_in_env_path("vibe", env_pairs).is_some(),
     }
