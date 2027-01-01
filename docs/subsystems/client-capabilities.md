@@ -42,7 +42,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [添加运行方式](../../apps/client/src/pages/settings/runtimes/add-runtime-dialog.tsx)以当前在线机器为目标。桌面并排显示可搜索的内置运行方式和配置表单，窄屏从列表进入表单，返回保留搜索词。内置项来自该机器的清单。缺少程序时可以重新探测或指定路径。主机声明账号与管理能力时，仅有 `plan` 就显示启动诊断，同时有 `install` 才允许预览并确认安装。[本机安装与升级](../../native/server/domain_agents_admin.blood)只为匹配当前平台且有固定 SHA-256 的制品声明操作。缺少校验值时可手动安装后重新探测或指定路径。主机返回 `unsupported_runtime` 的条目只展示限制原因，不列入未安装分组。
 
-自定义 ACP 用一条启动命令录入程序与参数，支持引号和空参数，默认从显示名或程序名生成可修改的 ID，阻止覆盖同机已有 ID。保存自定义命令或非空指定路径前，以相同目标和参数调用 `agents.configureRuntime` 的 `testOnly` 模式。可用或待登录时才写入，切换选项或修改草稿后丢弃旧探测。见[运行方式交互测试](../../apps/client/test/runtimes.test.tsx)。
+自定义 ACP 用一条启动命令录入程序与参数，保留引号内空白、空参数和 Windows 路径分隔符，默认从显示名或程序名生成可修改的 ID。保存自定义命令或非空指定路径前，以相同目标和参数调用 `agents.configureRuntime` 的 `testOnly` 模式。可用或待登录时才写入，切换选项或修改草稿后丢弃旧探测。新建自定义 ACP 时探测和写入都带 `createOnly`。旧主机没有确认该标志时停止写入。写入时同机 ID 已被占用则保留草稿，提示换一个 ID。编辑已有配置不带该标志。路径框回车与保存按钮共用提交条件。见[运行方式交互测试](../../apps/client/test/runtimes.test.tsx)。
 
 [聊天失败提示](../../apps/client/src/pages/chat/message/answer.tsx)识别远端启动时缺失 CLI 的诊断。消息可重试、智能体运行方式仍匹配、远端在线且主机支持探测和配置时，用户可直接打开对应的连接弹窗。关闭后由用户决定是否重试消息，见[聊天交互测试](../../apps/client/test/chat-task-navigation.test.tsx)。
 

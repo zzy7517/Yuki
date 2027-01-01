@@ -233,6 +233,10 @@ export function parseCommandArgs(raw: string): string[] | undefined {
   let started = false;
   for (const ch of raw) {
     if (escaped) {
+      // Preserve path separators, including the leading pair of a UNC path.
+      if (!/[\s"'\\]/u.test(ch) || (ch === "\\" && current === "")) {
+        current += "\\";
+      }
       current += ch;
       escaped = false;
       continue;
@@ -280,7 +284,9 @@ export function formatCommandArgs(args: readonly string[] | undefined): string {
   }
   return args
     .map((arg) =>
-      arg === "" || /[\s"'\\]/u.test(arg) ? JSON.stringify(arg) : arg,
+      arg === "" || /[\s"'\\]/u.test(arg)
+        ? `'${arg.replaceAll("'", String.raw`'\''`)}'`
+        : arg,
     )
     .join(" ");
 }

@@ -3,7 +3,11 @@ import { expect, open, test } from "nsh/test";
 import { logoSource } from "../src/components/model-logos";
 import { providerLogos } from "../src/components/provider-logos.gen";
 import { runtimeLogo } from "../src/components/runtime-logos";
-import { LOGIN_COMMANDS } from "../src/pages/settings/runtimes/status";
+import {
+  LOGIN_COMMANDS,
+  formatCommandArgs,
+  parseCommandArgs,
+} from "../src/pages/settings/runtimes/status";
 
 // The agent editor's Runtime field and Settings -> Runtimes over the scripted host of
 // fixtures/runtimes.tsx: no real runtime or account is asked.
@@ -313,6 +317,9 @@ test("Add custom ACP tests connection live (testOnly: true) and saves into the r
   expect(app.shows("text:Connected · 1 model")).toBe(false);
   await app.press("label:Save custom ACP");
   await app.waitFor("label:DeepSeek ACP, Available");
+  expect(expectPresent(app.texts()[0]).split('"createOnly":true')).toHaveLength(
+    4,
+  );
   expect(app.texts().join("\n")).toContain(
     "/usr/local/bin/deepseek-acp --acp --stdio",
   );
@@ -720,4 +727,79 @@ test("unsupported runtimes explain the limitation without offering installation 
   expect(app.shows("label:Explicit CLI path")).toBe(false);
   expect(app.shows("label:Preview install")).toBe(false);
   expect(app.texts()[0]).not.toContain("agents.runtimeAccount");
+});
+
+test("Enter cannot submit a disabled empty CLI path", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/empty",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Claude Code");
+  await app.type("label:Explicit CLI path", " ");
+  expect(app.enabled("label:Save path")).toBe(false);
+  await app.keyboard.press("enter");
+  expect(app.texts()[0]).not.toContain("agents.configureRuntime");
+});
+
+test("ACP launch commands preserve Windows paths, escaped spaces and literal argument contents", () => {
+  const exe = String.raw`C:\Program Files\Agent\acp.exe`;
+  const file = String.raw`C:\dir\file`;
+  expect(parseCommandArgs(String.raw`"${exe}" --acp ${file} a\ b`)).toEqual([
+    exe,
+    "--acp",
+    file,
+    "a b",
+  ]);
+  const args = [
+    exe,
+    "",
+    String.raw`\\server\share`,
+    "a'b",
+    '"quoted"',
+    "tab\there",
+    "a\nb",
+    "C:\\dir\\",
+  ];
+  expect(parseCommandArgs(formatCommandArgs(args))).toEqual(args);
+  expect(parseCommandArgs("unfinished\\")).toBeUndefined();
+});
+
+test("a conflicting save keeps the draft open and asks for another ID", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/conflict",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
+  await app.type("label:Launch command", "agent --acp");
+  await app.press("label:Save custom ACP");
+  await app.waitFor("text:This ID is already in use. Choose another one.");
+  expect(app.shows("label:Save custom ACP")).toBe(true);
+});
+
+test("creating ACP on an older host stops after the read-only probe", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/legacy",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
+  await app.type(
+    "label:Launch command",
+    String.raw`"C:\Program Files\Agent\acp.exe" --acp`,
+  );
+  await app.press("label:Save custom ACP");
+  await app.waitFor("text:Update the host before adding a custom ACP.");
+  expect(app.texts()[0]).toContain('"runtime":"acp.acp-exe"');
+  expect(
+    expectPresent(app.texts()[0]).split("agents.configureRuntime"),
+  ).toHaveLength(2);
+  expect(app.texts()[0]).toContain('"testOnly":true');
 });

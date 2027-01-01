@@ -511,6 +511,10 @@ pub fn da_forward_remote_configure_runtime(
         .Ok(v) => v ?? false,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
     }
+    let create_only = match host_json_opt_bool_checked(doc, "createOnly") {
+        .Ok(v) => v ?? false,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
     let remove_flag = match host_json_opt_bool_checked(doc, "remove") {
         .Ok(v) => v ?? false,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
@@ -577,12 +581,16 @@ pub fn da_forward_remote_configure_runtime(
         }
     }
 
+    if create_only && !client.has_capability("runtime.createOnly") {
+        client.close()
+        return .Err { message: "Update the remote daemon to add a custom ACP", problem_code: .Some("runtime_create_unsupported") }
+    }
     let pw = std.json.Writer.with_capacity(256)
     pw.begin_object()
     pw.field_str("runtimeId", runtime_id)
     let forward_keys: Vec<str> = [
         "label", "explicitCliPath", "reuseLocalCli", "autoInstall",
-        "customAcpCommand", "customAcpArgs", "remove", "testOnly",
+        "customAcpCommand", "customAcpArgs", "remove", "testOnly", "createOnly",
     ]
     let fobj = doc
     loop {
@@ -627,6 +635,7 @@ pub fn da_forward_remote_configure_runtime(
             let rw = std.json.Writer.with_capacity(norm_json.len() + 64)
             rw.begin_object()
             rw.field_raw("runtime", norm_json) ?? ()
+            if test_only && create_only { rw.field_bool("createOnly", true) }
             if removed { rw.field_bool("removed", true) }
             rw.end_object()
             let evs: Vec<HostWireOutboundEvent> = if test_only {
@@ -639,6 +648,8 @@ pub fn da_forward_remote_configure_runtime(
         .Err(err) => {
             let pcode = if err.code == BROKER_ERR_UNKNOWN_RUNTIME {
                 "unknown_runtime"
+            } else if err.code == BROKER_ERR_ALREADY_EXISTS {
+                "runtime_id_taken"
             } else if err.code == BROKER_ERR_BAD_REQUEST {
                 "bad_request"
             } else {

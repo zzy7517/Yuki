@@ -33,6 +33,8 @@ SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--st
 
 [用户 CLI 的路径检查](../../native/server/managed_cli.blood)对 PATH 中的命令与显式指定的程序采用同一规则。末级软链接可以指向带执行位的普通文件，启动和[账号探测](../../native/server/remote_daemon_runtime_ext.blood)都沿用原路径。断链、循环、目录和无执行位的目标均不可用。该规则只适用于用户 CLI，托管 Node、adapter 载荷与配置文件仍按各自的可信边界校验。见[事故 249](../../postmortem/249-runtime-cli-symlinks.md)。
 
+添加自定义 ACP 时，[主机](../../native/server/domain_agents_remote.blood)只向声明 `runtime.createOnly` 的守护进程转发带有 `createOnly` 的 `runtime.configure`。远端在写入前检查 ID，已存在时主机返回 `runtime_id_taken`。旧守护进程返回能力不足时提示升级，保留原有编辑和移除流程。
+
 [远端会话启动](../../native/server/remote_daemon_runtime.blood)在执行机解析自定义 ACP 的命令、参数、原生直连程序路径以及托管 LodyAI adapter（`codex` / `claude`，声明能力 `runtime.managedAdapter`）。主机不再对 `codex` / `claude` 硬编码裸 `acp-extension-*`，而是在启动前把本机离线校验通过的跨平台 adapter 包按 SHA-256 原子同步到远端 `<remoteRoot>/adapters/<runtime>/<version>/`；远端守护进程使用 `<remoteRoot>/runtimes/node-*-<platform>-<arch>/bin/node` 或 `<remoteRoot>/node/` 下的托管 Node 启动，并注入 `CODEX_PATH` / `CLAUDE_CODE_EXECUTABLE`（缺失托管 Node 或包篡改直接失败关闭，不回退全局 PATH `node`）。主机无需为新建的 `acp.<slug>` 再保存一份命令。[定向测试](../../native/server/runtime_config_tests.blood)与[端到端回归](../../apps/host/test/blood-remote-chat-exec.test.ts)覆盖配置损坏、体积限制、撤销授权、路径覆盖与托管 adapter 同步启动（见[复盘 247](../../postmortem/247-remote-ssh-managed-adapter-launch.md)）。
 
 ## 主要运行路径

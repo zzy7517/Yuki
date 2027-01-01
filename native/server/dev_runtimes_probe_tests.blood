@@ -511,13 +511,15 @@ test "Real remote-daemon Inventory + Models + ControlMaster + private known_host
             ) is .Err { problem_code: .Some("runtime_in_use"), .. }
             db.exec("DELETE FROM schedule WHERE id = 'sch-rem-use';")?
             // `testOnly: true` emits ZERO dirty events.
-            let cfg_args_2 = "{\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"testOnly\":true}"
-            let .Ok { events: test_evs, .. } = da_forward_remote_configure_runtime(
+            let cfg_args_2 = "{\"createOnly\":true,\"runtime\":\"acp.remote-agent\",\"customAcpCommand\":$acp_enc,\"testOnly\":true}"
+            let .Ok { events: test_evs, result_json: preview } = da_forward_remote_configure_runtime(
                 db, rt, "mach-dev",
                 std.json.Cursor.new(cfg_args_2),
                 now_ms + 11i64,
             ) else { assert false; return }
             assert test_evs.is_empty()
+            assert preview.contains("\"createOnly\":true")
+            assert std.sys.Fs.read_text(rpc_log)?.contains("\"createOnly\": true")
             // `remove: true` succeeds when not in use.
             let cfg_args_3 = "{\"runtime\":\"acp.remote-agent\",\"remove\":true}"
             let .Ok { result_json: rm_ok_json, .. } = da_forward_remote_configure_runtime(

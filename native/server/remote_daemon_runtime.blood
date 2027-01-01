@@ -161,6 +161,7 @@ pub fn remote_rt_augment_hello_json(base_hello_json: str) -> str {
         "runtime.inventory",
         "runtime.inventory.batch",
         "runtime.configure",
+        "runtime.createOnly",
         "runtime.managedAdapter",
         "runtime.commands",
         "runtime.skills",
@@ -657,6 +658,13 @@ priv fn remote_rt_handle_configure(
             return
         },
     }
+    let create_only = match host_json_opt_bool_checked(params, "createOnly") {
+        .Ok(b) => b ?? false,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return
+        },
+    }
     let remove_flag = match host_json_opt_bool_checked(params, "remove") {
         .Ok(b) => b ?? false,
         .Err(msg) => {
@@ -676,6 +684,10 @@ priv fn remote_rt_handle_configure(
             return
         },
     }
+    if create_only && configs.contains(runtime_id) {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_ALREADY_EXISTS, "Runtime '$runtime_id' already exists", .None)
+        return
+    }
     let cand = configs.lookup(runtime_id) ?? remote_rt_default_config(runtime_id)
     let removed = if remove_flag {
         true
@@ -689,6 +701,10 @@ priv fn remote_rt_handle_configure(
         }
     }
 
+    if create_only && (!is_custom || removed) {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "createOnly requires a new custom ACP", .None)
+        return
+    }
     if !test_only {
         if removed || remote_rt_config_is_empty(cand) {
             let _ = configs.remove(runtime_id)

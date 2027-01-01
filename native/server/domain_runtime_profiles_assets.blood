@@ -1273,7 +1273,7 @@ priv fn remote_rt_patch_config(mut cfg: RemoteRuntimeConfig, doc: std.json.Curso
                 cfg.custom_acp_command = value
                 remove = cfg.runtime_id.starts_with("acp.") && cfg.custom_acp_command.is_none()
             }
-        } else if key != "runtimeId" && key != "runtime" && key != "remove" && key != "testOnly" {
+        } else if key != "runtimeId" && key != "runtime" && key != "remove" && key != "testOnly" && key != "createOnly" {
             return .Err("Unknown configuration field '$key'")
         }
     }

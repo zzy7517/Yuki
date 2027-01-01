@@ -1156,6 +1156,10 @@ pub fn da_handle_configure_runtime(
         .Ok(v) => v ?? false,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
+    let create_only = match host_json_opt_bool_checked(doc, "createOnly") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
     let remove_flag = match host_json_opt_bool_checked(doc, "remove") {
         .Ok(v) => v ?? false,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1170,12 +1174,18 @@ pub fn da_handle_configure_runtime(
         .Ok(c) => c,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    if create_only && test_only && cfg.custom_acp_command.is_some() {
+        return .Err { message: "Runtime '$runtime' already exists", problem_code: .Some("runtime_id_taken") }
+    }
     let custom_cmd_explicit_null = match ac_apply_mcli_config_doc(mut cfg, doc, runtime) {
         .Ok(v) => v,
         .Err(e) => return e,
     }
 
     let wants_remove = remove_flag || (is_custom_acp && custom_cmd_explicit_null)
+    if create_only && (!is_custom_acp || wants_remove) {
+        return .Err { message: "createOnly requires a new custom ACP", problem_code: .Some("invalid_args") }
+    }
     if wants_remove {
         if !is_custom_acp {
             return .Err {
@@ -1277,18 +1287,26 @@ pub fn da_handle_configure_runtime(
             .None
         }
         let info_json = ac_encode_runtime_info_with_probe(res, .None, test_probe, false)
-        return .Ok { result_json: "{\"runtime\":$info_json}", events: [] }
+        let guard = if create_only { ",\"createOnly\":true" } else { "" }
+        return .Ok { result_json: "{\"runtime\":$info_json$guard}", events: [] }
     }
 
     // Persistent save + cache invalidation + dirty `"agents"` event.
     let save_res = try db.with_transaction() {
-        mcli_save_config(db, cfg, now_ms)?
-        if is_custom_acp && label_arg is .Some(lbl_opt) {
-            ac_save_custom_acp_label(db, machine_id, runtime, lbl_opt, now_ms)?
+        // A successful probe does not reserve the ID. Check under BEGIN IMMEDIATE.
+        let taken = create_only && mcli_load_config(db, machine_id, runtime)?.custom_acp_command.is_some()
+        if !taken {
+            mcli_save_config(db, cfg, now_ms)?
+            if is_custom_acp && label_arg is .Some(lbl_opt) {
+                ac_save_custom_acp_label(db, machine_id, runtime, lbl_opt, now_ms)?
+            }
         }
+        taken
     }
-    if save_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    match save_res {
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Ok(true) => return .Err { message: "Runtime '$runtime' already exists", problem_code: .Some("runtime_id_taken") },
+        .Ok(false) => (),
     }
     model_catalog_invalidate(mut rt.subs, machine_id, runtime, .None)
 
