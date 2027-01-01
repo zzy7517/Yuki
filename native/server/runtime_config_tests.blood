@@ -320,3 +320,65 @@ test "Remote runtime config: session.start resolves bundled Lody adapter, custom
         assert remote_rt_prepare_session_start(state, remote_with_path, bare_acp_req.view_of()).is_err()
     }
 }
+
+test "Remote runtime config: session.start uses linked CLIs in the remote login PATH" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-linked-cli")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "remote-linked-cli")
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), host_now_ms(), std.sys.Clock.now())
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let bin = std.path.join(root, ".local/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        remote.login_env.overlay.insert("HOME", root.clone())
+        remote.login_env.overlay.insert("PATH", bin.clone())
+        let target = devrt_write_exec(root, "vendor", "#!/bin/sh\nexit 0\n")?
+        let _ = devrt_write_exec(bin, "acp-extension-codex", "#!/bin/sh\nexit 0\n")?
+        for (runtime, cmd) in [("codex", "codex"), ("grok", "grok"), ("antigravity", "agy")] {
+            let exe = std.path.join(bin, cmd)
+            if runtime == "codex" { std.sys.Fs.symlink("../../vendor", exe)? }
+            else { std.sys.Fs.symlink(target, exe)? }
+            let req = host_str_bytes("{\"params\":{\"runtimeId\":\"$runtime\",\"options\":{\"driverProtocol\":\"acp\"}}}")
+            let .Ok(.Some(wire)) = remote_rt_prepare_session_start(state, remote, req.view_of()) else { assert false; return }
+            let doc = std.json.Value.parse(wire.into_str_lossy())?
+            let opts = doc.get("params")?.get("blood")?
+            if runtime == "codex" {
+                assert std.json.encode<std.json.Value>(opts.get("envPairs")?).contains("CODEX_PATH=$exe")
+            } else {
+                assert opts.get("acpCommand")?.as_str() == .Some(exe)
+            }
+        }
+    }
+}
+
+test "Remote runtime config: explicit CLI links must reach an executable file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-cli-link")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let _ = devrt_write_exec(root, "grok", "#!/bin/sh\nexit 0\n")?
+        std.sys.write_text("$root/plain", "not executable")?
+        let env: Map<str, str> = Map.new()
+        env.insert("PATH", root.clone())
+        let cfg = remote_rt_default_config("grok")
+        for name in ["grok", "plain", "missing", ".", "loop"] {
+            let link = "$root/link-$name"
+            std.sys.Fs.symlink(if name == "loop" { link.clone() } else { name.clone() }, link)?
+            cfg.explicit_cli_path = .Some(link.clone())
+            let (path, _, _, err) = remote_rt_resolve_cli_with_config(
+                "grok", remote_rt_lookup_runtime("grok"), .Some(cfg.clone()), env, root,
+            )
+            if name == "grok" {
+                assert path == .Some(link.clone())
+                assert mcli_validate_explicit_path(link).is_ok()
+            } else {
+                assert path.is_none() && err == .Some("invalid_cli_path")
+                assert mcli_validate_explicit_path(link).is_err()
+            }
+        }
+    }
+}

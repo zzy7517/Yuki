@@ -296,3 +296,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 246  | 2026-12-31 | [远端数据目录链接到数据盘时聊天启动失败](246-remote-session-linked-root.md)                                                            | 本地排查          |
 | 247  | 2026-12-31 | [远端 SSH 启动 Codex/Claude 会话找不到 acp-extension](247-remote-ssh-managed-adapter-launch.md)                                        | 本地排查          |
 | 248  | 2026-12-31 | [远端任务工作区读取持续失败](248-remote-task-workspace-read-failure.md)                                                                | 本地排查          |
+| 249  | 2026-12-31 | [远端已安装的 CLI 被误报为缺失](249-runtime-cli-symlinks.md)                                                                           | 本地排查          |

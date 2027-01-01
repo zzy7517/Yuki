@@ -389,7 +389,7 @@ priv fn ab_find_in_inherited_path(command: str, inherited: Vec<str>) -> Option<s
     }
     for i in 0..command.len() {
         if command.byte(i) == '/' {
-            return if places_is_exec_file(command) { .Some(command.clone()) } else { .None }
+            return if mcli_is_user_executable(command) { .Some(command.clone()) } else { .None }
         }
     }
     let path_val: Option<str> = .None
@@ -409,7 +409,7 @@ priv fn ab_find_in_inherited_path(command: str, inherited: Vec<str>) -> Option<s
         let dir = host_str_slice(path_env, pos, end)
         if !dir.is_empty() {
             let cand = std.path.join(dir, command)
-            if places_is_exec_file(cand) {
+            if mcli_is_user_executable(cand) {
                 return .Some(cand)
             }
         }
@@ -439,7 +439,7 @@ priv fn ab_resolve_vendor_cli(
 ) -> Option<str> needs { std.sys.Fs } {
     if explicit_cli is .Some(p) && !p.trim().is_empty() {
         let t = p.trim()
-        return if places_is_exec_file(t) { .Some(t) } else { .None }
+        return if mcli_is_user_executable(t) { .Some(t) } else { .None }
     }
     if ab_vendor_locator_env_key(runtime) is .Some(loc_key) {
         if ab_lookup_inherited_env(inherited, loc_key) is .Some(loc_val) {

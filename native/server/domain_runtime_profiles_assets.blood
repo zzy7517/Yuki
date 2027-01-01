@@ -1400,7 +1400,7 @@ pub fn remote_rt_resolve_exec_in_env(cmd: str, pairs: Vec<str>) -> Option<str> n
     let t = cmd.trim()
     if t.is_empty() || host_str_has_nul(t) { return .None }
     if host_str_contains_byte(t, '/') {
-        return if places_is_exec_file(t) { .Some(t) } else { .None }
+        return if mcli_is_user_executable(t) { .Some(t) } else { .None }
     }
     ab_find_in_inherited_path(t, pairs)
 }
