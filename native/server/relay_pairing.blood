@@ -1236,16 +1236,6 @@ priv fn relay_srv_bind_tcp(
     (raw, actual_port)
 }
 
-/// Probes binding `0.0.0.0:preferred_port` (falling back to port `0` on `EADDRINUSE`) and returns
-/// the bound port, immediately closing the probe socket. Used as offline fallback when no live bridge exists.
-pub fn host_relay_server_probe_local_port(
-    preferred_port: u16,
-) -> u16 needs { std.sys.Net } fails { ServerError } {
-    let (fd, actual) = relay_srv_bind_tcp("0.0.0.0", preferred_port, true)?
-    host_fd_close(fd)
-    actual
-}
-
 priv fn relay_srv_valid_host_id_seg(s: str) -> bool {
     host_relay_valid_device_id(s)
 }

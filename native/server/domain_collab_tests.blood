@@ -1165,15 +1165,9 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
             _ => assert false,
         }
 
-        // 3. `relay.startLocal` activates local managed LAN relay mode.
-        match domain_relay_devbox_dispatch(db, mut rt, "relay", "startLocal", "{}", owner, now + 200) {
-            .Some(.Ok { result_json, .. }) => {
-                assert result_json.contains("\"configured\":true")
-                assert result_json.contains("\"managedLocal\":true")
-                assert result_json.contains("\"status\":\"connected\"")
-            },
-            _ => assert false,
-        }
+        // No live bridge here. A port probe cannot replace a running local relay.
+        assert domain_relay_devbox_dispatch(db, mut rt, "relay", "startLocal", "{}", owner, now + 200)
+            is .Some(.Err { problem_code: .Some("local_relay_failed"), .. })
 
         // 4. `relay.createPairingCode` issues v2 `yuki://pair?v=2&code=...` URI and stores invite in `yuki.sqlite`.
         match domain_relay_devbox_dispatch(
@@ -1235,7 +1229,7 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
             .None => { assert false; WireTargetSnapshot.from_pairs([]) },
         }
         assert snap.sections.len() == 2
-        assert snap.sections[0].name == "status" && snap.sections[0].json.contains("\"managedLocal\":true")
+        assert snap.sections[0].name == "status" && snap.sections[0].json.contains("\"url\":\"wss://relay.example.com:8443\"")
         assert snap.sections[1].name == "devices" && snap.sections[1].json.contains("\"revokedAt\":${now + 500}")
 
         // 7. `relay.devbox` & `relay.devboxPair`: local_only guard, ssh_host_changed check, and valid ticket/pair URI.

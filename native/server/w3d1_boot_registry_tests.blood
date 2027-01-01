@@ -203,6 +203,20 @@ test "W3D1-3: host_boot_run_startup_hooks and host_boot_resolve_relay_config exe
         let now = 1_700_100_000_000i64
         w3d1_seed_base_db(db, tmp.path(), now)?
 
+        // Node settings were JSON scalars. Local mode stored a null URL and secret.
+        let _ = host_db_set_setting(db, "relay.mode", "\"local\"", now)?
+        let _ = host_db_set_setting(db, "relay.url", "null", now)?
+        let _ = host_db_set_setting(db, "relay.joinSecret", "null", now)?
+        let legacy = host_relay_boot_load_config(db)?
+        assert legacy.mode == "local" && legacy.url.is_none() && legacy.join_secret.is_none()
+        let _ = host_db_set_setting(db, "relay.mode", "null", now)?
+        assert !host_relay_boot_load_config(db)?.configured
+        let _ = host_db_set_setting(db, "relay.mode", "\"external\"", now)?
+        let _ = host_db_set_setting(db, "relay.url", "\"https://Relay.Example.test/\"", now)?
+        let _ = host_db_set_setting(db, "relay.joinSecret", "\"legacy-secret\"", now)?
+        let (saved_url, saved_secret) = host_boot_resolve_relay_config(db, .None, .None)
+        assert saved_url == .Some("wss://relay.example.test") && saved_secret == .Some("legacy-secret")
+
         // 1. Persisted `relay.config` resolution via `host_boot_resolve_relay_config` (`host_relay_boot_load_config`).
         let _ = host_db_set_setting(
             db,

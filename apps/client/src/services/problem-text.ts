@@ -87,6 +87,12 @@ export function problemText(
 ): string {
   if (problem instanceof WireError && problem.problem !== undefined) {
     switch (problem.problem.code) {
+      case "no_lan_network":
+        return uiText("relayNoLan");
+      case "local_relay_failed":
+        return uiText("relayStartFailed");
+      case "relay_not_connected":
+        return uiText("relayPairRequiresConnection");
       case "task_subtasks_changed":
         return uiText("taskSubtasksChanged");
       case "runtime_id_taken":

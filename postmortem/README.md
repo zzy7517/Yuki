@@ -301,3 +301,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 251  | 2027-01-01 | [运行方式设置显示无法执行的操作和错误的登录状态](251-runtime-setup-capabilities.md)                                                    | #474 合入后验证   |
 | 252  | 2027-01-01 | [多种智能体的聊天正文等到结束才出现](252-blood-chat-streaming.md)                                                                      | 用户反馈          |
 | 253  | 2027-01-01 | [两个窗口添加同名 ACP 会覆盖配置](253-custom-acp-overwrite.md)                                                                         | #474 合入后验证   |
+| 254  | 2027-01-01 | [手机配对显示 ws://null，开启后拿不到二维码](254-local-relay-start.md)                                                                 | 用户反馈          |

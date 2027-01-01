@@ -30,6 +30,7 @@ import {
   Label,
   row,
   Selectable,
+  Segmented,
   SmoothScroll,
   control,
   space,
@@ -41,6 +42,7 @@ import { relayStatusText, relayStatusTone } from "./overview";
 /** Width of the Relay WebSocket URL field off phones. */
 const relayUrlFieldWidth = 264;
 
+type Route = "local" | "external";
 type RelayAction = "configure" | "disconnect" | "local" | "pair" | "revoke";
 
 /**
@@ -70,55 +72,83 @@ export function RemoteAccessSettings(props: {
     devices().filter((d) => d.revokedAt === null);
 
   const urlDraft = signal("");
-  const relayOnly = signal(true);
+  const preferLan = signal(false);
   const pendingAction = signal<RelayAction | undefined>();
   const pairing = signal<RelayPairingCodeView | undefined>();
   const failure = signal("");
   const revoking = signal<RelayDeviceView | undefined>();
   const revokeError = signal("");
 
-  const busy = (): boolean => pendingAction() !== undefined;
-  const connected = (): boolean => status()?.status === "connected";
-  const urlDirty = (): boolean => {
-    const trimmed = urlDraft().trim();
-    return Boolean(trimmed) && trimmed !== (status()?.url ?? "");
-  };
-  // At most one primary button on screen at a time (DESIGN §3): once connected to the entered
-  // relay and pairing is supported, generating a QR code becomes the primary action; when not
-  // connected and built-in local relay is supported, one-click start + QR is the primary action.
-  const primaryIsPairing = (): boolean =>
-    connected() && canPair() && !urlDirty();
-  const primaryIsLocalPair = (): boolean =>
-    !connected() && canStartLocal() && canPair() && !urlDirty();
   const buttonSize = (): 28 | undefined =>
     props.phone ? control.md : undefined;
+  const busy = (): boolean => pendingAction() !== undefined;
+  const connected = (): boolean => status()?.status === "connected";
+  const selected = signal<Route>();
+  const editing = signal(false);
+  const activeRoute = (): Route | undefined => {
+    const current = status();
+    if (current?.configured !== true) {
+      return undefined;
+    }
+    return current.managedLocal === true ? "local" : "external";
+  };
+  const route = (): Route =>
+    selected() ?? activeRoute() ?? (canStartLocal() ? "local" : "external");
+  const local = (): boolean => route() === "local";
+  const ready = (): boolean => connected() && route() === activeRoute();
+  const canConnect = (): boolean =>
+    !busy() &&
+    Boolean(urlDraft().trim()) &&
+    (urlDraft().trim() !== status()?.url || status()?.status === "error");
+  const showAddress = (): boolean =>
+    !local() && canConfigure() && (!ready() || editing());
+
+  function chooseRoute(next: Route): void {
+    if (busy() || next === route()) {
+      return;
+    }
+    selected.set(next);
+    editing.set(false);
+    failure.set("");
+    pairing.set(undefined);
+  }
 
   let lastSyncedUrl: string | undefined;
   effect(() => {
-    const currentUrl = status()?.url ?? "";
-    if (currentUrl !== lastSyncedUrl) {
-      lastSyncedUrl = currentUrl;
-      urlDraft.set(currentUrl);
+    const current = status();
+    const url = current?.managedLocal === true ? "" : (current?.url ?? "");
+    if (url !== lastSyncedUrl) {
+      lastSyncedUrl = url;
+      urlDraft.set(url);
     }
   });
 
-  // The invite and the host nonce must both still be valid.
+  // The call can finish before the relay subscription catches up.
+  const visiblePairing = (): RelayPairingCodeView | undefined => {
+    const code = pairing();
+    return ready() && code?.offer.relay.url === status()?.url
+      ? code
+      : undefined;
+  };
   effect(() => {
     const code = pairing();
     if (!code) {
       return;
     }
-    const current = status();
     const remaining =
       Math.min(code.expiresAt, pairingExpiry(code.offer)) - Date.now();
-    if (
-      current?.status !== "connected" ||
-      current.url !== code.offer.relay.url ||
-      remaining <= 0
-    ) {
+    if (remaining <= 0) {
       pairing.set(undefined);
       return;
     }
+    let displayed = false;
+    effect(() => {
+      if (visiblePairing() === code) {
+        displayed = true;
+      } else if (displayed && pairing() === code) {
+        pairing.set(undefined);
+      }
+    });
     const timer = setTimeout(() => {
       if (pairing() === code) {
         pairing.set(undefined);
@@ -142,44 +172,16 @@ export function RemoteAccessSettings(props: {
   });
 
   async function saveRelay(nextUrl: string | null): Promise<void> {
-    if (busy() || !canConfigure()) {
+    if (busy() || !canConfigure() || (nextUrl !== null && !canConnect())) {
       return;
     }
     pendingAction.set(nextUrl === null ? "disconnect" : "configure");
     failure.set("");
     try {
       await host.call("relay", "configure", { url: nextUrl });
-      if (nextUrl === null) {
-        urlDraft.set("");
-        pairing.set(undefined);
-      } else if (nextUrl !== status()?.url) {
-        pairing.set(undefined);
-      }
-    } catch (problem) {
-      failure.set(problemText(problem, host.names));
-    } finally {
-      pendingAction.set(undefined);
-    }
-  }
-
-  async function startLocalRelay(andPair: boolean): Promise<void> {
-    if (busy() || !canStartLocal()) {
-      return;
-    }
-    pendingAction.set("local");
-    failure.set("");
-    try {
-      await host.call("relay", "startLocal", {});
-      if (andPair && canPair()) {
-        const result = await host.call<RelayPairingCodeView>(
-          "relay",
-          "createPairingCode",
-          { mode: relayOnly() ? "relay-only" : "auto" },
-        );
-        pairing.set(result);
-      } else {
-        pairing.set(undefined);
-      }
+      pairing.set(undefined);
+      editing.set(false);
+      selected.set(undefined);
     } catch (problem) {
       failure.set(problemText(problem, host.names));
     } finally {
@@ -188,16 +190,20 @@ export function RemoteAccessSettings(props: {
   }
 
   async function generatePairing(): Promise<void> {
-    if (busy() || !canPair()) {
+    const start = local() && !ready();
+    if (busy() || !canPair() || (start ? !canStartLocal() : !ready())) {
       return;
     }
-    pendingAction.set("pair");
+    pendingAction.set(start ? "local" : "pair");
     failure.set("");
     try {
+      if (start) {
+        await host.call("relay", "startLocal", {});
+      }
       const result = await host.call<RelayPairingCodeView>(
         "relay",
         "createPairingCode",
-        { mode: relayOnly() ? "relay-only" : "auto" },
+        { mode: local() || !preferLan() ? "relay-only" : "auto" },
       );
       pairing.set(result);
     } catch (problem) {
@@ -263,7 +269,8 @@ export function RemoteAccessSettings(props: {
     return uiText("relayDeviceIdle");
   };
 
-  const shownError = (): string => failure() || (status()?.error ?? "") || "";
+  const shownError = (): string =>
+    failure() || (route() === activeRoute() ? (status()?.error ?? "") : "");
 
   return (
     <View style={grow}>
@@ -295,32 +302,64 @@ export function RemoteAccessSettings(props: {
         >
           <SettingsPageContainer phone={props.phone}>
             {props.header}
-            <PairedHosts phone={props.phone} />
+            <If when={props.phone}>
+              <PairedHosts phone={props.phone} />
+            </If>
             <SettingGroup
-              title={uiText("relayConnectionGroup")}
+              title={uiText("relayPairingGroup")}
               testID="relay-connection-group"
             >
-              <SettingRow
-                testID="relay-status-row"
-                name={uiText("relayConnectionStatus")}
-                hint={connectionHint()}
-                selectable
-              >
-                <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-                  <StatusDot
-                    color={c()[relayStatusTone(status()?.status)]}
-                    running={
-                      status()?.status === "connecting" ||
-                      status()?.status === "reconnecting"
-                    }
-                    failed={status()?.status === "error"}
+              <If when={canStartLocal() && canConfigure() && canPair()}>
+                <SettingRow
+                  wide
+                  name={uiText("relayConnectionGroup")}
+                  hint={uiText(
+                    local() ? "relayLocalReadyHint" : "relayPublicHint",
+                  )}
+                >
+                  <Segmented
+                    subtle
+                    height={props.phone ? control.lg : control.md}
+                    value={route()}
+                    options={[
+                      {
+                        value: "local",
+                        label: uiText("relayUseLocal"),
+                        disabled: busy(),
+                      },
+                      {
+                        value: "external",
+                        label: uiText("relayPublic"),
+                        disabled: busy(),
+                      },
+                    ]}
+                    onChange={chooseRoute}
                   />
-                  <Label variant="small" tone="mutedInk" lines={1}>
-                    {relayStatusText(status()?.status)}
-                  </Label>
-                </View>
-              </SettingRow>
-              <If when={canConfigure()}>
+                </SettingRow>
+              </If>
+              <If when={status()?.configured}>
+                <SettingRow
+                  testID="relay-status-row"
+                  name={uiText("relayConnectionStatus")}
+                  hint={connectionHint()}
+                  selectable
+                >
+                  <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+                    <StatusDot
+                      color={c()[relayStatusTone(status()?.status)]}
+                      running={
+                        status()?.status === "connecting" ||
+                        status()?.status === "reconnecting"
+                      }
+                      failed={status()?.status === "error"}
+                    />
+                    <Label variant="small" tone="mutedInk" lines={1}>
+                      {relayStatusText(status()?.status)}
+                    </Label>
+                  </View>
+                </SettingRow>
+              </If>
+              <If when={showAddress()}>
                 <SettingRow
                   wide
                   name={uiText("relayUrlLabel")}
@@ -332,68 +371,117 @@ export function RemoteAccessSettings(props: {
                     value={urlDraft()}
                     onChange={urlDraft.set}
                     onSubmit={() => {
-                      const trimmed = urlDraft().trim();
-                      if (trimmed && !busy()) {
-                        void saveRelay(trimmed);
-                      }
+                      void saveRelay(urlDraft().trim());
                     }}
                     style={settingFieldStyle(relayUrlFieldWidth)}
                   />
                 </SettingRow>
-                <SettingCell
-                  style={{
-                    ...row,
-                    gap: space[8],
-                    paddingHorizontal: space[16],
-                    paddingVertical: space[12],
-                    justifyContent: props.phone ? "flex-start" : "flex-end",
-                    flexWrap: "wrap",
-                  }}
+              </If>
+              <If when={ready() && !local() && canPair() && !editing()}>
+                <SettingRow
+                  name={uiText("relayForceModeLabel")}
+                  hint={uiText("relayForceModeHint")}
                 >
-                  <If
-                    when={
-                      canStartLocal() &&
-                      status()?.configured &&
-                      status()?.managedLocal !== true
+                  <ToggleSwitch
+                    label={uiText("relayForceModeLabel")}
+                    checked={preferLan()}
+                    disabled={busy()}
+                    onChange={(checked) => {
+                      preferLan.set(checked);
+                      pairing.set(undefined);
+                    }}
+                  />
+                </SettingRow>
+              </If>
+              <SettingCell
+                style={{
+                  ...row,
+                  gap: space[8],
+                  paddingHorizontal: space[16],
+                  paddingVertical: space[12],
+                  justifyContent: props.phone ? "flex-start" : "flex-end",
+                  flexWrap: "wrap",
+                }}
+              >
+                <If when={canConfigure() && status()?.configured}>
+                  <Button
+                    label={uiText("relayDisconnect")}
+                    tone="plain"
+                    size={buttonSize()}
+                    busy={pendingAction() === "disconnect"}
+                    disabled={busy()}
+                    onPress={() => void saveRelay(null)}
+                  />
+                </If>
+                <If when={ready() && !local() && canConfigure()}>
+                  <Button
+                    label={
+                      editing() ? uiText("cancel") : uiText("relayEditAddress")
                     }
-                  >
-                    <Button
-                      label={uiText("relayUseLocal")}
-                      tone="plain"
-                      size={buttonSize()}
-                      busy={pendingAction() === "local"}
-                      disabled={busy()}
-                      onPress={() => void startLocalRelay(false)}
-                    />
-                  </If>
-                  <If when={status()?.configured}>
-                    <Button
-                      label={uiText("relayDisconnect")}
-                      tone="plain"
-                      size={buttonSize()}
-                      busy={pendingAction() === "disconnect"}
-                      disabled={busy()}
-                      onPress={() => void saveRelay(null)}
-                    />
-                  </If>
+                    tone="plain"
+                    size={buttonSize()}
+                    disabled={busy()}
+                    onPress={() => {
+                      editing.set(!editing());
+                      urlDraft.set(status()?.url ?? "");
+                      failure.set("");
+                      pairing.set(undefined);
+                    }}
+                  />
+                </If>
+                <If when={showAddress()}>
                   <Button
                     label={
                       status()?.status === "error"
                         ? uiText("reconnect")
                         : uiText("relayConnect")
                     }
-                    tone={
-                      primaryIsPairing() || primaryIsLocalPair()
-                        ? "plain"
-                        : "primary"
-                    }
+                    tone="primary"
                     size={buttonSize()}
                     busy={pendingAction() === "configure"}
-                    disabled={busy() || !urlDraft().trim()}
+                    disabled={!canConnect()}
                     onPress={() => void saveRelay(urlDraft().trim())}
                   />
-                </SettingCell>
-              </If>
+                </If>
+                <If when={!ready() && !local() && !canConfigure()}>
+                  <Label variant="small" tone="muted">
+                    {uiText("relayPairRequiresConnection")}
+                  </Label>
+                </If>
+                <If when={visiblePairing()}>
+                  <CopyButton
+                    value={() => pairing()?.uri ?? ""}
+                    label={uiText("relayCopyPairCode")}
+                    tone="plain"
+                    size={buttonSize()}
+                    onError={(problem) => {
+                      failure.set(problemText(problem, host.names));
+                    }}
+                  />
+                </If>
+                <If
+                  when={
+                    canPair() &&
+                    !editing() &&
+                    (ready() || (local() && canStartLocal()))
+                  }
+                >
+                  <Button
+                    label={uiText(
+                      ready()
+                        ? "relayCreatePairCode"
+                        : "relayStartLocalAndPair",
+                    )}
+                    tone="primary"
+                    size={buttonSize()}
+                    busy={
+                      pendingAction() === "local" || pendingAction() === "pair"
+                    }
+                    disabled={busy()}
+                    onPress={() => void generatePairing()}
+                  />
+                </If>
+              </SettingCell>
               <If when={shownError()}>
                 {(message) => (
                   <SettingCell
@@ -407,126 +495,22 @@ export function RemoteAccessSettings(props: {
                   </SettingCell>
                 )}
               </If>
-            </SettingGroup>
-
-            <If when={canPair()}>
-              <SettingGroup
-                title={uiText("relayPairingGroup")}
-                testID="relay-pairing-group"
-              >
-                <If
-                  when={connected()}
-                  else={
-                    <If
-                      when={canStartLocal()}
-                      else={
-                        <SettingCell
-                          testID="relay-pairing-disabled"
-                          style={{
-                            paddingHorizontal: space[16],
-                            paddingVertical: space[12],
-                          }}
-                        >
-                          <Label variant="small" tone="muted">
-                            {uiText("relayPairRequiresConnection")}
-                          </Label>
-                        </SettingCell>
-                      }
-                    >
-                      <SettingCell
-                        testID="relay-pairing-local-start"
-                        style={{
-                          ...row,
-                          gap: space[12],
-                          paddingHorizontal: space[16],
-                          paddingVertical: space[12],
-                          justifyContent: "space-between",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <Label
-                          variant="small"
-                          tone="muted"
-                          style={{ flex: 1, minWidth: 0 }}
-                        >
-                          {uiText("relayLocalReadyHint")}
-                        </Label>
-                        <Button
-                          label={uiText("relayStartLocalAndPair")}
-                          tone={primaryIsLocalPair() ? "primary" : "plain"}
-                          size={buttonSize()}
-                          busy={pendingAction() === "local"}
-                          disabled={busy()}
-                          onPress={() => void startLocalRelay(true)}
-                        />
-                      </SettingCell>
-                    </If>
-                  }
-                >
-                  <SettingRow
-                    name={uiText("relayForceModeLabel")}
-                    hint={uiText("relayForceModeHint")}
-                  >
-                    <ToggleSwitch
-                      label={uiText("relayForceModeLabel")}
-                      checked={relayOnly()}
-                      disabled={busy()}
-                      onChange={relayOnly.set}
-                    />
-                  </SettingRow>
+              <If when={visiblePairing()}>
+                {(code) => (
                   <SettingCell
+                    testID="relay-pairing-code"
                     style={{
-                      ...row,
+                      alignItems: "center",
                       gap: space[8],
                       paddingHorizontal: space[16],
-                      paddingVertical: space[12],
-                      justifyContent: props.phone ? "flex-start" : "flex-end",
-                      flexWrap: "wrap",
+                      paddingVertical: space[16],
                     }}
                   >
-                    <If when={pairing()}>
-                      <CopyButton
-                        value={() => pairing()?.uri ?? ""}
-                        label={uiText("relayCopyPairCode")}
-                        tone="plain"
-                        size={buttonSize()}
-                        onError={(problem) => {
-                          failure.set(problemText(problem, host.names));
-                        }}
-                      />
-                    </If>
-                    <Button
-                      label={uiText("relayCreatePairCode")}
-                      tone={primaryIsPairing() ? "primary" : "plain"}
-                      size={buttonSize()}
-                      busy={pendingAction() === "pair"}
-                      disabled={busy()}
-                      onPress={() => void generatePairing()}
-                    />
+                    <PairingQr uri={code().uri} />
                   </SettingCell>
-                  <If when={pairing()}>
-                    {(code) => (
-                      <SettingCell
-                        testID="relay-pairing-code"
-                        style={{
-                          alignItems: "center",
-                          gap: space[8],
-                          paddingHorizontal: space[16],
-                          paddingVertical: space[16],
-                        }}
-                      >
-                        <PairingQr uri={code().uri} />
-                        <Selectable style={{ maxWidth: "100%" }}>
-                          <Label variant="small" tone="muted" mono>
-                            {code().uri}
-                          </Label>
-                        </Selectable>
-                      </SettingCell>
-                    )}
-                  </If>
-                </If>
-              </SettingGroup>
-            </If>
+                )}
+              </If>
+            </SettingGroup>
 
             <SettingGroup
               title={uiText("relayPairedDevices")}
@@ -590,6 +574,9 @@ export function RemoteAccessSettings(props: {
                 </Each>
               </If>
             </SettingGroup>
+            <If when={!props.phone}>
+              <PairedHosts phone={props.phone} />
+            </If>
           </SettingsPageContainer>
         </SmoothScroll>
       </If>

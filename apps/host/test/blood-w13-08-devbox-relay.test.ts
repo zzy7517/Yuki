@@ -757,7 +757,73 @@ describe.skipIf(process.platform === "win32")(
       };
     }
 
-    const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
+    const skipBlood = !requireBloodBin && !existsSync(bloodServerBin);
+    const test = it.skipIf(skipBlood);
+
+    it.skipIf(skipBlood || process.platform !== "linux")(
+      "a cold host starts a working local relay and immediately pairs a phone",
+      async () => {
+        const dataDir = makeTempDir("yuki-cold-relay-");
+        // Give LAN discovery a deterministic address even on loopback-only CI.
+        writeFileSync(
+          `${dataDir}/ip`,
+          "#!/bin/sh\necho '2: eth0 inet 192.168.1.42/24'\n",
+          { mode: 0o700 },
+        );
+        const authToken = "cold-relay-test";
+        const host = await bootBloodHost({
+          dataDir,
+          authToken,
+          sshDir: dataDir,
+        });
+        const admin = await LocalWireClient.connect(
+          `ws://127.0.0.1:${String(host.port)}/ws`,
+          authToken,
+        );
+        sockets.push(admin.ws);
+        await admin.hello();
+        const disabled = {
+          result: { configured: false, status: "disabled", url: null },
+        };
+        expect(await admin.call("relay", "status")).toMatchObject(disabled);
+        const started = await admin.call("relay", "startLocal");
+        expect(started).toMatchObject({
+          ok: true,
+          result: { status: "connected", managedLocal: true },
+        });
+        const url = stringField(recordField(started, "result"), "url");
+        const pairing = await admin.call("relay", "createPairingCode", {
+          mode: "relay-only",
+        });
+        expect(pairing.ok).toBe(true);
+        const offer = parsePairingOffer(
+          stringField(recordField(pairing, "result"), "uri"),
+        );
+        if (offer === undefined) {
+          throw new Error("Expected a local pairing offer");
+        }
+        expect(offer.relay.url).toBe(url);
+        const phone = await dialPhoneViaRelay({
+          relayWsUrl: `ws://127.0.0.1:${new URL(url).port}`,
+          relayHostId: offer.relayHostId,
+          hostX25519PubB64: offer.hostX25519PubB64,
+          hostEd25519PubB64: offer.hostEd25519PubB64,
+          deviceId: "dev_cold_phone",
+          deviceName: "Cold start phone",
+          deviceKeyPair: await generateEd25519KeyPair(),
+          mode: "pair",
+          credential: offer.relay.inviteToken,
+          pairNonce: offer.pairNonce,
+          resumeToken: randomTokenB64Url(32),
+        });
+        expect(phone.auth.resumeCommitted).toBe(true);
+        await phone.close();
+        await admin.call("relay", "configure", { url: null });
+        await vi.waitFor(async () => {
+          expect(await admin.call("relay", "status")).toMatchObject(disabled);
+        });
+      },
+    );
 
     test("1. Settings-page pairing on Mac Host (preserving Mac SSH runs & isolated DB) + Devbox POST /phone, pairing TTL expiry, immediate revocation eviction & clean re-pairing", async () => {
       const relayDir = makeTempDir("yuki-w13-08-relay1-");
