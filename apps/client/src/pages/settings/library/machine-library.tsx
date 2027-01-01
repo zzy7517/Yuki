@@ -194,7 +194,7 @@ function Connected(props: Props & { machine: MachineView }): JSX.Element {
         target,
         ...(action !== undefined && action !== "" ? { action, input } : {}),
       },
-      { timeoutMs: 125_000 },
+      { timeoutMs: 125_000, blocksHeartbeat: true },
     );
     if (started !== connection) {
       throw new Error(uiText("reviewOffline"));

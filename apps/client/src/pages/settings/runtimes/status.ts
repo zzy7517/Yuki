@@ -132,6 +132,16 @@ export const LOGIN_COMMANDS: Partial<Record<string, string>> = {
  */
 export const RUNTIMES_TIMEOUT_MS = 70_000;
 
+function runtimeCallOptions(
+  host: ReturnType<typeof useHost>,
+  machineId: string | null | undefined,
+): { timeoutMs: number; blocksHeartbeat: boolean } {
+  return {
+    timeoutMs: RUNTIMES_TIMEOUT_MS,
+    blocksHeartbeat: Boolean(machineId) && machineId !== host.primaryId(),
+  };
+}
+
 /**
  * A machine's runtimes (`machineId` undefined or null is the primary). `fresh` asks them again
  * past the host's cache, which keeps a failed answer as long as a good one.
@@ -150,7 +160,7 @@ export async function askRuntimes(
         ? { machineId }
         : {}),
     },
-    { timeoutMs: RUNTIMES_TIMEOUT_MS },
+    runtimeCallOptions(host, machineId),
   );
   return result.runtimes;
 }
@@ -175,7 +185,7 @@ export async function askRuntime(
         ? { machineId }
         : {}),
     },
-    { timeoutMs: RUNTIMES_TIMEOUT_MS },
+    runtimeCallOptions(host, machineId),
   );
   const info = result.runtimes.find((item) => item.id === runtime);
   if (info !== undefined) {
@@ -203,7 +213,7 @@ export async function askRuntimeIds(
         ? { machineId }
         : {}),
     },
-    { timeoutMs: RUNTIMES_TIMEOUT_MS },
+    runtimeCallOptions(host, machineId),
   );
   return (result.ids ?? []).filter((id): id is AgentRuntime =>
     isAgentRuntime(id),
@@ -219,7 +229,7 @@ export async function callConfigureRuntime(
     "agents",
     "configureRuntime",
     args,
-    { timeoutMs: RUNTIMES_TIMEOUT_MS },
+    runtimeCallOptions(host, args.machineId),
   );
   return result;
 }

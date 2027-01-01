@@ -25,6 +25,7 @@ import { problemText } from "../../../services/problem-text";
 import {
   askRuntime,
   askRuntimeIds,
+  askRuntimes,
   callConfigureRuntime,
   isCustomAcpId,
   isInstalledRuntime,
@@ -429,12 +430,9 @@ export function createAgentForm(props: AgentEditorProps) {
         ))
     );
   };
-  // Each runtime is asked on its own. Unrelated host patches must not restart a
-  // creator's probe or discard a retry while the user fills in the form.
-  const canProbe = (): boolean => host.can("agents.runtimes");
-  const probeAvailable = creating
-    ? computed(() => host.state().status === "open" && canProbe())
-    : canProbe;
+  const probeAvailable = computed(
+    () => host.state().status === "open" && host.can("agents.runtimes"),
+  );
   let probeId = 0;
   let lastMachine = machineId();
   effect(() => {
@@ -482,46 +480,48 @@ export function createAgentForm(props: AgentEditorProps) {
   });
   const still = (gen: number, machine: string | null): boolean =>
     gen === probeId && machineId() === machine;
-  async function askOne(
+  async function ask(
     gen: number,
     machine: string | null,
-    id: AgentRuntime,
+    ids: readonly AgentRuntime[],
     fresh: boolean,
   ): Promise<void> {
-    const previous = slotFor(id);
-    slots.set({
-      ...slots(),
-      [id]: {
-        loading: true,
-        failed: false,
-        ...(previous?.info ? { info: previous.info } : {}),
-      },
-    });
+    const pending = { ...slots() };
+    for (const id of ids) {
+      pending[id] = { ...pending[id], loading: true, failed: false };
+    }
+    slots.set(pending);
     try {
-      const info = await askRuntime(host, machine, id, fresh);
+      const rows =
+        ids.length === 1
+          ? [await askRuntime(host, machine, ids[0], fresh)]
+          : await askRuntimes(host, machine, fresh);
       if (!still(gen, machine)) {
         return;
       }
-      slots.set({
-        ...slots(),
-        [id]: { loading: false, failed: false, info },
-      });
+      const next: Record<string, RuntimeSlot> =
+        ids.length === 1 ? { ...slots() } : {};
+      for (const id of ids) {
+        next[id] = {
+          loading: false,
+          failed: false,
+          info: { id, label: runtimeName(id), status: "missing", models: [] },
+        };
+      }
+      for (const info of rows) {
+        next[info.id] = { loading: false, failed: false, info };
+      }
+      slots.set(next);
     } catch (error) {
       if (!still(gen, machine)) {
         return;
       }
-      const kept = slotFor(id)?.info;
-      slots.set({
-        ...slots(),
-        [id]: {
-          loading: false,
-          failed: kept === undefined,
-          ...(kept ? { info: kept } : {}),
-        },
-      });
-      // A retry's failure is said for the runtime on screen. Another runtime's
-      // failure, or a reply for a machine the user has left, is not.
-      if (fresh && id === runtime()) {
+      const next = { ...slots() };
+      for (const id of ids) {
+        next[id] = { ...next[id], loading: false, failed: !next[id]?.info };
+      }
+      slots.set(next);
+      if (fresh && ids.includes(runtime())) {
         probeError.set(problemText(error, host.names));
       }
     }
@@ -532,8 +532,13 @@ export function createAgentForm(props: AgentEditorProps) {
       probeError.set(undefined);
     }
     const known = new Set<AgentRuntime>([runtime(), ...AGENT_RUNTIMES]);
+    // Each filtered SSH call opens a separate connection. The batch also
+    // includes custom runtimes. Local probes can still finish independently.
+    if (machine !== null && machine !== "" && machine !== host.primaryId()) {
+      return ask(gen, machine, [...known], fresh);
+    }
     const jobs: Promise<unknown>[] = [...known].map((id) =>
-      askOne(gen, machine, id, fresh),
+      ask(gen, machine, [id], fresh),
     );
     jobs.push(
       askRuntimeIds(host, machine)
@@ -546,7 +551,7 @@ export function createAgentForm(props: AgentEditorProps) {
               continue;
             }
             known.add(id);
-            void askOne(gen, machine, id, fresh);
+            void ask(gen, machine, [id], fresh);
           }
         })
         .catch(() => undefined),
@@ -755,14 +760,18 @@ export function createAgentForm(props: AgentEditorProps) {
     }
   }
   async function remove(): Promise<boolean> {
-    if (!canDelete() || props.id === undefined || props.id === "" || busy()) {
+    const agentId = props.id;
+    if (!canDelete() || agentId === undefined || agentId === "" || busy()) {
       return false;
     }
     busy.set(true);
     const result = await host.action(() =>
-      host.call<AgentResults["delete"]>("agents", "delete", {
-        agentId: props.id!,
-      }),
+      host.call<AgentResults["delete"]>(
+        "agents",
+        "delete",
+        { agentId },
+        { blocksHeartbeat: true },
+      ),
     );
     busy.set(false);
     if (result) {

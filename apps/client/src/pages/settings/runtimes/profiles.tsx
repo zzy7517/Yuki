@@ -173,7 +173,7 @@ function ProfileItem(props: {
         "runtimeProfiles",
         "delete",
         { profileId: props.profile.id, ...(force ? { force: true } : {}) },
-        { timeoutMs: 65_000 },
+        { timeoutMs: 65_000, blocksHeartbeat: props.machine.kind === "ssh" },
       );
       confirmDelete.set(null);
       if (!result.credentialsCleared && !force) {
@@ -523,7 +523,7 @@ export function RuntimeProfilesSection(props: {
           label: profileLabel,
           sharedHostAssets: shareHostAssets(),
         },
-        { timeoutMs: 40_000 },
+        { timeoutMs: 40_000, blocksHeartbeat: props.machine.kind === "ssh" },
       );
       expandedId.set(result.profile.id);
       adding.set(false);

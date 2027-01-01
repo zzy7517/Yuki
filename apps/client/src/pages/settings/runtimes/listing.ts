@@ -289,7 +289,10 @@ export function createRuntimeListing(): RuntimeListing {
             ...(machineId === undefined ? {} : { machineId }),
             ...(profileId === undefined ? {} : { profileId }),
           },
-          { timeoutMs: RUNTIMES_TIMEOUT_MS },
+          {
+            timeoutMs: RUNTIMES_TIMEOUT_MS,
+            blocksHeartbeat: Boolean(machineId),
+          },
         );
         finish({ state: "ready", account: result.account });
       } catch (error) {

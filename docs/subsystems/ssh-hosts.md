@@ -45,6 +45,10 @@ SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--st
 4. **远端多账号 Profile 与资源库**：[domain_runtime_profiles.blood](../../native/server/domain_runtime_profiles.blood) 仅传递不透明的 `profile` 引用，不跨 SSH 传输凭证或路径；远端守护进程在 `~/.yuki-remote/agent-profiles/<runtime>/<profileId>/`（强制 `0o700` 且拒绝符号链接）维护隔离账号目录，缺少能力时失败关闭，绝不静默回落到远端宿主默认登录目录。机器级 MCP 与技能管理见[设置页](../../apps/client/src/pages/settings/library/machine-library.tsx)、[domain_library.blood](../../native/server/domain_library.blood)与[共享资源库](../../packages/machine-library/src/index.ts)。
 5. **定时任务常驻与同步**：远端项目定时任务通过 `schedules.bind` / `schedules.sync` / `schedules.guard` 同步到 [remote_daemon_schedules.blood](../../native/server/remote_daemon_schedules.blood)，状态原子写入 `~/.yuki-remote/schedules/state.json`，在本地主机休眠或 SSH 断连期间独立按 cron 触发并在重连后幂等拉回结果（详见[定时任务](schedules.md)与 [ADR-0013](../adr/0013-remote-schedule-changes.md)）。
 
+[智能体编辑器](../../apps/client/src/pages/settings/agents/form.ts)一次请求 SSH 机器的运行方式清单，使用[主机批量探测](../../native/server/domain_agents_remote.blood)，本机仍按运行方式分别返回。切换机器后，先前机器的响应不再更新当前选项。
+
+[主机](../../native/server/host_boot_ws.blood)在同一事件循环处理同步调用和心跳。[客户端](../../packages/client-transport/src/index.ts)对明确标记的同步调用（如 SSH 探测、机器资源库和删除智能体）按最早的请求期限给心跳留出等待时间。后续调用不能延长已经发出的心跳期限。连接关闭后立即拒绝等待中的调用，不重发写操作。见[心跳测试](../../packages/client-transport/test/wire.test.ts)和[切换机器测试](../../apps/client/test/agent-models.test.tsx)。
+
 ## 交互式终端
 
 主机 PTY 默认运行 [`yuki-server pty-serve`](../../native/server/pty_serve.blood)（[domain_terminal.blood](../../native/server/domain_terminal.blood)），启动请求被拒绝时关闭控制管道，主进程退出后后台输出不能延长收尾期限（见[复盘 169](../../postmortem/169-pty-session-exit.md)）。规则层由 [Blood Wasm](../../native/core/pty.blood) 管理输入、尺寸和退出状态。
