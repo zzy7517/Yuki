@@ -633,3 +633,39 @@ test("a restored draft and a phone skip suggestion requests", async () => {
   await phone.wait(400);
   expect(phone.storage().suggestedFor).toBe(undefined);
 });
+
+for (const [runtime, cli] of [
+  ["codex", "vendor CLI 'codex'"],
+  ["antigravity", "CLI 'agy'"],
+  ["grok", "CLI 'grok'"],
+] as const) {
+  test(`missing remote ${runtime} opens setup on its own machine without retrying`, async () => {
+    const app = await chat(
+      [
+        { author: "user", text: "Hello" },
+        {
+          status: "failed",
+          replyToId: "m1",
+          text: `The reply could not be started: process: remote session.start failed: missing ${cli} for '${runtime}' on remote machine. Next step: install the command or configure its path in Settings.`,
+        },
+      ],
+      1440,
+      "default",
+      false,
+      false,
+      { remoteRuntime: runtime },
+    );
+    await app.waitFor("label:Configure runtime");
+    expect(app.texts().join(" ")).not.toContain("session.start");
+    expect(app.storage().probedRuntime).toBe(undefined);
+    await app.press("label:Configure runtime");
+    await app.waitFor("text:Devbox · Not installed");
+    expect(storedJson(app, "probedRuntime")).toEqual({
+      runtime,
+      machineId: "dev",
+      fresh: true,
+    });
+    expect(app.shows("label:Save path")).toBe(true);
+    expect(app.storage().rewind).toBe(undefined);
+  });
+}

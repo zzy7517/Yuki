@@ -68,6 +68,7 @@ export interface RuntimeAuthFlowProps {
   runtime: AgentRuntime;
   runtimeLabel: string;
   account: AgentRuntimeAccount;
+  installOnly?: boolean;
   phone: boolean;
   /** Present when managing an isolated account profile rather than the machine's default home. */
   profileId?: string;
@@ -105,7 +106,11 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
 
   holdHostWhile(() => busy() || pending() !== undefined || answer() !== "");
 
-  const actions = (): RuntimeAction[] => props.account.actions ?? [];
+  const actions = (): RuntimeAction[] =>
+    (props.account.actions ?? []).filter(
+      (action) =>
+        props.installOnly !== true || action === "plan" || action === "install",
+    );
   const has = (action: RuntimeAction): boolean => actions().includes(action);
   const supported = (): boolean =>
     host.can("agents.runtimeAdmin") && actions().length > 0;
@@ -218,7 +223,9 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
         break;
       case "plan":
         planned.set({
-          label: uiText("runtimeInstall"),
+          label: has("install")
+            ? uiText("runtimeInstall")
+            : uiText("runtimePreviewInstall"),
           request: { action: "install", line: value.line, confirmed: true },
           details: [value.source, ...value.steps],
         });
@@ -440,13 +447,15 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
                 onPress={() => void run({ action: "providers" })}
               />
             </If>
-            <Button
-              label={uiText("runtimeRefreshStatus")}
-              tone="ghost"
-              size={control.sm}
-              disabled={busy()}
-              onPress={refreshAccount}
-            />
+            <If when={props.installOnly !== true}>
+              <Button
+                label={uiText("runtimeRefreshStatus")}
+                tone="ghost"
+                size={control.sm}
+                disabled={busy()}
+                onPress={refreshAccount}
+              />
+            </If>
           </View>
         </If>
 
@@ -551,13 +560,17 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
                 )}
               </Each>
               <View style={wrapRow}>
-                <Button
-                  label={uiText("runtimeConfirm")}
-                  tone="primary"
-                  size={control.sm}
-                  busy={busy()}
-                  onPress={() => void run(plan().request)}
-                />
+                <If
+                  when={plan().request.action !== "install" || has("install")}
+                >
+                  <Button
+                    label={uiText("runtimeConfirm")}
+                    tone="primary"
+                    size={control.sm}
+                    busy={busy()}
+                    onPress={() => void run(plan().request)}
+                  />
+                </If>
                 <Button
                   label={uiText("cancel")}
                   tone="ghost"
@@ -593,7 +606,7 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
                 }}
               >
                 <Label variant="small" weight={weight.medium}>
-                  {`${uiText("runtimeWaitingSignIn")} · ${
+                  {`${uiText(props.installOnly === true ? "runtimeInstalling" : "runtimeWaitingSignIn")} · ${
                     props.profileLabel !== undefined &&
                     props.profileLabel !== ""
                       ? `${props.profileLabel} · ${machine.name}`

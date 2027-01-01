@@ -522,6 +522,22 @@ function Fixture() {
         }
         return { runtime: next };
       }
+      if (given.testOnly === true && given.customAcpCommand === "slow-probe") {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 500);
+        });
+      }
+      if (given.customAcpCommand === "missing tool") {
+        return {
+          runtime: {
+            id: given.runtime,
+            label: "missing",
+            status: "error",
+            errorCode: "invalid_cli_path",
+            models: [],
+          },
+        };
+      }
       if (given.runtime !== undefined && isCustomAcpId(given.runtime)) {
         const next: AgentRuntimeInfo = {
           id: given.runtime,
@@ -600,6 +616,13 @@ function Fixture() {
       return { kind: "done", status: "installed" };
     }
     if (action === "runtimeAccount") {
+      if (
+        page === "empty" &&
+        given.runtime === "claude" &&
+        !log.some((line) => line.includes('"action":"install"'))
+      ) {
+        return { account: { actions: ["plan", "install"] } };
+      }
       if (given.runtime === "codex" && codexSignedIn) {
         return {
           account: {

@@ -273,6 +273,22 @@ export const settingsMessages = {
     "现在问不到 {{name}} 有哪些运行方式。",
   ],
   runtimesCheckAgain: ["Check again", "重新探测"],
+  runtimeAdd: ["Add runtime", "添加运行方式"],
+  runtimeAll: ["All runtimes", "全部运行方式"],
+  runtimeSearch: ["Search runtimes", "搜索运行方式"],
+  runtimePick: [
+    "Choose a runtime for {{machine}}",
+    "为 {{machine}} 选择运行方式",
+  ],
+  runtimePickHint: [
+    "Select a built-in runtime to check its setup, or use a custom ACP command.",
+    "选择内置运行方式来检查配置，也可以输入自定义 ACP 启动命令。",
+  ],
+  runtimeNoMatch: ["No matching runtimes", "没有匹配的运行方式"],
+  runtimeSetupMissing: [
+    "{{machine}} couldn’t find {{runtime}}. Check again after installing it there.",
+    "{{machine}} 上没找到 {{runtime}}。在那台机器上安装后，请重新探测。",
+  ],
   runtimeAddCustomAcp: ["Add custom ACP", "添加自定义 ACP"],
   runtimeConfigure: ["Configure", "配置"],
   runtimeConfigurePath: ["Configure path…", "配置路径…"],
@@ -307,8 +323,8 @@ export const settingsMessages = {
   ],
   runtimeExplicitPathLabel: ["Explicit CLI path", "指定程序路径"],
   runtimeExplicitPathPlaceholder: [
-    "/usr/local/bin/claude",
-    "/usr/local/bin/claude",
+    "Absolute path on this machine",
+    "该机器上的绝对路径",
   ],
   runtimeExplicitPathHint: [
     "Leave blank to use the managed or PATH executable",
@@ -320,7 +336,6 @@ export const settingsMessages = {
   runtimeTestPassedNoModels: ["Connected", "已连接"],
   runtimeSavePath: ["Save path", "保存路径"],
   runtimeCustomAcpIdLabel: ["Runtime ID", "运行方式 ID"],
-  runtimeCustomAcpIdPlaceholder: ["acp.my-agent", "acp.my-agent"],
   runtimeCustomAcpIdHint: [
     "Lowercase letters, digits, and hyphens after acp.",
     "以 acp. 开头，仅允许小写字母、数字和连字符",
@@ -331,17 +346,27 @@ export const settingsMessages = {
   ],
   runtimeCustomAcpNameLabel: ["Display name", "显示名称"],
   runtimeCustomAcpNamePlaceholder: ["e.g. DeepSeek ACP", "例如：DeepSeek ACP"],
-  runtimeCustomAcpCommandLabel: ["Command", "启动命令"],
+  runtimeCustomAcpCommandLabel: ["Launch command", "启动命令"],
   runtimeCustomAcpCommandPlaceholder: [
-    "/usr/local/bin/my-agent",
-    "/usr/local/bin/my-agent",
+    "my-agent --acp --stdio",
+    "my-agent --acp --stdio",
+  ],
+  runtimeCustomAcpCommandHint: [
+    "Runs on {{machine}}. Quote paths with spaces. Keep secrets out of the command.",
+    "命令在 {{machine}} 上运行。含空格的路径请加引号，命令里不要写密钥。",
   ],
   runtimeCustomAcpCommandRequired: [
-    "Enter an executable path or command",
-    "请输入可执行文件路径或命令",
+    "Enter the command to start the ACP server.",
+    "请输入启动 ACP 服务的命令。",
   ],
-  runtimeCustomAcpArgsLabel: ["Arguments", "启动参数"],
-  runtimeCustomAcpArgsPlaceholder: ["--acp --stdio", "--acp --stdio"],
+  runtimeCommandIncomplete: [
+    "Close the quote or finish the escape in the launch command.",
+    "请补全启动命令中的引号或转义字符。",
+  ],
+  runtimeIdTaken: [
+    "This ID is already in use. Choose another one.",
+    "这个 ID 已被使用，请换一个。",
+  ],
   runtimeSaveCustomAcp: ["Save custom ACP", "保存自定义 ACP"],
   runtimeRemoveCustomAcp: ["Remove…", "移除…"],
   runtimeRemoveCustomAcpTitle: ["Remove {{name}}?", "移除「{{name}}」？"],

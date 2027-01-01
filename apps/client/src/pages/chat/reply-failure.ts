@@ -1,4 +1,8 @@
-import type { MessageView } from "@yuki/client-contracts";
+import {
+  isAgentRuntime,
+  type AgentRuntime,
+  type MessageView,
+} from "@yuki/client-contracts";
 import { uiText } from "../../i18n";
 import { problemReason } from "../../services/problem-text";
 
@@ -13,6 +17,24 @@ function failureSummary(code: unknown): string {
     default:
       return uiText("replyFailed");
   }
+}
+
+// Existing SSH hosts persist this startup diagnostic as text without a code.
+// Match only that envelope, never an agent's output or another kind of failure.
+export function missingRemoteCli(
+  message: Pick<MessageView, "data" | "text">,
+): { runtime: AgentRuntime; command: string } | undefined {
+  if (message.data.code !== undefined && message.data.code !== null) {
+    return undefined;
+  }
+  const match =
+    /^The reply could not be started: process: remote session\.start failed: missing (?:vendor )?CLI '([a-z0-9-]+)' for '([a-z0-9-]+)' on remote machine\./u.exec(
+      message.text,
+    );
+  const runtime = match?.[2];
+  return runtime !== undefined && isAgentRuntime(runtime) && match !== null
+    ? { runtime, command: match[1] }
+    : undefined;
 }
 
 export function replyFailure(

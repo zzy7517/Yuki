@@ -1,3 +1,4 @@
+import { runtimeName } from "../../src/services/machine-refusal";
 import { scriptedCall } from "./scripted-call";
 import { type Layout, Button, Fonts, Palette, SafeArea } from "../../src/ui";
 import { expectPresent } from "../../../../test/expect-present";
@@ -99,6 +100,7 @@ void Promise.all([
   Storage.getItem("legacyPRs"),
   Storage.getItem("draftCases"),
   Storage.getItem("suggestion"),
+  Storage.getItem("remoteRuntime"),
   Storage.getItem("failReadOnce").then((target) => {
     if (target === null || target === "") {
       return;
@@ -134,6 +136,7 @@ void Promise.all([
     legacyPRs,
     draftCasesFlag,
     suggestion,
+    remoteRuntime,
   ]) => {
     const draftCases = draftCasesFlag === "true";
     const layer = transcript === "layer";
@@ -307,6 +310,14 @@ void Promise.all([
         },
       ];
       function operations(defaults: string[]): string[] {
+        if (remoteRuntime !== null) {
+          return [
+            ...defaults,
+            "conversations.rewind",
+            "agents.runtimes",
+            "agents.configureRuntime",
+          ];
+        }
         if (layer) {
           return [
             "layerfs.status",
@@ -372,7 +383,31 @@ void Promise.all([
         },
         targets: {
           ...state.targets,
-          agents: target({ list: [{ id: "ada", name: "Ada" }] }),
+          agents: target({
+            list: [
+              {
+                id: "ada",
+                name: "Ada",
+                ...(remoteRuntime !== null
+                  ? { machineId: "dev", runtime: remoteRuntime }
+                  : {}),
+              },
+            ],
+          }),
+          ...(remoteRuntime !== null
+            ? {
+                machines: target({
+                  list: [
+                    {
+                      id: "dev",
+                      kind: "daemon",
+                      name: "Devbox",
+                      status: "online",
+                    },
+                  ],
+                }),
+              }
+            : {}),
           projects: target({
             singleLeader: taskRows,
             list:
@@ -584,6 +619,23 @@ void Promise.all([
         action: string,
         args?: unknown,
       ): Promise<unknown> => {
+        if (
+          _target === "agents" &&
+          action === "runtimes" &&
+          remoteRuntime !== null
+        ) {
+          await Storage.setItem("probedRuntime", JSON.stringify(args));
+          return {
+            runtimes: [
+              {
+                id: remoteRuntime,
+                label: runtimeName(remoteRuntime),
+                status: "missing",
+                models: [],
+              },
+            ],
+          };
+        }
         if (_target === "taskWorkspace" && action === "status") {
           return {
             isGit: false,

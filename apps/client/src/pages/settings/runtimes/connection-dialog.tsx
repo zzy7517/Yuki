@@ -7,7 +7,7 @@ import {
   type AgentRuntimeInfo,
   type MachineView,
 } from "@yuki/client-contracts";
-import { effect, signal, View, type JSX } from "nsh";
+import { cleanup, effect, signal, View, type JSX } from "nsh";
 import {
   Badge,
   Button,
@@ -114,6 +114,9 @@ function createConnectionTest(props: {
   testResult: () => AgentRuntimeInfo | undefined;
   errorMessage: ReturnType<typeof signal<string>>;
   resetTest: () => void;
+  verify: (
+    args: Omit<AgentArgs["configureRuntime"], "machineId">,
+  ) => Promise<boolean>;
   testConnection: (
     args: Omit<AgentArgs["configureRuntime"], "machineId">,
   ) => Promise<void>;
@@ -123,6 +126,9 @@ function createConnectionTest(props: {
   const errorMessage = signal("");
   const host = useHost();
   let revision = 0;
+  cleanup(() => {
+    revision += 1;
+  });
 
   function resetTest(): void {
     revision += 1;
@@ -153,7 +159,32 @@ function createConnectionTest(props: {
     }
   }
 
-  return { testing, testResult, errorMessage, resetTest, testConnection };
+  function passed(): boolean {
+    const result = testResult();
+    if (result === undefined) {
+      return false;
+    }
+    const reason = runtimeReason(result);
+    return reason === undefined || reason === "unauthenticated";
+  }
+
+  async function verify(
+    args: Omit<AgentArgs["configureRuntime"], "machineId">,
+  ): Promise<boolean> {
+    if (!passed()) {
+      await testConnection(args);
+    }
+    return passed();
+  }
+
+  return {
+    testing,
+    testResult,
+    errorMessage,
+    resetTest,
+    testConnection,
+    verify,
+  };
 }
 
 function ConnectionTestResult(props: {
@@ -272,13 +303,22 @@ function BuiltinPathSection(props: {
   const reuseLocal = signal(initialReuse);
   let syncedPath = initialPath;
   let syncedReuse = initialReuse;
-  const { testing, testResult, errorMessage, resetTest, testConnection } =
-    createConnectionTest(props);
+  const {
+    testing,
+    testResult,
+    errorMessage,
+    resetTest,
+    testConnection,
+    verify,
+  } = createConnectionTest(props);
   const saving = signal(false);
 
   effect(() => {
     const nextPath = props.runtime.config?.explicitCliPath ?? "";
     const nextReuse = props.runtime.config?.reuseLocalCli === true;
+    if (nextReuse !== syncedReuse || nextPath !== syncedPath) {
+      resetTest();
+    }
     if (nextReuse !== syncedReuse) {
       syncedReuse = nextReuse;
       reuseLocal.set(nextReuse);
@@ -320,10 +360,14 @@ function BuiltinPathSection(props: {
     if (saving() || testing()) {
       return;
     }
+    const payload = buildPayload();
+    if (payload.explicitCliPath !== null && !(await verify(payload))) {
+      return;
+    }
     saving.set(true);
     resetTest();
     try {
-      await props.listing.configureRuntime(props.machine, buildPayload());
+      await props.listing.configureRuntime(props.machine, payload);
       props.onUpdated?.();
     } catch (error) {
       errorMessage.set(problemText(error, host.names));
@@ -383,6 +427,7 @@ function BuiltinPathSection(props: {
                 label={uiText("runtimeExplicitPathLabel")}
                 placeholder={uiText("runtimeExplicitPathPlaceholder")}
                 value={pathDraft()}
+                readonly={saving()}
                 onChange={(next) => {
                   resetTest();
                   pathDraft.set(next);
@@ -419,7 +464,13 @@ function BuiltinPathSection(props: {
                 tone="primary"
                 size={control.sm}
                 busy={saving()}
-                disabled={testing()}
+                disabled={
+                  testing() ||
+                  (props.runtime.status === "missing" &&
+                    pathDraft().trim() === "" &&
+                    syncedPath === "" &&
+                    reuseLocal() === syncedReuse)
+                }
                 onPress={() => void savePath()}
               />
             </View>
@@ -468,7 +519,7 @@ export function createLocalCliApproval(
   return { approving, approvalError, approveLocal };
 }
 
-function BuiltinDialogBody(props: {
+export function BuiltinDialogBody(props: {
   initial: AgentRuntimeInfo;
   autoStartSignIn?: boolean;
   machine: MachineView;
@@ -505,8 +556,19 @@ function BuiltinDialogBody(props: {
     runtime().errorCode === "local_cli_unapproved" ||
     runtime().errorCode === "invalid_cli_path" ||
     runtime().status === "missing";
+  const missing = (): boolean => runtimeReason(runtime()) === "missing";
+  async function recheck(): Promise<void> {
+    const result = await props.listing.refreshRuntime(
+      props.machine,
+      props.initial.id,
+    );
+    if (result !== undefined && !needsPath()) {
+      props.listing.loadAccount(props.machine, props.initial.id, true);
+    }
+  }
   const canReadAccount = (): boolean =>
-    host.can("agents.runtimeAccount") && !needsPath();
+    host.can("agents.runtimeAccount") &&
+    (!needsPath() || (missing() && host.can("agents.runtimeAdmin")));
 
   effect(() => {
     if (canReadAccount()) {
@@ -556,8 +618,38 @@ function BuiltinDialogBody(props: {
         </View>
       </If>
 
-      <If when={canReadAccount()}>
-        <SettingGroup title={uiText("runtimeSignInTitle")}>
+      <If when={missing()}>
+        <View style={{ gap: space[8], alignItems: "flex-start" }}>
+          <Label variant="small" tone="mutedInk">
+            {uiText("runtimeSetupMissing", {
+              machine: props.machine.name,
+              runtime: runtime().label,
+            })}
+          </Label>
+          <If when={host.can("agents.runtimes")}>
+            <Button
+              label={uiText("runtimesCheckAgain")}
+              size={control.sm}
+              tone="plain"
+              busy={props.listing.probing(props.machine, runtime().id)}
+              onPress={() => void recheck()}
+            />
+          </If>
+        </View>
+      </If>
+      <If
+        when={
+          canReadAccount() &&
+          (!missing() ||
+            readyAccount() === undefined ||
+            readyAccount()?.actions?.some(
+              (action) => action === "plan" || action === "install",
+            ) === true)
+        }
+      >
+        <SettingGroup
+          title={missing() ? undefined : uiText("runtimeSignInTitle")}
+        >
           <SettingCell style={{ padding: space[12], gap: space[8] }}>
             <If
               when={readyAccount()}
@@ -571,17 +663,20 @@ function BuiltinDialogBody(props: {
             >
               {(account) => (
                 <>
-                  <AccountParts
-                    runtime={runtime()}
-                    machine={props.machine}
-                    account={account()}
-                  />
+                  <If when={!missing()}>
+                    <AccountParts
+                      runtime={runtime()}
+                      machine={props.machine}
+                      account={account()}
+                    />
+                  </If>
                   <RuntimeAuthFlow
                     listing={props.listing}
                     machine={props.machine}
                     runtime={runtime().id}
                     runtimeLabel={runtime().label}
                     account={account()}
+                    installOnly={missing()}
                     phone={props.phone}
                     autoStartSignIn={props.autoStartSignIn}
                     onCompleted={props.onUpdated}
@@ -647,7 +742,7 @@ function BuiltinDialogBody(props: {
   );
 }
 
-function CustomAcpDialogBody(props: {
+export function CustomAcpDialogBody(props: {
   existing?: AgentRuntimeInfo;
   machine: MachineView;
   listing: RuntimeListing;
@@ -659,37 +754,76 @@ function CustomAcpDialogBody(props: {
   const c = colors();
   const editing = props.existing !== undefined;
   const canConfigure = (): boolean => host.can("agents.configureRuntime");
-  const idDraft = signal<string>(props.existing?.id ?? "acp.");
+  const idDraft = signal(props.existing?.id ?? "");
   const labelDraft = signal(props.existing?.label ?? "");
-  const commandDraft = signal(props.existing?.config?.customAcpCommand ?? "");
-  const argsDraft = signal(
-    formatCommandArgs(props.existing?.config?.customAcpArgs),
+  const initialProgram = props.existing?.config?.customAcpCommand ?? "";
+  const commandDraft = signal(
+    initialProgram === ""
+      ? ""
+      : formatCommandArgs([
+          initialProgram,
+          ...(props.existing?.config?.customAcpArgs ?? []),
+        ]),
   );
+  const command = (): string[] | undefined => parseCommandArgs(commandDraft());
+  const suggestedId = (): string => {
+    const source =
+      labelDraft().trim() || (command()?.[0]?.split("/").at(-1) ?? "");
+    const slug = source
+      .toLowerCase()
+      .replaceAll(/[^a-z0-9]+/gu, "-")
+      .replaceAll(/^-|-$/gu, "");
+    return `acp.${slug || "custom"}`;
+  };
+  const draftId = (): string => idDraft().trim() || suggestedId();
   const touched = signal(false);
-  const { testing, testResult, errorMessage, resetTest, testConnection } =
-    createConnectionTest(props);
+  const {
+    testing,
+    testResult,
+    errorMessage,
+    resetTest,
+    testConnection,
+    verify,
+  } = createConnectionTest(props);
   const saving = signal(false);
   const removing = signal(false);
   const confirmRemove = signal(false);
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
 
   const idError = (): string | undefined => {
-    const trimmed = idDraft().trim();
+    const trimmed = draftId();
     if (!isCustomAcpId(trimmed)) {
       return uiText("runtimeCustomAcpIdInvalid");
+    }
+    if (
+      !editing &&
+      props.listing
+        .runtimes(props.machine)
+        ?.some((item) => item.id === trimmed) === true
+    ) {
+      return uiText("runtimeIdTaken");
     }
     return undefined;
   };
 
-  const commandError = (): string | undefined =>
-    commandDraft().trim() === ""
-      ? uiText("runtimeCustomAcpCommandRequired")
-      : undefined;
+  const commandError = (): string | undefined => {
+    const args = command();
+    if (args === undefined) {
+      return uiText("runtimeCommandIncomplete");
+    }
+    return (args[0]?.trim() ?? "") !== ""
+      ? undefined
+      : uiText("runtimeCustomAcpCommandRequired");
+  };
 
   const valid = (): boolean =>
     idError() === undefined && commandError() === undefined;
 
   const parsedId = (): `acp.${string}` | undefined => {
-    const trimmed = idDraft().trim();
+    const trimmed = draftId();
     return isCustomAcpId(trimmed) ? trimmed : undefined;
   };
 
@@ -702,11 +836,12 @@ function CustomAcpDialogBody(props: {
     customAcpArgs: string[];
   } => {
     const label = labelDraft().trim();
+    const [program, ...args] = command() ?? [];
     return {
       runtime: runtimeId,
       label: label === "" ? null : label,
-      customAcpCommand: commandDraft().trim(),
-      customAcpArgs: parseCommandArgs(argsDraft()),
+      customAcpCommand: program,
+      customAcpArgs: args,
     };
   };
 
@@ -724,15 +859,18 @@ function CustomAcpDialogBody(props: {
     if (runtimeId === undefined || !valid() || saving() || testing()) {
       return;
     }
+    const payload = buildPayload(runtimeId);
+    if (!(await verify(payload)) || !valid()) {
+      return;
+    }
     saving.set(true);
     errorMessage.set("");
     try {
-      await props.listing.configureRuntime(
-        props.machine,
-        buildPayload(runtimeId),
-      );
-      props.onUpdated?.();
-      props.onClose();
+      await props.listing.configureRuntime(props.machine, payload);
+      if (!disposed) {
+        props.onUpdated?.();
+        props.onClose();
+      }
     } catch (error) {
       errorMessage.set(problemText(error, host.names));
     } finally {
@@ -753,8 +891,10 @@ function CustomAcpDialogBody(props: {
         remove: true,
       });
       confirmRemove.set(false);
-      props.onUpdated?.();
-      props.onClose();
+      if (!disposed) {
+        props.onUpdated?.();
+        props.onClose();
+      }
     } catch (error) {
       errorMessage.set(problemText(error, host.names));
     } finally {
@@ -786,29 +926,12 @@ function CustomAcpDialogBody(props: {
         <View style={{ padding: space[16], gap: space[16] }}>
           <If when={canConfigure()}>
             <View style={{ gap: space[12] }}>
-              <FormField
-                label={uiText("runtimeCustomAcpIdLabel")}
-                hint={editing ? undefined : uiText("runtimeCustomAcpIdHint")}
-                error={touched() ? idError() : undefined}
-              >
-                <Field
-                  label={uiText("runtimeCustomAcpIdLabel")}
-                  placeholder={uiText("runtimeCustomAcpIdPlaceholder")}
-                  value={idDraft()}
-                  readonly={editing}
-                  invalid={touched() && idError() !== undefined}
-                  onChange={(next) => {
-                    resetTest();
-                    idDraft.set(next);
-                  }}
-                />
-              </FormField>
-
               <FormField label={uiText("runtimeCustomAcpNameLabel")}>
                 <Field
                   label={uiText("runtimeCustomAcpNameLabel")}
                   placeholder={uiText("runtimeCustomAcpNamePlaceholder")}
                   value={labelDraft()}
+                  readonly={saving()}
                   onChange={(next) => {
                     resetTest();
                     labelDraft.set(next);
@@ -818,12 +941,17 @@ function CustomAcpDialogBody(props: {
 
               <FormField
                 label={uiText("runtimeCustomAcpCommandLabel")}
+                hint={uiText("runtimeCustomAcpCommandHint", {
+                  machine: props.machine.name,
+                })}
                 error={touched() ? commandError() : undefined}
               >
                 <Field
                   label={uiText("runtimeCustomAcpCommandLabel")}
                   placeholder={uiText("runtimeCustomAcpCommandPlaceholder")}
                   value={commandDraft()}
+                  readonly={saving()}
+                  onSubmit={() => void saveCustom()}
                   invalid={touched() && commandError() !== undefined}
                   onChange={(next) => {
                     resetTest();
@@ -832,16 +960,21 @@ function CustomAcpDialogBody(props: {
                 />
               </FormField>
 
-              <FormField label={uiText("runtimeCustomAcpArgsLabel")}>
+              <FormField
+                label={uiText("runtimeCustomAcpIdLabel")}
+                hint={editing ? undefined : uiText("runtimeCustomAcpIdHint")}
+                error={touched() ? idError() : undefined}
+              >
                 <Field
-                  label={uiText("runtimeCustomAcpArgsLabel")}
-                  placeholder={uiText("runtimeCustomAcpArgsPlaceholder")}
-                  value={argsDraft()}
+                  label={uiText("runtimeCustomAcpIdLabel")}
+                  placeholder={suggestedId()}
+                  value={idDraft()}
+                  readonly={editing || saving()}
+                  invalid={touched() && idError() !== undefined}
                   onChange={(next) => {
                     resetTest();
-                    argsDraft.set(next);
+                    idDraft.set(next);
                   }}
-                  onSubmit={() => void saveCustom()}
                 />
               </FormField>
 

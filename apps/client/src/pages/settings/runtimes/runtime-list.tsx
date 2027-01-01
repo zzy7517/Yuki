@@ -34,6 +34,7 @@ import {
   runtimeReason,
   type RuntimeConnectionMode,
 } from "./connection-dialog";
+import { AddRuntimeDialog } from "./add-runtime-dialog";
 import { reachable, type RuntimeListing } from "./listing";
 
 /** The CLI's own `--version` line may carry its name (`codex-cli 0.167.2`): the number alone. */
@@ -342,11 +343,12 @@ export function RuntimeList(props: {
   listing: RuntimeListing;
   phone: boolean;
   header?: JSX.Element;
-  addCustomOpen?: { (): boolean; set: (next: boolean) => void };
+  addOpen?: { (): boolean; set: (next: boolean) => void };
 }): JSX.Element {
   const c = colors();
   const host = useHost();
   const dialog = signal<RuntimeConnectionMode | undefined>();
+  let machineId = props.machine.id;
 
   effect(() => {
     if (props.online) {
@@ -355,9 +357,12 @@ export function RuntimeList(props: {
   });
 
   effect(() => {
-    if (props.addCustomOpen?.() === true) {
-      dialog.set({ kind: "custom" });
-      props.addCustomOpen.set(false);
+    // A draft belongs to the machine on which the dialog opened.
+    const id = props.machine.id;
+    if (id !== machineId || !props.online) {
+      machineId = id;
+      dialog.set(undefined);
+      props.addOpen?.set(false);
     }
   });
 
@@ -508,6 +513,22 @@ export function RuntimeList(props: {
         </View>
       </If>
 
+      <If
+        when={
+          props.addOpen?.() === true &&
+          props.online &&
+          host.can("agents.configureRuntime")
+        }
+      >
+        <AddRuntimeDialog
+          machine={props.machine}
+          listing={props.listing}
+          phone={props.phone}
+          onClose={() => {
+            props.addOpen?.set(false);
+          }}
+        />
+      </If>
       <If when={dialog()}>
         {(mode) => (
           <RuntimeConnectionDialog
