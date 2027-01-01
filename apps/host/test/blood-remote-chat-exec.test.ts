@@ -957,6 +957,7 @@ process.stdout.write("echo:" + prompt + "\\n");
       const acpArgs = [
         wrapperPath,
         "--unique-session",
+        "--split-working",
         "--load-session",
         "--context-file",
         ctxFile,
@@ -1098,7 +1099,7 @@ process.stdout.write("echo:" + prompt + "\\n");
 
         const send1 = await wireCall(client1, "conversations", "send", {
           conversationId: convId,
-          text: "delayed-turn:80:19:27:hello-from-devbox",
+          text: "delayed-turn:1500:19:27:hello-from-devbox",
         });
         const reply1Id =
           Array.isArray(send1.replies) && isRecord(send1.replies[0])
@@ -1106,13 +1107,24 @@ process.stdout.write("echo:" + prompt + "\\n");
             : "";
         expect(reply1Id).not.toBe("");
 
-        await waitUntil(
-          () =>
-            JSON.stringify(
-              client1.state().targets[`conversations.${convId}`]?.sections,
-            ).includes("hello-from-devbox"),
-          "remote chat reply delivered to Wire subscriber",
-        );
+        // A substring search can match the user's prompt. Require the assistant
+        // row to stream its own prefix while the mock still holds the final chunk.
+        await waitUntil(() => {
+          const timeline =
+            client1.state().targets[`conversations.${convId}`]?.sections
+              .timeline;
+          return (
+            isRecord(timeline) &&
+            Array.isArray(timeline.messages) &&
+            timeline.messages.some(
+              (row: unknown) =>
+                isRecord(row) &&
+                row.id === reply1Id &&
+                row.status === "working" &&
+                row.text === "working:",
+            )
+          );
+        }, "partial assistant text before the remote turn finishes");
         const firstReply = db.prepare(
           "SELECT status, text FROM message WHERE id=?",
         );

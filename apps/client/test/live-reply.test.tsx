@@ -691,3 +691,29 @@ test("Bloub stays static with reduced motion", async () => {
   await app.press("Running tool");
   expect(app.count("id:bloub-think")).toBe(0);
 });
+
+for (const runtime of [
+  "codex",
+  "claude",
+  "grok",
+  "antigravity",
+  "acp.custom",
+]) {
+  test(`a working ${runtime} reply streams successive row snapshots without runFrom`, async () => {
+    const app = await open("./fixtures/live-reply.tsx", {
+      width: 1440,
+      height: 1200,
+      urlScheme: `yuki://fixture/snapshot/${runtime}`,
+    });
+    await app.waitFor("text:The baseUrl");
+    expect(app.shows("id:streaming-caret")).toBe(true);
+    expect(app.shows(answer)).toBe(false);
+    await app.press("More text");
+    await app.waitFor(`text:${answer}`);
+    expect(app.shows("id:streaming-caret")).toBe(true);
+    expect(app.shows("text:The baseUrl")).toBe(false);
+    await app.press("Finish");
+    await app.waitUntil(() => !app.shows("id:streaming-caret"));
+    expect(app.count(`text:${answer}`)).toBe(1);
+  });
+}

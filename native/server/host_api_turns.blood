@@ -577,6 +577,8 @@ pub fn host_api_poll_live_sessions(
                     host_api_finish_settled_session(db, mut rt, mut sess, ptid, now_ms, mut out)
                 }
             }
+            // A burst may stop inside the pacing window. Flush its tail even on an idle poll.
+            host_api_persist_live_reply_paced(db, mut sess, false, now_ms, mut out)
             if sess.pending_commit.is_none() && sess.active_turn_id.is_none() {
                 let b_post = std.mem.replace(mut sess.backend, .Closed)
                 match move b_post {

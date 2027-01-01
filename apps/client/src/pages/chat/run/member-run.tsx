@@ -213,7 +213,7 @@ export function MemberRun(props: {
     return messages.slice(Math.max(0, briefing));
   });
   const blocks = computed(() =>
-    props.reply && !replyLive() && !rows().length
+    props.reply && rows().length === 0 && !stream()
       ? savedLog(props.reply, props.inserts ?? [])
       : logBlocks(rows(), stream()),
   );
