@@ -234,7 +234,14 @@ const gpu: AgentRuntimeInfo[] = [
     id: "pi",
     label: "Pi",
     status: "missing",
-    detail: "pi: command not found on PATH",
+    errorCode: "unsupported_runtime",
+    detail: "Pi requires a custom ACP bridge.",
+    models: [],
+  },
+  {
+    id: "grok",
+    label: "Grok Build",
+    status: "missing",
     models: [],
   },
 ];
@@ -306,7 +313,7 @@ const accounts: Record<string, AgentRuntimeAccount> = {
       ],
     },
   },
-  pi: { actions: ["plan"] },
+  grok: { actions: ["plan"] },
   codex: {
     actions: ["login", "check", "upgrade"],
     auth: { kind: "logged_out" },
@@ -559,6 +566,9 @@ function Fixture() {
         }
         return { runtime: next };
       }
+      if (given.runtime === "pi") {
+        return { runtime: gpu.find((item) => item.id === "pi") };
+      }
       const runtimeId =
         given.runtime !== undefined && isAgentRuntime(given.runtime)
           ? given.runtime
@@ -572,7 +582,7 @@ function Fixture() {
             explicitCliPath: given.explicitCliPath ?? null,
             reuseLocalCli: given.reuseLocalCli === true,
           },
-          models: [sonnet],
+          models: runtimeId === "grok" ? [grokModel] : [sonnet],
         },
       };
     }
@@ -589,7 +599,11 @@ function Fixture() {
       if (request.action === "plan") {
         return {
           kind: "plan",
-          steps: ["Install on this machine"],
+          steps: [
+            given.runtime === "grok"
+              ? "Missing Grok executable"
+              : "Install on this machine",
+          ],
           source: "fixture",
         };
       }

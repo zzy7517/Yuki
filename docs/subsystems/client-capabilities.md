@@ -40,7 +40,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 [运行方式连接与自定义 ACP 配置](../../apps/client/src/pages/settings/runtimes/connection-dialog.tsx)由 `features.runtimeConfig`（主机在 `hello.ops` 中声明 `agents.configureRuntime`）门控；连接旧主机时隐藏页头「添加运行方式」、一键「使用本机 CLI」及弹窗内「程序路径」覆盖区块，平稳退化为零报错只读体验。主机声明 `agents.runtimeAdmin` 时，行内「登录」与[智能体编辑器](../../apps/client/src/pages/settings/agents/editor.tsx)中的「去登录…」直接打开统一连接弹窗并进入交互登录（[auth-flow.tsx](../../apps/client/src/pages/settings/runtimes/auth-flow.tsx)），无需额外确认步骤或离开表单；完成登录或批准本机 CLI 后自动刷新账号与模型列表，不丢失表单草稿。
 
-[添加运行方式](../../apps/client/src/pages/settings/runtimes/add-runtime-dialog.tsx)以当前在线机器为目标。桌面并排显示可搜索的内置运行方式和配置表单，窄屏从列表进入表单，返回保留搜索词。内置项来自该机器的清单。缺少程序时可以重新探测或指定路径。只有主机声明账号与管理能力，且该运行方式返回 `plan` 时才提供安装预览，另有 `install` 时才允许用户确认安装。
+[添加运行方式](../../apps/client/src/pages/settings/runtimes/add-runtime-dialog.tsx)以当前在线机器为目标。桌面并排显示可搜索的内置运行方式和配置表单，窄屏从列表进入表单，返回保留搜索词。内置项来自该机器的清单。缺少程序时可以重新探测或指定路径。主机声明账号与管理能力时，仅有 `plan` 就显示启动诊断，同时有 `install` 才允许预览并确认安装。[本机安装与升级](../../native/server/domain_agents_admin.blood)只为匹配当前平台且有固定 SHA-256 的制品声明操作。缺少校验值时可手动安装后重新探测或指定路径。主机返回 `unsupported_runtime` 的条目只展示限制原因，不列入未安装分组。
 
 自定义 ACP 用一条启动命令录入程序与参数，支持引号和空参数，默认从显示名或程序名生成可修改的 ID，阻止覆盖同机已有 ID。保存自定义命令或非空指定路径前，以相同目标和参数调用 `agents.configureRuntime` 的 `testOnly` 模式。可用或待登录时才写入，切换选项或修改草稿后丢弃旧探测。见[运行方式交互测试](../../apps/client/test/runtimes.test.tsx)。
 

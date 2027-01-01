@@ -1666,6 +1666,11 @@ test "Track 3: runtime.configure 0600+symlink guard, testOnly ACP probe, batch i
         let r_hello = w3b1b_dispatch_collect(mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
         assert r_hello[0].contains("\"runtime.configure\"") && r_hello[0].contains("\"runtime.inventory.batch\"")
 
+        let pi = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"runtime.configure\",\"params\":{\"runtimeId\":\"pi\",\"explicitCliPath\":\"/bin/sh\",\"testOnly\":true}}",
+        )?
+        assert pi[0].contains("\"errorCode\":\"unsupported_runtime\"") && pi[0].contains("Pi uses")
         // 2. Create mock ACP binary speaking `initialize`, `session/new` (`configOptions`), and `session/prompt`.
         let mock_acp = std.path.join(tmp.path(), "mock-remote-acp")
         let sched_marker = std.path.join(tmp.path(), "sched-ran.txt")

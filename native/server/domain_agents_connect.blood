@@ -447,7 +447,7 @@ pub fn agent_connect_resolve_with_cfg(
             launch_args: [],
             version: .None,
             detail: entry.unsupported_reason,
-            error_code: .None,
+            error_code: .Some("unsupported_runtime"),
             source_version: "unsupported:$runtime_id",
             explicit_cli_path: .None,
             detected_local_path: .None,

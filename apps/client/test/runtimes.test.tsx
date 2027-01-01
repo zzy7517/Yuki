@@ -395,7 +395,7 @@ test("checking for an upgrade makes no change until confirmed", async () => {
   await app.press("label:Check for updates");
   await app.waitFor("text:0.167.2 → 0.170.0");
   expect(app.texts()[0]).not.toContain('"action":"upgrade"');
-  await app.press("label:Confirm");
+  await app.press("label:Upgrade");
   await app.waitUntil(() =>
     expectPresent(app.texts()[0]).includes(
       '"action":"upgrade","confirmed":true',
@@ -577,23 +577,23 @@ for (const [width, height] of [...sizes, [640, 480] as const]) {
     await app.waitFor("label:Codex, Available");
     await app.press("label:Add runtime");
     await app.waitFor("label:Search runtimes");
-    await app.type("label:Search runtimes", "pi");
+    await app.type("label:Search runtimes", "grok");
     expect(app.shows("label:Custom ACP")).toBe(false);
-    await app.press("label:Pi");
-    await app.waitFor("label:Preview install");
+    await app.press("label:Grok Build");
+    await app.waitFor("label:View diagnostics");
     expect(app.texts()[0]).toContain(
-      'agents.runtimeAccount {"runtime":"pi","machineId":"m-gpu"}',
+      'agents.runtimeAccount {"runtime":"grok","machineId":"m-gpu"}',
     );
-    await app.press("label:Preview install");
-    await app.waitFor("text:Install on this machine");
-    expect(app.shows("label:Confirm")).toBe(false);
+    await app.press("label:View diagnostics");
+    await app.waitFor("text:Missing Grok executable");
+    expect(app.shows("label:Install")).toBe(false);
     expect(app.texts()[0]).not.toContain('"action":"install"');
     const field = expectPresent(app.layout("label:Explicit CLI path >> nth=0"));
     expect(field.width).toBeGreaterThan(100);
     expect(field.x + field.width).toBeLessThanOrEqual(width);
     if (width <= 640) {
       await app.press("label:All runtimes");
-      await app.waitFor("label:Pi");
+      await app.waitFor("label:Grok Build");
       expect(app.shows("label:Custom ACP")).toBe(false);
     }
     app.dispose();
@@ -611,9 +611,9 @@ test("Add runtime previews and confirms managed installation before checking aga
   await app.press("label:Claude Code");
   await app.waitFor("label:Preview install");
   await app.press("label:Preview install");
-  await app.waitFor("label:Confirm");
+  await app.waitFor("label:Install");
   expect(app.texts()[0]).not.toContain('"action":"install"');
-  await app.press("label:Confirm");
+  await app.press("label:Install");
   await app.waitFor("text:Sonnet");
   expect(app.texts()[0]).toContain('"action":"install","confirmed":true');
   expect(app.texts()[0]).toContain(
@@ -656,17 +656,17 @@ test("saving a remote path probes the selected machine before writing to it", as
   await app.press("role:tab[gpu-box]");
   await app.waitFor("label:Codex, Available");
   await app.press("label:Add runtime");
-  await app.press("label:Pi");
-  await app.type("label:Explicit CLI path", "/opt/tools/pi");
+  await app.press("label:Grok Build");
+  await app.type("label:Explicit CLI path", "/opt/tools/grok");
   await app.press("label:Save path");
-  await app.waitFor("text:Sonnet");
+  await app.waitFor("text:Grok Code");
   const calls = expectPresent(app.texts()[0]).split("agents.configureRuntime ");
   expect(calls).toHaveLength(3);
   expect(calls[1]).toContain(
-    '{"runtime":"pi","explicitCliPath":"/opt/tools/pi","testOnly":true,"machineId":"m-gpu"}',
+    '{"runtime":"grok","explicitCliPath":"/opt/tools/grok","testOnly":true,"machineId":"m-gpu"}',
   );
   expect(calls[2]).toContain(
-    '{"runtime":"pi","explicitCliPath":"/opt/tools/pi","machineId":"m-gpu"}',
+    '{"runtime":"grok","explicitCliPath":"/opt/tools/grok","machineId":"m-gpu"}',
   );
 });
 
@@ -703,4 +703,21 @@ test("switching runtimes during a slow connection test cancels the pending save"
   ).toHaveLength(2);
   expect(app.shows("label:Search runtimes")).toBe(true);
   expect(app.shows("text:Connected · 1 model")).toBe(false);
+});
+
+test("unsupported runtimes explain the limitation without offering installation or a path", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await app.press("role:tab[gpu-box]");
+  await app.waitFor("label:Codex, Available");
+  await app.press("label:Add runtime");
+  await app.press("label:Pi");
+  await app.waitFor("text:Pi requires a custom ACP bridge.");
+  expect(app.texts()).toContain("Unsupported on this machine");
+  expect(app.shows("label:Explicit CLI path")).toBe(false);
+  expect(app.shows("label:Preview install")).toBe(false);
+  expect(app.texts()[0]).not.toContain("agents.runtimeAccount");
 });

@@ -352,7 +352,11 @@ export function createRuntimeListing(): RuntimeListing {
     const list = runtimes(machine);
     return list === undefined || list === null
       ? []
-      : list.filter((item) => !isInstalledRuntime(item));
+      : list.filter(
+          (item) =>
+            !isInstalledRuntime(item) &&
+            item.errorCode !== "unsupported_runtime",
+        );
   };
 
   const probing = (machine: MachineView, runtimeId?: string): boolean => {

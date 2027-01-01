@@ -924,7 +924,10 @@ priv fn remote_rt_build_inventory_entry_json(
     let final_err_code = err_code_opt
     let models_json = "[]"
     let models_fresh = false
-    if final_err_code is .Some(ec) {
+    if item_opt is .Some(item) && item.transport == .Unsupported {
+        final_err_code = .Some("unsupported_runtime")
+        detail_opt = item.unsupported_reason.clone()
+    } else if final_err_code is .Some(ec) {
         inst_kind = "error"
         detail_opt = .Some(if ec == "invalid_cli_path" { "Configured executable not found" } else { ec.clone() })
     } else if cli_opt is .Some(cmd_path) {
@@ -956,7 +959,7 @@ priv fn remote_rt_build_inventory_entry_json(
     if cli_opt is .Some(cmd_path) && (inst_kind == "available" || inst_kind == "unauthenticated") {
         w.field_str("via", "executable"); w.field_str("command", cmd_path)
     }
-    if detail_opt is .Some(d) && (inst_kind == "error" || inst_kind == "unauthenticated") { w.field_str("detail", d) }
+    if detail_opt is .Some(d) && inst_kind != "available" { w.field_str("detail", d) }
     w.end_object()
     if !transport_str.is_empty() { w.field_str("transport", transport_str) }
     if !source.is_empty() { w.field_str("source", source) }

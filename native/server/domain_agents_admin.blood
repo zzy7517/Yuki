@@ -658,13 +658,12 @@ pub fn da_probe_runtime_account(
     w.begin_array()
     if profile_id_opt.is_none() {
         w.str("check")
-        if !installed {
-            w.str("plan")
-            if mcli_is_managed_vendor_runtime(item.id) {
-                w.str("install")
-            }
-        } else if mcli_is_managed_vendor_runtime(item.id) {
-            w.str("upgrade")
+        if !installed { w.str("plan") }
+        if mcli_is_managed_vendor_runtime(item.id)
+            && (try mcli_load_config(db, machine_id, item.id)) is .Ok(cfg)
+            && mcli_pinned_artifact(cfg, .None, .None, .None).is_ok()
+        {
+            w.str(if installed { "upgrade" } else { "install" })
         }
         w.str("providers")
     }
@@ -1459,7 +1458,14 @@ pub fn da_handle_runtime_admin_v2(
             resolution.binary_path
         } else { .None }
         if req_action == "plan" {
-            let (steps, source) = adapter_runtime_admin_plan(runtime, machine_id, profile_id_opt, rt.subs.data_dir, vendor_cli)
+            let (steps, source) = if vendor_cli.is_none() && mcli_is_managed_vendor_runtime(runtime)
+                && mcli_pinned_artifact(cfg, .None, .None, .None) is .Ok(spec)
+            {
+                let plan: Vec<str> = ["Download $runtime ${spec.version} for ${spec.platform}-${spec.arch}.", "Verify SHA-256 ${spec.sha256} before installation."]
+                (move plan, "managed")
+            } else {
+                adapter_runtime_admin_plan(runtime, machine_id, profile_id_opt, rt.subs.data_dir, vendor_cli)
+            }
             let w = std.json.Writer.with_capacity(256)
             w.begin_object()
             w.field_str("kind", "plan")

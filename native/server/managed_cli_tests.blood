@@ -808,3 +808,39 @@ exit 1
         assert norm_inside == norm_managed || norm_inside.starts_with(managed_slash)
     }
 }
+
+test "Runtime setup: only advertise install for a pinned artifact" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-474")?
+        defer tmp.close_quiet()
+        let db = mcli_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 4000i64)
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-primary-uuid', 'primary', 'MacBook', 'online', 4000);")?
+        for r in ["codex", "claude"] {
+            let .Some(.Ok { result_json: acct, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimeAccount", "{\"runtime\":\"$r\"}", caller, 4001i64,
+            ) else { assert false; return }
+            assert !acct.contains("\"install\"")
+        }
+        let plat = server_platform()
+        let arch = broker_arch_str()
+        let digest = host_sha256_str("fixture")
+        let .Some(.Ok { .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "configureRuntime",
+            "{\"runtime\":\"codex\",\"sourceOverride\":{\"url\":\"https://example.invalid/codex\",\"sha256\":\"$digest\",\"version\":\"1.0.0\",\"platform\":\"$plat\",\"arch\":\"$arch\",\"binaryName\":\"codex\"}}",
+            caller, 4002i64,
+        ) else { assert false; return }
+        let .Some(.Ok { result_json: pinned, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAccount", "{\"runtime\":\"codex\"}", caller, 4003i64,
+        ) else { assert false; return }
+        assert pinned.contains("\"plan\"") && pinned.contains("\"install\"")
+        let .Some(.Ok { result_json: preview, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"codex\",\"request\":{\"action\":\"plan\"}}", caller, 4004i64,
+        ) else { assert false; return }
+        assert preview.contains(digest) && preview.contains("1.0.0")
+    }
+}

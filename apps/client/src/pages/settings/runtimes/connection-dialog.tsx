@@ -552,7 +552,10 @@ export function BuiltinDialogBody(props: {
     return state?.state === "error" ? state.message : undefined;
   };
 
+  const unsupported = (): boolean =>
+    runtimeReason(runtime()) === "unsupported_runtime";
   const needsPath = (): boolean =>
+    unsupported() ||
     runtime().errorCode === "local_cli_unapproved" ||
     runtime().errorCode === "invalid_cli_path" ||
     runtime().status === "missing";
@@ -618,6 +621,11 @@ export function BuiltinDialogBody(props: {
         </View>
       </If>
 
+      <If when={unsupported()}>
+        <Label variant="small" tone="mutedInk">
+          {uiText("runtimeUnsupported")}
+        </Label>
+      </If>
       <If when={missing()}>
         <View style={{ gap: space[8], alignItems: "flex-start" }}>
           <Label variant="small" tone="mutedInk">
@@ -711,7 +719,7 @@ export function BuiltinDialogBody(props: {
         />
       </If>
 
-      <If when={canConfigure()}>
+      <If when={canConfigure() && !unsupported()}>
         <BuiltinPathSection
           runtime={runtime()}
           machine={props.machine}

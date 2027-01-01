@@ -298,3 +298,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 248  | 2026-12-31 | [远端任务工作区读取持续失败](248-remote-task-workspace-read-failure.md)                                                                | 本地排查          |
 | 249  | 2026-12-31 | [远端已安装的 CLI 被误报为缺失](249-runtime-cli-symlinks.md)                                                                           | 本地排查          |
 | 250  | 2026-12-31 | [独立 Blood 主机与远端守护进程缺失 LayerFS v2.0.1 全链路能力与协议对齐](250-blood-layerfs-v2-parity-gaps.md)                           | 本地排查          |
+| 251  | 2027-01-01 | [运行方式设置显示无法执行的操作和错误的登录状态](251-runtime-setup-capabilities.md)                                                    | #474 合入后验证   |

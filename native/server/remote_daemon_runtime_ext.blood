@@ -256,10 +256,6 @@ priv fn remote_rt_build_runtime_env_pairs(
     .Ok(remote_rt_map_to_pairs(remote_rt_daemon_env_map(remote, config_home)))
 }
 
-priv fn remote_rt_exec_exists(path: str) -> bool needs { std.sys.Fs } {
-    !path.is_empty() && (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File
-}
-
 priv fn remote_rt_encode_model_outcome(outcome: ModelProbeOutcome) -> str {
     if outcome.status == "ok" {
         let w = std.json.Writer.with_capacity(outcome.models_json.len() + 96)
@@ -379,7 +375,7 @@ pub fn remote_rt_handle_models(
     let home = remote_rt_daemon_home(remote, state.config.home)
     let (cfg_cli_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, item_opt, cfg_opt, env_map, home)
     let cli_opt: Option<str> = match inst_cmd {
-        .Some(c) if cfg_opt.is_none() => if remote_rt_exec_exists(c) { .Some(c) } else { cfg_cli_opt },
+        .Some(c) if cfg_opt.is_none() => if mcli_is_user_executable(c) { .Some(c) } else { cfg_cli_opt },
         _ => cfg_cli_opt,
     }
     let .Some(cli_path) = cli_opt else {
@@ -564,7 +560,7 @@ priv fn remote_rt_probe_auth_status_obj(
             return ("logged_in", "credentials_file", .None, .None, .Some("oauth"), .None)
         }
     }
-    if cli_opt is .Some(cli_path) && remote_rt_exec_exists(cli_path) {
+    if cli_opt is .Some(cli_path) && mcli_is_user_executable(cli_path) {
         if remote_rt_build_runtime_env_pairs(data_dir, runtime_id, prof_ref, .Some(cli_path.clone()), remote, config_home) is .Ok(ep) {
             match remote_rt_run_bounded_io(
                 cli_path,
@@ -637,7 +633,7 @@ pub fn remote_rt_handle_auth_status(
     }
     let (cfg_cli_opt, _, _, _) = remote_rt_resolve_cli_with_config(runtime_id, .Some(item), cfgs.lookup(runtime_id), env_map, home)
     let cli_opt: Option<str> = match inst_cmd {
-        .Some(c) if !cfgs.contains(runtime_id) => if remote_rt_exec_exists(c) { .Some(c) } else { cfg_cli_opt },
+        .Some(c) if !cfgs.contains(runtime_id) => if mcli_is_user_executable(c) { .Some(c) } else { cfg_cli_opt },
         _ => cfg_cli_opt,
     }
     let (kind, source, email, plan, method, detail) = remote_rt_probe_auth_status_obj(
