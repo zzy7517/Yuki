@@ -1,5 +1,5 @@
 import type { AgentMessage } from "./data";
-import type { ProcessStep, ToolActivity } from "./product";
+import type { ProcessStep } from "./product";
 import type { ViewMessageRow } from "./types";
 
 /** The source chat stores task_result as plain text. Keep the heading stable for old clients and deduplication. */
@@ -69,16 +69,19 @@ export type RunBlock =
 export type ToolBlock = Extract<RunBlock, { type: "tool" }>;
 
 /**
- * The tool calls a finished reply kept on its row (`data.activity`), as the blocks the run drew
+ * The tool calls a reply kept on its row (`data.activity`), as the blocks the run drew
  * while it was going, so the same cards show after it. A row that kept none, or a malformed one
  * (the column is JSON), has none.
  */
-export function savedTools(data: Record<string, unknown>): ToolBlock[] {
+export function savedTools(
+  data: Record<string, unknown>,
+  preserveRunning = false,
+): ToolBlock[] {
   const saved = data.activity;
   if (!Array.isArray(saved)) {
     return [];
   }
-  return saved.flatMap((entry: Partial<ToolActivity> | null) =>
+  return saved.flatMap((entry: Partial<ToolBlock> | null) =>
     typeof entry?.id === "string" && typeof entry.name === "string"
       ? [
           {
@@ -88,7 +91,11 @@ export function savedTools(data: Record<string, unknown>): ToolBlock[] {
             input: entry.input,
             output: typeof entry.output === "string" ? entry.output : undefined,
             details: entry.details,
-            status: entry.status === "completed" ? "completed" : "failed",
+            status:
+              entry.status === "completed" ||
+              (preserveRunning && entry.status === "running")
+                ? entry.status
+                : "failed",
           } satisfies ToolBlock,
         ]
       : [],
@@ -112,11 +119,14 @@ export function splitReply(blocks: readonly RunBlock[]): {
 }
 
 /** The complete saved process, including any trailing answer on a report row. */
-export function savedBlocks(message: {
-  thinking: string;
-  data: Record<string, unknown>;
-}): RunBlock[] {
-  const tools = savedTools(message.data);
+export function savedBlocks(
+  message: {
+    thinking: string;
+    data: Record<string, unknown>;
+  },
+  preserveRunning = false,
+): RunBlock[] {
+  const tools = savedTools(message.data, preserveRunning);
   const saved = message.data.process;
   if (!Array.isArray(saved)) {
     return [

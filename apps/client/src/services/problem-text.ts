@@ -85,11 +85,15 @@ export function problemText(
   problem: unknown,
   names: RefusalNames = {},
 ): string {
-  if (
-    problem instanceof WireError &&
-    problem.problem?.code === "task_subtasks_changed"
-  ) {
-    return uiText("taskSubtasksChanged");
+  if (problem instanceof WireError && problem.problem !== undefined) {
+    switch (problem.problem.code) {
+      case "task_subtasks_changed":
+        return uiText("taskSubtasksChanged");
+      case "runtime_id_taken":
+        return uiText("runtimeIdTaken");
+      case "runtime_create_unsupported":
+        return uiText("runtimeDaemonUpdate");
+    }
   }
   const raw = problemDetail(problem);
   if (raw === "") {

@@ -32,6 +32,7 @@ export type RuntimeReason =
   | "unauthenticated"
   | "local_cli_unapproved"
   | "invalid_cli_path"
+  | "unsupported_runtime"
   | "missing_bundle"
   | "installing"
   | "missing"
@@ -53,6 +54,8 @@ export function runtimeReason(
       return "local_cli_unapproved";
     case "invalid_cli_path":
       return "invalid_cli_path";
+    case "unsupported_runtime":
+      return "unsupported_runtime";
     case "missing_bundle":
       return "missing_bundle";
     case "installing":
@@ -79,6 +82,7 @@ export const reasonText = {
   local_cli_unapproved: "runtimeLocalCliDetected",
   invalid_cli_path: "runtimeInvalidCliPath",
   missing_bundle: "runtimeMissingBundle",
+  unsupported_runtime: "runtimeUnsupported",
   installing: "runtimeInstalling",
   missing: "runtimeNotInstalled",
   timeout: "runtimeProbeTimedOut",
@@ -229,6 +233,10 @@ export function parseCommandArgs(raw: string): string[] | undefined {
   let started = false;
   for (const ch of raw) {
     if (escaped) {
+      // Preserve path separators, including the leading pair of a UNC path.
+      if (!/[\s"'\\]/u.test(ch) || (ch === "\\" && current === "")) {
+        current += "\\";
+      }
       current += ch;
       escaped = false;
       continue;
@@ -276,7 +284,9 @@ export function formatCommandArgs(args: readonly string[] | undefined): string {
   }
   return args
     .map((arg) =>
-      arg === "" || /[\s"'\\]/u.test(arg) ? JSON.stringify(arg) : arg,
+      arg === "" || /[\s"'\\]/u.test(arg)
+        ? `'${arg.replaceAll("'", String.raw`'\''`)}'`
+        : arg,
     )
     .join(" ");
 }

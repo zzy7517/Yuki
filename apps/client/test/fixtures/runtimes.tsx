@@ -6,6 +6,7 @@ import {
   type MachineView,
   type ProviderUsage,
 } from "@yuki/client-contracts";
+import { WireError } from "@yuki/client-transport";
 import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { Settings } from "../../src/pages/settings/settings";
@@ -234,7 +235,14 @@ const gpu: AgentRuntimeInfo[] = [
     id: "pi",
     label: "Pi",
     status: "missing",
-    detail: "pi: command not found on PATH",
+    errorCode: "unsupported_runtime",
+    detail: "Pi requires a custom ACP bridge.",
+    models: [],
+  },
+  {
+    id: "grok",
+    label: "Grok Build",
+    status: "missing",
     models: [],
   },
 ];
@@ -306,7 +314,7 @@ const accounts: Record<string, AgentRuntimeAccount> = {
       ],
     },
   },
-  pi: { actions: ["plan"] },
+  grok: { actions: ["plan"] },
   codex: {
     actions: ["login", "check", "upgrade"],
     auth: { kind: "logged_out" },
@@ -458,6 +466,7 @@ function Fixture() {
       customAcpCommand?: string | null;
       customAcpArgs?: string[] | null;
       remove?: boolean;
+      createOnly?: boolean;
       testOnly?: boolean;
       request?: { action: string; confirmed?: boolean };
     };
@@ -529,6 +538,7 @@ function Fixture() {
       }
       if (given.customAcpCommand === "missing tool") {
         return {
+          createOnly: given.createOnly,
           runtime: {
             id: given.runtime,
             label: "missing",
@@ -552,12 +562,23 @@ function Fixture() {
           models: [deepseekModel],
         };
         if (given.testOnly !== true) {
+          if (given.createOnly === true && page === "conflict") {
+            throw new WireError("server", "Runtime already exists", {
+              code: "runtime_id_taken",
+            });
+          }
           customRuntimes = [
             ...customRuntimes.filter((item) => item.id !== next.id),
             next,
           ];
         }
-        return { runtime: next };
+        return {
+          runtime: next,
+          createOnly: page !== "legacy" && given.createOnly,
+        };
+      }
+      if (given.runtime === "pi") {
+        return { runtime: gpu.find((item) => item.id === "pi") };
       }
       const runtimeId =
         given.runtime !== undefined && isAgentRuntime(given.runtime)
@@ -572,7 +593,7 @@ function Fixture() {
             explicitCliPath: given.explicitCliPath ?? null,
             reuseLocalCli: given.reuseLocalCli === true,
           },
-          models: [sonnet],
+          models: runtimeId === "grok" ? [grokModel] : [sonnet],
         },
       };
     }
@@ -589,7 +610,11 @@ function Fixture() {
       if (request.action === "plan") {
         return {
           kind: "plan",
-          steps: ["Install on this machine"],
+          steps: [
+            given.runtime === "grok"
+              ? "Missing Grok executable"
+              : "Install on this machine",
+          ],
           source: "fixture",
         };
       }

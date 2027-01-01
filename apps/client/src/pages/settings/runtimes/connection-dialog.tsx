@@ -148,6 +148,10 @@ function createConnectionTest(props: {
         testOnly: true,
       });
       if (current === revision) {
+        if (args.createOnly === true && result.createOnly !== true) {
+          errorMessage.set(uiText("runtimeCreateUnsupported"));
+          return;
+        }
         testResult.set(result.runtime);
       }
     } catch (error) {
@@ -356,8 +360,16 @@ function BuiltinPathSection(props: {
     }
   }
 
+  const canSavePath = (): boolean =>
+    !saving() &&
+    !testing() &&
+    (props.runtime.status !== "missing" ||
+      pathDraft().trim() !== "" ||
+      syncedPath !== "" ||
+      reuseLocal() !== syncedReuse);
+
   async function savePath(): Promise<void> {
-    if (saving() || testing()) {
+    if (!canSavePath()) {
       return;
     }
     const payload = buildPayload();
@@ -464,13 +476,7 @@ function BuiltinPathSection(props: {
                 tone="primary"
                 size={control.sm}
                 busy={saving()}
-                disabled={
-                  testing() ||
-                  (props.runtime.status === "missing" &&
-                    pathDraft().trim() === "" &&
-                    syncedPath === "" &&
-                    reuseLocal() === syncedReuse)
-                }
+                disabled={!canSavePath()}
                 onPress={() => void savePath()}
               />
             </View>
@@ -552,7 +558,10 @@ export function BuiltinDialogBody(props: {
     return state?.state === "error" ? state.message : undefined;
   };
 
+  const unsupported = (): boolean =>
+    runtimeReason(runtime()) === "unsupported_runtime";
   const needsPath = (): boolean =>
+    unsupported() ||
     runtime().errorCode === "local_cli_unapproved" ||
     runtime().errorCode === "invalid_cli_path" ||
     runtime().status === "missing";
@@ -618,6 +627,11 @@ export function BuiltinDialogBody(props: {
         </View>
       </If>
 
+      <If when={unsupported()}>
+        <Label variant="small" tone="mutedInk">
+          {uiText("runtimeUnsupported")}
+        </Label>
+      </If>
       <If when={missing()}>
         <View style={{ gap: space[8], alignItems: "flex-start" }}>
           <Label variant="small" tone="mutedInk">
@@ -711,7 +725,7 @@ export function BuiltinDialogBody(props: {
         />
       </If>
 
-      <If when={canConfigure()}>
+      <If when={canConfigure() && !unsupported()}>
         <BuiltinPathSection
           runtime={runtime()}
           machine={props.machine}
@@ -768,7 +782,7 @@ export function CustomAcpDialogBody(props: {
   const command = (): string[] | undefined => parseCommandArgs(commandDraft());
   const suggestedId = (): string => {
     const source =
-      labelDraft().trim() || (command()?.[0]?.split("/").at(-1) ?? "");
+      labelDraft().trim() || (command()?.[0]?.split(/[\\/]/u).at(-1) ?? "");
     const slug = source
       .toLowerCase()
       .replaceAll(/[^a-z0-9]+/gu, "-")
@@ -829,17 +843,13 @@ export function CustomAcpDialogBody(props: {
 
   const buildPayload = (
     runtimeId: `acp.${string}`,
-  ): {
-    runtime: AgentRuntime;
-    label?: string | null;
-    customAcpCommand: string;
-    customAcpArgs: string[];
-  } => {
+  ): Omit<AgentArgs["configureRuntime"], "machineId"> => {
     const label = labelDraft().trim();
     const [program, ...args] = command() ?? [];
     return {
       runtime: runtimeId,
       label: label === "" ? null : label,
+      ...(editing ? {} : { createOnly: true }),
       customAcpCommand: program,
       customAcpArgs: args,
     };

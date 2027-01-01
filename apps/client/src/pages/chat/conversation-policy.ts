@@ -1,4 +1,5 @@
 import {
+  runFromOf,
   savedBlocks,
   splitReply,
   taskMessageMeta,
@@ -196,31 +197,16 @@ export function replyContent(
   live: readonly RunBlock[] = [],
 ): ReplyContent {
   const active = activeReply(message.status);
-  let blocks = active ? live : savedBlocks(message);
-  if (
-    !active &&
-    message.data.nativeChild === true &&
-    Array.isArray(message.data.activity)
-  ) {
-    const runningIds = new Set(
-      message.data.activity
-        .filter(
-          (entry): entry is { id: string; status: string } =>
-            typeof entry === "object" &&
-            entry !== null &&
-            typeof (entry as { id?: unknown }).id === "string" &&
-            (entry as { status?: unknown }).status === "running",
-        )
-        .map((entry) => entry.id),
-    );
-    if (runningIds.size > 0) {
-      blocks = blocks.map((block) =>
-        block.type === "tool" && runningIds.has(block.id)
-          ? { ...block, status: "running" as const }
-          : block,
-      );
-    }
-  }
+  // Without a session boundary the working row carries its own stream.
+  // Never borrow a queued reply's session, which may still show the previous turn.
+  const useSession =
+    active &&
+    (live.length > 0 ||
+      message.status === "queued" ||
+      runFromOf(message.data) !== undefined);
+  const blocks = useSession
+    ? live
+    : savedBlocks(message, active || message.data.nativeChild === true);
   const { steps, answer } = splitReply(blocks);
   const joined = answer
     .flatMap((block) => (block.type === "text" ? [block.text] : []))
@@ -265,7 +251,7 @@ export function replyContent(
     }
     return { steps, answer: tail };
   }
-  if (active || !text) {
+  if (useSession || !text) {
     return { steps, answer: tail };
   }
   // Some older rows also kept the answer in process. Preserve any other

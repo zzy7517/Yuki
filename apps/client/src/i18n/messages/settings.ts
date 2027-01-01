@@ -363,6 +363,14 @@ export const settingsMessages = {
     "Close the quote or finish the escape in the launch command.",
     "请补全启动命令中的引号或转义字符。",
   ],
+  runtimeCreateUnsupported: [
+    "Update the host before adding a custom ACP.",
+    "请先更新主机，再添加自定义 ACP。",
+  ],
+  runtimeDaemonUpdate: [
+    "Update the remote daemon before adding a custom ACP.",
+    "请先更新远端守护进程，再添加自定义 ACP。",
+  ],
   runtimeIdTaken: [
     "This ID is already in use. Choose another one.",
     "这个 ID 已被使用，请换一个。",
@@ -404,7 +412,8 @@ export const settingsMessages = {
   runtimePreviewInstall: ["Preview install", "查看安装步骤"],
   runtimeRefreshStatus: ["Refresh status", "刷新状态"],
   runtimeReachFailed: ["Could not reach the runtime", "无法连接运行方式"],
-  runtimeConfirm: ["Confirm", "确认"],
+  runtimeViewDiagnostics: ["View diagnostics", "查看诊断"],
+  runtimeUnsupported: ["Unsupported on this machine", "此机器不支持该运行方式"],
   runtimeSignInTitle: ["Sign-in", "登录状态"],
   runtimeSignedIn: ["Signed in", "已登录"],
   runtimeSignedOut: ["Not signed in", "未登录"],

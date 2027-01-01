@@ -1237,7 +1237,7 @@ test "Track2-2: Universal ACP probe, custom acp.mock testOnly -> save -> models/
             // 1. `testOnly: true` runs live ACP probe WITHOUT saving or emitting events!
             let .Some(.Ok { result_json: t_json, events: t_evs }) = domain_agents_dispatch(
                 db, mut rt, "agents", "configureRuntime",
-                "{\"runtime\":\"acp.mock\",\"label\":\"Mock ACP\",\"customAcpCommand\":${std.json.encode<str>(mock_acp)},\"customAcpArgs\":[\"--acp\"],\"testOnly\":true}",
+                "{\"runtime\":\"acp.mock\",\"createOnly\":true,\"label\":\"Mock ACP\",\"customAcpCommand\":${std.json.encode<str>(mock_acp)},\"customAcpArgs\":[\"--acp\"],\"testOnly\":true}",
                 caller, now,
             ) else { assert false; return }
             assert t_evs.is_empty()
@@ -1262,11 +1262,18 @@ test "Track2-2: Universal ACP probe, custom acp.mock testOnly -> save -> models/
             // 2. Save `acp.mock` -> enumerated in `agents.runtimes` with models & efforts!
             let .Some(.Ok { events: s_evs, .. }) = domain_agents_dispatch(
                 db, mut rt, "agents", "configureRuntime",
-                "{\"runtime\":\"acp.mock\",\"label\":\"Mock ACP\",\"customAcpCommand\":${std.json.encode<str>(mock_acp)},\"customAcpArgs\":[\"--acp\"]}",
+                "{\"runtime\":\"acp.mock\",\"createOnly\":true,\"label\":\"Mock ACP\",\"customAcpCommand\":${std.json.encode<str>(mock_acp)},\"customAcpArgs\":[\"--acp\"]}",
                 caller, now + 2i64,
             ) else { assert false; return }
             assert !s_evs.is_empty() && s_evs[0].target == "agents"
 
+            // A second client tested the same free ID before the first save.
+            assert domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"acp.mock\",\"createOnly\":true,\"customAcpCommand\":\"other\"}",
+                caller, now + 3i64,
+            ) is .Some(.Err { problem_code: .Some("runtime_id_taken"), .. })
+            assert t_json.contains("\"createOnly\":true")
             let .Some(.Ok { result_json: after_save, .. }) = domain_agents_dispatch(
                 db, mut rt, "agents", "runtimes", "{}", caller, now + 3i64,
             ) else { assert false; return }

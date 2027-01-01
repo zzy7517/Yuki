@@ -467,6 +467,24 @@ pub fn mcli_save_probe_status(
 // Single-Flight Install / Poll / Cancel / Retry Coordinator
 // ============================================================================
 
+/// Capability discovery and actual downloads must accept exactly the same pins.
+priv fn mcli_pinned_artifact(
+    cfg: McliRuntimeConfig,
+    platform_raw: Option<str>,
+    arch_raw: Option<str>,
+    version_override: Option<str>,
+) -> Result<McliArtifactSpec, (str, str)> {
+    let spec = mcli_select_artifact(cfg, platform_raw, arch_raw, version_override)?
+    let .Some(pinned_sha) = mcli_normalize_sha256(spec.sha256) else {
+        return .Err((
+            "unpinned_digest",
+            "artifact ${spec.runtime}@${spec.version} (${spec.platform}-${spec.arch}) has no verified pinned SHA-256 digest; refusing unverified download",
+        ))
+    }
+    spec.sha256 = pinned_sha
+    .Ok(move spec)
+}
+
 /// Starts a new managed CLI install/upgrade OR joins an existing active single-flight job
 /// for `(machine_id, runtime, platform, arch, version)`.
 pub fn mcli_flight_start(
@@ -487,14 +505,7 @@ pub fn mcli_flight_start(
     std.sys.Random,
 } {
     let wid = if waiter_id.trim().is_empty() { "w-${mcli_nonce(now_ms)}" } else { waiter_id.trim() }
-    let spec = mcli_select_artifact(cfg, platform_raw, arch_raw, version_override)?
-    let .Some(pinned_sha) = mcli_normalize_sha256(spec.sha256) else {
-        return .Err((
-            "unpinned_digest",
-            "artifact ${spec.runtime}@${spec.version} (${spec.platform}-${spec.arch}) has no verified pinned SHA-256 digest; refusing unverified download",
-        ))
-    }
-    spec.sha256 = pinned_sha
+    let spec = mcli_pinned_artifact(cfg, platform_raw, arch_raw, version_override)?
     let fkey = mcli_flight_key(cfg.machine_id, spec)
     let cur_pid = std.sys.Process.pid().to_i64()
 

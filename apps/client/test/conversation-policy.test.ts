@@ -321,3 +321,27 @@ test("a finished send no longer dictates placement when an old draft is restored
   expect(removeOutgoing([pending], pending.id)).toEqual([]);
   expect(restoreOutgoing(pending).waitsFor).toBeUndefined();
 });
+
+test("a working row keeps running tools and yields to a declared session boundary", () => {
+  const row = {
+    ...failed,
+    status: "working" as const,
+    text: "partial",
+    data: {
+      process: [{ type: "tool", id: "call" }],
+      activity: [{ id: "call", name: "read", status: "running" }],
+    },
+  };
+  expect(replyContent(row)).toMatchObject({
+    steps: [{ type: "tool", status: "running" }],
+    answer: "partial",
+  });
+  expect(replyContent({ ...row, status: "queued" })).toEqual({
+    steps: [],
+    answer: "",
+  });
+  expect(replyContent({ ...row, data: { ...row.data, runFrom: 8 } })).toEqual({
+    steps: [],
+    answer: "",
+  });
+});

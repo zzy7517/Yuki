@@ -485,6 +485,8 @@ function insertMessage(id: string, text: string, seq: number): MessageView {
 
 function Fixture() {
   const host = createHost();
+  const snapshotRuntime = UrlScheme.url()?.split("/snapshot/")[1];
+  const partial = signal("The baseUrl");
   const pi = UrlScheme.url()?.includes("pi-task");
   host.address.set({ origin: "http://example.invalid" });
   const stopCalls = signal<string[]>([]);
@@ -516,7 +518,9 @@ function Fixture() {
   /** Whether the reply waits for its turn instead of being at work. */
   const queued = signal(false);
   /** Where the row says its run starts in the session; nothing until the host has said. */
-  const runFrom = signal<number | undefined>(0);
+  const runFrom = signal<number | undefined>(
+    snapshotRuntime === undefined ? 0 : undefined,
+  );
   /** What the view's stream holds; nothing once the run's words are rows. */
   const stream = signal<AgentMessage | undefined>(undefined);
   const retried = signal(0);
@@ -589,7 +593,7 @@ function Fixture() {
                       expression: "natural",
                     })
                   : null,
-              runtime: pi === true ? "pi" : "claude",
+              runtime: snapshotRuntime ?? (pi === true ? "pi" : "claude"),
             },
           ],
         },
@@ -605,7 +609,7 @@ function Fixture() {
     kind: "message",
     author: "agent",
     agentId: "ada",
-    text: "",
+    text: snapshotRuntime === undefined ? "" : partial(),
     thinking: "",
     status: queued() && atWork() ? "queued" : "working",
     revision: 1,
@@ -666,6 +670,14 @@ function Fixture() {
         <View>
           {/* The controls stay above the reply. A second process makes the reply taller than the
            * viewport these tests open, and a button below it would no longer be pressable. */}
+          <If when={snapshotRuntime !== undefined}>
+            <Button
+              label="More text"
+              onPress={() => {
+                partial.set(answer);
+              }}
+            />
+          </If>
           <Button
             label="Start waiting"
             onPress={() => {

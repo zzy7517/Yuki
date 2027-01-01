@@ -382,3 +382,23 @@ test "Remote runtime config: explicit CLI links must reach an executable file" {
         }
     }
 }
+
+test "Remote runtime config: auth for linked cli matches executable" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-474-auth")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        remote.login_env.overlay.insert("HOME", root.clone())
+        remote.login_env.overlay.insert("PATH", root.clone())
+        let target = devrt_write_exec(root, "vendor", "#!/bin/sh\necho '{\"loggedIn\":true}'\n")?
+        let exe = std.path.join(root, "codex")
+        std.sys.Fs.symlink("vendor", exe)?
+        remote.login_env.overlay.insert("OPENAI_API_KEY", "")
+        let direct = remote_rt_probe_auth_status_obj(root, "codex", .Some(target), .None, remote, root)
+        let linked = remote_rt_probe_auth_status_obj(root, "codex", .Some(exe), .None, remote, root)
+        assert direct.0 == "logged_in" && direct.1 == "cli_probe"
+        assert linked.0 == direct.0 && linked.1 == direct.1
+    }
+}

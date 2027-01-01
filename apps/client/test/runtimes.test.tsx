@@ -3,7 +3,11 @@ import { expect, open, test } from "nsh/test";
 import { logoSource } from "../src/components/model-logos";
 import { providerLogos } from "../src/components/provider-logos.gen";
 import { runtimeLogo } from "../src/components/runtime-logos";
-import { LOGIN_COMMANDS } from "../src/pages/settings/runtimes/status";
+import {
+  LOGIN_COMMANDS,
+  formatCommandArgs,
+  parseCommandArgs,
+} from "../src/pages/settings/runtimes/status";
 
 // The agent editor's Runtime field and Settings -> Runtimes over the scripted host of
 // fixtures/runtimes.tsx: no real runtime or account is asked.
@@ -313,6 +317,9 @@ test("Add custom ACP tests connection live (testOnly: true) and saves into the r
   expect(app.shows("text:Connected · 1 model")).toBe(false);
   await app.press("label:Save custom ACP");
   await app.waitFor("label:DeepSeek ACP, Available");
+  expect(expectPresent(app.texts()[0]).split('"createOnly":true')).toHaveLength(
+    4,
+  );
   expect(app.texts().join("\n")).toContain(
     "/usr/local/bin/deepseek-acp --acp --stdio",
   );
@@ -395,7 +402,7 @@ test("checking for an upgrade makes no change until confirmed", async () => {
   await app.press("label:Check for updates");
   await app.waitFor("text:0.167.2 → 0.170.0");
   expect(app.texts()[0]).not.toContain('"action":"upgrade"');
-  await app.press("label:Confirm");
+  await app.press("label:Upgrade");
   await app.waitUntil(() =>
     expectPresent(app.texts()[0]).includes(
       '"action":"upgrade","confirmed":true',
@@ -577,23 +584,23 @@ for (const [width, height] of [...sizes, [640, 480] as const]) {
     await app.waitFor("label:Codex, Available");
     await app.press("label:Add runtime");
     await app.waitFor("label:Search runtimes");
-    await app.type("label:Search runtimes", "pi");
+    await app.type("label:Search runtimes", "grok");
     expect(app.shows("label:Custom ACP")).toBe(false);
-    await app.press("label:Pi");
-    await app.waitFor("label:Preview install");
+    await app.press("label:Grok Build");
+    await app.waitFor("label:View diagnostics");
     expect(app.texts()[0]).toContain(
-      'agents.runtimeAccount {"runtime":"pi","machineId":"m-gpu"}',
+      'agents.runtimeAccount {"runtime":"grok","machineId":"m-gpu"}',
     );
-    await app.press("label:Preview install");
-    await app.waitFor("text:Install on this machine");
-    expect(app.shows("label:Confirm")).toBe(false);
+    await app.press("label:View diagnostics");
+    await app.waitFor("text:Missing Grok executable");
+    expect(app.shows("label:Install")).toBe(false);
     expect(app.texts()[0]).not.toContain('"action":"install"');
     const field = expectPresent(app.layout("label:Explicit CLI path >> nth=0"));
     expect(field.width).toBeGreaterThan(100);
     expect(field.x + field.width).toBeLessThanOrEqual(width);
     if (width <= 640) {
       await app.press("label:All runtimes");
-      await app.waitFor("label:Pi");
+      await app.waitFor("label:Grok Build");
       expect(app.shows("label:Custom ACP")).toBe(false);
     }
     app.dispose();
@@ -611,9 +618,9 @@ test("Add runtime previews and confirms managed installation before checking aga
   await app.press("label:Claude Code");
   await app.waitFor("label:Preview install");
   await app.press("label:Preview install");
-  await app.waitFor("label:Confirm");
+  await app.waitFor("label:Install");
   expect(app.texts()[0]).not.toContain('"action":"install"');
-  await app.press("label:Confirm");
+  await app.press("label:Install");
   await app.waitFor("text:Sonnet");
   expect(app.texts()[0]).toContain('"action":"install","confirmed":true');
   expect(app.texts()[0]).toContain(
@@ -656,17 +663,17 @@ test("saving a remote path probes the selected machine before writing to it", as
   await app.press("role:tab[gpu-box]");
   await app.waitFor("label:Codex, Available");
   await app.press("label:Add runtime");
-  await app.press("label:Pi");
-  await app.type("label:Explicit CLI path", "/opt/tools/pi");
+  await app.press("label:Grok Build");
+  await app.type("label:Explicit CLI path", "/opt/tools/grok");
   await app.press("label:Save path");
-  await app.waitFor("text:Sonnet");
+  await app.waitFor("text:Grok Code");
   const calls = expectPresent(app.texts()[0]).split("agents.configureRuntime ");
   expect(calls).toHaveLength(3);
   expect(calls[1]).toContain(
-    '{"runtime":"pi","explicitCliPath":"/opt/tools/pi","testOnly":true,"machineId":"m-gpu"}',
+    '{"runtime":"grok","explicitCliPath":"/opt/tools/grok","testOnly":true,"machineId":"m-gpu"}',
   );
   expect(calls[2]).toContain(
-    '{"runtime":"pi","explicitCliPath":"/opt/tools/pi","machineId":"m-gpu"}',
+    '{"runtime":"grok","explicitCliPath":"/opt/tools/grok","machineId":"m-gpu"}',
   );
 });
 
@@ -703,4 +710,96 @@ test("switching runtimes during a slow connection test cancels the pending save"
   ).toHaveLength(2);
   expect(app.shows("label:Search runtimes")).toBe(true);
   expect(app.shows("text:Connected · 1 model")).toBe(false);
+});
+
+test("unsupported runtimes explain the limitation without offering installation or a path", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await app.press("role:tab[gpu-box]");
+  await app.waitFor("label:Codex, Available");
+  await app.press("label:Add runtime");
+  await app.press("label:Pi");
+  await app.waitFor("text:Pi requires a custom ACP bridge.");
+  expect(app.texts()).toContain("Unsupported on this machine");
+  expect(app.shows("label:Explicit CLI path")).toBe(false);
+  expect(app.shows("label:Preview install")).toBe(false);
+  expect(app.texts()[0]).not.toContain("agents.runtimeAccount");
+});
+
+test("Enter cannot submit a disabled empty CLI path", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/empty",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Claude Code");
+  await app.type("label:Explicit CLI path", " ");
+  expect(app.enabled("label:Save path")).toBe(false);
+  await app.keyboard.press("enter");
+  expect(app.texts()[0]).not.toContain("agents.configureRuntime");
+});
+
+test("ACP launch commands preserve Windows paths, escaped spaces and literal argument contents", () => {
+  const exe = String.raw`C:\Program Files\Agent\acp.exe`;
+  const file = String.raw`C:\dir\file`;
+  expect(parseCommandArgs(String.raw`"${exe}" --acp ${file} a\ b`)).toEqual([
+    exe,
+    "--acp",
+    file,
+    "a b",
+  ]);
+  const args = [
+    exe,
+    "",
+    String.raw`\\server\share`,
+    "a'b",
+    '"quoted"',
+    "tab\there",
+    "a\nb",
+    "C:\\dir\\",
+  ];
+  expect(parseCommandArgs(formatCommandArgs(args))).toEqual(args);
+  expect(parseCommandArgs("unfinished\\")).toBeUndefined();
+});
+
+test("a conflicting save keeps the draft open and asks for another ID", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/conflict",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
+  await app.type("label:Launch command", "agent --acp");
+  await app.press("label:Save custom ACP");
+  await app.waitFor("text:This ID is already in use. Choose another one.");
+  expect(app.shows("label:Save custom ACP")).toBe(true);
+});
+
+test("creating ACP on an older host stops after the read-only probe", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/legacy",
+  });
+  await app.press("label:Add runtime");
+  await app.press("label:Custom ACP");
+  await app.type(
+    "label:Launch command",
+    String.raw`"C:\Program Files\Agent\acp.exe" --acp`,
+  );
+  await app.press("label:Save custom ACP");
+  await app.waitFor("text:Update the host before adding a custom ACP.");
+  expect(app.texts()[0]).toContain('"runtime":"acp.acp-exe"');
+  expect(
+    expectPresent(app.texts()[0]).split("agents.configureRuntime"),
+  ).toHaveLength(2);
+  expect(app.texts()[0]).toContain('"testOnly":true');
 });

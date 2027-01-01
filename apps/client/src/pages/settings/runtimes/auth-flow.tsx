@@ -112,6 +112,8 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
         props.installOnly !== true || action === "plan" || action === "install",
     );
   const has = (action: RuntimeAction): boolean => actions().includes(action);
+  const planLabel = (): string =>
+    uiText(has("install") ? "runtimePreviewInstall" : "runtimeViewDiagnostics");
   const supported = (): boolean =>
     host.can("agents.runtimeAdmin") && actions().length > 0;
   const visibleProviders = (): RuntimeProvider[] => {
@@ -223,9 +225,7 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
         break;
       case "plan":
         planned.set({
-          label: has("install")
-            ? uiText("runtimeInstall")
-            : uiText("runtimePreviewInstall"),
+          label: has("install") ? uiText("runtimeInstall") : planLabel(),
           request: { action: "install", line: value.line, confirmed: true },
           details: [value.source, ...value.steps],
         });
@@ -389,7 +389,7 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
                 when={(props.account.lines?.length ?? 0) > 0}
                 else={
                   <Button
-                    label={uiText("runtimePreviewInstall")}
+                    label={planLabel()}
                     tone="plain"
                     size={control.sm}
                     disabled={busy()}
@@ -400,7 +400,7 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
                 <Each of={props.account.lines ?? []}>
                   {(line) => (
                     <Button
-                      label={`${uiText("runtimePreviewInstall")} · ${line().description}`}
+                      label={`${planLabel()} · ${line().description}`}
                       tone="plain"
                       size={control.sm}
                       disabled={busy()}
@@ -564,7 +564,7 @@ export function RuntimeAuthFlow(props: RuntimeAuthFlowProps): JSX.Element {
                   when={plan().request.action !== "install" || has("install")}
                 >
                   <Button
-                    label={uiText("runtimeConfirm")}
+                    label={plan().label}
                     tone="primary"
                     size={control.sm}
                     busy={busy()}

@@ -356,10 +356,15 @@ async function handlePrompt(id, params) {
       const inputTokens = Number(parts[1] ?? "300");
       const outputTokens = Number(parts[2] ?? "80");
       const replyText = parts.slice(3).join(":") || "delayed-done";
-      sendUpdate({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "working:" },
-      });
+      const chunks = hasFlag("--split-working")
+        ? ["work", "ing:"]
+        : ["working:"];
+      for (const chunk of chunks) {
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: chunk },
+        });
+      }
       await sleepMs(Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 50);
       if (cancelled) {
         sendFrame({

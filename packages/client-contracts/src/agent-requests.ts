@@ -99,6 +99,8 @@ export interface AgentArgs {
   configureRuntime: {
     machineId?: string | null;
     runtime: AgentRuntime;
+    /** Reject an existing custom ACP on this machine, including at save time. */
+    createOnly?: boolean;
     /** Optional display label for `acp.<slug>`. */
     label?: string | null;
     /** Explicit executable path on `machineId`; `null` clears override. */
@@ -138,6 +140,8 @@ export interface AgentResults {
   runtimeAdmin: RuntimeAdminResult;
   configureRuntime: {
     runtime: AgentRuntimeInfo;
+    /** A preview acknowledges support before the client can send a guarded write. */
+    createOnly?: boolean;
     removed?: boolean;
   };
 }
