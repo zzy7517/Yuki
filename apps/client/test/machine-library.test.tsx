@@ -470,3 +470,32 @@ test("an SSH interruption keeps the MCP form but blocks saving and removal", asy
   expect(app.enabled("label:Save server")).toBe(true);
   app.dispose();
 });
+
+for (const [fixture, page, row, search, query] of [
+  ["mcp", "MCP servers", "remote-docs", "Search the MCP Registry", "context7"],
+  ["skill", "Skills", "remote-notes", "Search skills.sh", "pdf"],
+] as const) {
+  test(`SSH ${page} searches the public catalog without inheriting this computer's installs`, async () => {
+    const app = await open(`./fixtures/${fixture}-library.tsx`, {
+      platform: "linux",
+      width: 1200,
+      height: 800,
+      locale: "en-US",
+      urlScheme: "yuki://fixture/machines",
+    });
+    await app.press("label:Settings");
+    await app.press(`label:${page}`);
+    await app.press("role:tab[Build machine]");
+    await app.waitFor(`text:${row}`);
+    await app.press("label:Discover");
+    await app.type(`label:${search}`, query);
+    await app.waitUntil(
+      () =>
+        app.count("label:Add") === 1 && app.count("id:discover-card-1") === 0,
+    );
+    expect(app.shows("label:Added")).toBe(false);
+    expect(app.texts().join(" ")).toContain(`.market {"query":"${query}"}`);
+    expect(app.texts().join(" ")).not.toContain('"action":"market"');
+    app.dispose();
+  });
+}

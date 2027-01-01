@@ -1,5 +1,9 @@
 import { Button, grow, Header, Label, type Layout, space } from "../../../ui";
-import type { MachineView, AgentRuntimeInfo } from "@yuki/client-contracts";
+import type {
+  MachineView,
+  AgentRuntimeInfo,
+  OperationResults,
+} from "@yuki/client-contracts";
 import {
   cleanup,
   computed,
@@ -145,14 +149,19 @@ function Pages(props: Props & { machine?: MachineView }): JSX.Element {
 
 // File previews are themselves requested by observing the snapshot.
 // Publishing their unchanged sections would trigger the same reads again.
-const contentReads = new Set(["market", "read", "readFile", "files", "probe"]);
+const contentReads = new Set(["read", "readFile", "files", "probe"]);
 const libraryReads = new Set([
   ...contentReads,
+  "market",
   "check",
   "tools",
   "checkUpdate",
   "checkUpdates",
 ]);
+
+function withoutPrimaryInstall<T extends { have: string | null }>(item: T): T {
+  return { ...item, have: null };
+}
 
 function Connected(props: Props & { machine: MachineView }): JSX.Element {
   const host = useHost();
@@ -173,6 +182,7 @@ function Connected(props: Props & { machine: MachineView }): JSX.Element {
   let active = true;
   cleanup(() => {
     active = false;
+    connection++;
   });
   async function request(action?: string, input?: unknown): Promise<unknown> {
     const started = connection;
@@ -186,7 +196,7 @@ function Connected(props: Props & { machine: MachineView }): JSX.Element {
       },
       { timeoutMs: 125_000 },
     );
-    if (!active || started !== connection) {
+    if (started !== connection) {
       throw new Error(uiText("reviewOffline"));
     }
     if (
@@ -211,6 +221,26 @@ function Connected(props: Props & { machine: MachineView }): JSX.Element {
     }
     if (name !== target) {
       return host.call(name, action, input, options);
+    }
+    // The public catalog belongs to the host. Its "have" aliases describe
+    // primary installs. SSH pages check names against their own snapshot.
+    if (!local && action === "market") {
+      const started = connection;
+      const result = await host.call<
+        OperationResults["mcp" | "skills"]["market"]
+      >(name, action, input, options);
+      if (started !== connection) {
+        throw new Error(uiText("reviewOffline"));
+      }
+      return "servers" in result
+        ? {
+            ...result,
+            servers: result.servers.map(withoutPrimaryInstall),
+          }
+        : {
+            ...result,
+            skills: result.skills.map(withoutPrimaryInstall),
+          };
     }
     const write = !libraryReads.has(action);
     if (write) {

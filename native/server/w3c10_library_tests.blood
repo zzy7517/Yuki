@@ -1131,3 +1131,34 @@ server.listen(0, '127.0.0.1', () => {
         assert !sf_json.contains("\"error\":null")
     }
 }
+
+test "W3C-10 M-108: HTTPS market searches read the origin response through a CONNECT proxy" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c10-proxy")?
+        defer tmp.close_quiet()
+        let (db, data_dir) = w3c10_open_db(tmp.path())?
+        defer db.close_quiet()
+        let _ = host_db_set_setting(db, "library.mcp.marketUrl", "https://127.0.0.1/mcp", 1i64)?
+        let _ = host_db_set_setting(db, "library.skills.marketUrl", "https://127.0.0.1/skills", 1i64)?
+        // curl --include also prints the proxy's headers unless explicitly suppressed.
+        let _ = w3b2_write_exec(tmp.path(), "curl", r#"#!/bin/sh
+case " $* " in
+  *" --suppress-connect-headers "*) ;;
+  *) printf 'HTTP/1.1 200 Connection established\r\n\r\n' ;;
+esac
+printf 'HTTP/2 200\r\ncontent-type: application/json\r\n\r\n'
+read -r url
+case "$url" in
+  */mcp*) echo '{"servers":[{"server":{"name":"tools/widget","title":"Widget","remotes":[{"type":"streamable-http","url":"https://widget.test/mcp"}]}}]}' ;;
+  */skills*) echo '{"skills":[{"source":"tools/widget","skillId":"widget","installs":1}]}' ;;
+esac
+"#)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", tmp.path())
+            let (servers, error) = lib_mcp_market_fetch_live(db, data_dir, "widget", 100i64)
+            assert error.is_none() && servers.len() == 1
+            let .Some((skills, err)) = lib_skill_market_fetch_live(db, data_dir, "widget", 100i64) else { assert false; return }
+            assert err.is_none() && skills.len() == 1
+        }
+    }
+}
