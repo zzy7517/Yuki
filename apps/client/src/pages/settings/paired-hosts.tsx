@@ -28,7 +28,8 @@ export function PhoneHostSwitcher(): JSX.Element {
   const close = (): void => {
     open.set(false);
   };
-  const name = (): string => host.address()?.relay?.hostName ?? "";
+  const hosts = createSavedHosts();
+  const name = (): string => hosts.label(host.address());
   return (
     <>
       <Button
@@ -55,7 +56,7 @@ export function PhoneHostSwitcher(): JSX.Element {
             style={{ flexShrink: 1 }}
             contentStyle={{ padding: space[16] }}
           >
-            <PairedHosts phone onSwitch={close} />
+            <PairedHosts phone picker={{ hosts, close }} />
           </SmoothScroll>
         </Modal>
       </If>
@@ -66,16 +67,17 @@ export function PhoneHostSwitcher(): JSX.Element {
 /** Stored pairings belong to the device, not to the currently selected Host. */
 export function PairedHosts(props: {
   phone: boolean;
-  onSwitch?: () => void;
+  picker?: { hosts: ReturnType<typeof createSavedHosts>; close: () => void };
 }): JSX.Element {
   const host = useHost();
-  const { saved, available, failed } = createSavedHosts();
+  const { saved, available, failed, label } =
+    props.picker?.hosts ?? createSavedHosts();
   const forgetting = signal<string>();
   const mode = connectionMode(platform.os);
   const canReturn = mode !== "mobile-pair";
-  const quick = props.onSwitch !== undefined;
+  const quick = props.picker !== undefined;
   function connect(target: HostAddress): void {
-    props.onSwitch?.();
+    props.picker?.close();
     host.start(target);
   }
   const pairing = createPairingInput(connect);
@@ -114,15 +116,6 @@ export function PairedHosts(props: {
     }
   }
 
-  function choiceName(name: string, id: string): string {
-    const duplicate =
-      host.address()?.relay?.hostName === name ||
-      saved().some(
-        ({ relay }) => relay.hostName === name && relay.relayHostId !== id,
-      );
-    return duplicate ? `${name} · ${id.slice(-8)}` : name;
-  }
-
   function select(item: HostAddress): void {
     const hostId = item.sshHostId;
     if (
@@ -143,7 +136,7 @@ export function PairedHosts(props: {
       <SettingGroup title={quick ? undefined : uiText("devboxHosts")}>
         <If when={host.address()?.relay}>
           <SettingRow
-            name={host.address()?.relay?.hostName ?? ""}
+            name={label(host.address())}
             hint={uiText("devboxConnected")}
           >
             <If when={canReturn}>
@@ -167,10 +160,7 @@ export function PairedHosts(props: {
             if (quick) {
               return (
                 <Button
-                  label={choiceName(
-                    item().relay.hostName,
-                    item().relay.relayHostId,
-                  )}
+                  label={label(item())}
                   tone="ghost"
                   size={control.touch}
                   labelVariant="body"
@@ -182,10 +172,7 @@ export function PairedHosts(props: {
               );
             }
             return (
-              <SettingRow
-                name={item().relay.hostName}
-                hint={item().relay.relayHostId}
-              >
+              <SettingRow name={label(item())} hint={item().relay.relayHostId}>
                 <Button
                   label={uiText("devboxForget")}
                   onPress={() => {
@@ -250,7 +237,7 @@ export function PairedHosts(props: {
             <If when={mode === "mobile-pair"}>
               <Button
                 label={uiText("connectScanComputerCode")}
-                tone="primary"
+                tone={quick ? "primary" : "plain"}
                 size={control.touch}
                 disabled={pairing.preparing()}
                 onPress={pairing.scan}

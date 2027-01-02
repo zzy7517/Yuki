@@ -1396,12 +1396,13 @@ export function Workspace(props: {
     page() === "chat" && !settings() && (!phone() || mobileOpen());
   const visibleTaskId = (): string | undefined =>
     !settings() ? task() || undefined : undefined;
-  const listStatus = (): boolean =>
-    phone() &&
-    page() === "chat" &&
-    !settings() &&
-    !mobileOpen() &&
-    hasProjectChats(host);
+  const phoneChatList = (): boolean =>
+    phone() && page() === "chat" && !settings() && !mobileOpen();
+  const phoneHostMenu = (): boolean =>
+    phoneChatList() &&
+    connectionMode(platform.os) === "mobile-pair" &&
+    Boolean(host.address()?.relay);
+  const listStatus = (): boolean => phoneChatList() && hasProjectChats(host);
   // Reserve a row where the first control sits directly below the title.
   const taskStatus = (): boolean => page() === "tasks" && !settings();
   const moreStatus = (): boolean => phone() && page() === "more" && !settings();
@@ -1595,7 +1596,7 @@ export function Workspace(props: {
                       !(page() === "chat" && mobileOpen() && conversation())))
                 }
               >
-                <ReconnectingBanner phone={phone()} />
+                <ReconnectingBanner phone={phone()} inline={phoneHostMenu()} />
               </If>
               {/* Keep the current page and its draft mounted for Back. The outer flex wrapper holds
               the vertical space while desktop Settings is open so the bottom bar never jumps. */}
@@ -1680,11 +1681,7 @@ export function Workspace(props: {
                     >
                       <ChatList
                         phoneTitle={
-                          phone() &&
-                          connectionMode(platform.os) === "mobile-pair" &&
-                          host.address()?.relay ? (
-                            <PhoneHostSwitcher />
-                          ) : undefined
+                          phoneHostMenu() ? <PhoneHostSwitcher /> : undefined
                         }
                         phoneStatus={listStatus() ? status : undefined}
                         width={

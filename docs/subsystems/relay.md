@@ -6,11 +6,11 @@
 
 [主机启动](../../native/server/host_boot.blood)时即使没有配置中转，也保留回环控制入口。收到启动请求后才监听局域网端口。[设置服务](../../native/server/domain_relay_devbox.blood)收到中转握手确认后才返回本机地址。Devbox 的启动计划取刚保存的地址，签发邀请仍由在线的中转确认。[旧设置](../../native/server/host_relay_state.blood)兼容 JSON 字符串与明文，JSON 空值表示没有配置。见[冷启动配对测试](../../apps/host/test/blood-w13-08-devbox-relay.test.ts)。
 
-本机主机声明 `relay.devboxPair` 时，[手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)列出已连接的 SSH 主机。点目标旁的「配对手机」才请求邀请，不改本机的中继设置。[机器菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)保留同一操作。[主机配对服务](../../native/server/domain_relay_devbox.blood)经已验证的 SSH 主机获取配对链接，使用 [Blood 配对规则](../../native/transport/pairing.blood)核对主机和中继的有效期。二维码和复制入口随较早到期的凭据一起失效。
+本机支持[手机远程连接设置](client-capabilities.md)并声明 `relay.devboxPair` 时，[手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)列出已连接的 SSH 主机。点目标旁的「配对手机」才请求邀请，不改本机的中继设置。[机器菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)保留同一操作。[主机配对服务](../../native/server/domain_relay_devbox.blood)经已验证的 SSH 主机获取配对链接，使用 [Blood 配对规则](../../native/transport/pairing.blood)核对主机和中继的有效期。二维码和复制入口随较早到期的凭据一起失效。
 
 手机的[已配对主机](../../apps/client/src/pages/settings/paired-hosts.tsx)与首次连接共用扫码和粘贴逻辑。手机使用链接中的目标身份直接配对 Devbox，Mac 不参与后续流量。
 
-手机点[聊天列表顶部的主机名](../../apps/client/src/app/workspace.tsx)可以扫码添加另一台主机，或选择已保存且仍有可用凭据的主机。列表不探测在线状态。切换时只连接选中的主机，断线时仍重连这一台。每台主机独立配对，跨网访问要求该主机和手机都能到达它的中继。见[手机切换测试](../../apps/client/test/relay-connection.test.tsx)和[远程配对测试](../../apps/client/test/ssh-hosts.test.tsx)。
+手机点[聊天列表顶部的主机名](../../apps/client/src/app/workspace.tsx)可以扫码添加另一台主机，或选择已保存且仍有可用凭据的主机。同名主机用标识末尾八位区分。断线提示为切换入口留出位置。已保存待确认设备凭据的主机可以重试，只有邀请的记录不出现在列表中。列表不探测在线状态。切换时只连接选中的主机，断线时仍重连这一台。每台主机独立配对，跨网访问要求该主机和手机都能到达它的中继。见[手机切换测试](../../apps/client/test/relay-connection.test.tsx)和[远程配对测试](../../apps/client/test/ssh-hosts.test.tsx)。
 
 Node 和 Workers 中继用同一 Blood 模块判断邀请是否过期、已耗尽或仍在冷却期。[账本](../../packages/relay-core/src/ledger.ts)只在允许使用时扣减次数，过期时删除记录。注册密钥不会进入二维码。
 

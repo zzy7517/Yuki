@@ -2,7 +2,7 @@ import type { Layout } from "../../src/ui";
 import type { ConversationSummary } from "@yuki/client-contracts";
 
 import { rememberedHost } from "../../src/services/remembered-host";
-import { mount, View, windowSize } from "nsh";
+import { mount, View, windowSize, UrlScheme } from "nsh";
 import { Workspace } from "../../src/app/workspace";
 import { createHost, Host } from "../../src/services/host";
 
@@ -58,7 +58,11 @@ function Fixture() {
     }
   }
   void restore();
+  if (UrlScheme.url() === "yuki://fixture/denied") {
+    host.pairingIssue.set("denied");
+  }
   host.start = (address) => {
+    host.pairingIssue.set(undefined);
     host.address.set(address);
   };
   const layout = (): Layout =>

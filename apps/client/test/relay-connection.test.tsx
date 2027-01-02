@@ -274,8 +274,10 @@ for (const platform of ["android", "ios"] as const) {
 }
 
 test("the switcher disambiguates matching names and skips expired pairings", async () => {
-  const { initial, other, profile } = await storedHosts("studio");
+  const { other: initial } = await storedHosts("studio");
+  const { other, profile } = await storedHosts("studio");
   const { other: expired } = await storedHosts("offline");
+  const { other: unnamed } = await storedHosts("   ");
   expired.relay.resumeBundle.current.expiresAt = Date.now() - 1;
   const app = await open("./fixtures/tablet-list.tsx", {
     width: 360,
@@ -286,11 +288,81 @@ test("the switcher disambiguates matching names and skips expired pairings", asy
       "yuki.host": JSON.stringify(initial),
       [`yuki.paired.${profile.relayHostId}`]: JSON.stringify(other),
       [`yuki.paired.${expired.relay.relayHostId}`]: JSON.stringify(expired),
+      [`yuki.paired.${unnamed.relay.relayHostId}`]: JSON.stringify(unnamed),
+    },
+  });
+  const current = `studio · ${initial.relay.relayHostId.slice(-8)}`;
+  const target = `studio · ${profile.relayHostId.slice(-8)}`;
+  await app.waitFor(`label:Switch host · ${current}`);
+  await app.press(`label:Switch host · ${current}`);
+  await app.waitFor(`label:${target}`);
+  expect(app.shows(`text:${current}`)).toBe(true);
+  expect(app.shows("label:offline")).toBe(false);
+  expect(app.shows(`label:Host · ${unnamed.relay.relayHostId.slice(-8)}`)).toBe(
+    true,
+  );
+  await app.press(`label:${target}`);
+  await app.waitFor(`label:Switch host · ${target}`);
+  app.dispose();
+});
+
+test("denied access keeps the retry banner clear of the chat host switcher", async () => {
+  const { initial, other, profile } = await storedHosts();
+  const app = await open("./fixtures/tablet-list.tsx", {
+    width: 360,
+    height: 780,
+    locale: "en-US",
+    platform: "android",
+    urlScheme: "yuki://fixture/denied",
+    storage: {
+      "yuki.host": JSON.stringify(initial),
+      [`yuki.paired.${profile.relayHostId}`]: JSON.stringify(other),
     },
   });
   await app.waitFor("label:Switch host · studio");
+  const title = expectPresent(app.layout("label:Switch host · studio"));
+  const warning = expectPresent(app.layout("text:Device access was denied"));
+  const retry = expectPresent(app.layout("label:Retry"));
+  expect(warning.height).toBeGreaterThan(0);
+  expect(title.y).toBeGreaterThanOrEqual(retry.y + retry.height);
   await app.press("label:Switch host · studio");
-  await app.waitFor(`label:studio · ${profile.relayHostId.slice(-8)}`);
-  expect(app.shows("label:offline")).toBe(false);
+  await app.waitFor("label:Other");
+  await app.press("label:Other");
+  await app.waitFor("label:Switch host · Other");
+  app.dispose();
+});
+
+test("the switcher can resume pending device access after the invitation expires", async () => {
+  const { initial, other } = await storedHosts();
+  const invite = await createRelayProfileFromOffer(
+    await makeOffer({ hostName: "Invite only" }),
+  );
+  const pending = {
+    ...initial.relay,
+    pair: { ...initial.relay.pair, inviteExpiresAt: Date.now() - 1 },
+    resumeBundle: {
+      pending: { reqId: "rotate", token: "pending", createdAt: Date.now() },
+    },
+  };
+  const app = await open("./fixtures/tablet-list.tsx", {
+    width: 360,
+    height: 780,
+    locale: "en-US",
+    platform: "ios",
+    storage: {
+      "yuki.host": JSON.stringify(other),
+      [`yuki.paired.${pending.relayHostId}`]: JSON.stringify({
+        ...initial,
+        relay: pending,
+      }),
+      [`yuki.paired.${invite.relay.relayHostId}`]: JSON.stringify(invite),
+    },
+  });
+  await app.waitFor("label:Switch host · Other");
+  await app.press("label:Switch host · Other");
+  await app.waitFor("label:studio");
+  expect(app.shows("label:Invite only")).toBe(false);
+  await app.press("label:studio");
+  await app.waitFor("label:Switch host · studio");
   app.dispose();
 });

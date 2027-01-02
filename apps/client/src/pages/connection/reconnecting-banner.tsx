@@ -7,11 +7,11 @@ import { uiText } from "../../i18n";
 
 import { pairingMessages } from "./diagnostics";
 import { WindowChrome } from "../../ui/desktop-frame";
-/**
- * The strip that says the connection is down, over the top of the workspace (#380): it covers
- * what is under it for as long as it is there, and moves nothing in or out of place.
- */
-export function ReconnectingBanner(props: { phone: boolean }): JSX.Element {
+/** Leave the phone's host switcher reachable when its current host goes offline. */
+export function ReconnectingBanner(props: {
+  phone: boolean;
+  inline?: boolean;
+}): JSX.Element {
   const chrome = WindowChrome();
   const host = useHost();
   const incompatible = (): boolean => host.status() === "incompatible";
@@ -30,7 +30,7 @@ export function ReconnectingBanner(props: { phone: boolean }): JSX.Element {
   return (
     <Banner
       tone="warning"
-      floating
+      floating={props.inline !== true}
       polite
       phone={props.phone}
       action={
