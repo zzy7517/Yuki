@@ -75,6 +75,7 @@ priv struct HostRemoteBridge {
     next_rpc_id: i64
     next_frame_id: u32
     ack_count: u32
+    last_acked_sent: u32
     last_remote_seq: i64
     pending_final_batch_seq: Option<u64>
     pending_final_turn_id: Option<str>
@@ -733,26 +734,52 @@ pub fn host_api_prepare_delete_session_live(
 // Interactive Session Controls (Steer, Approval, Form Input)
 // ============================================================================
 
-pub fn host_api_session_send_steer(
+// Only a definite refusal permits another attempt. The broker may have
+// written to ACP before the RPC timed out or the connection was lost.
+priv enum SteerSubmission {
+    Pending { token: str }
+    Rejected
+    Unknown
+}
+
+priv fn steer_rpc_failure(code: i64) -> SteerSubmission {
+    if code == BROKER_ERR_BAD_REQUEST || code == BROKER_ERR_UNKNOWN_SESSION || code == BROKER_ERR_BUSY {
+        .Rejected
+    } else {
+        .Unknown
+    }
+}
+
+priv fn steer_submission(ack: str) -> SteerSubmission {
+    let doc = std.json.Cursor.new(ack)
+    let kind = ext_str(doc, "kind")
+    if kind == "rejected" { return .Rejected }
+    let token = ext_str(doc, "requestId")
+    if kind == "accepted" && !token.is_empty() { return .Pending { token } }
+    .Unknown
+}
+
+priv fn host_api_session_send_steer(
     mut sess: HostLiveSession,
     turn_id: str,
     text: str,
-) -> Result<str, ServerError> needs { std.sys.Process, std.sys.Clock } {
+) -> SteerSubmission needs { std.sys.Process, std.sys.Clock } {
     let b = std.mem.replace(mut sess.backend, .Closed)
     match move b {
-        .Closed => .Err(ServerError.Process { detail: "session backend closed" }),
+        .Closed => .Rejected,
         .Local { client } => {
             let w = std.json.Writer.with_capacity(64 + text.len())
             w.begin_object()
             w.field_str("turnId", turn_id)
             w.field_str("input", text)
             w.end_object()
-            let res: Result<str, ServerError> = try {
-                let (ack, side) = client.control("steer", std.json.Cursor.new(w.finish()))?
-                for ev in move side { sess.local_pending_events.push(move ev) }
-                .Ok(ack)
-            } catch {
-                err => .Err(err),
+            let res: SteerSubmission = match try client.control("steer", std.json.Cursor.new(w.finish())) {
+                .Ok((ack, side)) => {
+                    for ev in move side { sess.local_pending_events.push(move ev) }
+                    steer_submission(ack)
+                },
+                .Err(.InvalidArg { .. }) | .Err(.Framing { .. }) | .Err(.Process { .. }) => .Rejected,
+                .Err(_) => .Unknown,
             }
             api_restore_backend(mut sess, .Local { client: move client })
             res
@@ -764,11 +791,11 @@ pub fn host_api_session_send_steer(
             w.field_str("input", text)
             w.end_object()
             let side: Vec<DriverEvent> = []
-            let res: Result<str, ServerError> = match host_broker_session_control(mut conn, HostBrokerControlReq {
+            let res: SteerSubmission = match host_broker_control_rpc(mut conn, HostBrokerControlReq {
                 native_id: native_id.clone(), host_id: sess.session_id.clone(), op: "steer", args_json: w.finish(),
             }, 5_000u64, mut side) {
-                .Ok(ack) => .Ok(ack),
-                .Err(msg) => .Err(ServerError.Process { detail: msg }),
+                .Ok(ack) => steer_submission(ack),
+                .Err((code, _)) => steer_rpc_failure(code),
             }
             for ev in move side { conn.pending_events.push(move ev) }
             api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
@@ -776,33 +803,20 @@ pub fn host_api_session_send_steer(
         },
         .Remote { bridge } => {
             let side_evs: Vec<DriverEvent> = []
-            let first = api_remote_rpc_call(
-                mut bridge,
-                "session.control",
-                api_remote_build_steer_params(bridge, turn_id, text),
-                sess.session_id,
-                5_000u64,
-                mut side_evs,
-            )
-            let res: Result<str, ServerError> = match first {
-                .Ok(ack) if api_remote_is_stale_owner(ack) => {
-                    match api_remote_refresh_conn_gen(mut bridge, sess.session_id, sess.provider, false, mut side_evs) {
-                        .Ok(_) => match api_remote_rpc_call(
-                            mut bridge,
-                            "session.control",
-                            api_remote_build_steer_params(bridge, turn_id, text),
-                            sess.session_id,
-                            5_000u64,
-                            mut side_evs,
-                        ) {
-                            .Ok(ack2) => .Ok(ack2),
-                            .Err((_, msg, _)) => .Err(ServerError.Process { detail: msg }),
-                        },
-                        .Err(msg) => .Err(ServerError.Process { detail: msg }),
-                    }
-                },
-                .Ok(ack) => .Ok(ack),
-                .Err((_, msg, _)) => .Err(ServerError.Process { detail: msg }),
+            let res: SteerSubmission = loop (refreshed: bool = false) {
+                match api_remote_rpc_call(
+                    mut bridge, "session.control", api_remote_build_steer_params(bridge, turn_id, text),
+                    sess.session_id, 5_000u64, mut side_evs,
+                ) {
+                    .Ok(ack) if !refreshed && api_remote_is_stale_owner(ack) => {
+                        if api_remote_refresh_conn_gen(mut bridge, sess.session_id, sess.provider, false, mut side_evs) is .Err(_) {
+                            break .Rejected
+                        }
+                        continue(true)
+                    },
+                    .Ok(ack) => break steer_submission(ack),
+                    .Err((code, _, _)) => break steer_rpc_failure(code),
+                }
             }
             api_remote_stash_events(mut bridge, move side_evs)
             api_restore_backend(mut sess, .Remote { bridge: move bridge })

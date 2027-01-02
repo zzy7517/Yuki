@@ -32,6 +32,8 @@ let refusedOnce = false;
 let nextReqId = 100;
 let activeChild = null;
 let formPrompt = undefined;
+const steering = flagValue("--steering");
+let burst = undefined;
 
 /** @type {Map<string, (outcome: { outcome: string; optionId?: string }) => void>} */
 const pendingPermissions = new Map();
@@ -140,7 +142,7 @@ function extractDirective(raw) {
     return trimmed;
   }
   const directiveRe =
-    /(?:create-file|usage-tool|delayed-turn|slow-subchild|fragmented|out-of-order):[^\s\r\n]+/u;
+    /(?:create-file|usage-tool|steer-burst|delayed-turn|slow-subchild|fragmented|out-of-order):[^\s\r\n]+/u;
   // Briefing-wrapped chat prompts start with `[conversation: <auto-truncated-title>]`,
   // so prefer any directive inside the actual message body after the last `says:\n`.
   const saysIdx = raw.lastIndexOf("says:\n");
@@ -350,6 +352,26 @@ async function handlePrompt(id, params) {
       return;
     }
 
+    if (steering && text.startsWith("steer-burst:")) {
+      // Keep the original turn open until two actual control requests arrive.
+      burst = { ...Promise.withResolvers(), steers: [] };
+      const count = Number(text.slice("steer-burst:".length));
+      for (let i = 0; i < count; i++) {
+        sendUpdate({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "x" },
+        });
+      }
+      const received = await burst.promise;
+      burst = undefined;
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: received },
+      });
+      sendFrame({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     if (text.startsWith("delayed-turn:")) {
       const parts = text.slice("delayed-turn:".length).split(":");
       const delayMs = Number(parts[0] ?? "200");
@@ -499,12 +521,30 @@ rl.on("line", (line) => {
     } else if (imageMode === "false") {
       promptCapabilities = { image: false };
     }
+    let capabilities = {};
+    if (steering === "standard") {
+      capabilities.steer = true;
+    } else if (steering) {
+      capabilities = {
+        _meta: {
+          lody: {
+            steering: {
+              version: 1,
+              transport: "request",
+              upstreamTurn: "same",
+              configPolicy: steering,
+            },
+          },
+        },
+      };
+    }
     sendFrame({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
         protocolVersion: 1,
         agentCapabilities: {
+          ...capabilities,
           loadSession: advertiseLoadSession,
           promptCapabilities,
           mcpCapabilities: { http: false },
@@ -579,6 +619,32 @@ rl.on("line", (line) => {
       id: msg.id,
       result: { sessionId },
     });
+    return;
+  }
+
+  if (
+    burst &&
+    msg.method ===
+      (steering === "standard" ? "session/steer" : "_lody/session/steer")
+  ) {
+    burst.steers.push(extractPromptText(msg.params));
+    if (steering === "standard") {
+      sendFrame({ jsonrpc: "2.0", id: msg.id, result: { outcome: "applied" } });
+    } else {
+      sendFrame({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { outcome: "injected" },
+      });
+      sendFrame({
+        jsonrpc: "2.0",
+        method: "_lody/session/steer_applied",
+        params: { sessionId, steerId: msg.params.steerId },
+      });
+    }
+    if (burst.steers.length === 2) {
+      burst.resolve(burst.steers.join("|"));
+    }
     return;
   }
 

@@ -541,6 +541,27 @@ test "W3B-5 M-054 & M-059 TurnQueue, two-phase SteerDeliveries recover, TaskSche
         // st-u3 (input_id IS NOT NULL, outcome IS NULL) stamped failed delivery_unknown reply!
         assert db.query_i64("SELECT COUNT(*) FROM message WHERE reply_to_id = 'st-u3' AND status = 'failed' AND data LIKE '%delivery_unknown%';")? == 1i64
 
+        // The driver may already have applied the input when the RPC times out.
+        // Record uncertainty immediately and never queue it on this host or restart.
+        assert steer_rpc_failure(BROKER_ERR_BAD_REQUEST) is .Rejected
+        assert steer_rpc_failure(BROKER_ERR_RUNTIME_ERROR) is .Unknown
+        assert steer_submission(r#"{"kind":"rejected","requestId":"stale"}"#) is .Rejected
+        assert steer_submission(r#"{"kind":"accepted"}"#) is .Unknown
+        db.exec("UPDATE conversation SET last_seq = last_seq + 1 WHERE id = 'c-chat';
+            INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at)
+            SELECT 'st-timeout', id, last_seq, 'message', 'user', 'once', 'done', '{}', 401, 401
+            FROM conversation WHERE id = 'c-chat';")?
+        conv_steer_plan_tx(db, "st-timeout", "a1", "live-r1")?
+        assert conv_steer_begin_sending(db, "st-timeout", "a1", "attempt", 1i64)?
+        let attempt = ConvSteerSendReq {
+            session_idx: 0u64, message_id: "st-timeout", agent_id: "a1", reply_id: "live-r1",
+            text: "once", seen_seq: 1i64, at_ms: 401i64,
+        }
+        assert domain_conv_record_submission(db, attempt, "attempt", steer_rpc_failure(-1i64))?
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE reply_to_id = 'st-timeout' AND status = 'failed' AND json_extract(data, '$.code') = 'delivery_unknown';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_input WHERE message_id = 'st-timeout';")? == 0i64
+        assert domain_conv_steers_recover(db, 402i64)?.is_empty()
+
         // 3. TaskSchedule lane interception (task execution chat + bug-review chat + stop)!
         db.exec(
             "INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)

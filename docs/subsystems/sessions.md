@@ -20,6 +20,8 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 Codex 的原生线程保存在当前 CLI 使用的目录中。切换账号或 `CODEX_HOME` 后，[Leader 驱动](../../native/server/leader_acp.blood)只在 Codex 明确报告原线程缺失时提示切回原环境或使用 `/new`。新上下文由用户主动开启，聊天记录保留，失败的消息不会自动重发。
 
+[聊天插话](../../native/server/domain_conversations_send.blood) 在调用运行时前标记发送尝试。发送响应中的 `joined` 和持久化消息都只包含已确认的成员。运行时返回请求号后，主机按回复和请求号匹配应用回执。明确拒收时沿用队列，控制请求超时或连接中断时标记 `delivery_unknown`，不自动重发。见[复盘 257](../../postmortem/257-steer-record-window.md)。
+
 ## 事实来源
 
 - [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。见[工具释放测试](../../apps/host/test/session-open.test.ts)。

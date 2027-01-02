@@ -493,7 +493,8 @@ priv fn di_try_steer_task_live(
     } else { .None }
     let .Some(idx) = live_idx else { return false }
     let .Some(active_tid) = rt.sessions[idx].active_turn_id else { return false }
-    host_api_session_send_steer(mut rt.sessions[idx], active_tid, text) is .Ok(_)
+    // The caller queues a follow-up only if the live attempt definitely failed.
+    !(host_api_session_send_steer(mut rt.sessions[idx], active_tid, text) is .Rejected)
 }
 
 // ============================================================================

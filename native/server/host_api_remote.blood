@@ -107,6 +107,18 @@ priv fn api_remote_send_frame(
     } catch {
         err => fail io_err("remote_bridge.write_stdin", err),
     }
+    bridge.last_acked_sent = bridge.ack_count
+}
+
+// The daemon defers control replies until preceding records have been sent.
+// Release the record window before waiting for more data, even inside an RPC.
+// A keepalive from the daemon is already a response and must not be echoed.
+priv fn api_remote_flush_ack(mut bridge: HostRemoteBridge) {
+    if bridge.exited || bridge.last_acked_sent == bridge.ack_count { return }
+    let empty = std.bytes.Bytes.new()
+    if (try api_remote_send_frame(mut bridge, FRAME_TYPE_KEEPALIVE, empty.view_of())) is .Err(_) {
+        bridge.exited = true
+    }
 }
 
 priv fn api_remote_send_json_frame(mut bridge: HostRemoteBridge, json: str) fails { ServerError } {
@@ -419,13 +431,6 @@ priv fn api_remote_rpc_call(
                 .Incomplete => break,
                 .Ready { frame, consumed } => {
                     bridge.stdout_buf.consume(consumed)
-                    if frame.kind == FRAME_TYPE_KEEPALIVE {
-                        let empty = std.bytes.Bytes.new()
-                        if (try api_remote_send_frame(mut bridge, FRAME_TYPE_KEEPALIVE, empty.view_of())) is .Err(_) {
-                            bridge.exited = true
-                        }
-                        continue
-                    }
                     if frame.kind != FRAME_TYPE_REGULAR {
                         continue
                     }
@@ -457,6 +462,8 @@ priv fn api_remote_rpc_call(
                 },
             }
         }
+        api_remote_flush_ack(mut bridge)
+        if bridge.exited { return .Err((-1i64, "remote bridge closed during RPC", .None)) }
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline {
             return .Err((-1i64, "remote RPC '$method' timed out after ${timeout_ms}ms", .None))
@@ -494,7 +501,7 @@ priv fn api_remote_client_to_bridge(
 ) -> HostRemoteBridge {
     let SshRemoteClient {
         machine_id, ssh_host_id, owner_host_id, ssh_conn_gen, hello, child_pid, child,
-        stdout_buf, stderr_buf, next_rpc_id, next_frame_id, ack_count, ended_reason, ..
+        stdout_buf, stderr_buf, next_rpc_id, next_frame_id, ack_count, last_acked_sent, ended_reason, ..
     } = move client
     HostRemoteBridge {
         machine_id,
@@ -512,6 +519,7 @@ priv fn api_remote_client_to_bridge(
         next_rpc_id,
         next_frame_id,
         ack_count,
+        last_acked_sent,
         last_remote_seq,
         pending_final_batch_seq,
         pending_final_turn_id: match pending_final_turn_id { .Some(t) => .Some(t.clone()), .None => .None },
@@ -617,13 +625,6 @@ priv fn api_remote_poll_events(
             .Incomplete => break,
             .Ready { frame, consumed } => {
                 bridge.stdout_buf.consume(consumed)
-                if frame.kind == FRAME_TYPE_KEEPALIVE {
-                    let empty = std.bytes.Bytes.new()
-                    if (try api_remote_send_frame(mut bridge, FRAME_TYPE_KEEPALIVE, empty.view_of())) is .Err(_) {
-                        bridge.exited = true
-                    }
-                    continue
-                }
                 if frame.kind != FRAME_TYPE_REGULAR {
                     continue
                 }
@@ -639,6 +640,7 @@ priv fn api_remote_poll_events(
             },
         }
     }
+    api_remote_flush_ack(mut bridge)
     events
 }
 

@@ -40,6 +40,7 @@ pub struct HostBrokerConnection {
     pub next_rpc_id: i64
     pub next_frame_id: u32
     pub ack_count: u32
+    pub last_acked_sent: u32
     pub last_remote_seq: i64
     pub pending_final_batch_seq: Option<u64>
     pub pending_final_turn_id: Option<str>
@@ -261,12 +262,22 @@ priv fn broker_cli_send_frame(mut conn: HostBrokerConnection, kind: u8, payload:
         .Err(err) => return .Err(err.format()),
     }
     match try conn.child.write_all(wire.view_of()) {
-        .Ok(_) => .Ok(()),
+        .Ok(_) => {
+            conn.last_acked_sent = conn.ack_count
+            .Ok(())
+        },
         .Err(err) => {
             conn.closed = true
             .Err("broker write failed: ${err.kind.message()}")
         },
     }
+}
+
+// Same record window as the SSH bridge. Only acknowledge new records.
+priv fn broker_cli_flush_ack(mut conn: HostBrokerConnection) {
+    if conn.closed || conn.last_acked_sent == conn.ack_count { return }
+    let empty = std.bytes.Bytes.new()
+    let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
 }
 
 priv fn broker_cli_send_json(mut conn: HostBrokerConnection, json: str) -> Result<(), str> {
@@ -546,11 +557,6 @@ pub fn host_broker_rpc_call(
                 .Incomplete => break,
                 .Ready { frame, consumed } => {
                     conn.inbox.consume(consumed)
-                    if frame.kind == FRAME_TYPE_KEEPALIVE {
-                        let empty = std.bytes.Bytes.new()
-                        let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
-                        continue
-                    }
                     if frame.kind != FRAME_TYPE_REGULAR && frame.kind != FRAME_TYPE_HANDSHAKE {
                         continue
                     }
@@ -577,6 +583,8 @@ pub fn host_broker_rpc_call(
                 },
             }
         }
+        broker_cli_flush_ack(mut conn)
+        if conn.closed { return .Err((-1i64, "broker closed during RPC")) }
         let now = std.sys.Clock.now()
         if now >= deadline {
             return .Err((-32000i64, "broker RPC '$method' timed out"))
@@ -615,7 +623,6 @@ pub fn host_broker_poll_events(
             .Err(_) => { conn.closed = true; break },
         }
     }
-    let prev_ack = conn.ack_count
     loop {
         let dec = match try decode_wire_frame(conn.inbox, WIRE_MAX_PAYLOAD_BYTES) {
             .Ok(d) => move d,
@@ -625,11 +632,6 @@ pub fn host_broker_poll_events(
             .Incomplete => break,
             .Ready { frame, consumed } => {
                 conn.inbox.consume(consumed)
-                if frame.kind == FRAME_TYPE_KEEPALIVE {
-                    let empty = std.bytes.Bytes.new()
-                    let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
-                    continue
-                }
                 if frame.kind != FRAME_TYPE_REGULAR { continue }
                 let cur = std.json.Cursor.new(frame.payload.view_of())
                 let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { continue }
@@ -641,10 +643,7 @@ pub fn host_broker_poll_events(
             },
         }
     }
-    if conn.ack_count > prev_ack && !conn.closed {
-        let empty = std.bytes.Bytes.new()
-        let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
-    }
+    broker_cli_flush_ack(mut conn)
     out
 }
 
@@ -687,6 +686,7 @@ pub fn host_broker_connect_socket(
         next_rpc_id: 1i64,
         next_frame_id: 1u32,
         ack_count: 0u32,
+        last_acked_sent: 0u32,
         last_remote_seq: -1i64,
         pending_final_batch_seq: .None,
         pending_final_turn_id: .None,
@@ -884,6 +884,18 @@ pub fn host_broker_session_control(
     timeout_ms: u64,
     mut side_events: Vec<DriverEvent>,
 ) -> Result<str, str> needs { std.sys.Clock } {
+    match host_broker_control_rpc(mut conn, req, timeout_ms, mut side_events) {
+        .Ok(r) => .Ok(r),
+        .Err((_, msg)) => .Err(msg),
+    }
+}
+
+priv fn host_broker_control_rpc(
+    mut conn: HostBrokerConnection,
+    req: HostBrokerControlReq,
+    timeout_ms: u64,
+    mut side_events: Vec<DriverEvent>,
+) -> Result<str, (i64, str)> needs { std.sys.Clock } {
     let w = std.json.Writer.with_capacity(req.args_json.len() + 128)
     w.begin_object()
     w.field_str("sessionId", req.native_id)
@@ -891,10 +903,7 @@ pub fn host_broker_session_control(
     w.field_raw("args", if req.args_json.is_empty() { "{}" } else { req.args_json })
         ?? w.field_raw("args", "{}") ?? ()
     w.end_object()
-    match host_broker_rpc_call(mut conn, "session.control", w.finish(), req.host_id, timeout_ms, mut side_events) {
-        .Ok(r) => .Ok(r),
-        .Err((_, msg)) => .Err(msg),
-    }
+    host_broker_rpc_call(mut conn, "session.control", w.finish(), req.host_id, timeout_ms, mut side_events)
 }
 
 /// Queries Codex `session.nativeUsage` on a detached broker, returning `(native_session_file, totals)`.

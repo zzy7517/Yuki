@@ -340,7 +340,12 @@ describe.skipIf(!hasBloodBin)(
       60_000,
     );
     it(
-      "starts a chat with a custom ACP configured only on the remote daemon",
+      "steers a busy remote Claude session twice across the record window",
+      async () => runScenario("claude"),
+      60_000,
+    );
+    it(
+      "starts and steers a chat with a custom ACP configured only on the remote daemon",
       async () => runScenario("acp.devbox"),
       60_000,
     );
@@ -900,7 +905,9 @@ import(${JSON.stringify(`file://${mockAcpPath}`)});
       }
     }, 60_000);
 
-    async function runScenario(runtime: "codex" | "acp.devbox"): Promise<void> {
+    async function runScenario(
+      runtime: "claude" | "codex" | "acp.devbox",
+    ): Promise<void> {
       const homeDir = makeTempDir("yuki-p0-home-");
       const dataDir = makeTempDir("yuki-p0-data-");
       const sshCfgDir = makeTempDir("yuki-p0-sshcfg-");
@@ -957,6 +964,8 @@ process.stdout.write("echo:" + prompt + "\\n");
       const acpArgs = [
         wrapperPath,
         "--unique-session",
+        "--steering",
+        { claude: "apply", codex: "active", "acp.devbox": "standard" }[runtime],
         "--split-working",
         "--load-session",
         "--context-file",
@@ -969,7 +978,9 @@ process.stdout.write("echo:" + prompt + "\\n");
           bloodServerBin,
           sqliteLib,
           env: baseEnv,
-          ...(runtime === "codex" ? { acpCmd: process.execPath, acpArgs } : {}),
+          ...(runtime !== "acp.devbox"
+            ? { acpCmd: process.execPath, acpArgs }
+            : {}),
         });
         hosts.push(h);
         return h;
@@ -1155,7 +1166,51 @@ process.stdout.write("echo:" + prompt + "\\n");
           }
         }
 
-        if (runtime === "acp.devbox") {
+        // Four default record windows. The mock will only finish on the second
+        // actual steer, so a queued follow-up can never satisfy the assertion.
+        const burst = await wireCall(client1, "conversations", "send", {
+          conversationId: convId,
+          text: "steer-burst:512",
+        });
+        const burstId = Array.isArray(burst.replies)
+          ? strOf(burst.replies[0], "id")
+          : "";
+        expect(burstId).not.toBe("");
+        const progress = db.prepare(
+          "SELECT length(thinking) AS n FROM message WHERE id=?",
+        );
+        await waitUntil(
+          () => Number(progress.get(burstId)?.n) > 0,
+          "thinking stream started",
+        );
+        for (const text of ["first", "second"]) {
+          const follow = await wireCall(client1, "conversations", "send", {
+            conversationId: convId,
+            text,
+          });
+          const id = strOf(follow.message, "id");
+          expect(follow.replies).toEqual([]);
+          expect(follow.joined).toEqual([]);
+          expect(follow.nobody).toBe(false);
+          const joined = db.prepare("SELECT data FROM message WHERE id=?");
+          await waitUntil(() => {
+            const data = parseJsonRecord(String(joined.get(id)?.data));
+            return strOf(data.joinedReplies, remoteAgentId) === burstId;
+          }, "steer applied to the original turn");
+          expect(
+            db
+              .prepare("SELECT status FROM message WHERE reply_to_id=?")
+              .get(id),
+          ).toBeUndefined();
+        }
+        await waitUntil(
+          () => firstReply.get(burstId)?.status === "done",
+          "steered turn finished",
+        );
+        expect(firstReply.get(burstId)?.text).toBe("first|second");
+        expect(progress.get(burstId)?.n).toBe(512);
+
+        if (runtime !== "codex") {
           expect(spawns.some((spawn) => spawn.cwd === remoteRepo)).toBe(true);
           unsubConv();
           return;
