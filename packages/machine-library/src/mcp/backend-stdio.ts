@@ -171,10 +171,13 @@ export class StdioBackend implements Backend {
       return this.#tools;
     }
     this.#listing ??= this.#loadTools();
+    const pending = this.#listing;
     try {
-      return await this.#listing;
+      return await pending;
     } catch (error) {
-      this.#listing = undefined;
+      if (this.#listing === pending) {
+        this.#listing = undefined;
+      }
       throw error;
     }
   }
