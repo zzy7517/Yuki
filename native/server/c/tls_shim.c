@@ -138,11 +138,14 @@ typedef struct {
 typedef struct {
     SSL_CTX *ctx;
     SSL *ssl;
+    int owns_ctx;
     char last_err[256];
 } yuki_tls_conn_t;
 
 static pthread_once_t g_tls_init_once = PTHREAD_ONCE_INIT;
 static tls_api_t g_tls;
+static pthread_mutex_t g_default_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
+static SSL_CTX *g_default_ctx = NULL;
 
 static void *tls_load_sym(void *h, const char *name) {
     return h != NULL ? dlsym(h, name) : NULL;
@@ -462,6 +465,61 @@ int32_t yuki_tls_version(uint8_t *out, size_t out_cap) {
     return tls_copy_cstr_out(g_tls.openssl_version(YUKI_OPENSSL_VERSION), out, out_cap);
 }
 
+static int tls_configure_ctx(SSL_CTX *ctx, const char *ca_path) {
+    /* Enforce TLS >= 1.2 unconditionally. */
+    if (g_tls.ssl_ctx_ctrl(ctx, YUKI_SSL_CTRL_SET_MIN_PROTO_VERSION, YUKI_TLS1_2_VERSION, NULL) != 1L) {
+        return YUKI_TLS_ERR_CONFIG;
+    }
+
+    /* Safe non-blocking partial & moving buffer writes. */
+    (void)g_tls.ssl_ctx_ctrl(
+        ctx,
+        YUKI_SSL_CTRL_MODE,
+        YUKI_SSL_MODE_ENABLE_PARTIAL_WRITE | YUKI_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+        NULL
+    );
+
+    /* Always verify peer certificate chain — NEVER disable verification. */
+    g_tls.ssl_ctx_set_verify(ctx, YUKI_SSL_VERIFY_PEER, NULL);
+
+    int ca_ok = 0;
+    if (ca_path != NULL) {
+        ca_ok = g_tls.ssl_ctx_load_verify_locations(ctx, ca_path, NULL);
+    } else {
+        ca_ok = g_tls.ssl_ctx_set_default_verify_paths(ctx);
+    }
+    return ca_ok == 1 ? YUKI_TLS_OK : YUKI_TLS_ERR_CA_LOAD;
+}
+
+static int tls_get_default_ctx(SSL_CTX **out_ctx) {
+    pthread_mutex_lock(&g_default_ctx_mu);
+    if (g_default_ctx != NULL) {
+        *out_ctx = g_default_ctx;
+        pthread_mutex_unlock(&g_default_ctx_mu);
+        return YUKI_TLS_OK;
+    }
+    const SSL_METHOD *method = g_tls.tls_client_method();
+    if (method == NULL) {
+        pthread_mutex_unlock(&g_default_ctx_mu);
+        return YUKI_TLS_ERR_CONFIG;
+    }
+    SSL_CTX *ctx = g_tls.ssl_ctx_new(method);
+    if (ctx == NULL) {
+        pthread_mutex_unlock(&g_default_ctx_mu);
+        return YUKI_TLS_ERR_OOM;
+    }
+    int cfg_rc = tls_configure_ctx(ctx, NULL);
+    if (cfg_rc != YUKI_TLS_OK) {
+        g_tls.ssl_ctx_free(ctx);
+        pthread_mutex_unlock(&g_default_ctx_mu);
+        return cfg_rc;
+    }
+    g_default_ctx = ctx;
+    *out_ctx = ctx;
+    pthread_mutex_unlock(&g_default_ctx_mu);
+    return YUKI_TLS_OK;
+}
+
 int32_t yuki_tls_client_new(
     int32_t fd,
     const uint8_t *host,
@@ -501,61 +559,53 @@ int32_t yuki_tls_client_new(
     }
 
     tls_clear_err_queue();
-    const SSL_METHOD *method = g_tls.tls_client_method();
-    if (method == NULL) {
-        free(cca);
-        free(chost);
-        return YUKI_TLS_ERR_CONFIG;
-    }
-    SSL_CTX *ctx = g_tls.ssl_ctx_new(method);
-    if (ctx == NULL) {
-        free(cca);
-        free(chost);
-        return YUKI_TLS_ERR_OOM;
-    }
-
-    /* Enforce TLS >= 1.2 unconditionally. */
-    if (g_tls.ssl_ctx_ctrl(ctx, YUKI_SSL_CTRL_SET_MIN_PROTO_VERSION, YUKI_TLS1_2_VERSION, NULL) != 1L) {
-        g_tls.ssl_ctx_free(ctx);
-        free(cca);
-        free(chost);
-        return YUKI_TLS_ERR_CONFIG;
-    }
-
-    /* Safe non-blocking partial & moving buffer writes. */
-    (void)g_tls.ssl_ctx_ctrl(
-        ctx,
-        YUKI_SSL_CTRL_MODE,
-        YUKI_SSL_MODE_ENABLE_PARTIAL_WRITE | YUKI_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
-        NULL
-    );
-
-    /* Always verify peer certificate chain — NEVER disable verification. */
-    g_tls.ssl_ctx_set_verify(ctx, YUKI_SSL_VERIFY_PEER, NULL);
-
-    int ca_ok = 0;
-    if (ca_path != NULL) {
-        ca_ok = g_tls.ssl_ctx_load_verify_locations(ctx, ca_path, NULL);
+    SSL_CTX *ctx = NULL;
+    int owns_ctx = 0;
+    if (ca_path == NULL) {
+        /* Share a single verified system-trust SSL_CTX (TLS >= 1.2, SSL_VERIFY_PEER);
+         * per-SSL SNI & hostname/IP SAN verification remain strictly per-connection. */
+        int drc = tls_get_default_ctx(&ctx);
+        if (drc != YUKI_TLS_OK) {
+            free(chost);
+            return drc;
+        }
     } else {
-        ca_ok = g_tls.ssl_ctx_set_default_verify_paths(ctx);
-    }
-    free(cca);
-    if (ca_ok != 1) {
-        g_tls.ssl_ctx_free(ctx);
-        free(chost);
-        return YUKI_TLS_ERR_CA_LOAD;
+        const SSL_METHOD *method = g_tls.tls_client_method();
+        if (method == NULL) {
+            free(cca);
+            free(chost);
+            return YUKI_TLS_ERR_CONFIG;
+        }
+        ctx = g_tls.ssl_ctx_new(method);
+        if (ctx == NULL) {
+            free(cca);
+            free(chost);
+            return YUKI_TLS_ERR_OOM;
+        }
+        int cfg_rc = tls_configure_ctx(ctx, ca_path);
+        free(cca);
+        if (cfg_rc != YUKI_TLS_OK) {
+            g_tls.ssl_ctx_free(ctx);
+            free(chost);
+            return cfg_rc;
+        }
+        owns_ctx = 1;
     }
 
     SSL *ssl = g_tls.ssl_new(ctx);
     if (ssl == NULL) {
-        g_tls.ssl_ctx_free(ctx);
+        if (owns_ctx) {
+            g_tls.ssl_ctx_free(ctx);
+        }
         free(chost);
         return YUKI_TLS_ERR_OOM;
     }
 
     if (g_tls.ssl_set_fd(ssl, (int)fd) != 1) {
         g_tls.ssl_free(ssl);
-        g_tls.ssl_ctx_free(ctx);
+        if (owns_ctx) {
+            g_tls.ssl_ctx_free(ctx);
+        }
         free(chost);
         return YUKI_TLS_ERR_CONFIG;
     }
@@ -583,18 +633,23 @@ int32_t yuki_tls_client_new(
 
     if (!id_ok) {
         g_tls.ssl_free(ssl);
-        g_tls.ssl_ctx_free(ctx);
+        if (owns_ctx) {
+            g_tls.ssl_ctx_free(ctx);
+        }
         return YUKI_TLS_ERR_CONFIG;
     }
 
     yuki_tls_conn_t *conn = (yuki_tls_conn_t *)calloc(1, sizeof(yuki_tls_conn_t));
     if (conn == NULL) {
         g_tls.ssl_free(ssl);
-        g_tls.ssl_ctx_free(ctx);
+        if (owns_ctx) {
+            g_tls.ssl_ctx_free(ctx);
+        }
         return YUKI_TLS_ERR_OOM;
     }
     conn->ctx = ctx;
     conn->ssl = ssl;
+    conn->owns_ctx = owns_ctx;
     *out_conn = (uint64_t)(uintptr_t)conn;
     return YUKI_TLS_OK;
 }
@@ -774,7 +829,7 @@ int32_t yuki_tls_close(uint64_t conn_raw) {
         g_tls.ssl_free(conn->ssl);
         conn->ssl = NULL;
     }
-    if (tls_ensure_api() && conn->ctx != NULL) {
+    if (tls_ensure_api() && conn->ctx != NULL && conn->owns_ctx) {
         g_tls.ssl_ctx_free(conn->ctx);
         conn->ctx = NULL;
     }

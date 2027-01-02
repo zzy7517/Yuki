@@ -1372,128 +1372,172 @@ priv fn redact_url_creds(s: str) -> str {
 }
 
 priv fn redact_prefixed_tokens(s: str) -> str {
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
+    let b: [u8] = s
+    let n = b.len
+    let out = std.bytes.Bytes.new()
+    let matched = false
+    let copy_from: u64 = 0u64
+    let i: u64 = 0u64
     while i < n {
-        let at_wb = i == 0 || !is_ascii_word_byte(s.byte(i - 1))
-        if at_wb {
+        let c = b[i]
+        // First-byte gate: only `A`, `x`, `s`, `p`, `r`, `g`, `b`, `B` can begin a prefixed token.
+        let maybe = c == 'A' || c == 'x' || c == 's' || c == 'p' || c == 'r' || c == 'g' || c == 'b' || c == 'B'
+        if maybe && (i == 0u64 || !is_ascii_word_byte(b[i - 1u64])) {
             // AWS access key: (AKIA|ASIA)[0-9A-Z]{16}
-            if (starts_bytes_exact(s, i, b"AKIA") || starts_bytes_exact(s, i, b"ASIA")) && i + 20 <= n {
-                let ok = for k in (i + 4)..(i + 20) { if !is_ascii_upper_or_digit(s.byte(k)) { break false } } else { true }
-                if ok && (i + 20 == n || !is_ascii_word_byte(s.byte(i + 20))) {
-                    out.push_str("[REDACTED_AWS_KEY]"); i += 20; continue
+            if c == 'A' && (starts_bytes_exact(s, i, b"AKIA") || starts_bytes_exact(s, i, b"ASIA")) && i + 20u64 <= n {
+                let ok = for k in (i + 4u64)..(i + 20u64) { if !is_ascii_upper_or_digit(b[k]) { break false } } else { true }
+                if ok && (i + 20u64 == n || !is_ascii_word_byte(b[i + 20u64])) {
+                    if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                    out.push_bytes(b[copy_from..i])
+                    out.push_str("[REDACTED_AWS_KEY]")
+                    i += 20u64; copy_from = i; continue
                 }
             }
             // Slack token: xox[a-z](.xox[a-z])?-[0-9A-Za-z-]{10,}
-            if starts_bytes_exact(s, i, b"xox") && i + 4 < n && s.byte(i + 3) >= 'a' && s.byte(i + 3) <= 'z' {
-                let p = i + 4
-                if p + 5 < n && s.byte(p) == '.' && starts_bytes_exact(s, p + 1, b"xox") && s.byte(p + 4) >= 'a' && s.byte(p + 4) <= 'z' {
-                    p += 5
+            if c == 'x' && starts_bytes_exact(s, i, b"xox") && i + 4u64 < n && b[i + 3u64] >= 'a' && b[i + 3u64] <= 'z' {
+                let p = i + 4u64
+                if p + 5u64 < n && b[p] == '.' && starts_bytes_exact(s, p + 1u64, b"xox") && b[p + 4u64] >= 'a' && b[p + 4u64] <= 'z' {
+                    p += 5u64
                 }
-                if p < n && s.byte(p) == '-' {
-                    let q = p + 1
-                    while q < n && is_ascii_alnum_dash(s.byte(q)) { q += 1 }
-                    if q - (p + 1) >= 10 && (q == n || !is_ascii_word_byte(s.byte(q))) {
-                        out.push_str("[REDACTED_SLACK_TOKEN]"); i = q; continue
+                if p < n && b[p] == '-' {
+                    let q = p + 1u64
+                    while q < n && is_ascii_alnum_dash(b[q]) { q += 1u64 }
+                    if q - (p + 1u64) >= 10u64 && (q == n || !is_ascii_word_byte(b[q])) {
+                        if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                        out.push_bytes(b[copy_from..i])
+                        out.push_str("[REDACTED_SLACK_TOKEN]")
+                        i = q; copy_from = i; continue
                     }
                 }
             }
             // (sk|pk|rk)-(proj-|live-|test-)?[\w-]{12,}
-            if starts_bytes_exact(s, i, b"sk-") || starts_bytes_exact(s, i, b"pk-") || starts_bytes_exact(s, i, b"rk-") {
-                let p = i + 3
+            if (c == 's' || c == 'p' || c == 'r') && i + 3u64 < n && b[i + 1u64] == 'k' && b[i + 2u64] == '-' {
+                let p = i + 3u64
                 if starts_bytes_exact(s, p, b"proj-") || starts_bytes_exact(s, p, b"live-") || starts_bytes_exact(s, p, b"test-") {
-                    p += 5
+                    p += 5u64
                 }
                 let q = p
-                while q < n && is_ascii_word_dash(s.byte(q)) { q += 1 }
-                if q - p >= 12 && (q == n || !is_ascii_word_byte(s.byte(q))) {
-                    out.push_str("[REDACTED_KEY]"); i = q; continue
+                while q < n && is_ascii_word_dash(b[q]) { q += 1u64 }
+                if q - p >= 12u64 && (q == n || !is_ascii_word_byte(b[q])) {
+                    if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                    out.push_bytes(b[copy_from..i])
+                    out.push_str("[REDACTED_KEY]")
+                    i = q; copy_from = i; continue
                 }
             }
-            // GitHub tokens: (ghp|gho|ghu|ghs|ghr)_[\w]{16,}
-            if starts_bytes_exact(s, i, b"ghp_") || starts_bytes_exact(s, i, b"gho_") || starts_bytes_exact(s, i, b"ghu_")
-                || starts_bytes_exact(s, i, b"ghs_") || starts_bytes_exact(s, i, b"ghr_")
-            {
-                let q = i + 4
-                while q < n && is_ascii_word_byte(s.byte(q)) { q += 1 }
-                if q - (i + 4) >= 16 { out.push_str("[REDACTED_GH_TOKEN]"); i = q; continue }
-            }
-            // GitHub fine-grained PAT: github_pat_[\w]{16,}
-            if starts_bytes_exact(s, i, b"github_pat_") {
-                let q = i + 11
-                while q < n && is_ascii_word_byte(s.byte(q)) { q += 1 }
-                if q - (i + 11) >= 16 { out.push_str("[REDACTED_GH_PAT]"); i = q; continue }
+            // GitHub tokens: (ghp|gho|ghu|ghs|ghr)_[\w]{16,} and github_pat_[\w]{16,}
+            if c == 'g' {
+                if starts_bytes_exact(s, i, b"ghp_") || starts_bytes_exact(s, i, b"gho_") || starts_bytes_exact(s, i, b"ghu_")
+                    || starts_bytes_exact(s, i, b"ghs_") || starts_bytes_exact(s, i, b"ghr_")
+                {
+                    let q = i + 4u64
+                    while q < n && is_ascii_word_byte(b[q]) { q += 1u64 }
+                    if q - (i + 4u64) >= 16u64 {
+                        if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                        out.push_bytes(b[copy_from..i])
+                        out.push_str("[REDACTED_GH_TOKEN]")
+                        i = q; copy_from = i; continue
+                    }
+                }
+                if starts_bytes_exact(s, i, b"github_pat_") {
+                    let q = i + 11u64
+                    while q < n && is_ascii_word_byte(b[q]) { q += 1u64 }
+                    if q - (i + 11u64) >= 16u64 {
+                        if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                        out.push_bytes(b[copy_from..i])
+                        out.push_str("[REDACTED_GH_PAT]")
+                        i = q; copy_from = i; continue
+                    }
+                }
             }
             // Bearer <token>
-            if starts_bytes_ci(s, i, b"bearer") && secret_ws_width(s, i + 6) > 0 {
-                let p = skip_secret_ws(s, i + 6)
+            if (c == 'b' || c == 'B') && starts_bytes_ci(s, i, b"bearer") && secret_ws_width(s, i + 6u64) > 0u64 {
+                let p = skip_secret_ws(s, i + 6u64)
                 let q = p
-                while q < n && is_bearer_tok_byte(s.byte(q)) { q += 1 }
-                if q - p >= 12 && (q == n || !is_ascii_word_byte(s.byte(q))) {
-                    out.push_str("Bearer [REDACTED]"); i = q; continue
+                while q < n && is_bearer_tok_byte(b[q]) { q += 1u64 }
+                if q - p >= 12u64 && (q == n || !is_ascii_word_byte(b[q])) {
+                    if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                    out.push_bytes(b[copy_from..i])
+                    out.push_str("Bearer [REDACTED]")
+                    i = q; copy_from = i; continue
                 }
             }
         }
-        out.push_byte(s.byte(i))
-        i += 1
+        i += 1u64
     }
+    if !matched { return s.clone() }
+    out.push_bytes(b[copy_from..n])
     out.into_str_lossy()
 }
 
 priv fn match_secret_kw_len(s: str, pos: u64, limit: u64) -> u64 {
-    if pos + 6 <= limit && (starts_bytes_ci(s, pos, b"apikey") || starts_bytes_ci(s, pos, b"secret") || starts_bytes_ci(s, pos, b"passwd")) {
-        return 6
+    if pos >= limit { return 0u64 }
+    let c = s.byte(pos)
+    if c == 'a' || c == 'A' {
+        if pos + 6u64 <= limit && starts_bytes_ci(s, pos, b"apikey") { return 6u64 }
+        if pos + 7u64 <= limit && (starts_bytes_ci(s, pos, b"api_key") || starts_bytes_ci(s, pos, b"api-key") || starts_bytes_ci(s, pos, b"api key")) { return 7u64 }
+        if pos + 9u64 <= limit && starts_bytes_ci(s, pos, b"accesskey") { return 9u64 }
+        if pos + 10u64 <= limit && (starts_bytes_ci(s, pos, b"access_key") || starts_bytes_ci(s, pos, b"access-key") || starts_bytes_ci(s, pos, b"access key")) { return 10u64 }
+        return 0u64
     }
-    if pos + 7 <= limit && (starts_bytes_ci(s, pos, b"api_key") || starts_bytes_ci(s, pos, b"api-key") || starts_bytes_ci(s, pos, b"api key")) {
-        return 7
+    if c == 's' || c == 'S' {
+        return if pos + 6u64 <= limit && starts_bytes_ci(s, pos, b"secret") { 6u64 } else { 0u64 }
     }
-    if pos + 8 <= limit && starts_bytes_ci(s, pos, b"password") { return 8 }
-    if pos + 9 <= limit && starts_bytes_ci(s, pos, b"accesskey") { return 9 }
-    if pos + 10 <= limit && (starts_bytes_ci(s, pos, b"access_key") || starts_bytes_ci(s, pos, b"access-key") || starts_bytes_ci(s, pos, b"access key")) {
-        return 10
+    if c == 'p' || c == 'P' {
+        if pos + 6u64 <= limit && starts_bytes_ci(s, pos, b"passwd") { return 6u64 }
+        if pos + 8u64 <= limit && starts_bytes_ci(s, pos, b"password") { return 8u64 }
+        return 0u64
     }
-    if pos + 5 <= limit && starts_bytes_ci(s, pos, b"token") { return 5 }
+    if c == 't' || c == 'T' {
+        return if pos + 5u64 <= limit && starts_bytes_ci(s, pos, b"token") { 5u64 } else { 0u64 }
+    }
     // UTF-8 "密码" (E5 AF 86 E7 A0 81)
-    if pos + 6 <= limit && starts_bytes_exact(s, pos, b"\xe5\xaf\x86\xe7\xa0\x81") { return 6 }
-    0
+    if c == 0xE5u8 && pos + 6u64 <= limit && starts_bytes_exact(s, pos, b"\xe5\xaf\x86\xe7\xa0\x81") {
+        return 6u64
+    }
+    0u64
 }
 
 priv fn redact_quoted_kv(s: str) -> str {
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
+    let b: [u8] = s
+    let n = b.len
+    let out = std.bytes.Bytes.new()
+    let matched = false
+    let copy_from: u64 = 0u64
+    let i: u64 = 0u64
     while i < n {
-        let q = s.byte(i)
+        let q = b[i]
         if q == '"' || q == '\'' {
-            let p = i + 1
+            let p = i + 1u64
             let valid_key = true
-            while p < n && s.byte(p) != q {
-                let kb = s.byte(p)
-                if kb == '\\' || kb == ':' || kb == '\r' || kb == '\n' || p - i > 80 { valid_key = false; break }
-                p += 1
+            while p < n && b[p] != q {
+                let kb = b[p]
+                if kb == '\\' || kb == ':' || kb == '\r' || kb == '\n' || p - i > 80u64 { valid_key = false; break }
+                p += 1u64
             }
-            if valid_key && p < n && s.byte(p) == q {
-                let has_kw = for k in (i + 1)..p {
-                    if match_secret_kw_len(s, k, p) > 0 { break true }
+            if valid_key && p < n && b[p] == q {
+                let has_kw = for k in (i + 1u64)..p {
+                    if match_secret_kw_len(s, k, p) > 0u64 { break true }
                 } else { false }
                 if has_kw {
-                    let c = skip_secret_ws(s, p + 1)
-                    if c < n && s.byte(c) == ':' {
-                        c = skip_secret_ws(s, c + 1)
-                        if c < n && s.byte(c) == q {
-                            let vstart = c + 1
+                    let c = skip_secret_ws(s, p + 1u64)
+                    if c < n && b[c] == ':' {
+                        c = skip_secret_ws(s, c + 1u64)
+                        if c < n && b[c] == q {
+                            let vstart = c + 1u64
                             let v = vstart
-                            while v < n && s.byte(v) != q {
-                                let vb = s.byte(v)
+                            while v < n && b[v] != q {
+                                let vb = b[v]
                                 if vb == '\r' || vb == '\n' { v = n; break }
-                                if vb == '\\' && v + 1 < n { v += 2 } else { v += 1 }
+                                if vb == '\\' && v + 1u64 < n { v += 2u64 } else { v += 1u64 }
                             }
-                            if v > vstart && v < n && s.byte(v) == q {
-                                for k in i..(vstart) { out.push_byte(s.byte(k)) }
+                            if v > vstart && v < n && b[v] == q {
+                                if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                                out.push_bytes(b[copy_from..vstart])
                                 out.push_str("[REDACTED]")
                                 out.push_byte(q)
-                                i = v + 1
+                                i = v + 1u64
+                                copy_from = i
                                 continue
                             }
                         }
@@ -1501,42 +1545,49 @@ priv fn redact_quoted_kv(s: str) -> str {
                 }
             }
         }
-        out.push_byte(q)
-        i += 1
+        i += 1u64
     }
+    if !matched { return s.clone() }
+    out.push_bytes(b[copy_from..n])
     out.into_str_lossy()
 }
 
 priv fn redact_inline_kv(s: str) -> str {
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
+    let b: [u8] = s
+    let n = b.len
+    let out = std.bytes.Bytes.new()
+    let matched = false
+    let copy_from: u64 = 0u64
+    let i: u64 = 0u64
     while i < n {
         let kw_len = match_secret_kw_len(s, i, n)
-        if kw_len > 0 {
+        if kw_len > 0u64 {
             let p = skip_secret_ws(s, i + kw_len)
-            let sep_len: u64 = if p < n && (s.byte(p) == ':' || s.byte(p) == '=') {
-                1
+            let sep_len: u64 = if p < n && (b[p] == ':' || b[p] == '=') {
+                1u64
             } else if starts_bytes_exact(s, p, b"\xef\xbc\x9a") {
-                3
+                3u64
             } else {
-                0
+                0u64
             }
-            if sep_len > 0 {
+            if sep_len > 0u64 {
                 let q = skip_secret_ws(s, p + sep_len)
                 let v = q
-                while v < n && secret_ws_width(s, v) == 0 { v += 1 }
+                while v < n && secret_ws_width(s, v) == 0u64 { v += 1u64 }
                 if v > q {
-                    for k in i..q { out.push_byte(s.byte(k)) }
+                    if !matched { out = std.bytes.Bytes.with_capacity(n); matched = true }
+                    out.push_bytes(b[copy_from..q])
                     out.push_str("[REDACTED]")
                     i = v
+                    copy_from = i
                     continue
                 }
             }
         }
-        out.push_byte(s.byte(i))
-        i += 1
+        i += 1u64
     }
+    if !matched { return s.clone() }
+    out.push_bytes(b[copy_from..n])
     out.into_str_lossy()
 }
 
@@ -1771,15 +1822,63 @@ pub fn mem_make_search_snippet(content: str, query: str, max_len: u64) -> str {
 }
 
 priv fn is_kw_stopword(s: str) -> bool {
-    mem_str_in_list(host_ascii_lower(s), "true false null undefined const return function import export from with that this have been will what when where which about into done error")
+    let n = s.len()
+    if n < 4u64 || n > 9u64 { return false }
+    if n == 4u64 {
+        return std.text.eq_ignore_ascii_case(s, "true")
+            || std.text.eq_ignore_ascii_case(s, "null")
+            || std.text.eq_ignore_ascii_case(s, "from")
+            || std.text.eq_ignore_ascii_case(s, "with")
+            || std.text.eq_ignore_ascii_case(s, "that")
+            || std.text.eq_ignore_ascii_case(s, "this")
+            || std.text.eq_ignore_ascii_case(s, "have")
+            || std.text.eq_ignore_ascii_case(s, "been")
+            || std.text.eq_ignore_ascii_case(s, "will")
+            || std.text.eq_ignore_ascii_case(s, "what")
+            || std.text.eq_ignore_ascii_case(s, "when")
+            || std.text.eq_ignore_ascii_case(s, "into")
+            || std.text.eq_ignore_ascii_case(s, "done")
+    }
+    if n == 5u64 {
+        return std.text.eq_ignore_ascii_case(s, "false")
+            || std.text.eq_ignore_ascii_case(s, "const")
+            || std.text.eq_ignore_ascii_case(s, "where")
+            || std.text.eq_ignore_ascii_case(s, "which")
+            || std.text.eq_ignore_ascii_case(s, "about")
+            || std.text.eq_ignore_ascii_case(s, "error")
+    }
+    if n == 6u64 {
+        return std.text.eq_ignore_ascii_case(s, "return")
+            || std.text.eq_ignore_ascii_case(s, "import")
+            || std.text.eq_ignore_ascii_case(s, "export")
+    }
+    if n == 8u64 {
+        return std.text.eq_ignore_ascii_case(s, "function")
+    }
+    if n == 9u64 {
+        return std.text.eq_ignore_ascii_case(s, "undefined")
+    }
+    false
 }
 
 priv fn bump_kw_count(tok: str, mut counts: Map<str, i64>, mut keys: Vec<str>) {
-    if tok.len() < 2 || is_kw_stopword(tok) { return }
-    match counts.get_view(tok) {
-        .Some(c) => counts.insert(tok.clone(), c + 1i64),
-        .None => { counts.insert(tok.clone(), 1i64); keys.push(tok.clone()) },
+    if tok.len() < 2u64 || is_kw_stopword(tok) { return }
+    match counts.index_of_str_opt(tok) {
+        .Some(idx) => counts.with_value_mut(idx, { mut v => v += 1i64 }),
+        .None => {
+            counts.insert(tok.clone(), 1i64)
+            keys.push(tok.clone())
+        },
     }
+}
+
+priv fn mem_is_ascii_prefix(s: str, limit: u64) -> bool {
+    let b: [u8] = s
+    let n = if b.len > limit { limit } else { b.len }
+    for i in 0u64..n {
+        if b[i] >= 0x80u8 { return false }
+    }
+    true
 }
 
 /// Extracts top-12 session keywords (identifiers, backticked symbols, CJK phrases; `session-index.ts` parity).
@@ -1788,7 +1887,41 @@ pub fn mem_extract_session_keywords(texts: [str]) -> Vec<str> {
     let keys: Vec<str> = []
     let max_texts = if texts.len() > 40 { 40 } else { texts.len() }
     for ti in 0..max_texts {
-        let u = mem_utf8_to_utf16(texts[ti])
+        let src = texts[ti]
+        if mem_is_ascii_prefix(src, 500u64) {
+            let b: [u8] = src
+            let n = if b.len > 500u64 { 500u64 } else { b.len }
+            let i: u64 = 0u64
+            while i < n {
+                let c = b[i]
+                if c == 96u8 {
+                    let j = i + 1u64
+                    while j < n && j - i <= 49u64 && b[j] != 96u8 { j += 1u64 }
+                    if j < n && b[j] == 96u8 && j - (i + 1u64) >= 2u64 && j - (i + 1u64) <= 48u64 {
+                        bump_kw_count(src[(i + 1u64)..j].clone().trim(), mut counts, mut keys)
+                        i = j + 1u64; continue
+                    }
+                    i += 1u64
+                } else if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+                    let j = i + 1u64
+                    while j < n && j - i < 41u64 {
+                        let cb = b[j]
+                        let ok = (cb >= 'A' && cb <= 'Z')
+                            || (cb >= 'a' && cb <= 'z')
+                            || (cb >= '0' && cb <= '9')
+                            || cb == '_' || cb == '.' || cb == '/' || cb == ':' || cb == '-'
+                        if !ok { break }
+                        j += 1u64
+                    }
+                    if j - i >= 4u64 { bump_kw_count(src[i..j].clone(), mut counts, mut keys) }
+                    i = j
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        let u = mem_utf8_to_utf16(src)
         let n = if u.len() > 500 { 500 } else { u.len() }
         let i: u64 = 0
         while i < n {

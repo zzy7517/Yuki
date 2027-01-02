@@ -157,7 +157,10 @@ pub fn mem_init_schema(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError
         CREATE INDEX IF NOT EXISTS memory_events_file_path
             ON memory_events (file_path) WHERE file_path IS NOT NULL;
         CREATE INDEX IF NOT EXISTS memory_events_is_error
-            ON memory_events (is_error, ts DESC) WHERE is_error = 1;",
+            ON memory_events (is_error, ts DESC) WHERE is_error = 1;
+        CREATE INDEX IF NOT EXISTS memory_events_session_tool_seq
+            ON memory_events (session_id, seq, tool_name)
+            WHERE tool_name IS NOT NULL AND tool_name != '';",
     )?
     if !host_table_has_col(mem_db, "memory_sessions", "history_revision")? {
         mem_db.exec("ALTER TABLE memory_sessions ADD COLUMN history_revision INTEGER NOT NULL DEFAULT 0;")?
@@ -327,25 +330,222 @@ priv fn insert_fts_row(mem_db: SqliteDb, sql: str, event_id: i64, content: str, 
     let _ = stmt.step()?
 }
 
+/// Zero-allocation single-pass scan computing UTF-16 length (matching `mem_utf8_to_utf16().len()`)
+/// and whether `s` contains any non-ECMAScript-whitespace character (matching `collapse_ws_vec`).
+priv fn mem_measure_utf16_and_nonws(s: str) -> (u64, bool) {
+    let units: u64 = 0u64
+    let has_nonws = false
+    for ch in s.chars() {
+        let u: u32 = ch
+        if u > 0xFFFFu32 {
+            units += 2u64
+            has_nonws = true
+        } else {
+            units += 1u64
+            if !has_nonws && !is_ecmascript_ws(u.to_u16()) {
+                has_nonws = true
+            }
+        }
+    }
+    (units, has_nonws)
+}
+
+priv linear struct MemAppendBatch {
+    exists_stmt: SqliteStmt
+    max_seq_stmt: SqliteStmt
+    ins_stmt: SqliteStmt
+    last_id_stmt: SqliteStmt
+    fts_u61_stmt: SqliteStmt
+    fts_tri_stmt: SqliteStmt
+    cold_stmt: SqliteStmt
+    upd_sess_stmt: SqliteStmt
+    next_seq: Map<str, i64>
+}
+
+priv fn MemAppendBatch.prepare(mem_db: SqliteDb) -> MemAppendBatch needs { SqliteFfi } fails { ServerError } {
+    let exists_stmt = mem_db.prepare(
+        "SELECT id FROM memory_events
+         WHERE source_table = ?1 AND source_session_id = ?2 AND source_entry_seq = ?3 AND source_revision = ?4;",
+    )?
+    errdefer exists_stmt.finalize_quiet()
+    let max_seq_stmt = mem_db.prepare("SELECT COALESCE(MAX(seq), 0) + 1 FROM memory_events WHERE session_id = ?1;")?
+    errdefer max_seq_stmt.finalize_quiet()
+    let ins_stmt = mem_db.prepare(
+        "INSERT INTO memory_events (
+            session_id, seq, ts, role, kind, tool_name, file_path, is_error,
+            content, source_table, source_session_id, source_entry_seq,
+            source_revision, redacted, has_full_text, original_len
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);",
+    )?
+    errdefer ins_stmt.finalize_quiet()
+    let last_id_stmt = mem_db.prepare("SELECT last_insert_rowid();")?
+    errdefer last_id_stmt.finalize_quiet()
+    let fts_u61_stmt = mem_db.prepare("INSERT INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);")?
+    errdefer fts_u61_stmt.finalize_quiet()
+    let fts_tri_stmt = mem_db.prepare("INSERT INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);")?
+    errdefer fts_tri_stmt.finalize_quiet()
+    let cold_stmt = mem_db.prepare("INSERT INTO memory_event_texts (event_id, content) VALUES (?1, ?2);")?
+    errdefer cold_stmt.finalize_quiet()
+    let upd_sess_stmt = mem_db.prepare(
+        "UPDATE memory_sessions SET event_count = event_count + 1, updated_at = MAX(updated_at, ?1) WHERE id = ?2;",
+    )?
+    MemAppendBatch {
+        exists_stmt: move exists_stmt,
+        max_seq_stmt: move max_seq_stmt,
+        ins_stmt: move ins_stmt,
+        last_id_stmt: move last_id_stmt,
+        fts_u61_stmt: move fts_u61_stmt,
+        fts_tri_stmt: move fts_tri_stmt,
+        cold_stmt: move cold_stmt,
+        upd_sess_stmt: move upd_sess_stmt,
+        next_seq: Map.new(),
+    }
+}
+
+priv fn MemAppendBatch.finalize_quiet(move b: MemAppendBatch) needs { SqliteFfi } {
+    let MemAppendBatch {
+        exists_stmt, max_seq_stmt, ins_stmt, last_id_stmt,
+        fts_u61_stmt, fts_tri_stmt, cold_stmt, upd_sess_stmt, next_seq: _,
+    } = move b
+    exists_stmt.finalize_quiet()
+    max_seq_stmt.finalize_quiet()
+    ins_stmt.finalize_quiet()
+    last_id_stmt.finalize_quiet()
+    fts_u61_stmt.finalize_quiet()
+    fts_tri_stmt.finalize_quiet()
+    cold_stmt.finalize_quiet()
+    upd_sess_stmt.finalize_quiet()
+}
+
+priv fn MemAppendBatch.append(
+    mut b: MemAppendBatch,
+    session_id: str, ts: i64, role: str, kind: str, tool_name: Option<str>,
+    file_path: Option<str>, is_error: bool, raw_content: str,
+    source_table: str, source_session_id: str, source_entry_seq: i64, source_revision: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    // Check replay duplicate BEFORE redacting/scanning text.
+    b.exists_stmt.reset()?
+    b.exists_stmt.bind_text(1, source_table)?
+    b.exists_stmt.bind_text(2, source_session_id)?
+    b.exists_stmt.bind_i64(3, source_entry_seq)?
+    b.exists_stmt.bind_i64(4, source_revision)?
+    if b.exists_stmt.step()? is .Row { return false }
+
+    let scrubbed = mem_redact_secrets(raw_content)
+    let (orig_len, has_nonws) = mem_measure_utf16_and_nonws(scrubbed.text)
+    if !has_nonws { return false }
+
+    let was_clipped = orig_len > MEM_MAX_EVENT_CHARS
+    let stored_content = if was_clipped {
+        let raw_u = mem_utf8_to_utf16(scrubbed.text)
+        let take = safe_u16_prefix_len(raw_u.slice(0, raw_u.len()), MEM_MAX_EVENT_CHARS)
+        let prefix = mem_utf16_to_utf8(raw_u.slice(0, take))
+        "$prefix\n[truncated ${orig_len - take} chars]"
+    } else {
+        scrubbed.text.clone()
+    }
+    let is_redacted: i64 = if scrubbed.redacted || was_clipped { 1 } else { 0 }
+    let has_full: i64 = if was_clipped { 1 } else { 0 }
+
+    let seq: i64 = match b.next_seq.index_of_str_opt(session_id) {
+        .Some(idx) => {
+            let cur = 0i64
+            b.next_seq.with_value_mut(idx, { mut v =>
+                cur = v
+                v = cur + 1i64
+            })
+            cur
+        },
+        .None => {
+            b.max_seq_stmt.reset()?
+            b.max_seq_stmt.bind_text(1, session_id)?
+            let first = match b.max_seq_stmt.step()? {
+                .Row => b.max_seq_stmt.column_i64(0),
+                .Done => 1i64,
+            }
+            b.next_seq.insert(session_id.clone(), first + 1i64)
+            first
+        },
+    }
+
+    b.ins_stmt.reset()?
+    b.ins_stmt.bind_text(1, session_id)?
+    b.ins_stmt.bind_i64(2, seq)?
+    b.ins_stmt.bind_i64(3, ts)?
+    b.ins_stmt.bind_text(4, role)?
+    b.ins_stmt.bind_text(5, kind)?
+    b.ins_stmt.bind_opt_text(6, tool_name)?
+    b.ins_stmt.bind_opt_text(7, file_path)?
+    b.ins_stmt.bind_i64(8, if is_error { 1i64 } else { 0i64 })?
+    b.ins_stmt.bind_text(9, stored_content)?
+    b.ins_stmt.bind_text(10, source_table)?
+    b.ins_stmt.bind_text(11, source_session_id)?
+    b.ins_stmt.bind_i64(12, source_entry_seq)?
+    b.ins_stmt.bind_i64(13, source_revision)?
+    b.ins_stmt.bind_i64(14, is_redacted)?
+    b.ins_stmt.bind_i64(15, has_full)?
+    b.ins_stmt.bind_i64(16, orig_len.to_i64())?
+    let _ = b.ins_stmt.step()?
+
+    b.last_id_stmt.reset()?
+    let event_id = match b.last_id_stmt.step()? {
+        .Row => b.last_id_stmt.column_i64(0),
+        .Done => fail ServerError.Sqlite { code: SQLITE_DONE, detail: "last_insert_rowid returned no rows" },
+    }
+    let tool_str = match tool_name { .Some(t) => t, .None => "" }
+    b.fts_u61_stmt.reset()?
+    b.fts_u61_stmt.bind_i64(1, event_id)?
+    b.fts_u61_stmt.bind_text(2, stored_content)?
+    b.fts_u61_stmt.bind_text(3, tool_str)?
+    let _ = b.fts_u61_stmt.step()?
+
+    b.fts_tri_stmt.reset()?
+    b.fts_tri_stmt.bind_i64(1, event_id)?
+    b.fts_tri_stmt.bind_text(2, stored_content)?
+    b.fts_tri_stmt.bind_text(3, tool_str)?
+    let _ = b.fts_tri_stmt.step()?
+
+    if was_clipped {
+        let full = if orig_len <= MEM_MAX_FULL_CHARS {
+            scrubbed.text
+        } else {
+            let raw_u = mem_utf8_to_utf16(scrubbed.text)
+            let take = safe_u16_prefix_len(raw_u.slice(0, raw_u.len()), MEM_MAX_FULL_CHARS)
+            let prefix = mem_utf16_to_utf8(raw_u.slice(0, take))
+            "$prefix\n[blob capped: omitted ${orig_len - take} chars]"
+        }
+        b.cold_stmt.reset()?
+        b.cold_stmt.bind_i64(1, event_id)?
+        b.cold_stmt.bind_text(2, full)?
+        let _ = b.cold_stmt.step()?
+    }
+
+    b.upd_sess_stmt.reset()?
+    b.upd_sess_stmt.bind_i64(1, ts)?
+    b.upd_sess_stmt.bind_text(2, session_id)?
+    let _ = b.upd_sess_stmt.step()?
+    true
+}
+
 // Replay-idempotent insert into `memory_events` + dual FTS5 indexes with ADR-0010 pre-storage redaction.
 priv fn append_memory_event(
     mem_db: SqliteDb, session_id: str, ts: i64, role: str, kind: str, tool_name: Option<str>,
     file_path: Option<str>, is_error: bool, raw_content: str,
     source_table: str, source_session_id: str, source_entry_seq: i64, source_revision: i64,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
-    let scrubbed = mem_redact_secrets(raw_content)
-    let raw_u = mem_utf8_to_utf16(scrubbed.text)
-    if collapse_ws_vec(raw_u.slice(0, raw_u.len())).len() == 0 { return false }
     if event_source_exists(mem_db, source_table, source_session_id, source_entry_seq, source_revision)? { return false }
+    let scrubbed = mem_redact_secrets(raw_content)
+    let (orig_len, has_nonws) = mem_measure_utf16_and_nonws(scrubbed.text)
+    if !has_nonws { return false }
 
-    let orig_len = raw_u.len()
     let was_clipped = orig_len > MEM_MAX_EVENT_CHARS
     let stored_content = if was_clipped {
-        let take = safe_u16_prefix_len(raw_u.slice(0, orig_len), MEM_MAX_EVENT_CHARS)
+        let raw_u = mem_utf8_to_utf16(scrubbed.text)
+        let take = safe_u16_prefix_len(raw_u.slice(0, raw_u.len()), MEM_MAX_EVENT_CHARS)
         let prefix = mem_utf16_to_utf8(raw_u.slice(0, take))
         "$prefix\n[truncated ${orig_len - take} chars]"
     } else {
-        scrubbed.text
+        scrubbed.text.clone()
     }
     let is_redacted: i64 = if scrubbed.redacted || was_clipped { 1 } else { 0 }
     let has_full: i64 = if was_clipped { 1 } else { 0 }
@@ -388,7 +588,8 @@ priv fn append_memory_event(
         let full = if orig_len <= MEM_MAX_FULL_CHARS {
             scrubbed.text
         } else {
-            let take = safe_u16_prefix_len(raw_u.slice(0, orig_len), MEM_MAX_FULL_CHARS)
+            let raw_u = mem_utf8_to_utf16(scrubbed.text)
+            let take = safe_u16_prefix_len(raw_u.slice(0, raw_u.len()), MEM_MAX_FULL_CHARS)
             let prefix = mem_utf16_to_utf8(raw_u.slice(0, take))
             "$prefix\n[blob capped: omitted ${orig_len - take} chars]"
         }
@@ -437,29 +638,98 @@ priv fn rebuild_session_index(mem_db: SqliteDb, session_id: str) needs { SqliteF
     let count: i64 = 0
     let first_text = ""
     let last_text = ""
-    let kw_texts: Vec<str> = []
-    let tools_used: Vec<str> = []
+    let kw_json = ""
+    let tools_used: Vec<str> = Vec.with_capacity(12)
     {
-        let estmt = mem_db.prepare("SELECT seq, ts, tool_name, content FROM memory_events WHERE session_id = ?1 ORDER BY seq ASC;")?
-        defer estmt.finalize_quiet()
-        estmt.bind_text(1, session_id)?
-        while estmt.step()? is .Row {
-            let seq = estmt.column_i64(0)
-            let ts = estmt.column_i64(1)
-            let tname = estmt.column_text_opt(2)?
-            let content = estmt.column_text(3)?
-            if count == 0 { first_seq = seq; first_text = content.clone() }
-            if kw_texts.len() < 40u64 { kw_texts.push(content.clone()) }
-            if tname is .Some(tn) && !tn.is_empty() && tools_used.len() < 12u64 && !host_vec_contains_str(tools_used, tn) {
-                tools_used.push(tn)
-            }
-            last_seq = seq; last_ts = ts; last_text = content; count += 1
+        // Index-only event count (avoids reading all content blobs for long sessions).
+        let cstmt = mem_db.prepare("SELECT COUNT(*) FROM memory_events WHERE session_id = ?1;")?
+        defer cstmt.finalize_quiet()
+        cstmt.bind_text(1, session_id)?
+        count = match cstmt.step()? {
+            .Row => cstmt.column_i64(0),
+            .Done => 0i64,
         }
     }
     if count == 0 { return }
 
-    let keywords = mem_extract_session_keywords(kw_texts.slice(0, kw_texts.len()))
-    let kw_json = host_json_encode_str_array(keywords)
+    // Because `memory_events` is append-only per session, once `event_count >= 40` has already
+    // been indexed with the same `start_seq`, the first 40 rows' keyword set is immutable.
+    let cached_kw: Option<(i64, str)> = {
+        let kstmt = mem_db.prepare("SELECT start_seq, event_count, keywords FROM memory_session_index WHERE session_id = ?1;")?
+        defer kstmt.finalize_quiet()
+        kstmt.bind_text(1, session_id)?
+        match kstmt.step()? {
+            .Row => {
+                let sseq = kstmt.column_i64(0)
+                let ecnt = kstmt.column_i64(1)
+                if ecnt >= 40i64 && count > ecnt {
+                    .Some((sseq, kstmt.column_text(2)?))
+                } else {
+                    .None
+                }
+            },
+            .Done => .None,
+        }
+    }
+    let reused_kw = false
+    if cached_kw is .Some((exp_start, prev_kw_json)) {
+        let f1 = mem_db.prepare("SELECT seq, content FROM memory_events WHERE session_id = ?1 ORDER BY seq ASC LIMIT 1;")?
+        defer f1.finalize_quiet()
+        f1.bind_text(1, session_id)?
+        if f1.step()? is .Row && f1.column_i64(0) == exp_start {
+            first_seq = exp_start
+            first_text = f1.column_text(1)?
+            kw_json = prev_kw_json.clone()
+            reused_kw = true
+        }
+    }
+    if !reused_kw {
+        // Bounded first 40 rows for opening snippet + session keywords.
+        let kw_texts: Vec<str> = Vec.with_capacity(40)
+        let fstmt = mem_db.prepare("SELECT seq, content FROM memory_events WHERE session_id = ?1 ORDER BY seq ASC LIMIT 40;")?
+        defer fstmt.finalize_quiet()
+        fstmt.bind_text(1, session_id)?
+        while fstmt.step()? is .Row {
+            let seq = fstmt.column_i64(0)
+            let content = fstmt.column_text(1)?
+            if kw_texts.is_empty() {
+                first_seq = seq
+                first_text = content.clone()
+            }
+            kw_texts.push(content)
+        }
+        let keywords = mem_extract_session_keywords(kw_texts.slice(0, kw_texts.len()))
+        kw_json = host_json_encode_str_array(keywords)
+    }
+    {
+        // Reverse index seek: O(log N) single row for latest seq/ts/snippet.
+        let lstmt = mem_db.prepare("SELECT seq, ts, content FROM memory_events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1;")?
+        defer lstmt.finalize_quiet()
+        lstmt.bind_text(1, session_id)?
+        if lstmt.step()? is .Row {
+            last_seq = lstmt.column_i64(0)
+            last_ts = lstmt.column_i64(1)
+            last_text = lstmt.column_text(2)?
+        }
+    }
+    {
+        // Partial covering-index scan for first 12 distinct tools in ascending seq order (zero content blob reads).
+        let tstmt = mem_db.prepare(
+            "SELECT tool_name FROM memory_events
+             WHERE session_id = ?1 AND tool_name IS NOT NULL AND tool_name != ''
+             ORDER BY seq ASC;",
+        )?
+        defer tstmt.finalize_quiet()
+        tstmt.bind_text(1, session_id)?
+        while tstmt.step()? is .Row {
+            if tstmt.column_text_opt(0)? is .Some(tn) && !tn.is_empty() && !host_vec_contains_str(tools_used, tn) {
+                tools_used.push(tn)
+                if tools_used.len() >= 12u64 {
+                    break
+                }
+            }
+        }
+    }
     let tools_json = host_json_encode_str_array(tools_used)
 
     let fu = mem_utf8_to_utf16(first_text)
@@ -1141,16 +1411,20 @@ pub fn mem_sync_from_host(
             ea.sub_index.cmp(eb.sub_index)
         }
 
-        for k in 0..ord.len() {
-            let ev = pending_conv_events[ord[k]]
-            if append_memory_event(
-                mem_db, ev.session_id, ev.ts, ev.role, ev.kind, ev.tool_name, ev.file_path, ev.is_error,
-                ev.content, ev.source_table, ev.source_session_id, ev.source_entry_seq, ev.source_revision,
-            )? {
-                synced_events += 1
-                let _ = touched_sessions.insert(ev.session_id.clone())
-            } else {
-                skipped_duplicates += 1
+        if !ord.is_empty() {
+            let batch = MemAppendBatch.prepare(mem_db)?
+            defer batch.finalize_quiet()
+            for k in 0..ord.len() {
+                let ev = pending_conv_events[ord[k]]
+                if batch.append(
+                    ev.session_id, ev.ts, ev.role, ev.kind, ev.tool_name, ev.file_path, ev.is_error,
+                    ev.content, ev.source_table, ev.source_session_id, ev.source_entry_seq, ev.source_revision,
+                )? {
+                    synced_events += 1
+                    let _ = touched_sessions.insert(ev.session_id.clone())
+                } else {
+                    skipped_duplicates += 1
+                }
             }
         }
 
@@ -1175,22 +1449,52 @@ pub fn mem_sync_from_host(
 
 /// Replay-idempotent ingestion of committed `(session_id, entry_seq)` records directly into `mem_db`.
 pub fn mem_replay_session_entries(mem_db: SqliteDb, entries: [MemReplayEntry]) -> u64 needs { SqliteFfi } fails { ServerError } {
+    if entries.len == 0u64 { return 0u64 }
     let inserted_count: u64 = 0
     let touched: Set<str> = Set.new()
     mem_db.with_transaction() {
-        for i in 0..entries.len() {
-            let e = entries[i]
-            let sid = "conv:${e.conversation_id}"
-            upsert_memory_session(
-                mem_db, sid, e.scope, e.project_id.clone(), e.project_name.clone(),
-                .Some(e.conversation_id.clone()), .None, e.session_title, "chat", e.ts, e.ts, false, false,
+        {
+            let ups_stmt = mem_db.prepare(
+                "INSERT INTO memory_sessions (
+                    id, scope, project_id, project_name, conversation_id, task_id,
+                    title, kind, started_at, updated_at, archived, deleted
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 'chat', ?7, ?7, 0, 0)
+                 ON CONFLICT(id) DO UPDATE SET
+                    scope = excluded.scope, project_id = excluded.project_id,
+                    project_name = CASE WHEN excluded.scope = 'personal' THEN NULL ELSE excluded.project_name END,
+                    conversation_id = excluded.conversation_id, task_id = excluded.task_id,
+                    title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE memory_sessions.title END,
+                    updated_at = MAX(memory_sessions.updated_at, excluded.updated_at),
+                    archived = excluded.archived, deleted = excluded.deleted;",
             )?
-            if append_memory_event(
-                mem_db, sid, e.ts, e.role, e.kind, e.tool_name.clone(), .None, false, e.content,
-                "session_entry", e.source_session_id, e.source_entry_seq, 0,
-            )? {
-                inserted_count += 1
-                let _ = touched.insert(sid)
+            defer ups_stmt.finalize_quiet()
+            let idx_upd = mem_db.prepare("UPDATE memory_session_index SET scope = ?1 WHERE session_id = ?2 AND scope != ?1;")?
+            defer idx_upd.finalize_quiet()
+            let batch = MemAppendBatch.prepare(mem_db)?
+            defer batch.finalize_quiet()
+            for i in 0..entries.len() {
+                let e = entries[i]
+                let sid = "conv:${e.conversation_id}"
+                ups_stmt.reset()?
+                ups_stmt.bind_text(1, sid)?
+                ups_stmt.bind_text(2, e.scope)?
+                ups_stmt.bind_opt_text(3, e.project_id)?
+                ups_stmt.bind_opt_text(4, if e.scope == "personal" { .None } else { e.project_name })?
+                ups_stmt.bind_text(5, e.conversation_id)?
+                ups_stmt.bind_text(6, e.session_title)?
+                ups_stmt.bind_i64(7, e.ts)?
+                let _ = ups_stmt.step()?
+                idx_upd.reset()?
+                idx_upd.bind_text(1, e.scope)?
+                idx_upd.bind_text(2, sid)?
+                let _ = idx_upd.step()?
+                if batch.append(
+                    sid, e.ts, e.role, e.kind, e.tool_name, .None, false, e.content,
+                    "session_entry", e.source_session_id, e.source_entry_seq, 0,
+                )? {
+                    inserted_count += 1
+                    let _ = touched.insert(sid)
+                }
             }
         }
         let touched_list = touched.items_view()

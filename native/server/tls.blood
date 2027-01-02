@@ -588,3 +588,25 @@ test "tls loopback verified-CA wss:// handshake succeeds and untrusted cert / ho
         }
     }
 }
+
+test "tls_client_new_raw reuses cached default SSL_CTX across distinct hostnames and IP literals" {
+    provide { TlsFfi, std.sys.Host } {
+        if !tls_is_available() {
+            return
+        }
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let raw_fd = std.os.into_raw(move a)
+        defer host_fd_close(raw_fd)
+        defer std.sys.Net.close_quiet(move b)
+        for i in 0..20 {
+            let host = match i % 3 {
+                0 => "example.com",
+                1 => "127.0.0.1",
+                _ => "::1",
+            }
+            let conn = tls_client_new_raw(raw_fd, host, "")?
+            assert conn != 0u64
+            tls_close_raw(conn)
+        }
+    }
+}

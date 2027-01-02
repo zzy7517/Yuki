@@ -488,13 +488,11 @@ priv fn domain_sess_has_active_persisted_turn(
     }
     // Any unverified `Delivered` dispatch for this session holds its lease (`running = true`)
     // until `session.queryDispatch` resolves it (`NotAccepted`/`Running`/`Finished`).
-    let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
-    for i in 0..delivered.len() {
-        if delivered[i].run_ref.session_id == rec.id {
-            return true
-        }
-    }
-    false
+    host_sql_exists_1(
+        db,
+        "SELECT 1 FROM execution_dispatch WHERE phase = 'delivered' AND session_id = ?1 LIMIT 1;",
+        rec.id,
+    )?
 }
 
 // ============================================================================

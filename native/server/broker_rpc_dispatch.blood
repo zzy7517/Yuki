@@ -670,38 +670,8 @@ priv fn broker_parse_codex_jsonl_usage(
             })
         }
     }
-    // Stable insertion sort ascending by `at`.
-    for i in 1..combined.len() {
-        let j = i
-        while j > 0u64 && combined[j].at < combined[j - 1u64].at {
-            let tmp = NativeUsageRow {
-                thread: combined[j].thread.clone(),
-                parent: match combined[j].parent { .Some(s) => .Some(s.clone()), .None => .None },
-                turn: match combined[j].turn { .Some(s) => .Some(s.clone()), .None => .None },
-                key: combined[j].key.clone(),
-                checkpoint: match combined[j].checkpoint { .Some(s) => .Some(s.clone()), .None => .None },
-                source: combined[j].source.clone(),
-                at: combined[j].at,
-                model: match combined[j].model { .Some(s) => .Some(s.clone()), .None => .None },
-                tokens: combined[j].tokens,
-                removed: false,
-            }
-            combined[j] = NativeUsageRow {
-                thread: combined[j - 1u64].thread.clone(),
-                parent: match combined[j - 1u64].parent { .Some(s) => .Some(s.clone()), .None => .None },
-                turn: match combined[j - 1u64].turn { .Some(s) => .Some(s.clone()), .None => .None },
-                key: combined[j - 1u64].key.clone(),
-                checkpoint: match combined[j - 1u64].checkpoint { .Some(s) => .Some(s.clone()), .None => .None },
-                source: combined[j - 1u64].source.clone(),
-                at: combined[j - 1u64].at,
-                model: match combined[j - 1u64].model { .Some(s) => .Some(s.clone()), .None => .None },
-                tokens: combined[j - 1u64].tokens,
-                removed: false,
-            }
-            combined[j - 1u64] = move tmp
-            j -= 1u64
-        }
-    }
+    // Stable O(N log N) in-place sort ascending by `at` (zero element copies).
+    combined.sort_by { a, b => a.at.cmp(b.at) }
     combined
 }
 
@@ -719,7 +689,7 @@ priv fn broker_find_codex_jsonl_in_dir(dir: str, session_id: str, depth: u64) ->
         if host_ends_with(name, ".jsonl") && name.contains(session_id) {
             return .Some(full)
         }
-        if depth < 4u64 {
+        if depth < 4u64 && entries[i].kind == .Dir {
             if broker_find_codex_jsonl_in_dir(full, session_id, depth + 1u64) is .Some(found) {
                 return .Some(found)
             }

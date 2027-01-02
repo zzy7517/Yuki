@@ -974,3 +974,68 @@ test "mem_serve_verify_distinct_dbs rejects symlink aliasing host_db_path and al
         mem_serve_verify_distinct_dbs(host_db, std.path.join(tmp.path(), "fresh-mem.sqlite"))?
     }
 }
+
+test "mem_replay_session_entries incremental 30x20 batches preserves exact index semantics" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("mem-perf")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "mem.sqlite"), 5000)?
+        defer db.close_quiet()
+        mem_init_schema(db)?
+
+        let body_pad = "Implemented optimized incremental SQLite query pipeline and verified full index consistency across batches. "
+        let body = "$body_pad$body_pad$body_pad$body_pad$body_pad$body_pad$body_pad$body_pad"
+
+        let a0 = std.perf.heap_allocs()
+        let seq: i64 = 1i64
+        for batch in 0..30 {
+            let entries: Vec<MemReplayEntry> = Vec.with_capacity(20)
+            for j in 0..20 {
+                let tn: Option<str> = match (batch + j) % 5 {
+                    1 => .Some("read_file"),
+                    2 => .Some("edit_file"),
+                    3 => .Some("run_command"),
+                    4 => .Some("grep_search"),
+                    _ => .None,
+                }
+                let content = if seq == 1i64 {
+                    "Opening prompt alpha_keyword_start for project memory"
+                } else if seq == 600i64 {
+                    "Closing summary omega_keyword_end completed cleanly"
+                } else {
+                    "Batch $batch item $j: $body"
+                }
+                entries.push(MemReplayEntry {
+                    scope: "project:perf-p",
+                    project_id: .Some("perf-p"),
+                    project_name: .Some("PerfProj"),
+                    conversation_id: "conv-perf-1",
+                    session_title: "Perf Session",
+                    source_session_id: "rt-perf-1",
+                    source_entry_seq: seq,
+                    ts: 1_700_000_000_000i64 + seq * 1000i64,
+                    role: if tn.is_some() { "tool" } else { "assistant" },
+                    kind: if tn.is_some() { "tool_result" } else { "assistant_msg" },
+                    tool_name: tn,
+                    content,
+                })
+                seq += 1i64
+            }
+            let added = mem_replay_session_entries(db, entries.slice(0, entries.len()))?
+            assert added == 20u64
+        }
+        let da = std.perf.heap_allocs() - a0
+        // Baseline before batch prepared statements, bounded session-index queries,
+        // ASCII keyword fast path, and lazy redaction took ~167,775 allocs; optimized ~7,180.
+        assert da <= 15_000u64
+
+        assert db.query_i64("SELECT event_count FROM memory_session_index WHERE session_id = 'conv:conv-perf-1';")? == 600i64
+        assert db.query_i64("SELECT start_seq FROM memory_session_index WHERE session_id = 'conv:conv-perf-1';")? == 1i64
+        assert db.query_i64("SELECT end_seq FROM memory_session_index WHERE session_id = 'conv:conv-perf-1';")? == 600i64
+        let summary = db.query_text("SELECT summary FROM memory_session_index WHERE session_id = 'conv:conv-perf-1';")?
+        assert summary.contains("Start: Opening prompt alpha_keyword_start")
+        assert summary.contains("Latest: Closing summary omega_keyword_end")
+        let tools_json = db.query_text("SELECT tools_used FROM memory_session_index WHERE session_id = 'conv:conv-perf-1';")?
+        assert tools_json == "[\"read_file\",\"edit_file\",\"run_command\",\"grep_search\"]"
+    }
+}
