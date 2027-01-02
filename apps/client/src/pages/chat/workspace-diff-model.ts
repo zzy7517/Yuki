@@ -47,8 +47,10 @@ export function hunkHeading(hunk: WorkspaceDiffHunk): string {
   return `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@ ${hunk.heading}`;
 }
 
-/** Word comparison runs only for visible, short pairs. Keep the original string for layout and navigation. */
-export function inlineParts(line: DiffRow) {
+type InlineChangeList = ReturnType<typeof diffWordsWithSpace> | undefined;
+const inlinePartsCache = new WeakMap<DiffRow, InlineChangeList>();
+
+function computeInlineParts(line: DiffRow): InlineChangeList {
   if (
     line.compare === undefined ||
     line.compare === "" ||
@@ -71,6 +73,16 @@ export function inlineParts(line: DiffRow) {
     return undefined;
   }
   return changes.filter((part) => (removed ? !part.added : !part.removed));
+}
+
+/** Word comparison runs only for visible, short pairs. Cached per immutable `DiffRow`. */
+export function inlineParts(line: DiffRow): InlineChangeList {
+  if (inlinePartsCache.has(line)) {
+    return inlinePartsCache.get(line);
+  }
+  const result = computeInlineParts(line);
+  inlinePartsCache.set(line, result);
+  return result;
 }
 
 /** How wide a text is in the code's own columns: tabs advance to 8-column stops, CJK takes two. */

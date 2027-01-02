@@ -829,6 +829,8 @@ function keeper(
   };
 }
 
+const EMPTY_FINDINGS: readonly CodeReviewFinding[] = [];
+
 /** One view's rows in one mode: the scroller around them, its sideways range, and the list. */
 function Lines(props: {
   view: () => WorkspaceDiffView;
@@ -886,6 +888,21 @@ function Lines(props: {
       }
     }
     return { shown, source };
+  });
+  const findingsIndex = computed(() => {
+    const list = props.findings?.() ?? EMPTY_FINDINGS;
+    const oldLines = new Map<number, CodeReviewFinding[]>();
+    const newLines = new Map<number, CodeReviewFinding[]>();
+    for (const finding of list) {
+      const target = finding.side === "old" ? oldLines : newLines;
+      const bucket = target.get(finding.lineStart);
+      if (bucket === undefined) {
+        target.set(finding.lineStart, [finding]);
+      } else {
+        bucket.push(finding);
+      }
+    }
+    return { list, oldLines, newLines };
   });
   const start = (): number => {
     const indices = projection()?.source;
@@ -974,19 +991,39 @@ function Lines(props: {
                           one.sign,
                           renderSide,
                         );
-                      const rowFindings = (): CodeReviewFinding[] => {
-                        const list = props.findings?.() ?? [];
-                        if (list.length === 0) {
-                          return [];
+                      const rowFindings = (): readonly CodeReviewFinding[] => {
+                        const index = findingsIndex();
+                        if (index.list.length === 0) {
+                          return EMPTY_FINDINGS;
                         }
                         const newLine = split
                           ? (pair().right?.new ?? null)
                           : (pair().left?.new ?? null);
                         const oldLine = pair().left?.old ?? null;
-                        return list.filter((f) =>
+                        const oldMatches =
+                          oldLine !== null
+                            ? index.oldLines.get(oldLine)
+                            : undefined;
+                        const newMatches =
+                          newLine !== null
+                            ? index.newLines.get(newLine)
+                            : undefined;
+                        if (
+                          oldMatches === undefined &&
+                          newMatches === undefined
+                        ) {
+                          return EMPTY_FINDINGS;
+                        }
+                        if (oldMatches === undefined) {
+                          return newMatches ?? EMPTY_FINDINGS;
+                        }
+                        if (newMatches === undefined) {
+                          return oldMatches;
+                        }
+                        return index.list.filter((f) =>
                           f.side === "old"
-                            ? oldLine !== null && f.lineStart === oldLine
-                            : newLine !== null && f.lineStart === newLine,
+                            ? f.lineStart === oldLine
+                            : f.lineStart === newLine,
                         );
                       };
                       return (

@@ -11,7 +11,7 @@ import {
   type chatText,
 } from "../../../components/editor";
 import { type OpenReference, replyFiles } from "../workspace-links";
-import { context } from "nsh";
+import { computed, context } from "nsh";
 import { searchHighlightPlugin } from "../timeline-search";
 import type { MessageState } from "./state";
 import { mentionLabel } from "@yuki/client-contracts/composer-target";
@@ -56,20 +56,43 @@ export interface MessageText {
   shown: TextPlugin[];
 }
 
+function sameMentionRefs(
+  a: readonly { id: string; label: string }[],
+  b: readonly { id: string; label: string }[],
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.id !== b[i]?.id || a[i]?.label !== b[i]?.label) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function createMessageText(state: MessageState): MessageText {
   const { props, host } = state;
 
   /** The members as a message's text names them (`@label`), for its mentions. */
-  const mentionRefs = (): { id: string; label: string }[] => {
-    const named = props.members.map((member) => ({
-      id: member.agentId,
-      name: host.agentDisplay(member.agentId)?.name ?? member.agentId,
-    }));
-    return named.map((member) => ({
-      id: member.id,
-      label: mentionLabel(member, named),
-    }));
-  };
+  const memoizedMentionRefs = computed(
+    (): { id: string; label: string }[] => {
+      const named = props.members.map((member) => ({
+        id: member.agentId,
+        name: host.agentDisplay(member.agentId)?.name ?? member.agentId,
+      }));
+      return named.map((member) => ({
+        id: member.id,
+        label: mentionLabel(member, named),
+      }));
+    },
+    { equals: sameMentionRefs },
+  );
+  const mentionRefs = (): { id: string; label: string }[] =>
+    memoizedMentionRefs();
   /** A sent message's text as kept: its folded pastes, mentions, and attachments with it. */
   const stored = (message: MessageView): MessageBody => {
     const files = attachmentsOf(message);

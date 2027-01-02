@@ -25,6 +25,24 @@ import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import { reviewItemsOf } from "./captain-review";
 
+const EMPTY_NUMBER_MAP: ReadonlyMap<string, number> = new Map();
+const taskMetaCache = new WeakMap<
+  MessageView["data"],
+  ReturnType<typeof taskMessageMeta>
+>();
+
+function taskMetaOf(
+  data: MessageView["data"],
+): ReturnType<typeof taskMessageMeta> {
+  const cached = taskMetaCache.get(data);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const computed = taskMessageMeta(data);
+  taskMetaCache.set(data, computed);
+  return computed;
+}
+
 function isAnchorCandidate(message: MessageView): boolean {
   if (
     message.data.event === "task_draft_decided" ||
@@ -34,9 +52,9 @@ function isAnchorCandidate(message: MessageView): boolean {
   }
   return (
     message.author === "user" ||
+    (message.author === "agent" && message.kind === "message") ||
     reviewItemsOf(message).length > 0 ||
-    captainProposalOf(message) !== undefined ||
-    (message.author === "agent" && message.kind === "message")
+    captainProposalOf(message) !== undefined
   );
 }
 
@@ -53,7 +71,7 @@ function isTaskRunReply(message: MessageView): boolean {
     message.kind === "message" &&
     typeof message.agentId === "string" &&
     message.agentId.length > 0 &&
-    taskMessageMeta(message.data).taskRunId !== null
+    taskMetaOf(message.data).taskRunId !== null
   );
 }
 
@@ -75,7 +93,7 @@ function isLegacyTaskComment(message: MessageView): boolean {
     message.agentId.length > 0 &&
     message.replyToId === null &&
     message.rootMessageId === message.id &&
-    taskMessageMeta(message.data).taskRunId === null &&
+    taskMetaOf(message.data).taskRunId === null &&
     message.data.delivery === undefined &&
     message.data.joined === undefined &&
     message.data.woke === undefined &&
@@ -120,7 +138,7 @@ function savedSteerCount(message: MessageView): number {
 
 function isExecuting(reply: MessageView): boolean {
   return (
-    !taskMessageMeta(reply.data).taskReport &&
+    !taskMetaOf(reply.data).taskReport &&
     (reply.status === "working" ||
       reply.status === "waiting_for_input" ||
       reply.status === "stopping")
@@ -175,7 +193,7 @@ export function taskReplyStart(
   reply: MessageView,
   starts?: ReadonlyMap<string, number>,
 ): number | undefined {
-  const runId = taskMessageMeta(reply.data).taskRunId;
+  const runId = taskMetaOf(reply.data).taskRunId;
   if (!starts || runId === null || !isTaskRunReply(reply)) {
     return undefined;
   }
@@ -255,25 +273,35 @@ export function indexInserts(
   messages: MessageView[],
   taskRunStarts?: ReadonlyMap<string, number>,
 ) {
-  const byId = new Map(messages.map((message) => [message.id, message]));
+  const byId = new Map<string, MessageView>();
   const proposalByOpId = new Map<string, string>();
   const taskReplyByRunId = new Map<string, MessageView>();
+  const anchors = new Set<string>();
   for (const message of messages) {
-    const proposal = captainProposalOf(message);
-    if (proposal !== undefined) {
-      proposalByOpId.set(proposal.operationId, message.id);
+    byId.set(message.id, message);
+    if (isAnchorCandidate(message)) {
+      anchors.add(message.id);
     }
-    const runId = taskMessageMeta(message.data).taskRunId;
-    if (isTaskRunReply(message) && runId !== null) {
-      taskReplyByRunId.set(runId, message);
+    if (typeof message.data.event === "string") {
+      const proposal = captainProposalOf(message);
+      if (proposal !== undefined) {
+        proposalByOpId.set(proposal.operationId, message.id);
+      }
+    }
+    if (isTaskRunReply(message)) {
+      const runId = taskMetaOf(message.data).taskRunId;
+      if (runId !== null) {
+        taskReplyByRunId.set(runId, message);
+      }
     }
   }
   const hasTaskRuns = taskReplyByRunId.size > 0;
-  const anchors = new Set(
-    messages.filter(isAnchorCandidate).map((message) => message.id),
-  );
-  const { maxJoinedSeqByReply, explicitSteersByReply } =
-    taskSteerHistory(messages);
+  const { maxJoinedSeqByReply, explicitSteersByReply } = hasTaskRuns
+    ? taskSteerHistory(messages)
+    : {
+        maxJoinedSeqByReply: EMPTY_NUMBER_MAP,
+        explicitSteersByReply: EMPTY_NUMBER_MAP,
+      };
   const remainingLegacySteers = new Map<string, number>();
   const inferredAgents = new Map<string, string[]>();
   const resolveFoldTarget = (message: MessageView): string | undefined => {
@@ -368,13 +396,16 @@ export function indexInserts(
   const resolveProgressTarget = (
     message: MessageView,
   ): MessageView | undefined => {
-    const meta = taskMessageMeta(message.data);
     if (
+      !hasTaskRuns ||
       message.author !== "agent" ||
       message.kind !== "message" ||
-      isTaskRunReply(message) ||
-      meta.taskReport
+      isTaskRunReply(message)
     ) {
+      return undefined;
+    }
+    const meta = taskMetaOf(message.data);
+    if (meta.taskReport) {
       return undefined;
     }
     if (meta.taskRole !== null && meta.taskRole !== "executor") {
@@ -441,15 +472,19 @@ export function indexInserts(
     return reply;
   };
   const resolveJoinedTarget = (message: MessageView): string | undefined => {
-    if (!canSteer(message)) {
+    if (
+      !canSteer(message) ||
+      (message.data.joined === undefined &&
+        message.data.joinedReplies === undefined)
+    ) {
       return undefined;
     }
-    const joined = stringList(message.data.joined);
-    const joinedReplies = joinedRepliesOf(message);
     const woke = stringList(message.data.woke);
     if (woke.length > 0) {
       return undefined;
     }
+    const joined = stringList(message.data.joined);
+    const joinedReplies = joinedRepliesOf(message);
     if (joined.length === 0 && Object.keys(joinedReplies).length === 0) {
       return undefined;
     }
@@ -486,10 +521,10 @@ export function indexInserts(
     return anchor !== message.id && anchors.has(anchor) ? anchor : undefined;
   };
   const resolveLegacyTaskSteer = (message: MessageView): string | undefined => {
-    if (!isLegacyTaskComment(message)) {
+    if (lastTaskReplyByAgent.size === 0 || !isLegacyTaskComment(message)) {
       return undefined;
     }
-    if (taskMessageMeta(message.data).taskRole === "executor") {
+    if (taskMetaOf(message.data).taskRole === "executor") {
       return undefined;
     }
     let latest: MessageView | undefined;
@@ -738,7 +773,9 @@ export function indexInserts(
   }
   // Only display rows adjust for legacy pre-reserved replies; seq stays
   // untouched for routing, history, pagination, and read cursors.
-  const orderedRows = orderLegacyPreStartRows(rows, taskRunStarts);
+  const orderedRows = hasTaskRuns
+    ? orderLegacyPreStartRows(rows, taskRunStarts)
+    : rows;
   return {
     rows: orderedRows,
     byId,

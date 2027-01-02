@@ -116,6 +116,71 @@ const SCROLL_KEYS = new Set([
 
 /** Keep native prepend anchoring without enabling competing native bottom-autoscroll. */
 const ANCHOR_PREPENDS = {} as const;
+const EMPTY_MESSAGES: MessageView[] = [];
+const EMPTY_MEMBERS: MemberView[] = [];
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameStringSet(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.size !== b.size) {
+    return false;
+  }
+  for (const value of a) {
+    if (!b.has(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameNullableStringSet(
+  a: ReadonlySet<string> | null,
+  b: ReadonlySet<string> | null,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return sameStringSet(a, b);
+}
+
+function sameTaskContext(
+  a: TaskRoleContext | undefined,
+  b: TaskRoleContext | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+  return (
+    a.isTask === b.isTask &&
+    a.executorId === b.executorId &&
+    sameStringArray(a.leaderIds ?? [], b.leaderIds ?? [])
+  );
+}
 
 /** Snapshots contain just rows. Live transcripts also carry the index built by indexInserts. */
 interface TimelineMessages {
@@ -407,34 +472,39 @@ export function ConversationTimeline(
   effect(() => {
     scroller.setDetached(detached());
   });
-  const sameFailures = computed(() => sameFailureAsNext(rows()));
-  const taskContext = computed((): TaskRoleContext | undefined => {
-    if (props.readOnly === true) {
-      return undefined;
-    }
-    if (props.taskContext !== undefined) {
-      return props.taskContext;
-    }
-    const taskReply = rows().find((message) => {
-      const meta = taskMessageMeta(message.data);
-      return meta.taskRunId !== null || meta.taskRole !== null;
-    });
-    if (!taskReply) {
-      return undefined;
-    }
-    const globalLeader = host.section<GlobalLeaderView | null>(
-      "conversations",
-      "globalLeader",
-    );
-    const leaderIds = [globalLeader?.agentId].filter(
-      (id): id is string => typeof id === "string" && id.length > 0,
-    );
-    return {
-      isTask: true,
-      executorId: props.members[0]?.agentId ?? taskReply.agentId ?? null,
-      leaderIds: [...new Set(leaderIds)],
-    };
+  const sameFailures = computed(() => sameFailureAsNext(rows()), {
+    equals: sameStringSet,
   });
+  const taskContext = computed(
+    (): TaskRoleContext | undefined => {
+      if (props.readOnly === true) {
+        return undefined;
+      }
+      if (props.taskContext !== undefined) {
+        return props.taskContext;
+      }
+      const taskReply = rows().find((message) => {
+        const meta = taskMessageMeta(message.data);
+        return meta.taskRunId !== null || meta.taskRole !== null;
+      });
+      if (!taskReply) {
+        return undefined;
+      }
+      const globalLeader = host.section<GlobalLeaderView | null>(
+        "conversations",
+        "globalLeader",
+      );
+      const leaderIds = [globalLeader?.agentId].filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      );
+      return {
+        isTask: true,
+        executorId: props.members.at(0)?.agentId ?? taskReply.agentId ?? null,
+        leaderIds: [...new Set(leaderIds)],
+      };
+    },
+    { equals: sameTaskContext },
+  );
   // The owning conversation is keyed by id. Always read the current row. Once it is a task card
   // (confirmed here, whose row update may come before the reply, or in another window) the form
   // has nothing left to confirm and closes; the card itself is the way to the task.
@@ -936,22 +1006,30 @@ export function ConversationTimeline(
     }
     wasPillShown = shown;
   });
-  const nearViewportIds = computed(() => {
-    const focus = rowFocus();
-    const jumpId =
-      focus && focus.conversationId === chatId() ? focus.messageId : undefined;
-    const rawAnchor = jumpId ?? restore()?.id;
-    const anchorId =
-      rawAnchor !== undefined && rawAnchor !== ""
-        ? (props.messages.foldedTo?.get(rawAnchor) ?? rawAnchor)
-        : undefined;
-    return computeNearViewportIds({
-      rowIds: rows().map((entry) => entry.id),
-      visibleIds: visibleRowIds(),
-      fallbackAll: viewabilityFallback(),
-      anchorId,
-    });
+  const rowIds = computed((): string[] => rows().map((entry) => entry.id), {
+    equals: sameStringArray,
   });
+  const nearViewportIds = computed(
+    () => {
+      const focus = rowFocus();
+      const jumpId =
+        focus && focus.conversationId === chatId()
+          ? focus.messageId
+          : undefined;
+      const rawAnchor = jumpId ?? restore()?.id;
+      const anchorId =
+        rawAnchor !== undefined && rawAnchor !== ""
+          ? (props.messages.foldedTo?.get(rawAnchor) ?? rawAnchor)
+          : undefined;
+      return computeNearViewportIds({
+        rowIds: rowIds(),
+        visibleIds: visibleRowIds(),
+        fallbackAll: viewabilityFallback(),
+        anchorId,
+      });
+    },
+    { equals: sameNullableStringSet },
+  );
   const isNearViewport = (messageId: string): boolean => {
     const near = nearViewportIds();
     return near === null || near.has(messageId);
@@ -1221,19 +1299,22 @@ export function ConversationTimeline(
                       onReadDraft={readDraft}
                       registerAction={registerAction}
                       additions={
-                        props.messages.additions?.get(message().id) ?? []
+                        props.messages.additions?.get(message().id) ??
+                        EMPTY_MESSAGES
                       }
                       inserts={
-                        props.messages.processInserts?.get(message().id) ?? []
+                        props.messages.processInserts?.get(message().id) ??
+                        EMPTY_MESSAGES
                       }
                       progress={
-                        props.messages.processProgress?.get(message().id) ?? []
+                        props.messages.processProgress?.get(message().id) ??
+                        EMPTY_MESSAGES
                       }
                       taskContext={taskContext()}
                       canInsert={
                         host.status() === "open" &&
                         writable() &&
-                        !!props.insert &&
+                        Boolean(props.insert) &&
                         props.messages.recipients?.has(message().id) === true
                       }
                       onInsert={() => props.insert?.open(message())}
@@ -1245,7 +1326,7 @@ export function ConversationTimeline(
                       phone={phone()}
                       captain={props.captain}
                       readOnly={props.readOnly}
-                      members={props.members ?? []}
+                      members={props.members ?? EMPTY_MEMBERS}
                       onTask={props.onTask}
                       onPending={props.onPending}
                       onWidgetDraft={

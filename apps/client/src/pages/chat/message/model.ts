@@ -26,12 +26,12 @@ export function createMessageModel(props: MessageProps): MessageModel {
   const state = createMessageState(props);
   const { host, item, active } = state;
 
-  const tasks = (): BoardTaskView[] => [
-    ...host.tasks(),
-    ...host.list<BoardTaskView>("tasks", "archived"),
-  ];
-  const task = (): BoardTaskView | undefined =>
-    tasks().find((entry) => entry.id === item().data.taskId);
+  const task = (): BoardTaskView | undefined => {
+    const taskId = item().data.taskId;
+    return typeof taskId === "string" && taskId !== ""
+      ? host.task(taskId)
+      : undefined;
+  };
   // Link only the task report heading. Older reports may have a number but no task id.
   // Keep answer() intact for Copy and leave the rest to the selectable Markdown view.
   const report = computed(() => {
@@ -48,7 +48,10 @@ export function createMessageModel(props: MessageProps): MessageModel {
     const taskId = item().data.taskId;
     const destination =
       taskId === undefined || taskId === null
-        ? tasks().find((entry) => entry.number === number)
+        ? (host.tasks().find((entry) => entry.number === number) ??
+          host
+            .list<BoardTaskView>("tasks", "archived")
+            .find((entry) => entry.number === number))
         : task();
     if (destination) {
       props.onTask?.(destination.id);

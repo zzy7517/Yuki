@@ -112,9 +112,9 @@ export function isFolder<T extends { path: string }>(
 /** Shared case-insensitive collator so `treeOf` avoids allocating one per comparison. */
 const pathCollator = new Intl.Collator(undefined, { sensitivity: "base" });
 
-/** A path's parts as the tree names them; an empty part is none. */
-const partsOf = (path: string): string[] =>
-  path.split("/").filter((one) => one !== "");
+function siblingName<T extends { path: string }>(node: TreeNode<T>): string {
+  return isFolder(node) ? node.name : baseName(node.path);
+}
 
 /**
  * The changed files as a tree: a folder for every directory a changed file is in, so a file
@@ -133,36 +133,68 @@ export function treeOf<T extends { path: string }>(
   };
   const folders = new Map<string, FolderNode<T>>([["", root]]);
   for (const change of changes) {
-    const parts = partsOf(change.path);
-    if (parts.length === 0) {
+    const raw = change.path;
+    const len = raw.length;
+    if (len === 0) {
       continue;
     }
     let at = root;
-    for (let depth = 0; depth < parts.length - 1; depth += 1) {
-      const path = parts.slice(0, depth + 1).join("/");
-      let folder = folders.get(path);
+    let folderPath = "";
+    let hasSegment = false;
+    let pos = 0;
+    while (pos < len) {
+      while (pos < len && raw[pos] === "/") {
+        pos += 1;
+      }
+      if (pos >= len) {
+        break;
+      }
+      const nextSlash = raw.indexOf("/", pos);
+      if (nextSlash === -1) {
+        hasSegment = true;
+        break;
+      }
+      // Check whether any non-slash segment follows this slash; trailing slashes do not create a folder for the file name.
+      let probe = nextSlash + 1;
+      while (probe < len && raw[probe] === "/") {
+        probe += 1;
+      }
+      if (probe >= len) {
+        hasSegment = true;
+        break;
+      }
+      hasSegment = true;
+      const segment = raw.slice(pos, nextSlash);
+      folderPath = folderPath === "" ? segment : `${folderPath}/${segment}`;
+      let folder = folders.get(folderPath);
       if (folder === undefined) {
         folder = {
           kind: "folder",
-          name: parts[depth]!,
-          path,
+          name: segment,
+          path: folderPath,
           children: [],
           count: 0,
         };
-        folders.set(path, folder);
+        folders.set(folderPath, folder);
         at.children.push(folder);
       }
       at = folder;
+      pos = probe;
+    }
+    if (!hasSegment) {
+      continue;
     }
     at.children.push(change);
   }
   const finish = (node: FolderNode<T>): number => {
-    node.children.sort(
-      (a, b) =>
-        // A folder before a file (so a folder, which `isFolder` says yes to, sorts lower).
-        Number(isFolder(b)) - Number(isFolder(a)) ||
-        pathCollator.compare(a.path, b.path),
-    );
+    if (node.children.length > 1) {
+      node.children.sort(
+        (a, b) =>
+          // A folder before a file (so a folder, which `isFolder` says yes to, sorts lower).
+          Number(isFolder(b)) - Number(isFolder(a)) ||
+          pathCollator.compare(siblingName(a), siblingName(b)),
+      );
+    }
     let count = 0;
     for (const child of node.children) {
       count += isFolder(child) ? finish(child) : 1;

@@ -51,6 +51,11 @@ function markOf(kind: string): string {
 }
 
 const TOKENS = `[${String.fromCodePoint(TOKEN_BASE)}-${String.fromCodePoint(TOKEN_END)}]`;
+const TOKEN_RE = new RegExp(TOKENS, "gu");
+const PLAIN_STAND_RE = new RegExp(
+  `([\\u{F0001}-\\u{10FFFF}])(${TOKENS})`,
+  "gu",
+);
 
 const standIns = new WeakSet<MarkdownExtension>();
 
@@ -77,6 +82,121 @@ export function neededExtensions(
 
 /** Private-use code points that could collide with stand-in tokens. */
 const PRIVATE_USE = /[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]/u;
+/** Characters allowed immediately before `@label` when recognizing a mention. */
+const MENTION_PREFIX = /[\s,.!?;:，。！？、；：（(]/u;
+
+function hasMentionCandidate(
+  text: string,
+  mentions: readonly { label: string }[] | undefined,
+): boolean {
+  if (mentions === undefined || mentions.length === 0 || !text.includes("@")) {
+    return false;
+  }
+  for (const mention of mentions) {
+    if (mention.label.length > 0 && text.includes(`@${mention.label}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildViewSourceDirect(text: ShownText): {
+  markdown: string;
+  stands: Stand[];
+} {
+  const stands: Stand[] = [];
+  const pushStand = (node: Stand): string | undefined => {
+    if (TOKEN_BASE + stands.length > TOKEN_END) {
+      return undefined;
+    }
+    stands.push(node);
+    const token = String.fromCodePoint(TOKEN_BASE + stands.length - 1);
+    return markOf(node.type) + token;
+  };
+  const labels = (text.mentions ?? [])
+    .filter((mention) => mention.label.length > 0)
+    .toSorted((a, b) => b.label.length - a.label.length);
+  const activeLabels =
+    labels.length > 0 && text.text.includes("@")
+      ? labels.filter((mention) => text.text.includes(`@${mention.label}`))
+      : [];
+
+  const replaceMentions = (part: string): string => {
+    if (activeLabels.length === 0 || part.length === 0) {
+      return part;
+    }
+    let at = part.indexOf("@");
+    if (at === -1) {
+      return part;
+    }
+    let out = "";
+    let copied = 0;
+    while (at !== -1) {
+      const prev = at > 0 ? part[at - 1] : undefined;
+      if (prev === undefined || MENTION_PREFIX.test(prev)) {
+        let found: { id: string; label: string } | undefined = undefined;
+        for (const mention of activeLabels) {
+          if (part.startsWith(mention.label, at + 1)) {
+            found = mention;
+            break;
+          }
+        }
+        if (found !== undefined) {
+          const replacement = pushStand({
+            type: DOC_NODES.mention,
+            attrs: { id: found.id, label: found.label },
+          });
+          if (replacement !== undefined) {
+            out += part.slice(copied, at) + replacement;
+            copied = at + found.label.length + 1;
+            at = part.indexOf("@", copied);
+            continue;
+          }
+        }
+      }
+      at = part.indexOf("@", at + 1);
+    }
+    if (copied === 0) {
+      return part;
+    }
+    return copied < part.length ? out + part.slice(copied) : out;
+  };
+
+  const raw = text.text;
+  let markdown = "";
+  let end = 0;
+  for (const [start, stop] of text.blocks ?? []) {
+    if (start < end || stop > raw.length || start >= stop) {
+      continue;
+    }
+    const before = replaceMentions(raw.slice(end, start));
+    const paste = pushStand({
+      type: DOC_NODES.paste,
+      attrs: { id: `paste-${start}`, text: raw.slice(start, stop) },
+    });
+    markdown += before;
+    end = start;
+    if (paste === undefined) {
+      continue;
+    }
+    markdown += paste;
+    end = stop;
+  }
+  markdown += replaceMentions(end === 0 ? raw : raw.slice(end));
+
+  const fileTokens: string[] = [];
+  for (const file of text.files ?? []) {
+    const token = pushStand({ type: DOC_NODES.file, attrs: { ...file } });
+    if (token === undefined) {
+      break;
+    }
+    fileTokens.push(token);
+  }
+  if (fileTokens.length > 0) {
+    markdown += `\n\n${fileTokens.join(" ")}`;
+  }
+  return { markdown, stands };
+}
 
 const standAt = (token: string | undefined, stands: readonly Stand[]) =>
   token !== undefined && token !== ""
@@ -88,14 +208,17 @@ export function viewSource(text: ShownText): {
   markdown: string;
   stands: Stand[];
 } {
-  // Most texts have nothing to stand in for: pass raw Markdown straight through to nsh TextView.
+  // When there are no files, folded pastes, or matching mentions, no stand-in extensions run,
+  // so raw Markdown (even with user-typed private-use glyphs) passes straight through untouched.
   if (
     (text.files?.length ?? 0) === 0 &&
     (text.blocks?.length ?? 0) === 0 &&
-    ((text.mentions?.length ?? 0) === 0 || !text.text.includes("@")) &&
-    !PRIVATE_USE.test(text.text)
+    !hasMentionCandidate(text.text, text.mentions)
   ) {
     return { markdown: text.text, stands: [] };
+  }
+  if (!PRIVATE_USE.test(text.text)) {
+    return buildViewSourceDirect(text);
   }
   const { source, stands } = markdownSource(text);
   const tokens: string[] = [];
@@ -106,45 +229,43 @@ export function viewSource(text: ShownText): {
     stands.push({ type: DOC_NODES.file, attrs: { ...file } });
     tokens.push(String.fromCodePoint(TOKEN_BASE + stands.length - 1));
   }
-  let markdown = "";
-  for (const char of source +
-    (tokens.length > 0 ? `\n\n${tokens.join(" ")}` : "")) {
-    const code = char.codePointAt(0) ?? 0;
-    const stand =
-      char.length === 1 && code >= TOKEN_BASE && code <= TOKEN_END
-        ? stands.at(code - TOKEN_BASE)
-        : undefined;
-    if (!stand) {
-      markdown += char;
-    } else if (stand.type === DOC_NODES.text) {
-      markdown += stand.text ?? "";
-    } else {
-      markdown += markOf(stand.type) + char;
-    }
+  if (stands.length === 0 && tokens.length === 0) {
+    return { markdown: source, stands };
   }
+  const combined =
+    tokens.length > 0 ? `${source}\n\n${tokens.join(" ")}` : source;
+  const markdown = combined.replace(TOKEN_RE, (char) => {
+    const code = char.codePointAt(0) ?? 0;
+    const stand = stands.at(code - TOKEN_BASE);
+    if (!stand) {
+      return char;
+    }
+    return stand.type === DOC_NODES.text
+      ? (stand.text ?? "")
+      : markOf(stand.type) + char;
+  });
   return { markdown, stands };
 }
 
 /** Text where only text goes: blocks as their text. */
 function plain(text: string, stands: readonly Stand[]): string {
-  let out = "";
-  const chars = [...text];
-  for (let at = 0; at < chars.length; at++) {
-    const char = chars[at]!;
-    if ((char.codePointAt(0) ?? 0) > KIND_BASE) {
-      const stand = standAt(chars[at + 1], stands);
-      if (stand) {
-        out +=
-          stand.type === DOC_NODES.file
-            ? String(stand.attrs?.name ?? "")
-            : standText(stand);
-        at++;
-        continue;
-      }
-    }
-    out += char;
+  if (stands.length === 0 || text.length < 2) {
+    return text;
   }
-  return out;
+  return text.replace(
+    PLAIN_STAND_RE,
+    (match, _mark: string, token: string): string => {
+      const stand = standAt(token, stands);
+      if (!stand) {
+        return match;
+      }
+      if (stand.type === DOC_NODES.file) {
+        const name = stand.attrs?.name;
+        return typeof name === "string" ? name : "";
+      }
+      return standText(stand);
+    },
+  );
 }
 
 function inline(

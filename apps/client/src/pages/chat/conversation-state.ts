@@ -70,6 +70,24 @@ function isEmptyStoppedReply(message: MessageView): boolean {
   return true;
 }
 
+function sameStringSet(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.size !== b.size) {
+    return false;
+  }
+  for (const value of a) {
+    if (!b.has(value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** One subscription, timeline and outbox per conversation. A projectless
  * historical note supplies a read-only timeline without a conversation id. */
 export function createConversationState(props: {
@@ -435,12 +453,20 @@ export function createConversationState(props: {
     });
   }
   const shownIds = computed(
-    () =>
-      new Set(
-        [...(timeline()?.messages ?? []), ...held()].map(
-          (message) => message.id,
-        ),
-      ),
+    (): ReadonlySet<string> => {
+      const ids = new Set<string>();
+      const live = timeline()?.messages;
+      if (live !== undefined) {
+        for (const message of live) {
+          ids.add(message.id);
+        }
+      }
+      for (const message of held()) {
+        ids.add(message.id);
+      }
+      return ids;
+    },
+    { equals: sameStringSet },
   );
   const onTheWay = computed(() =>
     deliveries({
@@ -613,27 +639,46 @@ export function createConversationState(props: {
       mine.set(new Set([...known, ...ids]));
     }
   });
-  const messages = computed(() => {
-    const waiting = new Set(held().map((message) => message.id));
-    return keep([
-      ...[
-        ...new Map(
-          [
-            ...older(),
-            ...(detached() ? [] : (shownTimeline()?.messages ?? [])),
-          ].map((message) => [message.id, message]),
-        ).values(),
-      ].filter(
-        (message) =>
-          !waiting.has(message.id) &&
-          !(
-            message.author === "agent" &&
+  const messages = computed((): MessageView[] => {
+    const olderList = older();
+    const liveList = detached() ? [] : (shownTimeline()?.messages ?? []);
+    const heldList = held();
+    const sendingList = sending();
+    if (
+      olderList.length === 0 &&
+      heldList.length === 0 &&
+      sendingList.length === 0
+    ) {
+      return keep(liveList);
+    }
+    const waiting = new Set<string>();
+    for (const message of heldList) {
+      waiting.add(message.id);
+    }
+    const byId = new Map<string, MessageView>();
+    for (const message of olderList) {
+      byId.set(message.id, message);
+    }
+    for (const message of liveList) {
+      byId.set(message.id, message);
+    }
+    const merged: MessageView[] = [];
+    for (const message of byId.values()) {
+      if (
+        waiting.size > 0 &&
+        (waiting.has(message.id) ||
+          (message.author === "agent" &&
             (waiting.has(message.rootMessageId ?? "") ||
-              waiting.has(message.replyToId ?? ""))
-          ),
-      ),
-      ...sending().map((entry) => outgoingRow(props.id, entry.message)),
-    ]);
+              waiting.has(message.replyToId ?? ""))))
+      ) {
+        continue;
+      }
+      merged.push(message);
+    }
+    for (const entry of sendingList) {
+      merged.push(outgoingRow(props.id, entry.message));
+    }
+    return keep(merged);
   });
   const indexed = computed(() =>
     indexInserts(messages(), props.taskSession?.runStarts()),
