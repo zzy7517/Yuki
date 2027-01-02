@@ -1141,8 +1141,8 @@ pub fn dt_br_verify_and_restore(
             // Restore HEAD/branch, worktree bytes from expected_wt_tree, and original index from expected_idx_tree.
             if !expected_head.is_empty() {
                 let checkout_res = match expected_branch {
-                    .Some(br) if !br.is_empty() => try ws_git_run(wpath, ["checkout", "-B", br, expected_head.clone()], 15_000),
-                    _ => try ws_git_run(wpath, ["checkout", "--detach", expected_head.clone()], 15_000),
+                    .Some(br) if !br.is_empty() => try ws_git_run(wpath, ["checkout", "-f", "-B", br, expected_head.clone()], 15_000),
+                    _ => try ws_git_run(wpath, ["checkout", "-f", "--detach", expected_head.clone()], 15_000),
                 }
                 match checkout_res {
                     .Ok(r) if r.ok => (),
@@ -1427,10 +1427,18 @@ pub fn domain_tasks_sweep_bug_review_timeouts(
         let (parent_tid, run_tid) = expired[i]
         // Stop live reviewer session first so it cannot keep mutating files during restore.
         let _ = host_api_reap_sessions_for_task(mut rt, run_tid, "bug_review_timeout")
-        if (try dt_br_verify_and_restore(db, parent_tid, now_ms)) is .Err(_) {
-            // Best-effort restore before timeout settlement; timeout state still advances.
+        let restore_err: Option<str> = match try dt_br_verify_and_restore(db, parent_tid, now_ms) {
+            .Ok(.Ok(_)) => .None,
+            .Ok(.Err(msg)) => .Some(msg),
+            .Err(err) => .Some(err.format()),
         }
         let tx_timed: Result<bool, ServerError> = try db.with_transaction() {
+            if restore_err is .Some(rmsg) {
+                let _ = domain_tasks_log_activity(
+                    db, parent_tid, .None, "bug_review_restore_failed", "system", .None,
+                    .Some(rmsg.clone()), "{}", .None, now_ms,
+                )?
+            }
             let hit = dt_br_check_timeout_tx(db, parent_tid, now_ms)?
             if hit && host_sql_has_table(db, "inbox_item") {
                 let _ = domain_inbox_reconsider_question(db, parent_tid, false, now_ms)?

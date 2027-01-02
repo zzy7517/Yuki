@@ -1740,11 +1740,19 @@ pub fn dt_orch_deliver_report_tx(
     if dt_orch_global_leader(db)? is .Some((door_conv, _)) && door_conv == orig_cid {
         return .None
     }
-    let already = host_sql_exists_1(
-        db,
-        "SELECT 1 FROM message WHERE json_extract(data, '$.taskId') = ?1 AND json_extract(data, '$.kind') = 'task_result' LIMIT 1;",
-        task_id,
-    )?
+    let already = {
+        let s = db.prepare(
+            "SELECT 1 FROM message
+             WHERE conversation_id = ?1
+               AND json_extract(data, '$.taskId') = ?2
+               AND json_extract(data, '$.kind') = 'task_result'
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, orig_cid)?
+        s.bind_text(2, task_id)?
+        s.step()? is .Row
+    }
     if already { return .None }
 
     let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", orig_cid)? ?? 1i64)

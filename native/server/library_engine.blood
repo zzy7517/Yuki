@@ -1121,10 +1121,70 @@ priv fn lib_http_request_tcp(
     }
 
     let rx = std.bytes.Bytes.with_capacity(4096)
+    let head_offset: u64 = 0u64
+    let parsed_head: Option<(u16, Vec<(str, str)>, u64, bool, Option<u64>)> = .None
+    let eof_hit = false
     loop {
         if rx.len() > LIB_HTTP_MAX_BODY_BYTES + 65_536 {
             return .Err(("http", "HTTP response exceeded 4 MiB cap"))
         }
+        // Parse header block(s), skipping 1xx interim responses (e.g. 100 Continue).
+        while parsed_head.is_none() {
+            let rem_view = rx.view_range(head_offset, rx.len())
+            let rem_b = std.bytes.Bytes.with_capacity(rem_view.len)
+            rem_b.push_bytes(rem_view)
+            let .Some((rel_sep, sep_len)) = lib_http_find_hdr_sep(rem_b) else { break }
+            let sep_at = head_offset + rel_sep
+            let head_str = std.text.from_utf8_lossy(rx.view_range(head_offset, sep_at))
+            let (st, hdrs) = match lib_http_parse_head_block(head_str) {
+                .Ok(p) => p,
+                .Err(m) => return .Err(("protocol", m)),
+            }
+            let next_off = sep_at + sep_len
+            if st >= 100u16 && st < 200u16 && st != 101u16 {
+                head_offset = next_off
+                continue
+            }
+            let is_ch = match lib_http_header_get(hdrs, "transfer-encoding") {
+                .Some(te) => lib_dom_contains_str(host_ascii_lower(te), "chunked"),
+                .None => false,
+            }
+            let cl_opt: Option<u64> = if !is_ch {
+                match lib_http_header_get(hdrs, "content-length") {
+                    .Some(cls) => {
+                        let parsed_cl: Option<u64> = try {
+                            .Some(std.num.parse_u64(cls.trim())?)
+                        } catch {
+                            std.Malformed { .. } | std.Overflow { .. } => .None,
+                        }
+                        match parsed_cl {
+                            .Some(n) => .Some(n),
+                            .None => return .Err(("protocol", "malformed Content-Length header")),
+                        }
+                    },
+                    .None => .None,
+                }
+            } else { .None }
+            parsed_head = .Some((st, hdrs, next_off, is_ch, cl_opt))
+        }
+        // Complete immediately on framed responses (avoid hanging on keep-alive connections!).
+        if parsed_head is .Some((st, _, body_start, is_ch, cl_opt)) {
+            let have = rx.len() - body_start
+            if st == 204u16 || st == 304u16 || method == "HEAD" {
+                break
+            }
+            if !is_ch {
+                if cl_opt is .Some(cl) && have >= cl {
+                    break
+                }
+            } else if have >= 5u64 {
+                let probe = std.bytes.Bytes.new()
+                if host_wire_decode_chunked_stream(rx.view_range(body_start, rx.len()), mut probe, LIB_HTTP_MAX_BODY_BYTES) is .Ok((_, true)) {
+                    break
+                }
+            }
+        }
+        if eof_hit { break }
         match host_fd_read(raw_fd, mut rx) {
             .Done { .. } => continue,
             .WouldBlock => {
@@ -1132,38 +1192,34 @@ priv fn lib_http_request_tcp(
                     return .Err(("timeout", "the server did not answer in time"))
                 }
             },
-            .Eof => break,
+            .Eof => { eof_hit = true; continue },
             .Err { msg } => {
-                if rx.len() > 0 { break }
+                if rx.len() > 0 { eof_hit = true; continue }
                 return .Err(("unreachable", msg))
             },
         }
     }
-    let .Some((sep_at, sep_len)) = lib_http_find_hdr_sep(rx) else {
+    let .Some((status, resp_hdrs, body_start, is_chunked, cl_opt)) = parsed_head else {
         return .Err(("protocol", "incomplete HTTP response"))
     }
-    let head_b = std.bytes.Bytes.with_capacity(sep_at)
-    for k in 0..sep_at { head_b.push_byte(rx.byte(k)) }
-    let (status, resp_hdrs) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
-        .Ok(p) => p,
-        .Err(m) => return .Err(("protocol", m)),
-    }
-    let body_start = sep_at + sep_len
     let body_len = if rx.len() > body_start { rx.len() - body_start } else { 0u64 }
     let raw_body = rx.view_range(body_start, rx.len())
-    let is_chunked = match lib_http_header_get(resp_hdrs, "transfer-encoding") {
-        .Some(te) => lib_dom_contains_str(host_ascii_lower(te), "chunked"),
-        .None => false,
-    }
-    let final_body = if is_chunked {
+    let final_body = if status == 204u16 || status == 304u16 || method == "HEAD" {
+        ""
+    } else if is_chunked {
         match host_wire_decode_chunked_bytes(raw_body, LIB_HTTP_MAX_BODY_BYTES) {
             .Ok(b) => b.into_str_lossy(),
             .Err(m) => return .Err(("protocol", m)),
         }
     } else {
-        let bb = std.bytes.Bytes.with_capacity(body_len)
-        bb.push_bytes(raw_body)
-        bb.into_str_lossy()
+        if cl_opt is .Some(cl) {
+            if body_len < cl {
+                return .Err(("protocol", "truncated HTTP response body"))
+            }
+            std.text.from_utf8_lossy(rx.view_range(body_start, body_start + cl))
+        } else {
+            std.text.from_utf8_lossy(raw_body)
+        }
     }
     .Ok(LibHttpResponse { status, headers: resp_hdrs, body: final_body })
 }

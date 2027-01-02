@@ -1565,7 +1565,7 @@ pub fn domain_swarms_spawn_worker(
                     if prepared_wcs[r].created {
                         let _ = domain_swarms_cleanup_working_copy(
                             db, rt, state.machine_id, prepared_wcs[r].repo_root,
-                            prepared_wcs[r].worktree_root, prepared_wcs[r].branch, prepared_wcs[r].dir_identity,
+                            prepared_wcs[r].cwd, prepared_wcs[r].branch, prepared_wcs[r].dir_identity,
                         )
                     }
                 }
@@ -1618,7 +1618,7 @@ pub fn domain_swarms_spawn_worker(
             if prepared_wcs[r].created {
                 let _ = domain_swarms_cleanup_working_copy(
                     db, rt, state.machine_id, prepared_wcs[r].repo_root,
-                    prepared_wcs[r].worktree_root, prepared_wcs[r].branch, prepared_wcs[r].dir_identity,
+                    prepared_wcs[r].cwd, prepared_wcs[r].branch, prepared_wcs[r].dir_identity,
                 )
             }
         }

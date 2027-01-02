@@ -798,39 +798,48 @@ pub fn dsched_parse_remote_run_receipt(doc: std.json.Cursor) -> Option<DschedRem
     })
 }
 
+pub enum DschedRemoteIngestOutcome {
+    Ingested { mat: DschedMaterializedResult }
+    OrphanedSchedule
+    RetryableError { detail: str }
+}
+
 /// Ingests a finished remote schedule run receipt (idempotent by `receipt.id`),
-/// materializes its standalone `own_context=1` conversation + `inbox_item(kind='schedule')`,
-/// and applies receipt progress to the live schedule row without clobbering newer edits (PM 018).
-pub fn dsched_remote_ingest_run(
+/// distinguishing orphaned/deleted plans (safe to ACK) from transient SQLite errors
+/// (MUST NOT ACK so the remote daemon retains the receipt for retry).
+pub fn dsched_remote_ingest_run_checked(
     db: SqliteDb,
     machine_id: str,
     receipt: DschedRemoteRunReceipt,
     now_ms: i64,
-) -> Option<DschedMaterializedResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> DschedRemoteIngestOutcome needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     if receipt.status == "running" {
-        return .None
+        return .RetryableError { detail: "receipt is still running" }
     }
     let sched = match try dsched_get(db, receipt.schedule_id) {
         .Ok(.Some(r)) => r,
-        _ => return .None,
+        .Ok(.None) => return .OrphanedSchedule,
+        .Err(err) => return .RetryableError { detail: err.format() },
     }
     if sched.machine_id != machine_id {
-        return .None
+        return .OrphanedSchedule
     }
     // Idempotency: if this run ID is already settled in SQLite, return without duplicating.
     let existing_opt: Option<DschedRunRecord> = match try dsched_get_run(db, receipt.id) {
         .Ok(r) => r,
-        .Err(_) => .None,
+        .Err(err) => return .RetryableError { detail: err.format() },
     }
     if existing_opt is .Some(existing) && existing.status != "running" {
-        return .Some(DschedMaterializedResult {
-            run_id: existing.id,
-            conversation_id: existing.conversation_id,
-            reply_message_id: .None,
-            inbox_item_id: "schedule:${receipt.id}",
-            dirty_targets: [],
-            events: [],
-        })
+        return .Ingested {
+            mat: DschedMaterializedResult {
+                run_id: existing.id,
+                conversation_id: existing.conversation_id,
+                reply_message_id: .None,
+                inbox_item_id: "schedule:${receipt.id}",
+                dirty_targets: [],
+                events: [],
+            },
+        }
     }
 
     let exec_project_id = match receipt.def_owner_project_id {
@@ -920,7 +929,7 @@ pub fn dsched_remote_ingest_run(
         override_archive_on_finish: .Some(exec_archive),
     }) {
         .Ok(m) => m,
-        .Err(_) => return .None,
+        .Err(err) => return .RetryableError { detail: err.format() },
     }
 
     // Apply remote receipt progression to `schedule` (PM 018: never overwrite newer edits).
@@ -987,8 +996,20 @@ pub fn dsched_remote_ingest_run(
         su.bind_text(6, sched.id)?
         let _ = su.step()?
     }
-    if upd_res.is_err() { return .None }
-    .Some(mat)
+    if upd_res is .Err(err) { return .RetryableError { detail: err.format() } }
+    .Ingested { mat }
+}
+
+pub fn dsched_remote_ingest_run(
+    db: SqliteDb,
+    machine_id: str,
+    receipt: DschedRemoteRunReceipt,
+    now_ms: i64,
+) -> Option<DschedMaterializedResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    match dsched_remote_ingest_run_checked(db, machine_id, receipt, now_ms) {
+        .Ingested { mat } => .Some(mat),
+        .OrphanedSchedule | .RetryableError { .. } => .None,
+    }
 }
 
 /// Pulls pending remote schedule run receipts over an already-bound `SshRemoteClient`,
@@ -1037,14 +1058,22 @@ pub fn dsched_remote_pull_runs_client(
         let r = receipts[i]
         if r.status == "running" { continue }
         let rid = r.id.clone()
-        if dsched_remote_ingest_run(db, machine_id, r, now_ms) is .Some(mat) {
-            ingested += 1u64
-            for ev in move mat.events {
-                events.push(move ev)
-            }
+        match dsched_remote_ingest_run_checked(db, machine_id, r, now_ms) {
+            .Ingested { mat } => {
+                ingested += 1u64
+                for ev in move mat.events {
+                    events.push(move ev)
+                }
+                ack_ids.push(rid)
+            },
+            .OrphanedSchedule => {
+                // Bound daemon scopes receipts to this host; ACK receipts for deleted plans only.
+                ack_ids.push(rid)
+            },
+            .RetryableError { .. } => {
+                // Transient SQLite failure: NEVER ACK so remote daemon keeps the receipt for retry!
+            },
         }
-        // Bound daemon scopes receipts to this host; ACK finished receipts (including deleted plans).
-        ack_ids.push(rid)
     }
     if !ack_ids.is_empty() {
         let aw = std.json.Writer.with_capacity(64 + ack_ids.len() * 40)
@@ -1275,8 +1304,9 @@ pub fn dsched_remote_run_now_client(
         })
     }
     let rid = receipt.id.clone()
-    let mat_opt = dsched_remote_ingest_run(db, rec.machine_id, receipt, now_ms)
-    if client.has_capability("schedules.pullRuns") {
+    let ingest_res = dsched_remote_ingest_run_checked(db, rec.machine_id, receipt, now_ms)
+    let should_ack = !(ingest_res is .RetryableError { .. })
+    if should_ack && client.has_capability("schedules.pullRuns") {
         let aw = std.json.Writer.with_capacity(96)
         aw.begin_object()
         host_json_write_str_array(mut aw, "ackRunIds", [rid.clone()])
@@ -1294,9 +1324,9 @@ pub fn dsched_remote_run_now_client(
             problem_code: .Some("db_error"),
         }),
     }
-    let events: Vec<HostWireOutboundEvent> = match mat_opt {
-        .Some(m) => m.events,
-        .None => [],
+    let events: Vec<HostWireOutboundEvent> = match move ingest_res {
+        .Ingested { mat } => move mat.events,
+        .OrphanedSchedule | .RetryableError { .. } => [],
     }
     .Ok((updated_sched, saved_run, events))
 }

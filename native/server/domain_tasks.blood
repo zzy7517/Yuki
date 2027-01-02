@@ -1014,8 +1014,12 @@ priv fn dt_sync_downstream_deps_tx(
                     }
                 }
             } else if status == "todo" {
-                if dt_queue_initial_run_tx(db, tid, now_ms)?.is_some() {
-                    did_change = true
+                // Only auto-queue an initial run if this task has never been run before;
+                // never resurrect manually stopped, failed, or interrupted tasks.
+                if !host_sql_exists_1(db, "SELECT 1 FROM task_run WHERE task_id = ?1 LIMIT 1;", tid)? {
+                    if dt_queue_initial_run_tx(db, tid, now_ms)?.is_some() {
+                        did_change = true
+                    }
                 }
             }
             if did_change { changed.push(tid.clone()) }

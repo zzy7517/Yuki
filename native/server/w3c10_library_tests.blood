@@ -1602,10 +1602,13 @@ server.listen(0, '127.0.0.1', () => process.stdout.write(`READY ${server.address
         assert std.json.Value.parse(mkz_j)?.get("skills")?.len() == 0
 
         // Wave 2 regressions (`#154` #3, #6, #7): overflow-safe SSE chunked stream, UTF-8 prefix, YUKI_SUPERVISOR_* strip
-        let bad_sse = "ffffffffffffffff\r\ndata: hi\r\n0\r\n\r\n"
-        assert lib_mcp_sse_decode_chunked_stream(mut bad_sse) == ""
-        let ok_sse = "8\r\ndata: ok\r\n0\r\n\r\n"
-        assert lib_mcp_sse_decode_chunked_stream(mut ok_sse) == "data: ok"
+        let bad_sse = host_str_bytes("ffffffffffffffff\r\ndata: hi\r\n0\r\n\r\n")
+        let bad_out = std.bytes.Bytes.new()
+        assert lib_mcp_sse_decode_chunked_bytes(mut bad_sse, mut bad_out).is_err()
+        let ok_sse = host_str_bytes("8\r\ndata: ok\r\n0\r\n\r\n")
+        let ok_out = std.bytes.Bytes.new()
+        assert lib_mcp_sse_decode_chunked_bytes(mut ok_sse, mut ok_out).is_ok()
+        assert ok_out.into_str_lossy() == "data: ok"
         let stripped = domain_upgrade_strip_supervisor_env([
             "PATH=/usr/bin",
             "YUKI_SUPERVISOR=http://127.0.0.1:9",

@@ -1031,24 +1031,26 @@ pub struct LibSseEvent {
     pub data: str
 }
 
-/// Parses complete SSE event blocks (`event:` + `data:` terminated by blank line).
-pub fn lib_mcp_sse_take_events(buf: str) -> (Vec<LibSseEvent>, str) {
+/// Byte-level SSE event parser: frames complete `\r\n\r\n` / `\n\n` event blocks BEFORE
+/// decoding UTF-8 so multi-byte characters split across TCP/stdout reads never corrupt into U+FFFD.
+pub fn lib_mcp_sse_take_events_bytes(mut sse_buf: std.bytes.Bytes) -> Vec<LibSseEvent> {
     let events: Vec<LibSseEvent> = []
-    let n = buf.len()
+    let b = sse_buf.view_of()
+    let n = b.len
     let block_start: u64 = 0
     let i: u64 = 0
     while i < n {
-        let sep_len: u64 = if i + 3 < n && buf.byte(i) == '\r' && buf.byte(i + 1) == '\n'
-            && buf.byte(i + 2) == '\r' && buf.byte(i + 3) == '\n'
+        let sep_len: u64 = if i + 3 < n && b[i] == '\r' && b[i + 1] == '\n'
+            && b[i + 2] == '\r' && b[i + 3] == '\n'
         {
             4u64
-        } else if i + 1 < n && buf.byte(i) == '\n' && buf.byte(i + 1) == '\n' {
+        } else if i + 1 < n && b[i] == '\n' && b[i + 1] == '\n' {
             2u64
         } else {
             0u64
         }
         if sep_len > 0u64 {
-            let block = host_str_slice(buf, block_start, i)
+            let block = std.text.from_utf8_lossy(b[block_start..i])
             let lines = lib_split_lines(block)
             let ev_name = "message"
             let data_lines: Vec<str> = []
@@ -1073,8 +1075,21 @@ pub fn lib_mcp_sse_take_events(buf: str) -> (Vec<LibSseEvent>, str) {
             i += 1
         }
     }
-    let rest = if block_start < n { host_str_slice(buf, block_start, n) } else { "" }
-    (events, rest)
+    if block_start > 0u64 {
+        let rem = std.bytes.Bytes.with_capacity(n - block_start)
+        if block_start < n {
+            rem.push_bytes(b[block_start..n])
+        }
+        sse_buf = rem
+    }
+    events
+}
+
+/// Parses complete SSE event blocks (`event:` + `data:` terminated by blank line).
+pub fn lib_mcp_sse_take_events(buf: str) -> (Vec<LibSseEvent>, str) {
+    let bytes = host_str_bytes(buf)
+    let evs = lib_mcp_sse_take_events_bytes(mut bytes)
+    (evs, bytes.into_str_lossy())
 }
 
 pub fn lib_mcp_http_extract_json_rpc(resp: LibHttpResponse, expected_id: Option<u64>) -> Result<str, str> {
@@ -1345,17 +1360,22 @@ priv fn lib_mcp_sse_match_rpc_id(events: Vec<LibSseEvent>, want_id: u64) -> Opti
     .None
 }
 
-priv fn lib_mcp_sse_decode_chunked_stream(mut raw_buf: str) -> str {
-    let raw_bytes = host_str_bytes(raw_buf)
-    let out = std.bytes.Bytes.with_capacity(raw_bytes.len())
-    match host_wire_decode_chunked_stream(raw_bytes.view_of(), mut out, LIB_HTTP_MAX_BODY_BYTES) {
+priv fn lib_mcp_sse_decode_chunked_bytes(mut raw_buf: std.bytes.Bytes, mut dst: std.bytes.Bytes) -> Result<(), str> {
+    let raw_view = raw_buf.view_of()
+    match host_wire_decode_chunked_stream(raw_view, mut dst, LIB_HTTP_MAX_BODY_BYTES) {
         .Ok((consumed, _)) => {
-            raw_buf = if consumed >= raw_buf.len() { "" } else { host_str_slice(raw_buf, consumed, raw_buf.len()) }
-            out.into_str_lossy()
+            if consumed >= raw_view.len {
+                raw_buf.clear()
+            } else if consumed > 0u64 {
+                let rem = std.bytes.Bytes.with_capacity(raw_view.len - consumed)
+                rem.push_bytes(raw_view[consumed..raw_view.len])
+                raw_buf = rem
+            }
+            .Ok(())
         },
-        .Err(_) => {
-            raw_buf = ""
-            out.into_str_lossy()
+        .Err(m) => {
+            raw_buf.clear()
+            .Err(m)
         },
     }
 }
@@ -1363,8 +1383,8 @@ priv fn lib_mcp_sse_decode_chunked_stream(mut raw_buf: str) -> str {
 priv fn lib_mcp_sse_read_until(
     sse_fd: i32,
     is_chunked: bool,
-    mut raw_buf: str,
-    mut sse_buf: str,
+    mut raw_buf: std.bytes.Bytes,
+    mut sse_buf: std.bytes.Bytes,
     mut seen_events: Vec<LibSseEvent>,
     want_endpoint: bool,
     want_rpc_id: Option<u64>,
@@ -1387,20 +1407,17 @@ priv fn lib_mcp_sse_read_until(
         match host_fd_read(sse_fd, mut chunk) {
             .Done { n } => {
                 if n > 0 {
-                    let piece = chunk.into_str_lossy()
-                    let decoded = if is_chunked {
-                        raw_buf = "$raw_buf$piece"
-                        lib_mcp_sse_decode_chunked_stream(mut raw_buf)
-                    } else {
-                        piece
-                    }
-                    if !decoded.is_empty() {
-                        let appended = "$sse_buf$decoded"
-                        let (evs, rest) = lib_mcp_sse_take_events(appended)
-                        sse_buf = rest
-                        for i in 0..evs.len() {
-                            seen_events.push(LibSseEvent { event: evs[i].event.clone(), data: evs[i].data.clone() })
+                    if is_chunked {
+                        raw_buf.push_bytes(chunk.view_of())
+                        if lib_mcp_sse_decode_chunked_bytes(mut raw_buf, mut sse_buf) is .Err(m) {
+                            return .Err(("protocol", m))
                         }
+                    } else {
+                        sse_buf.push_bytes(chunk.view_of())
+                    }
+                    let evs = lib_mcp_sse_take_events_bytes(mut sse_buf)
+                    for i in 0..evs.len() {
+                        seen_events.push(LibSseEvent { event: evs[i].event.clone(), data: evs[i].data.clone() })
                     }
                 }
             },
@@ -1531,8 +1548,8 @@ pub fn lib_mcp_sse_probe_curl_stream(
         return lib_mcp_probe_fail("http", "the server answered $status", "connect", secrets, .None, .None, start_ns)
     }
 
-    let (init_evs, sse_buf) = lib_mcp_sse_take_events(rx.into_str_lossy())
-    let seen_events = init_evs
+    let sse_buf = move rx
+    let seen_events = lib_mcp_sse_take_events_bytes(mut sse_buf)
     let raw_ep = match lib_mcp_sse_curl_read_until(mut child, mut sse_buf, mut seen_events, true, .None, deadline_ns) {
         .Ok(ep) => ep,
         .Err((why, detail)) => {
@@ -1634,7 +1651,7 @@ pub fn lib_mcp_sse_probe_curl_stream(
 
 priv fn lib_mcp_sse_curl_read_until(
     mut child: std.sys.IoChild,
-    mut sse_buf: str,
+    mut sse_buf: std.bytes.Bytes,
     mut seen_events: Vec<LibSseEvent>,
     want_endpoint: bool,
     want_rpc_id: Option<u64>,
@@ -1663,16 +1680,15 @@ priv fn lib_mcp_sse_curl_read_until(
         let got: i64 = try {
             child.read_stdout_within(mut chunk, step)?.to_i64()
         } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-            err => return .Err(("unreachable", err.kind.message())),
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => -1i64,
+            err => if err.is_interrupted() { -1i64 } else { return .Err(("unreachable", err.kind.message())) },
         }
         if got == 0i64 {
             return .Err(("exited", "the server closed the SSE connection"))
         }
         if got > 0i64 {
-            let appended = "$sse_buf${chunk.into_str_lossy()}"
-            let (evs, rest) = lib_mcp_sse_take_events(appended)
-            sse_buf = rest
+            sse_buf.push_bytes(chunk.view_of())
+            let evs = lib_mcp_sse_take_events_bytes(mut sse_buf)
             for i in 0..evs.len() {
                 seen_events.push(LibSseEvent { event: evs[i].event.clone(), data: evs[i].data.clone() })
             }
@@ -1784,17 +1800,17 @@ pub fn lib_mcp_sse_probe_and_list(
         .Some(te) => lib_dom_contains_str(host_ascii_lower(te), "chunked"),
         .None => false,
     }
-    let rem_b = std.bytes.Bytes.with_capacity(rx.len() - (sep_at + sep_len))
-    rem_b.push_bytes(rx.view_range(sep_at + sep_len, rx.len()))
-    let rem_str = rem_b.into_str_lossy()
-    let raw_buf = if is_chunked { rem_str.clone() } else { "" }
-    let initial_payload = if is_chunked {
-        lib_mcp_sse_decode_chunked_stream(mut raw_buf)
+    let raw_buf = std.bytes.Bytes.with_capacity(if is_chunked { rx.len() - (sep_at + sep_len) } else { 0u64 })
+    let sse_buf = std.bytes.Bytes.with_capacity(rx.len() - (sep_at + sep_len))
+    if is_chunked {
+        raw_buf.push_bytes(rx.view_range(sep_at + sep_len, rx.len()))
+        if lib_mcp_sse_decode_chunked_bytes(mut raw_buf, mut sse_buf) is .Err(m) {
+            return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns)
+        }
     } else {
-        rem_str
+        sse_buf.push_bytes(rx.view_range(sep_at + sep_len, rx.len()))
     }
-    let (init_evs, sse_buf) = lib_mcp_sse_take_events(initial_payload)
-    let seen_events = init_evs
+    let seen_events = lib_mcp_sse_take_events_bytes(mut sse_buf)
 
     let raw_ep = match lib_mcp_sse_read_until(sse_fd, is_chunked, mut raw_buf, mut sse_buf, mut seen_events, true, .None, deadline_ns) {
         .Ok(ep) => ep,

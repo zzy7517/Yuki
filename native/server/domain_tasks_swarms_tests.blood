@@ -2071,3 +2071,66 @@ test "D16 real native PTY lifecycle: open, input, resize, sequenced attach repla
     }
 }
 
+test "regression: Commit 9 domain engines (no task resurrection, report dedup scope, login_env 100KB stderr, Telegram/Slack link escaping)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-c9-dom")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. `domain_channels_markdown`: Telegram escapes `"` in href, Slack escapes `&`/`<`/`>`/`|` in link before stashing
+        let tg = ch_render_telegram_html("[click](https://ex.com/?a=\"onmouseover=1)")
+        assert tg.contains("&quot;onmouseover=1")
+        assert !tg.contains("?a=\"onmouseover")
+        let sl = ch_render_slack_mrkdwn("[a < b | c & d](https://ex.com/?x=1&y=2)")
+        assert sl.contains("<https://ex.com/?x=1&amp;y=2|a &lt; b")
+        assert !sl.contains("| c ")
+
+        // 2. `login_env_run_probe`: >= 100 KiB stderr (past 8 KiB cap AND 64 KiB pipe buffer) must NOT deadlock/timeout
+        let probe = login_env_run_probe(
+            "/bin/sh",
+            ["-c", "head -c 102400 /dev/zero | tr '\\0' 'E' >&2; printf 'OK'"],
+            ["PATH=/usr/bin:/bin"],
+            1_500u64,
+            .None,
+        )
+        assert !probe.timed_out
+        assert probe.exit_code == .Some(0)
+        assert probe.stdout.into_str_lossy() == "OK"
+
+        // 3. `domain_tasks.blood:1016`: `domain_tasks_propagate_parents_tx` MUST NOT resurrect a stopped/failed `todo` subtask
+        let db = SqliteDb.open(std.path.join(root, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'Local', 'online', 100);")?
+        db.exec("INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'P', 'project', 100, 100), ('p-home', 'm1', 'Home', 'agent_home', 100, 100);")?
+        db.exec("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('d1', 'm1', '/tmp/r', 1, 100, 100);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);")?
+        db.exec("INSERT INTO task (id, number, title, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at) VALUES ('t-parent', 1, 'Parent', 'in_progress', 'a1', 'p1', 'm1', 'worktree', 100, 100);")?
+        db.exec("INSERT INTO task (id, number, parent_id, title, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at) VALUES ('t-sub', 2, 't-parent', 'Sub', 'todo', 'a1', 'p1', 'm1', 'worktree', 100, 100);")?
+        db.exec("INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t-sub', 'd1', 0, '/tmp/r', 'main');")?
+        db.exec("INSERT INTO task_run (id, task_id, machine_id, status, role, created_at, finished_at) VALUES ('run-old', 't-sub', 'm1', 'interrupted', 'executor', 100, 200);")?
+        let _ = domain_tasks_propagate_parents_tx(db, 300i64)?
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = 't-sub' AND status = 'queued';")? == 0i64
+
+        // 4. `dt_orch_deliver_report_tx`: `task_result` dedup MUST be scoped to `conversation_id`
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c-origin', 'p-home', 'group', 'Home', 100, 100), ('c-other', 'p-home', 'group', 'Other', 100, 100);")?
+        db.exec("UPDATE task SET origin_conversation_id = 'c-origin' WHERE id = 't-sub';")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, data, created_at, updated_at) VALUES ('m-decoy', 'c-other', 1, 'message', 'agent', 'a1', 'decoy', '', 'done', 1, '[]', 'm-decoy', '{\"kind\":\"task_result\",\"taskId\":\"t-sub\"}', 100, 100);")?
+        let _ = dt_orch_deliver_report_tx(db, DtDeliverReportInput {
+            task_id: "t-sub", executor_id: "a1", summary: "Done!", status: "done",
+        }, 400i64)?
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-origin' AND json_extract(data, '$.kind') = 'task_result';")? == 1i64
+
+        // 5. `lib_mcp_sse_take_events_bytes`: split multi-byte UTF-8 ("你好") across two chunks does NOT corrupt into U+FFFD
+        let full_sse = host_str_bytes("event: message\ndata: 你好\n\n")
+        let sse_buf = std.bytes.Bytes.new()
+        sse_buf.push_bytes(full_sse.view_range(0u64, 22u64)) // splits right inside '你' (bytes 21..24)
+        let evs1 = lib_mcp_sse_take_events_bytes(mut sse_buf)
+        assert evs1.is_empty()
+        sse_buf.push_bytes(full_sse.view_range(22u64, full_sse.len()))
+        let evs2 = lib_mcp_sse_take_events_bytes(mut sse_buf)
+        assert evs2.len() == 1u64 && evs2[0].data == "你好"
+    }
+}
+

@@ -165,6 +165,63 @@ priv fn ch_str_find_sub(haystack: str, needle: str, from: u64) -> Option<u64> {
     .None
 }
 
+priv fn ch_escape_html_attr(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_escape_slack_link_label(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '|' {
+            out.push_str("&#124;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_escape_slack_link_url(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("%3C")
+        } else if b == '>' {
+            out.push_str("%3E")
+        } else if b == '|' {
+            out.push_str("%7C")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
 priv fn ch_escape_html(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
     for i in 0..text.len() {
@@ -359,7 +416,7 @@ priv fn ch_telegram_inline(text: str) -> str {
         if text.byte(at) == '[' {
             if ch_match_md_link(text, at) is .Some((label, url, next_pos)) {
                 out.push_str("<a href=\"")
-                out.push_str(ch_escape_html(url))
+                out.push_str(ch_escape_html_attr(url))
                 out.push_str("\">")
                 out.push_str(ch_telegram_inline(label))
                 out.push_str("</a>")
@@ -630,7 +687,7 @@ pub fn ch_render_slack_mrkdwn(markdown: str) -> str {
         text = out.into_str_lossy()
     }
 
-    // 3. Stash links: [label](https?://url) -> <url|label>
+    // 3. Stash links: [label](https?://url) -> <url|label> (escape &, <, >, | before stashing!)
     {
         let out = std.bytes.Bytes.with_capacity(text.len())
         let i: u64 = 0u64
@@ -638,7 +695,9 @@ pub fn ch_render_slack_mrkdwn(markdown: str) -> str {
         while i < n {
             if text.byte(i) == '[' {
                 if ch_match_md_link(text, i) is .Some((label, url, next_pos)) {
-                    out.push_str(ch_slack_stash(mut saved, "<$url|$label>"))
+                    let esc_url = ch_escape_slack_link_url(url)
+                    let esc_lbl = ch_escape_slack_link_label(label)
+                    out.push_str(ch_slack_stash(mut saved, "<$esc_url|$esc_lbl>"))
                     i = next_pos
                     continue
                 }
@@ -676,15 +735,39 @@ pub fn ch_render_slack_mrkdwn(markdown: str) -> str {
     text = ch_slack_replace_pair(text, "*", "*", '*', "_", "_", mut saved)
     text = ch_slack_replace_pair(text, "~~", "~~", '~', "~", "~", mut saved)
 
-    // 7. Restore stashed tokens in reverse order.
-    let idx = saved.len()
-    while idx > 0u64 {
-        idx -= 1u64
-        let tok_b = std.bytes.Bytes.with_capacity(16u64)
-        tok_b.push_byte(0u8)
-        tok_b.push_str("$idx")
-        tok_b.push_byte(0u8)
-        text = ch_replace_all(text, tok_b.into_str_lossy(), saved[idx])
+    // 7. Restore stashed tokens in O(N) via iterative expansion of `\0<idx>\0` placeholders
+    //    (at most 2 passes when nested stashes exist, replacing O(K*N) per-token scans).
+    for _ in 0..4 {
+        let tb: [u8] = text
+        let first_nul = std.bytes.find_byte(tb, 0u64, tb.len, 0u8)
+        if first_nul >= tb.len { break }
+        let out = std.bytes.Bytes.with_capacity(tb.len + 64u64)
+        let pos: u64 = 0u64
+        let expanded_any = false
+        while pos < tb.len {
+            let z = std.bytes.find_byte(tb, pos, tb.len, 0u8)
+            if z > pos { out.push_bytes(tb[pos..z]) }
+            if z >= tb.len { break }
+            let end_z = std.bytes.find_byte(tb, z + 1u64, tb.len, 0u8)
+            if end_z < tb.len && end_z > z + 1u64 {
+                let idx_s = std.text.from_utf8_lossy(tb[(z + 1u64)..end_z])
+                let si_opt: Option<u64> = try {
+                    .Some(std.num.parse_u64(idx_s)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None,
+                }
+                if si_opt is .Some(si) && si < saved.len() {
+                    out.push_str(saved[si])
+                    expanded_any = true
+                    pos = end_z + 1u64
+                    continue
+                }
+            }
+            out.push_byte(0u8)
+            pos = z + 1u64
+        }
+        text = out.into_str_lossy()
+        if !expanded_any { break }
     }
     text
 }

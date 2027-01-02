@@ -706,8 +706,10 @@ priv fn ext_serve_find_spec(host: ExtServeHost, plugin_id: str) -> Option<ExtSer
 
 priv enum ExtEnsureOutcome {
     AlreadyRunning
-    Started { metas: Vec<ExtServeActivationMeta> }
-    RpcError { detail: str }
+    Started {
+        metas: Vec<ExtServeActivationMeta>
+        failed: Vec<(str, i64, str)>
+    }
 }
 
 priv fn ext_serve_ensure_started_inner(
@@ -751,6 +753,7 @@ priv fn ext_serve_ensure_started_inner(
         active_gens.push(stmt.column_i64(1))
     }
     let metas: Vec<ExtServeActivationMeta> = []
+    let failed: Vec<(str, i64, str)> = []
     for i in 0..active_ids.len() {
         let pid = active_ids[i]
         let gen = active_gens[i]
@@ -761,7 +764,10 @@ priv fn ext_serve_ensure_started_inner(
                         metas.push(move m)
                     }
                 },
-                .RpcError { detail } => return .RpcError { detail },
+                .RpcError { detail } => {
+                    failed.push((pid.clone(), gen, detail))
+                    continue
+                },
             }
             let token = ExtActivationToken { plugin_id: pid.clone(), generation: gen }
             let subs = db.prepare(
@@ -779,7 +785,7 @@ priv fn ext_serve_ensure_started_inner(
             }
         }
     }
-    .Started { metas }
+    .Started { metas, failed }
 }
 
 /// Lazily spawns the isolated JS plugin host process if not running, and resyncs active plugins.
@@ -790,10 +796,17 @@ pub fn ext_serve_ensure_started(
 ) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     match ext_serve_ensure_started_inner(db, mut host)? {
         .AlreadyRunning => false,
-        .Started { .. } => true,
-        .RpcError { detail } => {
-            ext_serve_teardown_dead_child(mut host, detail)
-            fail ServerError.Process { detail }
+        .Started { failed, .. } => {
+            if !failed.is_empty() {
+                for fi in 0..failed.len() {
+                    let (fpid, fgen, _) = failed[fi]
+                    ext_serve_rollback_activation(db, fpid, fgen)?
+                }
+                match try ext_serve_stop_if_idle(db, mut host) {
+                    .Ok(_) | .Err(_) => (),
+                }
+            }
+            true
         },
     }
 }
@@ -861,8 +874,17 @@ pub fn ext_serve_activate_with_meta(
     let logical_err: Option<str> = .None
     try {
         match ext_serve_ensure_started_inner(db, mut host)? {
-            .Started { metas } => {
-                // Cold-start already activated every enabled plugin ONCE; extract this plugin's meta.
+            .Started { metas, failed } => {
+                // Roll back ONLY sibling plugins that failed cold-start; isolate errors from this plugin.
+                for fi in 0..failed.len() {
+                    let (fpid, fgen, fdetail) = failed[fi]
+                    if fpid == plugin_id && fgen == token.generation {
+                        logical_err = .Some(fdetail.clone())
+                    } else {
+                        ext_serve_rollback_activation(db, fpid, fgen)?
+                    }
+                }
+                // Cold-start already activated every healthy enabled plugin ONCE; extract this plugin's meta.
                 for m in move metas {
                     if m.token.plugin_id == plugin_id && m.token.generation == token.generation {
                         meta_opt = .Some(move m)
@@ -876,7 +898,6 @@ pub fn ext_serve_activate_with_meta(
                     .RpcError { detail } => logical_err = .Some(detail),
                 }
             },
-            .RpcError { detail } => logical_err = .Some(detail),
         }
         if logical_err.is_none() && !ext_verify_token(db, token)? {
             logical_err = .Some("plugin_disabled: activation revoked")
