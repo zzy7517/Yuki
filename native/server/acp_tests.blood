@@ -1344,3 +1344,34 @@ test "Wave 2 perf: acp_decode_line_from cursor drains burst + partial tail + fra
     assert l0 == "ok"
     assert (try acp_decode_line_from(cap_buf, c0, 5u64)).is_err()
 }
+
+pub fn bench_acp_redact_64k_clean(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.bytes.Bytes.with_capacity(65_536u64)
+    for _ in 0..1024 {
+        raw.push_str("INFO 2027-01-02T12:00:00Z worker=42 processed request in 1.23ms\n")
+    }
+    let s = raw.into_str_lossy()
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = acp_redact_text(s)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_acp_redact_64k_mixed(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.bytes.Bytes.with_capacity(65_536u64)
+    for i in 0..512 {
+        raw.push_str("INFO step=$i compiling module src/server/handler.blood ok (12ms)\n")
+        if i % 64 == 0 {
+            raw.push_str("Authorization: Bearer sk-ant-api03-secretvalue1234567890 token=abc123456 https://u:pass@host/x\n")
+        }
+    }
+    let s = raw.into_str_lossy()
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = acp_redact_text(s)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
