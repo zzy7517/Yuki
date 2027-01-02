@@ -861,7 +861,7 @@ function InsertBody(props: {
       out.state().blank ||
       limits.tooLong() ||
       sending() ||
-      host.state().status !== "open"
+      host.status() !== "open"
     ) {
       return;
     }
@@ -902,7 +902,7 @@ function InsertBody(props: {
       .map((id) => host.agent(id)?.name ?? id)
       .join(", ");
   const canSend = (): boolean =>
-    !out.state().blank && !limits.tooLong() && host.state().status === "open";
+    !out.state().blank && !limits.tooLong() && host.status() === "open";
   return (
     <View testID="insert-popover" style={{ width: popoverWidth }}>
       <View style={{ padding: space[8], gap: space[4] }}>

@@ -594,14 +594,14 @@ export function watchWorkspaceChanges(
   };
   cleanup(cancelAuto);
   const scheduleReload = (immediate = false): void => {
-    if (!alive || host.state().status !== "open") {
+    if (!alive || host.status() !== "open") {
       return;
     }
     staleWhileInactive = false;
     cancelAuto();
     const run = (): void => {
       autoTimer = undefined;
-      if (!alive || host.state().status !== "open") {
+      if (!alive || host.status() !== "open") {
         return;
       }
       void loadAll(true);
@@ -639,9 +639,9 @@ export function watchWorkspaceChanges(
     wasActive = now;
   });
 
-  let wasOpen = untracked(() => host.state().status === "open");
+  let wasOpen = untracked(() => host.status() === "open");
   effect(() => {
-    const nowOpen = host.state().status === "open";
+    const nowOpen = host.status() === "open";
     if (nowOpen && !wasOpen) {
       untracked(() => {
         markOrReload();

@@ -54,8 +54,7 @@ export function createWorkspaceChecks(
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined = undefined;
   const ready = computed(
-    () =>
-      visible() && lifecycle() === "active" && host.state().status === "open",
+    () => visible() && lifecycle() === "active" && host.status() === "open",
   );
   function stop(): void {
     ++generation;
@@ -128,7 +127,7 @@ export function createWorkspaceChecks(
     unavailable,
     blocked,
     failed,
-    offline: (): boolean => host.state().status !== "open",
+    offline: (): boolean => host.status() !== "open",
     refresh,
   };
 }

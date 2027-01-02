@@ -194,9 +194,7 @@ export function TaskDraftDetail(props: {
     if (id === "") {
       return uiText("unassigned");
     }
-    return host.state().missing.agents
-      ? id
-      : (host.agentDisplay(id)?.name ?? id);
+    return host.missing("agents") ? id : (host.agentDisplay(id)?.name ?? id);
   };
   const busy = signal(false);
   /** Why the last confirmation failed, in the host's words. */
@@ -225,7 +223,7 @@ export function TaskDraftDetail(props: {
     !busy() &&
     // A host that cannot decide a draft has nothing to confirm it with.
     host.can("tasks.confirmDraft") &&
-    host.state().status === "open";
+    host.status() === "open";
   async function confirm(): Promise<void> {
     branch.reveal();
     if (!canConfirm()) {
@@ -361,7 +359,7 @@ export function TaskDraftDetail(props: {
       modalFocus
       onClose={props.onClose}
     >
-      <If when={host.state().status !== "open"}>
+      <If when={host.status() !== "open"}>
         <Banner tone="warning" text={uiText("connectionLostReconnecting")} />
       </If>
       <SmoothScroll

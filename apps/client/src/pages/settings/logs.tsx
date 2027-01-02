@@ -251,7 +251,7 @@ export function LogsSettings(props: {
                 width="narrow"
                 style={emptyStyle}
                 status={
-                  host.state().status === "open" || host.state().ops.length > 0
+                  host.status() === "open" || host.ops().length > 0
                     ? "error"
                     : "loading"
                 }

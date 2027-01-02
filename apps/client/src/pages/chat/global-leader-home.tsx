@@ -47,7 +47,7 @@ export function GlobalLeaderHome(props: {
   const runtime = (): boolean => host.can("agents.resolveRuntime");
   const choose = signal(false);
   const ready = (): boolean =>
-    host.state().status === "open" && !!host.state().targets.agents;
+    host.status() === "open" && host.hasTarget("agents");
   async function ensure(agentId?: string): Promise<void> {
     if (busy()) {
       return;

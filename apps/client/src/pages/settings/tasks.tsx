@@ -228,7 +228,7 @@ export function TaskSettings(
             size="page"
             width="narrow"
             style={emptyStyle}
-            status={host.state().ops.length ? "error" : "loading"}
+            status={host.ops().length > 0 ? "error" : "loading"}
             loading={uiText("loadingEllipsis")}
             error={{
               title: uiText("taskSettingsUnsupported"),

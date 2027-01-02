@@ -103,7 +103,7 @@ export function SubscriptionBar(props: {
   const leavingMotion = passing();
   const leaving = signal<SubscriptionSummary[] | null>(null);
 
-  const hostOpen = (): boolean => host.state().status === "open";
+  const hostOpen = (): boolean => host.status() === "open";
   const allHosts = computed(() =>
     subscriptionEnabled()
       ? orderSubscriptionHosts(
@@ -852,7 +852,7 @@ export function MagpieSetting(props: { machineId?: string } = {}): JSX.Element {
                 disabled={
                   pending() ||
                   machine()?.status !== "online" ||
-                  host.state().status !== "open" ||
+                  host.status() !== "open" ||
                   // Never found to be there: nothing to turn on until it can be read.
                   (unread() &&
                     m().magpieDetected !== true &&

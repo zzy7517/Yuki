@@ -63,7 +63,7 @@ export function CenterTerminalTabView(props: {
   let replayedAt = Number.NEGATIVE_INFINITY;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const online = (): boolean => host.state().status === "open";
+  const online = (): boolean => host.status() === "open";
   const supported = (): boolean => host.can("taskWorkspace.terminalAttach");
 
   const draw = (data: WorkspaceTerminalData): void => {

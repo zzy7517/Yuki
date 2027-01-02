@@ -147,7 +147,7 @@ export function resolveReviewTaskAccess(
         : undefined,
     conversationArchived: chatInfo?.archived === true,
     members,
-    connected: host.state().status === "open",
+    connected: host.status() === "open",
   });
 }
 

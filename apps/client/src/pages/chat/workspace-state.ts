@@ -2016,10 +2016,10 @@ export function createWorkspaceState(
       return { writable: false, reason: "no_worker" };
     }
     const detail = host.section<BoardTaskDetail>(`tasks.${taskId}`, "task");
-    const fallback = host.tasks().find((one) => one.id === taskId);
+    const fallback = host.task(taskId);
     const currentTask = detail ?? fallback;
     if (!currentTask) {
-      return host.state().missing[`tasks.${taskId}`]
+      return host.missing(`tasks.${taskId}`)
         ? { writable: false, reason: "no_worker" }
         : { writable: false, reason: "loading" };
     }
@@ -2062,7 +2062,7 @@ export function createWorkspaceState(
         convInfo?.archived ?? convSummary?.archived,
       ),
       members: convMembers,
-      connected: host.state().status === "open",
+      connected: host.status() === "open",
     });
   });
 
@@ -2488,7 +2488,7 @@ export function createWorkspaceState(
   cleanup(cancelAutoRefresh);
 
   function scheduleAutoRefresh(autoOptions?: { immediate?: boolean }): void {
-    if (!alive || host.state().status !== "open") {
+    if (!alive || host.status() !== "open") {
       return;
     }
     if (fetchingTarget() !== undefined || committing() || saving()) {
@@ -2497,7 +2497,7 @@ export function createWorkspaceState(
     cancelAutoRefresh();
     const run = (): void => {
       autoTimer = undefined;
-      if (!alive || host.state().status !== "open") {
+      if (!alive || host.status() !== "open") {
         return;
       }
       if (fetchingTarget() !== undefined || committing() || saving()) {
@@ -2561,9 +2561,9 @@ export function createWorkspaceState(
       wasActive = now;
     });
     // Auto-refresh when reconnecting to the host.
-    let wasOpen = untracked(() => host.state().status === "open");
+    let wasOpen = untracked(() => host.status() === "open");
     effect(() => {
-      const nowOpen = host.state().status === "open";
+      const nowOpen = host.status() === "open";
       if (nowOpen && !wasOpen) {
         untracked(() => {
           scheduleAutoRefresh();

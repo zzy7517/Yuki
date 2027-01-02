@@ -104,7 +104,7 @@ export function projectHistory(
     chat?.type === "project" &&
     (chat.directAgentId === undefined ||
       chat.directAgentId === "" ||
-      (!!host.state().targets.agents && !host.agent(chat.directAgentId)))
+      (host.hasTarget("agents") && !host.agent(chat.directAgentId)))
   );
 }
 

@@ -165,14 +165,13 @@ export function UsageSettings(
   });
 
   const emptyMessage = (): string => {
-    const state = host.state();
-    if (state.status !== "open") {
+    if (host.status() !== "open") {
       return uiText("problemOffline");
     }
-    if (Object.hasOwn(state.missing, "usage")) {
+    if (host.missing("usage")) {
       return uiText("usageUnavailable");
     }
-    if (!Object.hasOwn(state.targets, "usage")) {
+    if (!host.hasTarget("usage")) {
       return uiText("usageLoading");
     }
     if (props.machineId !== undefined && props.machineId !== "" && !hourly()) {

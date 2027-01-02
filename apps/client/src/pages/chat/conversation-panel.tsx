@@ -184,7 +184,7 @@ export function ConversationPanel(props: {
     if (
       props.global === true &&
       props.tab() === "NeedsYou" &&
-      host.state().status === "open" &&
+      host.status() === "open" &&
       !hasNeeds()
     ) {
       props.tab.set("Tasks");

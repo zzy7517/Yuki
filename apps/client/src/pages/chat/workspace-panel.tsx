@@ -290,7 +290,7 @@ export function WorkspacePanel(props: {
    * Offered where the workspace is a repository with something in it to commit.
    */
   function CommitLine(): JSX.Element {
-    const offline = (): boolean => host.state().status !== "open";
+    const offline = (): boolean => host.status() !== "open";
     const commitRepo = (): string | undefined => {
       if (!state.many()) {
         return undefined;

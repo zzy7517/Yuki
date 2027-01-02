@@ -66,10 +66,8 @@ export function ProjectSkills(props: {
     return machine !== undefined && project().machineId !== machine;
   };
   /** The library's state has arrived, or the host said it has none to send. */
-  const loaded = (): boolean => {
-    const state = host.state();
-    return state.targets.skills !== undefined || state.missing.skills === true;
-  };
+  const loaded = (): boolean =>
+    host.hasTarget("skills") || host.missing("skills");
   const given = (): ProjectSkillView[] =>
     host.section<Record<string, ProjectSkillView[]>>("skills", "projects")?.[
       project().id

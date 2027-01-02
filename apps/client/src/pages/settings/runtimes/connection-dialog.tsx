@@ -587,8 +587,7 @@ export function BuiltinDialogBody(props: {
 
   const canConfigure = (): boolean => host.can("agents.configureRuntime");
   const showProfiles = (): boolean =>
-    (Object.hasOwn(host.state().targets, "runtimeProfiles") ||
-      host.can("runtimeProfiles.create")) &&
+    (host.hasTarget("runtimeProfiles") || host.can("runtimeProfiles.create")) &&
     (isIsolatedProfileRuntime(runtime().id) ||
       isMultiAccountRestrictedRuntime(runtime().id));
 

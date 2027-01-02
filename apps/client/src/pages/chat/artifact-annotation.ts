@@ -235,7 +235,7 @@ export function resolveArtifactAnnotationAccess(
     conversationId?: string | null | undefined;
   },
 ): AnnotationTargetAccess {
-  const online = host.state().status === "open";
+  const online = host.status() === "open";
   const taskId = context.taskId ?? undefined;
   if (taskId !== undefined && taskId !== "") {
     const task = host.section<BoardTaskDetail>(`tasks.${taskId}`, "task");

@@ -105,7 +105,7 @@ export function Onboard(props: {
     return formatRemaining((elapsed * (target - completed)) / completed);
   };
   const cardsMissing = (): boolean =>
-    host.missing("personas") || host.state().status === "reconnecting";
+    host.missing("personas") || host.status() === "reconnecting";
   const loadingCards = (): boolean =>
     !host.hasTarget("personas") && !cardsMissing();
   follow(() => {
@@ -260,7 +260,7 @@ export function Onboard(props: {
               cards={cards()}
               loading={loadingCards()}
               missing={cardsMissing()}
-              missingReason={host.state().error ?? ""}
+              missingReason={host.stateError() ?? ""}
               working={working()}
               activeCard={activeCard()}
               installedCount={installedHere().length}

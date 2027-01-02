@@ -50,7 +50,7 @@ export function useNeedRunner(
 ) {
   const host = useHost();
   const { submit, busy, key } = questionSubmission(() => item().id);
-  const disabled = (): boolean => busy() || host.state().status !== "open";
+  const disabled = (): boolean => busy() || host.status() !== "open";
 
   async function run(
     actionKey: NeedMessageKey,

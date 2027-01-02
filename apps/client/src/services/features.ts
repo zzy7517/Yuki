@@ -58,14 +58,10 @@ export interface Features {
 
 export function useFeatures(): Features {
   const host = useHost();
-  const has = (...targets: string[]): boolean => {
-    const state = host.state();
-    return targets.some(
-      (target) =>
-        state.targets[target] !== undefined ||
-        state.ops.some((op) => op.startsWith(`${target}.`)),
+  const has = (...targets: string[]): boolean =>
+    targets.some(
+      (target) => host.hasTarget(target) || host.hasTargetOp(target),
     );
-  };
   const served =
     (...targets: string[]) =>
     (): boolean =>

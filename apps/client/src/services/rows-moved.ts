@@ -2,12 +2,6 @@ import { isList, isRecord } from "@yuki/json";
 import type { WireState } from "@yuki/client-transport";
 
 /**
- * A target that is a collection of its own (`tasks`, `inbox`, `conversations`): what a screen
- * lists as rows. A name with a dot in it is one thing's own detail instead.
- */
-const collectionTarget = /^[^.]+$/u;
-
-/**
  * Whether the rows a screen lists changed between two states of the host: a list gained or lost
  * a row, or the same rows are in another order.
  *
@@ -20,12 +14,25 @@ const collectionTarget = /^[^.]+$/u;
 export function rowsMoved(previous: WireState, next: WireState): boolean {
   const before = previous.targets ?? {};
   const after = next.targets ?? {};
+  if (before === after) {
+    return false;
+  }
   for (const name of Object.keys(after)) {
-    if (!collectionTarget.test(name)) {
+    if (name === "" || name.includes(".")) {
       continue;
     }
-    const was = before[name]?.sections ?? {};
-    const now = after[name]?.sections ?? {};
+    const prevTarget: WireState["targets"][string] | undefined = Object.hasOwn(
+      before,
+      name,
+    )
+      ? before[name]
+      : undefined;
+    const nextTarget = after[name];
+    if (prevTarget === nextTarget) {
+      continue;
+    }
+    const was = prevTarget?.sections ?? {};
+    const now = nextTarget.sections;
     for (const key of Object.keys(now)) {
       const rows = now[key];
       if (!isList(rows)) {

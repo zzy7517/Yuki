@@ -377,7 +377,7 @@ export function CenterSubagentTabView(props: {
   const streamTarget = signal<string | undefined>();
   let requests = 0;
 
-  const online = (): boolean => host.state().status === "open";
+  const online = (): boolean => host.status() === "open";
   const supported = (): boolean => host.can("sessions.nativeChildDetail");
 
   function load(): void {

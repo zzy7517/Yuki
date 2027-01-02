@@ -34,7 +34,7 @@ export function AgentPlan(props: {
   archived: boolean;
 }): JSX.Element {
   const host = useHost();
-  const online = (): boolean => host.state().status === "open";
+  const online = (): boolean => host.status() === "open";
   return (
     <View style={{ gap: space[4] }}>
       <Meter

@@ -124,7 +124,7 @@ function SettingsSession(props: SettingsProps): JSX.Element {
     if (!current) {
       return;
     }
-    if (host.state().status !== "open" && host.state().ops.length === 0) {
+    if (host.status() !== "open" && host.ops().length === 0) {
       return;
     }
     const allowed = available();

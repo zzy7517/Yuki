@@ -193,7 +193,7 @@ function TranscriptImages(props: {
           if (
             (state().src ?? "") !== "" ||
             asked.has(key) ||
-            host.state().status !== "open"
+            host.status() !== "open"
           ) {
             return;
           }

@@ -165,7 +165,7 @@ export function MemberRun(props: {
       ? uiText("runThinkingLevel", { level: asked })
       : uiText("runThinkingFellBack", { level: asked });
   };
-  const online = (): boolean => host.state().status === "open";
+  const online = (): boolean => host.status() === "open";
   /** The reply is still being written. */
   const replyLive = (): boolean =>
     props.reply !== undefined && activeReply(props.reply.status);
@@ -567,8 +567,8 @@ export function MemberRun(props: {
           <If when={visible().length === 0 && (failure() ?? "") === ""}>
             <If
               when={
-                !!target &&
-                !host.state().missing[target] &&
+                Boolean(target) &&
+                !host.missing(target) &&
                 !transcript() &&
                 online()
               }
@@ -578,7 +578,7 @@ export function MemberRun(props: {
                 <Label tone="muted" variant="small">
                   {!target
                     ? uiText("noRunTranscript")
-                    : host.state().missing[target]
+                    : host.missing(target)
                       ? uiText("sessionUnavailable")
                       : !transcript() && !online()
                         ? uiText("offlineRunTranscript")

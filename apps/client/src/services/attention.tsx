@@ -337,13 +337,15 @@ export function Attention(props: {
   const seenSwarmStalls = new Map<string, number>();
   let baselined = false;
   let swarmsBaselined = false;
+  let lastTitle: string | undefined = undefined;
+  let lastBadge: number | undefined = undefined;
   effect(() => {
     const active = lifecycle() === "active";
     const now = Date.now();
     const rows = host.conversations();
     const items = host.list<InboxItemView>("inbox", "items");
     const tasks = host.tasks();
-    const tasksLoaded = Boolean(host.state().targets.tasks);
+    const tasksLoaded = host.hasTarget("tasks");
     const projects = host.hasTarget("projects") ? host.projects() : undefined;
     const swarmsEnabled = features.swarms();
     const swarms = swarmsEnabled ? host.list("swarms") : [];
@@ -374,21 +376,29 @@ export function Attention(props: {
     const total =
       chatUnreadTotal(rows) + inboxOpenUnread(items, now) + extraSwarmAlerts;
     const title = attentionTitle(active, total);
-    props.onTitle?.(title);
-    if (platform.os === "web") {
-      // DOM typings are not available to the shared native entry point.
-      const { document } = globalThis as { document?: { title: string } };
-      if (document) {
-        document.title = title;
+    if (title !== lastTitle) {
+      lastTitle = title;
+      props.onTitle?.(title);
+      if (platform.os === "web") {
+        // DOM typings are not available to the shared native entry point.
+        const doc: unknown = Reflect.get(globalThis, "document");
+        if (typeof doc === "object" && doc !== null && "title" in doc) {
+          Reflect.set(doc, "title", title);
+        }
+      } else if (desktop) {
+        quietly(() => {
+          currentWindow().set({ title });
+        });
       }
-    } else if (desktop) {
-      quietly(() => {
-        currentWindow().set({ title });
+    }
+    const badgeCount = notes.badge() ? total : 0;
+    if (badgeCount !== lastBadge) {
+      lastBadge = badgeCount;
+      quietly(async () => {
+        await Notifications.setBadge(badgeCount);
       });
     }
-    const badgeOn = notes.badge();
-    quietly(() => Notifications.setBadge(badgeOn ? total : 0));
-    if (host.state().status !== "open" || !host.hasTarget("conversations")) {
+    if (host.status() !== "open" || !host.hasTarget("conversations")) {
       return;
     }
     const nextOrigin = hostIdentity(host.address()) ?? "";

@@ -350,7 +350,7 @@ function ChannelRow(props: {
       !pair ||
       senderId === undefined ||
       deciding() ||
-      host.state().status !== "open"
+      host.status() !== "open"
     ) {
       return;
     }
@@ -587,7 +587,7 @@ function ChannelRow(props: {
                       tone="primary"
                       size={control.sm}
                       label={uiText("channelsApprove", { id: senderId() })}
-                      disabled={deciding() || host.state().status !== "open"}
+                      disabled={deciding() || host.status() !== "open"}
                       onPress={() => void decide(true)}
                     />
                   </If>
@@ -596,7 +596,7 @@ function ChannelRow(props: {
                       tone="plain"
                       size={control.sm}
                       label={uiText("needsDeny")}
-                      disabled={deciding() || host.state().status !== "open"}
+                      disabled={deciding() || host.status() !== "open"}
                       onPress={() => void decide(false)}
                     />
                   </If>

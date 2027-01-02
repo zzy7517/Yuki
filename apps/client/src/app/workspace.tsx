@@ -348,7 +348,7 @@ export function Workspace(props: {
     const next = task();
     if (
       next &&
-      !(`tasks.${next}` in host.state().missing) &&
+      !host.missing(`tasks.${next}`) &&
       taskTabs(host, next).activeId() === MAIN_TAB_ID
     ) {
       markTaskRead(host, next);
@@ -387,7 +387,7 @@ export function Workspace(props: {
     }
   }
   function openChatTask(id: string, focusMain = false): void {
-    if (!features.tasks() || host.state().missing[`tasks.${id}`]) {
+    if (!features.tasks() || host.missing(`tasks.${id}`)) {
       showToast({ title: uiText("taskUnavailable"), tone: "red" });
       return;
     }
@@ -410,7 +410,7 @@ export function Workspace(props: {
     const target = host.conversation(id);
     if (target?.workspaceTask) {
       const wt = target.workspaceTask;
-      if (features.tasks() && !host.state().missing[`tasks.${wt.taskId}`]) {
+      if (features.tasks() && !host.missing(`tasks.${wt.taskId}`)) {
         taskLinks.open(wt.taskId, { kind: "session", chat: target });
       } else {
         openChatTask(wt.taskId);
@@ -423,10 +423,7 @@ export function Workspace(props: {
         id,
       );
       if (swarmMatch !== undefined) {
-        if (
-          features.tasks() &&
-          !(`tasks.${swarmMatch.taskId}` in host.state().missing)
-        ) {
+        if (features.tasks() && !host.missing(`tasks.${swarmMatch.taskId}`)) {
           if (swarmMatch.member.role === "coordinator") {
             taskLinks.open(swarmMatch.taskId, "main");
           } else {
@@ -510,7 +507,7 @@ export function Workspace(props: {
     const known = (name: string): boolean =>
       host.hasTarget(name) || host.missing(name);
     const machinesKnown =
-      host.state().ops.length > 0 && !host.can("machines.rename")
+      host.ops().length > 0 && !host.can("machines.rename")
         ? true
         : known("machines");
     const inherited = globalLeader()?.agentId;
@@ -533,7 +530,7 @@ export function Workspace(props: {
     if (startingChat()) {
       return;
     }
-    if (host.state().ops.length > 0 && !host.can("conversations.create")) {
+    if (host.ops().length > 0 && !host.can("conversations.create")) {
       showToast({ title: uiText("groupsReadOnly"), tone: "red" });
       return;
     }
@@ -609,7 +606,11 @@ export function Workspace(props: {
     if (!pendingDirect()) {
       return;
     }
-    host.state();
+    host.hasTarget("agents");
+    host.missing("agents");
+    host.hasTarget("machines");
+    host.missing("machines");
+    host.ops();
     host.people();
     const projectId = pendingProject();
     const plan = directInput(projectId);
@@ -699,7 +700,7 @@ export function Workspace(props: {
     if (!project || startingTopic()) {
       return;
     }
-    if (host.state().ops.length > 0 && !host.can("conversations.create")) {
+    if (host.ops().length > 0 && !host.can("conversations.create")) {
       showToast({ title: uiText("groupsReadOnly"), tone: "red" });
       return;
     }
@@ -945,9 +946,9 @@ export function Workspace(props: {
   const waitingForHost = (): boolean =>
     phone() &&
     start.page === "chat" &&
-    host.state().status === "open" &&
-    Boolean(host.state().targets.agents) &&
-    Boolean(host.state().targets.conversations) &&
+    host.status() === "open" &&
+    host.hasTarget("agents") &&
+    host.hasTarget("conversations") &&
     !host.can("agents.resolveRuntime") &&
     !host.people().length &&
     !host.conversations().some((item) => item.kind === "group");

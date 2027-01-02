@@ -379,7 +379,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
   async function markAllResultsRead(): Promise<void> {
     if (
       markingAllRead() ||
-      host.state().status !== "open" ||
+      host.status() !== "open" ||
       !host.can("inbox.markRead")
     ) {
       return;
@@ -646,7 +646,7 @@ export function NeedsYou(props: Navigation): JSX.Element {
                   labelVariant="caption"
                   label={uiText("needsMarkAllReadShort")}
                   accessibilityLabel={uiText("inboxMarkAllRead")}
-                  disabled={markingAllRead() || host.state().status !== "open"}
+                  disabled={markingAllRead() || host.status() !== "open"}
                   busy={markingAllRead()}
                   onPress={() => void markAllResultsRead()}
                 />

@@ -216,9 +216,8 @@ export function createBrowserHostBridge(
   host: Pick<
     ReturnType<typeof useHost>,
     "state" | "can" | "call" | "onEvent" | "subscriptionWire"
-  > & {
-    address?: ReturnType<typeof useHost>["address"];
-  },
+  > &
+    Partial<Pick<ReturnType<typeof useHost>, "address" | "status">>,
   options: BrowserHostBridgeOptions = {},
 ) {
   const isDesktop = ["macos", "linux", "windows"].includes(platform.os);
@@ -270,6 +269,10 @@ export function createBrowserHostBridge(
   let lastSessionKey: string | null = null;
   let lastWire: ReturnType<typeof host.subscriptionWire> = undefined;
 
+  const isHostOpen = (): boolean =>
+    typeof host.status === "function"
+      ? host.status() === "open"
+      : host.state().status === "open";
   const canEnable = (): boolean => canRun && host.can("browserHost.register");
 
   function saveState(next: PersistedDesktopBrowserNodeState): void {
@@ -301,7 +304,7 @@ export function createBrowserHostBridge(
       notifyUnregister &&
       unregId !== undefined &&
       unregId !== "" &&
-      untracked(() => host.state().status === "open") &&
+      untracked(isHostOpen) &&
       untracked(() => host.can("browserHost.unregister"))
     ) {
       void host
@@ -447,7 +450,7 @@ export function createBrowserHostBridge(
           .then((registered) => {
             if (disposed || mine !== sessionSeq) {
               if (
-                untracked(() => host.state().status === "open") &&
+                untracked(isHostOpen) &&
                 untracked(() => host.can("browserHost.unregister"))
               ) {
                 void host
@@ -592,11 +595,10 @@ export function createBrowserHostBridge(
   }
 
   // Synchronize companion & host registration with explicit toggle, host status, wire epoch, and config.
-  // Deduplicates on the effective session key so unrelated `host.state()` updates never restart the companion.
   effect(() => {
     const hostKey = currentHostKey();
     const cfg = config();
-    const online = host.state().status === "open";
+    const online = isHostOpen();
     const supported = canEnable();
     // Subscribe to wire instance changes so reconnects re-register cleanly.
     const wire = host.subscriptionWire();

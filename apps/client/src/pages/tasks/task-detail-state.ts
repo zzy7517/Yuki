@@ -142,7 +142,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   });
   /** Deleted, here or elsewhere (the board had it and has it no more), or not on this host. */
   const gone = (): boolean =>
-    (seen() && !!host.state().targets.tasks && !listed()) ||
+    (seen() && host.hasTarget("tasks") && !listed()) ||
     load.failure() === "missing";
 
   const archive = signal(false);

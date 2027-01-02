@@ -7,10 +7,14 @@ import type {
   CaptainIdentitySection,
   ConversationSummary,
   DefaultListStateTarget,
+  DeletedAgentView,
+  DeletedProjectView,
+  InteractionView,
   KnownStateTarget,
   MachineView,
   OperationArgsOf,
   OperationResultOf,
+  ProjectView,
   StateListItemOf,
   StateSectionNameOf,
   StateSectionPayloadOf,
@@ -290,6 +294,13 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+function targetEntry(
+  targets: WireState["targets"],
+  name: string,
+): WireState["targets"][string] | undefined {
+  return Object.hasOwn(targets, name) ? targets[name] : undefined;
+}
+
 export function createHost(options: HostOptions = {}) {
   const open = options.openSocket;
   let cache: ReturnType<typeof createChatCache> | undefined;
@@ -299,11 +310,24 @@ export function createHost(options: HostOptions = {}) {
   const initial = initialWireState();
   const rawState = signal<WireState>(initial);
   const statusSignal = signal<WireState["status"]>(initial.status);
+  const stateErrorSignal = signal<string | undefined>(initial.error);
   const opsSignal = signal<string[]>(initial.ops);
   const opsSet = computed(() => new Set(opsSignal()));
+  const opTargets = computed(() => {
+    const targets = new Set<string>();
+    for (const op of opsSignal()) {
+      const dot = op.indexOf(".");
+      if (dot > 0) {
+        targets.add(op.slice(0, dot));
+      }
+    }
+    return targets;
+  });
   const sectionSignals = new Map<string, Map<string, Signal<unknown>>>();
   const missingSignals = new Map<string, Signal<boolean>>();
   const presenceSignals = new Map<string, Signal<boolean>>();
+  const liveTargetSignals = new Map<string, Signal<boolean>>();
+  const cachePreviewList = signal<ConversationSummary[] | undefined>();
 
   function sectionSignal(target: string, key: string): Signal<unknown> {
     let sections = sectionSignals.get(target);
@@ -337,6 +361,17 @@ export function createHost(options: HostOptions = {}) {
     return sig;
   }
 
+  function liveTargetSignal(target: string): Signal<boolean> {
+    let sig = liveTargetSignals.get(target);
+    if (sig === undefined) {
+      sig = signal<boolean>(
+        (targetEntry(untracked(rawState).targets, target)?.version ?? 0) > 0,
+      );
+      liveTargetSignals.set(target, sig);
+    }
+    return sig;
+  }
+
   function commitState(next: WireState): void {
     const previous = untracked(rawState);
     if (previous === next) {
@@ -346,6 +381,9 @@ export function createHost(options: HostOptions = {}) {
       rawState.set(next);
       if (previous.status !== next.status) {
         statusSignal.set(next.status);
+      }
+      if (previous.error !== next.error) {
+        stateErrorSignal.set(next.error);
       }
       if (
         previous.ops !== next.ops &&
@@ -366,6 +404,13 @@ export function createHost(options: HostOptions = {}) {
         for (const [target, sig] of presenceSignals) {
           const was = target in previous.targets;
           const now = target in next.targets;
+          if (was !== now) {
+            sig.set(now);
+          }
+        }
+        for (const [target, sig] of liveTargetSignals) {
+          const was = (targetEntry(previous.targets, target)?.version ?? 0) > 0;
+          const now = (targetEntry(next.targets, target)?.version ?? 0) > 0;
           if (was !== now) {
             sig.set(now);
           }
@@ -634,6 +679,7 @@ export function createHost(options: HostOptions = {}) {
     taskOutput.reset();
     void cache?.flush();
     cache = undefined;
+    cachePreviewList.set(undefined);
     if (options.keepWorkspace !== true) {
       everConnected.set(false);
     }
@@ -662,6 +708,11 @@ export function createHost(options: HostOptions = {}) {
       for (const target of [...presenceSignals.keys()]) {
         if (target.includes(".")) {
           presenceSignals.delete(target);
+        }
+      }
+      for (const target of liveTargetSignals.keys()) {
+        if (target.includes(".")) {
+          liveTargetSignals.delete(target);
         }
       }
     }
@@ -747,17 +798,31 @@ export function createHost(options: HostOptions = {}) {
             ...(typeof update === "function" ? update(previous) : update),
           };
           if (next.status === "open") {
+            const prevMachines = targetEntry(previous.targets, "machines")
+              ?.sections.list;
             const machines = next.targets.machines?.sections.list as
               | MachineView[]
               | undefined;
-            preview.identify(
-              machines?.find((machine) => machine.kind === "primary")?.id,
-            );
+            if (previous.status !== "open" || machines !== prevMachines) {
+              preview.identify(
+                machines?.find((machine) => machine.kind === "primary")?.id,
+              );
+              const cachedList = preview.list();
+              if (untracked(cachePreviewList) !== cachedList) {
+                cachePreviewList.set(cachedList);
+              }
+            }
+            const prevRows = targetEntry(previous.targets, "conversations")
+              ?.sections.list;
             const rows = next.targets.conversations?.sections.list as
               | ConversationSummary[]
               | undefined;
-            if (rows) {
+            if (rows && rows !== prevRows) {
               preview.rememberList(rows);
+              const cachedList = preview.list();
+              if (untracked(cachePreviewList) !== cachedList) {
+                cachePreviewList.set(cachedList);
+              }
             }
           }
           // What the host says decides which rows a list has, so rows come and go as its
@@ -1073,9 +1138,81 @@ export function createHost(options: HostOptions = {}) {
     return result;
   }
 
+  const agentsList = computed(() => list("agents"));
+  const agentsById = computed(
+    () => new Map(agentsList().map((agent) => [agent.id, agent])),
+  );
+  const deletedAgentsList = computed(() => section("agents", "deleted") ?? []);
+  const deletedAgentsById = computed(
+    () => new Map(deletedAgentsList().map((agent) => [agent.id, agent])),
+  );
+  const peopleList = computed(() =>
+    agentsList().filter((agent) => !agent.systemRole),
+  );
+  const captainAgent = computed(() =>
+    agentsList().find((agent) => agent.systemRole === "captain"),
+  );
+  const projectsList = computed(() => list("projects"));
+  const projectsById = computed(
+    () => new Map(projectsList().map((project) => [project.id, project])),
+  );
+  const deletedProjectsList = computed(
+    () => section("projects", "deleted") ?? [],
+  );
+  const deletedProjectsById = computed(
+    () =>
+      new Map(deletedProjectsList().map((project) => [project.id, project])),
+  );
+  const machinesList = computed(() => list("machines"));
   /** This computer, as the machines list names it by id. */
-  const primaryId = (): string | undefined =>
-    list("machines").find((one) => one.kind === "primary")?.id;
+  const primaryMachineId = computed(
+    () => machinesList().find((one) => one.kind === "primary")?.id,
+  );
+  const primaryId = (): string | undefined => primaryMachineId();
+
+  const archiveCounts = (): { chat: number; group: number } | undefined =>
+    section("conversations", "archiveCounts");
+  const conversationsList = computed((): ConversationSummary[] => {
+    const live = section("conversations", "list") ?? cachePreviewList() ?? [];
+    const archived = list("archivedConversations");
+    if (archived.length === 0) {
+      return live;
+    }
+    // Restoring publishes to two targets. Prefer the live copy while the second frame is in flight.
+    const ids = new Set(live.map((item) => item.id));
+    return [...live, ...archived.filter((item) => !ids.has(item.id))];
+  });
+  const conversationsById = computed(
+    () => new Map(conversationsList().map((item) => [item.id, item])),
+  );
+  const conversations = (): ConversationSummary[] => conversationsList();
+  const tasksList = computed((): BoardTaskView[] => {
+    const raw = list("tasks");
+    const rows = ahead();
+    if (rows.size === 0) {
+      return raw;
+    }
+    return raw.filter(
+      (task) =>
+        !(
+          Boolean(task.archivedAt) &&
+          Boolean(rows.get(task.id)?.get("archivedAt")?.value)
+        ),
+    );
+  });
+  const tasksById = computed(
+    () => new Map(tasksList().map((task) => [task.id, task])),
+  );
+  const archivedTasksById = computed(
+    () =>
+      new Map(
+        list<BoardTaskView>("tasks", "archived").map((task) => [task.id, task]),
+      ),
+  );
+  const pendingList = computed(() =>
+    list("inbox").filter((item) => item.status === "pending"),
+  );
+
   /**
    * The names the third phase's refusals are said with, from the client's own lists, read as one
    * is worded (an agent by the agents list, a machine by the machines list; this computer as the
@@ -1084,7 +1221,7 @@ export function createHost(options: HostOptions = {}) {
   const names: RefusalNames = {
     agent: (id) =>
       untracked(() => {
-        const one = list("agents").find((agent) => agent.id === id);
+        const one = agentsById().get(id);
         return one
           ? { name: one.name, machineId: machineOfAgent(one, primaryId()) }
           : undefined;
@@ -1095,14 +1232,12 @@ export function createHost(options: HostOptions = {}) {
           return uiText("sshHostThisComputer");
         }
         return (
-          list("machines").find((one) => one.id === id)?.name ??
+          machinesList().find((one) => one.id === id)?.name ??
           list("sshHosts").find((one) => one.machineId === id)?.name
         );
       }),
-    project: (id) =>
-      untracked(() => list("projects").find((one) => one.id === id)?.name),
-    conversation: (id) =>
-      untracked(() => conversations().find((one) => one.id === id)?.name),
+    project: (id) => untracked(() => projectsById().get(id)?.name),
+    conversation: (id) => untracked(() => conversationsById().get(id)?.name),
   };
 
   async function action<T>(work: () => Promise<T>): Promise<T | undefined> {
@@ -1180,18 +1315,6 @@ export function createHost(options: HostOptions = {}) {
     }
   }
 
-  const archiveCounts = (): { chat: number; group: number } | undefined =>
-    section("conversations", "archiveCounts");
-  const conversations = (): ConversationSummary[] => {
-    const live = section("conversations", "list") ?? cache?.list() ?? [];
-    const archived = list("archivedConversations");
-    if (archived.length === 0) {
-      return live;
-    }
-    // Restoring publishes to two targets. Prefer the live copy while the second frame is in flight.
-    const ids = new Set(live.map((item) => item.id));
-    return live.concat(archived.filter((item) => !ids.has(item.id)));
-  };
   /**
    * Captain's conversation as a list row would show it. It is not a row of `conversations.list`
    * (the sidebar keeps Captain apart), so it comes with Captain's identity.
@@ -1203,9 +1326,12 @@ export function createHost(options: HostOptions = {}) {
     address,
     state,
     status: () => statusSignal(),
+    stateError: (): string | undefined => stateErrorSignal(),
     ops: () => opsSignal(),
     missing: (target: string) => missingSignal(target)(),
     hasTarget: (target: string) => presenceSignal(target)(),
+    hasLiveTarget: (target: string): boolean => liveTargetSignal(target)(),
+    hasTargetOp: (target: string): boolean => opTargets().has(target),
     disconnected,
     error,
     errorDetail,
@@ -1233,13 +1359,11 @@ export function createHost(options: HostOptions = {}) {
         return false;
       }
       const liveSession = task.usage?.liveSessionId ?? "";
-      return !api
-        .pending()
-        .some((item) =>
-          item.taskId !== undefined && item.taskId !== ""
-            ? item.taskId === task.id
-            : liveSession !== "" && item.sessionId === liveSession,
-        );
+      return !pendingList().some((item) =>
+        item.taskId !== undefined && item.taskId !== ""
+          ? item.taskId === task.id
+          : liveSession !== "" && item.sessionId === liveSession,
+      );
     },
     receiveTaskOutput: taskOutput.receive,
     action,
@@ -1280,40 +1404,38 @@ export function createHost(options: HostOptions = {}) {
     wake,
     can: (op: string) => opsSet().has(op),
     names,
-    agents: () => list("agents"),
+    agents: (): AgentView[] => agentsList(),
     primaryId,
-    people: () => list("agents").filter((agent) => !agent.systemRole),
-    captain: () =>
-      list("agents").find((agent) => agent.systemRole === "captain"),
+    people: (): AgentView[] => peopleList(),
+    captain: (): AgentView | undefined => captainAgent(),
     agent: (id: string | null | undefined) =>
-      list("agents").find((agent) => agent.id === id),
+      id !== undefined && id !== null && id !== ""
+        ? agentsById().get(id)
+        : undefined,
     deletedAgent: (id: string | null | undefined) =>
       id !== undefined && id !== null && id !== ""
-        ? section("agents", "deleted")?.find((agent) => agent.id === id)
+        ? deletedAgentsById().get(id)
         : undefined,
     /** Display info for active or soft-deleted agents, for historical timelines, tasks, and usage. */
-    agentDisplay: (id: string | null | undefined) => {
-      if (id === undefined || id === null || id === "") {
-        return;
-      }
-      return api.agent(id) ?? api.deletedAgent(id);
-    },
-    projects: () => list("projects"),
-    deletedProjects: () => section("projects", "deleted") ?? [],
+    agentDisplay: (
+      id: string | null | undefined,
+    ): AgentView | DeletedAgentView | undefined =>
+      id !== undefined && id !== null && id !== ""
+        ? (agentsById().get(id) ?? deletedAgentsById().get(id))
+        : undefined,
+    projects: (): ProjectView[] => projectsList(),
+    deletedProjects: (): DeletedProjectView[] => deletedProjectsList(),
     deletedProject: (id: string | null | undefined) =>
       id !== undefined && id !== null && id !== ""
-        ? section("projects", "deleted")?.find((project) => project.id === id)
+        ? deletedProjectsById().get(id)
         : undefined,
     /** Display info for active or soft-deleted projects, for historical tasks, chats, and messages. */
-    projectDisplay: (id: string | null | undefined) => {
-      if (id === undefined || id === null || id === "") {
-        return;
-      }
-      return (
-        api.projects().find((project) => project.id === id) ??
-        api.deletedProject(id)
-      );
-    },
+    projectDisplay: (
+      id: string | null | undefined,
+    ): ProjectView | DeletedProjectView | undefined =>
+      id !== undefined && id !== null && id !== ""
+        ? (projectsById().get(id) ?? deletedProjectsById().get(id))
+        : undefined,
     conversations,
     archiveCounts,
     chatCache: () => cache,
@@ -1321,21 +1443,19 @@ export function createHost(options: HostOptions = {}) {
     /** A conversation's row by id: a group from the list, or Captain's own. */
     conversation: (id: string | null | undefined) =>
       id !== undefined && id !== null && id !== ""
-        ? (conversations().find((item) => item.id === id) ??
+        ? (conversationsById().get(id) ??
           (captainConversation()?.id === id
             ? captainConversation()
             : undefined))
         : undefined,
     /** The tasks, less one archived ahead of the host (`optimistic`), as the host will send them. */
-    tasks: () =>
-      list("tasks").filter(
-        (task) =>
-          !(
-            Boolean(task.archivedAt) &&
-            Boolean(ahead().get(task.id)?.get("archivedAt")?.value)
-          ),
-      ),
-    pending: () => list("inbox").filter((item) => item.status === "pending"),
+    tasks: (): BoardTaskView[] => tasksList(),
+    /** O(1) lookup across active and archived tasks by id. */
+    task: (id: string | null | undefined): BoardTaskView | undefined =>
+      id !== undefined && id !== null && id !== ""
+        ? (tasksById().get(id) ?? archivedTasksById().get(id))
+        : undefined,
+    pending: (): InteractionView[] => pendingList(),
   };
   return api;
 }

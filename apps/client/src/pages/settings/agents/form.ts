@@ -431,7 +431,7 @@ export function createAgentForm(props: AgentEditorProps) {
     );
   };
   const probeAvailable = computed(
-    () => host.state().status === "open" && host.can("agents.runtimes"),
+    () => host.status() === "open" && host.can("agents.runtimes"),
   );
   let probeId = 0;
   let lastMachine = machineId();

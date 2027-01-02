@@ -186,12 +186,7 @@ export function CenterFileTabView(props: {
   };
   cleanup(cancelAuto);
   const scheduleRefresh = (immediate = false): void => {
-    if (
-      !alive ||
-      host.state().status !== "open" ||
-      state.dirty() ||
-      state.saving()
-    ) {
+    if (!alive || host.status() !== "open" || state.dirty() || state.saving()) {
       return;
     }
     staleWhileInactive = false;
@@ -200,7 +195,7 @@ export function CenterFileTabView(props: {
       autoTimer = undefined;
       if (
         !alive ||
-        host.state().status !== "open" ||
+        host.status() !== "open" ||
         state.dirty() ||
         state.saving()
       ) {
@@ -241,9 +236,9 @@ export function CenterFileTabView(props: {
     wasActive = now;
   });
 
-  let wasOpen = untracked(() => host.state().status === "open");
+  let wasOpen = untracked(() => host.status() === "open");
   effect(() => {
-    const nowOpen = host.state().status === "open";
+    const nowOpen = host.status() === "open";
     if (nowOpen && !wasOpen) {
       untracked(() => {
         markOrRefresh();

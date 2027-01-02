@@ -67,7 +67,7 @@ function createInboxAnswer(item: () => InteractionView): {
   const host = useHost();
   const submission = questionSubmission(() => item().id);
   const unavailable = (): boolean =>
-    host.state().status !== "open" ||
+    host.status() !== "open" ||
     !host.can("inbox.answer") ||
     item().status !== "pending";
   async function answer(

@@ -76,7 +76,7 @@ function AnswerCard(props: AskCardProps): JSX.Element {
     props.inline !== true &&
     (props.keys ?? useCardKeys()({ kind: "question", id: cardId() }));
   const { busy: submitting, submit } = questionSubmission(cardId);
-  const busy = (): boolean => submitting() || host.state().status !== "open";
+  const busy = (): boolean => submitting() || host.status() !== "open";
   const instant = (): boolean => {
     const question = props.ask.questions[0];
     return (

@@ -206,7 +206,7 @@ export function CenterBrowserTabView(props: {
   });
 
   const viewOnline = (): boolean => !host.disconnected() && !host.paused();
-  const streamOnline = (): boolean => host.state().status === "open";
+  const streamOnline = (): boolean => host.status() === "open";
   const supported = (): boolean => host.can("taskWorkspace.browserAttach");
   const canNavigate = (): boolean =>
     streamOnline() &&

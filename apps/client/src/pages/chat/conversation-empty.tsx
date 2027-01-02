@@ -26,7 +26,7 @@ export function ConversationEmpty(props: {
   const text = useText();
   const c = colors();
   const noCaptain = (): boolean =>
-    host.state().ops.length > 0 && !host.can("captain.direct");
+    host.ops().length > 0 && !host.can("captain.direct");
   const page = (): JSX.Element => (
     <EmptyState
       size="page"

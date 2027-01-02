@@ -168,7 +168,7 @@ export function Projects(props: {
   const opened = (): ProjectView | undefined =>
     host.projects().find((entry) => entry.id === open());
   effect(() => {
-    if (open() !== "" && !opened() && host.state().status === "open") {
+    if (open() !== "" && !opened() && host.status() === "open") {
       open.set("");
     }
   });

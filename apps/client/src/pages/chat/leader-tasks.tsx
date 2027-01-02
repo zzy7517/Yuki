@@ -157,9 +157,9 @@ export function LeaderTasks(props: {
     entry: ClassifiedLeaderTask,
   ): MicroAction | undefined {
     const { task, kind } = entry;
-    const hostOpen = host.state().status === "open";
+    const hostOpen = host.status() === "open";
     const supportsInterrupt =
-      host.state().ops.length === 0 || host.can("tasks.interrupt");
+      host.ops().length === 0 || host.can("tasks.interrupt");
     const busy = busyTaskId() === task.id;
     switch (kind) {
       case "running":

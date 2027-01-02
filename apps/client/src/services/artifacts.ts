@@ -241,9 +241,12 @@ const LIVE_ARTIFACTS_LIMIT = 200;
  * as opposed to an unsubscribed `hello` eager snapshot (`version === 0`) or absent target.
  */
 export function hasLiveTarget(
-  host: Pick<ClientHost, "state">,
+  host: Pick<ClientHost, "state"> & Partial<Pick<ClientHost, "hasLiveTarget">>,
   targetName: string,
 ): boolean {
+  if (typeof host.hasLiveTarget === "function") {
+    return host.hasLiveTarget(targetName);
+  }
   const target = host.state().targets[targetName];
   return target !== undefined && target.version > 0;
 }
@@ -253,7 +256,9 @@ export function hasLiveTarget(
  * as opposed to a static `hello` eager snapshot (`version === 0`) that receives no incremental
  * updates until a subscriber follows `"artifacts"`.
  */
-export function hasLiveArtifactsList(host: Pick<ClientHost, "state">): boolean {
+export function hasLiveArtifactsList(
+  host: Pick<ClientHost, "state"> & Partial<Pick<ClientHost, "hasLiveTarget">>,
+): boolean {
   return hasLiveTarget(host, "artifacts");
 }
 
@@ -269,7 +274,8 @@ export function hasLiveArtifactsList(host: Pick<ClientHost, "state">): boolean {
  *   so newly created artifacts never falsely show "Artifact deleted" before live subscription.
  */
 export function isArtifactDeleted(
-  host: Pick<ClientHost, "state" | "section">,
+  host: Pick<ClientHost, "state" | "section"> &
+    Partial<Pick<ClientHost, "hasLiveTarget">>,
   artifactId: string,
 ): boolean {
   const targetName = stateTargets.artifact(artifactId);
@@ -386,7 +392,8 @@ export function countScopedArtifacts(
  * sorts `pinned DESC, updatedAt DESC`.
  */
 export function useArtifactsList(
-  host: Pick<ClientHost, "can" | "call" | "section" | "state">,
+  host: Pick<ClientHost, "can" | "call" | "section" | "state"> &
+    Partial<Pick<ClientHost, "hasLiveTarget">>,
   options: UseArtifactsListOptions = {},
 ) {
   const subscribe = options.subscribe ?? true;

@@ -45,7 +45,7 @@ export function QuickSubtask(props: { target: SubtaskTarget }): JSX.Element {
         labelTone="muted"
         hoverTone="ink"
         tone="ghost"
-        disabled={host.state().status !== "open"}
+        disabled={host.status() !== "open"}
         onPress={() => {
           opened.set(props.target.agentId);
         }}
@@ -82,7 +82,7 @@ function SubtaskDialog(props: {
   const ready = (): boolean =>
     !busy() &&
     Boolean(text().trim()) &&
-    host.state().status === "open" &&
+    host.status() === "open" &&
     host.can("tasks.createSubtask");
   // A missing response may still mean the host wrote the task or message.
   let retry: { method: Method; description: string; id: string } | null = null;

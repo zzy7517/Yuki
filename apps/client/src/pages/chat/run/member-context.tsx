@@ -105,10 +105,8 @@ export function MemberContext(props: {
 
   const agent = (): AgentView | undefined => host.agent(props.agentId);
   const runtime = (): "" | AgentRuntime => agent()?.runtime ?? "";
-  const arrived = (): boolean =>
-    Boolean(target()) && host.state().targets[target()] !== undefined;
-  const failed = (): boolean =>
-    Boolean(target()) && Boolean(host.state().missing[target()]);
+  const arrived = (): boolean => Boolean(target()) && host.hasTarget(target());
+  const failed = (): boolean => Boolean(target()) && host.missing(target());
   const section = <K extends keyof SessionViewSections & string>(
     name: K,
   ): SessionViewSections[K] | undefined =>
