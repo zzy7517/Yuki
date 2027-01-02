@@ -626,21 +626,25 @@ priv fn mem_serve_drain_buffer(
     }
 }
 
-priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
-    SqliteFfi,
-    std.sys.Clock,
-    std.sys.Fs,
-    std.sys.Stdio,
-} fails { ServerError } {
+/// Verifies `host_db_path` and `memory_db_path` do not resolve to the same underlying file
+/// (following symlinks via `host_stat_follow` so a symlink `memory.sqlite -> yuki.sqlite`
+/// cannot bypass the alias guard and open the read-only Host DB read-write).
+pub fn mem_serve_verify_distinct_dbs(
+    host_db_path: str,
+    memory_db_path: str,
+) needs { std.sys.Fs } fails { ServerError } {
     let host = try {
-        std.sys.Fs.stat(cfg.host_db_path)?
+        host_stat_follow(host_db_path)?
     } catch {
         err => fail io_err("memory-serve.stat_host_db", err),
     }
-    // A second SQLite handle could otherwise write through an alias of the read-only Host.
-    match try std.sys.Fs.stat(cfg.memory_db_path) {
+    match try host_stat_follow(memory_db_path) {
         .Ok(mem) => {
-            if host.dev == mem.dev && host.inode == mem.inode {
+            let same = match (host.file_id(), mem.file_id()) {
+                (.Some(h_id), .Some(m_id)) => h_id == m_id,
+                _ => host.dev == mem.dev && host.inode == mem.inode,
+            }
+            if same {
                 fail ServerError.InvalidArg { detail: "Host and memory databases must be separate files" }
             }
         },
@@ -648,6 +652,16 @@ priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
             if !(err.kind is .NotFound) { fail io_err("memory-serve.stat_memory_db", err) }
         },
     }
+}
+
+priv fn mem_serve_run_loop(cfg: MemServeConfig) needs {
+    SqliteFfi,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { ServerError } {
+    // A second SQLite handle could otherwise write through an alias (or symlink) of the read-only Host.
+    mem_serve_verify_distinct_dbs(cfg.host_db_path, cfg.memory_db_path)?
 
     let host_db = SqliteDb.open_readonly(cfg.host_db_path, cfg.busy_timeout_ms)?
     defer host_db.close_quiet()

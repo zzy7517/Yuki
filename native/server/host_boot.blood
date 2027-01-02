@@ -687,6 +687,46 @@ priv fn host_boot_run_loop(
     }
 }
 
+/// Validates `--worktrees-dir`, following leaf symlinks via `host_stat_follow` so
+/// symlinked worktrees directories (e.g. `~/.yuki/worktrees -> /data/worktrees`) succeed.
+pub fn host_validate_worktrees_dir(raw_wt: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    if raw_wt.is_empty() || host_has_header_crlf_or_nul(raw_wt) {
+        fail ServerError.InvalidArg { detail: "invalid --worktrees-dir path" }
+    }
+    match try host_stat_follow(raw_wt) {
+        .Ok(wt_st) => {
+            if wt_st.kind != .Dir {
+                fail ServerError.InvalidArg { detail: "--worktrees-dir exists and is not a directory: $raw_wt" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(err) => fail io_err("host.worktrees_dir", err),
+    }
+    std.path.normalize(raw_wt)
+}
+
+/// Validates `--checkout`, following leaf symlinks via `Fs.resolve` + `host_stat_follow`
+/// (matching `--web-dir`) so symlinked checkout directories are accepted cleanly.
+pub fn host_validate_checkout_dir(raw_co: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    if raw_co.is_empty() || host_has_header_crlf_or_nul(raw_co) {
+        fail ServerError.InvalidArg { detail: "invalid --checkout path" }
+    }
+    let canon_co = try {
+        std.sys.Fs.resolve(raw_co)?
+    } catch {
+        err => fail io_err("host.checkout_dir", err),
+    }
+    let co_st = try {
+        host_stat_follow(canon_co)?
+    } catch {
+        err => fail io_err("host.checkout_dir", err),
+    }
+    if co_st.kind != .Dir {
+        fail ServerError.InvalidArg { detail: "--checkout is not a directory: $raw_co" }
+    }
+    host_trim_trailing_slash(canon_co)
+}
+
 priv fn host_boot_server_inner(
     config: HostBootConfig,
     supervisor_cfg: Option<UpgradeSupervisorConfig>,
@@ -742,21 +782,7 @@ priv fn host_boot_server_inner(
         .None => .None,
     }
     let resolved_worktrees_dir = match config.worktrees_dir {
-        .Some(raw_wt) => {
-            if raw_wt.is_empty() || host_has_header_crlf_or_nul(raw_wt) {
-                fail ServerError.InvalidArg { detail: "invalid --worktrees-dir path" }
-            }
-            match try std.sys.Fs.lstat(raw_wt) {
-                .Ok(wt_st) => {
-                    if wt_st.kind != .Dir {
-                        fail ServerError.InvalidArg { detail: "--worktrees-dir exists and is not a directory: $raw_wt" }
-                    }
-                },
-                .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
-                .Err(err) => fail io_err("host.worktrees_dir", err),
-            }
-            std.path.normalize(raw_wt)
-        },
+        .Some(raw_wt) => host_validate_worktrees_dir(raw_wt)?,
         .None => std.path.join(config.data_dir, "worktrees"),
     }
 
@@ -767,20 +793,7 @@ priv fn host_boot_server_inner(
         []
     }
     let resolved_checkout_dir = match config.checkout_dir {
-        .Some(raw_co) => {
-            if raw_co.is_empty() || host_has_header_crlf_or_nul(raw_co) {
-                fail ServerError.InvalidArg { detail: "invalid --checkout path" }
-            }
-            let co_st = try {
-                std.sys.Fs.stat(raw_co)?
-            } catch {
-                err => fail io_err("host.checkout_dir", err),
-            }
-            if co_st.kind != .Dir {
-                fail ServerError.InvalidArg { detail: "--checkout is not a directory: $raw_co" }
-            }
-            std.path.normalize(raw_co)
-        },
+        .Some(raw_co) => host_validate_checkout_dir(raw_co)?,
         .None => "",
     }
     let running_commit: Option<str> = if !resolved_checkout_dir.is_empty() {

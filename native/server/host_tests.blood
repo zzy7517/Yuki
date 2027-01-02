@@ -1030,3 +1030,46 @@ test "host_dispatch_http enforces owner scope on /api/n7/* and read scope on /at
         assert out_own.into_str_lossy().starts_with("HTTP/1.1 200 OK")
     }
 }
+
+test "host_validate_checkout_dir and host_validate_worktrees_dir accept symlinked directories and reject symlinked files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sym-dirs")?
+        defer tmp.close_quiet()
+        let real_co = std.path.join(tmp.path(), "real-checkout")
+        let real_wt = std.path.join(tmp.path(), "real-worktrees")
+        let real_file = std.path.join(tmp.path(), "not-a-dir.txt")
+        std.sys.Fs.make_dir_all(real_co)?
+        std.sys.Fs.make_dir_all(real_wt)?
+        std.sys.Fs.write(real_file, [1u8])?
+        let sym_co = std.path.join(tmp.path(), "link-checkout")
+        let sym_wt = std.path.join(tmp.path(), "link-worktrees")
+        let sym_file = std.path.join(tmp.path(), "link-file")
+        std.sys.Fs.symlink(real_co, sym_co)?
+        std.sys.Fs.symlink(real_wt, sym_wt)?
+        std.sys.Fs.symlink(real_file, sym_file)?
+
+        // Symlinked directories MUST be accepted.
+        let resolved_co = host_validate_checkout_dir(sym_co)?
+        assert resolved_co == host_trim_trailing_slash(std.sys.Fs.resolve(real_co)?)
+        let resolved_wt = host_validate_worktrees_dir(sym_wt)?
+        assert !resolved_wt.is_empty()
+
+        // Symlink to a regular file MUST be rejected for both.
+        let co_rej = try {
+            let _ = host_validate_checkout_dir(sym_file)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert co_rej
+        let wt_rej = try {
+            let _ = host_validate_worktrees_dir(sym_file)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert wt_rej
+    }
+}

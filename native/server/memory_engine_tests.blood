@@ -945,3 +945,32 @@ test "memory long tool results survive restart within their authorized scope" {
         assert mem_read_event_text(db, ["project:p"], id)? is .None
     }
 }
+
+test "mem_serve_verify_distinct_dbs rejects symlink aliasing host_db_path and allows distinct symlinked db" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mem-sym")?
+        defer tmp.close_quiet()
+        let host_db = std.path.join(tmp.path(), "yuki.sqlite")
+        let other_db = std.path.join(tmp.path(), "other-mem.sqlite")
+        std.sys.Fs.write(host_db, [1u8])?
+        std.sys.Fs.write(other_db, [2u8])?
+        let sym_same = std.path.join(tmp.path(), "mem-alias.sqlite")
+        let sym_other = std.path.join(tmp.path(), "mem-ok.sqlite")
+        std.sys.Fs.symlink(host_db, sym_same)?
+        std.sys.Fs.symlink(other_db, sym_other)?
+
+        // Symlink pointing to host_db_path MUST be rejected (Fs.stat=lstat previously missed it!).
+        let alias_rejected = try {
+            mem_serve_verify_distinct_dbs(host_db, sym_same)?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            _ => ?,
+        }
+        assert alias_rejected
+
+        // Symlink pointing to a distinct file (or nonexistent target path) MUST succeed.
+        mem_serve_verify_distinct_dbs(host_db, sym_other)?
+        mem_serve_verify_distinct_dbs(host_db, std.path.join(tmp.path(), "fresh-mem.sqlite"))?
+    }
+}
