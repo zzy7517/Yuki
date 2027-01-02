@@ -359,7 +359,8 @@ async function bridgeStdioServerConfig(
       const child = spawned;
       children.add(child);
       const pendingIds = new Set<number | string>();
-      let spawnFailed: string | null = null;
+      let closedReason: string | null = null;
+      child.stdin?.on("error", () => {});
 
       const reader = createBoundedLineReader({
         maxLineBytes,
@@ -368,11 +369,20 @@ async function bridgeStdioServerConfig(
             return;
           }
           const ids = jsonRpcIdsOf(line);
-          if (spawnFailed !== null) {
+          const deadReason =
+            closedReason ??
+            (child.exitCode !== null ||
+            child.signalCode !== null ||
+            child.stdin === null ||
+            child.stdin.destroyed ||
+            child.stdin.writableEnded
+              ? `MCP server ${name} exited before answering`
+              : null);
+          if (deadReason !== null) {
             const errors = jsonRpcErrorLines(
               ids,
               BRIDGE_JSONRPC_ERROR_CODE,
-              spawnFailed,
+              deadReason,
             );
             if (
               errors.length > 0 &&
@@ -386,13 +396,7 @@ async function bridgeStdioServerConfig(
           for (const id of ids) {
             pendingIds.add(id);
           }
-          if (
-            child.stdin !== null &&
-            !child.stdin.destroyed &&
-            !child.stdin.writableEnded
-          ) {
-            child.stdin.write(`${line}\n`);
-          }
+          child.stdin?.write(`${line}\n`);
         },
         onOverflow: (bytes) => {
           warn(
@@ -427,20 +431,24 @@ async function bridgeStdioServerConfig(
       });
       child.stderr?.on("data", () => {});
       child.on("error", (error) => {
-        spawnFailed = `MCP server ${name} failed to start: ${error.message}`;
-        warn(`[mcp] local bridge (${name}): ${spawnFailed}`);
+        closedReason = `MCP server ${name} failed to start: ${error.message}`;
+        warn(`[mcp] local bridge (${name}): ${closedReason}`);
         if (pendingIds.size > 0 && !socket.destroyed && !socket.writableEnded) {
           const errors = jsonRpcErrorLines(
             [...pendingIds],
             BRIDGE_JSONRPC_ERROR_CODE,
-            spawnFailed,
+            closedReason,
           );
           pendingIds.clear();
           socket.write(`${errors.join("\n")}\n`);
         }
       });
+      child.on("exit", () => {
+        closedReason ??= `MCP server ${name} exited before answering`;
+      });
       child.on("close", () => {
         children.delete(child);
+        closedReason ??= `MCP server ${name} exited before answering`;
         outReader.flush();
         if (
           pendingIds.size > 0 &&
@@ -451,7 +459,7 @@ async function bridgeStdioServerConfig(
           const errors = jsonRpcErrorLines(
             [...pendingIds],
             BRIDGE_JSONRPC_ERROR_CODE,
-            spawnFailed ?? `MCP server ${name} exited before answering`,
+            closedReason,
           );
           pendingIds.clear();
           socket.write(`${errors.join("\n")}\n`);
@@ -571,8 +579,14 @@ export async function relayLocalTools(endpoint: string): Promise<{
         output.push(chunk);
       });
       socket.on("error", () => {});
+      socket.on("end", () => {
+        if (host === socket) {
+          output.flush();
+        }
+      });
       socket.on("close", () => {
         if (host === socket) {
+          output.flush();
           disconnect();
         }
       });
@@ -595,7 +609,10 @@ export async function relayLocalTools(endpoint: string): Promise<{
       input.push(chunk);
     });
     shim.on("error", () => {});
-    shim.on("end", finish);
+    shim.on("end", () => {
+      input.flush();
+      finish();
+    });
     shim.on("close", () => {
       connections.delete(disconnect);
       disconnect();

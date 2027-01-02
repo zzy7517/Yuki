@@ -51,6 +51,38 @@ describe("bounded JSON-RPC input", () => {
     expect(lines).toEqual(["ok"]);
   });
 
+  it("enforces maxLineBytes and preserves a lone trailing CR at EOF on flush()", () => {
+    // 4-byte limit + "1234\r" with EOF (no LF): actual line is 5 bytes > 4 -> overflow!
+    const overLines: string[] = [];
+    const overflows: number[] = [];
+    const overReader = createBoundedLineReader({
+      maxLineBytes: 4,
+      onLine: (value) => {
+        overLines.push(value);
+      },
+      onOverflow: (size) => {
+        overflows.push(size);
+      },
+    });
+    overReader.push(Buffer.from("1234\r"));
+    overReader.flush();
+    expect(overLines).toEqual([]);
+    expect(overflows).toEqual([5]);
+
+    // Within limit, a lone CR without LF at EOF is preserved rather than silently truncated.
+    const okLines: string[] = [];
+    const okReader = createBoundedLineReader({
+      maxLineBytes: 10,
+      onLine: (value) => {
+        okLines.push(value);
+      },
+      onOverflow: () => {},
+    });
+    okReader.push(Buffer.from("abc\r"));
+    okReader.flush();
+    expect(okLines).toEqual(["abc\r"]);
+  });
+
   it("keeps only string or numeric request IDs in a mixed batch", () => {
     expect(
       jsonRpcIdsOf(

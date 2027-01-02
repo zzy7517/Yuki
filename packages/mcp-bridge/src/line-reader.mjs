@@ -53,9 +53,15 @@ export function createBoundedLineReader(options) {
     },
     flush() {
       if (!overflowed && parts.length > 0) {
-        const length = state[2] ?? 0;
+        const size = state[1] ?? 0;
         state.fill(0);
-        emit(length);
+        if (size > limit) {
+          parts = [];
+          overflowed = true;
+          options.onOverflow(size);
+          return;
+        }
+        emit(size);
       }
     },
     reset,
