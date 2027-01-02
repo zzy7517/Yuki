@@ -7,9 +7,82 @@ namespace yuki_server
 // M-037 Helpers: ACP Prompt Images, Goal/StopTask Mapping & UserQuestionAnswer
 // ============================================================================
 
+priv fn broker_prompt_image_path_valid(p: str) -> bool {
+    if p.is_empty() || host_str_has_nul(p) || !p.starts_with("/") {
+        return false
+    }
+    let segs = p.split("/")
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg == ".." || host_str_contains_byte(seg, '\\') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn broker_read_prompt_image_file(mime_type: str, p: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !broker_prompt_image_path_valid(p) {
+        return .Err("prompt image path must be an absolute path without '..' segments")
+    }
+    if !domain_attachments_is_picture_type(mime_type) {
+        return .Err("prompt image path requires raster image mimeType (png/jpeg/gif/webp)")
+    }
+    let st = match try std.sys.Fs.lstat(p) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("prompt image path could not be read: $p"),
+    }
+    if st.kind != .File || st.nlink != 1 {
+        return .Err("prompt image path must be a regular non-symlink file: $p")
+    }
+    if st.len == 0u64 || st.len > DOMAIN_ATTACH_MAX_BYTES {
+        return .Err("prompt image file size out of range: ${st.len}")
+    }
+    let cap = DOMAIN_ATTACH_MAX_BYTES + 1u64
+    let buf_res: Result<std.bytes.Bytes, str> = try {
+        let fd = std.sys.Fs.open(p, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let fst = std.sys.Fs.stat_fd(fd)?
+        if fst.kind != .File || fst.nlink != 1 || fst.inode != st.inode || fst.dev != st.dev {
+            return .Err("prompt image path changed or is a symlink/hardlink: $p")
+        }
+        if fst.len == 0u64 || fst.len > DOMAIN_ATTACH_MAX_BYTES {
+            return .Err("prompt image file size out of range: ${fst.len}")
+        }
+        let buf = std.bytes.Bytes.with_capacity(fst.len)
+        while buf.len() < cap {
+            let rem = cap - buf.len()
+            let chunk = if rem > 65_536u64 { 65_536u64 } else { rem }
+            let n = std.sys.Fs.read_at(fd, buf.len(), chunk, mut buf)?
+            if n == 0u64 {
+                break
+            }
+        }
+        .Ok(move buf)
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => {
+            .Err("prompt image path must not be a symlink: $p")
+        },
+        _ => .Err("prompt image file could not be read: $p"),
+    }
+    let buf = match move buf_res {
+        .Ok(b) => move b,
+        .Err(e) => return .Err(e),
+    }
+    if buf.len() == 0u64 || buf.len() > DOMAIN_ATTACH_MAX_BYTES {
+        return .Err("prompt image file size out of range: ${buf.len()}")
+    }
+    if domain_attachments_validate_media_header(mime_type, buf.view_of()) is .Err(herr) {
+        return .Err("prompt image file failed media header check: $herr")
+    }
+    .Ok(host_base64_encode(buf.view_of()))
+}
+
 /// Parses optional ACP image parts from `args.options.images` or `args.images`.
-/// Accepts both `{ mimeType, data }` and `{ mediaType, data }`, validating via `acp_validate_image_block`.
-pub fn broker_parse_prompt_images(args_opt: Option<std.json.Cursor>) -> Result<Vec<AcpImageBlock>, str> {
+/// Accepts `{ mimeType|mediaType, data }` or `{ mimeType|mediaType, path }` (strictly verified
+/// regular non-symlink raster image up to `DOMAIN_ATTACH_MAX_BYTES` with media-header check),
+/// validating via `acp_validate_image_block`.
+pub fn broker_parse_prompt_images(args_opt: Option<std.json.Cursor>) -> Result<Vec<AcpImageBlock>, str> needs { std.sys.Fs } {
     let out: Vec<AcpImageBlock> = []
     let .Some(ac) = args_opt else { return .Ok(out) }
     let imgs_opt: Option<std.json.Cursor> = match acp_json_opt_field(ac, "options") {
@@ -40,10 +113,18 @@ pub fn broker_parse_prompt_images(args_opt: Option<std.json.Cursor>) -> Result<V
         let .Some(mime_type) = mime_opt else {
             return .Err("each image entry requires mimeType or mediaType")
         }
-        let .Some(data) = acp_json_opt_str(item, "data") else {
-            return .Err("each image entry requires string data")
+        let path_opt = acp_json_opt_str(item, "path")
+        let data: str = match acp_json_opt_str(item, "data") {
+            .Some(d) => d,
+            .None => match path_opt {
+                .Some(p) => match broker_read_prompt_image_file(mime_type, p) {
+                    .Ok(b64) => b64,
+                    .Err(e) => return .Err(e),
+                },
+                .None => return .Err("each image entry requires string data or path"),
+            },
         }
-        let blk = AcpImageBlock { mime_type, data }
+        let blk = AcpImageBlock { mime_type, data, path: path_opt }
         if (try acp_validate_image_block(blk)) is .Err(err) {
             return .Err(err.format())
         }

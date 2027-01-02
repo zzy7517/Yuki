@@ -750,13 +750,26 @@ priv struct RemotePromptBuildArgs {
     pub run_token: str,
     pub turn_id: str,
     pub prompt_text: str,
+    pub images: Vec<AcpImageBlock> = [],
 }
 
 priv fn api_remote_build_prompt_params(
     bridge: HostRemoteBridge,
     req: RemotePromptBuildArgs,
 ) -> str {
-    let pw = std.json.Writer.with_capacity(256 + req.prompt_text.len())
+    let base_overhead = 384u64 + req.prompt_text.len()
+    let extra: u64 = 0u64
+    for img in req.images {
+        extra += img.mime_type.len() + 48u64
+        if img.data.len() <= HOST_PROMPT_INLINE_IMAGE_WIRE_CAP {
+            extra += img.data.len()
+        } else if img.path is .Some(p) {
+            extra += p.len()
+        } else {
+            extra += img.data.len()
+        }
+    }
+    let pw = std.json.Writer.with_capacity(base_overhead + extra)
     pw.begin_object()
     pw.field_str("sessionId", bridge.remote_native_id)
     pw.field_str("op", "prompt")
@@ -767,6 +780,7 @@ priv fn api_remote_build_prompt_params(
     pw.begin_object()
     pw.field_u64("connGen", bridge.remote_conn_gen)
     pw.field_str("input", req.prompt_text)
+    host_broker_write_prompt_images(mut pw, req.images, base_overhead)
     pw.key("options")
     pw.begin_object()
     pw.field_str("turnId", req.turn_id)

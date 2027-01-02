@@ -6,6 +6,9 @@ pub const ACP_STDERR_CAP_BYTES: u64 = 65_536
 /// Maximum ACP JSON-RPC line frame size (4 MiB).
 pub const ACP_MAX_LINE_BYTES: u64 = 4_194_304
 
+/// Maximum ACP JSON-RPC line frame size for outbound `session/prompt` carrying multimodal image blocks (64 MiB).
+pub const ACP_MAX_PROMPT_LINE_BYTES: u64 = 67_108_864
+
 /// Maximum bounded byte length for redacted tool/subagent/approval payloads (aligned with docs/oar-coverage.md 4000-char cap).
 pub const ACP_TOOL_PAYLOAD_CAP_BYTES: u64 = 4_000
 
@@ -704,9 +707,13 @@ pub fn acp_encode_initialize(id: u64, protocol_version: u64) -> str {
 }
 
 /// Base64-encoded image content block for ACP `session/prompt` multimodal requests.
+/// Optional `path` records the file path already placed on the execution machine so
+/// Broker / SSH wire frames can pass a compact path reference when inline base64 would
+/// exceed `WIRE_MAX_PAYLOAD_BYTES`.
 pub struct AcpImageBlock {
     pub mime_type: str
     pub data: str
+    pub path: Option<str> = .None
 }
 
 /// Validates an ACP image content block (fail-closed on empty/non-image MIME or empty data).

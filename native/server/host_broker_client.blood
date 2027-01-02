@@ -1623,29 +1623,60 @@ pub struct HostBrokerPromptArgs {
     pub run_token: str
 }
 
+/// Inline base64 wire cap before switching to `{ mimeType, path }` references on the
+/// execution machine so large screenshots never exceed `WIRE_MAX_PAYLOAD_BYTES` (4 MiB).
+pub const HOST_PROMPT_INLINE_IMAGE_WIRE_CAP: u64 = 2_621_440
+
+/// Writes `"images": [...]` into an open JSON object writer. Uses inline `{ mimeType, data }`
+/// when the combined payload fits comfortably under `WIRE_MAX_PAYLOAD_BYTES`, and falls back
+/// to `{ mimeType, path }` for placed images when inline base64 would approach the frame limit.
+pub fn host_broker_write_prompt_images(
+    mut w: std.json.Writer,
+    images: Vec<AcpImageBlock>,
+    base_overhead: u64,
+) {
+    if images.is_empty() { return }
+    let total_inline = base_overhead
+    for img in images {
+        total_inline += img.mime_type.len() + img.data.len() + 48u64
+    }
+    let use_path = total_inline > HOST_PROMPT_INLINE_IMAGE_WIRE_CAP
+    w.key("images")
+    w.begin_array()
+    for img in images {
+        w.begin_object()
+        w.field_str("mimeType", img.mime_type)
+        if use_path && img.path is .Some(p) && !p.is_empty() {
+            w.field_str("path", p)
+        } else {
+            w.field_str("data", img.data)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
 /// Encodes `session.control(op: "prompt")` args including optional ACP multimodal `images`.
 pub fn host_broker_encode_prompt_args(req: HostBrokerPromptArgs, images: Vec<AcpImageBlock>) -> str {
     let extra: u64 = 0u64
     for img in images {
-        extra += img.mime_type.len() + img.data.len() + 32u64
+        extra += img.mime_type.len() + 48u64
+        if img.data.len() <= HOST_PROMPT_INLINE_IMAGE_WIRE_CAP {
+            extra += img.data.len()
+        } else if img.path is .Some(p) {
+            extra += p.len()
+        } else {
+            extra += img.data.len()
+        }
     }
-    let pw = std.json.Writer.with_capacity(192u64 + req.input.len() + extra)
+    let base_overhead = 256u64 + req.input.len()
+    let pw = std.json.Writer.with_capacity(base_overhead + extra)
     pw.begin_object()
     pw.field_str("turnId", req.turn_id)
     pw.field_str("input", req.input)
     pw.field_str("dispatchKey", req.dispatch_key)
     pw.field_str("runToken", req.run_token)
-    if !images.is_empty() {
-        pw.key("images")
-        pw.begin_array()
-        for img in images {
-            pw.begin_object()
-            pw.field_str("mimeType", img.mime_type)
-            pw.field_str("data", img.data)
-            pw.end_object()
-        }
-        pw.end_array()
-    }
+    host_broker_write_prompt_images(mut pw, images, base_overhead)
     pw.end_object()
     pw.finish()
 }

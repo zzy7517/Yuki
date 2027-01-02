@@ -269,7 +269,7 @@ priv fn LeaderPeer.reject(mut peer: LeaderPeer, reason: str) needs { std.sys.Std
 }
 
 priv fn LeaderPeer.send(mut peer: LeaderPeer, line: str) fails { ServerError } {
-    acp_write_line(mut peer.child,line)?
+    acp_write_prompt_line(mut peer.child,line)?
 }
 
 priv fn LeaderPeer.read(mut peer: LeaderPeer, wait: u64) -> Option<str> fails { ServerError } {
@@ -382,27 +382,92 @@ priv fn leader_open(args: Vec<str>, params: std.json.Cursor, resume: Option<str>
     move peer
 }
 
+priv fn leader_build_prompt_line(
+    claude: bool,
+    session_id: str,
+    rpc_id: str,
+    params: std.json.Cursor,
+) -> str fails { ServerError } {
+    let .Some(blocks) = acp_json_opt_field(params,"prompt") else {
+        fail ServerError.InvalidArg { detail: "Missing prompt" }
+    }
+    if acp_json_kind_or_null(blocks) != .Array {
+        fail ServerError.InvalidArg { detail: "Prompt must be an array of blocks" }
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    if claude {
+        w.field_str("type","user")
+        w.field_str("session_id",session_id)
+        w.field_null("parent_tool_use_id")
+        w.key("message")
+        w.begin_object()
+        w.field_str("role","user")
+        w.key("content")
+    } else {
+        w.field_raw("id",rpc_id) ?? fail ServerError.InvalidArg { detail: "Invalid Leader turn id" }
+        w.field_str("method","turn/start")
+        w.key("params")
+        w.begin_object()
+        w.field_str("threadId",session_id)
+        w.key("input")
+    }
+    w.begin_array()
+    let count: u64 = 0u64
+    let iter = blocks
+    loop {
+        let .Some(block) = acp_json_next_elem(mut iter) else { break }
+        let btype = ext_str(block,"type")
+        if btype == "text" {
+            w.begin_object()
+            w.field_str("type","text")
+            w.field_str("text",ext_str(block,"text"))
+            w.end_object()
+            count += 1u64
+        } else if btype == "image" {
+            let img = AcpImageBlock {
+                mime_type: ext_str(block,"mimeType"),
+                data: ext_str(block,"data"),
+            }
+            acp_validate_image_block(img)?
+            w.begin_object()
+            w.field_str("type","image")
+            if claude {
+                w.key("source")
+                w.begin_object()
+                w.field_str("type","base64")
+                w.field_str("media_type",img.mime_type)
+                w.field_str("data",img.data)
+                w.end_object()
+            } else {
+                w.field_str("url","data:${img.mime_type};base64,${img.data}")
+            }
+            w.end_object()
+            count += 1u64
+        } else {
+            fail ServerError.InvalidArg { detail: "Leader only supports text and image prompt blocks" }
+        }
+    }
+    if count == 0u64 {
+        fail ServerError.InvalidArg { detail: "Missing prompt text" }
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
 priv fn LeaderPeer.prompt(mut peer: LeaderPeer, id: str, params: std.json.Cursor) fails { ServerError } {
     if !peer.pending.is_empty() || ext_str(params,"sessionId") != peer.session {
         fail ServerError.InvalidArg { detail: "Unexpected Leader turn" }
     }
-    let .Some(blocks) = acp_json_opt_field(params,"prompt") else { fail ServerError.InvalidArg { detail: "Missing prompt" } }
-    let .Some(block) = acp_json_next_elem(mut blocks) else { fail ServerError.InvalidArg { detail: "Missing prompt text" } }
-    if ext_str(block,"type") != "text" || acp_json_next_elem(mut blocks).is_some() {
-        fail ServerError.InvalidArg { detail: "Leader requires one text block" }
-    }
-    let text = std.json.encode<str>(ext_str(block,"text"))
-    let sid = std.json.encode<str>(peer.session)
+    let wire = leader_build_prompt_line(peer.claude, peer.session, id, params)?
     peer.pending = id.clone()
     peer.claude_steps = .None
     peer.streamed = false
     peer.streamed_thinking = false
     peer.turn = ""
-    if peer.claude {
-        peer.send("{\"type\":\"user\",\"session_id\":$sid,\"parent_tool_use_id\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":$text}]}}")?
-    } else {
-        peer.send("{\"id\":$id,\"method\":\"turn/start\",\"params\":{\"threadId\":$sid,\"input\":[{\"type\":\"text\",\"text\":$text}]}}")?
-    }
+    peer.send(wire)?
 }
 
 priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdio, std.sys.Clock } fails { ServerError } {
@@ -674,7 +739,11 @@ priv fn leader_start(args: Vec<str>, mut input: std.bytes.Bytes) -> LeaderPeer n
         let codex = args[1] == "codex"
         if method == "initialize" {
             // The Host owns the timeline. Resume without replaying prior turns.
-            let caps = if codex { r#"{"sessionCapabilities":{"resume":{}}}"# } else { "{}" }
+            let caps = if codex {
+                r#"{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}"#
+            } else {
+                r#"{"promptCapabilities":{"image":true}}"#
+            }
             acp_cli_reply_ok(id_raw,"{\"protocolVersion\":1,\"agentCapabilities\":$caps}")
         } else if method == "session/new" || (codex && method == "session/resume") {
             let params = std.json.Cursor.new(params_raw)
@@ -709,7 +778,7 @@ priv fn leader_loop(mut peer: LeaderPeer, mut input: std.bytes.Bytes, mut poll: 
             peer.send("{\"id\":\"interrupt\",\"method\":\"turn/interrupt\",\"params\":{\"threadId\":$sid,\"turnId\":$tid}}")?
         }
         loop {
-            let .Ready { line, consumed } = decode_line_frame(input,ACP_MAX_LINE_BYTES)? else { break }
+            let .Ready { line, consumed } = decode_line_frame(input,ACP_MAX_PROMPT_LINE_BYTES)? else { break }
             input.consume(consumed)
             let msg = std.json.Cursor.new(line)
             let method = ext_str(msg,"method")
@@ -783,4 +852,39 @@ test "Leader accepts only confirmed read-only policy and explicitly disabled too
     assert !leader_sandbox_ok(std.json.Cursor.new("{\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"readOnly\",\"networkAccess\":true}}"))
     assert !leader_sandbox_ok(std.json.Cursor.new("{\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"readOnly\"}}"))
     assert !(try leader_tools(std.json.Cursor.new("{\"mcpServers\":[{\"name\":\"writer\",\"command\":\"writer\",\"args\":[]}]}"),false)).is_ok()
+}
+
+test "PM 266: Leader encodes multimodal text and image blocks for Claude and Codex and rejects invalid blocks" {
+    let params = std.json.Cursor.new(
+        r#"{"sessionId":"s-1","prompt":[{"type":"text","text":"inspect screenshot"},{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]}"#,
+    )
+    // Claude stream-json user message uses Anthropic base64 image source block.
+    let claude_wire = leader_build_prompt_line(true, "s-1", "7", params)?
+    assert claude_wire.contains("\"type\":\"user\"")
+    assert claude_wire.contains("\"text\":\"inspect screenshot\"")
+    assert claude_wire.contains("\"type\":\"image\"")
+    assert claude_wire.contains("\"type\":\"base64\"")
+    assert claude_wire.contains("\"media_type\":\"image/png\"")
+    assert claude_wire.contains("\"data\":\"iVBORw0KGgo=\"")
+
+    // Codex app-server turn/start uses ImageUserInput with data URL.
+    let codex_wire = leader_build_prompt_line(false, "s-1", "7", params)?
+    assert codex_wire.contains("\"method\":\"turn/start\"")
+    assert codex_wire.contains("\"threadId\":\"s-1\"")
+    assert codex_wire.contains("\"text\":\"inspect screenshot\"")
+    assert codex_wire.contains("\"type\":\"image\"")
+    assert codex_wire.contains("\"url\":\"data:image/png;base64,iVBORw0KGgo=\"")
+
+    // Fail closed on non-image MIME, empty image data, empty prompt array, or unknown block type.
+    assert !(try leader_build_prompt_line(true, "s-1", "8", std.json.Cursor.new(r#"{"prompt":[{"type":"image","mimeType":"text/plain","data":"AA=="}]}"#))).is_ok()
+    assert !(try leader_build_prompt_line(false, "s-1", "8", std.json.Cursor.new(r#"{"prompt":[{"type":"image","mimeType":"image/png","data":""}]}"#))).is_ok()
+    assert !(try leader_build_prompt_line(true, "s-1", "8", std.json.Cursor.new(r#"{"prompt":[]}"#))).is_ok()
+    assert !(try leader_build_prompt_line(false, "s-1", "8", std.json.Cursor.new(r#"{"prompt":[{"type":"audio","data":"AA=="}]}"#))).is_ok()
+
+    // Advertised capabilities negotiate `.Supported` image support for both Codex and Claude Leaders.
+    let codex_caps = acp_parse_initialize_result(r#"{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}}}}"#)?
+    assert codex_caps.images == .Supported
+    assert codex_caps.resume
+    let claude_caps = acp_parse_initialize_result(r#"{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}"#)?
+    assert claude_caps.images == .Supported
 }

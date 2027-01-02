@@ -1631,17 +1631,23 @@ pub fn ssh_upload_verified_bytes_env(
     .Ok(final_path.clone())
 }
 
-pub fn ssh_put_bytes(
-    spec: HostRemoteSshSpec, remote_rel_parts: Vec<str>, bytes: [u8], transfer_timeout_ms: u64,
+pub fn ssh_put_bytes_env(
+    spec: HostRemoteSshSpec, ssh_env: Vec<str>, remote_rel_parts: Vec<str>, bytes: [u8], transfer_timeout_ms: u64,
 ) -> Result<str, str> needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
     let remote_word = match ssh_remote_path(remote_rel_parts) { .Ok(w) => w, .Err(e) => return .Err(e) }
     let look_script = ssh_build_same_size_script(remote_word, bytes.len)
-    if ssh_run_script_with_stdin_env(spec, [], look_script, .None, 30_000u64) is .Ok((code, stdout, _)) && code == 0i32 {
+    if ssh_run_script_with_stdin_env(spec, ssh_env, look_script, .None, 30_000u64) is .Ok((code, stdout, _)) && code == 0i32 {
         if ssh_after_fence(stdout) is .Some(lines) && !lines.is_empty() && lines[0] != "absent" {
             return .Ok(lines[0].clone())
         }
     }
-    ssh_upload_verified_bytes_env(spec, [], remote_word, bytes, host_sha256_hex(bytes), transfer_timeout_ms, "remote putBytes")
+    ssh_upload_verified_bytes_env(spec, ssh_env, remote_word, bytes, host_sha256_hex(bytes), transfer_timeout_ms, "remote putBytes")
+}
+
+pub fn ssh_put_bytes(
+    spec: HostRemoteSshSpec, remote_rel_parts: Vec<str>, bytes: [u8], transfer_timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Random, std.sys.Process, std.sys.Clock } {
+    ssh_put_bytes_env(spec, [], remote_rel_parts, bytes, transfer_timeout_ms)
 }
 
 pub fn ssh_send_layer_package(

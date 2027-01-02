@@ -313,3 +313,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 263  | 2027-01-02 | [Antigravity 的整轮用量漏记，分项上报少算推理](263-acp-prompt-usage.md)                                                                | 用户反馈          |
 | 264  | 2027-01-02 | [Leader 重复统计逐步读数和整轮汇总](264-leader-usage-recount.md)                                                                       | 用量复查          |
 | 265  | 2027-01-02 | [独立 Blood 主机 MCP/插件、SQL 漂移、软链与分块、ACP 及热路径缺陷与卡顿](265-blood-server-parity-perf-hardening.md)                    | 本地排查          |
+| 266  | 2027-01-02 | [远端智能体收不到图片并提示不支持视觉，受限 Leader 与任务聊天同样丢图](266-remote-image-delivery-and-vision-capability.md)             | 用户反馈          |

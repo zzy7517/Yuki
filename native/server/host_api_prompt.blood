@@ -110,17 +110,29 @@ pub fn host_parse_attachment_refs(raw_json: str, array_field: Option<str>) -> Ve
     out
 }
 
+/// Resolves the canonical attachment storage owner for a conversation:
+/// task execution conversations (`conversation.task_id IS NOT NULL`) store and claim
+/// attachments under `.Task { id: tid }` (matching `conversations.attach` & `conversations.send`);
+/// all other conversations use `.Conversation { id: conv_id }`.
+pub fn host_attachment_owner_for_conv(db: SqliteDb, conv_id: str) -> HostAttachmentOwner needs { SqliteFfi } {
+    match try host_sql_query_opt_text_1(db, "SELECT task_id FROM conversation WHERE id = ?1 LIMIT 1;", conv_id) {
+        .Ok(.Some(tid)) if !tid.is_empty() => HostAttachmentOwner.Task { id: tid },
+        _ => HostAttachmentOwner.Conversation { id: conv_id.clone() },
+    }
+}
+
 /// Delivery target and capability flags for `host_attachments_tell`.
 pub struct HostAttachmentTarget {
     pub on_this_machine: bool
     pub machine_id: Option<str>
     pub takes_images: bool
+    pub include_image_blocks: bool = true
 }
 
 /// Shared `Attachments.tell()` (`apps/host/src/attachments.ts`):
 /// - Supports both `.Conversation` and `.Task` owners (including `description_attachments`).
 /// - Local machine: verifies on-disk existence, never drops non-image files (`open it at <path>`).
-/// - Remote SSH machine: pushes bytes via `ssh_put_bytes` and reports the remote path (or
+/// - Remote SSH machine: pushes bytes via `ssh_put_bytes_env` and reports the remote path (or
 ///   `not available in this session` on push failure, never failing the turn).
 /// - Enforces `HOST_ATTACH_MAX_IMAGES = 4` and runtime vision capability (`target.takes_images`).
 pub fn host_attachments_tell(
@@ -134,13 +146,13 @@ pub fn host_attachments_tell(
     let images: Vec<AcpImageBlock> = []
     let owner_dir = owner.dir_name()
     let attach_root = std.path.join(rt.subs.data_dir, "attachments")
-    let remote_spec_opt: Option<HostRemoteSshSpec> = if !target.on_this_machine {
+    let remote_spec_opt: Option<(HostRemoteSshSpec, Vec<str>)> = if !target.on_this_machine {
         match target.machine_id {
             .Some(mid) if !mid.is_empty() => {
                 match try execution_resolve_target(db, mid, .None, rt.writer_epoch) {
                     .Ok(.RemoteSsh { owner_host_id, ssh_conn_gen, .. }) => {
                         match ssh_resolve_connected_spec(db, ssh_route_dirs(rt), mid, owner_host_id, ssh_conn_gen) {
-                            .Ok((sp, _, _)) => .Some(sp),
+                            .Ok((sp, _, ssh_env)) => .Some((sp, ssh_env)),
                             .Err(_) => .None,
                         }
                     },
@@ -177,9 +189,9 @@ pub fn host_attachments_tell(
             match try std.sys.Fs.read_into(local_path, mut buf) {
                 .Ok(_) => {
                     match remote_spec_opt {
-                        .Some(spec) => {
+                        .Some((spec, ssh_env)) => {
                             let rel: Vec<str> = ["attachments", owner_dir.clone(), "${f.id}-$stored"]
-                            match ssh_put_bytes(spec, rel, buf.view_of(), 120_000u64) {
+                            match ssh_put_bytes_env(spec, ssh_env, rel, buf.view_of(), 120_000u64) {
                                 .Ok(rpath) if !rpath.is_empty() => {
                                     placed_path = .Some(rpath)
                                     cached_bytes = .Some(move buf)
@@ -214,6 +226,10 @@ pub fn host_attachments_tell(
             lines.push("- $what: this runtime takes no images")
             continue
         }
+        if !target.include_image_blocks {
+            lines.push("- $what: open it at $final_path")
+            continue
+        }
         if images.len() >= HOST_ATTACH_MAX_IMAGES {
             lines.push("- $what: only the first $HOST_ATTACH_MAX_IMAGES images were sent")
             continue
@@ -235,6 +251,7 @@ pub fn host_attachments_tell(
                 images.push(AcpImageBlock {
                     mime_type: domain_attachments_mime_essence(f.content_type),
                     data: host_base64_encode(ib.view_of()),
+                    path: .Some(final_path.clone()),
                 })
             },
             .None => lines.push("- $what: on disk but could not be read"),
@@ -574,7 +591,8 @@ pub fn host_build_briefing(
     let bg_target = HostAttachmentTarget {
         on_this_machine: opts.target.on_this_machine,
         machine_id: opts.target.machine_id.clone(),
-        takes_images: false,
+        takes_images: opts.target.takes_images,
+        include_image_blocks: false,
     }
     let raw_rows = prompt_load_conv_rows(db, conv_id, last_seq, .None)?
     // Exclude deferred queued triggers for `me_id` other than `trigger.id` (`reply-briefing.ts`).
@@ -607,7 +625,7 @@ pub fn host_build_briefing(
 
     let earlier: Vec<str> = []
     let blocked = false
-    let owner = HostAttachmentOwner.Conversation { id: conv_id.clone() }
+    let owner = host_attachment_owner_for_conv(db, conv_id)
     for i in 0..active_rows.len() {
         let row = active_rows[i]
         if row.kind == "system" && host_clears_context(row.data_json, me_id) {
@@ -861,11 +879,12 @@ pub fn host_build_message_handoff(
     let rows = prompt_load_conv_rows(db, conv_id, 0i64, .Some(trigger.seq))?
     if rows.is_empty() { return .None }
     let name_cache: Map<str, str> = Map.new()
-    let owner = HostAttachmentOwner.Conversation { id: conv_id.clone() }
+    let owner = host_attachment_owner_for_conv(db, conv_id)
     let bg_target = HostAttachmentTarget {
         on_this_machine: target.on_this_machine,
         machine_id: target.machine_id.clone(),
-        takes_images: false,
+        takes_images: target.takes_images,
+        include_image_blocks: false,
     }
     let start: u64 = 0u64
     let seen: i64 = 0i64
@@ -1212,7 +1231,7 @@ pub fn host_compose_chat_turn_prompt(
         if has_switch || (conv.steward_id.is_some() && conv.steward_id != direct_agent_opt) {
             let bg = host_build_project_handoff(db, conv_id, trigger.seq)?
             if !bg.is_empty() {
-                let owner = HostAttachmentOwner.Conversation { id: conv_id.clone() }
+                let owner = host_attachment_owner_for_conv(db, conv_id)
                 let trig_refs = host_parse_attachment_refs(trigger.data_json, .Some("attachments"))
                 let told = if !trig_refs.is_empty() {
                     host_attachments_tell(db, rt, owner, trig_refs, target)

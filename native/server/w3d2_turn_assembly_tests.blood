@@ -1656,3 +1656,420 @@ test "Fix-Host-Core regressions: UTF-8 suffix, compact_cursor Object, launch con
         assert host_api_resolve_workspace_machine_id(db, proj_ctx, "fallback-m") == "m-prim"
     }
 }
+
+test "PM 266: post-open authoritative image capability, remote SSH image forwarding, task-chat owner, bg history path & large image path-ref" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm266-img")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        domain_conv_ensure_temp_tables(db)?
+        w3d2_setup_base_db(db, tmp.path())?
+
+        // ====================================================================
+        // 1. Task execution chat attachment owner (`host_attachment_owner_for_conv`):
+        //    `conversations.attach` & `conversations.send` store task-chat files under
+        //    `attachments/task-<tid>/`; briefing, handoff & compose MUST find them (never `deleted`).
+        // ====================================================================
+        let task_att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "task-t-img-1")
+        w3d2_write_file_bytes(std.path.join(task_att_dir, "att1-shot.png"), "PNG_TASK_SHOT")?
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, assignee_agent, machine_id, created_at, updated_at)
+               VALUES ('t-img-1', 77, 'proj-1', 'Image Task', 'Inspect screenshot', 'in_progress', 'ag-alice', 'm-prim', 100, 100);
+             INSERT INTO conversation (id, project_id, task_id, kind, name, scope, direct_agent_id, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-task-img', 'proj-1', 't-img-1', 'group', 'Task Img Chat', 'task', 'ag-alice', 'ag-alice', 4, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-task-img', 'ag-alice', 0, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES
+               ('tm-1', 'c-task-img', 1, 'message', 'user', 'done', 'earlier pic',
+                '{\"attachments\":[{\"id\":\"att1\",\"name\":\"shot.png\",\"contentType\":\"image/png\",\"size\":13}]}', 100, 100),
+               ('tm-2', 'c-task-img', 2, 'message', 'agent', 'done', 'got it', '{}', 110, 110),
+               ('tm-3', 'c-task-img', 4, 'message', 'user', 'done', 'look again',
+                '{\"attachments\":[{\"id\":\"att1\",\"name\":\"shot.png\",\"contentType\":\"image/png\",\"size\":13}]}', 120, 120);",
+        )?
+        assert host_attachment_owner_for_conv(db, "c-task-img") == HostAttachmentOwner.Task { id: "t-img-1" }
+        assert host_attachment_owner_for_conv(db, "c-non-task") == HostAttachmentOwner.Conversation { id: "c-non-task" }
+
+        let rt_plain = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_plain) }
+        let tm3 = HostBriefingRow {
+            id: "tm-3", seq: 4i64, kind: "message", author: "user", agent_id: .None, status: "done",
+            text: "look again", reply_to_id: .None,
+            data_json: "{\"attachments\":[{\"id\":\"att1\",\"name\":\"shot.png\",\"contentType\":\"image/png\",\"size\":13}]}",
+        }
+        let tgt_vis = HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true }
+        let (t_brief, _, t_b_imgs) = host_build_briefing(
+            db, rt_plain, "c-task-img", "Task Img Chat", "ag-alice", 0i64, tm3,
+            HostBriefingOpts { fresh_session: true, target: tgt_vis.clone() },
+        )?
+        assert !t_brief.contains("deleted")
+        assert !t_brief.contains("this runtime takes no images")
+        assert t_brief.contains("task-t-img-1") && t_brief.contains("open it at ")
+        assert t_b_imgs.len() == 1u64
+        assert t_b_imgs[0].mime_type == "image/png"
+        assert t_b_imgs[0].path.is_some()
+
+        // Background history message with image on vision-capable runtime MUST say `open it at`, NOT `this runtime takes no images`,
+        // and MUST NOT attach base64 bytes for old background messages!
+        let tm_followup = HostBriefingRow {
+            id: "tm-4", seq: 5i64, kind: "message", author: "user", agent_id: .None, status: "done",
+            text: "follow up without image", reply_to_id: .None, data_json: "{}",
+        }
+        let (bg_brief_vis, _, bg_imgs_vis) = host_build_briefing(
+            db, rt_plain, "c-task-img", "Task Img Chat", "ag-alice", 0i64, tm_followup,
+            HostBriefingOpts { fresh_session: true, target: tgt_vis.clone() },
+        )?
+        assert !bg_brief_vis.contains("this runtime takes no images")
+        assert bg_brief_vis.contains("open it at ") && bg_brief_vis.contains("task-t-img-1")
+        assert bg_imgs_vis.is_empty()
+
+        let .Some((bg_handoff_vis, _, bg_h_imgs)) = host_build_message_handoff(
+            db, rt_plain, "c-task-img", "ag-alice", "Alice", tm_followup, tgt_vis,
+        )? else { assert false; return }
+        assert !bg_handoff_vis.contains("this runtime takes no images")
+        assert bg_handoff_vis.contains("open it at ") && bg_handoff_vis.contains("task-t-img-1")
+        assert bg_h_imgs.is_empty()
+
+        // Vision-off runtime STILL reports `this runtime takes no images` for background images.
+        let tgt_novis = HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: false }
+        let (bg_brief_novis, _, bg_imgs_novis) = host_build_briefing(
+            db, rt_plain, "c-task-img", "Task Img Chat", "ag-alice", 0i64, tm_followup,
+            HostBriefingOpts { fresh_session: true, target: tgt_novis },
+        )?
+        assert bg_brief_novis.contains("this runtime takes no images")
+        assert bg_imgs_novis.is_empty()
+
+        // Switched-agent project handoff (`host_compose_chat_turn_prompt`) also resolves `.Task` owner!
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at)
+               VALUES ('tm-sw', 'c-task-img', 3, 'system', 'user', 'done', '', '{\"event\":\"agent_switched\"}', 115, 115);",
+        )?
+        let .Some(alice_row) = host_db_get_agent(db, "ag-alice")? else { assert false; return }
+        let composed_task = host_compose_chat_turn_prompt(
+            db, mut rt_plain, "c-task-img", alice_row, "tm-3", 0i64, .None, tmp.path(), tgt_vis, .None, 200i64,
+        )?
+        assert !composed_task.prompt.contains("deleted")
+        assert composed_task.prompt.contains("task-t-img-1")
+        assert composed_task.images.len() == 1u64
+
+        // ====================================================================
+        // 2. Local ACP post-open authoritative `takes_images`:
+        //    - `promptCapabilities.image: false`: MUST NOT crash with `refusing image prompt input`;
+        //      degrades gracefully to `this runtime takes no images` with 0 image blocks!
+        //    - `promptCapabilities.image: true`: delivers `{"type":"image","mimeType":"image/png","data":...}`
+        //      and `open it at <path>`!
+        // ====================================================================
+        let chat_att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "c-loc-img")
+        w3d2_write_file_bytes(std.path.join(chat_att_dir, "loc1-pic.png"), "PNG_LOCAL_BYTES")?
+        let vis_att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "c-loc-vis")
+        w3d2_write_file_bytes(std.path.join(vis_att_dir, "loc2-pic.png"), "PNG_LOCAL_BYTES")?
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, direct_agent_id, steward_id, own_context, last_seq, created_at, updated_at) VALUES
+               ('c-loc-img', 'proj-1', 'group', 'LocalImgNoVis', 'project', 'ag-alice', 'ag-alice', 1, 2, 100, 100),
+               ('c-loc-vis', 'proj-1', 'group', 'LocalImgVis', 'project', 'ag-alice', 'ag-alice', 1, 2, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES
+               ('c-loc-img', 'ag-alice', 0, 100),
+               ('c-loc-vis', 'ag-alice', 0, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, status, text, reply_to_id, data, created_at, updated_at) VALUES
+               ('lu-1', 'c-loc-img', 1, 'message', 'user', NULL, 'done', 'check img no-vis', NULL,
+                '{\"attachments\":[{\"id\":\"loc1\",\"name\":\"pic.png\",\"contentType\":\"image/png\",\"size\":15}]}', 100, 100),
+               ('lr-1', 'c-loc-img', 2, 'message', 'agent', 'ag-alice', 'working', '', 'lu-1', '{}', 101, 101),
+               ('lu-2', 'c-loc-vis', 1, 'message', 'user', NULL, 'done', 'check img with-vis', NULL,
+                '{\"attachments\":[{\"id\":\"loc2\",\"name\":\"pic.png\",\"contentType\":\"image/png\",\"size\":15}]}', 102, 102),
+               ('lr-2', 'c-loc-vis', 2, 'message', 'agent', 'ag-alice', 'working', '', 'lu-2', '{}', 103, 103);",
+        )?
+
+        let novis_log = std.path.join(tmp.path(), "novis-prompt.jsonl")
+        let novis_body = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-novis-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" > "$PROMPT_LOG"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-novis-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"novis-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let novis_script = "PROMPT_LOG='${novis_log}'\n${novis_body}"
+        let rt_novis = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", novis_script], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_novis) }
+        let res_novis = api_run_reply(db, mut rt_novis, "lr-1", 300i64)?
+        assert res_novis is .Ok { .. }
+        for _ in 0..40 {
+            let b = std.mem.replace(mut rt_novis.sessions[0].backend, .Closed)
+            let saw_end = false
+            match move b {
+                .Local { client } => {
+                    for ev in move client.poll_events(50u64) {
+                        if ev.payload is .TurnEnded { .. } { saw_end = true }
+                    }
+                    api_restore_backend(mut rt_novis.sessions[0], .Local { client: move client })
+                },
+                other => api_restore_backend(mut rt_novis.sessions[0], move other),
+            }
+            if saw_end { break }
+        }
+        let novis_received = std.sys.Fs.read_text(novis_log)?
+        assert novis_received.contains("this runtime takes no images")
+        assert !novis_received.contains("\"type\":\"image\"")
+
+        let vis_log = std.path.join(tmp.path(), "vis-prompt.jsonl")
+        let vis_body = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":true}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-vis-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" > "$PROMPT_LOG"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-vis-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"vis-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let vis_script = "PROMPT_LOG='${vis_log}'\n${vis_body}"
+        let rt_vis = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", vis_script], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_vis) }
+        let res_vis = api_run_reply(db, mut rt_vis, "lr-2", 400i64)?
+        assert res_vis is .Ok { .. }
+        for _ in 0..40 {
+            let b = std.mem.replace(mut rt_vis.sessions[0].backend, .Closed)
+            let saw_end = false
+            match move b {
+                .Local { client } => {
+                    for ev in move client.poll_events(50u64) {
+                        if ev.payload is .TurnEnded { .. } { saw_end = true }
+                    }
+                    api_restore_backend(mut rt_vis.sessions[0], .Local { client: move client })
+                },
+                other => api_restore_backend(mut rt_vis.sessions[0], move other),
+            }
+            if saw_end { break }
+        }
+        let vis_received = std.sys.Fs.read_text(vis_log)?
+        assert vis_received.contains("\"type\":\"image\"")
+        assert vis_received.contains("\"mimeType\":\"image/png\"")
+        assert vis_received.contains(host_base64_encode(host_str_bytes("PNG_LOCAL_BYTES").view_of()))
+        assert vis_received.contains("open it at ")
+        assert !vis_received.contains("this runtime takes no images")
+
+        // ====================================================================
+        // 3. Remote SSH image delivery end-to-end (`api_run_reply` -> `api_start_acp_turn`
+        //    -> `ssh_put_bytes_env` -> `api_remote_build_prompt_params` -> `.Remote` bridge):
+        //    MUST NOT emit `this runtime takes no images` and MUST NOT reject with
+        //    `remote SSH sessions do not support inline image attachments yet`!
+        // ====================================================================
+        let rem_home = std.path.join(tmp.path(), "remote-home")
+        std.sys.Fs.make_dir_all(rem_home)?
+        let rem_att_local = std.path.join(std.path.join(tmp.path(), "attachments"), "c-rem-img")
+        w3d2_write_file_bytes(std.path.join(rem_att_local, "r1-graviton.png"), "PNG_REMOTE_GRAVITON")?
+
+        // Fake `ssh` executable in isolated TempDir bin dir (scoped via `std.sys.Env.Test`).
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let fake_ssh = std.path.join(bin_dir, "ssh")
+        w3d2_write_file_bytes(
+            fake_ssh,
+            "#!/bin/sh\nset -e\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"-G\" ]; then printf 'hostname 127.0.0.1\\nport 22\\n'; exit 0; fi\ndone\nlast=\"\"\nfor a in \"$$@\"; do last=\"$$a\"; done\nHOME='${rem_home}' exec /bin/sh -c \"$$last\"\n",
+        )?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_ssh)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        // Fake `remote-daemon` stdio-bridge child in TempDir speaking Yuki 13-byte wire frames:
+        // records `session.control(op: "prompt")` JSON and replies `accepted`.
+        let rem_log = std.path.join(tmp.path(), "remote-prompt.json")
+        let fake_daemon_py = std.path.join(tmp.path(), "fake-remote-daemon.py")
+        w3d2_write_file_bytes(
+            fake_daemon_py,
+            "import json, struct, sys\nlog_path = sys.argv[1]\nwhile True:\n    hdr = sys.stdin.buffer.read(13)\n    if len(hdr) < 13: break\n    kind, fid, ack, length = struct.unpack('>BIII', hdr)\n    body = sys.stdin.buffer.read(length)\n    if kind != 1: continue\n    msg = json.loads(body.decode('utf-8'))\n    mid = msg.get('id')\n    if msg.get('method') == 'session.control':\n        with open(log_path, 'wb') as f: f.write(body)\n        resp = json.dumps({'jsonrpc':'2.0','id':mid,'result':{'kind':'accepted','seq':1,'requestId':'rq-1','turnId':'rr-1'}}).encode('utf-8')\n        sys.stdout.buffer.write(struct.pack('>BIII', 1, fid, 1, len(resp)) + resp)\n        sys.stdout.buffer.flush()\n",
+        )?
+
+        let rem_meta = "{\"remoteRoot\":\"${rem_home}/.yuki-remote\",\"sshBin\":\"${fake_ssh}\"}"
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+               VALUES ('m-ssh-img', 'ssh', 'GravitonBox', 'online', 'fp-grav', '${rem_home}', 'linux', 100, 100);
+             INSERT INTO ssh_host (id, machine_id, host, port, username, source, created_at, updated_at)
+               VALUES ('ssh-img', 'm-ssh-img', 'graviton.example', 22, 'dev', 'manual', 100, 100);
+             INSERT INTO ssh_connection (host_id, status, attempts, at, kept)
+               VALUES ('ssh-img', 'connected', 1, 100, 0);
+             INSERT INTO ssh_host_runtime (host_id, remote_meta_json, conn_gen, updated_at)
+               VALUES ('ssh-img', '${rem_meta}', 1, 100);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at)
+               VALUES ('proj-rem', 'local', 'm-ssh-img', 'RemProj', 'project', 0, 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('dir-rem', 'm-ssh-img', '${rem_home}', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position)
+               VALUES ('proj-rem', 'dir-rem', 0);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-grav', 'graviton', 'antigravity', 'gemini-4-neon', 'm-ssh-img', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, direct_agent_id, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-rem-img', 'proj-rem', 'group', 'GravitonChat', 'project', 'ag-grav', 'ag-grav', 2, 100, 100);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, cwd, model, purpose, created_at, updated_at)
+               VALUES ('sess-rem-grav', 'ag-grav', 'c-rem-img', 'proj-rem', 'antigravity', '${rem_home}', 'gemini-4-neon', 'chat', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('c-rem-img', 'ag-grav', 'sess-rem-grav', 0, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, status, text, reply_to_id, data, created_at, updated_at) VALUES
+               ('ru-1', 'c-rem-img', 1, 'message', 'user', NULL, 'done', 'what is in this image?', NULL,
+                '{\"attachments\":[{\"id\":\"r1\",\"name\":\"graviton.png\",\"contentType\":\"image/png\",\"size\":19}]}', 100, 100),
+               ('rr-1', 'c-rem-img', 2, 'message', 'agent', 'ag-grav', 'working', '', 'ru-1', '{}', 101, 101);",
+        )?
+
+        let py_cmd = std.sys.command("python3")
+        std.sys.arg(mut py_cmd, fake_daemon_py)
+        std.sys.arg(mut py_cmd, rem_log)
+        let rem_child = std.sys.spawn_io(
+            py_cmd,
+            std.sys.SpawnOptions {
+                stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+                own_group: true, reset_sigpipe: true, detached: false,
+            },
+        )?
+        let rem_child_pid = rem_child.pid()
+        let rem_caps = DriverCapabilities.default_acp("1", true, .Supported, ["stdio"], .NoTerminalEvent)
+        let rem_bridge = HostRemoteBridge {
+            machine_id: "m-ssh-img",
+            ssh_host_id: "ssh-img",
+            owner_host_id: "primary",
+            ssh_conn_gen: 1u64,
+            remote_conn_gen: 1u64,
+            remote_native_id: "nat-rem-grav-1",
+            remote_caps: ["session.control"],
+            capabilities: rem_caps,
+            child_pid: rem_child_pid,
+            child: move rem_child,
+            stdout_buf: std.bytes.Bytes.new(),
+            stderr_buf: AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES),
+            next_rpc_id: 1i64,
+            next_frame_id: 1u32,
+            ack_count: 0u32,
+            last_acked_sent: 0u32,
+            last_remote_seq: 0i64,
+            pending_final_batch_seq: .None,
+            pending_final_turn_id: .None,
+            pending_final_to_seq: 0i64,
+            pending_events: [],
+            exited: false,
+        }
+        let rem_eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity {
+                session_id: "sess-rem-grav", native_id: "nat-rem-grav-1",
+                runtime: "antigravity", conn_gen: 1u64, instance_id: 1u64,
+            },
+            purpose: .Chat, restricted: false,
+            capabilities: SessionCapabilities {
+                steer: false, queue: true, withdraw: true, stop_task: false, resume: true,
+                images: .Some(true), subagent_no_terminal: true,
+            },
+            model: "gemini-4-neon", scope: .Solo,
+            persisted_committed_seq: .None, persisted_baseline: .None,
+            charged_unknown: false, now_ms: 100i64,
+        })
+        let rt_rem = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_rem) }
+        rt_rem.sessions.push(HostLiveSession {
+            session_id: "sess-rem-grav",
+            conversation_id: .Some("c-rem-img"),
+            task_id: .None, task_run_id: .None, schedule_id: .None, schedule_run_id: .None,
+            agent_id: "ag-grav", provider: "antigravity", model: "gemini-4-neon",
+            conn_gen: 1u64, active_dispatch_key: .None, active_fence: .None, driver_turn_fence: .None,
+            pending_dispatch_key: .None, pending_fence: .None, last_commit_ack_json: .None,
+            engine: rem_eng, backend: .Remote { bridge: move rem_bridge },
+            cli_lease_id: .None, active_turn_id: .None, active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(),
+            turn_input_tokens: 0, turn_output_tokens: 0,
+            cumulative_input_tokens: 0, cumulative_output_tokens: 0,
+            remote_seq: 0, usage_seq: 0, pending_commit: .None,
+            open_model_override: .None, open_leader: false, open_profile_id: .None,
+            open_dirs: [], open_rust_sig: "off", inline_instructions: .None,
+        })
+
+        let rem_res = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            api_run_reply(db, mut rt_rem, "rr-1", 500i64)?
+        }
+        assert rem_res is .Ok { .. }
+        let rem_received = std.sys.Fs.read_text(rem_log)?
+        assert !rem_received.contains("this runtime takes no images")
+        assert rem_received.contains("open it at ") && rem_received.contains("r1-graviton.png")
+        assert rem_received.contains("\"images\"")
+        assert rem_received.contains("\"mimeType\":\"image/png\"")
+        assert rem_received.contains(host_base64_encode(host_str_bytes("PNG_REMOTE_GRAVITON").view_of()))
+
+        // ====================================================================
+        // 4. Large image (> 2.5 MiB base64) switches to compact `{ mimeType, path }`
+        //    under `WIRE_MAX_PAYLOAD_BYTES` (4 MiB), and `broker_parse_prompt_images`
+        //    reads & base64-encodes a real PNG while rejecting non-image bytes,
+        //    relative/`..` paths, non-raster MIME types, and symlinks!
+        // ====================================================================
+        let real_png_bytes = host_base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")?
+        let big_file = std.path.join(tmp.path(), "big-screen.png")
+        std.sys.Fs.write_atomic(big_file, real_png_bytes.view_of())?
+        let big_b64_buf = std.bytes.Bytes.with_capacity(2_700_000u64)
+        for _ in 0..27_000 {
+            big_b64_buf.push_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        }
+        let big_img = AcpImageBlock {
+            mime_type: "image/png",
+            data: big_b64_buf.into_str_lossy(),
+            path: .Some(big_file.clone()),
+        }
+        let broker_big_json = host_broker_encode_prompt_args(HostBrokerPromptArgs {
+            turn_id: "t-big", input: "see big screenshot", dispatch_key: "dk-big", run_token: "rt-big",
+        }, [big_img])
+        assert broker_big_json.len() < 4096u64
+        assert broker_big_json.contains("\"path\"")
+        assert !broker_big_json.contains("AAAAAAAAAA")
+        let bb = host_str_bytes(broker_big_json)
+        let bcur = std.json.Cursor.new(bb.view_of())
+        let .Ok(.Some(bdoc)) = try bcur.next_doc() else { assert false; return }
+        let parsed_big = match broker_parse_prompt_images(.Some(bdoc)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert parsed_big.len() == 1u64
+        assert parsed_big[0].mime_type == "image/png"
+        assert parsed_big[0].data == host_base64_encode(real_png_bytes.view_of())
+
+        // Negative hardening checks for `{ mimeType, path }`:
+        // (a) Non-image file bytes claimed as image/png MUST fail media-header check.
+        let secret_txt = std.path.join(tmp.path(), "not-an-image.txt")
+        w3d2_write_file_bytes(secret_txt, "SECRET_TOKEN=not-a-png")?
+        let bad_magic_json = "{\"images\":[{\"mimeType\":\"image/png\",\"path\":${std.json.encode<str>(secret_txt)}}]}"
+        assert broker_parse_prompt_images(.Some(std.json.Cursor.new(bad_magic_json))) is .Err(_)
+
+        // (b) Non-raster image/* MIME type MUST NOT bypass magic-header check.
+        let bad_mime_json = "{\"images\":[{\"mimeType\":\"image/x-custom\",\"path\":${std.json.encode<str>(secret_txt)}}]}"
+        assert broker_parse_prompt_images(.Some(std.json.Cursor.new(bad_mime_json))) is .Err(_)
+
+        // (c) Relative path and `..` traversal path MUST be rejected.
+        let rel_json = "{\"images\":[{\"mimeType\":\"image/png\",\"path\":\"relative/pic.png\"}]}"
+        assert broker_parse_prompt_images(.Some(std.json.Cursor.new(rel_json))) is .Err(_)
+        let dotdot_path = "${tmp.path()}/../big-screen.png"
+        let dotdot_json = "{\"images\":[{\"mimeType\":\"image/png\",\"path\":${std.json.encode<str>(dotdot_path)}}]}"
+        assert broker_parse_prompt_images(.Some(std.json.Cursor.new(dotdot_json))) is .Err(_)
+
+        // (d) Symlink pointing to a real PNG MUST be rejected via lstat/O_NOFOLLOW.
+        let link_png = std.path.join(tmp.path(), "symlink-pic.png")
+        let ln_cmd = std.sys.command("ln")
+        std.sys.arg(mut ln_cmd, "-s")
+        std.sys.arg(mut ln_cmd, big_file)
+        std.sys.arg(mut ln_cmd, link_png)
+        let _ = std.sys.Process.run(ln_cmd)?
+        let link_json = "{\"images\":[{\"mimeType\":\"image/png\",\"path\":${std.json.encode<str>(link_png)}}]}"
+        assert broker_parse_prompt_images(.Some(std.json.Cursor.new(link_json))) is .Err(_)
+    }
+}

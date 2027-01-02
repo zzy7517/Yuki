@@ -44,8 +44,16 @@ priv fn acp_drain_stderr(mut child: std.sys.IoChild, mut stderr_buf: AcpRedacted
 }
 
 priv fn acp_write_line(mut child: std.sys.IoChild, line: str) fails { ServerError } {
+    acp_write_line_capped(mut child, line, ACP_MAX_LINE_BYTES)?
+}
+
+priv fn acp_write_prompt_line(mut child: std.sys.IoChild, line: str) fails { ServerError } {
+    acp_write_line_capped(mut child, line, ACP_MAX_PROMPT_LINE_BYTES)?
+}
+
+priv fn acp_write_line_capped(mut child: std.sys.IoChild, line: str, max_bytes: u64) fails { ServerError } {
     let wire = std.bytes.Bytes.with_capacity(line.len() + 1)
-    encode_line_frame(mut wire, line, ACP_MAX_LINE_BYTES)?
+    encode_line_frame(mut wire, line, max_bytes)?
     try {
         child.write_all(wire.view_of())?
     } catch {
@@ -676,7 +684,11 @@ pub fn AcpClient.start_prompt_with_images(
     let line = acp_encode_session_prompt_blocks(
         rpc_id, client.machine.native_id, text, images.view_of(), client.machine.capabilities.images, meta,
     )?
-    acp_write_line(mut client.child, line)?
+    if images.is_empty() {
+        acp_write_line(mut client.child, line)?
+    } else {
+        acp_write_prompt_line(mut client.child, line)?
+    }
     client.next_rpc_id += 1
     let events = client.machine.begin_turn(turn_id, acp_now_ms())
     if !meta.is_empty() { client.latest_goal_request = "" }
