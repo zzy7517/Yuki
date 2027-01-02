@@ -197,6 +197,26 @@ test("the files of one folder are in the same order whatever the machine's local
   expect(names(tree)).toEqual(["Alpha.ts", "beta.ts", "zeta.ts"]);
 });
 
+test("trailing-slash entries (untracked dirs/submodules) sort alphabetically alongside sibling files", () => {
+  const nested = treeOf([
+    change("src/z/"),
+    change("src/a/"),
+    change("src/m.ts"),
+  ]);
+  expect(names(nested)).toEqual(["src"]);
+  expect(names(folder(nested[0]).children)).toEqual([
+    "src/a/",
+    "src/m.ts",
+    "src/z/",
+  ]);
+
+  const topLevel = treeOf([change("z/"), change("a.ts"), change("a/")]);
+  expect(names(topLevel)).toEqual(["a/", "a.ts", "z/"]);
+
+  const tieBreak = treeOf([change("src/a/"), change("src/a")]);
+  expect(names(folder(tieBreak[0]).children)).toEqual(["src/a", "src/a/"]);
+});
+
 test("flattenVisibleTree skips collapsed subtrees and emits stable depth-ordered rows", () => {
   const tree = treeOf([
     change("README.md"),

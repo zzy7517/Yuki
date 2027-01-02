@@ -113,7 +113,15 @@ export function isFolder<T extends { path: string }>(
 const pathCollator = new Intl.Collator(undefined, { sensitivity: "base" });
 
 function siblingName<T extends { path: string }>(node: TreeNode<T>): string {
-  return isFolder(node) ? node.name : baseName(node.path);
+  if (isFolder(node)) {
+    return node.name;
+  }
+  const path = node.path;
+  let end = path.length;
+  while (end > 0 && path[end - 1] === "/") {
+    end -= 1;
+  }
+  return path.slice(path.lastIndexOf("/", end - 1) + 1, end);
 }
 
 /**
@@ -192,7 +200,8 @@ export function treeOf<T extends { path: string }>(
         (a, b) =>
           // A folder before a file (so a folder, which `isFolder` says yes to, sorts lower).
           Number(isFolder(b)) - Number(isFolder(a)) ||
-          pathCollator.compare(siblingName(a), siblingName(b)),
+          pathCollator.compare(siblingName(a), siblingName(b)) ||
+          pathCollator.compare(a.path, b.path),
       );
     }
     let count = 0;
