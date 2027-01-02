@@ -20,6 +20,7 @@ import { invokePluginSlash, matchPluginSlash } from "../../plugins";
 import type { useArtifactsList } from "../../services/artifacts";
 import { isPendingMainChat } from "../../services/conversation-kind";
 import type { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import { extractArtifactCitations } from "./artifact-annotation";
 import {
@@ -255,13 +256,13 @@ export function createComposerOutboxController(options: {
     mentions: string[];
     sticky: string[] | "everyone" | undefined;
   };
-  editor: () => EditorHandle;
-  out: ReturnType<typeof serialize>;
+  editor: () => Pick<EditorHandle, "doc" | "insert" | "focus">;
+  out: Pick<ReturnType<typeof serialize>, "state" | "read">;
   flushDraft: (immediate?: boolean) => void;
   runProgrammaticEdit: (fn: () => void) => void;
   clearEditorProgrammatically: () => void;
   setDocProgrammatically: (doc: DocNode) => void;
-  artifactsList: ArtifactsList;
+  artifactsList: Pick<ArtifactsList, "items">;
   controlGoal: (command: string) => boolean;
   onResetContext?: () => (() => Promise<boolean>) | undefined;
 }) {
@@ -269,6 +270,39 @@ export function createComposerOutboxController(options: {
   const outgoing = (): Outgoing[] => store.outgoing();
   const editingQueued = signal<QueuedEditSession | undefined>();
   const savingQueuedEdit = signal(false);
+  let disposed = false;
+  let editLockSeq = 0;
+
+  function unlockQueuedLease(messageId: string): void {
+    if (
+      hostIdentity(untracked(host.address)) === origin &&
+      untracked(host.status) === "open" &&
+      untracked(() => host.can("conversations.editQueuedUnlock"))
+    ) {
+      const release = async (): Promise<void> => {
+        try {
+          await host.call("conversations", "editQueuedUnlock", {
+            conversationId,
+            messageId,
+          });
+        } catch {
+          // Best-effort lease release; server lease expires automatically if offline.
+        }
+      };
+      void release();
+    }
+  }
+
+  cleanup(() => {
+    disposed = true;
+    editLockSeq += 1;
+    const session = untracked(editingQueued);
+    if (session) {
+      editingQueued.set(undefined);
+      restoreStashedDoc(session.stashedDoc);
+      unlockQueuedLease(session.messageId);
+    }
+  });
 
   function cloneDoc(doc: DocNode | null | undefined): DocNode | null {
     if (!doc || isBlankDoc(doc)) {
@@ -299,29 +333,36 @@ export function createComposerOutboxController(options: {
       options.editor().focus();
       return true;
     }
+    const req = ++editLockSeq;
     try {
       const answer = await host.call<ConversationResults["editQueuedLock"]>(
         "conversations",
         "editQueuedLock",
         { conversationId, messageId: message.id },
       );
+      if (
+        disposed ||
+        req !== editLockSeq ||
+        hostIdentity(untracked(host.address)) !== origin
+      ) {
+        if (answer.locked) {
+          unlockQueuedLease(message.id);
+        }
+        return false;
+      }
       if (!answer.locked) {
         heldQueue.setNotice(uiText("queueEditCannotLock"));
         options.editor().focus();
         return false;
       }
-      // If switching from another queued row, unlock the previous one while keeping the
-      // original user draft stashed from before queued editing began.
-      const stashedDoc = current
-        ? current.stashedDoc
+      // Re-read the active session after awaiting the RPC so concurrent switches or cancels
+      // never lose the original user draft or leak the previous message's lock.
+      const activeSession = untracked(editingQueued);
+      const stashedDoc = activeSession
+        ? activeSession.stashedDoc
         : cloneDoc(options.editor().doc());
-      if (current) {
-        void host
-          .call("conversations", "editQueuedUnlock", {
-            conversationId,
-            messageId: current.messageId,
-          })
-          .catch(() => {});
+      if (activeSession && activeSession.messageId !== message.id) {
+        unlockQueuedLease(activeSession.messageId);
       }
       const blocks = Array.isArray(message.data.blocks)
         ? (message.data.blocks as PasteRange[])
@@ -342,6 +383,9 @@ export function createComposerOutboxController(options: {
       options.editor().focus();
       return true;
     } catch (error) {
+      if (disposed || req !== editLockSeq) {
+        return false;
+      }
       heldQueue.setNotice(
         uiText("queuePullFailed", { reason: problemText(error) }),
       );
@@ -351,21 +395,19 @@ export function createComposerOutboxController(options: {
   }
 
   function cancelQueuedEdit(opts?: { unlock?: boolean }): void {
+    editLockSeq += 1;
     const session = untracked(editingQueued);
     if (!session) {
       return;
     }
     editingQueued.set(undefined);
     restoreStashedDoc(session.stashedDoc);
-    if (opts?.unlock !== false && host.can("conversations.editQueuedUnlock")) {
-      void host
-        .call("conversations", "editQueuedUnlock", {
-          conversationId,
-          messageId: session.messageId,
-        })
-        .catch(() => {});
+    if (opts?.unlock !== false) {
+      unlockQueuedLease(session.messageId);
     }
-    options.editor().focus();
+    if (!disposed) {
+      options.editor().focus();
+    }
   }
 
   async function saveQueuedEdit(): Promise<boolean> {
@@ -403,6 +445,9 @@ export function createComposerOutboxController(options: {
             : {}),
         },
       );
+      if (disposed) {
+        return answer.saved;
+      }
       if (!answer.saved) {
         // The row already ran or vanished while saving: keep edited text as an ordinary draft.
         keepAsOrdinaryDraftAfterSend();
@@ -413,9 +458,11 @@ export function createComposerOutboxController(options: {
       options.editor().focus();
       return true;
     } catch (error) {
-      heldQueue.setNotice(
-        uiText("queueEditSaveFailed", { reason: problemText(error) }),
-      );
+      if (!disposed) {
+        heldQueue.setNotice(
+          uiText("queueEditSaveFailed", { reason: problemText(error) }),
+        );
+      }
       return false;
     } finally {
       savingQueuedEdit.set(false);
@@ -543,6 +590,9 @@ export function createComposerOutboxController(options: {
     const onResetContext = options.onResetContext?.();
     if (onResetContext) {
       const ok = await onResetContext();
+      if (disposed || hostIdentity(untracked(host.address)) !== origin) {
+        return;
+      }
       if (ok) {
         options.clearEditorProgrammatically();
         editor.focus();
@@ -558,10 +608,16 @@ export function createComposerOutboxController(options: {
     }
     try {
       await host.call("conversations", "resetContext", { conversationId });
+      if (disposed || hostIdentity(untracked(host.address)) !== origin) {
+        return;
+      }
       options.clearEditorProgrammatically();
       editor.focus();
       showToast({ title: uiText("contextClearedToast") });
     } catch (problem) {
+      if (disposed || hostIdentity(untracked(host.address)) !== origin) {
+        return;
+      }
       showToast({
         title: uiText("resetContextFailed"),
         body: problemText(problem),
@@ -695,7 +751,9 @@ export function createComposerOutboxController(options: {
           })
           .catch(() => {});
       }
-      showToast({ title: uiText("stoppedKeptInTimeline") });
+      if (!disposed && hostIdentity(untracked(host.address)) === origin) {
+        showToast({ title: uiText("stoppedKeptInTimeline") });
+      }
       return;
     }
     if (canRetract && host.status() === "open") {
@@ -714,6 +772,9 @@ export function createComposerOutboxController(options: {
       } catch {
         return;
       }
+    }
+    if (disposed || hostIdentity(untracked(host.address)) !== origin) {
+      return;
     }
     restore(message);
   }

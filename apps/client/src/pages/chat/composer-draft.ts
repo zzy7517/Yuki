@@ -134,6 +134,49 @@ function createDraft(
   const ready = signal(false);
   /** Messages the host took whose row has not come yet: they stay where they were shown. */
   const landed = signal<Record<string, Landed>>({});
+  const landedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function clearLandedTimers(): void {
+    for (const timer of landedTimers.values()) {
+      clearTimeout(timer);
+    }
+    landedTimers.clear();
+  }
+
+  function settleLanded(ids: readonly string[]): void {
+    for (const id of ids) {
+      const timer = landedTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        landedTimers.delete(id);
+      }
+    }
+    const all = landed();
+    if (!ids.some((id) => id in all)) {
+      return;
+    }
+    const next = { ...all };
+    for (const id of ids) {
+      delete next[id];
+    }
+    landed.set(next);
+  }
+
+  function markLanded(id: string, item: Landed): void {
+    const existing = landedTimers.get(id);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+    }
+    landed.update((all) => ({ ...all, [id]: item }));
+    // A row that never comes to this window (taken back from another one) goes all the same.
+    landedTimers.set(
+      id,
+      setTimeout(() => {
+        landedTimers.delete(id);
+        settleLanded([id]);
+      }, LANDED_FOR_MS),
+    );
+  }
   /** A failed message the reader chose to edit: the composer takes it back into the box. */
   const editing = signal<Outgoing | undefined>();
   /**
@@ -200,6 +243,7 @@ function createDraft(
     const pending = writes;
     void pending.then(() => {
       if (unused() && writes === pending && opened.get(key) === entry) {
+        clearLandedTimers();
         opened.delete(key);
       }
     });
@@ -494,18 +538,10 @@ function createDraft(
       });
     },
     edit,
+    /** Record a sent message as landed with a bounded fallback timer cleared on early settle. */
+    markLanded,
     /** The rows of these landed messages have come: they show as the host's from now on. */
-    settle(ids: readonly string[]): void {
-      const all = landed();
-      if (!ids.some((id) => id in all)) {
-        return;
-      }
-      const next = { ...all };
-      for (const id of ids) {
-        delete next[id];
-      }
-      landed.set(next);
-    },
+    settle: settleLanded,
     /** Attachments of a message brought back to edit: uploaded already. */
     remember: queue.remember,
     /** Takes back uploads the sent message did not carry (blocks taken out before sending). */
@@ -690,24 +726,22 @@ export async function drainOutbox(
         }
         markConversationDraftAccepted(origin, conversationId);
         // Shown where the host put it until its row comes (it may have come already).
-        store.landed.update((all) => ({
-          ...all,
-          [message.id]: {
-            message,
-            held:
-              sent.message.data.held === true &&
-              Array.isArray(sent.message.data.woke)
-                ? (sent.message.data.woke as string[])
-                : [],
-          },
-        }));
+        store.markLanded(message.id, {
+          message,
+          held:
+            sent.message.data.held === true &&
+            Array.isArray(sent.message.data.woke)
+              ? sent.message.data.woke.filter(
+                  (entry): entry is string => typeof entry === "string",
+                )
+              : [],
+        });
         void edit({ outgoing: removeOutgoing(outgoing(), message.id) });
-        // A row that never comes to this window (taken back from another one) goes all the same.
-        setTimeout(() => {
-          store.settle([message.id]);
-        }, LANDED_FOR_MS);
         return;
       } catch (cause) {
+        if (hostIdentity(host.address()) !== origin) {
+          return;
+        }
         if (
           cause instanceof WireError &&
           cause.code !== "server" &&
@@ -716,6 +750,9 @@ export async function drainOutbox(
           await new Promise((resolve) => {
             setTimeout(resolve, 1000 * 2 ** (attempt - 1));
           });
+          if (hostIdentity(host.address()) !== origin) {
+            return;
+          }
           continue;
         }
         const failure =
