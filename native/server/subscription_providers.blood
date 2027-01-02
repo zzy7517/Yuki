@@ -458,7 +458,10 @@ priv fn dsub_vibe_read_api_key(
     let auth_mech_env = dsub_env_get(env_pairs, "VIBE_AUTH_MECHANISM") ?? ""
     if auth_mech_env != "api_key" && !home.is_empty() {
         let auth_path = std.path.join(home, "auth_mechanism.json")
-        match try std.sys.Fs.stat(auth_path) {
+        match try {
+            let st = std.sys.Fs.lstat(auth_path)?
+            if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(auth_path)?)? } else { st }
+        } {
             .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
             .Err(_) => return .None,
             .Ok(_) => {

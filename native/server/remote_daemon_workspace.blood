@@ -85,17 +85,37 @@ pub fn remote_w3b1a_patch_hello(hello_json: str) -> str {
 // ============================================================================
 
 priv fn rws_is_common_git_dir(git_dir: str) -> bool needs { std.sys.Fs } {
-    let head_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "HEAD")) { .Ok(s) => s.kind == .File, .Err(_) => false }
+    let head_p = std.path.join(git_dir, "HEAD")
+    let head_ok = match try {
+        let s = std.sys.Fs.lstat(head_p)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(head_p)?)? } else { s }
+    } { .Ok(s) => s.kind == .File, .Err(_) => false }
     if !head_ok { return false }
-    let obj_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "objects")) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+    let obj_p = std.path.join(git_dir, "objects")
+    let obj_ok = match try {
+        let s = std.sys.Fs.lstat(obj_p)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(obj_p)?)? } else { s }
+    } { .Ok(s) => s.kind == .Dir, .Err(_) => false }
     if !obj_ok { return false }
-    match try std.sys.Fs.stat(std.path.join(git_dir, "refs")) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+    let refs_p = std.path.join(git_dir, "refs")
+    match try {
+        let s = std.sys.Fs.lstat(refs_p)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(refs_p)?)? } else { s }
+    } { .Ok(s) => s.kind == .Dir, .Err(_) => false }
 }
 
 priv fn rws_is_git_dir(git_dir: str) -> bool needs { std.sys.Fs } {
     if rws_is_common_git_dir(git_dir) { return true }
-    let head_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "HEAD")) { .Ok(s) => s.kind == .File, .Err(_) => false }
-    let comm_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "commondir")) { .Ok(s) => s.kind == .File, .Err(_) => false }
+    let head_p = std.path.join(git_dir, "HEAD")
+    let head_ok = match try {
+        let s = std.sys.Fs.lstat(head_p)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(head_p)?)? } else { s }
+    } { .Ok(s) => s.kind == .File, .Err(_) => false }
+    let comm_p = std.path.join(git_dir, "commondir")
+    let comm_ok = match try {
+        let s = std.sys.Fs.lstat(comm_p)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(comm_p)?)? } else { s }
+    } { .Ok(s) => s.kind == .File, .Err(_) => false }
     if !head_ok || !comm_ok { return false }
     let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(git_dir, "commondir"))?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
     let .Some(raw_s) = raw_opt else { return false }
@@ -117,7 +137,10 @@ priv fn rws_parse_gitdir_file(base: str, content: str) -> Option<str> {
 /// Returns: 0 = absent, 1 = invalid, 2 = valid worktree marker.
 priv fn rws_worktree_marker(worktree: str) -> i32 needs { std.sys.Fs } {
     let dot_git = std.path.join(worktree, ".git")
-    let st = match try std.sys.Fs.stat(dot_git) {
+    let st = match try {
+        let s = std.sys.Fs.lstat(dot_git)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(dot_git)?)? } else { s }
+    } {
         .Ok(s) => s,
         .Err(_) => return 0,
     }
@@ -202,7 +225,15 @@ priv fn rws_marker_above(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 priv fn rws_same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
-    match (try std.sys.Fs.stat(a), try std.sys.Fs.stat(b)) {
+    let sa_res = try {
+        let s = std.sys.Fs.lstat(a)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(a)?)? } else { s }
+    }
+    let sb_res = try {
+        let s = std.sys.Fs.lstat(b)?
+        if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(b)?)? } else { s }
+    }
+    match (sa_res, sb_res) {
         (.Ok(sa), .Ok(sb)) => sa.inode != 0 && sa.dev == sb.dev && sa.inode == sb.inode,
         _ => false,
     }
@@ -376,7 +407,10 @@ priv fn rws_handle_project_workspace(
 
     for i in 0..links.len() {
         let (name, target) = links[i]
-        let st = match try std.sys.Fs.stat(target) {
+        let st = match try {
+            let s = std.sys.Fs.lstat(target)?
+            if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(target)?)? } else { s }
+        } {
             .Ok(s) => s,
             .Err(_) => return .Err((BROKER_ERR_RUNTIME_ERROR, "Not a directory: $target")),
         }
@@ -1081,7 +1115,7 @@ priv fn rws_find_cmd_in_login_env(command: str, env: Map<str, str>) -> Option<st
     let path_env = env.lookup("PATH") ?? ""
     let resolved = rws_resolve_cmd_in_path(command, path_env)
     if resolved != command || command.starts_with("/") {
-        if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind == .File && (st.mode & 73u16) != 0u16 {
+        if host_is_exec_file(resolved) {
             return .Some(resolved)
         }
     }
@@ -1144,7 +1178,10 @@ priv fn rws_serve_places_sync(
             .Ok(p) => p,
             .Err((code, msg)) => return .Ok(rws_place_fail(code, .Some(msg))),
         }
-        let (exists, is_dir, real_path): (bool, bool, Option<str>) = match try std.sys.Fs.stat(norm) {
+        let (exists, is_dir, real_path): (bool, bool, Option<str>) = match try {
+            let s = std.sys.Fs.lstat(norm)?
+            if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(norm)?)? } else { s }
+        } {
             .Ok(st) => {
                 let d = st.kind == .Dir
                 let rp: Option<str> = if d { match try std.sys.Fs.resolve(norm) { .Ok(r) => .Some(r), .Err(_) => .None } } else { .None }
@@ -1358,7 +1395,10 @@ priv fn rws_serve_places_sync(
             .Ok(p) => p,
             .Err((code, msg)) => return .Ok(rws_place_fail(code, .Some(msg))),
         }
-        match try std.sys.Fs.stat(norm) {
+        match try {
+            let s = std.sys.Fs.lstat(norm)?
+            if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(norm)?)? } else { s }
+        } {
             .Ok(st) if st.kind == .Dir => (),
             .Ok(_) => return .Ok(rws_place_fail("not_directory", .None)),
             .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(rws_place_fail("not_found", .None)),
@@ -1373,7 +1413,10 @@ priv fn rws_serve_places_sync(
             let nm = raw_entries[i].name
             if nm.is_empty() || nm == "." || nm == ".." { continue }
             let full = std.path.join(norm, nm)
-            let is_dir = match try std.sys.Fs.stat(full) { .Ok(s) => s.kind == .Dir, .Err(_) => false }
+            let is_dir = match try {
+                let s = std.sys.Fs.lstat(full)?
+                if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(full)?)? } else { s }
+            } { .Ok(s) => s.kind == .Dir, .Err(_) => false }
             let is_file = !is_dir
             if is_file && !include_files { continue }
             items.push((nm.clone(), host_ascii_lower(nm), full, is_file, nm.byte(0) == '.'))
@@ -1444,7 +1487,10 @@ priv fn rws_serve_places_sync(
             .Ok(p) => p,
             .Err((code, msg)) => return .Ok(rws_place_fail(code, .Some(msg))),
         }
-        match try std.sys.Fs.stat(parent) {
+        match try {
+            let s = std.sys.Fs.lstat(parent)?
+            if s.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(parent)?)? } else { s }
+        } {
             .Ok(st) if st.kind == .Dir => (),
             .Ok(_) => return .Ok(rws_place_fail("not_directory", .None)),
             .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(rws_place_fail("not_found", .None)),

@@ -858,7 +858,7 @@ priv fn dterm_is_runnable(path: str, runnable_override: Option<Set<str>>) -> boo
     if runnable_override is .Some(allowed) {
         return allowed.contains(path)
     }
-    (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File && (st.mode & 0x0049u16) != 0u16
+    host_is_exec_file(path)
 }
 
 /// Resolves the user's interactive login shell, login args, and whitelisted environment

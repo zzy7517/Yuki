@@ -893,3 +893,105 @@ test "W3C-3 regression: rustAcceleration rollback traversal guard & primary UUID
         assert r_in is .Some(.Ok { result_json: "{\"ok\":true}", .. })
     }
 }
+
+test "regression: Blood 0.0.28 Fs.stat (=lstat) follows symlinks for shells, PATH tools, ssh bins, managed CLI data_dir, skills, and remote dirs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-symlink-stat")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. Symlinked shell (`domain_terminal.blood:861`) and PATH tools (`remote_daemon_workspace*.blood`)
+        let bin_dir = std.path.join(root, "bin")
+        let real_dir = std.path.join(root, "real")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(real_dir)?
+        let real_sh = std.path.join(real_dir, "real-sh")
+        assert mcli_write_file_mode(real_sh, std.bytes.of_str("#!/bin/sh\nexit 0\n"), 493u32) is .Ok(()) // 0o755
+        let link_sh = std.path.join(bin_dir, "link-sh")
+        std.sys.Fs.symlink(real_sh, link_sh)?
+
+        let env_map: Map<str, str> = Map.new()
+        env_map.insert("YUKI_TERMINAL_SHELL", link_sh.clone())
+        env_map.insert("PATH", bin_dir.clone())
+        let resolved_shell = domain_terminal_resolve_shell_with_probe(env_map, .None, .None)
+        assert resolved_shell.file == link_sh
+
+        assert rws_resolve_cmd_in_path("link-sh", bin_dir) == link_sh
+        assert rws_find_cmd_in_login_env("link-sh", env_map) == .Some(link_sh.clone())
+
+        // 2. Symlinked SSH remote binary override (`ssh_remote_bin.blood:478,493,509`)
+        let overrides: Map<str, str> = Map.new()
+        overrides.insert("YUKI_SSH_BLOOD_BIN", link_sh.clone())
+        let bin_res = ssh_remote_bin_resolve(
+            SshRemoteBinConfig { data_dir: root.clone(), overrides, exe_path: .None, exe_dir: .None },
+            SshRemoteBinQuery { os: "linux", arch: "x64", triple: "linux-x86_64-gnu", host_label: "test" },
+        )
+        assert bin_res is .Ok(_)
+
+        // 3. Symlinked data_dir in `mcli_ensure_runtime_dirs` (`managed_cli_download.blood:628`)
+        let real_data = std.path.join(root, "real-data")
+        std.sys.Fs.make_dir_all(real_data)?
+        let link_data = std.path.join(root, "link-data")
+        std.sys.Fs.symlink(real_data, link_data)?
+        assert mcli_ensure_runtime_dirs(link_data, "claude") is .Ok(())
+
+        // 4. Symlinked remote dirs (`rwt_is_dir`, `rws_check_root` + subdir git marker, `rws_worktree_marker`)
+        let real_repo = std.path.join(root, "real-repo")
+        let sub_dir = std.path.join(real_repo, "sub")
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(real_repo, ".git"), "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(real_repo, ".git"), "refs"))?
+        std.sys.Fs.write(std.path.join(std.path.join(real_repo, ".git"), "HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        let link_repo = std.path.join(root, "link-repo")
+        std.sys.Fs.symlink(real_repo, link_repo)?
+        let link_sub = std.path.join(root, "link-sub")
+        std.sys.Fs.symlink(sub_dir, link_sub)?
+
+        assert rwt_is_dir(link_repo)
+        assert rws_check_root(link_repo) == (true, true)
+        assert rws_check_root(link_sub) == (true, true)
+
+        // 5. Symlinked SKILL.md in shared dir (`library_skills_place.blood:608`)
+        let fake_home = std.path.join(root, "home")
+        let skill_dir = std.path.join(std.path.join(fake_home, ".agents/skills"), "my-skill")
+        std.sys.Fs.make_dir_all(skill_dir)?
+        let real_md = std.path.join(real_dir, "SKILL.md")
+        std.sys.Fs.write(real_md, std.bytes.of_str("# skill\n"))?
+        std.sys.Fs.symlink(real_md, std.path.join(skill_dir, "SKILL.md"))?
+        assert lib_dom_skill_in_shared_dir(fake_home, "my-skill")
+
+        // 6. SSH config glob `Include` with confined internal symlinked directory (`domain_ssh_config.blood:305`)
+        let ssh_dir = std.path.join(root, "ssh-cfg")
+        let real_conf_sub = std.path.join(std.path.join(ssh_dir, "conf.d"), "real-sub")
+        std.sys.Fs.make_dir_all(real_conf_sub)?
+        std.sys.Fs.write(std.path.join(real_conf_sub, "h.conf"), std.bytes.of_str("Host symbox\n  HostName 10.0.0.9\n"))?
+        std.sys.Fs.symlink(real_conf_sub, std.path.join(std.path.join(ssh_dir, "conf.d"), "link-sub"))?
+        let matched: Vec<str> = []
+        dssh_walk_include_glob(ssh_dir, ssh_dir, ["conf.d", "link-*", "h.conf"], 0u64, mut matched)
+        assert matched.len() == 1u64
+
+        // 7. SSH identity file validation rejects broken symlinks & directories (`domain_ssh.blood:539`)
+        let dangling_key = std.path.join(root, "dangling_key")
+        std.sys.Fs.symlink(std.path.join(root, "does-not-exist"), dangling_key)?
+        let valid_key = std.path.join(root, "valid_key")
+        std.sys.Fs.symlink(real_md, valid_key)?
+        let bad_broken = dssh_validate_fields(DsshFieldInput {
+            raw_host: "10.0.0.1", port_opt: .Some(22i64), raw_username: "dev",
+            raw_identity: dangling_key, raw_proxy_cmd: "", raw_jump_host: "",
+            home: fake_home.clone(), look_for_identity: true, enforce_one_way_in: false,
+        })
+        assert bad_broken is .Err(.Err { problem_code: .Some("identity_missing"), .. })
+        let bad_dir = dssh_validate_fields(DsshFieldInput {
+            raw_host: "10.0.0.1", port_opt: .Some(22i64), raw_username: "dev",
+            raw_identity: real_dir.clone(), raw_proxy_cmd: "", raw_jump_host: "",
+            home: fake_home.clone(), look_for_identity: true, enforce_one_way_in: false,
+        })
+        assert bad_dir is .Err(.Err { problem_code: .Some("identity_missing"), .. })
+        let ok_sym = dssh_validate_fields(DsshFieldInput {
+            raw_host: "10.0.0.1", port_opt: .Some(22i64), raw_username: "dev",
+            raw_identity: valid_key, raw_proxy_cmd: "", raw_jump_host: "",
+            home: fake_home, look_for_identity: true, enforce_one_way_in: false,
+        })
+        assert ok_sym is .Ok(_)
+    }
+}

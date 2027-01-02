@@ -691,14 +691,20 @@ pub fn task_checkout_prepare(db: SqliteDb, tid: str, root: str) -> TaskCheckoutB
             .LocalBroker { machine_id, .. } => {
                 let repo = sp.repo
                 let source = checkout_git(repo, ["rev-parse", "--show-toplevel"])?
-                if ws_directory_identity(repo).is_none() || ws_directory_identity(repo) != ws_directory_identity(source) || root.is_empty() {
+                let repo_real = try {
+                    std.sys.Fs.resolve(repo)?
+                } catch { err => fail io_err("project repository", err) }
+                let source_real = try {
+                    std.sys.Fs.resolve(source)?
+                } catch { err => fail io_err("git toplevel", err) }
+                if ws_directory_identity(repo_real).is_none() || ws_directory_identity(repo_real) != ws_directory_identity(source_real) || root.is_empty() {
                     fail ServerError.InvalidArg { detail: "project must be a repository root" }
                 }
                 let dir = try {
                     std.sys.Fs.make_dir_all(root)?
                     std.sys.Fs.resolve(root)?
                 } catch { err => fail io_err("worktree root", err) }
-                if ws_directory_identity(root).is_none() || dir == source || dir.starts_with("$source/") {
+                if ws_directory_identity(dir).is_none() || dir == source_real || dir.starts_with("$source_real/") {
                     fail ServerError.InvalidArg { detail: "unsafe task worktree root" }
                 }
                 let cands = checkout_candidate_names(sp.number, sp.position, sp.mark)

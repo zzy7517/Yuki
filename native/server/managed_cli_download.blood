@@ -625,7 +625,10 @@ priv fn mcli_ensure_runtime_dirs(data_dir: str, runtime: str) -> Result<(), (str
     if !mcli_valid_segment(runtime) {
         return .Err(("invalid_args", "invalid runtime identifier '$runtime'"))
     }
-    match try std.sys.Fs.stat(data_dir) {
+    match try {
+        let st = std.sys.Fs.lstat(data_dir)?
+        if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(data_dir)?)? } else { st }
+    } {
         .Ok(st) if st.kind == .Dir => (),
         _ => return .Err(("io_error", "host dataDir must be an existing directory: $data_dir")),
     }

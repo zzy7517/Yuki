@@ -302,14 +302,14 @@ priv fn dssh_walk_include_glob(
                 out.push(full)
             }
         } else {
-            let is_dir = match try std.sys.Fs.stat(full) {
-                .Ok(st) => st.kind == .Dir,
-                .Err(_) => false,
-            }
-            if is_dir {
-                let rb = match try std.sys.Fs.resolve(base_dir) { .Ok(r) => r, .Err(_) => continue }
-                let rn = match try std.sys.Fs.resolve(full) { .Ok(r) => r, .Err(_) => continue }
-                if rn == rb || host_starts_with(rn, "$rb/") {
+            let rb = match try std.sys.Fs.resolve(base_dir) { .Ok(r) => r, .Err(_) => continue }
+            let rn = match try std.sys.Fs.resolve(full) { .Ok(r) => r, .Err(_) => continue }
+            if rn == rb || host_starts_with(rn, "$rb/") {
+                let is_dir = match try std.sys.Fs.lstat(rn) {
+                    .Ok(st) => st.kind == .Dir,
+                    .Err(_) => false,
+                }
+                if is_dir {
                     dssh_walk_include_glob(base_dir, full, segs, seg_idx + 1u64, mut out)
                 }
             }

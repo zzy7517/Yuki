@@ -770,7 +770,7 @@ priv fn dsub_ssh_batch_cmd(
     let .Some(ssh) = places_find_in_path("ssh") else { return .None }
     let dir = dssh_config_dir(rt)
     let config = std.path.join(dir, "config")
-    let cfg: Option<str> = if dssh_is_confined_file_no_symlink(dir, config) { .Some(config) } else { .None }
+    let cfg: Option<str> = if dssh_is_confined_regular_or_internal_symlink(dir, config) { .Some(config) } else { .None }
     .Some((ssh, dssh_batch_args(h, cfg, true)))
 }
 

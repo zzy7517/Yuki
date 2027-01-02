@@ -233,7 +233,7 @@ priv fn remote_brw_pty_spawn_raw(
         abytes.push_str(args[i])
         abytes.push_byte(0u8)
     }
-    let safe_cwd = if !cwd.is_empty() && (try std.sys.Fs.stat(cwd)) is .Ok(s) && s.kind == .Dir { cwd } else { "/tmp" }
+    let safe_cwd = if !cwd.is_empty() && pty_stat_meta(cwd) is .Ok(m) && m.kind == 2i64 { cwd } else { "/tmp" }
     let cbytes = host_str_bytes(safe_cwd)
     let ebytes = std.bytes.Bytes.with_capacity(512)
     for i in 0..env_pairs.len() {

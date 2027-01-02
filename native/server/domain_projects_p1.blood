@@ -921,7 +921,14 @@ priv fn dp_handle_discover_checkouts(
         if cand_paths.len() >= 180u64 { break }
         let root = scan_roots[r_idx]
         if is_primary {
-            if (try std.sys.Fs.stat(root)) is .Err(_) { continue }
+            let root_ok = match try {
+                let st = std.sys.Fs.lstat(root)?
+                if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(root)?)? } else { st }
+            } {
+                .Ok(st) => st.kind == .Dir,
+                .Err(_) => false,
+            }
+            if !root_ok { continue }
             let (itself, found_repos, _) = dp_scan_nested_local(root)
             if itself && !seen_paths.contains(root) {
                 seen_paths.insert(root.clone(), true)

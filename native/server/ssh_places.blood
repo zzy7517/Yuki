@@ -101,7 +101,7 @@ priv fn ssh_place_read(
     }
     let dir = dssh_config_dir(rt)
     let cfg = std.path.join(dir, "config")
-    let conf: Option<str> = if dssh_is_confined_file_no_symlink(dir, cfg) { .Some(cfg) } else { .None }
+    let conf: Option<str> = if dssh_is_confined_regular_or_internal_symlink(dir, cfg) { .Some(cfg) } else { .None }
     let keys = dssh_resolve_host_keys(db, .Some(ssh.clone()), host, dir, conf, rt.subs.data_dir, .Some(fingerprint.clone()), host_now_ms())
     let isolated = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
         .Some(v) => !v.trim().is_empty(),

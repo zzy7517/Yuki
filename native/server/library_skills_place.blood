@@ -605,7 +605,10 @@ pub fn lib_dom_skill_project_local_dirs(db: SqliteDb, project_id: str) -> Vec<st
 pub fn lib_dom_skill_in_shared_dir(home: str, skill_name: str) -> bool needs { std.sys.Fs } {
     let cand = std.path.join(std.path.join(home, ".agents/skills"), skill_name)
     let md = std.path.join(cand, "SKILL.md")
-    match try std.sys.Fs.stat(md) {
+    match try {
+        let st = std.sys.Fs.lstat(md)?
+        if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(md)?)? } else { st }
+    } {
         .Ok(st) => st.kind is .File,
         .Err(_) => false,
     }

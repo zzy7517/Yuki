@@ -641,7 +641,10 @@ priv fn dp_collapse_linked_worktree(move root: str) -> str needs { std.sys.Fs } 
         return root
     }
     let .Some(main_checkout) = places_parent_path(dot_git) else { return root }
-    match try std.sys.Fs.stat(main_checkout) {
+    match try {
+        let st = std.sys.Fs.lstat(main_checkout)?
+        if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(main_checkout)?)? } else { st }
+    } {
         .Ok(ms) if ms.kind == .Dir => main_checkout,
         _ => root,
     }
@@ -700,7 +703,10 @@ priv fn dp_handle_create_fresh(
     }
 
     let made_dir = false
-    match try std.sys.Fs.stat(target_path) {
+    match try {
+        let st = std.sys.Fs.lstat(target_path)?
+        if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(target_path)?)? } else { st }
+    } {
         .Ok(st) => {
             if st.kind != .Dir {
                 return .Err { message: "$target_path is not a directory", problem_code: .Some("not_directory") }

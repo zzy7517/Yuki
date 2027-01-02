@@ -536,8 +536,11 @@ priv fn dssh_validate_fields(inp: DsshFieldInput) -> Result<DsshValidatedFields,
             })
         }
         if inp.look_for_identity {
-            let exists = match try std.sys.Fs.stat(expanded) {
-                .Ok(_) => true,
+            let exists = match try {
+                let st = std.sys.Fs.lstat(expanded)?
+                if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(expanded)?)? } else { st }
+            } {
+                .Ok(st) => st.kind == .File,
                 .Err(_) => false,
             }
             if !exists {

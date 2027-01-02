@@ -761,7 +761,10 @@ priv fn remote_sched_start_job(
 
     let effective_cwd = spec.cwd.clone()
     let wt_guard: Option<RemoteSchedWorktreeGuard> = .None
-    let setup_err: Option<(str, bool)> = match try std.sys.Fs.stat(spec.cwd) {
+    let setup_err: Option<(str, bool)> = match try {
+        let cwd_st = std.sys.Fs.lstat(spec.cwd)?
+        if cwd_st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(spec.cwd)?)? } else { cwd_st }
+    } {
         .Ok(cst) => if cst.kind == .Dir { .None } else { .Some(("Working directory is not a directory: ${spec.cwd}", true)) },
         .Err(std.sys.IoError { kind: .NotFound, .. }) => .Some(("Working directory no longer exists: ${spec.cwd}", true)),
         .Err(err) => .Some(("Working directory could not be accessed (${spec.cwd}): ${io_err("schedules.stat_cwd", err).format()}", false)),

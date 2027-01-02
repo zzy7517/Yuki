@@ -45,17 +45,18 @@ priv fn rws_parse_compare_opts(params: std.json.Cursor) -> Result<RwsCompareOpts
 
 priv fn rws_check_root(root: str) -> (bool, bool) needs { std.sys.Fs } {
     if !root.starts_with("/") || host_str_has_nul(root) { return (false, false) }
-    let st = match try std.sys.Fs.lstat(root) {
+    let real_root = match try std.sys.Fs.resolve(root) {
+        .Ok(r) => r,
+        .Err(_) => return (false, false),
+    }
+    let st = match try std.sys.Fs.lstat(real_root) {
         .Ok(s) => s,
         .Err(_) => return (false, false),
     }
     if st.kind != .Dir { return (false, false) }
     // Verify readable via list
-    if (try std.sys.Fs.list(root)) is .Err(_) { return (false, false) }
-    let git_meta = match try std.sys.Fs.lstat(std.path.join(root, ".git")) {
-        .Ok(gst) => gst.kind == .Dir || gst.kind == .File,
-        .Err(_) => false,
-    }
+    if (try std.sys.Fs.list(real_root)) is .Err(_) { return (false, false) }
+    let git_meta = rws_marker_root(root).is_some()
     (true, git_meta)
 }
 
@@ -943,7 +944,7 @@ priv fn rws_resolve_cmd_in_path(command: str, path_env: str) -> str needs { std.
         while end < path_env.len() && path_env.byte(end) != ':' { end += 1 }
         if end > pos {
             let cand = std.path.join(host_str_slice(path_env, pos, end), command)
-            if (try std.sys.Fs.stat(cand)) is .Ok(st) && st.kind == .File && (st.mode & 73u16) != 0u16 {
+            if host_is_exec_file(cand) {
                 return cand
             }
         }

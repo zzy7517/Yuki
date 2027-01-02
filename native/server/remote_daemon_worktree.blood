@@ -73,7 +73,10 @@ priv fn rwt_root_of(params: std.json.Cursor, daemon_root: str) -> str {
 }
 
 priv fn rwt_is_dir(path: str) -> bool needs { std.sys.Fs } {
-    match try std.sys.Fs.stat(path) {
+    match try {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind == .Symlink { std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)? } else { st }
+    } {
         .Ok(st) => st.kind == .Dir,
         .Err(_) => false,
     }
