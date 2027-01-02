@@ -1579,3 +1579,159 @@ test "W3A-6 regressions (#49 A#5, A#7, A#8, A#11 & #37 #65b): stopSession attach
         assert (host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM devbox_ticket WHERE host_id = ?1;", "other-host")? ?? 0i64) == 1i64
     }
 }
+
+test "regression: SSH P0 traps, macOS space paths, 0700 socket dir, env strip, test args, shutdown meta clear, and bare_marker" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3a6-p0")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. `ssh_policy.blood:751`: `Port "   "` used to trap with inverted slice `raw[3..0]`!
+        let parsed = ssh_parse_config("Host wsport\n  HostName 10.0.0.1\n  Port \"   \"\n", "/home/u")
+        assert parsed.len() == 1u64
+        assert parsed[0].port == .Some(22u16)
+
+        // 2. macOS space paths & `%` escaping in `ssh_forget_key_command`, `UserKnownHostsFile`, and `ControlPath`
+        let space_kh = "/Users/alice/Library/Application Support/Yuki/ssh/known_hosts"
+        let forget = ssh_forget_key_command("box.lab", space_kh)
+        assert forget.contains("'$space_kh'")
+
+        let dummy_host = DsshHostRow {
+            id: "h1", machine_id: "m1", label: "Box", host: "box.lab", port: 22u16,
+            username: "dev", identity_file: "", proxy_command: "", jump_host: "",
+            source: "manual", config_host: .None, created_at: 1000i64, updated_at: 1000i64,
+            removed_at: .None, last_test: .None, machine_home: .None, machine_os: .None,
+        }
+        let keys_sp = DsshHostKeys {
+            own_file: space_kh.clone(),
+            files: [space_kh.clone(), "/Users/alice/.ssh/known_hosts"],
+            strict: "yes",
+            hostname: "box.lab",
+            port: 22u16,
+        }
+        let sock_sp = "/tmp/dir with space/m-100%sock"
+        let m_args = dssh_master_args(dummy_host, .None, keys_sp, sock_sp, false, true)
+        assert host_vec_contains_str(m_args, "UserKnownHostsFile=\"$space_kh\" /Users/alice/.ssh/known_hosts")
+        assert host_vec_contains_str(m_args, "ControlPath=\"/tmp/dir with space/m-100%%sock\"")
+
+        let kh_dir = std.path.join(root, "cfg with space")
+        std.sys.Fs.make_dir_all(kh_dir)?
+        let kh_file = std.path.join(kh_dir, "known_hosts")
+        std.sys.write_text(kh_file, "")?
+        let kh_args = dssh_known_hosts_args(kh_dir)
+        assert host_vec_contains_str(kh_args, "UserKnownHostsFile=\"$kh_file\"")
+
+        // 3. `dssh_private_ssh_dir` creates strict `0700` dir, and `dssh_socket_dir` rejects world-readable `/tmp/ys-<tag>`
+        let pdata = std.path.join(root, "pdata")
+        std.sys.Fs.make_dir_all(pdata)?
+        let .Some(priv_dir) = dssh_private_ssh_dir(pdata) else { assert false; return }
+        let pst = std.sys.Fs.lstat(priv_dir)?
+        assert (pst.mode & 511u16) == 448u16
+
+        let long_data = std.path.join(root, "a_very_long_directory_name_to_force_tmp_socket_dir_fallback_for_sun_path_exceeding_104_bytes_limit")
+        std.sys.Fs.make_dir_all(long_data)?
+        let norm_long = places_normalize_posix_abs(long_data)
+        let tag = host_str_slice(host_sha256_hex(host_str_bytes(norm_long).view_of()), 0u64, 12u64)
+        let pre_fallback = "/tmp/ys-$tag"
+        std.sys.Fs.remove_tree(pre_fallback) ?? ()
+        std.sys.Fs.create_dir_mode(pre_fallback, 493u32)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "755"); std.sys.arg(mut ch, pre_fallback)
+        let _ = std.sys.Process.run_status(ch)?
+        defer { std.sys.Fs.remove_tree(pre_fallback) ?? () }
+        assert dssh_socket_dir(long_data).is_none()
+
+        // 4. `dssh_build_ssh_env` strips supervisor env keys (`host_is_supervisor_env_key`)
+        let env_built = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("YUKI_SUPERVISOR_TOKEN", "super-secret-token")
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            dssh_build_ssh_env(.None)
+        }
+        let leaked_tok = for i in 0..env_built.len() {
+            if host_starts_with(env_built[i], "YUKI_SUPERVISOR_TOKEN=") { break true }
+        } else { false }
+        assert !leaked_tok
+
+        // 5. `dssh_handle_test` with empty `own_file` does NOT pass `sh -c` twice and preserves `StrictHostKeyChecking=yes`
+        let db = SqliteDb.open(std.path.join(root, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], root, .None, [])
+        rt.subs.data_dir = root.clone()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let caller = CallerContext.local(1u64, now)
+        let cfg_dir = std.path.join(root, "ssh-cfg")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let add_res = dssh_dispatch_mut_with_config_dir(
+            db, mut rt, "sshHosts", "add", "{\"name\":\"TestBox\",\"host\":\"dev@test.lab\"}", caller, cfg_dir, now,
+        )
+        let .Some(.Ok { result_json: add_j, .. }) = add_res else { assert false; return }
+        let add_b = host_str_bytes(add_j)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Ok(add_doc) = host_json_parse_object(mut add_c) else { assert false; return }
+        let .Some(hid) = acp_json_opt_str(acp_json_opt_field(add_doc, "host") ?? add_doc, "id") else { assert false; return }
+        let .Some(mid) = acp_json_opt_str(acp_json_opt_field(add_doc, "host") ?? add_doc, "machineId") else { assert false; return }
+        // Pin machine fingerprint so `keys.strict == "yes"` while `own_file` is empty (no `known_hosts` yet)
+        db.exec("UPDATE machine SET fingerprint = 'fp-pinned-123' WHERE id = '$mid';")?
+        let bin_dir = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let ssh_log = std.path.join(root, "ssh-test-args.log")
+        w3a6_write_exec(
+            std.path.join(bin_dir, "ssh"),
+            "#!/bin/sh\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"-G\" ]; then printf 'hostname test.lab\\nport 22\\n'; exit 0; fi\ndone\nprintf '%s\\n' \"$$@\" > ${ssh_shell_quote(ssh_log)}\nprintf 'YUKI_OK\\t/home/dev\\tLinux\\n'\n",
+        )?
+        let _ = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("YUKI_SSH_CONFIG_DIR", cfg_dir)
+            dssh_dispatch_mut_with_config_dir(
+                db, mut rt, "sshHosts", "test", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now + 10i64,
+            )
+        }
+        let logged = std.sys.Fs.read_text(ssh_log)?
+        assert logged.contains("StrictHostKeyChecking=yes")
+        let sh_count: u64 = 0u64
+        let lns = logged.lines()
+        for i in 0..lns.len() {
+            if host_starts_with(lns[i], "sh -c ") { sh_count += 1u64 }
+        }
+        assert sh_count == 1u64
+
+        // 6. `domain_ssh_shutdown_masters` clears `controlSocket` and `masterPid` in `ssh_host_runtime`
+        db.exec("INSERT OR REPLACE INTO ssh_host_runtime (host_id, conn_gen, remote_meta_json, updated_at) VALUES ('$hid', 1, '{\"controlSocket\":\"/tmp/nonexistent-sock\",\"masterPid\":999999,\"socketPath\":\"/remote/agent.sock\"}', $now);")?
+        domain_ssh_shutdown_masters(db, mut rt.subs, now + 20i64)
+        let meta_after = host_sql_query_opt_text_1(db, "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1;", hid)? ?? ""
+        assert !meta_after.contains("\"controlSocket\"")
+        assert !meta_after.contains("\"masterPid\"")
+
+        // 7. `dssh_build_blood_bootstrap_cmd` & `publish_cmd` use atomic stale-lock `mv` & proper POSIX signal exit traps
+        let boot_cmd = dssh_build_blood_bootstrap_cmd("/home/dev/.yuki-remote", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        let pub_cmd = dssh_build_blood_publish_cmd(DsshPublishCmdSpec {
+            remote_root: "/home/dev/.yuki-remote",
+            binary_path: "/home/dev/.yuki-remote/versions/blood-aa/yuki-server",
+            candidate_dir: "/home/dev/.yuki-remote/versions/blood-aa",
+            prev_target: "",
+            prev_dir: "",
+        })
+        assert boot_cmd.contains("trap 'exit 143' TERM") && boot_cmd.contains("mv \"$$LOCKDIR\"")
+        assert pub_cmd.contains("trap 'exit 143' TERM") && pub_cmd.contains("mv \"$$LOCKDIR\"")
+
+        // 8. `SSH_PLACES_GIT_MARKERS` `bare_marker` returns false when `bare` key is absent from `config`
+        let fake_git = std.path.join(root, "not-bare")
+        std.sys.Fs.make_dir_all(std.path.join(fake_git, "objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(fake_git, "refs"))?
+        std.sys.write_text(std.path.join(fake_git, "HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(fake_git, "config"), "[core]\n\trepositoryformatversion = 0\n")?
+        let bm_cmd = std.sys.command("sh")
+        std.sys.arg(mut bm_cmd, "-c")
+        std.sys.arg(mut bm_cmd, "$SSH_PLACES_GIT_MARKERS\nbare_marker ${ssh_shell_quote(fake_git)}")
+        let bm_st = std.sys.Process.run_status(bm_cmd)?
+        assert !(bm_st.status is .Code { code: 0u8 })
+        std.sys.write_text(std.path.join(fake_git, "config"), "[core]\n\tbare = true\n")?
+        let bm_cmd2 = std.sys.command("sh")
+        std.sys.arg(mut bm_cmd2, "-c")
+        std.sys.arg(mut bm_cmd2, "$SSH_PLACES_GIT_MARKERS\nbare_marker ${ssh_shell_quote(fake_git)}")
+        let bm_st2 = std.sys.Process.run_status(bm_cmd2)?
+        assert bm_st2.status is .Code { code: 0u8 }
+    }
+}

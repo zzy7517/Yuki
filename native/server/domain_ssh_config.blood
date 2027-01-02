@@ -611,13 +611,15 @@ priv fn dssh_resolve_route_keys_bounded(
     let cache: Map<str, str> = Map.new()
     let deadline_ns = std.sys.Clock.now() + 10_000u64 * 1_000_000u64
     for i in 0..wanted.len() {
-        if std.sys.Clock.now() >= deadline_ns { break }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns { break }
         let alias = wanted[i].host
         let norm = dssh_norm_alias(alias)
         let rk = match cache.lookup(norm) {
             .Some(v) => v,
             .None => {
-                let rem_ms = (deadline_ns - std.sys.Clock.now()) / 1_000_000u64
+                let now_inner = std.sys.Clock.now()
+                let rem_ms = if now_inner >= deadline_ns { 0u64 } else { (deadline_ns - now_inner) / 1_000_000u64 }
                 let t = if rem_ms < DSSH_CONFIG_G_TIMEOUT_MS { rem_ms } else { DSSH_CONFIG_G_TIMEOUT_MS }
                 let resolved = if t > 50u64 {
                     dssh_resolve_alias_route_key_via_g(ssh_bin, config_path_opt, alias, world, env_map, t)
@@ -631,13 +633,15 @@ priv fn dssh_resolve_route_keys_bounded(
         }
     }
     for i in 0..existing.len() {
-        if std.sys.Clock.now() >= deadline_ns { break }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns { break }
         if existing[i].source == "ssh-config" && existing[i].config_host is .Some(ch) {
             let norm = dssh_norm_alias(ch)
             let rk = match cache.lookup(norm) {
                 .Some(v) => v,
                 .None => {
-                    let rem_ms = (deadline_ns - std.sys.Clock.now()) / 1_000_000u64
+                    let now_inner = std.sys.Clock.now()
+                    let rem_ms = if now_inner >= deadline_ns { 0u64 } else { (deadline_ns - now_inner) / 1_000_000u64 }
                     let t = if rem_ms < DSSH_CONFIG_G_TIMEOUT_MS { rem_ms } else { DSSH_CONFIG_G_TIMEOUT_MS }
                     let resolved = if t > 50u64 {
                         dssh_resolve_alias_route_key_via_g(ssh_bin, config_path_opt, ch, world, env_map, t)
@@ -821,7 +825,7 @@ priv fn dssh_known_hosts_args(config_dir: str) -> Vec<str> needs { std.sys.Env, 
     }
     if has_kh || isolated_env {
         out.push("-o")
-        out.push("UserKnownHostsFile=$kh_path")
+        out.push("UserKnownHostsFile=${dssh_quote_ssh_option_path(kh_path)}")
         out.push("-o")
         out.push("GlobalKnownHostsFile=/dev/null")
     }
@@ -887,8 +891,8 @@ priv fn dssh_run_captured(
             let got: i64 = try {
                 child.read_stdout_within(mut scratch, slice)?.to_i64()
             } catch {
-                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-                std.sys.IoError { .. } => 0i64,
+                std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => -1i64,
+                err => if err.is_interrupted() { -1i64 } else { 0i64 },
             }
             if got == 0i64 {
                 out_eof = true
@@ -905,8 +909,8 @@ priv fn dssh_run_captured(
             let got: i64 = try {
                 child.read_stderr_within(mut scratch, if out_eof { slice } else { 10_000_000u64 })?.to_i64()
             } catch {
-                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-                std.sys.IoError { .. } => 0i64,
+                std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => -1i64,
+                err => if err.is_interrupted() { -1i64 } else { 0i64 },
             }
             if got == 0i64 {
                 err_eof = true
@@ -923,10 +927,27 @@ priv fn dssh_run_captured(
         child.abort()
         -1
     } else {
-        match try child.wait() {
-            .Ok(.Code { code }) => code.to_i32(),
-            .Ok(.Signal { number }) => -(number.to_i32()),
-            _ => -1,
+        let now_wait = std.sys.Clock.now()
+        let wait_ns = if now_wait < deadline {
+            let r = deadline - now_wait
+            if r > 2_000_000_000u64 { 2_000_000_000u64 } else { r }
+        } else {
+            250_000_000u64
+        }
+        match try child.wait_within(wait_ns) {
+            .Ok(.Some(.Code { code })) => {
+                child.abort()
+                code.to_i32()
+            },
+            .Ok(.Some(.Signal { number })) => {
+                child.abort()
+                -(number.to_i32())
+            },
+            _ => {
+                timed_out = true
+                child.abort()
+                -1
+            },
         }
     }
     .Ok((code, stdout_buf.into_str_lossy(), stderr_buf.retained.into_str_lossy(), timed_out))

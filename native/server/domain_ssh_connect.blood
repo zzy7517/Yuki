@@ -957,7 +957,7 @@ priv fn dssh_after_hello_attempt(
             }
             if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
                 remote_root: m.remote_root.clone(), socket_path: m.socket_path.clone(),
-                binary_path: m.remote_bin_path.clone(), fingerprint_sha: "", force_restart: false,
+                binary_path: m.remote_bin_path.clone(), fingerprint_sha: "", force_restart: true,
             }) is .Ok(proc) {
                 return .Some(DsshConnectJob { meta: move m, phase: .RollbackStart, proc: move proc })
             }
@@ -1002,6 +1002,7 @@ priv fn dssh_start_connect_job_inner(
             let cur = dssh_get_connection(db, host_id, rec.created_at)?
             let pinned_fp = dssh_get_machine_fingerprint(db, rec.machine_id)?
             let my_gen = dssh_bump_conn_gen_tx(db, host_id, now_ms)?
+            dssh_clear_prompt_for_host_tx(db, host_id)?
             let start_attempts = if is_reconnect { prior_attempts_in } else { 0i64 }
             dssh_upsert_connection_tx(db, host_id, init_status, .Some("connecting"), .None, start_attempts, now_ms, true)?
             dssh_append_log(db, host_id, "$init_status to ${rec.host}:${rec.port.to_u64()} (gen=$my_gen)", now_ms)?
@@ -1268,6 +1269,9 @@ priv fn dssh_advance_job(
     let stdout_b = move stdout_in
     let cur_gen = match try domain_ssh_read_conn_gen(db, m.host_id) { .Ok(g) => g, .Err(_) => 0u64 }
     if m.conn_gen == 0u64 || cur_gen != m.conn_gen {
+        if (try dssh_clear_prompt_for_host_tx(db, m.host_id)) is .Err(err) {
+            dssh_append_log_best_effort(db, m.host_id, "clear stale prompt failed: ${err.format()}", now_ms)
+        }
         dssh_dispose_meta(move m, true)
         return .None
     }
@@ -1340,10 +1344,18 @@ priv fn dssh_advance_job(
 
             let norm_os = ssh_normalize_remote_os(hs.os)
             let norm_arch = ssh_normalize_remote_arch(hs.arch)
-            let has_musl = if norm_os == "linux" && !norm_arch.is_empty() {
-                ssh_remote_bin_has_musl_fallback(m.bin_cfg, norm_arch)
-            } else { false }
-            let target = ssh_negotiate_remote_target(hs.os, hs.arch, hs.ldd_line, has_musl)
+            let first_target = ssh_negotiate_remote_target(hs.os, hs.arch, hs.ldd_line, false)
+            let target = match first_target {
+                .Unsupported { reason: "glibc_too_old", .. } if norm_os == "linux" && !norm_arch.is_empty() => {
+                    let has_musl = ssh_remote_bin_has_musl_fallback(m.bin_cfg, norm_arch)
+                    if has_musl {
+                        ssh_negotiate_remote_target(hs.os, hs.arch, hs.ldd_line, true)
+                    } else {
+                        first_target
+                    }
+                },
+                _ => first_target,
+            }
             let remote_root = match m.remote_root_override {
                 .Some(rr) if !rr.is_empty() && rr.byte(0) == '/' => places_normalize_posix_abs(rr),
                 _ => std.path.join(hs.home, ".yuki-remote"),
@@ -1753,6 +1765,9 @@ pub fn domain_ssh_poll(
                     let DsshAsyncProc { child, .. } = move proc
                     child.abort()
                     let m = move meta
+                    if (try dssh_clear_prompt_for_host_tx(db, m.host_id)) is .Err(err) {
+                        dssh_append_log_best_effort(db, m.host_id, "clear timed-out prompt failed: ${err.format()}", now_ms)
+                    }
                     dssh_handle_attempt_failure(db, move m, .Timeout, dssh_failure_for_kind(.Timeout), [], "ControlMaster startup exceeded readyMs (60s)", now_ms, mut out_events, mut out_dirty)
                     continue
                 },

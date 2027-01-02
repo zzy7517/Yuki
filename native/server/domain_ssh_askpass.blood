@@ -247,6 +247,18 @@ pub fn domain_ssh_askpass_cli(args: Vec<str>) -> u8 needs {
         .Ok(f) => move f,
         .Err(_) => return 1u8,
     }
+    let peer_ok = match std.os.current_euid() {
+        .Some(eu) => try {
+            std.sys.Unix.peer(fd)?.uid() == eu
+        } catch {
+            std.sys.IoError { .. } => false,
+        },
+        .None => true,
+    }
+    if !peer_ok {
+        std.sys.Net.close_quiet(move fd)
+        return 1u8
+    }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
         std.sys.Net.close_quiet(move fd)
         return 1u8
@@ -290,14 +302,24 @@ priv fn dssh_private_ssh_dir(data_dir: str) -> Option<str> needs { std.sys.Fs } 
     if data_dir.is_empty() {
         return .None
     }
-    let dir = std.path.join(places_normalize_posix_abs(data_dir), "ssh")
+    let parent = places_normalize_posix_abs(data_dir)
+    let dir = std.path.join(parent, "ssh")
     match try std.sys.Fs.lstat(dir) {
         .Ok(st) => {
             if st.kind != .Dir { return .None }
         },
         .Err(_) => {
-            if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+            if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) {
                 return .None
+            }
+            match try std.sys.Fs.create_dir_mode(dir, 448u32) {
+                .Ok(()) => (),
+                .Err(std.sys.IoError { kind: .Exists, .. }) => {
+                    if !((try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind == .Dir) {
+                        return .None
+                    }
+                },
+                .Err(_) => return .None,
             }
         },
     }
@@ -307,7 +329,7 @@ priv fn dssh_private_ssh_dir(data_dir: str) -> Option<str> needs { std.sys.Fs } 
 /// Returns a private directory for Unix sockets (`m-*` / `ask-*`) whose paths fit within
 /// `dssh_socket_path_max()`. Prefers `<dataDir>/ssh`; when `<dataDir>` is too long for
 /// POSIX `sun_path` (e.g. macOS Application Support or deep temp dirs), falls back to a
-/// per-`dataDir` `0700` directory `/tmp/ys-<12hex>`.
+/// per-`dataDir` strict `0700` directory `/tmp/ys-<12hex>`.
 priv fn dssh_socket_dir(data_dir: str) -> Option<str> needs { std.sys.Fs } {
     let .Some(priv_dir) = dssh_private_ssh_dir(data_dir) else { return .None }
     if priv_dir.len() + 26u64 <= dssh_socket_path_max() {
@@ -316,15 +338,21 @@ priv fn dssh_socket_dir(data_dir: str) -> Option<str> needs { std.sys.Fs } {
     let norm = places_normalize_posix_abs(data_dir)
     let tag = host_str_slice(host_sha256_hex(host_str_bytes(norm).view_of()), 0u64, 12u64)
     let fallback = "/tmp/ys-$tag"
+    match try std.sys.Fs.create_dir_mode(fallback, 448u32) {
+        .Ok(()) => return .Some(fallback),
+        .Err(std.sys.IoError { kind: .Exists, .. }) => (),
+        .Err(_) => return .None,
+    }
+    // Pre-existing `/tmp` fallback MUST be a real dir with strict 0700 permissions accessible to us.
     match try std.sys.Fs.lstat(fallback) {
-        .Ok(st) if st.kind == .Dir => return .Some(fallback),
-        .Ok(_) => return .None,
-        .Err(_) => (),
+        .Ok(st) if st.kind == .Dir && (st.mode & 511u16) == 448u16 => {
+            if (try std.sys.Fs.list(fallback)) is .Ok(_) {
+                return .Some(fallback)
+            }
+            .None
+        },
+        _ => .None,
     }
-    if (try std.sys.Fs.make_dir_all(fallback)) is .Err(_) {
-        return .None
-    }
-    .Some(fallback)
 }
 
 priv fn dssh_socket_path_max() -> u64 {
@@ -854,11 +882,37 @@ pub fn dssh_resolve_host_keys(
     }
 }
 
+priv fn dssh_quote_ssh_option_path(path: str) -> str {
+    let needs_quote = for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == ' ' || b == '\t' { break true }
+    } else { false }
+    if !needs_quote { return path.clone() }
+    "\"$path\""
+}
+
+priv fn dssh_format_control_path_option(socket: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(socket.len() + 4u64)
+    let needs_quote = false
+    for i in 0..socket.len() {
+        let b = socket.byte(i)
+        if b == ' ' || b == '\t' { needs_quote = true }
+        if b == '%' {
+            out.push_byte('%')
+            out.push_byte('%')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let escaped = out.into_str_lossy()
+    if needs_quote { "\"$escaped\"" } else { escaped }
+}
+
 priv fn dssh_join_space(items: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
     for i in 0..items.len() {
         if i > 0u64 { out.push_byte(' ') }
-        out.push_str(items[i])
+        out.push_str(dssh_quote_ssh_option_path(items[i]))
     }
     out.into_str_lossy()
 }
@@ -881,6 +935,7 @@ pub fn dssh_build_ssh_env(askpass_opt: Option<(str, str)>) -> Vec<str> needs { s
             || k == "SSH_ASKPASS"
             || k == "SSH_ASKPASS_REQUIRE"
             || k == "YUKI_SSH_ASKPASS"
+            || host_is_supervisor_env_key(k)
         {
             continue
         }
@@ -997,7 +1052,7 @@ priv fn dssh_master_args(
     args.push("-o")
     args.push("ControlMaster=yes")
     args.push("-o")
-    args.push("ControlPath=$socket")
+    args.push("ControlPath=${dssh_format_control_path_option(socket)}")
     args.push("-o")
     args.push("ControlPersist=no")
     args.push("-N")
@@ -1017,7 +1072,7 @@ pub fn dssh_slave_base_args(
     args.push("-o")
     args.push("ControlMaster=no")
     args.push("-o")
-    args.push("ControlPath=$socket")
+    args.push("ControlPath=${dssh_format_control_path_option(socket)}")
     dssh_append_destination(mut args, rec)
     args
 }
@@ -1091,20 +1146,28 @@ priv fn dssh_stop_master(
     socket: str,
     master_pid_opt: Option<u64>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sock_was_present = false
+    let exited_cleanly = false
     if !socket.is_empty() {
-        let sock_exists = match try std.sys.Fs.lstat(socket) { .Ok(_) => true, .Err(_) => false }
-        if sock_exists {
+        sock_was_present = (try std.sys.Fs.lstat(socket)).is_ok()
+        if sock_was_present {
             if ssh_bin_opt is .Some(ssh_bin) && !ssh_bin.is_empty() {
                 let cmd = std.sys.command(ssh_bin)
                 let args = dssh_exit_args(cfg_opt, socket)
                 for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
-                let _ = dssh_run_captured(cmd, DSSH_MASTER_EXIT_TIMEOUT_MS)
+                if dssh_run_captured(cmd, DSSH_MASTER_EXIT_TIMEOUT_MS) is .Ok((0, _, _, false)) {
+                    exited_cleanly = true
+                }
             }
             std.sys.Fs.remove(socket) ?? ()
         }
     }
-    if master_pid_opt is .Some(pid) && pid > 0u64 {
-        std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()
+    // Only send SIGTERM when the ControlMaster socket actually existed and `ssh -O exit` did not
+    // cleanly shut it down, avoiding signalling an arbitrary reused PID after a prior shutdown.
+    if sock_was_present && !exited_cleanly {
+        if master_pid_opt is .Some(pid) && pid > 0u64 {
+            std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()
+        }
     }
 }
 
@@ -1532,6 +1595,15 @@ pub fn domain_ssh_shutdown_masters(
     let _ = dssh_cleanup_orphan_sockets(subs.data_dir)
     match (try db.with_transaction() {
         db.exec("DELETE FROM ssh_credential_prompt;")?
+        let clr = db.prepare(
+            "UPDATE ssh_host_runtime
+             SET remote_meta_json = json_remove(remote_meta_json, '$.controlSocket', '$.masterPid'),
+                 updated_at = ?1
+             WHERE remote_meta_json IS NOT NULL AND json_valid(remote_meta_json);",
+        )?
+        defer clr.finalize_quiet()
+        clr.bind_i64(1, now_ms)?
+        let _ = clr.step()?
         let upd = db.prepare(
             "UPDATE ssh_connection
              SET status = 'disconnected', stage = NULL, at = ?1,

@@ -35,8 +35,9 @@ bare_marker() {
     /^[[:space:]]*\\[/ { core = tolower($$0) ~ /^[[:space:]]*\\[core\\]/ }
     core && tolower($$0) ~ /^[[:space:]]*bare[[:space:]]*=/ {
       sub(/^[^=]*=/, \"\"); sub(/[;#].*/, \"\"); gsub(/[[:space:]\\042\\047]/, \"\")
-      exit (tolower($$0) ~ /^(false|off|0|no|)$$/)
+      b = !(tolower($$0) ~ /^(false|off|0|no|)$$/)
     }
+    END { exit !b }
   ' < \"$$1/config\" 2>/dev/null
 }
 has_git() { worktree_marker \"$$1\" || bare_marker \"$$1\"; }"
@@ -240,9 +241,6 @@ priv fn ssh_place_resolve(
     let root = fields[2]
     if !root.is_empty() && (!root.starts_with("/") || root.len() > 4096u64 || (root != "/" && root != fields[1] && !fields[1].starts_with("$root/"))) {
         return .Err(ssh_place_invalid())
-    }
-    if !root.is_empty() && !domain_ssh_host_has_git(db, host.machine_id) {
-        let _ = ssh_place_probe_git(db, rt, host)
     }
     .Ok(SshPlaceInfo {
         exists: true, directory: true, real_path: .Some(fields[1].clone()),

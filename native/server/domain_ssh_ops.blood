@@ -499,7 +499,7 @@ pub fn domain_ssh_terminal_launch(
         args.push("-o")
         args.push("ControlMaster=no")
         args.push("-o")
-        args.push("ControlPath=$sock")
+        args.push("ControlPath=${dssh_format_control_path_option(sock)}")
     } else {
         args.push("-S")
         args.push("none")
@@ -822,11 +822,7 @@ priv fn dssh_handle_test(
                 let own_opt: Option<str> = if keys.own_file.is_empty() { .None } else { .Some(keys.own_file.clone()) }
                 let target_host = if !keys.hostname.is_empty() { keys.hostname.clone() } else { rec.host.clone() }
                 let target_port = keys.port
-                let args = if keys.own_file.is_empty() {
-                    dssh_build_test_args(rec, cfg_opt)
-                } else {
-                    dssh_direct_base_args(rec, cfg_opt, keys, isolated)
-                }
+                let args = dssh_direct_base_args(rec, cfg_opt, keys, isolated)
                 let cmd = std.sys.command(ssh_bin)
                 for i in 0..args.len() {
                     std.sys.arg(mut cmd, args[i])

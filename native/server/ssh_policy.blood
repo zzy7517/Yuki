@@ -748,7 +748,7 @@ priv fn expand_tilde_home(filepath: str, home: str) -> str {
 }
 
 priv fn parse_port_or_default(raw: str) -> u16 {
-    let trimmed = raw[trim_start_ws(raw, 0, raw.len())..trim_end_ws(raw, 0, raw.len())]
+    let trimmed = raw.trim()
     if trimmed.is_empty() {
         return 22u16
     }
@@ -1570,8 +1570,15 @@ pub fn ssh_forget_key_command(target: str, file: str) -> str {
             break true
         }
     } else { false }
+    let file_needs_quote = for i in 0..file.len() {
+        let b = file.byte(i)
+        if is_ascii_ws(b) || b == '\'' || b == '"' || b == '\\' || b == '$' || b == '`' || b == '(' || b == ')' || b == '&' || b == ';' {
+            break true
+        }
+    } else { false }
     let word = if needs_quote { ssh_shell_quote(target) } else { target.clone() }
-    "ssh-keygen -R $word -f $file"
+    let file_word = if file_needs_quote { ssh_shell_quote(file) } else { file.clone() }
+    "ssh-keygen -R $word -f $file_word"
 }
 
 /// Returns `(kind, text, next)` for a changed host key (matching `failure.ts:changedKeyFailure`).
