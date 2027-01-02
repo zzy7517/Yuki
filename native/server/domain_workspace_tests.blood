@@ -713,3 +713,99 @@ test "domain_workspace wave2 regressions: UTF-8 PR check truncation (#154 #4), p
     }
 }
 
+test "regression: porcelain and raw git status classify C (copy) as added, not modified" {
+    let pb = std.bytes.Bytes.with_capacity(32)
+    pb.push_str("C  dst.txt")
+    pb.push_byte(0u8)
+    pb.push_str("src.txt")
+    pb.push_byte(0u8)
+    let st = dws_parse_porcelain_z(pb.view_of())
+    assert st.entries.len() == 1u64
+    assert st.entries[0].path == "dst.txt"
+    assert st.entries[0].from == .Some("src.txt")
+    assert st.entries[0].change == "added"
+
+    let rb = std.bytes.Bytes.with_capacity(64)
+    rb.push_str(":100644 100644 aaaaaaa bbbbbbb C100")
+    rb.push_byte(0u8)
+    rb.push_str("src.txt")
+    rb.push_byte(0u8)
+    rb.push_str("dst.txt")
+    rb.push_byte(0u8)
+    let items = dws_parse_raw_z(rb.view_of())
+    assert items.len() == 1u64
+    assert items[0].path == "dst.txt"
+    assert items[0].from == .Some("src.txt")
+    assert items[0].change == "added"
+}
+
+test "regression: dws_strip_diff_header_path rejects out-of-range octal escapes (> 377)" {
+    let bad = dws_strip_diff_header_path("\"\\400\"")
+    assert !host_str_contains_byte(bad, 0u8)
+    assert bad == "\\400"
+    let ok = dws_strip_diff_header_path("\"caf\\303\\251.txt\"")
+    assert ok == "café.txt"
+}
+
+test "regression: ws_parse_worktree_dir_number handles overflowing digits without trapping" {
+    assert ws_parse_worktree_dir_number("task-9999999999999999999999999").is_none()
+    assert ws_parse_worktree_dir_number("task-18446744073709551616").is_none()
+    assert ws_parse_worktree_dir_number("task-42") == .Some(42u64)
+    assert ws_parse_worktree_dir_number("task-42-abc123") == .Some(42u64)
+}
+
+test "regression: domain_layerfs_reclaim fails closed on SQL errors instead of wiping slot cache" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-reclaim-err")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'Local', 'online', 100);")?
+        assert domain_layerfs_upsert_slot_cache(db, "m1", 3i64, 16i64, true)
+        db.exec("PRAGMA foreign_keys = OFF; DROP TABLE task_workspace; PRAGMA foreign_keys = ON;")?
+        // Must bail out on dws_list_claimed_worktrees SQL error instead of proceeding with claimed=[] and deleting slot cache!
+        domain_workspace_refresh_layer_slots(db, rt, .None, 1000i64)
+        assert db.query_i64("SELECT COUNT(*) FROM _domain_layerfs_slots WHERE machine_id = 'm1';")? == 1i64
+    }
+}
+
+test "regression: pty_serve_b64 strict RFC 4648 parity and ws_rank_at_risk / dws_read_file_raw bounded" {
+    provide { std.sys.Host } {
+        // Base64 round-trip across edge lengths + strict rejection of malformed input
+        for len in [0u64, 1u64, 2u64, 3u64, 4u64, 17u64, 257u64] {
+            let b = std.bytes.Bytes.with_capacity(len)
+            for i in 0u64..len { b.push_byte(((i * 73u64 + 19u64) & 255u64).to_u8()) }
+            let enc = pty_serve_b64_encode(b.view_of())
+            let dec = pty_serve_b64_decode(enc)?
+            assert dec.view_of() == b.view_of()
+        }
+        assert (try pty_serve_b64_decode("abc")).is_err()
+        assert (try pty_serve_b64_decode("ab=c")).is_err()
+        assert (try pty_serve_b64_decode("ab==cd==")).is_err()
+        assert (try pty_serve_b64_decode("ab$$c")).is_err()
+
+        // ws_rank_at_risk exact ordering (.env first, shallowest depth, case-insensitive tiebreak)
+        let ranked = ws_rank_at_risk(["b/c/x.txt", "a/.env.local", "a/b.txt", "z.txt", ".env"], 5u64)
+        assert ranked.len() == 5u64
+        assert ranked[0] == ".env" && ranked[1] == "a/.env.local" && ranked[2] == "z.txt" && ranked[3] == "a/b.txt" && ranked[4] == "b/c/x.txt"
+
+        // Bounded dws_read_file_raw on large binary + symlink rejection
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-bounded")?
+        defer tmp.close_quiet()
+        let big = std.bytes.Bytes.with_capacity(600_000u64)
+        big.resize(600_000u64, 0u8)
+        std.sys.Fs.write(std.path.join(tmp.path(), "big.bin"), big.into_vec())?
+        let where = DomainWorkspaceWhere {
+            owner_kind: "task", owner_id: "t1", project_id: "p1", directory_id: "d1",
+            machine_id: "primary", local: true, path: tmp.path(), scope: "task:t1:d1",
+            compare_key: "t1:d1", base: .None, default_branch: .None, explicit_base: false,
+            remote_name: .None, task_branch_prefix: "yuki/", read_only: false, is_git: false,
+        }
+        let .Ok(raw) = dws_read_file_raw(where, "big.bin", false, false) else { assert false; return }
+        assert raw.kind == "binary" && raw.truncated
+    }
+}
+

@@ -228,15 +228,18 @@ pub fn domain_layerfs_unmount_finished(
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let owned_dirs: Set<str> = Set.new()
-    if (try {
+    let owned_dirs: Set<str> = match try {
+        let s: Set<str> = Set.new()
         let ds = db.prepare("SELECT id FROM directory;")?
         defer ds.finalize_quiet()
         while ds.step()? is .Row {
-            let _ = owned_dirs.insert(ds.column_text(0)?)
+            let _ = s.insert(ds.column_text(0)?)
         }
-        ()
-    }) is .Err(_) { () }
+        s
+    } {
+        .Ok(s) => s,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
 
     let total_unmounted: u64 = 0
     let total_skip_run: u64 = 0
@@ -703,15 +706,25 @@ pub fn domain_workspace_refresh_layer_slots(
     now_ms: i64,
 ) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let _ = now_ms
-    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) if !id.is_empty() => id, _ => "primary" }
-    let claimed = match try dws_list_claimed_worktrees(db) { .Ok(r) => r, .Err(_) => [] }
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        .Ok(_) => "primary",
+        .Err(_) => return,
+    }
+    let claimed = match try dws_list_claimed_worktrees(db) {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
     let machines: Vec<(str, bool)> = match try {
         let out: Vec<(str, bool)> = []
         let s = db.prepare("SELECT id, COALESCE(status, 'offline') FROM machine ORDER BY created_at ASC;")?
         defer s.finalize_quiet()
         while s.step()? is .Row { out.push((s.column_text(0)?, s.column_text(1)? == "online")) }
         out
-    } { .Ok(v) => v, .Err(_) => [] }
+    } {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
 
     let wt_root = std.path.join(rt.subs.data_dir, "worktrees")
     for mi in 0..machines.len() {

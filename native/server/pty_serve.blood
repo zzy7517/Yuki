@@ -25,9 +25,6 @@ priv const PTY_SERVE_RESIZE_PREFLUSH_STEPS: u64 = 128
 priv const PTY_SERVE_EOF_EXIT_WAIT_NS: u64 = 2_000_000_000
 priv const PTY_SERVE_POST_EXIT_DRAIN_NS: u64 = 150_000_000
 
-priv const PTY_SERVE_B64_ALPHABET: str =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
 pub enum PtyServeCommand {
     Spawn { file: str, args: Vec<str>, cwd: str, env_pairs: Option<Vec<str>>, cols: u16, rows: u16 }
     Write { bytes: std.bytes.Bytes }
@@ -43,93 +40,23 @@ pub enum PtyServeLineStep {
 
 // ---------------------------------------------------------------- Base64 codec
 
-/// Encodes raw bytes to standard RFC 4648 base64 (lossless across arbitrary PTY bytes / UTF-8 splits).
+/// Encodes raw bytes to standard RFC 4648 base64 via stdlib SIMD codec.
 pub fn pty_serve_b64_encode(src: [u8]) -> str {
-    let n = src.len
-    if n == 0 {
-        return ""
-    }
-    let out_len = ((n + 2) / 3) * 4
-    let out = std.bytes.Bytes.with_capacity(out_len)
-    let i: u64 = 0
-    while i < n {
-        let b0 = src[i].to_u32()
-        let has1 = i + 1 < n
-        let has2 = i + 2 < n
-        let b1 = if has1 { src[i + 1].to_u32() } else { 0u32 }
-        let b2 = if has2 { src[i + 2].to_u32() } else { 0u32 }
-        let triple = (b0 << 16) | (b1 << 8) | b2
-        out.push_byte(PTY_SERVE_B64_ALPHABET.byte(((triple >> 18) & 63u32).to_u64()))
-        out.push_byte(PTY_SERVE_B64_ALPHABET.byte(((triple >> 12) & 63u32).to_u64()))
-        if has1 {
-            out.push_byte(PTY_SERVE_B64_ALPHABET.byte(((triple >> 6) & 63u32).to_u64()))
-        } else {
-            out.push_byte('=')
-        }
-        if has2 {
-            out.push_byte(PTY_SERVE_B64_ALPHABET.byte((triple & 63u32).to_u64()))
-        } else {
-            out.push_byte('=')
-        }
-        i += 3
-    }
-    out.into_str_lossy()
+    std.enc.base64_str(src, .Standard)
 }
 
-priv fn pty_serve_b64_val(b: u8) -> i32 {
-    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
-    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 26 }
-    if b >= '0' && b <= '9' { return (b - '0').to_i32() + 52 }
-    if b == '+' { return 62 }
-    if b == '/' { return 63 }
-    -1
-}
-
-/// Decodes standard RFC 4648 base64 into raw bytes. Rejects malformed length or non-base64 bytes.
+/// Decodes standard RFC 4648 base64 into raw bytes via strict stdlib SIMD codec.
+/// Rejects malformed length, padding, trailing bits, or non-base64 bytes.
 pub fn pty_serve_b64_decode(text: str) -> std.bytes.Bytes fails { ServerError } {
-    let n = text.len()
-    if n == 0 {
+    if text.is_empty() {
         return std.bytes.Bytes.new()
     }
-    if (n % 4) != 0 {
-        fail ServerError.InvalidArg { detail: "invalid base64 length $n" }
+    let decoded = try {
+        std.enc.base64_decode_vec_with(text, .Standard, .Strict)?
+    } catch {
+        std.Malformed { at } => fail ServerError.InvalidArg { detail: "invalid base64 at offset $at" },
     }
-    let out = std.bytes.Bytes.with_capacity((n / 4) * 3)
-    let i: u64 = 0
-    while i < n {
-        let c0 = text.byte(i)
-        let c1 = text.byte(i + 1)
-        let c2 = text.byte(i + 2)
-        let c3 = text.byte(i + 3)
-        let v0 = pty_serve_b64_val(c0)
-        let v1 = pty_serve_b64_val(c1)
-        if v0 < 0 || v1 < 0 {
-            fail ServerError.InvalidArg { detail: "invalid base64 character at offset $i" }
-        }
-        let pad2 = c2 == '='
-        let pad3 = c3 == '='
-        if pad2 && !pad3 {
-            fail ServerError.InvalidArg { detail: "malformed base64 padding at offset $i" }
-        }
-        if (pad2 || pad3) && i + 4 != n {
-            fail ServerError.InvalidArg { detail: "base64 padding before end of input at offset $i" }
-        }
-        let v2 = if pad2 { 0 } else { pty_serve_b64_val(c2) }
-        let v3 = if pad3 { 0 } else { pty_serve_b64_val(c3) }
-        if v2 < 0 || v3 < 0 {
-            fail ServerError.InvalidArg { detail: "invalid base64 character at offset $i" }
-        }
-        let triple = ((v0.to_u32()) << 18) | ((v1.to_u32()) << 12) | ((v2.to_u32()) << 6) | (v3.to_u32())
-        out.push_byte(((triple >> 16) & 255u32).to_u8())
-        if !pad2 {
-            out.push_byte(((triple >> 8) & 255u32).to_u8())
-        }
-        if !pad3 {
-            out.push_byte((triple & 255u32).to_u8())
-        }
-        i += 4
-    }
-    out
+    std.bytes.Bytes.from_vec(move decoded)
 }
 
 // ---------------------------------------------------------------- Line-boundary resync framing
@@ -447,15 +374,14 @@ priv enum PtyServeWriteResult {
 
 priv fn pty_serve_drain_master(
     pty: PtySession,
-    mut scratch: std.bytes.Bytes,
+    mut batch: std.bytes.Bytes,
 ) -> PtyServeDrainResult needs { PtyFfi, std.sys.Stdio } {
     let total: u64 = 0
-    let batch = std.bytes.Bytes.with_capacity(PTY_SERVE_COALESCE_BYTES)
+    batch.clear()
     let hit_eof = false
     for _ in 0..PTY_SERVE_MAX_DRAIN_CHUNKS {
-        scratch.clear()
         let step: PtyReadOutcome = try {
-            pty.read_within(mut scratch, 0)?
+            pty.read_within(mut batch, 0)?
         } catch {
             ServerError.Io { .. }
             | ServerError.Process { .. }
@@ -469,7 +395,6 @@ priv fn pty_serve_drain_master(
         match step {
             .Data { n } => {
                 total += n
-                batch.push_bytes(scratch.view_of())
                 if batch.len() >= PTY_SERVE_COALESCE_BYTES {
                     if !pty_serve_emit_data(batch.view_of()) {
                         return .StdoutBroken
@@ -488,6 +413,7 @@ priv fn pty_serve_drain_master(
         if !pty_serve_emit_data(batch.view_of()) {
             return .StdoutBroken
         }
+        batch.clear()
     }
     if hit_eof {
         .Eof { bytes_read: total }

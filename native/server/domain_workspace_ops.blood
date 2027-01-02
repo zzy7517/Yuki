@@ -1177,18 +1177,27 @@ priv fn dws_handle_search(
 
     for fi in 0..files.len() {
         let rel = files[fi]
-        let snap = match dws_snapshot_file(where, rel, false, false) {
-            .Ok(s) => s,
+        let raw = match dws_read_file_raw(where, rel, false, false) {
+            .Ok(r) => r,
             .Err(_) => { truncated = true; continue },
         }
-        if snap.kind != "text" {
+        if raw.kind != "text" {
             continue
         }
-        if snap.truncated {
+        if raw.truncated {
             truncated = true
         }
-        for li in 0..snap.lines.len() {
-            let line = snap.lines[li]
+        // Fast SIMD whole-file substring pre-check: skip files without `query` with zero line allocations!
+        if std.bytes.find(raw.text, 0u64, raw.text.len(), query) >= raw.text.len() {
+            continue
+        }
+        for li in 0..raw.line_starts.len() {
+            let ls = raw.line_starts[li]
+            let le = raw.line_ends[li]
+            if std.bytes.find(raw.text, ls, le, query) >= le {
+                continue
+            }
+            let line = host_str_slice(raw.text, ls, le)
             if dws_match_line(line, query, mode) is .Some(byte_col) {
                 if match_count >= DWS_SEARCH_MATCH_LIMIT {
                     truncated = true

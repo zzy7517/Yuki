@@ -32,17 +32,10 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
     let i: u64 = 0
     let n = raw.len()
     while i < n {
-        let end = i
-        while end < n && raw[end] != 0u8 {
-            end += 1
-        }
+        let end = std.bytes.find_byte(raw, i, n, 0u8)
         let rec_len = end - i
         if rec_len >= 3 && raw[i] == '#' && raw[i + 1] == '#' && raw[i + 2] == ' ' {
-            let b = std.bytes.Bytes.with_capacity(rec_len - 3)
-            for k in (i + 3)..end {
-                b.push_byte(raw[k])
-            }
-            let header = b.into_str_lossy().trim()
+            let header = std.text.from_utf8_lossy(raw[(i + 3u64)..end]).trim()
             // Strip `No commits yet on ` or `Initial commit on `
             let is_unborn = host_starts_with(header, "No commits yet on ")
                 || host_starts_with(header, "Initial commit on ")
@@ -76,24 +69,13 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
         if rec_len >= 4 && raw[i + 2] == ' ' {
             let x = raw[i]
             let y = raw[i + 1]
-            let pb = std.bytes.Bytes.with_capacity(rec_len - 3)
-            for k in (i + 3)..end {
-                pb.push_byte(raw[k])
-            }
-            let path = pb.into_str_lossy()
+            let path = std.text.from_utf8_lossy(raw[(i + 3u64)..end])
             let from: Option<str> = .None
             if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
                 let next_start = end + 1
                 if next_start < n {
-                    let next_end = next_start
-                    while next_end < n && raw[next_end] != 0u8 {
-                        next_end += 1
-                    }
-                    let fb = std.bytes.Bytes.with_capacity(next_end - next_start)
-                    for k in next_start..next_end {
-                        fb.push_byte(raw[k])
-                    }
-                    from = .Some(fb.into_str_lossy())
+                    let next_end = std.bytes.find_byte(raw, next_start, n, 0u8)
+                    from = .Some(std.text.from_utf8_lossy(raw[next_start..next_end]))
                     end = next_end
                 }
             }
@@ -107,7 +89,7 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
                 "conflicted"
             } else if x == 'R' || y == 'R' {
                 "renamed"
-            } else if x == 'A' || y == 'A' {
+            } else if x == 'A' || y == 'A' || x == 'C' || y == 'C' {
                 "added"
             } else if x == 'D' || y == 'D' {
                 "deleted"
@@ -136,36 +118,25 @@ priv fn dws_parse_numstat_z(raw: [u8]) -> Map<str, (i64, i64)> {
     let i: u64 = 0
     let n = raw.len()
     while i < n {
-        let end = i
-        while end < n && raw[end] != 0u8 {
-            end += 1
-        }
-        let b = std.bytes.Bytes.with_capacity(end - i)
-        for k in i..end {
-            b.push_byte(raw[k])
-        }
-        let line = b.into_str_lossy()
-        if host_str_find_byte(line, '\t', 0) is .Some(t1) {
-            if host_str_find_byte(line, '\t', t1 + 1) is .Some(t2) {
-                let p_s = host_str_slice(line, 0, t1)
-                let m_s = host_str_slice(line, t1 + 1, t2)
-                let path = host_str_slice(line, t2 + 1, line.len())
+        let end = std.bytes.find_byte(raw, i, n, 0u8)
+        let t1 = std.bytes.find_byte(raw, i, end, '\t')
+        if t1 < end {
+            let t2 = std.bytes.find_byte(raw, t1 + 1u64, end, '\t')
+            if t2 < end {
+                let p_s = std.text.from_utf8_lossy(raw[i..t1])
+                let m_s = std.text.from_utf8_lossy(raw[(t1 + 1u64)..t2])
                 let plus: i64 = if p_s == "-" { -1 } else { dws_parse_i64(p_s) ?? 0 }
                 let minus: i64 = if m_s == "-" { -1 } else { dws_parse_i64(m_s) ?? 0 }
-                if !path.is_empty() {
-                    counts.insert(path, (plus, minus))
+                if t2 + 1u64 < end {
+                    counts.insert(std.text.from_utf8_lossy(raw[(t2 + 1u64)..end]), (plus, minus))
                 } else {
                     // Rename format: `<plus>\t<minus>\t\0<old>\0<new>\0`
                     let old_s = end + 1
-                    let old_e = old_s
-                    while old_e < n && raw[old_e] != 0u8 { old_e += 1 }
+                    let old_e = if old_s < n { std.bytes.find_byte(raw, old_s, n, 0u8) } else { n }
                     let new_s = old_e + 1
-                    let new_e = new_s
-                    while new_e < n && raw[new_e] != 0u8 { new_e += 1 }
+                    let new_e = if new_s < n { std.bytes.find_byte(raw, new_s, n, 0u8) } else { n }
                     if new_e <= n && new_s < new_e {
-                        let nb = std.bytes.Bytes.with_capacity(new_e - new_s)
-                        for k in new_s..new_e { nb.push_byte(raw[k]) }
-                        counts.insert(nb.into_str_lossy(), (plus, minus))
+                        counts.insert(std.text.from_utf8_lossy(raw[new_s..new_e]), (plus, minus))
                     }
                     end = new_e
                 }
@@ -207,27 +178,28 @@ priv fn dws_count_file_lines_local_checked(root: str, rel_path: str) -> Option<(
                 }
                 return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0, true))
             }
-            let raw = match try std.sys.Fs.read(full_path) {
-                .Ok(b) => b,
+            let raw = match try std.sys.Fs.read_regular_bounded_nofollow(full_path, DWS_COUNT_BYTES_MAX) {
+                .Ok(b) => move b,
                 .Err(_) => return .None,
             }
             let bytes = raw.view_of()
             let sample_len = if bytes.len() > 8192 { 8192 } else { bytes.len() }
-            for i in 0..sample_len {
-                if bytes[i] == 0u8 {
-                    return .Some((-1, -1, false))
-                }
+            if std.bytes.find_byte(bytes, 0u64, sample_len, 0u8) < sample_len {
+                return .Some((-1, -1, false))
             }
             let lines: i64 = 0
-            for i in 0..bytes.len() {
-                if bytes[i] == '\n' {
-                    lines += 1
-                    if lines >= DWS_COUNT_LINES_MAX.to_i64() {
-                        return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0, true))
-                    }
+            let pos: u64 = 0u64
+            let blen = bytes.len()
+            while pos < blen {
+                let nl = std.bytes.find_byte(bytes, pos, blen, '\n')
+                if nl >= blen { break }
+                lines += 1
+                if lines >= DWS_COUNT_LINES_MAX.to_i64() {
+                    return .Some((DWS_COUNT_LINES_MAX.to_i64(), 0, true))
                 }
+                pos = nl + 1u64
             }
-            if bytes.len() > 0 && bytes[bytes.len() - 1] != '\n' {
+            if blen > 0 && bytes[blen - 1] != '\n' {
                 lines += 1
             }
             .Some((lines, 0, false))
@@ -272,44 +244,31 @@ priv fn dws_parse_raw_z(raw: [u8]) -> Vec<DwsChangeItem> {
         if raw[i] != ':' {
             break
         }
-        let end = i
-        while end < n && raw[end] != 0u8 {
-            end += 1
-        }
-        let hb = std.bytes.Bytes.with_capacity(end - i)
-        for k in i..end { hb.push_byte(raw[k]) }
-        let hdr = hb.into_str_lossy()
-        // Status letter is the last space-delimited token in hdr
-        let last_sp = hdr.len()
-        while last_sp > 0 {
+        let end = std.bytes.find_byte(raw, i, n, 0u8)
+        // Status letter is the first byte of the last space-delimited token in raw[i..end]
+        let last_sp = end
+        while last_sp > i {
             last_sp -= 1
-            if hdr.byte(last_sp) == ' ' {
+            if raw[last_sp] == ' ' {
                 break
             }
         }
-        let status = host_str_slice(hdr, last_sp + 1, hdr.len())
-        let status_ch = if !status.is_empty() { status.byte(0) } else { 'M' }
+        let status_ch: u8 = if last_sp + 1u64 < end { raw[last_sp + 1u64] } else { 'M' }
         let p1_start = end + 1
-        let p1_end = p1_start
-        while p1_end < n && raw[p1_end] != 0u8 { p1_end += 1 }
-        let p1b = std.bytes.Bytes.with_capacity(p1_end - p1_start)
-        for k in p1_start..p1_end { p1b.push_byte(raw[k]) }
-        let p1 = p1b.into_str_lossy()
+        let p1_end = if p1_start < n { std.bytes.find_byte(raw, p1_start, n, 0u8) } else { n }
+        let p1 = if p1_start < p1_end { std.text.from_utf8_lossy(raw[p1_start..p1_end]) } else { "" }
         let next_i = p1_end + 1
 
         let path = p1.clone()
         let from: Option<str> = .None
         if status_ch == 'R' || status_ch == 'C' {
             let p2_start = next_i
-            let p2_end = p2_start
-            while p2_end < n && raw[p2_end] != 0u8 { p2_end += 1 }
-            let p2b = std.bytes.Bytes.with_capacity(p2_end - p2_start)
-            for k in p2_start..p2_end { p2b.push_byte(raw[k]) }
-            path = p2b.into_str_lossy()
+            let p2_end = if p2_start < n { std.bytes.find_byte(raw, p2_start, n, 0u8) } else { n }
+            path = if p2_start < p2_end { std.text.from_utf8_lossy(raw[p2_start..p2_end]) } else { "" }
             from = .Some(p1)
             next_i = p2_end + 1
         }
-        let change: str = if status_ch == 'A' {
+        let change: str = if status_ch == 'A' || status_ch == 'C' {
             "added"
         } else if status_ch == 'D' {
             "deleted"
@@ -667,7 +626,7 @@ priv fn dws_strip_diff_header_path(raw: str) -> str {
                 else if esc == 'v' { out.push_byte(11u8); i += 1 }
                 else if esc == '"' || esc == '\\' { out.push_byte(esc); i += 1 }
                 else if i + 2 < stop
-                    && s.byte(i) >= '0' && s.byte(i) <= '7'
+                    && s.byte(i) >= '0' && s.byte(i) <= '3'
                     && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '7'
                     && s.byte(i + 2) >= '0' && s.byte(i + 2) <= '7'
                 {
@@ -947,18 +906,7 @@ priv fn dws_bytes_match(b: [u8], off: u64, tag: str) -> bool {
 }
 
 priv fn dws_crc32_ieee(b: [u8], start: u64, end: u64) -> u32 {
-    let crc: u32 = 0xFFFF_FFFFu32
-    for i in start..end {
-        crc = crc ^ b[i].to_u32()
-        for _ in 0..8 {
-            if (crc & 1u32) != 0u32 {
-                crc = (crc >> 1) ^ 0xEDB8_8320u32
-            } else {
-                crc = crc >> 1
-            }
-        }
-    }
-    crc ^ 0xFFFF_FFFFu32
+    std.hash.crc32(b[start..end])
 }
 
 /// Validates a bounded single-frame raster image (`image/png`, `image/jpeg`, `image/gif`,
@@ -1119,48 +1067,11 @@ pub fn domain_workspace_parse_raster_image(mime: str, b: [u8]) -> Option<(u32, u
 
 priv fn dws_bytes_has_nul(bytes: [u8]) -> bool {
     let lim = if bytes.len() > 8192 { 8192 } else { bytes.len() }
-    for i in 0..lim {
-        if bytes[i] == 0u8 {
-            return true
-        }
-    }
-    false
+    std.bytes.find_byte(bytes, 0u64, lim, 0u8) < lim
 }
 
 priv fn dws_bytes_is_valid_utf8(bytes: [u8]) -> bool {
-    let i: u64 = 0
-    let n = bytes.len()
-    while i < n {
-        let b0 = bytes[i]
-        if b0 < 0x80u8 {
-            i += 1
-        } else if (b0 & 0xE0u8) == 0xC0u8 {
-            if i + 1 >= n { return false }
-            let b1 = bytes[i + 1]
-            if (b1 & 0xC0u8) != 0x80u8 || b0 < 0xC2u8 { return false }
-            i += 2
-        } else if (b0 & 0xF0u8) == 0xE0u8 {
-            if i + 2 >= n { return false }
-            let b1 = bytes[i + 1]
-            let b2 = bytes[i + 2]
-            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
-            if b0 == 0xE0u8 && b1 < 0xA0u8 { return false }
-            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false }
-            i += 3
-        } else if (b0 & 0xF8u8) == 0xF0u8 {
-            if i + 3 >= n { return false }
-            let b1 = bytes[i + 1]
-            let b2 = bytes[i + 2]
-            let b3 = bytes[i + 3]
-            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false }
-            if b0 == 0xF0u8 && b1 < 0x90u8 { return false }
-            if b0 > 0xF4u8 || (b0 == 0xF4u8 && b1 >= 0x90u8) { return false }
-            i += 4
-        } else {
-            return false
-        }
-    }
-    true
+    (try std.bytes.validate_utf8(bytes)).is_ok()
 }
 
 priv struct DwsFileRaw {
@@ -1243,22 +1154,45 @@ priv fn dws_read_file_raw(
         .Blocked { code, message } => return .Err((code, message)),
     }
 
-    let raw_bytes = match try std.sys.Fs.read(full_path) {
-        .Ok(b) => b,
+    let fd = match try std.sys.Fs.open(full_path, .ReadNonBlockNoFollow) {
+        .Ok(f) => move f,
         .Err(_) => return .Err(("file_io", "the file is there and could not be read")),
     }
-    let slice = raw_bytes.view_of()
-    let truncated = slice.len() > DWS_FILE_BYTES_MAX
-    let capped_len = if truncated {
-        let prefix_vec = raw_bytes.slice(0u64, DWS_FILE_BYTES_MAX)
-        host_utf8_complete_prefix_len(prefix_vec.view_of())
+    defer std.sys.Fs.close_quiet(move fd)
+    let fstat = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(("file_io", "the file is there and could not be read")),
+    }
+    if fstat.dev != st_dev || fstat.inode != st_inode || fstat.kind != .File {
+        return .Err(("file_io", "File changed during read"))
+    }
+    let img_mime_opt: Option<str> = if want_image { dws_image_mime_for_path(rel_path) } else { .None }
+    let read_cap: u64 = if img_mime_opt.is_some() && fstat.len <= DWS_IMAGE_BYTES_MAX {
+        DWS_IMAGE_BYTES_MAX + 1u64
+    } else {
+        DWS_FILE_BYTES_MAX + 1u64
+    }
+    let want_bytes: u64 = if fstat.len < read_cap { fstat.len } else { read_cap }
+    let raw_buf = std.bytes.Bytes.with_capacity(want_bytes)
+    while raw_buf.len() < want_bytes {
+        let rem = want_bytes - raw_buf.len()
+        match try std.sys.Fs.read_at(fd, raw_buf.len(), rem, mut raw_buf) {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(_) => return .Err(("file_io", "the file is there and could not be read")),
+        }
+    }
+    let slice = raw_buf.view_of()
+    let truncated = fstat.len > DWS_FILE_BYTES_MAX || slice.len() > DWS_FILE_BYTES_MAX
+    let capped_len = if slice.len() > DWS_FILE_BYTES_MAX {
+        host_utf8_complete_prefix_len(slice[0u64..DWS_FILE_BYTES_MAX])
     } else {
         slice.len()
     }
 
     if dws_bytes_has_nul(slice) {
-        let preview_opt: Option<DwsImagePreview> = if want_image && slice.len() <= DWS_IMAGE_BYTES_MAX {
-            match dws_image_mime_for_path(rel_path) {
+        let preview_opt: Option<DwsImagePreview> = if fstat.len <= DWS_IMAGE_BYTES_MAX && slice.len() == fstat.len {
+            match img_mime_opt {
                 .Some(mime) => match domain_workspace_parse_raster_image(mime, slice) {
                     .Some((w, h)) => .Some(DwsImagePreview {
                         mime,
@@ -1291,15 +1225,8 @@ priv fn dws_read_file_raw(
 
     let has_bom = capped_len >= 3 && slice[0] == 0xEFu8 && slice[1] == 0xBBu8 && slice[2] == 0xBFu8
     let start_off: u64 = if has_bom { 3 } else { 0 }
-    let body_bytes = std.bytes.Bytes.with_capacity(capped_len - start_off)
-    if start_off == 0u64 && capped_len == slice.len() {
-        body_bytes.push_bytes(slice)
-    } else {
-        let sub = raw_bytes.slice(start_off, capped_len)
-        body_bytes.push_bytes(sub.view_of())
-    }
     let valid_utf8 = !truncated && dws_bytes_is_valid_utf8(slice)
-    let text = body_bytes.into_str_lossy()
+    let text = std.text.from_utf8_lossy(slice[start_off..capped_len])
 
     // Single pass: check CRLF consistency for round-trip writability AND index line byte ranges
     // without allocating a `str` per line (`#156` #7).
@@ -1550,19 +1477,7 @@ priv fn dws_is_skipped_dir(name: str) -> bool {
 }
 
 priv fn dws_sort_strings(mut items: Vec<str>) {
-    // Simple insertion sort per directory level (levels are modest, deterministic ASCII order).
-    let n = items.len()
-    let i: u64 = 1
-    while i < n {
-        let key = items[i].clone()
-        let j = i
-        while j > 0 && items[j - 1] > key {
-            items[j] = items[j - 1].clone()
-            j -= 1
-        }
-        items[j] = key
-        i += 1
-    }
+    items.sort()
 }
 
 priv fn dws_walk_tree(root: str, max_files: u64) -> (Vec<str>, bool) needs { std.sys.Fs } {

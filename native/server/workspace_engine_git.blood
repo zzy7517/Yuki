@@ -656,16 +656,9 @@ pub fn ws_filter_ignored_z(raw: [u8], max_rows: u64) -> WsFilteredIgnored {
     let n = raw.len
     let i: u64 = 0
     while i < n {
-        let end = i
-        while end < n && raw[end] != 0 {
-            end += 1
-        }
+        let end = std.bytes.find_byte(raw, i, n, 0u8)
         if end > i {
-            let chunk = std.bytes.Bytes.with_capacity(end - i)
-            for k in i..end {
-                chunk.push_byte(raw[k])
-            }
-            let row = chunk.into_str_lossy()
+            let row = std.text.from_utf8_lossy(raw[i..end])
             if !ws_is_regenerable_row(row) {
                 if rows.len() < max_rows {
                     rows.push(row)
@@ -732,26 +725,27 @@ pub fn ws_rank_at_risk(paths: Vec<str>, sample_limit: u64) -> Vec<str> {
     if emit == 0 {
         return []
     }
-    let idx: Vec<u64> = []
+    // Precompute `(is_not_env, depth, orig_idx)` once in O(N) instead of rescanning paths per comparator call.
+    let keys: Vec<(u32, u64, u64)> = Vec.with_capacity(c)
     for i in 0..c {
-        idx.push(i)
+        let p = paths[i]
+        let is_not_env: u32 = if ws_is_env_basename(p) { 0u32 } else { 1u32 }
+        keys.push((is_not_env, ws_slash_count(p), i))
     }
-    idx.sort_by { a, b =>
-        let pa = paths[a]
-        let pb = paths[b]
-        let ea: u32 = if ws_is_env_basename(pa) { 0 } else { 1 }
-        let eb: u32 = if ws_is_env_basename(pb) { 0 } else { 1 }
+    keys.sort_by { a, b =>
+        let (ea, da, ia) = a
+        let (eb, db, ib) = b
         if ea != eb {
             ea.cmp(eb)
+        } else if da != db {
+            da.cmp(db)
         } else {
-            let da = ws_slash_count(pa)
-            let db = ws_slash_count(pb)
-            if da != db { da.cmp(db) } else { ws_cmp_ci(pa, pb) }
+            ws_cmp_ci(paths[ia], paths[ib])
         }
     }
-    let out: Vec<str> = []
+    let out: Vec<str> = Vec.with_capacity(emit)
     for i in 0..emit {
-        out.push(paths[idx[i]].clone())
+        out.push(paths[keys[i].2].clone())
     }
     out
 }

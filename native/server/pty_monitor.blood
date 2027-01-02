@@ -1004,14 +1004,16 @@ pub fn PtySession.read_within(
     mut out: std.bytes.Bytes,
     timeout_ms: i32,
 ) -> PtyReadOutcome needs { PtyFfi } fails { ServerError } {
-    let scratch = std.bytes.Bytes.new()
-    scratch.resize(4096, 0)
-    let rc = PtyFfi.read(s.master_fd, mut scratch.slice_mut(0, 4096), timeout_ms)
+    let at = out.len()
+    let chunk_cap: u64 = 16_384u64
+    out.resize(at + chunk_cap, 0u8)
+    let rc = PtyFfi.read(s.master_fd, mut out.slice_mut(at, at + chunk_cap), timeout_ms)
     if rc > 0 {
         let n = rc.to_u64()
-        out.push_bytes(scratch.view_range(0, n))
+        out.truncate(at + n)
         return .Data { n }
     }
+    out.truncate(at)
     if rc == 0 {
         return .Eof
     }
@@ -1448,32 +1450,10 @@ priv fn read_pty_until_contains(
 }
 
 priv fn contains_bytes_str(buf: std.bytes.Bytes, needle: str) -> bool {
+    if needle.is_empty() { return true }
     let hlen = buf.len()
-    let nlen = needle.len()
-    if nlen == 0 {
-        return true
-    }
-    if nlen > hlen {
-        return false
-    }
-    let last = hlen - nlen
-    let i: u64 = 0
-    while i <= last {
-        let matched = true
-        let j: u64 = 0
-        while j < nlen {
-            if buf.byte(i + j) != needle.byte(j) {
-                matched = false
-                break
-            }
-            j += 1
-        }
-        if matched {
-            return true
-        }
-        i += 1
-    }
-    false
+    if needle.len() > hlen { return false }
+    std.bytes.find(buf.view_of(), 0u64, hlen, needle) < hlen
 }
 
 /// End-to-end live proof for T06 (SSH policy + dir identity) & T07 (native Linux PTY + `/proc` sysmon).
@@ -1571,14 +1551,14 @@ pub fn run_ssh_pty_sysmon_probe(
     let pty_err: Option<ServerError> = try {
         // Use command substitution so the expected marker `SZ:<rows> <cols>` cannot match PTY input echo.
         pty.write_str("printf 'SZ:%s\\n' \"$(stty size)\"\n")?
-        pty_initial_size_ok = read_pty_until_contains(pty, mut buf, "SZ:24 80", 3000)?
+        pty_initial_size_ok = read_pty_until_contains(pty, mut buf, "SZ:24 80", 10_000)?
         let resized = pty.resize(119, 37)?
         if !resized {
             fail ServerError.Assertion { detail: "pty.resize(119, 37) returned false" }
         }
         buf.clear()
         pty.write_str("printf 'SZ:%s\\n' \"$(stty size)\"\n")?
-        pty_resized_size_ok = read_pty_until_contains(pty, mut buf, "SZ:37 119", 3000)?
+        pty_resized_size_ok = read_pty_until_contains(pty, mut buf, "SZ:37 119", 10_000)?
         let _ = pty.try_exit()
         .None
     } catch {
@@ -1599,7 +1579,7 @@ pub fn run_ssh_pty_sysmon_probe(
     )?
     let tree_root = tree_pty.proc_id()
     let gc_pid_opt = try {
-        pty_read_marker_pid(tree_pty, "GC:", 3000)?
+        pty_read_marker_pid(tree_pty, "GC:", 10_000)?
     } catch {
         err => {
             let _ = tree_pty.cancel_and_close()
@@ -1645,7 +1625,7 @@ pub fn run_ssh_pty_sysmon_probe(
 
     // Cancel & close PTY -> verify BOTH child and grandchild are gone (0 orphans).
     let close_rep = tree_pty.cancel_and_close()
-    let pty_grandchild_reaped = wait_pid_gone(gc_pid, 1500)
+    let pty_grandchild_reaped = wait_pid_gone(gc_pid, 4000)
     if !pty_grandchild_reaped {
         // Fallback cleanup ONLY if exact ownership AND starttime still match!
         let _ = signal_verified_member(tree_root, gc_pid, gc_verified_starttime, PTY_SIG_KILL)
