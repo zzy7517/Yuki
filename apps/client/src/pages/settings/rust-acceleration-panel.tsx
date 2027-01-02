@@ -4,13 +4,14 @@ import type {
   RustHostStatusView,
   RustHostProbe,
 } from "@yuki/client-contracts";
-import { cleanup, effect, signal, View, type JSX } from "nsh";
+import { cleanup, computed, effect, signal, View, type JSX } from "nsh";
 
 import { showToast } from "../../components/toast";
 
 import { uiText } from "../../i18n";
 import { formatBytes } from "../../services/format-bytes";
 import { follow, useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { problemText } from "../../services/problem-text";
 import {
   Callout,
@@ -76,6 +77,7 @@ export function RustAccelerationPanel(props: {
   const confirmUninstall = signal(false);
 
   const supportedByHost = (): boolean => host.can("rustAcceleration.status");
+  const hostKey = computed(() => hostIdentity(host.address()) ?? "");
   follow(() => (supportedByHost() ? "rustAcceleration" : undefined));
 
   const view = (): RustHostStatusView | undefined => {
@@ -125,38 +127,43 @@ export function RustAccelerationPanel(props: {
     }
   }
 
+  async function probeInitial(
+    machineId: string,
+    current: number,
+  ): Promise<void> {
+    try {
+      const result = await host.call<RustAccelerationResults["status"]>(
+        "rustAcceleration",
+        "status",
+        { machineId, checkLatest: false },
+      );
+      if (current === generation && alive) {
+        localView.set(result.host);
+      }
+    } catch (error) {
+      if (current === generation && alive) {
+        failure.set(problemText(error, host.names));
+      }
+    }
+  }
+
   // Probe once when mounted, when switching hosts, or when the host comes online.
   effect(() => {
     const machineId = props.machineId;
     const online = props.online;
+    hostKey(); // Switching services must clear localView and re-probe even when machineId ("local") is unchanged.
     const current = ++generation;
     localView.set(undefined);
     failure.set(undefined);
     busy.set("");
     confirmUninstall.set(false);
-    if (!supportedByHost() || !online) {
-      return;
-    }
     cleanup(() => {
       generation += 1;
     });
-    void host
-      .call<RustAccelerationResults["status"]>("rustAcceleration", "status", {
-        machineId,
-        checkLatest: false,
-      })
-      .then(
-        (result) => {
-          if (current === generation && alive) {
-            localView.set(result.host);
-          }
-        },
-        (problem) => {
-          if (current === generation && alive) {
-            failure.set(problemText(problem, host.names));
-          }
-        },
-      );
+    if (!supportedByHost() || !online) {
+      return;
+    }
+    void probeInitial(machineId, current);
   });
 
   async function toggle(enabled: boolean): Promise<void> {
@@ -341,6 +348,10 @@ export function RustAccelerationPanel(props: {
   }
 
   const probe = (): RustHostProbe | null => view()?.probe ?? null;
+  const unsupportedProbe = (): RustHostProbe | undefined => {
+    const current = probe();
+    return current !== null && !current.supported ? current : undefined;
+  };
   const meta = (): {
     label: string;
     tone: "green" | "warning" | "muted" | "red";
@@ -581,13 +592,15 @@ export function RustAccelerationPanel(props: {
             </If>
           </View>
 
-          <If when={probe() && !probe()!.supported}>
-            <Callout
-              tone="warning"
-              inline
-              title={uiText("rustAccelStatusUnsupported")}
-              description={probe()!.unsupportedReason ?? undefined}
-            />
+          <If when={unsupportedProbe()}>
+            {(current) => (
+              <Callout
+                tone="warning"
+                inline
+                title={uiText("rustAccelStatusUnsupported")}
+                description={current().unsupportedReason ?? undefined}
+              />
+            )}
           </If>
 
           <If when={probe()?.pathShadowed}>
