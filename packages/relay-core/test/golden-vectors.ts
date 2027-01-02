@@ -335,6 +335,21 @@ export const CREDIT_VECTORS: readonly TransportVector<"yuki_relay_credit">[] = [
     args: [Number.NaN, 0, 1000, 100],
     expected: -1,
   },
+  {
+    name: "fails closed on +Infinity elapsed with zero limit (prevents Inf*0=NaN)",
+    args: [0, Number.POSITIVE_INFINITY, 0, 0],
+    expected: -1,
+  },
+  {
+    name: "fails closed on NaN elapsed",
+    args: [500, Number.NaN, 1000, 100],
+    expected: -1,
+  },
+  {
+    name: "fails closed on -Infinity elapsed",
+    args: [500, Number.NEGATIVE_INFINITY, 1000, 100],
+    expected: -1,
+  },
 ];
 
 export const SPLICE_CLOSE_VECTORS = [
