@@ -427,3 +427,111 @@ test "D19 P1 conversations 9 Memory ops enforce PM 142/150/157 redaction and sco
     }
 }
 
+test "conversations.remove stops live turn and marks execution_dispatch failed outside SQLite TX (no nested transaction)" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rm-tx")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, created_at, updated_at)
+               VALUES ('c-rm', 'p1', 'group', 'Topic', 'free', 'a1', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-rm', 'a1', 0, 100), ('c-rm', 'a2', 0, 100);
+             INSERT INTO session (id, conversation_id, agent_id, runtime, cwd, created_at, updated_at)
+               VALUES ('s-rm', 'c-rm', 'a1', 'claude', '/tmp', 100, 100);
+             INSERT INTO message (id, conversation_id, seq, author, agent_id, kind, text, status, created_at, updated_at)
+               VALUES ('m-rm-1', 'c-rm', 1, 'agent', 'a1', 'message', 'working...', 'working', 200, 200);
+             INSERT INTO execution_dispatch
+               (dispatch_key, session_id, source_kind, source_id, turn_id, machine_id, agent_id, runtime_id,
+                phase, host_epoch, turn_gen, run_token, conn_gen, delivery_attempts, updated_at)
+               VALUES ('dk-rm-1', 's-rm', 'reply', 'c-rm', 'm-rm-1', 'm1', 'a1', 'claude',
+                       'delivered', 1, 1, 'rt-1', 1, 1, 200);",
+        )?
+
+        let live = HostLiveSession {
+            session_id: "s-rm",
+            conversation_id: .Some("c-rm"),
+            task_id: .None,
+            task_run_id: .None,
+            schedule_id: .None,
+            schedule_run_id: .None,
+            agent_id: "a1",
+            provider: "anthropic",
+            model: "claude",
+            conn_gen: 1u64,
+            active_dispatch_key: .Some("dk-rm-1"),
+            active_fence: .None,
+            driver_turn_fence: .None,
+            pending_dispatch_key: .None,
+            pending_fence: .None,
+            last_commit_ack_json: .None,
+            engine: SessionEngine.new(SessionEngineConfig {
+                identity: SessionIdentity {
+                    session_id: "s-rm",
+                    native_id: "n-rm",
+                    runtime: "claude",
+                    conn_gen: 1u64,
+                    instance_id: 1u64,
+                },
+                purpose: .Chat,
+                restricted: false,
+                capabilities: SessionCapabilities {
+                    steer: false,
+                    queue: true,
+                    withdraw: false,
+                    stop_task: false,
+                    resume: false,
+                    images: .Some(false),
+                    subagent_no_terminal: false,
+                },
+                model: "claude",
+                scope: .ProjectShared,
+                persisted_committed_seq: .None,
+                persisted_baseline: .None,
+                charged_unknown: false,
+                now_ms: 100i64,
+            }),
+            backend: .Closed,
+            cli_lease_id: .None,
+            active_turn_id: .Some("m-rm-1"),
+            active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(),
+            turn_input_tokens: 0i64,
+            turn_output_tokens: 0i64,
+            cumulative_input_tokens: 0i64,
+            cumulative_output_tokens: 0i64,
+            remote_seq: 0i64,
+            usage_seq: 0i64,
+            pending_commit: .None,
+        }
+        rt.sessions.push(move live)
+
+        let res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "remove",
+            "{\"conversationId\":\"c-rm\",\"agentId\":\"a1\"}",
+            caller, 2000i64,
+        )
+        assert res is .Some(.Ok { .. })
+
+        // Message transitioned to stopped, live session reaped, and dispatch transitioned delivered -> failed
+        // (failed silently with nested-TX SQLITE_ERROR before the fix, leaving phase = 'delivered').
+        let msg_status = host_sql_query_opt_text_1(db, "SELECT status FROM message WHERE id = ?1;", "m-rm-1")?
+        assert msg_status == .Some("stopped")
+        let disp_phase = host_sql_query_opt_text_1(db, "SELECT phase FROM execution_dispatch WHERE dispatch_key = ?1;", "dk-rm-1")?
+        assert disp_phase == .Some("failed")
+        assert rt.sessions.is_empty()
+    }
+}
+

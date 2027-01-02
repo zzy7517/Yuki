@@ -625,7 +625,7 @@ priv fn domain_conv_handle_discard_draft(
         .Ok(list) => list,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if (try {
+    if (try db.with_transaction() {
         let s = db.prepare("DELETE FROM _conv_drafts WHERE id = ?1;")?
         defer s.finalize_quiet()
         s.bind_text(1, cid)?

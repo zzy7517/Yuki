@@ -236,6 +236,7 @@ priv fn domain_conv_handle_remove(
         return .Err { message: "Single-agent chats cannot remove their participant.", problem_code: .Some("one_agent") }
     }
 
+    let active_ids_to_stop: Vec<str> = []
     let tx_res: Result<Result<str, (str, str)>, ServerError> = try {
         db.exec("BEGIN IMMEDIATE;")?
         let inner: Result<Result<str, (str, str)>, ServerError> = try {
@@ -250,6 +251,9 @@ priv fn domain_conv_handle_remove(
                     .Ok(.Err(("A conversation needs at least one member.", "one_agent")))
                 } else {
                     // M-061: Halt any in-flight replies for `aid` before removing the participant!
+                    // Keep DB state updates atomic inside the TX, and stop/reap live turns & mark
+                    // execution dispatches failed strictly AFTER COMMIT (never nesting `BEGIN IMMEDIATE`
+                    // or blocking the SQLite write lock on subprocess reap).
                     let active_ids: Vec<str> = []
                     let ms = db.prepare(
                         "SELECT id FROM message WHERE conversation_id = ?1 AND author = 'agent' AND agent_id = ?2
@@ -261,7 +265,6 @@ priv fn domain_conv_handle_remove(
                     while ms.step()? is .Row { active_ids.push(ms.column_text(0)?) }
                     for ai in 0..active_ids.len() {
                         let arid = active_ids[ai]
-                        let _ = conv_graceful_cancel_live_turn(mut rt, cid, arid, false)
                         conv_steer_withdraw(db, arid)?
                         domain_conv_dequeue(db, arid)?
                         let us = db.prepare("UPDATE message SET status = 'stopped', revision = revision + 1, updated_at = ?1 WHERE id = ?2;")?
@@ -269,7 +272,7 @@ priv fn domain_conv_handle_remove(
                         us.bind_i64(1, now_ms)?
                         us.bind_text(2, arid)?
                         let _ = us.step()?
-                        let _ = host_api_stop_conversation_turn(db, mut rt, cid, arid, now_ms)
+                        active_ids_to_stop.push(arid.clone())
                     }
                     let d = db.prepare("DELETE FROM participant WHERE conversation_id = ?1 AND agent_id = ?2;")?
                     defer d.finalize_quiet()
@@ -321,9 +324,13 @@ priv fn domain_conv_handle_remove(
         err => .Err(err),
     }
 
-    let _ = rt
     match tx_res {
         .Ok(.Ok(summary)) => {
+            for ai in 0..active_ids_to_stop.len() {
+                let arid = active_ids_to_stop[ai]
+                let _ = conv_graceful_cancel_live_turn(mut rt, cid, arid, false)
+                let _ = host_api_stop_conversation_turn(db, mut rt, cid, arid, now_ms)
+            }
             let result_json = "{\"conversation\":$summary}"
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent {
