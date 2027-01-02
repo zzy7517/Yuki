@@ -562,6 +562,30 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
             return
         }
         if mtype != "result" { return }
+        if acp_json_opt_field(msg, "modelUsage") is .Some(mu) && acp_json_kind_or_null(mu) == .Object {
+            let need_model = peer.last_model.is_empty()
+                || peer.last_model == "opus"
+                || peer.last_model == "sonnet"
+                || peer.last_model == "haiku"
+                || peer.last_model == "default"
+            if need_model {
+                let mit = mu
+                let found_model = ""
+                let found_count: u64 = 0u64
+                loop {
+                    let .Some(mf) = (mit.next_field() ?? .None) else { break }
+                    let mk = (mf.key_str() ?? "").trim()
+                    if !mk.is_empty() && mk != "<synthetic>" {
+                        found_model = mk
+                        found_count += 1u64
+                    }
+                }
+                if found_count == 1u64 && !found_model.is_empty() && found_model != peer.last_model {
+                    peer.last_model = found_model.clone()
+                    leader_emit_model(peer.session, found_model)
+                }
+            }
+        }
         let result_usage = leader_claude_usage(msg, .None)
         let effective = if result_usage.is_some() { result_usage } else { peer.claude_steps }
         if effective is .Some(totals) {

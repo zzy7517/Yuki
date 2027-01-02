@@ -13,6 +13,7 @@ priv fn api_flush_commit(
     at: i64,
     retry: bool,
     mut out: Vec<HostWireOutboundEvent>,
+    pricing: Option<DusageCatalog> = .None,
 ) -> Option<str> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let .Some(c) = sess.pending_commit else { return .None }
     let .Some(dk) = sess.pending_dispatch_key else {
@@ -31,7 +32,7 @@ priv fn api_flush_commit(
         sess.pending_fence = .None
         return .None
     }
-    let outcome = try host_db_dispatch_commit_and_ack(db, dk, fence.clone_fence(), c, sess.schedule_run_id)
+    let outcome = try host_db_dispatch_commit_and_ack(db, dk, fence.clone_fence(), c, sess.schedule_run_id, pricing)
     if retry && outcome is .Err(err) { return .Some(err.format()) }
     let committed_ok = false
     let entry_seq: i64 = 0
@@ -77,7 +78,7 @@ priv fn api_flush_commit(
                         conn.pending_final_batch_seq = .None
                         conn.pending_final_turn_id = .None
                         if sess.provider == "codex" {
-                            host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, at)
+                            host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, at, pricing)
                         }
                     }
                     api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
@@ -115,7 +116,7 @@ priv fn api_flush_commit(
                         conn.pending_final_batch_seq = .None
                         conn.pending_final_turn_id = .None
                         if sess.provider == "codex" {
-                            host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, at)
+                            host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, at, pricing)
                         }
                     }
                     api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
@@ -235,6 +236,7 @@ priv fn api_process_driver_events(
     mut pending: Vec<str>,
     mut observed_commands: SessionCommandCache,
     mut child_flusher: NativeChildFlushTracker,
+    pricing: Option<DusageCatalog> = .None,
 ) needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let turn_fence_ok = match incoming_fence {
         .Some(inc) => host_api_accept_turn_callback(sess.active_fence, sess.conn_gen, inc, current_host_epoch),
@@ -243,11 +245,19 @@ priv fn api_process_driver_events(
     for ev in move events {
         let at = if now_ms > 0 { now_ms } else if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
         let is_session_level = match ev.payload {
-            .Exited { .. } | .ProtocolError { .. } | .CommandsUpdated { .. } | .TitleUpdated { .. } => true,
+            .Exited { .. } | .ProtocolError { .. } | .CommandsUpdated { .. } | .TitleUpdated { .. } | .ModelChanged { .. } => true,
             .Signal { name, .. } if name == "subagent" || name == "subagent_truncated" || name == "subagent_lost" || name == "session_metadata" => true,
             _ => false,
         }
         if !is_session_level && !turn_fence_ok { continue }
+        if ev.payload is .ModelChanged { model } {
+            let clean_model = ab_strip_model_prefix(sess.provider, model.trim())
+            if clean_model.is_empty() || clean_model == "<synthetic>" {
+                continue
+            }
+            sess.model = clean_model.clone()
+            ev.payload = .ModelChanged { model: clean_model }
+        }
         // Two-world bridge (`M-009`): feed EVERY DriverEvent through `SessionEngine` + live reply fold (`M-053`).
         let usage: Option<(i64, i64)> = .None
         // Process-local totals restart with the adapter. Only the model delta
@@ -583,7 +593,7 @@ priv fn api_process_driver_events(
                 sess.pending_fence = std.mem.replace(mut sess.active_fence, .None)
                 sess.turn_finished_ms = .Some(at)
                 sess.active_turn_id = .None
-                let _ = api_flush_commit(db, mut sess, current_host_epoch, at, false, mut out)
+                let _ = api_flush_commit(db, mut sess, current_host_epoch, at, false, mut out, pricing)
             },
             .Exited { code, signal, reason } => {
                 let w = std.json.Writer.with_capacity(128)
@@ -683,7 +693,7 @@ pub fn host_api_poll_live_sessions(
                 }
                 api_process_driver_events(
                     db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms,
-                    mut out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+                    mut out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher, rt.subs.pricing_catalog,
                 )
                 if sess.schedule_deadline_ms == .Some(0i64) {
                     host_api_reap_expired_schedule(db, mut rt, move sess, 0i64, now_ms, mut out)
@@ -713,7 +723,7 @@ pub fn host_api_poll_live_sessions(
                 }]
                 api_process_driver_events(
                     db, mut sess, synth_fence, rt.writer_epoch, move synth_evs, now_ms,
-                    mut out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+                    mut out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher, rt.subs.pricing_catalog,
                 )
                 if sess.active_turn_id.is_none() {
                     host_api_finish_settled_session(db, mut rt, mut sess, stranded_tid, now_ms, mut out)
@@ -732,7 +742,7 @@ pub fn host_api_poll_live_sessions(
                             conn.pending_final_batch_seq = .None
                             conn.pending_final_turn_id = .None
                             if sess.provider == "codex" {
-                                host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, now_ms)
+                                host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, now_ms, rt.subs.pricing_catalog)
                             }
                         }
                         api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
@@ -830,7 +840,7 @@ priv fn api_prepare_session(
     let sid = row.id.clone()
     for i in 0..rt.sessions.len() {
         if rt.sessions[i].session_id != sid || rt.sessions[i].pending_commit.is_none() { continue }
-        if api_flush_commit(db, mut rt.sessions[i], rt.writer_epoch, input.at, true, mut rt.recovered_events) is .Some(message) {
+        if api_flush_commit(db, mut rt.sessions[i], rt.writer_epoch, input.at, true, mut rt.recovered_events, rt.subs.pricing_catalog) is .Some(message) {
             return .Err(.Err { message, problem_code: .Some("commit_pending") })
         }
         // A dead ACP child may have to reopen with the just-committed baseline.
@@ -1415,7 +1425,7 @@ priv fn api_start_acp_turn(
     api_note_task_output_events(sess.task_id, sess.task_run_id, start_evs, now_ms, mut rt.task_output, mut rt.recovered_events)
     api_process_driver_events(
         db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms,
-        mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+        mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher, rt.subs.pricing_catalog,
     )
     if sess.schedule_deadline_ms == .Some(0i64) {
         let reap_out: Vec<HostWireOutboundEvent> = []
@@ -1787,7 +1797,7 @@ pub fn host_api_tick_schedules(
     }
     for i in 0..rt.sessions.len() {
         if rt.sessions[i].pending_commit.is_some() {
-            if api_flush_commit(db, mut rt.sessions[i], rt.writer_epoch, now_ms, true, mut rt.recovered_events) is .Some(err) {
+            if api_flush_commit(db, mut rt.sessions[i], rt.writer_epoch, now_ms, true, mut rt.recovered_events, rt.subs.pricing_catalog) is .Some(err) {
                 std.sys.Stdio.eprintln("turn commit: $err")
             }
         }

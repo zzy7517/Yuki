@@ -1197,7 +1197,11 @@ priv fn host_json_error(msg: str) -> str {
     w.finish()
 }
 
-priv fn host_handle_commit_turn(db: SqliteDb, body: str) -> (u16, str, str) needs { SqliteFfi } {
+priv fn host_handle_commit_turn(
+    db: SqliteDb,
+    body: str,
+    pricing: Option<DusageCatalog> = .None,
+) -> (u16, str, str) needs { SqliteFfi } {
     let c = std.json.Cursor.new(body)
     let commit = try {
         let session_id = c.field("sessionId")?.as_str()?
@@ -1239,7 +1243,7 @@ priv fn host_handle_commit_turn(db: SqliteDb, body: str) -> (u16, str, str) need
     }
 
     let res = try {
-        host_commit_session_turn(db, commit)?
+        host_commit_session_turn(db, commit, pricing)?
     } catch {
         err => return (409u16, "Conflict", host_json_error(err.format())),
     }
@@ -1461,7 +1465,7 @@ priv fn host_dispatch_http(
         return
     }
     if method == "POST" && path == "/api/n7/commit-turn" {
-        let (code, reason, payload) = host_handle_commit_turn(db, body)
+        let (code, reason, payload) = host_handle_commit_turn(db, body, rt.subs.pricing_catalog)
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
     }

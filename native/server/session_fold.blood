@@ -1213,7 +1213,10 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
     if !event.agent_path.is_empty() {
         match event.kind {
             .ModelChanged { model } => {
-                f.child_models.insert(format_path_key(event.agent_path.view_of()), model.clone())
+                let trimmed = model.trim()
+                if !trimmed.is_empty() && trimmed != "<synthetic>" {
+                    f.child_models.insert(format_path_key(event.agent_path.view_of()), trimmed)
+                }
             },
             .Usage { tokens, total, cache_write_1h, .. } => {
                 f.record_usage(
@@ -1298,8 +1301,9 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
             )
         },
         .ModelChanged { model } => {
-            if !model.is_empty() {
-                f.model = model.clone()
+            let trimmed = model.trim()
+            if !trimmed.is_empty() && trimmed != "<synthetic>" {
+                f.model = trimmed
             }
         },
         _ => {},
@@ -1319,8 +1323,9 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
 pub fn Fold.see_derived_child(mut f: Fold, event: SessionEvent, parent_session_id: str) {
     match event.kind {
         .ModelChanged { model } => {
-            if !model.is_empty() {
-                f.child_models.insert(event.session_id.clone(), model.clone())
+            let trimmed = model.trim()
+            if !trimmed.is_empty() && trimmed != "<synthetic>" {
+                f.child_models.insert(event.session_id.clone(), trimmed)
             }
         },
         .Usage { tokens, total, cache_write_1h, .. } => {

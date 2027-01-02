@@ -352,6 +352,34 @@ pub fn AcpOpening.abort(
     let _ = registry.release(host_id)
 }
 
+priv fn acp_extract_open_model(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(raw)
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    if acp_json_opt_field(doc, "models") is .Some(mf) && acp_json_kind_or_null(mf) == .Object {
+        let cm = (acp_json_opt_str(mf, "currentModelId") ?? acp_json_opt_str(mf, "currentModel") ?? "").trim()
+        if !cm.is_empty() && cm != "<synthetic>" {
+            return .Some(cm)
+        }
+    }
+    if acp_json_opt_field(doc, "configOptions") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+        let it = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if acp_json_kind_or_null(el) != .Object { continue }
+            let id = acp_json_opt_str(el, "id") ?? ""
+            let cat = acp_json_opt_str(el, "category") ?? ""
+            if id == "model" || cat == "model" {
+                let cv = (acp_json_opt_str(el, "currentValue") ?? "").trim()
+                if !cv.is_empty() && cv != "<synthetic>" {
+                    return .Some(cv)
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Advances an in-flight `AcpOpening` (`initialize` -> `session/new` | `session/load` + retries).
 /// Pass `wait_ns = 0` for strictly non-blocking event-loop polling. Enforces the single shared
 /// open deadline even under continuous notification floods (Postmortem 168), and on any error or
@@ -489,6 +517,7 @@ pub fn AcpOpening.poll(
                                         },
                                     }
                                     let open_cmds = acp_parse_available_commands_json(raw)
+                                    let open_model = acp_extract_open_model(raw)
                                     machine.config_options(std.json.Cursor.new(raw))
                                     let native_id = match opening.req.resume_native_id {
                                         .Some(resume_id) => acp_extract_load_session_id(raw, resume_id)?,
@@ -500,6 +529,9 @@ pub fn AcpOpening.poll(
                                         std.mem.take(mut opening.init_commands),
                                         open_now,
                                     )?
+                                    if move open_model is .Some(om) {
+                                        all_init.push(machine.emit(.ModelChanged { model: om }, open_now))
+                                    }
                                     if move open_cmds is .Some(ocmds) {
                                         all_init.push(machine.emit(.CommandsUpdated { commands: ocmds }, open_now))
                                     }

@@ -195,7 +195,7 @@ pub fn domain_usage_dispatch(
         return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
     }
     if action == "refreshPricing" {
-        return .Some(dusage_handle_refresh_pricing(db, rt, now_ms))
+        return .Some(dusage_handle_refresh_pricing(db, mut rt, now_ms))
     }
     if action == "setCustomPrice" {
         return .Some(dusage_handle_set_custom_price(db, rt, doc, now_ms))
@@ -219,6 +219,13 @@ pub fn domain_usage_project_state(
         return .None
     }
     let _ = compact
+    let fp = dusage_cache_fingerprint(rt.subs.data_dir, rt.subs.default_cwd)
+    if rt.subs.pricing_catalog is .Some(cached) && rt.subs.pricing_catalog_fp == fp {
+        return match try dusage_build_state_snapshot_with_catalog(db, cached, now_ms) {
+            .Ok(snap) => .Some(snap),
+            .Err(_) => .None,
+        }
+    }
     match try dusage_build_state_snapshot(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms) {
         .Ok(snap) => .Some(snap),
         .Err(_) => .None,
@@ -292,7 +299,7 @@ priv fn dusage_match_custom_index(
             if !(host_vec_contains_str(norm.providers, cp) || host_vec_contains_str(norm.providers, cpc)) {
                 continue
             }
-            let cm_bare = dusage_strip_model_prefix(host_ascii_lower(c.model))
+            let cm_bare = dusage_strip_model_prefix_for(cp, host_ascii_lower(c.model))
             if !cm_bare.is_empty() && dusage_dashed(cm_bare) == dashed {
                 return .Some(i)
             }
@@ -304,7 +311,7 @@ priv fn dusage_match_custom_index(
         for i in 0..customs.len() {
             let c = customs[i]
             if !c.provider.trim().is_empty() { continue }
-            let cm_bare = dusage_strip_model_prefix(host_ascii_lower(c.model))
+            let cm_bare = dusage_strip_model_prefix_for(provider, host_ascii_lower(c.model))
             if !cm_bare.is_empty() && dusage_dashed(cm_bare) == dashed {
                 return .Some(i)
             }
@@ -409,13 +416,43 @@ pub fn dusage_evaluate_row(
             cache_savings: savings,
         }
     }
-    // Priority 4: unpriced (strict Node parity: never falls back to stale `stored_cost`).
+    // Priority 4: zero-token rows carry $0.00 identically regardless of unit rate, so
+    // failed/aborted/legacy 0-token rows never fabricate bogus unpriced warnings.
+    if row.input <= 0i64 && row.output <= 0i64 && row.cache_read <= 0i64
+        && row.cache_write <= 0i64 && row.total <= 0i64
+    {
+        return DusageEval {
+            cost: 0.0,
+            provider_cost: 0.0,
+            price_known: true,
+            cache_savings: 0.0,
+        }
+    }
+    // Priority 5: unpriced (strict Node parity: never falls back to stale `stored_cost`).
     DusageEval {
         cost: 0.0,
         provider_cost: 0.0,
         price_known: false,
         cache_savings: 0.0,
     }
+}
+
+/// Evaluates `(cost, price_known)` for a single `INSERT INTO usage` row using the caller's
+/// loaded custom price overrides and optional effective catalog (falling back to the offline
+/// built-in catalog when `.None`), honoring PM 200 `provider_cost` priority and context tiers.
+pub fn dusage_price_for_insert(
+    row: DusageRawRow,
+    customs: Vec<DusageCustomPrice>,
+    pricing: Option<DusageCatalog>,
+) -> (f64, i64) {
+    let ev = match pricing {
+        .Some(cat) => dusage_evaluate_row(row, customs, cat),
+        .None => {
+            let fallback = dusage_builtin_catalog()
+            dusage_evaluate_row(row, customs, fallback)
+        },
+    }
+    (ev.cost, if ev.price_known { 1i64 } else { 0i64 })
 }
 
 priv fn dusage_floor_div(a: i64, b: i64) -> i64 {
@@ -711,8 +748,16 @@ priv fn dusage_build_state_snapshot(
     checkout_dir: str,
     now_ms: i64,
 ) -> WireTargetSnapshot needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let customs = dusage_load_custom_prices(db)?
     let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
+    dusage_build_state_snapshot_with_catalog(db, catalog, now_ms)?
+}
+
+priv fn dusage_build_state_snapshot_with_catalog(
+    db: SqliteDb,
+    catalog: DusageCatalog,
+    now_ms: i64,
+) -> WireTargetSnapshot needs { SqliteFfi } fails { ServerError } {
+    let customs = dusage_load_custom_prices(db)?
     let rows = dusage_load_rows_since(db, now_ms - DUSAGE_HOURLY_WIN_MS)?
     let evals: Vec<DusageEval> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() {
@@ -1044,12 +1089,11 @@ priv fn domain_usage_load_pricing_for(
 /// `provider_cost` priority) so SQL projections in conversations, tasks, and swarms
 /// reflect live pricing immediately after `setCustomPrice`, `deleteCustomPrice`, or
 /// `refreshPricing`. Returns the number of rows updated.
-pub fn domain_usage_reprice_rows(
+pub fn domain_usage_reprice_rows_with_catalog(
     db: SqliteDb,
-    data_dir: str,
-    checkout_dir: str,
-) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let (customs, catalog) = domain_usage_load_pricing_for(db, data_dir, checkout_dir)?
+    catalog: DusageCatalog,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let customs = dusage_load_custom_prices(db)?
     let updates: Vec<(i64, f64, i64)> = []
     {
         let stmt = db.prepare(
@@ -1123,9 +1167,18 @@ pub fn domain_usage_reprice_rows(
     updates.len()
 }
 
+pub fn domain_usage_reprice_rows(
+    db: SqliteDb,
+    data_dir: str,
+    checkout_dir: str,
+) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
+    domain_usage_reprice_rows_with_catalog(db, catalog)?
+}
+
 priv fn dusage_handle_refresh_pricing(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     // Enforce 90-day retention pruning alongside pricing refresh.
@@ -1133,9 +1186,12 @@ priv fn dusage_handle_refresh_pricing(
         .Ok(_) | .Err(_) => (),
     }
     let res = dusage_refresh_live_catalog(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms)
-    match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
+    let fresh_cat = dusage_load_effective_catalog(rt.subs.data_dir, rt.subs.default_cwd)
+    match try domain_usage_reprice_rows_with_catalog(db, fresh_cat) {
         .Ok(_) | .Err(_) => (),
     }
+    rt.subs.pricing_catalog_fp = dusage_cache_fingerprint(rt.subs.data_dir, rt.subs.default_cwd)
+    rt.subs.pricing_catalog = .Some(move fresh_cat)
     let w = std.json.Writer.with_capacity(160)
     w.begin_object()
     w.field_bool("ok", res.ok)

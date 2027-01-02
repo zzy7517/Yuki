@@ -193,7 +193,7 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 [宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 负责阶梯价与缓存节省计算、累计计数重置与差分（经 [counters.ts](../../apps/host/src/usage/counters.ts)），以及多行批量按[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计，按来源、父会话和状态区分估算、子请求和失败。非负且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)与[计数测试](../../apps/host/test/usage-counters.test.ts)。
 
-[独立 Blood 主机](../../native/server/host_db.blood)的 `usage.requests` 和 `usage.summary` 读取账本中的供应商报价。缺少有效报价时，仅采用 `price_known = 1` 的有效存储费用，不按当前目录重新计价。明细以 `priceKnown` 区分零价和未知价。汇总用 `unpricedCount` 记录未知价的请求数，已知费用先相加，再四舍五入到微美元（`costMicros`）。见[主机接口回归](../../apps/host/test/blood-n7-client-parity.test.ts)。
+[独立 Blood 主机](../../native/server/host_db.blood)的 `usage.requests` 和 `usage.summary` 读取账本中的供应商报价。缺少有效报价时，仅采用 `price_known = 1` 的有效存储费用，不按当前目录重新计价。明细以 `priceKnown` 区分零价和未知价。汇总用 `unpricedCount` 记录未知价的请求数，已知费用先相加，再四舍五入到微美元（`costMicros`）。账本[写入路径](../../native/server/host_db_dispatch.blood)跳过零 token 补录行，并在落库时直接结合内存缓存目录与自定义单价计算 `cost` 和 `price_known`（主机启动时预热目录并重算历史未定价行）；[模型归一化](../../native/server/domain_usage_pricing.blood)剥离已知运行时、当前 `provider` 及 `acp.<slug>` 前缀，零 token 无报价行按 0 美元已定价处理，非零 token 模糊别名保持未定价。见[主机接口回归](../../apps/host/test/blood-n7-client-parity.test.ts)和[复盘 267](../../postmortem/267-usage-pricing-prefix-and-zero-rows.md)。
 
 本机与 SSH 机器都使用 [codexRequests](../../packages/runtimes/src/native-usage.ts) 读取 Codex 原生日志。事件类型可写在载荷之后。响应按回合和输入、输出数量寻找对应计数，逐条核对可选的缓存和推理用量。累计计数的差额只在同一回合内扣减，压缩记录单独统计。见[解析测试](../../packages/runtimes/test/native-usage.test.ts)和[记账测试](../../apps/host/test/request-usage.test.ts)。
 

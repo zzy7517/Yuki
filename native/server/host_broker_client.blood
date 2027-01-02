@@ -1547,7 +1547,7 @@ pub fn host_broker_reattach_local_dispatches(
         let purpose: SessionPurpose = if task_run_id.is_some() { .Task } else { .Chat }
         let baseline = session_parse_charged_baseline(srow.charged_usage)
         rt.next_id += 1
-        let model_name = match srow.model { .Some(m) if !m.is_empty() => m.clone(), _ => "acp-default" }
+        let model_name = match srow.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(srow.runtime, m), _ => "acp-default" }
         let eng = SessionEngine.new(SessionEngineConfig {
             identity: SessionIdentity {
                 session_id: srow.id.clone(), native_id: attach_nid.clone(), runtime: srow.runtime.clone(),
@@ -1593,7 +1593,7 @@ pub fn host_broker_reattach_local_dispatches(
             let filtered_evs = host_filter_replay_for_turn(move replay_evs, rec.run_ref.turn_id)
             api_process_driver_events(
                 db, mut live, .Some(fence), rt.writer_epoch, move filtered_evs, now_ms,
-                mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+                mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher, rt.subs.pricing_catalog,
             )
         }
         let att_trid = live.task_run_id.clone()

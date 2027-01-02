@@ -215,6 +215,7 @@ priv fn host_build_live_assistant_json(c: HostLiveTurnCommit) -> str {
 pub fn host_commit_session_turn(
     db: SqliteDb,
     commit: HostTurnCommit,
+    pricing: Option<DusageCatalog> = .None,
 ) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
     if commit.session_id.is_empty() || commit.entry_id.is_empty() || commit.request_key.is_empty() {
         fail ServerError.InvalidArg { detail: "sessionId, entryId, and requestKey must be non-empty" }
@@ -314,9 +315,31 @@ pub fn host_commit_session_turn(
 
         // 4. A new entry requires a new usage request in the same transaction.
         let total = commit.input + commit.output
+        let customs = dusage_load_custom_prices(db)?
+        let (ins_cost, ins_known) = dusage_price_for_insert(
+            DusageRawRow {
+                at: commit.at,
+                agent_id: .Some(agent_id.clone()),
+                provider: commit.provider.clone(),
+                model: commit.model.clone(),
+                input: commit.input,
+                output: commit.output,
+                cache_read: 0i64,
+                cache_write: 0i64,
+                cache_write_1h: 0i64,
+                reasoning: 0i64,
+                total,
+                cache_reported: false,
+                provider_cost: .None,
+                failed: false,
+                request_boundary: true,
+            },
+            customs,
+            pricing,
+        )
         {
             let u_stmt = db.prepare(
-                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, 'ok', NULL, ?12, ?13, NULL, ?14, ?15, 'live');",
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, CAST(?16 AS REAL), ?17, NULL, 'ok', NULL, ?12, ?13, NULL, ?14, ?15, 'live');",
             )?
             defer u_stmt.finalize_quiet()
             u_stmt.bind_i64(1, commit.at)?
@@ -334,6 +357,8 @@ pub fn host_commit_session_turn(
             u_stmt.bind_text(13, thread)?
             u_stmt.bind_opt_text(14, if commit.turn_id.is_empty() { .None } else { .Some(commit.turn_id.clone()) })?
             u_stmt.bind_text(15, commit.request_key)?
+            u_stmt.bind_text(16, "$ins_cost")?
+            u_stmt.bind_i64(17, ins_known)?
             let _ = u_stmt.step()?
         }
 
@@ -371,11 +396,16 @@ pub fn host_db_has_entry(db: SqliteDb, sid: str, entry_id: str) -> bool needs { 
     stmt.step()? is .Row
 }
 
+priv fn host_db_needs_fallback_usage(has_batch_usage: bool, input: i64, output: i64) -> bool {
+    !has_batch_usage && (input > 0i64 || output > 0i64)
+}
+
 /// Inner transactional body of live turn commit (caller holds `BEGIN IMMEDIATE`).
 priv fn host_db_commit_live_turn_tx(
     db: SqliteDb,
     c: HostLiveTurnCommit,
     schedule_run_id: Option<str>,
+    pricing: Option<DusageCatalog> = .None,
 ) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
     let (last_seq, cur_remote_seq, cur_usage_seq, cur_charged) = {
         let sel = db.prepare(
@@ -406,10 +436,11 @@ priv fn host_db_commit_live_turn_tx(
         .None => c.usage_seq,
     }
 
-    let need_turn_usage = true
+    let need_turn_usage = host_db_needs_fallback_usage(false, c.input, c.output)
     if c.batch is .Some(batch) {
-        need_turn_usage = batch.usage_deltas.is_empty()
-        let ack = host_db_apply_commit_batch_tx(db, batch, c.task_run_id, c.at)?
+        let has_batch_usage = !batch.usage_deltas.is_empty() || !batch.extra_usage.is_empty()
+        need_turn_usage = host_db_needs_fallback_usage(has_batch_usage, c.input, c.output)
+        let ack = host_db_apply_commit_batch_tx(db, batch, c.task_run_id, c.at, pricing)?
         if !ack.ok {
             fail ServerError.Sqlite { code: 1, detail: ack.error ?? "applyCommitBatch failed" }
         }
@@ -483,7 +514,7 @@ priv fn host_db_commit_live_turn_tx(
             let _ = ut.step()?
         }
 
-        // 5. Idempotent `usage` row.
+        // 5. Idempotent `usage` row (priced at write time against custom overrides + catalog).
         let total = c.input + c.output
         let usage_status = if c.status == "aborted" {
             "aborted"
@@ -492,9 +523,31 @@ priv fn host_db_commit_live_turn_tx(
         } else {
             "ok"
         }
+        let customs = dusage_load_custom_prices(db)?
+        let (ins_cost, ins_known) = dusage_price_for_insert(
+            DusageRawRow {
+                at: c.at,
+                agent_id: .Some(c.agent_id.clone()),
+                provider: c.provider.clone(),
+                model: c.model.clone(),
+                input: c.input,
+                output: c.output,
+                cache_read: 0i64,
+                cache_write: 0i64,
+                cache_write_1h: 0i64,
+                reasoning: 0i64,
+                total,
+                cache_reported: false,
+                provider_cost: .None,
+                failed: usage_status == "error",
+                request_boundary: true,
+            },
+            customs,
+            pricing,
+        )
         {
             let u_stmt = db.prepare(
-                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, ?12, ?13, ?14, ?15, NULL, ?16, ?17, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, CAST(?18 AS REAL), ?19, NULL, ?12, ?13, ?14, ?15, NULL, ?16, ?17, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
             )?
             defer u_stmt.finalize_quiet()
             u_stmt.bind_i64(1, c.at)?
@@ -514,6 +567,8 @@ priv fn host_db_commit_live_turn_tx(
             u_stmt.bind_text(15, thread)?
             u_stmt.bind_text(16, c.turn_id)?
             u_stmt.bind_text(17, c.request_key)?
+            u_stmt.bind_text(18, "$ins_cost")?
+            u_stmt.bind_i64(19, ins_known)?
             let _ = u_stmt.step()?
         }
     }
@@ -1078,6 +1133,7 @@ pub fn host_db_dispatch_commit_and_ack(
     fence: ExecutionFence,
     c: HostLiveTurnCommit,
     schedule_run_id: Option<str>,
+    pricing: Option<DusageCatalog> = .None,
 ) -> DispatchCommitOutcome needs { SqliteFfi } fails { ServerError } {
     if dispatch_key.is_empty() {
         return .StaleFence {
@@ -1141,7 +1197,7 @@ pub fn host_db_dispatch_commit_and_ack(
             }
         }
 
-        let cr = host_db_commit_live_turn_tx(db, c, schedule_run_id)?
+        let cr = host_db_commit_live_turn_tx(db, c, schedule_run_id, pricing)?
         let ack_json = execution_build_commit_ack_json(SessionCommitAck {
             conn_gen: fence.conn_gen,
             session_id: c.session_id.clone(),
@@ -1420,6 +1476,7 @@ pub fn host_db_apply_commit_batch_tx(
     batch: SessionCommitBatch,
     task_run_id: Option<str>,
     at: i64,
+    pricing: Option<DusageCatalog> = .None,
 ) -> SessionCommitAck needs { SqliteFfi } fails { ServerError } {
     let .Some(cur) = host_db_get_session(db, batch.session_id)? else {
         return SessionCommitAck {
@@ -1465,6 +1522,11 @@ pub fn host_db_apply_commit_batch_tx(
     }
 
     let native_root = if !batch.native_id.is_empty() { batch.native_id.clone() } else { cur.native_id.clone() ?? "root" }
+    let batch_customs: Vec<DusageCustomPrice> = if !batch.usage_deltas.is_empty() || !batch.extra_usage.is_empty() {
+        dusage_load_custom_prices(db)?
+    } else {
+        []
+    }
     let last_delta_seq: Option<i64> = .None
     for d in batch.usage_deltas {
         let span = d.span_id.clone() ?? batch.turn_id.clone()
@@ -1481,17 +1543,39 @@ pub fn host_db_apply_commit_batch_tx(
             let _ = ut.step()?
         }
         let u_src = if d.aggregate { "delta" } else { "live" }
+        let d_at = if d.at_ms > 0 { d.at_ms } else { at }
+        let (d_cost, d_known) = dusage_price_for_insert(
+            DusageRawRow {
+                at: d_at,
+                agent_id: .Some(cur.agent_id.clone()),
+                provider: cur.runtime.clone(),
+                model: d.model.clone(),
+                input: d.usage.input,
+                output: d.usage.output,
+                cache_read: d.usage.cache_read,
+                cache_write: d.usage.cache_write,
+                cache_write_1h: d.cache_write_1h ?? 0i64,
+                reasoning: d.usage.reasoning ?? 0i64,
+                total: d.usage.total_tokens,
+                cache_reported: d.cache_reported,
+                provider_cost: d.provider_cost,
+                failed: false,
+                request_boundary: !d.aggregate,
+            },
+            batch_customs,
+            pricing,
+        )
         let u_stmt = db.prepare(
             "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
                input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
                price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
                request_key, usage_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, CAST(?17 AS REAL), 'ok', NULL,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, CAST(?24 AS REAL), ?25, CAST(?17 AS REAL), 'ok', NULL,
                ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
         )?
         defer u_stmt.finalize_quiet()
-        u_stmt.bind_i64(1, if d.at_ms > 0 { d.at_ms } else { at })?
+        u_stmt.bind_i64(1, d_at)?
         u_stmt.bind_text(2, cur.id)?
         u_stmt.bind_text(3, cur.agent_id)?
         u_stmt.bind_opt_text(4, host_db_nonempty_opt(cur.conversation_id))?
@@ -1517,6 +1601,8 @@ pub fn host_db_apply_commit_batch_tx(
         u_stmt.bind_opt_text(21, if span.is_empty() { .None } else { .Some(span) })?
         u_stmt.bind_text(22, d.idempotency_key)?
         u_stmt.bind_text(23, u_src)?
+        u_stmt.bind_text(24, "$d_cost")?
+        u_stmt.bind_i64(25, d_known)?
         let _ = u_stmt.step()?
         last_delta_seq = .Some(d.seq)
     }
@@ -1524,17 +1610,39 @@ pub fn host_db_apply_commit_batch_tx(
     for idx in 0..batch.extra_usage.len() {
         let ex = batch.extra_usage[idx]
         let req_key = "extra:${batch.turn_id}:${batch.from_remote_seq}:$idx"
+        let ex_at = if ex.at_ms > 0 { ex.at_ms } else { at }
+        let (ex_cost, ex_known) = dusage_price_for_insert(
+            DusageRawRow {
+                at: ex_at,
+                agent_id: .Some(cur.agent_id.clone()),
+                provider: cur.runtime.clone(),
+                model: ex.model.clone(),
+                input: ex.usage.input,
+                output: ex.usage.output,
+                cache_read: ex.usage.cache_read,
+                cache_write: ex.usage.cache_write,
+                cache_write_1h: ex.cache_write_1h ?? 0i64,
+                reasoning: ex.usage.reasoning ?? 0i64,
+                total: ex.usage.total_tokens,
+                cache_reported: ex.cache_reported,
+                provider_cost: .None,
+                failed: ex.status == "error",
+                request_boundary: true,
+            },
+            batch_customs,
+            pricing,
+        )
         let u_stmt = db.prepare(
             "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
                input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
                price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
                request_key, usage_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, NULL, ?17, ?18,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, CAST(?22 AS REAL), ?23, NULL, ?17, ?18,
                ?19, ?19, NULL, ?20, ?21, 'live')
              ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
         )?
         defer u_stmt.finalize_quiet()
-        u_stmt.bind_i64(1, if ex.at_ms > 0 { ex.at_ms } else { at })?
+        u_stmt.bind_i64(1, ex_at)?
         u_stmt.bind_text(2, cur.id)?
         u_stmt.bind_text(3, cur.agent_id)?
         u_stmt.bind_opt_text(4, host_db_nonempty_opt(cur.conversation_id))?
@@ -1555,6 +1663,8 @@ pub fn host_db_apply_commit_batch_tx(
         u_stmt.bind_text(19, native_root)?
         u_stmt.bind_text(20, batch.turn_id)?
         u_stmt.bind_text(21, req_key)?
+        u_stmt.bind_text(22, "$ex_cost")?
+        u_stmt.bind_i64(23, ex_known)?
         let _ = u_stmt.step()?
     }
 
@@ -1617,10 +1727,11 @@ pub fn host_db_apply_commit_batch(
     batch: SessionCommitBatch,
     task_run_id: Option<str>,
     at: i64,
+    pricing: Option<DusageCatalog> = .None,
 ) -> SessionCommitAck needs { SqliteFfi } {
     let tx_res: Result<SessionCommitAck, ServerError> = try {
         let ack = db.with_transaction() {
-            host_db_apply_commit_batch_tx(db, batch.clone(), task_run_id.clone(), at)?
+            host_db_apply_commit_batch_tx(db, batch.clone(), task_run_id.clone(), at, pricing)?
         }?
         .Ok(ack)
     } catch {

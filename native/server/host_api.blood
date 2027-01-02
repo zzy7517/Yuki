@@ -1128,7 +1128,10 @@ priv fn api_open_live_session(
     } else {
         row.model.clone()
     }
-    let launch_model = session_model_for_launch(pref_model, agent_model_opt)
+    let launch_model: Option<str> = match session_model_for_launch(pref_model, agent_model_opt) {
+        .Some(m) => .Some(ab_strip_model_prefix(row.runtime, m)),
+        .None => .None,
+    }
     // Consume `_conv_fork_meta` once on fresh open (`M-055`/`M-052`).
     let fork_dirs: Vec<str> = []
     let fork_session_opt: Option<str> = .None
@@ -1243,6 +1246,7 @@ priv fn api_open_live_session(
     let driver_caps = DriverCapabilities.default_acp("1", false, .Unknown, [], .Explicit)
     let is_draining_gen = false
     let inline_inst: Option<str> = .None
+    let broker_open_model: Option<str> = .None
 
     let mcp_role = host_api_resolve_session_mcp_role(
         db, purpose, active_row.conversation_id.clone(), active_row.task_id.clone(), task_run_id, schedule_id,
@@ -1328,7 +1332,15 @@ priv fn api_open_live_session(
                 }
                 match start_res {
                     .Ok((bnid, bcaps)) => {
-                        for ev in move b_side { bconn.pending_events.push(move ev) }
+                        for ev in move b_side {
+                            if ev.payload is .ModelChanged { model } {
+                                let clean = ab_strip_model_prefix(active_row.runtime, model.trim())
+                                if !clean.is_empty() && clean != "<synthetic>" {
+                                    broker_open_model = .Some(clean)
+                                }
+                            }
+                            bconn.pending_events.push(move ev)
+                        }
                         native_id = bnid.clone()
                         driver_caps = bcaps.clone()
                         if bcaps.refused_session_options.contains("appendSystemPrompt") {
@@ -1348,6 +1360,7 @@ priv fn api_open_live_session(
     } else {
         .None
     }
+    let local_init_events: Vec<DriverEvent> = []
     let backend: HostLiveBackend = match move broker_backend {
         .Some(b) => move b,
         .None => {
@@ -1376,7 +1389,10 @@ priv fn api_open_live_session(
             }
             let spawn_res = try AcpClient.spawn(mut rt.driver_registry, direct_req.clone_req(), program, args, 10_000u64)
             let client = match move spawn_res {
-                .Ok((c, _)) => move c,
+                .Ok((c, init_evs)) => {
+                    local_init_events = move init_evs
+                    move c
+                },
                 .Err(err) => {
                     if active_row.native_id.is_some() && session_is_unlisted_resume_error(err.format()) {
                         let rep_id = api_next_id(mut rt, "sess-rep", now_ms)
@@ -1391,7 +1407,10 @@ priv fn api_open_live_session(
                         fresh_req.resume_native_id = .None
                         let sp2 = try AcpClient.spawn(mut rt.driver_registry, fresh_req, program, args, 10_000u64)
                         match move sp2 {
-                            .Ok((c2, _)) => move c2,
+                            .Ok((c2, init_evs2)) => {
+                                local_init_events = move init_evs2
+                                move c2
+                            },
                             .Err(e2) => { if active_row.conversation_id is .Some(cid) { let _ = rt.retirement.end_open(cid, true) }; fail e2 },
                         }
                     } else {
@@ -1466,8 +1485,19 @@ priv fn api_open_live_session(
     let baseline = session_parse_charged_baseline(active_row.charged_usage)
 
     let model_name = match launch_model {
-        .Some(m) if !m.is_empty() => m.clone(),
-        _ => match active_row.model { .Some(m) if !m.is_empty() => m.clone(), _ => "acp-default" },
+        .Some(m) if !m.is_empty() => ab_strip_model_prefix(active_row.runtime, m),
+        _ => match active_row.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(active_row.runtime, m), _ => "acp-default" },
+    }
+    if broker_open_model is .Some(bm) {
+        model_name = bm
+    }
+    for ie in local_init_events {
+        if ie.payload is .ModelChanged { model } {
+            let clean = ab_strip_model_prefix(active_row.runtime, model.trim())
+            if !clean.is_empty() && clean != "<synthetic>" {
+                model_name = clean
+            }
+        }
     }
     let caps = SessionCapabilities {
         steer: driver_caps.steer,
@@ -1551,6 +1581,7 @@ priv fn api_open_live_session(
         },
         mcp_server: move pre_mcp_server,
         mcp_role: pre_mcp_role,
+        local_pending_events: move local_init_events,
     }
     if live.mcp_server.is_none() {
         let att_trid = live.task_run_id.clone()
@@ -1723,7 +1754,7 @@ pub fn host_api_reattach_remote_dispatches(
         }
         let purpose: SessionPurpose = if task_run_id.is_some() { .Task } else { .Chat }
         rt.next_id += 1
-        let model_name = match srow.model { .Some(m) if !m.is_empty() => m.clone(), _ => "acp-default" }
+        let model_name = match srow.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(srow.runtime, m), _ => "acp-default" }
         let eng = SessionEngine.new(SessionEngineConfig {
             identity: SessionIdentity {
                 session_id: srow.id.clone(),
@@ -1793,7 +1824,7 @@ pub fn host_api_reattach_remote_dispatches(
             let filtered_evs = host_filter_replay_for_turn(move replay_evs, rec.run_ref.turn_id)
             api_process_driver_events(
                 db, mut live, .Some(fence), rt.writer_epoch, move filtered_evs, now_ms,
-                mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+                mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher, rt.subs.pricing_catalog,
             )
         }
         let att_trid = live.task_run_id.clone()
@@ -1847,7 +1878,7 @@ pub fn host_api_shutdown_all(
         if sess.pending_commit is .Some(c) {
             if sess.pending_dispatch_key is .Some(dk) && sess.pending_fence is .Some(fence) {
                 if fence.turn.is_epoch_current(writer_epoch) {
-                    if (try host_db_dispatch_commit_and_ack(db, dk, fence, c, sess.schedule_run_id)) is .Err(err) {
+                    if (try host_db_dispatch_commit_and_ack(db, dk, fence, c, sess.schedule_run_id, subs.pricing_catalog)) is .Err(err) {
                         failure = .Some(err)
                     }
                 }

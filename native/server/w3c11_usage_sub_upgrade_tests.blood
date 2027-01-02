@@ -1365,3 +1365,145 @@ test "W3C11 regression: dsub_ask saves mutated Magpie cache before returning bus
         assert reloaded.magpie_accounts[0].profile_id == .Some("mag-1")
     }
 }
+
+test "W3C11 regression: antigravity:gemini-4-neon pricing, write-time cost/price_known, no 0-token fallback rows & ModelChanged" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3c11-pricing-267")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        dusage_warm_catalog_cache(mut rt.subs)
+        let now = 1_770_000_000_000i64
+
+        // 1. Bundled catalog prices `antigravity:gemini-4-neon` and `acp.devbox:claude-opus-4-6`.
+        let .Some(cat) = rt.subs.pricing_catalog else { assert false; return }
+        assert dusage_catalog_lookup(cat, "antigravity", "antigravity:gemini-4-neon").is_some()
+        assert dusage_catalog_lookup(cat, "acp.devbox", "acp.devbox:claude-opus-4-6").is_some()
+
+        // 2. Seed agent + session + two dispatches (one real Antigravity usage batch, one 0-token turn).
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'Local', 'online', 1) ON CONFLICT DO NOTHING;
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-agy', 'Agy', 'antigravity', 'antigravity:gemini-4-neon', 'primary', 1, 1);
+             INSERT INTO session (id, agent_id, runtime, cwd, model, last_seq, purpose, created_at, updated_at)
+               VALUES ('sess-agy', 'ag-agy', 'antigravity', '/tmp', 'antigravity:gemini-4-neon', 0, 'chat', 1, 1);
+             INSERT INTO session (id, agent_id, runtime, cwd, model, native_id, last_seq, purpose, created_at, updated_at)
+               VALUES ('sess-cdx', 'ag-agy', 'codex', '/tmp', 'codex:gpt-5.4', 'nat-cdx', 0, 'chat', 1, 1);",
+        )?
+
+        let run1 = RunRef { session_id: "sess-agy", source: .Reply { reply_id: "t-agy-1" }, turn_id: "t-agy-1" }
+        let cfg1 = RuntimeConfigRef {
+            machine_id: "primary", agent_id: "ag-agy", runtime_id: "antigravity",
+            profile_id: .None, model: "antigravity:gemini-4-neon", role: "chat", config_version: 1u64,
+        }
+        let dk1 = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, run1, cfg1, 1i64, now)?
+        }?.dispatch_key
+        let f1 = ExecutionFence {
+            turn: TurnFence { host_epoch: 1i64, session_id: "sess-agy", turn_gen: 1u64, run_token: "rt-1" },
+            conn_gen: 1u64,
+        }
+        let cl1 = db.with_transaction() { host_db_dispatch_cas_claim_tx(db, dk1, 1i64, 1u64, 1u64, "rt-1", 1u64, now + 1i64)? }?
+        assert cl1 is .Claimed { .. }
+        assert host_db_dispatch_mark_delivered(db, dk1, f1.clone_fence(), "nat-agy", now + 2i64)?
+
+        let batch1 = SessionCommitBatch {
+            conn_gen: 1u64, session_id: "sess-agy", native_id: "nat-agy", turn_id: "t-agy-1",
+            batch_seq: 1u64, from_remote_seq: 1i64, to_remote_seq: 1i64, commit_cursor_seq: .Some(1i64),
+            rows: [],
+            usage_deltas: [SessionUsageDelta {
+                idempotency_key: "t-agy-1:1:0", turn_id: "t-agy-1", seq: 1i64, index: 0u64,
+                model: "antigravity:gemini-4-neon", provider_cost: .None,
+                usage: SessionUsageCounts {
+                    input: 100_000, output: 10_000, cache_read: 200_000, cache_write: 0,
+                    reasoning: .None, total_tokens: 310_000,
+                },
+                cache_reported: true, cache_write_1h: .None, aggregate: false,
+                thread: "nat-agy", parent: .None, span_id: .Some("t-agy-1"), at_ms: now + 3i64,
+            }],
+            extra_usage: [],
+            charged_baseline: .None,
+            is_final: true,
+            end: .Some(SessionRunEnd.completed()),
+        }
+        let c1 = HostLiveTurnCommit {
+            session_id: "sess-agy", conversation_id: .None, task_id: .None, task_run_id: .None,
+            agent_id: "ag-agy", native_id: "nat-agy", turn_id: "t-agy-1",
+            user_entry_id: "u-t-agy-1", user_text: "hi", assistant_entry_id: "a-t-agy-1", assistant_text: "ok",
+            status: "completed", error: .None, request_key: "t-agy-1:1:0",
+            provider: "antigravity", model: "antigravity:gemini-4-neon",
+            input: 100_000, output: 10_000, remote_seq: 1i64, usage_seq: 1i64,
+            charged_input: 100_000, charged_output: 10_000, at: now + 3i64,
+            batch: .Some(batch1),
+        }
+        let out1 = host_db_dispatch_commit_and_ack(db, dk1, f1, c1, .None, rt.subs.pricing_catalog)?
+        assert out1 is .Committed { .. }
+
+        // Write-time pricing MUST populate `price_known = 1` and exact USD cost immediately on commit!
+        assert db.query_i64("SELECT price_known FROM usage WHERE turn_id = 't-agy-1';")? == 1i64
+        let cost_txt = host_sql_query_opt_text_1(db, "SELECT CAST(cost AS TEXT) FROM usage WHERE turn_id = ?1;", "t-agy-1")? ?? "0"
+        let cost_val = std.num.parse_f64(cost_txt)?
+        // (100k*3 + 10k*15 + 200k*0.15) / 1e6 = 0.48
+        assert cost_val > 0.479 && cost_val < 0.481
+
+        // 3. A 0-token turn with empty `usage_deltas` MUST NOT insert a synthetic 0-token fallback row!
+        let run2 = RunRef { session_id: "sess-agy", source: .Reply { reply_id: "t-agy-zero" }, turn_id: "t-agy-zero" }
+        let dk2 = db.with_transaction() {
+            host_db_dispatch_put_pending_tx(db, run2, cfg1, 1i64, now + 10i64)?
+        }?.dispatch_key
+        let f2 = ExecutionFence {
+            turn: TurnFence { host_epoch: 1i64, session_id: "sess-agy", turn_gen: 2u64, run_token: "rt-2" },
+            conn_gen: 1u64,
+        }
+        let cl2 = db.with_transaction() { host_db_dispatch_cas_claim_tx(db, dk2, 1i64, 1u64, 2u64, "rt-2", 1u64, now + 11i64)? }?
+        assert cl2 is .Claimed { .. }
+        assert host_db_dispatch_mark_delivered(db, dk2, f2.clone_fence(), "nat-agy", now + 12i64)?
+        let batch_empty = SessionCommitBatch {
+            conn_gen: 1u64, session_id: "sess-agy", native_id: "nat-agy", turn_id: "t-agy-zero",
+            batch_seq: 2u64, from_remote_seq: 2i64, to_remote_seq: 2i64, commit_cursor_seq: .Some(2i64),
+            rows: [], usage_deltas: [], extra_usage: [], charged_baseline: .None,
+            is_final: true, end: .Some(SessionRunEnd.aborted()),
+        }
+        let c2 = HostLiveTurnCommit {
+            session_id: "sess-agy", conversation_id: .None, task_id: .None, task_run_id: .None,
+            agent_id: "ag-agy", native_id: "nat-agy", turn_id: "t-agy-zero",
+            user_entry_id: "u-t-agy-zero", user_text: "stop", assistant_entry_id: "a-t-agy-zero", assistant_text: "",
+            status: "aborted", error: .None, request_key: "t-agy-zero:2:0",
+            provider: "antigravity", model: "antigravity:gemini-4-neon",
+            input: 0, output: 0, remote_seq: 2i64, usage_seq: 2i64,
+            charged_input: 100_000, charged_output: 10_000, at: now + 13i64,
+            batch: .Some(batch_empty),
+        }
+        let out2 = host_db_dispatch_commit_and_ack(db, dk2, f2, c2, .None, rt.subs.pricing_catalog)?
+        assert out2 is .Committed { result, .. } && result.usage_inserted == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE turn_id = 't-agy-zero';")? == 0i64
+
+        // 4. Codex native reconcile ALSO prices at write time (`price_known = 1`, `cost > 0`).
+        let .Some(cdx_row) = host_db_get_session(db, "sess-cdx")? else { assert false; return }
+        let cdx_ins = host_db_reconcile_codex_usage(
+            db, cdx_row, .None,
+            [SessionUsageDelta {
+                idempotency_key: "cdx-1", turn_id: "cdx-t1", seq: 0i64, index: 0u64,
+                model: "gpt-5.4", provider_cost: .None,
+                usage: SessionUsageCounts { input: 100_000, output: 10_000, cache_read: 0, cache_write: 0, reasoning: .None, total_tokens: 110_000 },
+                cache_reported: false, cache_write_1h: .None, aggregate: false,
+                thread: "nat-cdx", parent: .None, span_id: .None, at_ms: now + 20i64,
+            }],
+            now + 20i64, rt.subs.pricing_catalog,
+        )?
+        assert cdx_ins == 1u64
+        assert db.query_i64("SELECT price_known FROM usage WHERE session_id = 'sess-cdx';")? == 1i64
+
+        // 5. Usage snapshot reports 0 unpriced models even when legacy 0-token `claude:opus` rows exist.
+        db.exec(
+            "INSERT INTO usage (at, provider, model, input, output, total, cost, price_known, status)
+             VALUES ($now, 'claude', 'claude:opus', 0, 0, 0, 0.0, 0, 'ok');",
+        )?
+        let .Some(snap) = domain_usage_project_state(db, rt, "usage", false, now + 30i64) else { assert false; return }
+        assert !snap.sections[3].json.contains("\"unpriced\":1")
+        assert snap.sections[3].json.contains("\"model\":\"antigravity:gemini-4-neon\"")
+    }
+}

@@ -1050,6 +1050,10 @@ priv fn host_boot_server_inner(
     runtime.is_devbox = config.devbox
     runtime.is_loopback = meta.is_loopback
     runtime.subs.browser.auto_companion = true
+    dusage_warm_catalog_cache(mut runtime.subs)
+    if runtime.subs.pricing_catalog is .Some(boot_cat) {
+        if (try domain_usage_reprice_rows_with_catalog(db, boot_cat)) is .Err(_) { () }
+    }
     if (try domain_relay_clear_devbox_tickets(db)) is .Err(_) { () }
     host_subsystems_capture_ssh_config(mut runtime.subs)
     if (try host_api_reattach_remote_dispatches(db, mut runtime, boot_now_ms)) is .Err(err) {

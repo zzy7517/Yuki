@@ -1350,6 +1350,7 @@ pub fn host_session_reconcile_codex_totals(
     native_id: str,
     totals: SessionTokenTotals,
     now_ms: i64,
+    pricing: Option<DusageCatalog> = .None,
 ) -> u64 needs { SqliteFfi } fails { ServerError } {
     let .Some(srow) = host_db_get_session(db, session_id)? else { return 0u64 }
     let prev_in: i64 = 0i64
@@ -1394,7 +1395,7 @@ pub fn host_session_reconcile_codex_totals(
         turn_id: wm_key,
         seq: 0i64,
         index: 0u64,
-        model: srow.model.clone() ?? "codex",
+        model: ab_strip_model_prefix("codex", srow.model.clone() ?? "codex"),
         provider_cost: .None,
         usage: SessionUsageCounts {
             input: d_in,
@@ -1412,7 +1413,7 @@ pub fn host_session_reconcile_codex_totals(
         span_id: .None,
         at_ms: now_ms,
     }]
-    host_db_reconcile_codex_usage(db, srow, .None, deltas, now_ms)?
+    host_db_reconcile_codex_usage(db, srow, .None, deltas, now_ms, pricing)?
 }
 
 /// Reconciles Codex `session.nativeUsage` from a detached broker into `session.native_session_file`
@@ -1423,6 +1424,7 @@ pub fn host_session_reconcile_codex_broker(
     session_id: str,
     native_id: str,
     now_ms: i64,
+    pricing: Option<DusageCatalog> = .None,
 ) needs { SqliteFfi, std.sys.Clock } {
     if conn.closed || native_id.is_empty() { return }
     let .Ok((file_opt, totals_opt)) = host_broker_session_native_usage(mut conn, native_id, session_id) else {
@@ -1432,6 +1434,6 @@ pub fn host_session_reconcile_codex_broker(
         if (try host_db_save_native_file(db, session_id, native_id, fpath, now_ms)) is .Err(_) { () }
     }
     if totals_opt is .Some(totals) {
-        if (try host_session_reconcile_codex_totals(db, session_id, native_id, totals, now_ms)) is .Err(_) { () }
+        if (try host_session_reconcile_codex_totals(db, session_id, native_id, totals, now_ms, pricing)) is .Err(_) { () }
     }
 }

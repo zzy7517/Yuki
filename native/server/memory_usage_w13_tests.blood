@@ -488,10 +488,10 @@ test "W13-11 usage: cache savings parity, model normalization, rollback & replay
         assert ev2.cost == 0.0
 
         // Model normalization parity: `[1m]` before `:high` tag (`claude-sonnet-4-6[1m]:high`) MUST match catalog!
-        assert dusage_strip_model_prefix("gpt-5[custom]") == "gpt-5[custom]"
-        assert dusage_strip_model_prefix("gpt-5[1.5m]") == "gpt-5"
-        assert dusage_strip_model_prefix("gpt-5[100]") == "gpt-5[100]"
-        assert dusage_strip_model_prefix("claude-sonnet-4-6[1m]:high") == "claude-sonnet-4-6"
+        assert dusage_strip_model_prefix_for("", "gpt-5[custom]") == "gpt-5[custom]"
+        assert dusage_strip_model_prefix_for("", "gpt-5[1.5m]") == "gpt-5"
+        assert dusage_strip_model_prefix_for("", "gpt-5[100]") == "gpt-5[100]"
+        assert dusage_strip_model_prefix_for("", "claude-sonnet-4-6[1m]:high") == "claude-sonnet-4-6"
         assert dusage_match_catalog_index(cat, "anthropic", "claude-sonnet-4-6[1m]:high").is_some()
 
         // 5. Project full `usage` state target & run usage ops; verify session ledger is NEVER modified!

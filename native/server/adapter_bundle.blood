@@ -470,7 +470,7 @@ priv fn ab_resolve_blood_bin(
     if mcli_is_user_executable(path) { .Some(path) } else { .None }
 }
 
-priv fn ab_strip_model_prefix(runtime: str, model: str) -> str {
+pub fn ab_strip_model_prefix(runtime: str, model: str) -> str {
     let prefix = "$runtime:"
     if model.starts_with(prefix) && model.len() > prefix.len() {
         return host_str_slice(model, prefix.len(), model.len())

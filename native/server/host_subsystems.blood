@@ -86,6 +86,8 @@ pub struct HostSubsystemsState {
     pub ssh_remote_bin_overrides: Map<str, str>
     pub plugin_cmd: Option<str>
     pub plugin_args: Vec<str>
+    pub pricing_catalog: Option<DusageCatalog> = .None
+    pub pricing_catalog_fp: str = ""
 }
 
 pub fn HostSubsystemsState.new(

@@ -122,12 +122,17 @@ priv fn dusage_canonical_provider(raw: str) -> str {
 }
 
 priv fn dusage_is_known_colon_prefix(prefix: str) -> bool {
+    if prefix.starts_with("acp.") && prefix.len() > 4u64 {
+        return true
+    }
     prefix == "anthropic"
         || prefix == "openai"
+        || prefix == "openai-codex"
         || prefix == "google"
         || prefix == "claude"
         || prefix == "codex"
         || prefix == "gemini"
+        || prefix == "antigravity"
         || prefix == "vibe"
         || prefix == "mistral"
         || prefix == "cursor"
@@ -140,6 +145,11 @@ priv fn dusage_is_known_colon_prefix(prefix: str) -> bool {
         || prefix == "zhipuai"
         || prefix == "zai"
         || prefix == "z-ai"
+        || prefix == "zai-coding-cn"
+        || prefix == "kimi"
+        || prefix == "kimi-coding"
+        || prefix == "moonshot-cn"
+        || prefix == "moonshot-global"
         || prefix == "openrouter"
         || prefix == "bedrock"
         || prefix == "amazon-bedrock"
@@ -153,6 +163,16 @@ priv fn dusage_is_known_colon_prefix(prefix: str) -> bool {
         || prefix == "groq"
         || prefix == "cerebras"
         || prefix == "opencode"
+        || prefix == "opencode-go"
+        || prefix == "commandcode"
+        || prefix == "eta"
+        || prefix == "bottega"
+        || prefix == "codebuddy"
+        || prefix == "devin"
+        || prefix == "dsh"
+        || prefix == "factory"
+        || prefix == "muse"
+        || prefix == "qoder"
 }
 
 priv fn dusage_dashed(s: str) -> str {
@@ -369,13 +389,16 @@ priv fn dusage_normalize_model_query(
     }
 
     // Handle leading `provider:rest` (no `/` before `:`).
+    let provider_lower = host_ascii_lower(provider.trim())
     let first_colon = host_str_find_byte(s, ':', 0u64)
     if first_colon is .Some(ci) && ci > 0u64 && ci + 1u64 < s.len() {
         let pre = host_str_slice(s, 0u64, ci)
         let rest = host_str_slice(s, ci + 1u64, s.len())
         if !host_str_contains_byte(pre, '/')
             && !rest.is_empty()
-            && (dusage_is_known_colon_prefix(pre) || known_providers.contains(pre))
+            && ((!provider_lower.is_empty() && pre == provider_lower)
+                || dusage_is_known_colon_prefix(pre)
+                || known_providers.contains(pre))
         {
             dusage_push_provider(mut providers, .Some(pre))
             s = rest
@@ -431,9 +454,9 @@ priv fn dusage_normalize_model_query(
 /// Normalizes a lowercased model id by stripping provider/routing prefixes,
 /// context marks (`[1m]`/`[1.5m]`), parentheticals, Bedrock framing, `:tag`, `-latest`,
 /// and calendar snapshot date suffixes.
-priv fn dusage_strip_model_prefix(model_lower: str) -> str {
+priv fn dusage_strip_model_prefix_for(provider: str, model_lower: str) -> str {
     let empty_known: Set<str> = Set.new()
-    let norm = dusage_normalize_model_query("", model_lower, empty_known)
+    let norm = dusage_normalize_model_query(provider, model_lower, empty_known)
     let s = norm.bare
     if s.ends_with("-latest") && s.len() > 7u64 {
         s = host_str_slice(s, 0u64, s.len() - 7u64)
@@ -824,6 +847,32 @@ priv fn dusage_pricing_cache_path(data_dir: str) -> str {
     std.path.join(data_dir, DUSAGE_PRICING_CACHE_FILE)
 }
 
+priv fn dusage_cache_fingerprint(
+    data_dir: str,
+    checkout_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_p = std.sys.Env.var("YUKI_BUNDLED_PRICES_PATH") ?? ""
+    if data_dir.is_empty() {
+        return "$env_p|$checkout_dir|none"
+    }
+    let cache_path = dusage_pricing_cache_path(data_dir)
+    match try std.sys.Fs.stat(cache_path) {
+        .Ok(st) => "$env_p|$checkout_dir|${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}",
+        .Err(_) => "$env_p|$checkout_dir|none",
+    }
+}
+
+pub fn dusage_warm_catalog_cache(
+    mut subs: HostSubsystemsState,
+) needs { std.sys.Env, std.sys.Fs } {
+    let fp = dusage_cache_fingerprint(subs.data_dir, subs.default_cwd)
+    if subs.pricing_catalog.is_some() && subs.pricing_catalog_fp == fp {
+        return
+    }
+    subs.pricing_catalog = .Some(dusage_load_effective_catalog(subs.data_dir, subs.default_cwd))
+    subs.pricing_catalog_fp = fp
+}
+
 priv fn dusage_load_effective_catalog(
     data_dir: str,
     checkout_dir: str,
@@ -1209,4 +1258,142 @@ priv fn dusage_refresh_live_catalog(
         updated_at: .Some(now_ms),
         error: .None,
     }
+}
+
+test "pricing normalization strips antigravity, acp.<slug>, and caller provider prefixes without truncating model IDs" {
+    let sample = """
+    {
+      "google": {
+        "models": {
+          "gemini-4-neon": { "id": "gemini-4-neon", "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.15 } },
+          "gemini-4-carbon": { "id": "gemini-4-carbon", "cost": { "input": 4.0, "output": 20.0, "cache_read": 0.2 } }
+        }
+      },
+      "anthropic": {
+        "models": {
+          "claude-opus-4-6": { "id": "claude-opus-4-6", "cost": { "input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25 } }
+        }
+      },
+      "openai": {
+        "models": {
+          "gpt-5.4": { "id": "gpt-5.4", "cost": { "input": 2.5, "output": 15.0, "cache_read": 0.25 } }
+        }
+      },
+      "moonshotai": {
+        "models": {
+          "kimi-k2-0905": { "id": "kimi-k2-0905", "cost": { "input": 0.6, "output": 2.5, "cache_read": 0.15 } }
+        }
+      }
+    }
+    """
+    let cat = dusage_parse_models_dev_api(sample)
+
+    // 1. `antigravity:gemini-4-neon` MUST normalize to `gemini-4-neon` (never truncated to `antigravity`) and match Google's rates.
+    let q_agy = dusage_normalize_model_query("antigravity", "antigravity:gemini-4-neon", cat.providers)
+    assert q_agy.bare == "gemini-4-neon"
+    let .Some(p_agy) = dusage_catalog_lookup(cat, "antigravity", "antigravity:gemini-4-neon") else { assert false; return }
+    assert p_agy.input == 3.0 && p_agy.output == 15.0 && p_agy.cache_read == 0.15
+
+    // 2. Variant tags, parentheticals, and nested routing prefixes after `antigravity:` still match.
+    let .Some(p_agy_tag) = dusage_catalog_lookup(cat, "antigravity", "antigravity:gemini-4-neon:high") else { assert false; return }
+    assert p_agy_tag.input == 3.0
+    let .Some(p_agy_route) = dusage_catalog_lookup(cat, "antigravity", "antigravity:google/gemini-4-carbon (thinking)") else { assert false; return }
+    assert p_agy_route.input == 4.0 && p_agy_route.output == 20.0
+
+    // 3. Sibling runtime prefixes (`acp.<slug>`, `kimi:`, arbitrary `provider == pre`) strip cleanly, while `:tag` on bare model is preserved.
+    let .Some(p_acp) = dusage_catalog_lookup(cat, "acp.devbox", "acp.devbox:claude-opus-4-6") else { assert false; return }
+    assert p_acp.input == 5.0 && p_acp.output == 25.0
+    let .Some(p_kimi) = dusage_catalog_lookup(cat, "kimi", "kimi:kimi-k2-0905") else { assert false; return }
+    assert p_kimi.input == 0.6
+    let .Some(p_custom) = dusage_catalog_lookup(cat, "my-gateway", "my-gateway:gpt-5.4") else { assert false; return }
+    assert p_custom.input == 2.5
+    let .Some(p_tag) = dusage_catalog_lookup(cat, "openai", "gpt-5.4:high") else { assert false; return }
+    assert p_tag.input == 2.5
+
+    // 4. Custom price matching does NOT collapse `antigravity:*` into bare `antigravity`.
+    let customs: Vec<DusageCustomPrice> = [DusageCustomPrice {
+        provider: "antigravity", model: "antigravity:gemini-4-neon",
+        input: 9.0, output: 18.0, cache_read: 0.0, cache_write: 0.0, cache_write_1h: 0.0, updated_at: 1i64,
+    }]
+    assert dusage_match_custom_index(customs, "antigravity", "gemini-4-neon") == .Some(0u64)
+    assert dusage_match_custom_index(customs, "antigravity", "antigravity:gemini-4-neon") == .Some(0u64)
+    assert dusage_match_custom_index(customs, "antigravity", "antigravity:gemini-4-carbon").is_none()
+
+    // 5. Real Antigravity usage row prices accurately; legacy 0-token alias rows are priced $0.00 (not unpriced);
+    //    non-zero ambiguous alias rows remain honestly unpriced; PM 200 provider_cost still wins on 0-token rows.
+    let empty_customs: Vec<DusageCustomPrice> = []
+    let ev_agy = dusage_evaluate_row(DusageRawRow {
+        at: 1000i64, agent_id: .None, provider: "antigravity", model: "antigravity:gemini-4-neon",
+        input: 20_806, output: 2_059, cache_read: 1_342_076, cache_write: 0, cache_write_1h: 0,
+        reasoning: 1_355, total: 1_364_941, cache_reported: true, provider_cost: .None,
+        failed: false, request_boundary: true,
+    }, empty_customs, cat)
+    assert ev_agy.price_known
+    let want_agy = (20_806.0 * 3.0 + 2_059.0 * 15.0 + 1_342_076.0 * 0.15) / 1_000_000.0
+    assert (ev_agy.cost - want_agy) > -1e-9 && (ev_agy.cost - want_agy) < 1e-9
+
+    let ev_zero_alias = dusage_evaluate_row(DusageRawRow {
+        at: 1000i64, agent_id: .None, provider: "claude", model: "claude:opus",
+        input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0,
+        reasoning: 0, total: 0, cache_reported: false, provider_cost: .None,
+        failed: false, request_boundary: true,
+    }, empty_customs, cat)
+    assert ev_zero_alias.price_known && ev_zero_alias.cost == 0.0
+
+    let ev_nonzero_alias = dusage_evaluate_row(DusageRawRow {
+        at: 1000i64, agent_id: .None, provider: "claude", model: "claude:opus",
+        input: 1000, output: 500, cache_read: 0, cache_write: 0, cache_write_1h: 0,
+        reasoning: 0, total: 1500, cache_reported: false, provider_cost: .None,
+        failed: false, request_boundary: true,
+    }, empty_customs, cat)
+    assert !ev_nonzero_alias.price_known && ev_nonzero_alias.cost == 0.0
+
+    let ev_zero_pc = dusage_evaluate_row(DusageRawRow {
+        at: 1000i64, agent_id: .None, provider: "claude", model: "claude:opus",
+        input: 0, output: 0, cache_read: 0, cache_write: 0, cache_write_1h: 0,
+        reasoning: 0, total: 0, cache_reported: false, provider_cost: .Some(0.05),
+        failed: false, request_boundary: true,
+    }, empty_customs, cat)
+    assert ev_zero_pc.price_known && ev_zero_pc.cost == 0.05 && ev_zero_pc.provider_cost == 0.05
+
+    // 6. ACP open-response model extraction and runtime-prefix stripping.
+    assert acp_extract_open_model("{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"gemini-4-neon\"}}") == .Some("gemini-4-neon")
+    assert acp_extract_open_model("{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"claude-opus-4-6\"}]}") == .Some("claude-opus-4-6")
+    assert acp_extract_open_model("{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"<synthetic>\"}}").is_none()
+    assert ab_strip_model_prefix("antigravity", "antigravity:gemini-4-neon") == "gemini-4-neon"
+    assert ab_strip_model_prefix("claude", "claude:opus") == "opus"
+    assert ab_strip_model_prefix("codex", "gpt-5.4:high") == "gpt-5.4:high"
+
+    // 7. Write-time insert pricing helper and 0-token fallback guard.
+    let (ins_cost, ins_known) = dusage_price_for_insert(DusageRawRow {
+        at: 1000i64, agent_id: .None, provider: "antigravity", model: "antigravity:gemini-4-neon",
+        input: 100_000, output: 10_000, cache_read: 200_000, cache_write: 0, cache_write_1h: 0,
+        reasoning: 0, total: 310_000, cache_reported: true, provider_cost: .None,
+        failed: false, request_boundary: true,
+    }, empty_customs, .Some(cat))
+    assert ins_known == 1i64 && (ins_cost - 0.48) > -1e-9 && (ins_cost - 0.48) < 1e-9
+    assert !host_db_needs_fallback_usage(false, 0i64, 0i64)
+    assert !host_db_needs_fallback_usage(true, 100i64, 50i64)
+    assert host_db_needs_fallback_usage(false, 100i64, 0i64)
+
+    // 8. Fold.see ignores "<synthetic>" ModelChanged while applying concrete models.
+    let f = Fold.new("turn-syn", "antigravity", "gemini-4-neon", .None, false, .None)
+    let _ = f.see(SessionEvent {
+        session_id: "nat-syn",
+        seq: 1i64,
+        received_at_ms: 1000i64,
+        agent_path: [],
+        span_id: .None,
+        kind: .ModelChanged { model: "<synthetic>" },
+    })
+    assert f.model == "gemini-4-neon"
+    let _ = f.see(SessionEvent {
+        session_id: "nat-syn",
+        seq: 2i64,
+        received_at_ms: 1001i64,
+        agent_path: [],
+        span_id: .None,
+        kind: .ModelChanged { model: " gemini-4-carbon " },
+    })
+    assert f.model == "gemini-4-carbon"
 }
