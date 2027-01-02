@@ -316,3 +316,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 266  | 2027-01-02 | [远端智能体收不到图片并提示不支持视觉，受限 Leader 与任务聊天同样丢图](266-remote-image-delivery-and-vision-capability.md)             | 用户反馈          |
 | 267  | 2027-01-02 | [用量统计将带前缀模型与零 token 补录判为未定价](267-usage-pricing-prefix-and-zero-rows.md)                                             | 用户反馈          |
 | 268  | 2027-01-02 | [Claude Leader、任务回复、远端停止与对话控制等 10 处退化](268-turns-acp-leader-task-reply-and-control-parity.md)                       | 本地排查          |
+| 269  | 2027-01-02 | [Blood 主机任务、蜂群与远端定时存在六处行为回退](269-blood-tasks-swarms-schedules-parity.md)                                           | 迁移对照审计      |

@@ -1866,3 +1866,296 @@ test "W3B6 wave2 regression (#156 #4): flat-batch board projection parity (ances
         assert dep1_t.get("pinned")?.as_bool() == .Some(true)
     }
 }
+
+test "PM 269: offline SSH & review_guarded runs stay queued; tasks.create infers machineId from assignee & filters repoIds" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host, TlsFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm269-queue-repo")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 5000i64)
+
+        db.exec(
+            "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 100);
+             INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+               VALUES ('m-ssh-269', 'ssh', 'DevBox269', 'offline', 'fp-269', '/home/dev', 'linux', 100, 100);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-loc-269', 'LocDev', 'claude', 'sonnet', 'primary', 100, 100),
+                      ('ag-ssh-269', 'SshDev', 'claude', 'sonnet', 'm-ssh-269', 100, 100);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-git-269', 'git', NULL, 'GitMultiRepo', 'project', 100, 100),
+                      ('p-loc-269', 'local', 'primary', 'LocProj', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d-loc-a', 'primary', '/tmp/a', 1, 100, 100),
+                      ('d-loc-b', 'primary', '/tmp/b', 1, 100, 100),
+                      ('d-ssh-a', 'm-ssh-269', '/srv/a', 1, 100, 100),
+                      ('d-ssh-b', 'm-ssh-269', '/srv/b', 1, 100, 100),
+                      ('d-loc-plain', 'primary', '${tmp.path()}', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-loc-269', 'd-loc-plain', 0);
+             INSERT INTO project_repo (id, project_id, position, name, remote_url, canonical_key, created_at, updated_at)
+               VALUES ('repo-a', 'p-git-269', 0, 'alpha', 'https://example.com/a.git', 'example.com/a', 100, 100),
+                      ('repo-b', 'p-git-269', 1, 'beta', 'https://example.com/b.git', 'example.com/b', 100, 100),
+                      ('repo-c', 'p-git-269', 2, 'gamma', 'https://example.com/c.git', 'example.com/c', 100, 100);
+             INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, created_at, updated_at)
+               VALUES ('p-git-269', 'repo-a', 'primary', 'd-loc-a', 100, 100),
+                      ('p-git-269', 'repo-b', 'primary', 'd-loc-b', 100, 100),
+                      ('p-git-269', 'repo-a', 'm-ssh-269', 'd-ssh-a', 100, 100),
+                      ('p-git-269', 'repo-b', 'm-ssh-269', 'd-ssh-b', 100, 100);",
+        )?
+
+        // 1. `tasks.create` on Git project WITHOUT `machineId` infers `m-ssh-269` from `specs[0].assignee`
+        //    and binds ONLY the checkout for `repoIds: ["repo-b"]` (`d-ssh-b`)!
+        let cr_ok = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p-git-269\",\"repoIds\":[\"repo-b\"],\"tasks\":[{\"title\":\"SSH Beta\",\"assignee\":\"ag-ssh-269\"}]}",
+            caller, 5000i64,
+        )
+        let created_tid = match cr_ok {
+            .Some(.Ok { result_json, .. }) => std.json.Value.parse(result_json)?.get("tasks")?.at(0)?.get("id")?.as_str() ?? "",
+            _ => "",
+        }
+        assert !created_tid.is_empty()
+        assert host_sql_query_opt_text_1(db, "SELECT machine_id FROM task WHERE id = ?1;", created_tid)? == .Some("m-ssh-269")
+        assert host_sql_query_opt_text_1(db, "SELECT workspace_mode FROM task WHERE id = ?1;", created_tid)? == .Some("worktree")
+        assert db.query_i64("SELECT COUNT(*) FROM task_workspace WHERE task_id = '$created_tid';")? == 1i64
+        assert db.query_text("SELECT directory_id FROM task_workspace WHERE task_id = '$created_tid';")? == "d-ssh-b"
+
+        // 2. Unknown repoId and missing checkout on target machine are cleanly refused!
+        let cr_bad_repo = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p-git-269\",\"repoIds\":[\"repo-unknown\"],\"tasks\":[{\"title\":\"Bad\",\"assignee\":\"ag-ssh-269\"}]}",
+            caller, 5010i64,
+        )
+        assert cr_bad_repo is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+        let cr_missing_co = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p-git-269\",\"repoIds\":[\"repo-c\"],\"tasks\":[{\"title\":\"NoCO\",\"assignee\":\"ag-ssh-269\"}]}",
+            caller, 5020i64,
+        )
+        assert cr_missing_co is .Some(.Err { problem_code: .Some("machine_checkout_missing"), .. })
+
+        // 3. `host_api_dispatch_ready` holds BOTH offline SSH runs (`machine_offline`) AND
+        //    snapshot-locked Bug Review runs (`review_guarded`) queued instead of failing permanently!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-rev-guard', 99, 'Guarded', '', 'in_progress', 'ag-loc-269', 'p-loc-269', 'primary', 'local', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t-rev-guard', 'd-loc-plain', 0);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, snapshot_json, updated_at)
+               VALUES ('t-rev-guard', '{}', 'ag-loc-269', 'reviewing', 1, 2, '{\"path\":\"/tmp\"}', 100);
+             INSERT INTO task_run (id, task_id, machine_id, status, role, created_at)
+               VALUES ('run-rev-guard', 't-rev-guard', 'primary', 'queued', 'executor', 100);",
+        )?
+        host_api_dispatch_ready(db, mut rt, 5100i64, true)?
+        // SSH task's initial run stayed queued with `machine_offline` (NOT `failed`)!
+        assert db.query_text("SELECT status FROM task_run WHERE task_id = '$created_tid';")? == "queued"
+        assert host_sql_query_opt_text_1(db, "SELECT queue_reason FROM task_run WHERE task_id = ?1;", created_tid)? == .Some("machine_offline")
+        // Snapshot-locked executor run stayed queued with `task_busy` (NOT `failed`)!
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'run-rev-guard';")? == "queued"
+        assert host_sql_query_opt_text_1(db, "SELECT queue_reason FROM task_run WHERE id = ?1;", "run-rev-guard")? == .Some("task_busy")
+    }
+}
+
+test "PM 269: Bug Review needs_fix findings + Swarm reopen, passed origin report/reaction, and message_worker/report_to_leader continuation extra_words" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm269-br-wake")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let prompt_log = std.path.join(tmp.path(), "acp-prompts.jsonl")
+        let acp_body = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-pm269-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" >> "$PROMPT_LOG"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-pm269-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ack"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let acp_script = "PROMPT_LOG='${prompt_log}'\n${acp_body}"
+        let rt = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", acp_script], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let now = 20_000i64
+        db.exec(
+            "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', $now);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-maker', 'Maker', 'codex', 'acp-default', 'primary', $now, $now),
+                      ('ag-exec', 'Exec', 'codex', 'acp-default', 'primary', $now, $now),
+                      ('ag-rev', 'Rev', 'codex', 'acp-default', 'primary', $now, $now);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p-home', 'primary', 'Home', 'agent_home', $now, $now),
+                      ('p-code', 'primary', 'Code', 'project', $now, $now);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d-code', 'primary', '${tmp.path()}', 0, $now, $now);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-code', 'd-code', 0);
+             INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES ('tasks.reactToResults', 'true', $now);
+             INSERT INTO conversation (id, project_id, kind, name, direct_agent_id, steward_id, scope, created_at, updated_at)
+               VALUES ('c-home', 'p-home', 'group', 'Maker Home', 'ag-maker', 'ag-maker', 'project', $now, $now);
+             INSERT INTO participant (conversation_id, agent_id, invited_at) VALUES ('c-home', 'ag-maker', $now);",
+        )?
+
+        // 1. Bug Review `needs_fix` on a done Swarm task:
+        //    queues non-nit findings JSON via `conversation_input` (excluding nit!), sets `continues_run_id`,
+        //    AND reopens the Swarm!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, created_by_agent, project_id, machine_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('t-sw-br', 1, 'Swarm BR Task', 'desc', 'in_progress', 'ag-exec', 'ag-maker', 'p-code', 'primary', 'local', 'swarm', $now, $now);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t-sw-br', 'd-code', 0);
+             INSERT INTO task_run (id, task_id, machine_id, status, role, created_at)
+               VALUES ('run-sw-prev', 't-sw-br', 'primary', 'completed', 'executor', $now);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, updated_at)
+               VALUES ('t-sw-br', '{}', 'ag-rev', 'reviewing', 1, 2, 'Initial attempt', $now);",
+        )?
+        assert domain_swarms_bind_task_coordinator(db, mut rt, "t-sw-br", .Some("run-sw-prev"), now + 5).is_ok()
+        assert domain_swarms_mark_done_by_task(db, mut rt, "t-sw-br", "Initial attempt", now + 10).is_some()
+        assert rt.subs.swarms.swarms[0].done_seq.is_some()
+        let v_res = dt_br_submit_verdict_tx(
+            db, "t-sw-br",
+            "{\"verdict\":\"needs_fix\",\"summary\":\"Null deref\",\"findings\":[{\"id\":\"b1\",\"severity\":\"major\",\"file\":\"src/a.ts\",\"line\":12,\"title\":\"Null crash\",\"evidence\":\"x is null\"},{\"id\":\"n1\",\"severity\":\"nit\",\"file\":\"src/a.ts\",\"line\":1,\"title\":\"Spacing\",\"evidence\":\"minor\"}]}",
+            now + 20,
+        )?
+        assert v_res.is_ok()
+        let fix_evs = domain_tasks_settle_bug_review_run(db, mut rt, "t-sw-br", "", "completed", .None, now + 30)
+        // Swarm reopened & event emitted!
+        assert rt.subs.swarms.swarms[0].done_seq.is_none()
+        assert !rt.subs.swarms.swarms[0].paused
+        assert (for i in 0..fix_evs.len() { if fix_evs[i].target == "swarms" { break true } } else { false })
+        // Repair run queued with `continues_run_id = 'run-sw-prev'` and non-nit findings in `conversation_input.note`!
+        let note = db.query_text(
+            "SELECT i.note FROM conversation_input i JOIN conversation c ON c.id = i.conversation_id WHERE c.task_id = 't-sw-br' AND i.reply_id IS NULL LIMIT 1;",
+        )?
+        assert note.contains("Internal Bug Review")
+        assert note.contains("Null crash")
+        assert !note.contains("Spacing")
+        assert host_sql_query_opt_text_1(
+            db, "SELECT continues_run_id FROM task_run WHERE task_id = ?1 AND status = 'queued' LIMIT 1;", "t-sw-br",
+        )? == .Some("run-sw-prev")
+
+        // 2. Bug Review `passed` on a task with `agent_home` origin chat delivers report, enqueues reaction reply,
+        //    AND unlocks downstream `depends_on` (`require_done = 0`) tasks!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, created_by_agent, origin_conversation_id, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-br-pass', 2, 'BR Pass Task', 'desc', 'in_progress', 'ag-exec', 'ag-maker', 'c-home', 'p-code', 'primary', 'local', $now, $now),
+                      ('t-br-down', 3, 'BR Downstream', 'desc', 'todo', 'ag-exec', NULL, NULL, 'p-code', 'primary', 'local', $now, $now);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t-br-down', 'd-code', 0);
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+               VALUES ('t-br-down', 't-br-pass', 0, $now);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, updated_at)
+               VALUES ('t-br-pass', '{}', 'ag-rev', 'reviewing', 1, 2, 'All tests green', $now);",
+        )?
+        assert dt_br_submit_verdict_tx(db, "t-br-pass", "{\"verdict\":\"clean\",\"summary\":\"Clean\",\"findings\":[]}", now + 40)?.is_ok()
+        let pass_evs = domain_tasks_settle_bug_review_run(db, mut rt, "t-br-pass", "", "completed", .None, now + 50)
+        assert db.query_text("SELECT status FROM task WHERE id = 't-br-pass';")? == "in_review"
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = 't-br-down' AND status = 'queued';")? == 1i64
+        assert (for i in 0..pass_evs.len() { if pass_evs[i].target == "tasks.t-br-down" { break true } } else { false })
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-home' AND json_extract(data, '$.kind') = 'task_result' AND text LIKE '%All tests green%';")? == 1i64
+        assert !rt.pending_replies.is_empty()
+        assert (for i in 0..pass_evs.len() { if pass_evs[i].target == "conversations.c-home" { break true } } else { false })
+
+        // 3. `message_worker` + child->parent `report_to_leader` queue `conversation_input`, appear in `get_task`,
+        //    and feed into non-swarm continuation `extra_words` (actual ACP `session/prompt` frame)!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, runs_with_children, created_at, updated_at)
+               VALUES ('t-src', 10, 'Src Worker', 'desc', 'in_progress', 'ag-exec', 'p-code', 'primary', 'local', 0, $now, $now),
+                      ('t-dst', 11, 'Dst Worker', 'desc', 'in_progress', 'ag-exec', 'p-code', 'primary', 'local', 1, $now, $now),
+                      ('t-child', 12, 'Child Worker', 'desc', 'in_progress', 'ag-exec', 'p-code', 'primary', 'local', 0, $now, $now);
+             UPDATE task SET parent_id = 't-dst' WHERE id = 't-child';
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t-dst', 'd-code', 0);
+             INSERT INTO conversation (id, project_id, task_id, kind, name, scope, steward_id, created_at, updated_at)
+               VALUES ('conv-task-t-dst', 'p-code', 't-dst', 'group', 'Dst Worker', 'task', 'ag-exec', $now, $now);
+             INSERT INTO participant (conversation_id, agent_id, invited_at) VALUES ('conv-task-t-dst', 'ag-exec', $now);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, runtime, model, cwd, purpose, retired, created_at, updated_at)
+               VALUES ('sess-dst-1', 'ag-exec', 'conv-task-t-dst', 'p-code', 't-dst', 'codex', 'acp-default', '${tmp.path()}', 'task', 0, $now, $now);
+             INSERT INTO task_run (id, task_id, machine_id, session_id, status, role, created_at)
+               VALUES ('run-dst-1', 't-dst', 'primary', 'sess-dst-1', 'completed', 'executor', $now);",
+        )?
+        let guard = DtWorkerMessageGuard.new()
+        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+        let mw_ctx = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: "c-src", agent_id: "ag-exec", task_id: .Some("t-src"),
+            run_id: .None, turn_id: "turn-mw", wave_seq: .None, chain_depth: 0i64, reverse_senders: [], now_ms: now + 60,
+        }
+        let mw_res = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, mw_ctx, "message_worker", "{\"task\":\"#11\",\"body\":\"API schema changed to v2\"}")
+        assert !mw_res.is_error
+        let rl_ctx = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: "c-child", agent_id: "ag-exec", task_id: .Some("t-child"),
+            run_id: .None, turn_id: "turn-rl", wave_seq: .None, chain_depth: 0i64, reverse_senders: [], now_ms: now + 70,
+        }
+        let rl_res = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, rl_ctx, "report_to_leader", "{\"report\":\"Child benchmark hit 99ms\"}")
+        assert !rl_res.is_error
+
+        // Both messages appear in MCP `get_task` timeline AND sit queued in `conversation_input`!
+        let gt_ctx = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: "c-dst", agent_id: "ag-exec", task_id: .Some("t-dst"),
+            run_id: .None, turn_id: "turn-gt", wave_seq: .None, chain_depth: 0i64, reverse_senders: [], now_ms: now + 75,
+        }
+        let gt_res = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, gt_ctx, "get_task", "{\"task\":\"#11\"}")
+        assert !gt_res.is_error
+        let det = gt_res.content_json
+        assert det.contains("API schema changed to v2")
+        assert det.contains("Child benchmark hit 99ms")
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_input i JOIN conversation c ON c.id = i.conversation_id WHERE c.task_id = 't-dst' AND i.reply_id IS NULL;")? == 2i64
+
+        // A `role = 'reviewer'` run MUST NOT steal or delete executor `conversation_input` rows!
+        db.exec(
+            "INSERT INTO task_run (id, task_id, machine_id, agent_id, status, role, created_at)
+               VALUES ('run-dst-rev', 't-dst', 'primary', 'ag-rev', 'queued', 'reviewer', $now);",
+        )?
+        let rev_res = api_run_task(db, mut rt, "run-dst-rev", "t-dst", now + 78)?
+        assert rev_res is .Ok { .. }
+        for _ in 0..40 {
+            let b = std.mem.replace(mut rt.sessions[0].backend, .Closed)
+            let done = false
+            match move b {
+                .Local { client } => {
+                    for ev in move client.poll_events(50u64) { if ev.payload is .TurnEnded { .. } { done = true } }
+                    api_restore_backend(mut rt.sessions[0], .Local { client: move client })
+                },
+                other => api_restore_backend(mut rt.sessions[0], move other),
+            }
+            if done { break }
+        }
+        let rev_prompt = std.sys.Fs.read_text(prompt_log)?
+        assert !rev_prompt.contains("API schema changed to v2")
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_input i JOIN conversation c ON c.id = i.conversation_id WHERE c.task_id = 't-dst' AND i.reply_id IS NULL;")? == 2i64
+        db.exec("UPDATE task_run SET status = 'completed', finished_at = $now WHERE id = 'run-dst-rev';")?
+        std.sys.Fs.write_atomic(prompt_log, host_str_bytes("").view_of())?
+
+        // Dispatching the queued continuation run delivers BOTH messages directly in `session/prompt` (NOT generic fallback)
+        // and consumes the `conversation_input` rows!
+        let q_run = db.query_text("SELECT id FROM task_run WHERE task_id = 't-dst' AND status = 'queued' LIMIT 1;")?
+        let run_res = api_run_task(db, mut rt, q_run, "t-dst", now + 80)?
+        assert run_res is .Ok { .. }
+        let exec_si = rt.sessions.len() - 1u64
+        for _ in 0..40 {
+            let b = std.mem.replace(mut rt.sessions[exec_si].backend, .Closed)
+            let done = false
+            match move b {
+                .Local { client } => {
+                    for ev in move client.poll_events(50u64) { if ev.payload is .TurnEnded { .. } { done = true } }
+                    api_restore_backend(mut rt.sessions[exec_si], .Local { client: move client })
+                },
+                other => api_restore_backend(mut rt.sessions[exec_si], move other),
+            }
+            if done { break }
+        }
+        let sent_prompt = std.sys.Fs.read_text(prompt_log)?
+        assert sent_prompt.contains("API schema changed to v2")
+        assert sent_prompt.contains("Child benchmark hit 99ms")
+        assert !sent_prompt.contains("Open get_task and answer the latest request")
+        assert db.query_i64("SELECT COUNT(*) FROM conversation_input i JOIN conversation c ON c.id = i.conversation_id WHERE c.task_id = 't-dst' AND i.reply_id IS NULL;")? == 0i64
+    }
+}

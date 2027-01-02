@@ -1073,10 +1073,14 @@ pub fn domain_schedules_mcp_call(
 priv fn dsched_probe_dispose_empty_rt(
     move rt: HostRuntimeState,
 ) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
-    let HostRuntimeState { driver_registry, sessions, subs, .. } = move rt
-    let has_sessions = !sessions.is_empty()
+    let HostRuntimeState { driver_registry, sessions, pending_remote_schedules, subs, .. } = move rt
+    let has_sessions = !sessions.is_empty() || !pending_remote_schedules.is_empty()
     for sess in move sessions {
         let _ = api_reap_session(move sess, mut driver_registry, subs.data_dir, "probe", 10u64)
+    }
+    for p in move pending_remote_schedules {
+        let DschedPendingRemoteRun { client, .. } = move p
+        SshRemoteClient.close(move client)
     }
     let HostSubsystemsState {
         browser, channels, artifact_sharing, oauth_listeners,

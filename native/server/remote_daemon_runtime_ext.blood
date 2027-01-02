@@ -1525,9 +1525,13 @@ pub fn remote_rt_handle_library(
         if !rt_ext.oauth_listeners.is_empty() {
             rt_ext.oauth_lib_dir = .Some(lib_dir.clone())
         }
-        let HostRuntimeState { driver_registry: fake_drivers, sessions: fake_sessions, subs: fake_subs, .. } = move fake_rt
+        let HostRuntimeState { driver_registry: fake_drivers, sessions: fake_sessions, pending_remote_schedules: fake_scheds, subs: fake_subs, .. } = move fake_rt
         for sess in move fake_sessions {
             let _ = api_reap_session(move sess, mut fake_drivers, lib_dir, "library_tmp", 0u64)
+        }
+        for p in move fake_scheds {
+            let DschedPendingRemoteRun { client: sched_client, .. } = move p
+            SshRemoteClient.close(move sched_client)
         }
         host_subsystems_shutdown_all(move fake_subs)
 

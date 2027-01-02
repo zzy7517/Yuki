@@ -177,6 +177,7 @@ pub struct HostRuntimeState {
     pub relay_live: Option<RelayLiveSnapshot>
     pub pending_replies: Vec<str>
     pub pending_schedules: Vec<(str, str)>
+    pub pending_remote_schedules: Vec<DschedPendingRemoteRun> = []
     priv failed_runs: Vec<PendingScheduleFailure>
     priv next_id: u64
     pub auth_required: bool
@@ -251,6 +252,7 @@ pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
     }
     !rt.sessions.is_empty()
         || !rt.title_refines.is_empty()
+        || !rt.pending_remote_schedules.is_empty()
         || !rt.recovered_events.is_empty()
         || !rt.away_replies.pending.is_empty()
         || !rt.subs.swarms.resolved_waiters.is_empty()
@@ -1935,7 +1937,12 @@ pub fn host_api_shutdown_all(
 ) -> Option<ServerError> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let _ = host_api_withdraw_queued_holds(mut rt)
     let _ = host_api_detach_remote(mut rt)
-    let HostRuntimeState { driver_registry, writer_epoch, sessions, subs, .. } = move rt
+    domain_schedules_close_pending_remote_runs(mut rt)
+    let HostRuntimeState { driver_registry, writer_epoch, sessions, pending_remote_schedules, subs, .. } = move rt
+    for p in move pending_remote_schedules {
+        let DschedPendingRemoteRun { client, .. } = move p
+        SshRemoteClient.close(move client)
+    }
     let failure: Option<ServerError> = .None
     for sess in move sessions {
         if (try session_native_child_save_all(db, sess.session_id, sess.engine.children, SESSION_MAX_NATIVE_CHILDREN)) is .Err(_) { () }

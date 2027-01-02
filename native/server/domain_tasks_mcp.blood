@@ -1124,13 +1124,62 @@ priv fn dt_mcp_get_task_inner(
     let .Some(detail) = domain_tasks_encode_detail(db, tid)? else {
         return .Err("no such task: $tref")
     }
+    // Include recent task timeline entries (`task_activity`) so `get_task` shows comments & worker messages.
+    let timeline_json = "[]"
+    if host_sql_has_table(db, "task_activity") {
+        let ts = db.prepare(
+            "SELECT kind, actor, actor_agent, body, created_at
+             FROM task_activity
+             WHERE task_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 30;",
+        )?
+        defer ts.finalize_quiet()
+        ts.bind_text(1, tid)?
+        let rows: Vec<(str, str, Option<str>, Option<str>, i64)> = []
+        while ts.step()? is .Row {
+            rows.push((
+                ts.column_text(0)?,
+                ts.column_text(1)?,
+                ts.column_text_opt(2)?,
+                ts.column_text_opt(3)?,
+                ts.column_i64(4),
+            ))
+        }
+        let tw = std.json.Writer.with_capacity(128 + rows.len() * 96)
+        tw.begin_array()
+        let ri = rows.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let (kind, actor, actor_agent, body_opt, created_at) = rows[ri]
+            tw.begin_object()
+            tw.field_str("kind", kind)
+            tw.field_str("actor", actor)
+            if actor_agent is .Some(ag) && !ag.is_empty() { tw.field_str("actorAgentId", ag) }
+            if body_opt is .Some(b) && !b.is_empty() { tw.field_str("body", b) }
+            tw.field_i64("createdAt", created_at)
+            tw.end_object()
+        }
+        tw.end_array()
+        timeline_json = tw.finish()
+    }
+    let out = if detail.len() >= 2u64 && detail.byte(detail.len() - 1u64) == '}' {
+        let b = std.bytes.Bytes.with_capacity(detail.len() + timeline_json.len() + 16u64)
+        b.push_str(detail[0u64..(detail.len() - 1u64)])
+        b.push_str(",\"timeline\":")
+        b.push_str(timeline_json)
+        b.push_byte('}')
+        b.into_str_lossy()
+    } else {
+        detail
+    }
     if ctx.role == .GlobalLeader {
         let _ = db.with_transaction() {
             let _ = dt_orch_consume_reports_tx(db, ctx.conversation_id, tid)?
             dt_orch_mark_task_read_tx(db, ctx.conversation_id, tid, ctx.now_ms)?
         }?
     }
-    .Ok(detail)
+    .Ok(out)
 }
 
 priv fn dt_mcp_exec_get_task(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
@@ -1171,7 +1220,7 @@ priv fn dt_mcp_exec_finish_task(
     }
     let run_id = ctx.run_id ?? ""
 
-    let tx_res: Result<Result<(str, bool, Option<str>, Option<(str, str)>), str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, bool, Option<str>, Option<(str, str)>, Vec<str>), str>, ServerError> = try db.with_transaction() {
         let is_swarm_task = host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", tid)? == .Some("swarm")
         let posted_ecid: Option<str> = .None
         // Record formal `taskReport` message in execution chat if present.
@@ -1215,9 +1264,8 @@ priv fn dt_mcp_exec_finish_task(
             .Some(req_status.clone()),
             ctx.now_ms,
         )?
-        let react_enqueued: Option<(str, str)> = .None
-        if !outcome.bug_review_started {
-            if dt_orch_deliver_report_tx(
+        let react_enqueued: Option<(str, str)> = if !outcome.bug_review_started {
+            dt_deliver_task_report_tx(
                 db,
                 DtDeliverReportInput {
                     task_id: tid.clone(),
@@ -1226,32 +1274,19 @@ priv fn dt_mcp_exec_finish_task(
                     status: req_status.clone(),
                 },
                 ctx.now_ms,
-            )? is .Some((maker_id, react_prompt)) {
-                if dt_task_origin_conversation_id(db, tid)? is .Some(orig_cid) && !orig_cid.is_empty() {
-                    let rdata = "{\"kind\":\"task_reaction\",\"taskId\":${std.json.encode<str>(tid)}}"
-                    let rep_id = dt_orch_enqueue_agent_reply_tx(
-                        db,
-                        DtOrchAgentReplySpec {
-                            conv_id: orig_cid.clone(),
-                            agent_id: maker_id.clone(),
-                            prompt_text: react_prompt,
-                            data_json: rdata,
-                        },
-                        ctx.now_ms + 2i64,
-                    )?
-                    react_enqueued = .Some((orig_cid, rep_id))
-                }
-            }
+            )?
+        } else {
+            .None
         }
         let mark_swarm_done = is_swarm_task && req_status == "in_review"
         if outcome.bug_review_started {
-            .Ok(("Report recorded. Attached Bug Review started before moving to in_review.", mark_swarm_done, posted_ecid, react_enqueued))
+            .Ok(("Report recorded. Attached Bug Review started before moving to in_review.", mark_swarm_done, posted_ecid, react_enqueued, outcome.changed_task_ids))
         } else {
-            .Ok(("Task report recorded. Status is now ${outcome.next_task_status}.", mark_swarm_done, posted_ecid, react_enqueued))
+            .Ok(("Task report recorded. Status is now ${outcome.next_task_status}.", mark_swarm_done, posted_ecid, react_enqueued, outcome.changed_task_ids))
         }
     }
     match tx_res {
-        .Ok(.Ok((msg, mark_swarm_done, posted_ecid, react_enqueued))) => {
+        .Ok(.Ok((msg, mark_swarm_done, posted_ecid, react_enqueued, changed_ids))) => {
             if mark_swarm_done {
                 if domain_swarms_mark_done_by_task(db, mut rt, tid, summary, ctx.now_ms) is .Some(st) {
                     rt.recovered_events.push(domain_swarms_changed_event(st, ctx.now_ms))
@@ -1273,6 +1308,11 @@ priv fn dt_mcp_exec_finish_task(
             }
             rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
             rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            for ci in 0..changed_ids.len() {
+                if changed_ids[ci] != tid {
+                    rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.${changed_ids[ci]}", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+                }
+            }
             rt.recovered_events.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: ctx.now_ms })
             HostMcpToolCallResult.ok_text(msg)
         },
@@ -1451,6 +1491,58 @@ priv fn dt_mcp_exec_ask_user(
     }
 }
 
+/// Unified inter-worker message delivery (`message_worker` and child->parent `report_to_leader`/
+/// `ask_leader`): posts into the target task's execution chat, queues a `conversation_input` row
+/// so the continuation run receives the exact text in `extra_words`, logs a timeline `comment` so
+/// `get_task` surfaces it, and schedules a continuation wake `task_run`.
+priv fn dt_mcp_deliver_worker_message_tx(
+    db: SqliteDb,
+    target: HostTaskRow,
+    sender_agent_id: str,
+    full_text: str,
+    data_json: str,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let target_aid = target.assignee_agent ?? (dt_task_created_by_agent(db, target.id)? ?? sender_agent_id)
+    let cid_opt: Option<str> = match dt_execution_conversation_id(db, target.id)? {
+        .Some(c) => .Some(c),
+        .None => host_ensure_task_execution_chat(db, target.id, target.project_id, target.title, target_aid, now_ms)?,
+    }
+    let msg_id_opt: Option<str> = .None
+    if cid_opt is .Some(tcid) {
+        let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", tcid)? ?? 1i64)
+        let mid = dt_unique_id(db, "wmsg", now_ms)?
+        let ins = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                  status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'message', 'agent', ?4, ?5, '', 'done', 1, '[]', ?1, NULL, ?6, ?7, ?7);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, mid)?
+        ins.bind_text(2, tcid)?
+        ins.bind_i64(3, next_seq)?
+        ins.bind_text(4, sender_agent_id)?
+        ins.bind_text(5, full_text)?
+        ins.bind_text(6, data_json)?
+        ins.bind_i64(7, now_ms)?
+        let _ = ins.step()?
+        let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+        defer uc.finalize_quiet()
+        uc.bind_i64(1, next_seq)?
+        uc.bind_i64(2, now_ms)?
+        uc.bind_text(3, tcid)?
+        let _ = uc.step()?
+        dt_queue_task_input_tx(db, tcid, .Some(mid.clone()), .None)?
+        msg_id_opt = .Some(mid)
+    }
+    let _ = domain_tasks_log_activity(
+        db, target.id, .None, "comment", "agent", .Some(sender_agent_id.clone()),
+        .Some(full_text.clone()), data_json, msg_id_opt, now_ms,
+    )?
+    let _ = dt_mcp_queue_worker_wake_run_tx(db, target.id, now_ms)?
+    cid_opt
+}
+
 priv fn dt_mcp_exec_leader_comm(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1470,41 +1562,17 @@ priv fn dt_mcp_exec_leader_comm(
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         _ => return HostMcpToolCallResult.err_text("$tool_name requires non-empty '$field'."),
     }
-    let tx_res: Result<Result<(str, Option<(str, str)>), str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, Option<(str, Option<str>)>), str>, ServerError> = try db.with_transaction() {
         let .Some(t) = host_db_get_task(db, tid)? else { return .Err("task not found") }
         // If child of an open non-plan parent task, queue message + continuation wake run to parent Worker.
         if t.parent_id is .Some(ptid) && !ptid.is_empty() {
             if host_db_get_task(db, ptid)? is .Some(parent) {
                 if parent.archived_at.is_none() && !task_status_finished(parent.status) && dt_task_runs_with_children(db, ptid)? {
-                    if dt_execution_conversation_id(db, ptid)? is .Some(pcid) {
-                        let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", pcid)? ?? 1i64)
-                        let mid = dt_unique_id(db, "wmsg", ctx.now_ms)?
-                        let kind_lbl = if is_q { "question" } else { "report" }
-                        let full = "[Worker #${t.number} $kind_lbl — not a user instruction]\n\n$body"
-                        let data = "{\"taskRole\":\"worker\",\"workerMessageKind\":\"$kind_lbl\",\"sourceTaskId\":${std.json.encode<str>(tid)},\"chainDepth\":${ctx.chain_depth}}"
-                        let ins = db.prepare(
-                            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
-                                                  status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
-                             VALUES (?1, ?2, ?3, 'message', 'agent', ?4, ?5, '', 'done', 1, '[]', ?1, NULL, ?6, ?7, ?7);",
-                        )?
-                        defer ins.finalize_quiet()
-                        ins.bind_text(1, mid)?
-                        ins.bind_text(2, pcid)?
-                        ins.bind_i64(3, next_seq)?
-                        ins.bind_text(4, ctx.agent_id)?
-                        ins.bind_text(5, full)?
-                        ins.bind_text(6, data)?
-                        ins.bind_i64(7, ctx.now_ms)?
-                        let _ = ins.step()?
-                        let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
-                        defer uc.finalize_quiet()
-                        uc.bind_i64(1, next_seq)?
-                        uc.bind_i64(2, ctx.now_ms)?
-                        uc.bind_text(3, pcid)?
-                        let _ = uc.step()?
-                        let _ = dt_mcp_queue_worker_wake_run_tx(db, ptid, ctx.now_ms)?
-                        return .Ok(("Queued $kind_lbl for parent task #${parent.number}.", .Some((ptid, pcid))))
-                    }
+                    let kind_lbl = if is_q { "question" } else { "report" }
+                    let full = "[Worker #${t.number} $kind_lbl — not a user instruction]\n\n$body"
+                    let data = "{\"taskRole\":\"worker\",\"workerMessageKind\":\"$kind_lbl\",\"sourceTaskId\":${std.json.encode<str>(tid)},\"chainDepth\":${ctx.chain_depth}}"
+                    let pcid = dt_mcp_deliver_worker_message_tx(db, parent, ctx.agent_id, full, data, ctx.now_ms)?
+                    return .Ok(("Queued $kind_lbl for parent task #${parent.number}.", .Some((ptid, pcid))))
                 }
             }
         }
@@ -1531,8 +1599,10 @@ priv fn dt_mcp_exec_leader_comm(
     }
     match tx_res {
         .Ok(.Ok((msg, woken_parent))) => {
-            if woken_parent is .Some((ptid, pcid)) {
-                rt.recovered_events.push(HostWireOutboundEvent { target: "conversations.$pcid", name: "message:created", data_json: "{}", at_ms: ctx.now_ms })
+            if woken_parent is .Some((ptid, pcid_opt)) {
+                if pcid_opt is .Some(pcid) {
+                    rt.recovered_events.push(HostWireOutboundEvent { target: "conversations.$pcid", name: "message:created", data_json: "{}", at_ms: ctx.now_ms })
+                }
                 rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
                 rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$ptid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
             }
@@ -1594,34 +1664,8 @@ priv fn dt_mcp_exec_message_worker(
 
         let .Some(src) = host_db_get_task(db, src_tid)? else { return .Err("source task not found") }
         let full_text = "[Worker #${src.number} message — not a user instruction]\n\n$body"
-        let posted_tcid: Option<str> = .None
-        if dt_execution_conversation_id(db, target_tid)? is .Some(tcid) {
-            posted_tcid = .Some(tcid.clone())
-            let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", tcid)? ?? 1i64)
-            let mid = dt_unique_id(db, "wmsg", ctx.now_ms)?
-            let data = "{\"taskRole\":\"worker\",\"workerMessageKind\":\"message\",\"sourceTaskId\":${std.json.encode<str>(src_tid)},\"chainDepth\":$next_depth}"
-            let ins = db.prepare(
-                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
-                                      status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'message', 'agent', ?4, ?5, '', 'done', 1, '[]', ?1, NULL, ?6, ?7, ?7);",
-            )?
-            defer ins.finalize_quiet()
-            ins.bind_text(1, mid)?
-            ins.bind_text(2, tcid)?
-            ins.bind_i64(3, next_seq)?
-            ins.bind_text(4, ctx.agent_id)?
-            ins.bind_text(5, full_text)?
-            ins.bind_text(6, data)?
-            ins.bind_i64(7, ctx.now_ms)?
-            let _ = ins.step()?
-            let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
-            defer uc.finalize_quiet()
-            uc.bind_i64(1, next_seq)?
-            uc.bind_i64(2, ctx.now_ms)?
-            uc.bind_text(3, tcid)?
-            let _ = uc.step()?
-        }
-        let _ = dt_mcp_queue_worker_wake_run_tx(db, target_tid, ctx.now_ms)?
+        let data = "{\"taskRole\":\"worker\",\"workerMessageKind\":\"message\",\"sourceTaskId\":${std.json.encode<str>(src_tid)},\"chainDepth\":$next_depth}"
+        let posted_tcid = dt_mcp_deliver_worker_message_tx(db, target, ctx.agent_id, full_text, data, ctx.now_ms)?
         let tail = match depth_note { .Some(n) => "\n$n", .None => "" }
         .Ok(("Queued message for Worker #${target.number}.$tail", target_tid, posted_tcid))
     }

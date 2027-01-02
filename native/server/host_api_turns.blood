@@ -634,6 +634,7 @@ pub fn host_api_poll_live_sessions(
     let now_ms = host_now_ms()
     let _ = host_broker_drain_tick(mut rt.local_broker, now_ms)
     host_api_poll_away_replies(db, mut rt, now_ms, mut out)
+    domain_schedules_poll_remote_run_now(db, mut rt, now_ms, mut out)
     if !rt.sessions.is_empty() {
         let mcp_writes: Vec<(str, str, str)> = []
         let mcp_closes: Vec<str> = []
@@ -2142,16 +2143,24 @@ priv fn api_run_task_with_mem(
         || (proj_mode != "git" && !api_same_machine(proj_machine, owner_machine, primary_mid)) {
         fail ServerError.InvalidArg { detail: "task agent, directory, and project belong to different machines" }
     }
-    let owner_target = execution_resolve_target(db, owner_machine, .None, rt.writer_epoch)?
-    let is_remote = match owner_target {
-        .LocalBroker { .. } => false,
-        .RemoteSsh { .. } => true,
-        other => { let (_, msg) = api_target_unavailable_msg(other); fail ServerError.InvalidArg { detail: msg } },
-    }
     let swarm = q.column_text(7)? == "swarm"
     let run_role = q.column_text_opt(17)? ?? "executor"
     let is_bug_review = run_role == "bug_review"
     let is_review = run_role == "reviewer" || is_bug_review
+    if !is_bug_review && dt_has_review_snapshot_lock(db, tid)? {
+        let _ = dt_set_run_queue_reason_tx(db, run, .Some("task_busy"), tid, at, mut rt.recovered_events)?
+        return .Ok { result_json: "{}", events: [] }
+    }
+    let owner_target = execution_resolve_target(db, owner_machine, .None, rt.writer_epoch)?
+    let is_remote = match owner_target {
+        .LocalBroker { .. } => false,
+        .RemoteSsh { .. } => true,
+        .TemporarilyOffline { .. } => {
+            let _ = dt_set_run_queue_reason_tx(db, run, .Some("machine_offline"), tid, at, mut rt.recovered_events)?
+            return .Ok { result_json: "{}", events: [] }
+        },
+        other => { let (_, msg) = api_target_unavailable_msg(other); fail ServerError.InvalidArg { detail: msg } },
+    }
     let bug_review_prep: Option<DtBugReviewPreparedTurn> = .None
     let (cwd, is_layerfs_opt): (str, Option<bool>) = if is_bug_review {
         match domain_tasks_prepare_bug_review_turn(db, mut rt, tid, owner_machine, is_remote, at)? {
@@ -2181,16 +2190,43 @@ priv fn api_run_task_with_mem(
     } else {
         .None
     }
+    // Unified task wake-up input channel (`conversation_input`, `reply_id IS NULL AND reviewer_id IS NULL`):
+    // delivers Swarm wakes, user chat follow-ups, worker messages (`message_worker`, child `report_to_leader`/
+    // `ask_leader`), and Bug Review `needs_fix` findings; PM 115: executor runs only (never consumed by
+    // reviewer, bug_review, or PR delivery runs).
     let extra_words: Option<str> = .None
-    if swarm {
+    let consumed_input_max_seq: Option<i64> = .None
+    if !is_review && delivery_prompt.is_none() && host_sql_has_table(db, "conversation_input") {
         let input = db.prepare(
-            "SELECT m.text FROM conversation_input i JOIN message m ON m.id=i.message_id
-             JOIN conversation c ON c.id=i.conversation_id WHERE i.message_id=?1 AND c.task_id=?2 AND i.reply_id IS NULL;",
+            "SELECT i.seq, COALESCE(i.note, m.text)
+             FROM conversation_input i
+             JOIN conversation c ON c.id = i.conversation_id
+             LEFT JOIN message m ON m.id = i.message_id
+             WHERE c.task_id = ?1 AND i.reply_id IS NULL AND i.reviewer_id IS NULL
+             ORDER BY i.seq ASC;",
         )?
         defer input.finalize_quiet()
-        input.bind_text(1, run)?
-        input.bind_text(2, tid)?
-        if input.step()? is .Row { extra_words = .Some(input.column_text(0)?) }
+        input.bind_text(1, tid)?
+        let parts: Vec<str> = []
+        let max_seq: Option<i64> = .None
+        while input.step()? is .Row {
+            max_seq = .Some(input.column_i64(0))
+            if input.column_text_opt(1)? is .Some(txt) {
+                let tr = txt.trim()
+                if !tr.is_empty() { parts.push(tr) }
+            }
+        }
+        consumed_input_max_seq = max_seq
+        if !parts.is_empty() {
+            let buf = std.bytes.Bytes.with_capacity(256)
+            for pi in 0..parts.len() {
+                if pi > 0u64 { buf.push_str("\n\n") }
+                buf.push_str(parts[pi])
+            }
+            extra_words = .Some(buf.into_str_lossy())
+        }
+    }
+    if swarm {
         if domain_swarms_bind_task_coordinator(db, mut rt, tid, .Some(run.clone()), at) is .Err((_, reason)) {
             fail ServerError.InvalidArg { detail: reason }
         }
@@ -2338,7 +2374,17 @@ priv fn api_run_task_with_mem(
             let _ = start.step()?
         }
         if db.query_i64("SELECT changes();")? != 1 { fail ServerError.InvalidArg { detail: "task no longer queued" } }
-        if swarm { host_sql_exec_1_text(db, "DELETE FROM conversation_input WHERE message_id=?1 AND reply_id IS NULL;", run)? }
+        if consumed_input_max_seq is .Some(mseq) {
+            let di = db.prepare(
+                "DELETE FROM conversation_input
+                 WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id = ?1)
+                   AND reply_id IS NULL AND reviewer_id IS NULL AND seq <= ?2;",
+            )?
+            defer di.finalize_quiet()
+            di.bind_text(1, tid)?
+            di.bind_i64(2, mseq)?
+            let _ = di.step()?
+        }
         {
             let upd = db.prepare("UPDATE task SET status='in_progress', updated_at=?2 WHERE id=?1 AND status IN ('todo','backlog');")?
             defer upd.finalize_quiet()

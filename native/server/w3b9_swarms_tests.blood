@@ -1685,9 +1685,116 @@ test "W3B9 regression: swarm task_question status=pending, Bug Review delegation
         let rev_tid = dt_br_review_task_of(db, "t-sw-reg")? ?? ""
         assert !rev_tid.is_empty()
         db.exec("UPDATE task_bug_review SET last_verdict = 'needs_fix' WHERE task_id = 't-sw-reg';")?
-        assert ds_complete_task_on_swarm_done(db, "t-sw-reg", "Swarm finished cleanly", 1270) is .Ok(())
+        assert ds_complete_task_on_swarm_done(db, "t-sw-reg", "Swarm finished cleanly", 1270) is .Ok(_)
         assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = '$rev_tid' AND role = 'bug_review' AND status = 'queued';")? == 1
         assert db.query_text("SELECT status FROM task WHERE id = '$rev_tid';")? == "in_progress"
         assert host_sql_query_opt_text_1(db, "SELECT last_verdict FROM task_bug_review WHERE task_id = ?1;", "t-sw-reg")?.is_none()
+    }
+}
+
+test "PM 269: Swarm [done] post and swarms.end route through canonical completion (parent propagation, downstream unlock, origin report/reaction, worker stop, dirty events)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm269-sw-done")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(0u64, 50_000i64)
+        let proj_cwd = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(proj_cwd)
+
+        // Seed primary machine, maker + coordinator agents, agent_home origin chat, code project, plan parent,
+        // Swarm child task, and downstream dependent task!
+        w3b9_seed_task_db(db, "t-sw-child", "Swarm Child", proj_cwd, 50_000)?
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-maker-sw', 'MakerSw', 'codex', 'acp-default', 'primary', 50000, 50000);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('proj-home-sw', 'primary', 'HomeSw', 'agent_home', 50000, 50000);
+             INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES ('tasks.reactToResults', 'true', 50000);
+             INSERT INTO conversation (id, project_id, kind, name, direct_agent_id, steward_id, scope, created_at, updated_at)
+               VALUES ('conv-home-sw', 'proj-home-sw', 'group', 'Maker Home', 'ag-maker-sw', 'ag-maker-sw', 'project', 50000, 50000);
+             INSERT INTO participant (conversation_id, agent_id, invited_at) VALUES ('conv-home-sw', 'ag-maker-sw', 50000);
+             INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('t-plan-par', 100, 'Plan Parent', '', 'in_progress', 'agent-w3b9', 'proj-w3b9', 'primary', 'local', 'single', 50000, 50000),
+                      ('t-down-dep', 101, 'Downstream', '', 'todo', 'agent-w3b9', 'proj-w3b9', 'primary', 'local', 'single', 50000, 50000);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t-down-dep', 'dir-proj-w3b9', 0);
+             UPDATE task SET parent_id = 't-plan-par', created_by_agent = 'ag-maker-sw', origin_conversation_id = 'conv-home-sw'
+               WHERE id = 't-sw-child';
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+               VALUES ('t-down-dep', 't-sw-child', 0, 50000);",
+        )?
+
+        let .Ok(st) = domain_swarms_bind_task_coordinator(db, mut rt, "t-sw-child", .None, 50_100) else {
+            fail ServerError.Assertion { detail: "bind failed" }
+        }
+        let sw_id = st.id.clone()
+        let coord_conv = st.members[0].conversation_id.clone()
+        // Spawn a worker with a queued reply to prove `[done]` stops active workers cleanly!
+        let sp = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq {
+                swarm_id: sw_id.clone(), name: "helper", brief: .Some("help out"),
+            },
+            50_150,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let w_conv = sp.conversation_ids[0].clone()
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+               VALUES ('w-queued-rep', '$w_conv', 99, 'message', 'agent', 'agent-w3b9', '', '', 'queued', 1, '[]', 'w-queued-rep', NULL, '{}', 50160, 50160);",
+        )?
+
+        // 1. Coordinator `[done]` post triggers full canonical completion!
+        rt.recovered_events = []
+        let done_p = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv, text: "[done] Shipped everything cleanly" },
+            50_200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert done_p.coordinator_completed_task
+        assert db.query_text("SELECT status FROM task WHERE id = 't-sw-child';")? == "in_review"
+        assert db.query_text("SELECT status FROM task WHERE id = 't-plan-par';")? == "in_review"
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE task_id = 't-down-dep' AND status = 'queued';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-home-sw' AND json_extract(data, '$.kind') = 'task_result' AND text LIKE '%Shipped everything cleanly%';")? == 1i64
+        assert !rt.pending_replies.is_empty()
+        assert db.query_text("SELECT status FROM message WHERE id = 'w-queued-rep';")? == "stopped"
+        assert (for i in 0..rt.recovered_events.len() { if rt.recovered_events[i].target == "tasks.t-plan-par" { break true } } else { false })
+        assert (for i in 0..rt.recovered_events.len() { if rt.recovered_events[i].target == "tasks.t-down-dep" { break true } } else { false })
+        assert (for i in 0..rt.recovered_events.len() { if rt.recovered_events[i].target == "inbox" { break true } } else { false })
+
+        // 2. `swarms.end` wire op ALSO runs canonical completion (parent propagation, origin report, dirty events)!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, created_by_agent, origin_conversation_id, project_id, machine_id, workspace_mode, execution_mode, parent_id, created_at, updated_at)
+               VALUES ('t-plan-2', 200, 'Plan 2', '', 'in_progress', 'agent-w3b9', NULL, NULL, 'proj-w3b9', 'primary', 'local', 'single', NULL, 50300, 50300),
+                      ('t-sw-end', 201, 'Swarm End', '', 'in_progress', 'agent-w3b9', 'ag-maker-sw', 'conv-home-sw', 'proj-w3b9', 'primary', 'local', 'swarm', 't-plan-2', 50300, 50300);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES ('t-sw-end', 'dir-proj-w3b9', 0);",
+        )?
+        let .Ok(st2) = domain_swarms_bind_task_coordinator(db, mut rt, "t-sw-end", .None, 50_310) else {
+            fail ServerError.Assertion { detail: "bind 2 failed" }
+        }
+        let end_res = domain_swarms_dispatch(
+            db, mut rt, "swarms", "end",
+            "{\"swarmId\":${std.json.encode<str>(st2.id)},\"summary\":\"Ended by user\"}",
+            owner, 50_350,
+        )
+        let end_evs: Vec<HostWireOutboundEvent> = match end_res {
+            .Some(.Ok { events, .. }) => events,
+            _ => { assert false; [] },
+        }
+        assert db.query_text("SELECT status FROM task WHERE id = 't-sw-end';")? == "in_review"
+        assert db.query_text("SELECT status FROM task WHERE id = 't-plan-2';")? == "in_review"
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-home-sw' AND json_extract(data, '$.kind') = 'task_result' AND json_extract(data, '$.taskId') = 't-sw-end' AND text LIKE '%Ended by user%';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-home-sw' AND json_extract(data, '$.kind') = 'task_reaction' AND json_extract(data, '$.taskId') = 't-sw-end';")? == 1i64
+        assert (for i in 0..end_evs.len() { if end_evs[i].target == "tasks.t-sw-end" { break true } } else { false })
+        assert (for i in 0..end_evs.len() { if end_evs[i].target == "tasks.t-plan-2" { break true } } else { false })
+        assert (for i in 0..end_evs.len() { if end_evs[i].target == "inbox" { break true } } else { false })
     }
 }

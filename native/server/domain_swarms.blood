@@ -213,51 +213,119 @@ priv fn ds_bind_participant_session(db: SqliteDb, conv_id: str, agent_id: str, s
     let _ = ins.step()?
 }
 
-/// Routes Swarm completion (`swarms.end` or coordinator `[done]`) through Bug Review when
-/// configured on `task_id`; otherwise moves `todo`/`in_progress` task to `in_review`.
+/// Outcome of canonical Swarm task completion (`ds_complete_task_on_swarm_done`).
+priv struct DsTaskCompleteResult {
+    changed_task_ids: Vec<str> = []
+    react_enqueued: Option<(str, str)> = .None
+}
+
+/// Routes Swarm completion (`swarms.end` or coordinator `[done]`) through the single canonical
+/// task completion path (`dt_finish_task_run_tx` + `dt_deliver_task_report_tx`), handling Bug
+/// Review startup, plan-parent propagation, downstream `depends_on` unlock, inbox sync, and
+/// origin-chat report/reaction delivery identically to `finish_task`.
 priv fn ds_complete_task_on_swarm_done(
     db: SqliteDb,
     task_id: str,
     summary: str,
     now_ms: i64,
-) -> Result<(), (str, str)> needs { SqliteFfi } {
-    if task_id.is_empty() || !host_sql_has_table(db, "task") { return .Ok(()) }
-    if host_sql_has_table(db, "task_bug_review") {
-        let br_res: Result<bool, ServerError> = try {
-            if dt_br_begin_tx(db, task_id, summary, now_ms)? is .Some(_) {
-                let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2 AND status = 'todo';")?
-                defer ut.finalize_quiet()
-                ut.bind_i64(1, now_ms)?
-                ut.bind_text(2, task_id)?
-                let _ = ut.step()?
-                true
-            } else {
-                let cur_phase = host_sql_query_opt_text_1(
-                    db,
-                    "SELECT phase FROM task_bug_review WHERE task_id = ?1 LIMIT 1;",
-                    task_id,
-                )?
-                cur_phase == .Some("reviewing")
+) -> Result<DsTaskCompleteResult, (str, str)> needs { SqliteFfi } {
+    if task_id.is_empty() || !host_sql_has_table(db, "task") {
+        return .Ok(DsTaskCompleteResult {})
+    }
+    let tx_res: Result<DsTaskCompleteResult, ServerError> = try db.with_transaction() {
+        let open_run_id = host_sql_query_opt_text_1(
+            db,
+            "SELECT id FROM task_run WHERE task_id = ?1 AND role = 'executor' AND status IN ('queued', 'starting', 'running') ORDER BY created_at DESC LIMIT 1;",
+            task_id,
+        )? ?? ""
+        let outcome = dt_finish_task_run_tx(
+            db,
+            task_id,
+            open_run_id,
+            "completed",
+            .None,
+            .Some(summary.clone()),
+            .Some("in_review"),
+            now_ms,
+        )?
+        let react_enqueued: Option<(str, str)> = if !outcome.bug_review_started {
+            dt_deliver_task_report_tx(
+                db,
+                DtDeliverReportInput {
+                    task_id: task_id.clone(),
+                    executor_id: "",
+                    summary: summary.clone(),
+                    status: "in_review",
+                },
+                now_ms,
+            )?
+        } else {
+            .None
+        }
+        DsTaskCompleteResult {
+            changed_task_ids: outcome.changed_task_ids,
+            react_enqueued,
+        }
+    }
+    match tx_res {
+        .Ok(r) => .Ok(r),
+        .Err(err) => .Err(("db_error", err.format())),
+    }
+}
+
+/// Applies side effects & dirty events from `ds_complete_task_on_swarm_done` (reaction reply
+/// queueing + `tasks`/`tasks.<id>`/`inbox`/`conversations.<id>` events).
+priv fn ds_apply_task_complete_side_effects(
+    mut rt: HostRuntimeState,
+    task_id: str,
+    done_res: DsTaskCompleteResult,
+    now_ms: i64,
+    mut out_evs: Vec<HostWireOutboundEvent>,
+) {
+    if done_res.react_enqueued is .Some((orig_cid, rep_id)) {
+        if !host_vec_contains_str(rt.pending_replies, rep_id) {
+            rt.pending_replies.push(rep_id.clone())
+        }
+        out_evs.push(HostWireOutboundEvent {
+            target: "conversations.$orig_cid",
+            name: "message:created",
+            data_json: "{\"replyId\":${std.json.encode<str>(rep_id)}}",
+            at_ms: now_ms,
+        })
+    }
+    if !task_id.is_empty() {
+        out_evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: now_ms })
+        out_evs.push(HostWireOutboundEvent { target: "tasks.$task_id", name: "task:updated", data_json: "{}", at_ms: now_ms })
+        for ci in 0..done_res.changed_task_ids.len() {
+            let cid = done_res.changed_task_ids[ci]
+            if cid != task_id {
+                out_evs.push(HostWireOutboundEvent { target: "tasks.$cid", name: "task:updated", data_json: "{}", at_ms: now_ms })
             }
         }
-        match br_res {
-            .Ok(true) => return .Ok(()),
-            .Ok(false) => (),
-            .Err(err) => return .Err(("db_error", err.format())),
-        }
+        out_evs.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms })
     }
-    let upd_res = try {
-        let up = db.prepare("UPDATE task SET status = 'in_review', updated_at = ?2 WHERE id = ?1 AND status IN ('todo', 'in_progress');")?
-        defer up.finalize_quiet()
-        up.bind_text(1, task_id)?
-        up.bind_i64(2, now_ms)?
-        let _ = up.step()?
-        if host_sql_has_table(db, "inbox_item") {
-            let _ = domain_inbox_sync_task(db, task_id, now_ms)?
-        }
+}
+
+/// Stops all active workers and cancels pending waiters/replies for a done Swarm WITHOUT
+/// reaping the coordinator's live session (safe inside coordinator `finish_task` or `[done]`).
+priv fn ds_stop_active_workers_on_done(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut state: SwarmState,
+    reason: str,
+    now_ms: i64,
+) -> SwarmStopPlan needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let plan = swarm_stop_all_tx(db, mut state, now_ms)?
+    rt.subs.swarms.register(state)
+    let _ = domain_swarms_cancel_waiters(mut rt, state.id, .None, plan.board_tail)
+    for id in plan.cancelled_replies {
+        host_tx_vec_remove(mut rt.pending_replies, id)
+        let _ = rt.cancelled_turns.insert(id.clone())
     }
-    if upd_res is .Err(err) { return .Err(("db_error", err.format())) }
-    .Ok(())
+    for wi in 0..plan.active_worker_conv_ids.len() {
+        let _ = host_api_reap_sessions_for_conversation(mut rt, plan.active_worker_conv_ids[wi], reason)
+    }
+    plan
 }
 
 priv fn ds_reopen_task_on_swarm_reopened(db: SqliteDb, task_id: str, now_ms: i64) -> bool needs { SqliteFfi } {
@@ -1818,25 +1886,43 @@ pub fn domain_swarms_member_post(
 
     if coord_completed {
         let sum = state.done_summary ?? "Done."
-        if ds_complete_task_on_swarm_done(db, state.task_id, sum, now_ms) is .Err(e) { return .Err(e) }
+        if (try ds_stop_active_workers_on_done(db, mut rt, mut state, "swarm_done", now_ms)) is .Err(err) {
+            return .Err(("db_error", err.format()))
+        }
+        let done_res = match ds_complete_task_on_swarm_done(db, state.task_id, sum, now_ms) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let done_evs: Vec<HostWireOutboundEvent> = []
+        ds_apply_task_complete_side_effects(mut rt, state.task_id, done_res, now_ms, mut done_evs)
+        for ev in move done_evs { rt.recovered_events.push(move ev) }
+        return .Ok(SwarmMemberPostResult {
+            seq, sender: sender_name, to: resolved.to, all: resolved.all,
+            coordinator_completed_task: true,
+            wake_result: SwarmWakeDispatchResult {
+                swarm_id: state.id.clone(),
+                woken_members: [],
+                woken_worker_reply_ids: [],
+                woken_coordinator_conv_id: .None,
+                woken_run_refs: [],
+                lost_dir_members: [],
+                suppressed_by_fence: false,
+            },
+        })
     } else if reopened {
         ds_reopen_task_on_swarm_reopened(db, state.task_id, now_ms)
     }
 
     rt.subs.swarms.register(state)
     if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
-    if coord_completed {
-        let _ = domain_swarms_cancel_waiters(mut rt, state.id, .None, seq)
-    } else {
-        let _ = domain_swarms_wake_waiters_for_post(db, mut rt, state.id, appended_post, now_ms)
-    }
+    let _ = domain_swarms_wake_waiters_for_post(db, mut rt, state.id, appended_post, now_ms)
     let wake_res = match try domain_swarms_dispatch_pending_wakes(db, mut rt, state.id, now_ms) {
         .Ok(w) => w,
         .Err(err) => return .Err(("db_error", err.format())),
     }
     .Ok(SwarmMemberPostResult {
         seq, sender: sender_name, to: resolved.to, all: resolved.all,
-        coordinator_completed_task: coord_completed, wake_result: wake_res,
+        coordinator_completed_task: false, wake_result: wake_res,
     })
 }
 
@@ -1905,18 +1991,8 @@ pub fn domain_swarms_mark_done_by_task(
         state.done_at = .Some(now_ms)
         state.done_summary = .Some(eff_sum)
     }
-    let plan = match try swarm_stop_all_tx(db, mut state, now_ms) {
-        .Ok(p) => p,
-        .Err(_) => return .None,
-    }
-    rt.subs.swarms.register(state)
-    let _ = domain_swarms_cancel_waiters(mut rt, state.id, .None, plan.board_tail)
-    for id in plan.cancelled_replies {
-        host_tx_vec_remove(mut rt.pending_replies, id)
-        let _ = rt.cancelled_turns.insert(id.clone())
-    }
-    for wi in 0..plan.active_worker_conv_ids.len() {
-        let _ = host_api_reap_sessions_for_conversation(mut rt, plan.active_worker_conv_ids[wi], "task_done")
+    if (try ds_stop_active_workers_on_done(db, mut rt, mut state, "task_done", now_ms)) is .Err(_) {
+        return .None
     }
     .Some(state)
 }

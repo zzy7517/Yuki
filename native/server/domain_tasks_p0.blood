@@ -43,6 +43,10 @@ priv fn dt_handle_create(
         .Ok(v) => v ?? [],
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
+    let requested_repos = match dt_opt_nonempty_str_array(doc, "repoIds") {
+        .Ok(v) => v ?? [],
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
     let machine_opt = match host_json_opt_str_checked(doc, "machineId") {
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -129,31 +133,87 @@ priv fn dt_handle_create(
         let workspace_mode = "local"
         if resolved_project_id is .Some(pid) {
             let proj_mode = host_sql_query_opt_text_1(db, "SELECT project_mode FROM project WHERE id = ?1 LIMIT 1;", pid)? ?? "local"
+            // For Git-mode projects with no explicit `machineId`, infer target machine from `specs[0].assignee`.
+            if proj_mode == "git" && machine_id.is_none() && !specs.is_empty() {
+                if dt_resolve_agent_id_strict(db, specs[0].assignee)? is .Ok(first_aid) {
+                    machine_id = .Some(dt_agent_machine_id(db, first_aid)? ?? primary_mid.clone())
+                }
+            }
             if dir_ids.is_empty() {
-                let defaults = db.prepare(
-                    "SELECT directory_id FROM task_workspace WHERE task_id = ?1 ORDER BY position;",
-                )?
-                defer defaults.finalize_quiet()
-                defaults.bind_text(1, batch_parent_id ?? "")?
-                while defaults.step()? is .Row { dir_ids.push(defaults.column_text(0)?) }
-                if dir_ids.is_empty() && conv_opt.is_some() {
-                    let source = db.prepare(
-                        "SELECT d.directory_id FROM effective_conversation_directory d
-                         JOIN conversation c ON d.conversation_id = c.id
-                         WHERE c.id = ?1 AND c.project_id = ?2 ORDER BY d.position;",
+                if requested_repos.is_empty() {
+                    let defaults = db.prepare(
+                        "SELECT directory_id FROM task_workspace WHERE task_id = ?1 ORDER BY position;",
                     )?
-                    defer source.finalize_quiet()
-                    source.bind_text(1, conv_opt ?? "")?
-                    source.bind_text(2, pid)?
-                    while source.step()? is .Row { dir_ids.push(source.column_text(0)?) }
+                    defer defaults.finalize_quiet()
+                    defaults.bind_text(1, batch_parent_id ?? "")?
+                    while defaults.step()? is .Row { dir_ids.push(defaults.column_text(0)?) }
+                    if dir_ids.is_empty() && conv_opt.is_some() {
+                        let source = db.prepare(
+                            "SELECT d.directory_id FROM effective_conversation_directory d
+                             JOIN conversation c ON d.conversation_id = c.id
+                             WHERE c.id = ?1 AND c.project_id = ?2 ORDER BY d.position;",
+                        )?
+                        defer source.finalize_quiet()
+                        source.bind_text(1, conv_opt ?? "")?
+                        source.bind_text(2, pid)?
+                        while source.step()? is .Row { dir_ids.push(source.column_text(0)?) }
+                    }
                 }
                 if dir_ids.is_empty() && proj_mode == "git" {
                     let eff_m = machine_id ?? primary_mid.clone()
-                    let co_s = db.prepare("SELECT directory_id FROM project_repo_checkout WHERE project_id = ?1 AND machine_id = ?2 ORDER BY rowid ASC;")?
-                    defer co_s.finalize_quiet()
-                    co_s.bind_text(1, pid)?
-                    co_s.bind_text(2, eff_m)?
-                    while co_s.step()? is .Row { dir_ids.push(co_s.column_text(0)?) }
+                    if !requested_repos.is_empty() {
+                        let seen_repos: Set<str> = Set.new()
+                        for ri in 0..requested_repos.len() {
+                            let repo_id = requested_repos[ri]
+                            if !seen_repos.insert(repo_id.clone()) { continue }
+                            if host_sql_has_table(db, "project_repo") {
+                                let pr_chk = db.prepare("SELECT 1 FROM project_repo WHERE project_id = ?1 AND id = ?2 LIMIT 1;")?
+                                defer pr_chk.finalize_quiet()
+                                pr_chk.bind_text(1, pid)?
+                                pr_chk.bind_text(2, repo_id)?
+                                if pr_chk.step()? is .Done {
+                                    return .Err(("invalid_args", "Repository '$repo_id' does not belong to this project"))
+                                }
+                            }
+                            let co_r = db.prepare(
+                                "SELECT directory_id, machine_id FROM project_repo_checkout
+                                 WHERE project_id = ?1 AND repo_id = ?2 ORDER BY rowid ASC;",
+                            )?
+                            defer co_r.finalize_quiet()
+                            co_r.bind_text(1, pid)?
+                            co_r.bind_text(2, repo_id)?
+                            let matched_dir: Option<str> = .None
+                            while co_r.step()? is .Row {
+                                let cmid = co_r.column_text(1)?
+                                if dt_same_machine(cmid, eff_m, primary_mid) {
+                                    matched_dir = .Some(co_r.column_text(0)?)
+                                    break
+                                }
+                            }
+                            let .Some(md) = matched_dir else {
+                                return .Err(("machine_checkout_missing", "Repository '$repo_id' has no checkout on machine '$eff_m'"))
+                            }
+                            if !host_vec_contains_str(dir_ids, md) {
+                                dir_ids.push(md)
+                            }
+                        }
+                    } else {
+                        let co_s = db.prepare(
+                            "SELECT directory_id, machine_id FROM project_repo_checkout
+                             WHERE project_id = ?1 ORDER BY rowid ASC;",
+                        )?
+                        defer co_s.finalize_quiet()
+                        co_s.bind_text(1, pid)?
+                        while co_s.step()? is .Row {
+                            let cmid = co_s.column_text(1)?
+                            if dt_same_machine(cmid, eff_m, primary_mid) {
+                                let did = co_s.column_text(0)?
+                                if !host_vec_contains_str(dir_ids, did) {
+                                    dir_ids.push(did)
+                                }
+                            }
+                        }
+                    }
                 }
                 if dir_ids.is_empty() {
                     let primary = db.prepare("SELECT directory_id FROM project_directory WHERE project_id = ?1 ORDER BY position LIMIT 1;")?

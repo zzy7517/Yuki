@@ -153,8 +153,8 @@ test "P0 remote chat/task/schedule fail closed on offline & identity-mismatch wi
             _ => assert false,
         }
 
-        // 5. Remote task on offline & unverified machines:
-        //    MUST fail with `machine_offline` (NEVER `task owner unavailable on this host`!).
+        // 5. Remote task on offline & unverified machines (PM 269):
+        //    MUST hold the run queued with `queue_reason = 'machine_offline'` (NEVER fail permanently!).
         db.exec(
             "INSERT INTO task (id, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, execution_mode, created_at, updated_at) VALUES
                ('task-off', 'Off Task', 'run remote', 'todo', 'ag-off', 'proj-off', 'mach-ssh-off', 'local', 'single', 1000, 1000),
@@ -166,22 +166,12 @@ test "P0 remote chat/task/schedule fail closed on offline & identity-mismatch wi
                ('trun-off', 'task-off', 'mach-ssh-off', 'queued', 'executor', 1, 1000),
                ('trun-unv', 'task-unv', 'mach-ssh-unv', 'queued', 'executor', 1, 1000);",
         )?
-        match try api_run_task(db, mut rt, "trun-off", "task-off", now + 40i64) {
-            .Err(err) => {
-                let msg = err.format()
-                assert msg.contains("machine_offline")
-                assert !msg.contains("task owner unavailable on this host")
-            },
-            _ => assert false,
-        }
-        match try api_run_task(db, mut rt, "trun-unv", "task-unv", now + 45i64) {
-            .Err(err) => {
-                let msg = err.format()
-                assert msg.contains("machine_offline")
-                assert !msg.contains("task owner unavailable on this host")
-            },
-            _ => assert false,
-        }
+        assert (try api_run_task(db, mut rt, "trun-off", "task-off", now + 40i64)) is .Ok(.Ok { .. })
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'trun-off';")? == "queued"
+        assert host_sql_query_opt_text_1(db, "SELECT queue_reason FROM task_run WHERE id = ?1;", "trun-off")? == .Some("machine_offline")
+        assert (try api_run_task(db, mut rt, "trun-unv", "task-unv", now + 45i64)) is .Ok(.Ok { .. })
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'trun-unv';")? == "queued"
+        assert host_sql_query_opt_text_1(db, "SELECT queue_reason FROM task_run WHERE id = ?1;", "trun-unv")? == .Some("machine_offline")
 
         // 6. Remote schedule on offline & unverified machines:
         //    MUST fail with `machine_offline` (NEVER `schedule is no longer active on this machine`!).

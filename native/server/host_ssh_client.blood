@@ -444,12 +444,11 @@ priv fn ssh_client_drain_frames(
     }
 }
 
-pub fn SshRemoteClient.rpc_call(
+pub fn SshRemoteClient.rpc_send(
     mut c: SshRemoteClient,
     method: str,
     params_json: str,
-    timeout_ms: u64,
-) -> Result<str, SshRemoteRpcError> needs { std.sys.Clock } {
+) -> Result<i64, SshRemoteRpcError> {
     if c.ended_reason is .Some(why) {
         return .Err(SshRemoteRpcError { code: -1i64, message: "the remote program is not connected: $why", data_json: .None })
     }
@@ -466,21 +465,71 @@ pub fn SshRemoteClient.rpc_call(
     if (try c.send_frame(FRAME_TYPE_REGULAR, payload.view_of())) is .Err(err) {
         return .Err(SshRemoteRpcError { code: -1i64, message: err.format(), data_json: .None })
     }
+    .Ok(req_id)
+}
+
+pub fn SshRemoteClient.rpc_poll(
+    mut c: SshRemoteClient,
+    req_id: i64,
+    deadline_ns: u64,
+    method: str,
+) -> Result<Option<str>, SshRemoteRpcError> needs { std.sys.Clock } {
+    ssh_drain_child_stderr(mut c.child, mut c.stderr_buf)
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    for _ in 0..8 {
+        let got = ssh_read_stdout_slice(mut c.child, mut scratch, 0u64)
+        if got > 0i64 {
+            c.stdout_buf.push_bytes(scratch.view_of())
+            continue
+        }
+        if got == 0i64 {
+            let tail = c.stderr_buf.redacted_text()
+            let detail = if tail.is_empty() { "remote SSH bridge closed while awaiting $method" } else { "remote SSH bridge closed: $tail" }
+            c.ended_reason = .Some(detail.clone())
+            match ssh_client_drain_frames(mut c, .Some(req_id)) {
+                .Ok(.Some(res)) => return .Ok(.Some(res)),
+                .Err(err) => return .Err(err),
+                .Ok(.None) => return .Err(SshRemoteRpcError { code: -1i64, message: detail, data_json: .None }),
+            }
+        }
+        break
+    }
+    match ssh_client_drain_frames(mut c, .Some(req_id)) {
+        .Ok(.Some(res)) => return .Ok(.Some(res)),
+        .Err(err) => return .Err(err),
+        .Ok(.None) => (),
+    }
+    let now_ns = std.sys.Clock.now()
+    if !c.tick_keepalive(now_ns) {
+        let why_msg = match c.ended_reason { .Some(w) => w.clone(), .None => "remote client closed" }
+        return .Err(SshRemoteRpcError { code: -1i64, message: why_msg, data_json: .None })
+    }
+    if now_ns >= deadline_ns {
+        return .Err(SshRemoteRpcError { code: -1i64, message: "$method timed out", data_json: .None })
+    }
+    .Ok(.None)
+}
+
+pub fn SshRemoteClient.rpc_call(
+    mut c: SshRemoteClient,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> Result<str, SshRemoteRpcError> needs { std.sys.Clock } {
+    let req_id = match c.rpc_send(method, params_json) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
     let limit = if timeout_ms > 0u64 { timeout_ms } else { c.request_ms }
     let deadline = std.sys.Clock.now() + limit * 1_000_000u64
     let scratch = std.bytes.Bytes.with_capacity(8192)
     loop {
-        ssh_drain_child_stderr(mut c.child, mut c.stderr_buf)
-        match ssh_client_drain_frames(mut c, .Some(req_id)) {
+        match c.rpc_poll(req_id, deadline, method) {
             .Ok(.Some(res)) => return .Ok(res),
             .Err(err) => return .Err(err),
             .Ok(.None) => (),
         }
         let now_ns = std.sys.Clock.now()
-        if !c.tick_keepalive(now_ns) {
-            let why_msg = match c.ended_reason { .Some(w) => w.clone(), .None => "remote client closed" }
-            return .Err(SshRemoteRpcError { code: -1i64, message: why_msg, data_json: .None })
-        }
         if now_ns >= deadline {
             return .Err(SshRemoteRpcError { code: -1i64, message: "$method was not answered in $limit ms", data_json: .None })
         }
