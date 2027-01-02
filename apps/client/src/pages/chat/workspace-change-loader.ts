@@ -405,6 +405,33 @@ export function watchWorkspaceChanges(
     );
   }
 
+  function markReviewStaleIfChanged(
+    answer: WorkspaceStatusView,
+    next: ChangeList,
+  ): void {
+    const session = review();
+    if (session === undefined) {
+      return;
+    }
+    const state = session();
+    if (state.phase === "pending" && next.items.length === 0) {
+      // Do not carry this command over to a future, unrelated change.
+      session.set({ phase: "stale" });
+    } else if ("source" in state && state.source !== undefined) {
+      const prior = changeList(state.source.status, props.tab);
+      if (
+        state.source.status.path !== answer.path ||
+        prior.snapshot !== next.snapshot ||
+        state.source.status.headSha !== answer.headSha ||
+        state.source.status.branch !== answer.branch ||
+        prior.truncated !== next.truncated ||
+        !sameChangeList(prior.items, next.items)
+      ) {
+        session.set({ phase: "stale" });
+      }
+    }
+  }
+
   async function revalidateStatus(
     gen: number,
     previous: ChangeList,
@@ -423,9 +450,14 @@ export function watchWorkspaceChanges(
         props.controller.rememberRootPath(props.tab.target, fresh.path);
       }
       const next = changeList(fresh, props.tab);
+      markReviewStaleIfChanged(fresh, next);
+      const prevStatus = previous.status;
       const sameContext =
-        fresh.path === previous.status?.path &&
-        next.snapshot === previous.snapshot;
+        prevStatus !== undefined &&
+        fresh.path === prevStatus.path &&
+        next.snapshot === previous.snapshot &&
+        fresh.headSha === prevStatus.headSha &&
+        fresh.branch === prevStatus.branch;
       if (
         sameContext &&
         next.truncated === previous.truncated &&
@@ -494,23 +526,7 @@ export function watchWorkspaceChanges(
       }
       const next = changeList(answer, props.tab);
       const session = review();
-      const state = session?.();
-      if (state?.phase === "pending" && next.items.length === 0) {
-        // Do not carry this command over to a future, unrelated change.
-        session?.set({ phase: "stale" });
-      } else if (state && "source" in state && state.source) {
-        const prior = changeList(state.source.status, props.tab);
-        if (
-          state.source.status.path !== answer.path ||
-          prior.snapshot !== next.snapshot ||
-          state.source.status.headSha !== answer.headSha ||
-          state.source.status.branch !== answer.branch ||
-          prior.truncated !== next.truncated ||
-          !sameChangeList(prior.items, next.items)
-        ) {
-          session?.set({ phase: "stale" });
-        }
-      }
+      markReviewStaleIfChanged(answer, next);
       const seededDiffs = new Map<string, WorkspaceDiffView>();
       if (!forceRefresh) {
         for (const item of next.items) {
