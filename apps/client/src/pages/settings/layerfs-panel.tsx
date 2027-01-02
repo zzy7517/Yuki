@@ -137,6 +137,17 @@ export function LayerPanel(props: {
   // Opening a chat can push a conversation update before the call returns. Only changes
   // to this panel's target or capabilities should invalidate its pending call.
   const shown = computed(() => host.can("layerfs.status"));
+  const hostKey = computed(() => {
+    const address = host.address();
+    if (address === null) {
+      return "";
+    }
+    const relayHostId = address.relay?.relayHostId.trim();
+    if (relayHostId !== undefined && relayHostId !== "") {
+      return `relay:${relayHostId}`;
+    }
+    return address.origin;
+  });
   const target = computed(() => props.machineId);
   const connected = computed(() => props.online);
   const owner = computed(() => props.projectId);
@@ -179,6 +190,8 @@ export function LayerPanel(props: {
     action: LayerAction,
     machineId: string,
   ): Promise<void> {
+    clearTimeout(timer);
+    timer = undefined;
     const current = ++generation;
     busy.set(action);
     try {
@@ -209,14 +222,19 @@ export function LayerPanel(props: {
         return;
       }
       checks.set(response.checks);
-      if (response.checks?.slots) {
+      if (response.checks?.slots !== undefined && !savingLimit()) {
         limitDraft.set(String(response.checks.slots.maxWorkspaces));
         limitValidation.reset();
       }
       const result = response.status;
       status.set(result);
       if (result === "installing") {
-        timer = setTimeout(() => void request("status", machineId), 2000);
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (current === generation) {
+            void request("status", machineId);
+          }
+        }, 2000);
       }
     } catch {
       if (current === generation) {
@@ -232,6 +250,7 @@ export function LayerPanel(props: {
   effect(() => {
     const machineId = target();
     const online = connected();
+    hostKey(); // Switching services must clear and re-probe even when machineId ("local") is unchanged.
     owner(); // A same-machine project switch also retires the pending request.
     checks.set(undefined);
     expanded.set(false);
@@ -252,6 +271,7 @@ export function LayerPanel(props: {
       askSeq++;
       limitSeq++;
       clearTimeout(timer);
+      timer = undefined;
     });
   });
   async function saveLimit(): Promise<void> {
@@ -336,7 +356,12 @@ export function LayerPanel(props: {
     }
   }
   const run = (action: LayerAction): void => {
-    if (!working() && props.online && host.can(`layerfs.${action}`)) {
+    if (
+      !working() &&
+      !savingLimit() &&
+      props.online &&
+      host.can(`layerfs.${action}`)
+    ) {
       resetAsk();
       void request(action, props.machineId);
     }
@@ -347,7 +372,7 @@ export function LayerPanel(props: {
     !!props.onConversation &&
     host.can("layerfs.installChat");
   async function askChat(agentId?: string): Promise<void> {
-    if (asking() || working() || !canAskChat()) {
+    if (asking() || working() || savingLimit() || !canAskChat()) {
       return;
     }
     const seq = ++askSeq;
@@ -652,7 +677,7 @@ export function LayerPanel(props: {
                 label={uiText(actionLabel())}
                 tone="primary"
                 size={control.md}
-                disabled={working()}
+                disabled={working() || savingLimit()}
                 busy={busy() === "install"}
                 onPress={() => {
                   run("install");
@@ -664,7 +689,7 @@ export function LayerPanel(props: {
                 label={uiText("layerAskAgent")}
                 tone="primary"
                 size={control.md}
-                disabled={working() || asking()}
+                disabled={working() || asking() || savingLimit()}
                 busy={asking()}
                 onPress={() => void askChat()}
               />
@@ -674,7 +699,7 @@ export function LayerPanel(props: {
                 label={uiText("layerDisable")}
                 tone="plain"
                 size={control.md}
-                disabled={working()}
+                disabled={working() || savingLimit()}
                 busy={busy() === "disable"}
                 onPress={() => {
                   run("disable");
@@ -685,6 +710,7 @@ export function LayerPanel(props: {
               <Button
                 label={uiText("layerRecheck")}
                 size={control.md}
+                disabled={savingLimit()}
                 onPress={() => {
                   run("status");
                 }}
