@@ -311,7 +311,7 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
         let sample_evs: Vec<DriverEvent> = [
             DriverEvent { session_id: "s1", native_id: "n1", seq: 1u64, received_at_ms: 100u64, payload: .TurnStarted { turn_id: "t1" } },
             DriverEvent { session_id: "s1", native_id: "n1", seq: 2u64, received_at_ms: 101u64, payload: .TextDelta { text: "hello remote" } },
-            DriverEvent { session_id: "s1", native_id: "n1", seq: 3u64, received_at_ms: 102u64, payload: .UsageReported { input: 42i64, output: 17i64, cache_read: .Some(5i64), cache_write: .None } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 3u64, received_at_ms: 102u64, payload: .UsageReported { input: 42i64, output: 17i64, cache_read: .Some(5i64), cache_write: .None, reasoning: .None } },
             DriverEvent { session_id: "s1", native_id: "n1", seq: 4u64, received_at_ms: 103u64, payload: .TurnEnded { turn_id: "t1", status: "completed", error: .None } },
         ]
         for i in 0..sample_evs.len() {
@@ -527,7 +527,7 @@ test "Host usage_delta restores metered model increments over a cached session b
     let raw = r#"{"model":"claude-test","input":2,"output":7,"cacheRead":11,"cacheWrite":5,"reasoning":4,"costUSD":0}"#
     let .Some(.Metered { totals, meter, .. }) = host_metered_delta(raw, .Some(base)) else { assert false; return }
     let step = session_step_usage_counter(.Some(base), totals, false)
-    assert step.usage.input == 2 && step.usage.output == 7 && step.usage.total_tokens == 25
+    assert step.usage.input == 2 && step.usage.output == 11 && step.usage.total_tokens == 29
     assert step.usage.cache_read == 11 && step.usage.cache_write == 5 && step.usage.reasoning == .Some(4)
     assert meter.model == "claude-test" && meter.provider_cost == .Some(0.0)
     assert host_metered_delta(r#"{"model":"bad","input":-1,"output":1,"cacheRead":0}"#, .None).is_none()

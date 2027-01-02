@@ -133,6 +133,8 @@ Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统�
 
 [回放](../../native/server/host_session_stream.blood)按 Broker 记录序号与已提交进度比较。接回原流时沿用游标，启动新流时清空旧流游标。两者都从会话恢复模型用量基线，包含缓存与推理。见[复盘 262](../../postmortem/262-usage-after-reconnect.md)。
 
+[ACP 整轮用量](../../native/server/acp_prompt_usage.blood)从匹配本轮的 `session/prompt` 响应读取。Antigravity、Vibe 和兼容 ACP 需有可核对的总量。Grok 读取 `_meta.usage`，OpenCode 仅采用 2.0.22 起的 2.x 整轮统计。已由逐步事件或 Lody 扩展负责的轮次不叠加响应汇总。分项进入账本时，输入不含缓存，输出包含推理。见[复盘 263](../../postmortem/263-acp-prompt-usage.md)。
+
 [Blood Fold](../../native/server/session_fold.blood) 按分项写入用量账本。无助手文字也只计一次。ACP 计时用单调时钟，Broker 接收事件时写入 Unix 毫秒。分项保留模型和可选报价，明确零价优先于目录价格。见[账本回归](../../apps/host/test/blood-usage-ledger.test.ts)。
 
 ## 全局回复风格

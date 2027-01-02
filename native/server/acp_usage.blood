@@ -73,16 +73,14 @@ pub fn AcpSessionMachine.meter_usage(mut m: AcpSessionMachine, c: std.json.Curso
         if input < 0 || output < 0 || read < 0 || write < 0 || reasoning < 0 || searches < 0 { continue }
         let cost = (row.cost ?? 0.0) - (prev_cost ?? 0.0)
         if row.cost.is_some() && cost < 0.0 { continue }
-        let totals = m.meter_totals
-        if totals.input + input + read + write > 9007199254740991 || totals.output + output > 9007199254740991
-            || (totals.reasoning ?? 0) + reasoning > 9007199254740991 { continue }
+        let totals = session_add_reported_usage(
+            .Some(m.meter_totals), input, output + reasoning, .Some(read),
+            if after.cache_write.is_some() { .Some(write) } else { .None },
+            if after.reasoning.is_some() { .Some(reasoning) } else { .None },
+        )
+        if totals.input > 9007199254740991 || totals.output > 9007199254740991 { continue }
         m.meters.insert(key, row.to_owned())
         if input + output + read + write + reasoning + searches == 0 && cost <= 0.0 { continue }
-        totals.input += input + read + write
-        totals.output += output
-        totals.cache_read = .Some((totals.cache_read ?? 0) + read)
-        if after.cache_write.is_some() { totals.cache_write = .Some((totals.cache_write ?? 0) + write) }
-        if after.reasoning.is_some() { totals.reasoning = .Some((totals.reasoning ?? 0) + reasoning) }
         m.meter_totals = totals
         let w = std.json.Writer.with_capacity(196)
         w.begin_object()

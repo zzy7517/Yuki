@@ -1,0 +1,71 @@
+namespace yuki_server
+
+// Standard ACP context snapshots describe occupancy. Some adapters report
+// actual spend only in the terminal response, with different cache semantics.
+@derive(Copy, Eq)
+pub enum AcpPromptUsage {
+    Standard
+    Grok
+    OpenCode
+    Disabled
+}
+
+priv fn acp_prompt_usage_kind(runtime: str, initialized: std.json.Cursor) -> AcpPromptUsage {
+    if runtime == "grok" { return .Grok }
+    if runtime != "opencode" { return .Standard }
+    // Earlier OpenCode releases describe only the last step of a prompt.
+    let .Some(info) = acp_json_opt_field(initialized, "agentInfo") else { return .Disabled }
+    let version = ext_str(info, "version")
+    let parts = std.text.split(version, ".")
+    if parts.len() != 3 || (parts[0] != "2" && parts[0] != "v2") { return .Disabled }
+    let minor: Option<u64> = try std.num.parse_u64(parts[1])
+    let patch: Option<u64> = try std.num.parse_u64(parts[2])
+    if minor is .Some(m) && patch is .Some(p) && (m > 0 || p >= 22) { return .OpenCode }
+    .Disabled
+}
+
+// Normalize into the host contract: input excludes cache, output includes
+// reasoning. Never infer token counts from used/size or a money estimate.
+priv fn acp_prompt_usage(kind: AcpPromptUsage, result: std.json.Cursor) -> Option<DriverEventPayload> {
+    if kind == .Disabled { return .None }
+    let container = if kind == .Grok {
+        let .Some(meta) = acp_json_opt_field(result, "_meta") else { return .None }
+        meta
+    } else { result }
+    let .Some(u) = acp_json_opt_field(container, "usage") else { return .None }
+    let write_key = if kind == .Grok { "cacheCreationTokens" } else { "cachedWriteTokens" }
+    let thought_key = if kind == .Grok { "reasoningTokens" } else { "thoughtTokens" }
+    let input = acp_json_opt_i64(u, "inputTokens") ?? acp_json_opt_i64(u, "input_tokens") ?? -1i64
+    let output = acp_json_opt_i64(u, "outputTokens") ?? acp_json_opt_i64(u, "output_tokens") ?? -1i64
+    let limit = 9007199254740991i64
+    if input < 0 || output < 0 || input > limit || output > limit { return .None }
+    for key in ["cachedReadTokens", write_key.clone(), thought_key.clone(), "totalTokens"] {
+        if acp_json_opt_field(u, key).is_none() { continue }
+        let n = acp_json_opt_i64(u, key) ?? -1i64
+        if n < 0 || n > limit { return .None }
+    }
+    let read = acp_json_opt_i64(u, "cachedReadTokens")
+    let write = acp_json_opt_i64(u, write_key)
+    let thought = acp_json_opt_i64(u, thought_key)
+    let cache = (read ?? 0) + (write ?? 0)
+    let total = acp_json_opt_i64(u, "totalTokens")
+    let billed_output = if kind == .OpenCode { output + (thought ?? 0) } else { output }
+    if (thought ?? 0) > billed_output { return .None }
+    let fresh = match kind {
+        .Grok => input - cache,
+        .OpenCode => input,
+        .Standard => {
+            // Antigravity reports disjoint input and cached reads. Other
+            // standard replies may count the cache inside input instead.
+            let .Some(sum) = total else { return .None }
+            if sum == input + output { input - cache } else { input }
+        },
+        .Disabled => return .None,
+    }
+    if fresh < 0 || fresh + cache + billed_output > limit { return .None }
+    if total is .Some(sum) && sum != fresh + cache + billed_output { return .None }
+    if kind == .OpenCode && total.is_none() { return .None }
+    .Some(.UsageReported {
+        input: fresh, output: billed_output, cache_read: read, cache_write: write, reasoning: thought,
+    })
+}

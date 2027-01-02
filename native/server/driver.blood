@@ -994,6 +994,7 @@ pub enum DriverEventPayload {
         output: i64
         cache_read: Option<i64>
         cache_write: Option<i64>
+        reasoning: Option<i64>
     }
     ToolCallStarted { call_id: str, name: str, raw_input: str }
     ToolCallInput { call_id: str, delta: str }
@@ -1067,11 +1068,15 @@ pub fn DriverEvent.to_json(ev: DriverEvent) -> str {
             out.push_u64(size)
             out.push_byte('}')
         },
-        .UsageReported { input, output, cache_read, cache_write } => {
+        .UsageReported { input, output, cache_read, cache_write, reasoning } => {
             out.push_str("{\"kind\":\"usage_reported\",\"input\":")
             out.push_i64(input)
             out.push_str(",\"output\":")
             out.push_i64(output)
+            if reasoning is .Some(r) {
+                out.push_str(",\"reasoning\":")
+                out.push_i64(r)
+            }
             out.push_str(",\"cacheRead\":")
             match cache_read {
                 .Some(v) => out.push_i64(v),

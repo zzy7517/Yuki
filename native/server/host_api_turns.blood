@@ -208,15 +208,13 @@ priv fn host_metered_delta(data: str, previous: Option<SessionTokenTotals>) -> O
         if amount < 0.0 || !amount.is_finite() { return .None }
         cost = .Some(amount)
     }
-    let totals = previous ?? SessionTokenTotals.zero()
-    let read = acp_json_opt_i64(doc, "cacheRead") ?? 0i64
-    let write = acp_json_opt_i64(doc, "cacheWrite")
+    // Lody's wire buckets are disjoint. The ledger includes reasoning in output.
     let reasoning = acp_json_opt_i64(doc, "reasoning")
-    totals.input += (acp_json_opt_i64(doc, "input") ?? 0i64) + read + (write ?? 0i64)
-    totals.output += acp_json_opt_i64(doc, "output") ?? 0i64
-    totals.cache_read = .Some((totals.cache_read ?? 0i64) + read)
-    if write is .Some(w) { totals.cache_write = .Some((totals.cache_write ?? 0i64) + w) }
-    if reasoning is .Some(r) { totals.reasoning = .Some((totals.reasoning ?? 0i64) + r) }
+    let totals = session_add_reported_usage(
+        previous, acp_json_opt_i64(doc, "input") ?? 0i64,
+        (acp_json_opt_i64(doc, "output") ?? 0i64) + (reasoning ?? 0i64),
+        acp_json_opt_i64(doc, "cacheRead"), acp_json_opt_i64(doc, "cacheWrite"), reasoning,
+    )
     if totals.input > limit || totals.output > limit || (totals.reasoning ?? 0i64) > limit { return .None }
     .Some(.Metered { totals, meter: SessionMeter { model, provider_cost: cost }, delta: data.clone() })
 }

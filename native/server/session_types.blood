@@ -110,6 +110,21 @@ pub fn SessionTokenTotals.zero() -> SessionTokenTotals {
     SessionTokenTotals { input: 0, output: 0, cache_read: .None, cache_write: .None, reasoning: .None }
 }
 
+// Driver usage is a per-request increment. The fold consumes cumulative
+// counts including cached input, with reasoning already included in output.
+pub fn session_add_reported_usage(
+    previous: Option<SessionTokenTotals>, input: i64, output: i64,
+    read: Option<i64>, write: Option<i64>, reasoning: Option<i64>,
+) -> SessionTokenTotals {
+    let totals = previous ?? SessionTokenTotals.zero()
+    totals.input += input + (read ?? 0) + (write ?? 0)
+    totals.output += output
+    if read is .Some(n) { totals.cache_read = .Some((totals.cache_read ?? 0) + n) }
+    if write is .Some(n) { totals.cache_write = .Some((totals.cache_write ?? 0) + n) }
+    if reasoning is .Some(n) { totals.reasoning = .Some((totals.reasoning ?? 0) + n) }
+    totals
+}
+
 /// Per-step billed token delta (`Usage`).
 @derive(Copy, Eq)
 pub struct SessionUsageCounts {

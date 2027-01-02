@@ -210,7 +210,7 @@ test "W3B-4 M-011 live sessions.<id> (streaming/rate/tasks/ledger/liveFacts) & l
         }, 1050i64)
         let _ = rt.sessions[idx].engine.on_driver_event(DriverEvent {
             session_id: "sess-live-1", native_id: "nat-mock-1", seq: 3u64, received_at_ms: 1060u64,
-            payload: .UsageReported { input: 500i64, output: 120i64, cache_read: .Some(50i64), cache_write: .None },
+            payload: .UsageReported { input: 500i64, output: 120i64, cache_read: .Some(50i64), cache_write: .None, reasoning: .None },
         }, 1060i64)
         rt.sessions[idx].engine.goal = .Some("Ship M-011")
         rt.sessions[idx].engine.goal_status = .Some("active")

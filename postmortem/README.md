@@ -310,3 +310,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 260  | 2027-01-02 | [运行时未确认的插话要等到主机重启才显示送达未知](260-missing-steer-receipts.md)                                                        | 复盘 258 后续     |
 | 261  | 2027-01-02 | [Claude Code 完成回复后用量仍是零](261-claude-usage-delta.md)                                                                          | 用户反馈          |
 | 262  | 2027-01-02 | [主机重启或适配器重开后，回复正常但用量归零](262-usage-after-reconnect.md)                                                             | 复盘 261 后续     |
+| 263  | 2027-01-02 | [Antigravity 的整轮用量漏记，分项上报少算推理](263-acp-prompt-usage.md)                                                                | 用户反馈          |

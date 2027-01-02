@@ -369,6 +369,7 @@ pub fn AcpOpening.poll(
                                     )?
                                     let parsed_cmds = acp_parse_available_commands_json(raw)
                                     let machine = AcpSessionMachine.new(opening.req.host_id.clone(), move parsed_caps)
+                                    machine.prompt_usage = acp_prompt_usage_kind(opening.req.runtime_id, std.json.Cursor.new(raw))
                                     machine.early_notifications = std.mem.take(mut opening.early_raw)
                                     opening.init_commands = move parsed_cmds
                                     opening.attempts = 1
@@ -958,6 +959,11 @@ pub fn AcpClient.poll_events(
                         let raw = match result_raw {
                             .Some(r) => r,
                             .None => "{}",
+                        }
+                        // Only the matching active prompt can close the accounting window.
+                        if !client.machine.turn_usage_reported && !client.machine.capabilities.features.contains("usage")
+                            && acp_prompt_usage(client.machine.prompt_usage, std.json.Cursor.new(raw)) is .Some(usage) {
+                            events.push(client.machine.emit(move usage, now))
                         }
                         let (status, err_opt) = acp_parse_prompt_stop_reason(raw)
                         let end_evs = client.machine.finish_turn(tid, status, err_opt, now)

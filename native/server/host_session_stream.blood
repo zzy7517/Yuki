@@ -53,6 +53,7 @@ priv fn host_parse_driver_event(
             output: acp_json_opt_i64(pcur, "output") ?? 0i64,
             cache_read: acp_json_opt_i64(pcur, "cacheRead"),
             cache_write: acp_json_opt_i64(pcur, "cacheWrite"),
+            reasoning: acp_json_opt_i64(pcur, "reasoning"),
         }
     } else if kind == "tool_call_started" {
         .ToolCallStarted {
