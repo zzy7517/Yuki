@@ -164,8 +164,10 @@ export function createMcpAria({
       return 0;
     }
 
-    const dpWords = m * n <= cellLimit ? (m + 1) * (n + 1) : 0;
-    const totalWords = m + n + maxOps + dpWords;
+    const dpElements =
+      m > 0 && n > 0 && m * n <= cellLimit ? (m + 1) * (n + 1) : 0;
+    const headerWords = m + n + maxOps;
+    const totalWords = headerWords + Math.ceil(dpElements / 2);
 
     const runIn = (api, baseView, basePtr) => {
       const prevPtr = basePtr;
@@ -173,8 +175,7 @@ export function createMcpAria({
       const currPtr = basePtr + currOffset * 4;
       const outOffset = currOffset + n;
       const outPtr = basePtr + outOffset * 4;
-      const dpOffset = outOffset + maxOps;
-      const dpPtr = basePtr + dpOffset * 4;
+      const dpPtr = basePtr + headerWords * 4;
 
       baseView.set(prevIds, 0);
       baseView.set(currIds, currOffset);
@@ -188,7 +189,7 @@ export function createMcpAria({
           outPtr,
           maxOps,
           dpPtr,
-          dpWords,
+          dpElements,
           cellLimit,
         ) >>> 0;
       if (count === U32_SENTINEL || count > maxOps) {

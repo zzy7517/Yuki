@@ -5,8 +5,8 @@ priv fn run_line_diff(prev: [u32], curr: [u32], limit: u32) -> Vec<u32> {
     let n = curr.len()
     let out: Vec<u32> = []
     for _ in 0..(m + n) { out.push(0) }
-    let dp: Vec<u32> = []
-    let dp_len = if m * n <= limit.to_u64() { (m + 1) * (n + 1) } else { 0 }
+    let dp: Vec<u16> = []
+    let dp_len = if m > 0 && n > 0 && m * n <= limit.to_u64() { (m + 1) * (n + 1) } else { 0 }
     for _ in 0..dp_len { dp.push(0) }
     let count = line_diff_core(prev, curr, mut out.slice_mut(0, m + n), mut dp.slice_mut(0, dp_len), limit)
     let res: Vec<u32> = []
@@ -57,7 +57,7 @@ test "line_diff runs LCS at exact cell_limit and falls back strictly above" {
 
     // Undersized out_ops returns sentinel 4294967295
     let tiny: Vec<u32> = [0]
-    let dp: Vec<u32> = []
+    let dp: Vec<u16> = []
     assert line_diff(p.slice(0, 4), c.slice(0, 4), mut tiny.slice_mut(0, 1), mut dp.slice_mut(0, 0), 15) == 4294967295
 }
 
@@ -86,4 +86,29 @@ test "line_diff enforces exact 250000 boundary on 500x500 vs 501x500" {
     let over = run_line_diff(p501.slice(0, 501), c500.slice(0, 500), 250000)
     assert over.len() == 1001
     assert over[0] == 0 && over[500] == 1000 && over[501] == 1 && over[1000] == 999
+}
+
+test "line_diff preserves exact delete-before-insert tie-breaking on duplicate suffixes and common prefixes" {
+    // Counterexample proving suffix trimming would break ties: [3, 1] -> [1, 1]
+    // Full DP emits delete 0 (0), insert 1 (3).
+    let p_dup: Vec<u32> = [3, 1]
+    let c_dup: Vec<u32> = [1, 1]
+    let r_dup = run_line_diff(p_dup.slice(0, 2), c_dup.slice(0, 2), 250000)
+    assert r_dup.len() == 2 && r_dup[0] == 0 && r_dup[1] == 3
+
+    // Identical slices and pure prefix/suffix extensions emit exact ops with zero DP.
+    let p_same: Vec<u32> = [1, 2, 3, 4]
+    let c_same: Vec<u32> = [1, 2, 3, 4]
+    let empty_dp: Vec<u16> = []
+    let out: Vec<u32> = Vec.filled(8, 0)
+    assert line_diff(p_same.slice(0, 4), c_same.slice(0, 4), mut out.slice_mut(0, 8), mut empty_dp.slice_mut(0, 0), 250000) == 0
+
+    let c_ext: Vec<u32> = [1, 2, 3, 4, 5, 6]
+    let r_ext = run_line_diff(p_same.slice(0, 4), c_ext.slice(0, 6), 250000)
+    assert r_ext.len() == 2 && r_ext[0] == 9 && r_ext[1] == 11
+
+    let p_empty: Vec<u32> = []
+    let out_e: Vec<u32> = Vec.filled(4, 0)
+    assert line_diff(p_empty.slice(0, 0), c_same.slice(0, 4), mut out_e.slice_mut(0, 4), mut empty_dp.slice_mut(0, 0), 250000) == 4
+    assert out_e[0] == 1 && out_e[1] == 3 && out_e[2] == 5 && out_e[3] == 7
 }

@@ -9,19 +9,33 @@ namespace yuki
 //
 // When m * n > cell_limit, emits all deletes followed by all inserts.
 // Tie-breaking: down >= right prefers delete before insert.
-// Caller supplies `dp` scratch slice with length >= (m + 1) * (n + 1) when
-// m * n <= cell_limit (length 0 is valid when falling back).
+// For any m > 0, n > 0 with m * n <= cell_limit (u32::MAX),
+// min(m, n) <= floor(sqrt(2^32 - 1)) = 65535 = u16::MAX, so every DP entry
+// fits in u16 without overflow (halving memory bandwidth and keeping 500x500
+// inside a 512 KiB L2 cache).
+// Caller supplies `dp` u16 scratch slice with length >= (rem_m + 1) * (rem_n + 1)
+// when m > 0, n > 0, and m * n <= cell_limit (length 0 is valid when falling back
+// or when either side is empty).
 // Returns count of ops written, or 4294967295 (u32::MAX) if out_ops or dp is undersized.
 priv fn line_diff_core(
     prev: [u32],
     curr: [u32],
     mut out_ops: [u32],
-    mut dp: [u32],
+    mut dp: [u16],
     cell_limit: u32,
 ) -> u32 {
     let m = prev.len()
     let n = curr.len()
     if out_ops.len() < m + n { return 4294967295 }
+
+    if m == 0 {
+        for j in 0..n { out_ops[j] = (j * 2 + 1).to_u32() }
+        return n.to_u32()
+    }
+    if n == 0 {
+        for i in 0..m { out_ops[i] = (i * 2).to_u32() }
+        return m.to_u32()
+    }
 
     let cells = m * n
     if cells > cell_limit.to_u64() {
@@ -37,58 +51,84 @@ priv fn line_diff_core(
         return count.to_u32()
     }
 
-    let stride = n + 1
-    let needed = (m + 1) * stride
+    // Exact tie-preserving common prefix strip: traceback always consumes
+    // prev[k] == curr[k] before consulting dp, so trimming the common prefix
+    // preserves bit-exact tie-breaking (unlike suffix trimming on duplicates).
+    let prefix: u64 = 0
+    let min_len = if m < n { m } else { n }
+    while prefix < min_len && prev[prefix] == curr[prefix] {
+        prefix += 1
+    }
+    let rem_m = m - prefix
+    let rem_n = n - prefix
+    if rem_m == 0 && rem_n == 0 { return 0 }
+    if rem_m == 0 {
+        for j in 0..rem_n { out_ops[j] = ((prefix + j) * 2 + 1).to_u32() }
+        return rem_n.to_u32()
+    }
+    if rem_n == 0 {
+        for i in 0..rem_m { out_ops[i] = ((prefix + i) * 2).to_u32() }
+        return rem_m.to_u32()
+    }
+
+    let stride = rem_n + 1
+    let needed = (rem_m + 1) * stride
     if dp.len() < needed { return 4294967295 }
 
     // Only zero the bottom row and rightmost column; interior cells are written unconditionally.
-    let last_row = m * stride
+    let last_row = rem_m * stride
     for j in 0..stride { dp[last_row + j] = 0 }
-    for i in 0..m { dp[i * stride + n] = 0 }
+    for i in 0..rem_m { dp[i * stride + rem_n] = 0 }
 
-    let i = m
+    let i = rem_m
     while i > 0 {
         i -= 1
-        let prev_id = prev[i]
+        let prev_id = prev[prefix + i]
         let row = i * stride
         let next_row = row + stride
-        let j = n
+        let right: u16 = 0
+        let diag: u16 = 0
+        let j = rem_n
         while j > 0 {
             j -= 1
-            if prev_id == curr[j] {
-                dp[row + j] = dp[next_row + j + 1] + 1
+            let down = dp[next_row + j]
+            let best: u16 = if prev_id == curr[prefix + j] {
+                diag + 1
+            } else if down >= right {
+                down
             } else {
-                let down = dp[next_row + j]
-                let right = dp[row + j + 1]
-                dp[row + j] = if down >= right { down } else { right }
+                right
             }
+            dp[row + j] = best
+            right = best
+            diag = down
         }
     }
 
     let count: u64 = 0
     let pi: u64 = 0
     let pj: u64 = 0
-    while pi < m && pj < n {
-        if prev[pi] == curr[pj] {
+    while pi < rem_m && pj < rem_n {
+        if prev[prefix + pi] == curr[prefix + pj] {
             pi += 1
             pj += 1
         } else if dp[(pi + 1) * stride + pj] >= dp[pi * stride + pj + 1] {
-            out_ops[count] = (pi * 2).to_u32()
+            out_ops[count] = ((prefix + pi) * 2).to_u32()
             count += 1
             pi += 1
         } else {
-            out_ops[count] = (pj * 2 + 1).to_u32()
+            out_ops[count] = ((prefix + pj) * 2 + 1).to_u32()
             count += 1
             pj += 1
         }
     }
-    while pi < m {
-        out_ops[count] = (pi * 2).to_u32()
+    while pi < rem_m {
+        out_ops[count] = ((prefix + pi) * 2).to_u32()
         count += 1
         pi += 1
     }
-    while pj < n {
-        out_ops[count] = (pj * 2 + 1).to_u32()
+    while pj < rem_n {
+        out_ops[count] = ((prefix + pj) * 2 + 1).to_u32()
         count += 1
         pj += 1
     }
@@ -101,7 +141,7 @@ pub fn line_diff(
     prev: [u32],
     curr: [u32],
     mut out_ops: [u32],
-    mut dp: [u32],
+    mut dp: [u16],
     cell_limit: u32,
 ) -> u32 {
     line_diff_core(prev, curr, mut out_ops, mut dp, cell_limit)

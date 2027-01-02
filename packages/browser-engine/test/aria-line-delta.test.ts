@@ -105,6 +105,64 @@ function buildBoundedLine(
   return `${prefixText}-${String(idx)}`;
 }
 
+function naiveDiffIds(
+  prev: Uint32Array,
+  curr: Uint32Array,
+  limit: number,
+): number[] {
+  const m = prev.length;
+  const n = curr.length;
+  if (m * n > limit) {
+    const fallback: number[] = [];
+    for (let i = 0; i < m; i += 1) {
+      fallback.push(i * 2);
+    }
+    for (let j = 0; j < n; j += 1) {
+      fallback.push(j * 2 + 1);
+    }
+    return fallback;
+  }
+  const stride = n + 1;
+  const dp = new Uint32Array((m + 1) * stride);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (prev[i] === curr[j]) {
+        dp[i * stride + j] = (dp[(i + 1) * stride + j + 1] ?? 0) + 1;
+      } else {
+        const down = dp[(i + 1) * stride + j] ?? 0;
+        const right = dp[i * stride + j + 1] ?? 0;
+        dp[i * stride + j] = down >= right ? down : right;
+      }
+    }
+  }
+  const ops: number[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (prev[i] === curr[j]) {
+      i += 1;
+      j += 1;
+    } else if (
+      (dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + j + 1] ?? 0)
+    ) {
+      ops.push(i * 2);
+      i += 1;
+    } else {
+      ops.push(j * 2 + 1);
+      j += 1;
+    }
+  }
+  while (i < m) {
+    ops.push(i * 2);
+    i += 1;
+  }
+  while (j < n) {
+    ops.push(j * 2 + 1);
+    j += 1;
+  }
+  return ops;
+}
+
 describe("computeLineDelta golden replay, tie-breaking, and 250,000 threshold", () => {
   it("handles no-op inputs including empty arrays and identical duplicate sequences", () => {
     expect(computeLineDelta([], [])).toEqual({
@@ -311,6 +369,39 @@ describe("computeLineDelta golden replay, tie-breaking, and 250,000 threshold", 
     expect(() => diffLineIds(prevIds, currIds, outOps, 2 ** 32)).toThrow(
       RangeError,
     );
+  });
+
+  it("matches naive O(m*n) u32 DP bit-for-bit across 200 seeded random ID sequences with duplicates and prefixes", () => {
+    let seed = 1_369_938_711;
+    const next = (bound: number): number => {
+      seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+      return seed % bound;
+    };
+
+    for (let trial = 0; trial < 200; trial += 1) {
+      const prefixLen = next(6);
+      const mTail = next(16);
+      const nTail = next(16);
+      const prev = new Uint32Array(prefixLen + mTail);
+      const curr = new Uint32Array(prefixLen + nTail);
+      for (let k = 0; k < prefixLen; k += 1) {
+        const id = next(4) + 1;
+        prev[k] = id;
+        curr[k] = id;
+      }
+      for (let k = 0; k < mTail; k += 1) {
+        prev[prefixLen + k] = next(5) + 1;
+      }
+      for (let k = 0; k < nTail; k += 1) {
+        // Include unmatched 0 IDs as well as shared IDs 1..5
+        curr[prefixLen + k] = next(6);
+      }
+      const out = new Uint32Array(prev.length + curr.length);
+      const count = diffLineIds(prev, curr, out, LINE_DELTA_LCS_CELL_LIMIT);
+      expect([...out.subarray(0, count)]).toEqual(
+        naiveDiffIds(prev, curr, LINE_DELTA_LCS_CELL_LIMIT),
+      );
+    }
   });
 
   it("establishes a headless timing and Wasm-ABI byte-size baseline for 500x500 LCS", () => {
