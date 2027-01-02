@@ -121,6 +121,16 @@ priv fn numstat(s: [u16], mut r: [u32], mut counts: [f64], at: u64) -> u32 {
         r[0] = (end+1).to_u32()
         let path = stat_fields(s,i,end,mut counts,at)
         if path > end { continue }
+        if r[9] == 0 && path == end {
+            let src_end = until_unit(s, end + 1, 0)
+            let dst = src_end + 1
+            let dst_end = until_unit(s, dst, 0)
+            r[0] = (dst_end + 1).to_u32()
+            if dst >= s.len() { continue }
+            r[2] = dst.to_u32()
+            r[3] = dst_end.to_u32()
+            return 1
+        }
         r[2] = path.to_u32()
         r[3] = end.to_u32()
         return 1
@@ -129,7 +139,7 @@ priv fn numstat(s: [u16], mut r: [u32], mut counts: [f64], at: u64) -> u32 {
 }
 
 // The raw records precede all counts. Advance the two cursors in lockstep;
-// renamed paths cost two extra NUL fields in the numstat stream.
+// renamed and copied paths cost two extra NUL fields in the numstat stream.
 priv fn raw(s: [u16], mut r: [u32], mut counts: [f64], at: u64, stats: u32) -> u32 {
     let i = r[0].to_u64()
     if i >= s.len() || s[i] != 58 { return 0 }
@@ -140,7 +150,7 @@ priv fn raw(s: [u16], mut r: [u32], mut counts: [f64], at: u64, stats: u32) -> u
             let code = end
             while code > j && s[code-1] != 32 { code -= 1 }
             j = end+1
-            if code < end && s[code] == 82 { j = until_unit(s,j,0)+1 }
+            if code < end && (s[code] == 82 || s[code] == 67) { j = until_unit(s,j,0)+1 }
             j = until_unit(s,j,0)+1
         }
         r[1] = j.to_u32()
@@ -151,7 +161,7 @@ priv fn raw(s: [u16], mut r: [u32], mut counts: [f64], at: u64, stats: u32) -> u
     let c = if code < end { s[code] } else { 0 }
     let path = end+1
     r[4] = 0
-    if c == 82 {
+    if c == 82 || c == 67 {
         if path <= s.len() { r[4] = path.to_u32() }
         r[5] = until_unit(s,path,0).to_u32()
         path = r[5].to_u64()+1
@@ -160,7 +170,7 @@ priv fn raw(s: [u16], mut r: [u32], mut counts: [f64], at: u64, stats: u32) -> u
     r[3] = until_unit(s,path,0).to_u32()
     r[0] = r[3]+1
     r[7] = 0
-    r[6] = if c == 65 || c == 68 || c == 82 { kind(c,32) } else { 0 }
+    r[6] = if c == 65 || c == 67 || c == 68 || c == 82 { kind(c,32) } else { 0 }
     if stats != 0 {
         let j = r[1].to_u64()
         let last = until_unit(s,j,0)
@@ -348,4 +358,19 @@ test "cleanup_counts tallies staged, unstaged, untracked, ignores ! lines, and f
     assert out[0] == 5 && out[1] == 4 && out[2] == 1
     let short: Vec<u32> = [0, 0]
     assert cleanup_counts(text.slice(0, text.len()), mut short.slice_mut(0, 2)) == -1
+}
+
+test "raw handles copy two-path records in lockstep with numstat" {
+    let raw_in: Vec<u16> = []
+    for b in b":100644 100644 1 2 C095\x00orig\x00copy\x00:100644 100644 1 3 M\x00next\x005\t2\t\x00orig\x00copy\x003\t1\tnext\x00" {
+        raw_in.push(b.to_u16())
+    }
+    let state: Vec<u32> = Vec.filled(16, 0)
+    let rows: Vec<f64> = Vec.filled(18, 0.0)
+    let n = git(raw_in.slice(0, raw_in.len()), mut state.slice_mut(0, 16), mut rows.slice_mut(0, 18), 3)
+    assert n == 18
+    // First row: copy -> added (1), from = orig, plus = 5, minus = 2
+    assert rows[0] == 5.0 && rows[1] == 2.0 && rows[6] == 1.0 && rows[4] > 0.0
+    // Second row: next -> modified (0), from = none (0), plus = 3, minus = 1
+    assert rows[9] == 3.0 && rows[10] == 1.0 && rows[15] == 0.0 && rows[13] == 0.0
 }

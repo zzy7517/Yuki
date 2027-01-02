@@ -73,6 +73,42 @@ it("pairs raw rename path fields with numstat before the next binary change", ()
   ]);
 });
 
+it("pairs raw copy (C) two-path records with numstat and keeps subsequent entries aligned", () => {
+  const raw =
+    ":100644 100644 1000000 2000000 C095\0orig.ts\0copy.ts\0:100644 100644 1000000 3000000 M\0after.ts\0";
+  expect([...parseRawEntries(raw)]).toEqual([
+    ["copy.ts", { from: "orig.ts", change: "added" }],
+    ["after.ts", { from: null, change: "modified" }],
+  ]);
+  expect(
+    parseRawAndNumstat(`${raw}5\t2\t\0orig.ts\0copy.ts\u00003\t1\tafter.ts\0`),
+  ).toEqual([
+    {
+      path: "copy.ts",
+      from: "orig.ts",
+      change: "added",
+      staged: false,
+      plus: 5,
+      minus: 2,
+    },
+    {
+      path: "after.ts",
+      from: null,
+      change: "modified",
+      staged: false,
+      plus: 3,
+      minus: 1,
+    },
+  ]);
+  // NUL-delimited standalone numstat with rename/copy two-path record
+  expect(parseNumstat("7\t4\t\0old.ts\0moved.ts\u00002\t0\tnext.ts\0")).toEqual(
+    new Map([
+      ["moved.ts", { plus: 7, minus: 4 }],
+      ["next.ts", { plus: 2, minus: 0 }],
+    ]),
+  );
+});
+
 const count = (
   first: string,
   last: string,
