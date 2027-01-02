@@ -455,7 +455,7 @@ pub fn dsched_remote_guard_open(
             problem_code: .Some("bad_state"),
         }),
     }
-    let opened = match ssh_remote_open_for_machine(db, rt, resolved_mid, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, resolved_mid, false, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -1350,7 +1350,7 @@ pub fn dsched_remote_guard_live(
             problem_code: .Some("machine_offline"),
         }),
         .RemoteSsh { machine_id, .. } => {
-            let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+            let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false, .Probe) {
                 .Ok(pair) => move pair,
                 .Err((code, msg)) => return .Some(.Err { message: msg, problem_code: .Some(code) }),
             }
@@ -1442,7 +1442,7 @@ pub fn dsched_remote_sync_machine(
     machine_id: str,
     now_ms: i64,
 ) -> Result<(u64, u64), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -1478,7 +1478,7 @@ pub fn domain_schedules_sync_ssh_machine(
     if !(exec_target is .RemoteSsh { .. }) {
         return []
     }
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false, .Probe) {
         .Ok(pair) => move pair,
         .Err(_) => return [],
     }
@@ -1652,7 +1652,7 @@ pub fn dsched_remote_upsert(
     rec: DschedRecord,
     now_ms: i64,
 ) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -1669,7 +1669,7 @@ pub fn dsched_remote_delete_plan(
     machine_id: str,
     schedule_id: str,
 ) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -1824,7 +1824,7 @@ pub fn dsched_remote_run_now_start(
             })
         }
     }
-    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }

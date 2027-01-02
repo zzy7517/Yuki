@@ -151,59 +151,19 @@ pub fn remote_ws_serve_workspace_op(
         {
             return "{\"error\":\"bad_path\"}"
         }
-        let query = (acp_json_opt_str(sc, "query") ?? "").trim()
+        let query = acp_json_opt_str(sc, "query") ?? ""
         let mode = acp_json_opt_str(sc, "mode") ?? "text"
-        if query.is_empty() || query.len() > 200 || (mode != "text" && mode != "definition" && mode != "reference" && mode != "references") {
+        if query.trim().is_empty() || query.len() > 256 || (mode != "text" && mode != "definition" && mode != "reference" && mode != "references") {
             return "{\"error\":\"bad_path\"}"
         }
-        let (files, tree_trunc) = dws_walk_tree(root, DWS_TREE_FILES_MAX)
-        let truncated = tree_trunc
-        let w = std.json.Writer.with_capacity(512)
-        w.begin_object()
-        w.key("search")
-        w.begin_object()
-        w.key("matches")
-        w.begin_array()
-        let match_count: u64 = 0
-        for fi in 0..files.len() {
-            if match_count >= DWS_SEARCH_MATCH_LIMIT {
-                truncated = true
-                break
-            }
-            let rel = files[fi]
-            if !rws_valid_workspace_path(rel) { continue }
-            match dws_snapshot_file(where, rel, false, false) {
-                .Ok(snap) => {
-                    if snap.kind == "text" && snap.truncated { truncated = true }
-                    if snap.kind != "text" { continue }
-                    for li in 0..snap.lines.len() {
-                        if match_count >= DWS_SEARCH_MATCH_LIMIT {
-                            truncated = true
-                            break
-                        }
-                        let line = snap.lines[li]
-                        if dws_match_line(line, query, mode) is .Some(col_b) {
-                            let col = host_utf16_len(host_str_slice(line, 0u64, col_b))
-                            let end_col = col + host_utf16_len(query)
-                            w.begin_object()
-                            w.field_str("path", rel)
-                            w.field_u64("line", li + 1)
-                            w.field_u64("column", col + 1)
-                            w.field_u64("endColumn", end_col + 1)
-                            w.field_str("text", line)
-                            w.end_object()
-                            match_count += 1
-                        }
-                    }
-                },
-                .Err(_) => truncated = true,
+        for qi in 0..query.len() {
+            let qb = query.byte(qi)
+            if qb == 0u8 || qb == '\r' || qb == '\n' {
+                return "{\"error\":\"bad_path\"}"
             }
         }
-        w.end_array()
-        w.field_bool("truncated", truncated)
-        w.end_object()
-        w.end_object()
-        return w.finish()
+        let search_json = dws_search_workspace_json(where, query, mode)
+        return "{\"search\":$search_json}"
     }
 
     // 2. Root check mode

@@ -1640,7 +1640,7 @@ priv fn dbrow_take_or_open_ssh_client(
         }
         existing.close()
     }
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => {
             let eff_code = if code == "machine_offline" { "browser_unavailable" } else { code }

@@ -37,35 +37,18 @@ priv fn ssh_route_dirs(rt: HostRuntimeState) -> SshRouteDirs needs { std.sys.Env
     SshRouteDirs { data_dir: rt.subs.data_dir.clone(), config_dir: dssh_config_dir(rt) }
 }
 
-priv fn ssh_resolve_connected_spec(
+priv fn ssh_resolve_spec_for_host(
     db: SqliteDb,
     dirs: SshRouteDirs,
-    machine_id: str,
+    rec: DsshHostRow,
     owner_host_id: str,
-    ssh_conn_gen: u64,
+    cur_gen: u64,
+    ssh_bin_override: Option<str>,
+    force_strict: bool,
+    allow_control_master: bool,
 ) -> Result<(HostRemoteSshSpec, Option<str>, Vec<str>), (str, str)>
     needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
-    let rec = match try dssh_find_host_by_machine(db, machine_id) {
-        .Ok(.Some(h)) => h,
-        .Ok(.None) => return .Err(("machine_offline", "remote machine '$machine_id' has no registered SSH host")),
-        .Err(err) => return .Err(("db_error", err.format())),
-    }
-    let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
-        .Ok(c) => c,
-        .Err(err) => return .Err(("db_error", err.format())),
-    }
-    if conn.status != "connected" {
-        return .Err(("machine_offline", "SSH host '${rec.host}' is not connected (status: ${conn.status})"))
-    }
-    let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) {
-        .Ok(g) => g,
-        .Err(err) => return .Err(("db_error", err.format())),
-    }
-    if cur_gen == 0u64 || (ssh_conn_gen > 0u64 && cur_gen != ssh_conn_gen) {
-        return .Err(("machine_offline", "SSH connection generation changed for '${rec.host}'"))
-    }
-
     let default_root = match std.sys.Env.var("YUKI_SSH_REMOTE_ROOT") {
         .Some(v) if !v.trim().is_empty() => v.trim(),
         _ => "${rec.machine_home ?? "."}/.yuki-remote",
@@ -94,17 +77,20 @@ priv fn ssh_resolve_connected_spec(
         }
     }
 
-    let ssh_bin = match places_find_in_path("ssh") {
-        .Some(b) => b,
-        .None => match meta_ssh_bin {
-            .Some(b) => {
-                if places_is_exec_file(b) {
-                    b
-                } else {
-                    return .Err(("machine_offline", "The ssh binary is not available on this host"))
-                }
+    let ssh_bin = match ssh_bin_override {
+        .Some(b) if !b.trim().is_empty() => b.trim(),
+        _ => match places_find_in_path("ssh") {
+            .Some(b) => b,
+            .None => match meta_ssh_bin {
+                .Some(b) => {
+                    if places_is_exec_file(b) {
+                        b
+                    } else {
+                        return .Err(("machine_offline", "The ssh binary is not available on this host"))
+                    }
+                },
+                .None => return .Err(("machine_offline", "The ssh binary is not available on this host")),
             },
-            .None => return .Err(("machine_offline", "The ssh binary is not available on this host")),
         },
     }
 
@@ -140,13 +126,20 @@ priv fn ssh_resolve_connected_spec(
         pinned_fp,
         host_now_ms(),
     )
-    let base_args = match dssh_read_active_master_socket(db, rec.id) {
-        .Some(sock) => dssh_slave_base_args(rec, cfg_opt, keys, sock, isolated),
-        .None => dssh_direct_base_args(rec, cfg_opt, keys, isolated),
+    if force_strict {
+        keys.strict = "yes"
+    }
+    let base_args = if allow_control_master {
+        match dssh_read_active_master_socket(db, rec.id) {
+            .Some(sock) => dssh_slave_base_args(rec, cfg_opt, keys, sock, isolated),
+            .None => dssh_direct_base_args(rec, cfg_opt, keys, isolated),
+        }
+    } else {
+        dssh_direct_base_args(rec, cfg_opt, keys, isolated)
     }
     let ssh_env = ssh_connected_env(meta_auth_sock)
     let spec = HostRemoteSshSpec {
-        machine_id: machine_id.clone(),
+        machine_id: rec.machine_id.clone(),
         ssh_host_id: rec.id.clone(),
         owner_host_id: owner_host_id.clone(),
         ssh_conn_gen: cur_gen,
@@ -158,6 +151,37 @@ priv fn ssh_resolve_connected_spec(
         remote_home: rec.machine_home.clone(),
     }
     .Ok((spec, expected_sha, ssh_env))
+}
+
+priv fn ssh_resolve_connected_spec(
+    db: SqliteDb,
+    dirs: SshRouteDirs,
+    machine_id: str,
+    owner_host_id: str,
+    ssh_conn_gen: u64,
+) -> Result<(HostRemoteSshSpec, Option<str>, Vec<str>), (str, str)>
+    needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let rec = match try dssh_find_host_by_machine(db, machine_id) {
+        .Ok(.Some(h)) => h,
+        .Ok(.None) => return .Err(("machine_offline", "remote machine '$machine_id' has no registered SSH host")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let conn = match try dssh_get_connection(db, rec.id, rec.created_at) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if conn.status != "connected" {
+        return .Err(("machine_offline", "SSH host '${rec.host}' is not connected (status: ${conn.status})"))
+    }
+    let cur_gen = match try domain_ssh_read_conn_gen(db, rec.id) {
+        .Ok(g) => g,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if cur_gen == 0u64 || (ssh_conn_gen > 0u64 && cur_gen != ssh_conn_gen) {
+        return .Err(("machine_offline", "SSH connection generation changed for '${rec.host}'"))
+    }
+    ssh_resolve_spec_for_host(db, dirs, rec, owner_host_id, cur_gen, .None, false, true)
 }
 
 priv fn ssh_bridge_remote_script(binary_path: str, socket_path: str) -> str {
@@ -187,17 +211,17 @@ priv fn ssh_remote_ensure_daemon_started_env(
 }
 
 priv fn ssh_open_connected_bridge(
-    spec: HostRemoteSshSpec, expected_sha: Option<str>, ssh_env: Vec<str>, auto_start: bool,
+    spec: HostRemoteSshSpec, expected_sha: Option<str>, ssh_env: Vec<str>, auto_start: bool, hello_mode: SshBridgeHelloMode,
 ) -> Result<SshRemoteClient, (str, str)> needs { std.sys.Process, std.sys.Clock } {
     let machine_id = spec.machine_id
-    let opened = match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+    let opened = match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS, hello_mode) {
         .Ok(.Some(c)) => move c,
         .Ok(.None) => {
             if !auto_start { return .Err(("machine_offline", "remote daemon is not running on '$machine_id'")) }
             if ssh_remote_ensure_daemon_started_env(spec, ssh_env) is .Err(msg) {
                 return .Err(("machine_offline", "remote daemon unavailable on '$machine_id': $msg"))
             }
-            match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+            match try ssh_client_open_bridge(spec, .Some(ssh_env.clone()), expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS, hello_mode) {
                 .Ok(.Some(c2)) => move c2,
                 .Ok(.None) => return .Err(("machine_offline", "remote daemon still unavailable after start on '$machine_id'")),
                 .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),

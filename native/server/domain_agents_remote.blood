@@ -364,7 +364,7 @@ priv fn da_forward_remote_runtimes_impl(
     fresh: bool,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if ids_only {
-        let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+        let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true, .Probe) {
             .Ok(pair) => move pair,
             .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
         }
@@ -406,7 +406,7 @@ priv fn da_forward_remote_runtimes_impl(
         return .Ok { result_json: w.finish(), events: [] }
     }
 
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
@@ -612,7 +612,7 @@ pub fn da_forward_remote_configure_runtime(
         }
     }
 
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }

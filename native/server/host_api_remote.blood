@@ -504,7 +504,7 @@ priv fn api_remote_client_to_bridge(
 priv fn api_remote_spawn_bridge_once(
     spec: HostRemoteSshSpec, sha: Option<str>, env: Vec<str>,
 ) -> Option<HostRemoteBridge> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
-    match ssh_client_open_bridge(spec, .Some(env.clone()), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
+    match ssh_client_open_bridge(spec, .Some(env.clone()), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS, .Owner)? {
         .Some(client) => .Some(api_remote_client_to_bridge(
             move client,
             "",
@@ -1361,6 +1361,7 @@ priv fn api_open_remote_session(
     now_ms: i64,
     restricted_override: bool = false,
     effort_override: Option<str> = .None,
+    extra_dirs: Vec<str> = [],
 ) -> (HostLiveSession, Vec<DriverEvent>) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if row.last_seq > 0 && row.native_id.is_none() {
         fail ServerError.InvalidArg { detail: "cannot resume session without native id" }
@@ -1423,6 +1424,12 @@ priv fn api_open_remote_session(
             fork_dirs = fm.additional_directories
             fork_session_opt = .Some(fm.fork_from)
             fork_anchor_opt = fm.fork_through
+        }
+    }
+    for edi in 0..extra_dirs.len() {
+        let ed = extra_dirs[edi]
+        if !ed.is_empty() && !host_vec_contains_str(fork_dirs, ed) {
+            fork_dirs.push(ed.clone())
         }
     }
     let rust_res = match row.project_id {
@@ -1495,7 +1502,7 @@ priv fn api_open_remote_session(
         }
     }
 
-    let client = match ssh_open_connected_bridge(spec, expected_sha, ssh_env, true) {
+    let client = match ssh_open_connected_bridge(spec, expected_sha, ssh_env, true, .Owner) {
         .Ok(c) => move c,
         .Err((_, msg)) => fail ServerError.Process { detail: msg },
     }

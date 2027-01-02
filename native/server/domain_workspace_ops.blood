@@ -1126,49 +1126,11 @@ priv fn dws_handle_tree(
     .Ok { result_json: w.finish(), events: [] }
 }
 
-priv fn dws_handle_search(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let query = acp_json_opt_str(doc, "query") ?? ""
-    let mode = acp_json_opt_str(doc, "mode") ?? ""
-    if mode != "text" && mode != "definition" && mode != "references" {
-        return .Err { message: "Unknown search mode", problem_code: .Some("bad_args") }
-    }
-    if query.trim().is_empty() || query.len() > 256 {
-        return .Err { message: "Invalid workspace search", problem_code: .Some("bad_args") }
-    }
-    for i in 0..query.len() {
-        let b = query.byte(i)
-        if b == 0u8 || b == '\r' || b == '\n' {
-            return .Err { message: "Invalid workspace search", problem_code: .Some("bad_args") }
-        }
-    }
-    let where = match domain_workspace_where(db, rt, doc) {
-        .Ok(w) => w,
-        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
-    }
-    if !where.local {
-        let w = std.json.Writer.with_capacity(256)
-        w.begin_object()
-        w.field_str("op", "workspace")
-        w.field_str("root", where.path)
-        w.field_str("scope", where.scope)
-        w.key("search")
-        w.begin_object()
-        w.field_str("query", query)
-        w.field_str("mode", mode)
-        w.end_object()
-        w.end_object()
-        return match dpl_remote_places_serve(db, rt, where.machine_id, w.finish(), DWS_GIT_TIMEOUT_MS) {
-            .Ok(raw) => match dws_extract_remote_field_or_err(raw, "search") {
-                .Ok(sjson) => .Ok { result_json: sjson, events: [] },
-                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
-            },
-            .Err(err_res) => err_res,
-        }
-    }
+priv fn dws_search_workspace_json(
+    where: DomainWorkspaceWhere,
+    query: str,
+    mode: str,
+) -> str needs { std.sys.Fs } {
     let (files, tree_trunc) = dws_walk_tree(where.path, DWS_TREE_FILES_MAX)
     let truncated = tree_trunc
     let out = std.bytes.Bytes.with_capacity(512)
@@ -1225,7 +1187,53 @@ priv fn dws_handle_search(
     out.push_str("],\"truncated\":")
     out.push_str(if truncated { "true" } else { "false" })
     out.push_byte('}')
-    .Ok { result_json: out.into_str_lossy(), events: [] }
+    out.into_str_lossy()
+}
+
+priv fn dws_handle_search(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let query = acp_json_opt_str(doc, "query") ?? ""
+    let mode = acp_json_opt_str(doc, "mode") ?? ""
+    if mode != "text" && mode != "definition" && mode != "references" {
+        return .Err { message: "Unknown search mode", problem_code: .Some("bad_args") }
+    }
+    if query.trim().is_empty() || query.len() > 256 {
+        return .Err { message: "Invalid workspace search", problem_code: .Some("bad_args") }
+    }
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            return .Err { message: "Invalid workspace search", problem_code: .Some("bad_args") }
+        }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if !where.local {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("op", "workspace")
+        w.field_str("root", where.path)
+        w.field_str("scope", where.scope)
+        w.key("search")
+        w.begin_object()
+        w.field_str("query", query)
+        w.field_str("mode", mode)
+        w.end_object()
+        w.end_object()
+        return match dpl_remote_places_serve(db, rt, where.machine_id, w.finish(), DWS_GIT_TIMEOUT_MS) {
+            .Ok(raw) => match dws_extract_remote_field_or_err(raw, "search") {
+                .Ok(sjson) => .Ok { result_json: sjson, events: [] },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            },
+            .Err(err_res) => err_res,
+        }
+    }
+    .Ok { result_json: dws_search_workspace_json(where, query, mode), events: [] }
 }
 
 priv fn dws_handle_save(

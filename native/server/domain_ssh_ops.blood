@@ -1277,7 +1277,7 @@ priv fn dssh_handle_stop_session(
         .Ok(_) => return .Err { message: "SSH host '$host_id' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, rec.machine_id, false, .Owner) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
@@ -1323,6 +1323,15 @@ priv fn dssh_handle_stop_session(
         client.close()
         return .Ok { result_json: "{}", events: [] }
     }
+    // Notify host-side active chat turns and task runs BEFORE disposing on the remote
+    // daemon so the drop is settled as user-stopped rather than a runtime failure.
+    let stop_events = match try host_api_stop_remote_session_by_native_id(db, mut rt, session_id, now_ms) {
+        .Ok(evs) => move evs,
+        .Err(err) => {
+            dssh_append_log_best_effort(db, rec.id, "failed settling local turn for remote session: ${err.format()}", now_ms)
+            []
+        },
+    }
     // Take ownership on this client's `conn_gen` via `session.attach` before `session.control(op:"dispose")`
     // so `remote_check_stale_owner` does not reject our dispose with `stale_owner`.
     let aw = std.json.Writer.with_capacity(128)
@@ -1335,10 +1344,11 @@ priv fn dssh_handle_stop_session(
         .Ok(_) => (),
         .Err(err) if err.code == BROKER_ERR_UNKNOWN_SESSION => {
             client.close()
-            return .Ok { result_json: "{}", events: [] }
+            return .Ok { result_json: "{}", events: move stop_events }
         },
         .Err(err) => {
             client.close()
+            for ev in move stop_events { rt.recovered_events.push(move ev) }
             let (code, msg) = ssh_remote_map_rpc_error(err.code, err.message, "session.attach", rec.machine_id)
             return .Err { message: msg, problem_code: .Some(code) }
         },
@@ -1357,6 +1367,7 @@ priv fn dssh_handle_stop_session(
     let ctrl_raw = match ctrl_res {
         .Ok(r) => r,
         .Err(err) => {
+            for ev in move stop_events { rt.recovered_events.push(move ev) }
             let (code, msg) = ssh_remote_map_rpc_error(err.code, err.message, "session.control", rec.machine_id)
             return .Err { message: msg, problem_code: .Some(code) }
         },
@@ -1365,6 +1376,7 @@ priv fn dssh_handle_stop_session(
     let ccur = std.json.Cursor.new(cb.view_of())
     if (try ccur.next_doc()) is .Ok(.Some(cdoc)) {
         if acp_json_opt_str(cdoc, "kind") == .Some("rejected") {
+            for ev in move stop_events { rt.recovered_events.push(move ev) }
             let rcode = acp_json_opt_str(cdoc, "code") ?? "runtime_error"
             let rreason = acp_json_opt_str(cdoc, "reason") ?? "session.control dispose was rejected ($rcode)"
             return .Err { message: rreason, problem_code: .Some(rcode) }
@@ -1372,7 +1384,6 @@ priv fn dssh_handle_stop_session(
     }
     let short_id = host_utf8_prefix(session_id, 8u64)
     dssh_append_log_best_effort(db, rec.id, "the session $short_id on the machine was ended from here", now_ms)
-    let _ = rt.auth_required
-    .Ok { result_json: "{}", events: [] }
+    .Ok { result_json: "{}", events: move stop_events }
 }
 

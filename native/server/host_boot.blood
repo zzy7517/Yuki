@@ -1049,6 +1049,10 @@ priv fn host_boot_server_inner(
     runtime.bind_host = meta.bind_host.clone()
     runtime.is_devbox = config.devbox
     runtime.is_loopback = meta.is_loopback
+    runtime.supervisor_cfg = match supervisor_cfg {
+        .Some(sup) => .Some(UpgradeSupervisorConfig { url: sup.url.clone(), token: sup.token.clone() }),
+        .None => .None,
+    }
     runtime.subs.browser.auto_companion = true
     dusage_ensure_catalog_cached(mut runtime.subs)
     if runtime.subs.pricing_catalog is .Some(boot_cat) {

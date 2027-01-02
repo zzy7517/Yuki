@@ -874,6 +874,7 @@ priv enum HostTurnPromptPlan {
         owner_machine: str
         memory_note: Option<str>
         rust_res: RustProjectResolution
+        workspace_note: Option<str>
     }
     TaskBriefing {
         task_id: str
@@ -925,6 +926,7 @@ priv fn api_materialize_prompt_plan(
             owner_machine: cr_mach,
             memory_note: cr_mem,
             rust_res: cr_rust,
+            workspace_note: cr_ws_note,
         } => {
             let composed = host_compose_chat_turn_prompt(
                 db, mut rt, cr_cid, cr_agent, cr_tid, cr_last_seq, cr_part_sid, cr_cwd,
@@ -933,7 +935,7 @@ priv fn api_materialize_prompt_plan(
                     machine_id: .Some(cr_mach.clone()),
                     takes_images: session_takes_images,
                 },
-                cr_mem, now_ms, .Some(cr_rust.clone()),
+                cr_mem, now_ms, .Some(cr_rust.clone()), cr_ws_note,
             )?
             let plugin_notes_chars: i64 = 0i64
             let final_prompt = composed.prompt.clone()
@@ -1134,6 +1136,7 @@ priv fn api_start_acp_turn(
                         now_ms,
                         false,
                         extras.effort_override,
+                        extras.asked_dirs,
                     ) {
                         .Ok((s, side)) => {
                             open_side_evs = move side
@@ -1152,7 +1155,7 @@ priv fn api_start_acp_turn(
                 .None => {
                     match try api_open_live_session(
                         db, mut rt, session_row, purpose, task_run_id, schedule_id, schedule_run_id,
-                        now_ms, false, extras.effort_override,
+                        now_ms, false, extras.effort_override, extras.asked_dirs,
                     ) {
                         .Ok(s) => move s,
                         .Err(err) => {
@@ -1925,6 +1928,116 @@ pub fn host_api_tick_schedules(
     }
 }
 
+priv fn api_format_project_workspace_note(cwd: str, links: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[Project workspace: $cwd]\nEach link below points to an original project directory. Edits affect the originals. Check branches separately in each repository. When asked where you work, include the workspace and the linked paths.\n")
+    for i in 0..links.len() {
+        out.push_str("- ${links[i].0} — ${links[i].1}\n")
+    }
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn api_format_multi_dir_note(dirs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[directories in this chat: ${dirs.len()}. Your session starts in the first; the others are reached by their paths.]\n")
+    for i in 0..dirs.len() {
+        out.push_str("- ${places_basename(dirs[i])} — ${dirs[i]}\n")
+    }
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn api_resolve_chat_workspace(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    cid: str,
+    project_id_opt: Option<str>,
+    is_direct: bool,
+    task_ws_path: Option<str>,
+    owner_machine: str,
+    is_remote: bool,
+) -> (str, Vec<str>, Option<str>) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let dirs: Vec<str> = []
+    {
+        let dq = db.prepare(
+            "SELECT d.path FROM effective_conversation_directory e
+             JOIN directory d ON d.id = e.directory_id
+             WHERE e.conversation_id = ?1 AND d.path IS NOT NULL AND d.path <> ''
+             ORDER BY e.position ASC;",
+        )?
+        defer dq.finalize_quiet()
+        dq.bind_text(1, cid)?
+        while dq.step()? is .Row {
+            let p = dq.column_text(0)?
+            if !p.is_empty() && !host_vec_contains_str(dirs, p) {
+                dirs.push(p)
+            }
+        }
+    }
+    if is_direct && task_ws_path.is_none() && dirs.len() > 1u64 {
+        if project_id_opt is .Some(pid) && !pid.is_empty() {
+            let (ws_cwd, links): (str, Vec<(str, str)>) = if !is_remote {
+                match rws_prepare_project_workspace_local(rt.subs.data_dir, pid, dirs) {
+                    .Ok(pair) => pair,
+                    .Err((_, msg)) => fail ServerError.InvalidArg { detail: msg },
+                }
+            } else {
+                let pw = std.json.Writer.with_capacity(256)
+                pw.begin_object()
+                pw.field_str("projectId", pid)
+                host_json_write_str_array(mut pw, "directories", dirs)
+                pw.end_object()
+                let (raw, _) = match ssh_remote_machine_rpc(db, rt, owner_machine, "project.workspace", pw.finish(), 15_000u64, .None) {
+                    .Ok(pair) => pair,
+                    .Err((_, msg)) => fail ServerError.InvalidArg { detail: msg },
+                }
+                let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let rc = std.json.Cursor.new(rb.view_of())
+                let .Ok(.Some(rdoc)) = (try rc.next_doc()) else {
+                    fail ServerError.InvalidArg { detail: "Invalid project.workspace response from remote machine" }
+                }
+                let .Some(rcwd) = acp_json_opt_str(rdoc, "cwd") else {
+                    fail ServerError.InvalidArg { detail: "Remote project.workspace response missing cwd" }
+                }
+                let rlinks: Vec<(str, str)> = []
+                if acp_json_opt_field(rdoc, "links") is .Some(la) && acp_json_kind_or_null(la) == .Array {
+                    let it = la
+                    while acp_json_next_elem(mut it) is .Some(el) {
+                        if acp_json_opt_str(el, "name") is .Some(ln) && acp_json_opt_str(el, "path") is .Some(lp) {
+                            rlinks.push((ln, lp))
+                        }
+                    }
+                }
+                (rcwd, rlinks)
+            }
+            let add_dirs: Vec<str> = Vec.with_capacity(links.len())
+            for li in 0..links.len() { add_dirs.push(links[li].1.clone()) }
+            return (ws_cwd.clone(), add_dirs, .Some(api_format_project_workspace_note(ws_cwd, links)))
+        }
+    }
+    if dirs.len() > 1u64 {
+        let extra: Vec<str> = Vec.with_capacity(dirs.len() - 1u64)
+        for di in 1..dirs.len() { extra.push(dirs[di].clone()) }
+        return (dirs[0].clone(), extra, .Some(api_format_multi_dir_note(dirs)))
+    }
+    if dirs.len() == 1u64 {
+        return (dirs[0].clone(), [], .None)
+    }
+    if task_ws_path is .Some(wp) && !wp.is_empty() {
+        return (wp.clone(), [], .None)
+    }
+    let fallback = if is_remote {
+        match host_db_get_machine(db, owner_machine)? {
+            .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." },
+            .None => ".",
+        }
+    } else {
+        rt.default_cwd.clone()
+    }
+    (fallback, [], .None)
+}
+
 priv fn api_run_reply(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, at: i64,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
@@ -1944,8 +2057,7 @@ priv fn api_run_reply_with_mem(
         "SELECT m.conversation_id, m.agent_id, u.id, p.session_id, c.project_id,
                 a.runtime, a.model, a.deleted_at, COALESCE(a.machine_id,'primary'), COALESCE(pr.machine_id,'primary'),
                 COALESCE(pr.archived,0), c.archived,
-                (SELECT d.path FROM effective_conversation_directory e JOIN directory d ON d.id=e.directory_id
-                 WHERE e.conversation_id=c.id ORDER BY e.position LIMIT 1),
+                c.direct_agent_id,
                 EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2),
                 a.profile_id, a.system_role, a.updated_at, COALESCE(p.last_seq, 0),
                 COALESCE(pr.project_mode,'local'), COALESCE(c.own_context, 0),
@@ -1997,15 +2109,10 @@ priv fn api_run_reply_with_mem(
         .RemoteSsh { .. } => true,
         other => { let (_, msg) = api_target_unavailable_msg(other); fail ServerError.InvalidArg { detail: msg } },
     }
-    let resolved_cwd = match q.column_text_opt(12)? {
-        .Some(p) if !p.is_empty() => p,
-        _ => match q.column_text_opt(20)? {
-            .Some(wp) if !wp.is_empty() => wp,
-            _ => if is_remote {
-                match host_db_get_machine(db, owner_machine)? { .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." }, .None => "." }
-            } else { rt.default_cwd.clone() },
-        },
-    }
+    let is_direct_chat = match q.column_text_opt(12)? { .Some(da) if !da.is_empty() => true, _ => false }
+    let (resolved_cwd, chat_additional_dirs, chat_workspace_note) = api_resolve_chat_workspace(
+        db, rt, cid, q.column_text_opt(4)?, is_direct_chat, q.column_text_opt(20)?, owner_machine, is_remote,
+    )?
     let .Some(agent_row) = host_db_get_agent(db, aid)? else { fail ServerError.InvalidArg { detail: "chat agent no longer exists" } }
     let .Some(conv_meta) = host_db_get_conversation(db, cid)? else {
         fail ServerError.InvalidArg { detail: "conversation '$cid' not found" }
@@ -2074,6 +2181,7 @@ priv fn api_run_reply_with_mem(
     }?
     let chat_extras = HostTurnLaunchExtras {
         asked_rust_sig: chat_rust_res.signature.clone(),
+        asked_dirs: chat_additional_dirs,
         asked_model_override: conv_meta.model_override.clone(),
     }
     let chat_plan = HostTurnPromptPlan.ChatReply {
@@ -2088,6 +2196,7 @@ priv fn api_run_reply_with_mem(
         owner_machine,
         memory_note: mem_note.clone(),
         rust_res: chat_rust_res,
+        workspace_note: chat_workspace_note,
     }
     api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, chat_plan, .Chat, .None, .None, .None, move chat_extras, at)?
 }

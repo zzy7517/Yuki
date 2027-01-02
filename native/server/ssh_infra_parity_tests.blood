@@ -1,0 +1,632 @@
+namespace yuki_server
+
+// ============================================================================
+// PM 270 SSH Infra Parity Regression Tests (P0 #1, P1 #2-#5, P2 #6-#8)
+// Headless, TempDir-only, zero `~/.yuki`, zero external network.
+// ============================================================================
+
+priv fn pm270_write_exec(path: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    if (try std.sys.Fs.write_atomic(path, host_str_bytes(script).view_of())) is .Err(err) {
+        fail io_err("pm270.write_exec", err)
+    }
+    let ch = std.sys.command("chmod")
+    std.sys.arg(mut ch, "755")
+    std.sys.arg(mut ch, path)
+    if (try std.sys.Process.run_status(ch)) is .Err(err) {
+        fail io_err("pm270.chmod", err)
+    }
+}
+
+priv fn pm270_frame_json_hex(frame_id: u32, json: str) -> str fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(json.len() + 32u64)
+    encode_wire_frame(mut b, FRAME_TYPE_REGULAR, frame_id, 0u32, host_str_bytes(json).view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+    std.enc.hex_str(b.view_of())
+}
+
+// ----------------------------------------------------------------------------
+// P0 #1: Supervised self-upgrade retains supervisor config in memory on
+// `HostRuntimeState` after env unset (never in SQLite) for `upgrade.check`
+// live-ping and Stage 6 `POST /restart` hand-off.
+// ----------------------------------------------------------------------------
+test "PM 270 P0 #1: in-memory supervisor_cfg drives upg_resolve_supervisor, live ping, and Stage 6 restart after env unset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm270-p0-sup")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let sup_url = "http://127.0.0.1:${port.to_u64()}"
+        let sup_tok = "pm270-ephemeral-supervisor-token"
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        rt.supervisor_cfg = .Some(UpgradeSupervisorConfig { url: sup_url.clone(), token: sup_tok.clone() })
+
+        // Verify env & SQLite have NO supervisor secrets, yet `upg_resolve_supervisor` resolves `rt.supervisor_cfg`.
+        let env_clean = std.sys.Env.snapshot()
+            .set("YUKI_SUPERVISOR", "")?
+            .set("YUKI_SUPERVISOR_TOKEN", "")?
+        provide { std.sys.Env.Fixed(move env_clean) } {
+            assert domain_upgrade_capture_supervisor_env().is_none()
+            assert host_db_get_setting(db, UPG_SETTING_SUPERVISOR_URL)?.is_none()
+            assert host_db_get_setting(db, UPG_SETTING_SUPERVISOR_TOKEN)?.is_none()
+            let .Some(resolved) = upg_resolve_supervisor(db, rt) else { assert false; return }
+            assert resolved.url == sup_url
+            assert resolved.token == sup_tok
+
+            // Handle one GET /ping + one POST /restart on loopback fake supervisor.
+            let .Ok((saw_ping, saw_restart)) = scope {
+                let srv = fork {
+                    let got_ping = false
+                    let got_restart = false
+                    for _ in 0..2 {
+                        let conn = std.sys.Net.accept(listener) ?? { break }
+                        let rx = std.bytes.Bytes.with_capacity(1024)
+                        let _ = try { std.sys.Net.recv_upto(conn, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let req_text = rx.into_str_lossy()
+                        if req_text.starts_with("GET /ping ") && req_text.contains("Authorization: Bearer $sup_tok") {
+                            got_ping = true
+                        }
+                        if req_text.starts_with("POST /restart ") && req_text.contains("Authorization: Bearer $sup_tok") {
+                            got_restart = true
+                        }
+                        let resp = host_str_bytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        if (try std.sys.Net.send(conn, resp.view_of())) is .Err(_) {
+                            std.sys.Net.close_quiet(move conn)
+                            break
+                        }
+                        std.sys.Net.close_quiet(move conn)
+                    }
+                    (got_ping, got_restart)
+                }
+                let ok_ping = domain_upgrade_supervisor_ping(resolved)
+                assert ok_ping
+                let ok_restart = upg_supervisor_http_exchange_timeout(
+                    resolved, "POST", "/restart", .Some("{\"id\":\"upg-1\"}"), 3i64,
+                )
+                assert ok_restart
+                srv.join()
+            } else { assert false; return }
+            assert saw_ping
+            assert saw_restart
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// P1 #2 + P2 #6: Remote SSH quota & Magpie reuse Yuki `<dataDir>/ssh/known_hosts`
+// and standing ControlMaster, send probe `hello`, and auto-restart on `no-daemon`.
+// ----------------------------------------------------------------------------
+test "PM 270 P1 #2 + P2 #6: remote quota & Magpie use Yuki known_hosts + ControlMaster, probe hello, and auto-start on no-daemon" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm270-p1-quota")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_200_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "primary-host", .Some(tmp.path()), server_platform(), now)?
+
+        // Prepare Yuki private known_hosts + active ControlMaster socket file + mock ssh binary.
+        let ssh_dir = std.path.join(tmp.path(), "ssh")
+        std.sys.Fs.create_dir_mode(ssh_dir, 448u32)?
+        let own_kh = std.path.join(ssh_dir, "known_hosts")
+        std.sys.Fs.write_atomic(own_kh, host_str_bytes("box.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST\n").view_of())?
+        let master_sock = std.path.join(ssh_dir, "cm-test.sock")
+        std.sys.Fs.write_atomic(master_sock, host_str_bytes("").view_of())?
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir_mode(bin_dir, 448u32)?
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        let args_log = std.path.join(tmp.path(), "ssh-args.log")
+        let stdin_log = std.path.join(tmp.path(), "ssh-stdin.log")
+        let started_flag = std.path.join(tmp.path(), "daemon-started")
+
+        let hello_ok_hex = pm270_frame_json_hex(1u32, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"connGen\":7}}")?
+        let usage_ok_hex = pm270_frame_json_hex(
+            2u32,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"kind\":\"snapshot\",\"snapshot\":{\"kind\":\"available\",\"plan\":\"pro\",\"windows\":[{\"id\":\"5h\",\"label\":\"5-hour\",\"usedRatio\":0.25,\"resetsAt\":\"2027-01-03T00:00:00.000Z\"}]}}}",
+        )?
+        let ssh_script = std.text.join([
+            "#!/bin/sh",
+            "for a in \"$$@\"; do if [ \"$$a\" = \"-G\" ]; then printf 'hostname box.internal\\nport 22\\n'; exit 0; fi; done",
+            "printf '%s\\n' \"$$*\" >> \"$args_log\"",
+            "case \"$$*\" in",
+            "  *YUKI_START_OK*)",
+            "    touch \"$started_flag\"",
+            "    printf 'YUKI_START_OK\\t/remote/yuki-server\\n'",
+            "    exit 0",
+            "    ;;",
+            "esac",
+            "if [ ! -f \"$started_flag\" ]; then",
+            "  printf 'YUKI-REMOTE v1 REFUSED no-daemon\\n'",
+            "  exit 0",
+            "fi",
+            "printf 'YUKI-REMOTE v1 READY\\n'",
+            "python3 -c 'import sys, struct; log = open(sys.argv[1], \"wb\"); r = sys.stdin.buffer\nfor _ in range(2):\n hdr = r.read(13)\n if len(hdr) < 13: break\n n = struct.unpack(\">I\", hdr[9:13])[0]\n log.write(hdr + r.read(n))\nlog.close(); sys.stdout.buffer.write(bytes.fromhex(sys.argv[2])); sys.stdout.buffer.flush()' \"$stdin_log\" \"$hello_ok_hex$usage_ok_hex\"",
+        ], "\n")
+        pm270_write_exec(mock_ssh, ssh_script)?
+
+        let meta_json = "{\"controlSocket\":\"$master_sock\",\"remoteRoot\":\"/remote/.yuki-remote\",\"socketPath\":\"/remote/.yuki-remote/blood/agent.sock\",\"binaryPath\":\"/remote/.yuki-remote/versions/current/yuki-server\",\"capabilities\":[\"runtime.accountUsage\",\"runtime.magpieCards\",\"runtime.profilePrepare\"]}"
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES ('m-ssh-q', 'ssh', 'Box', 'online', 'SHA256:fp-q', '/home/box', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, last_test_ok, created_at, updated_at)
+             VALUES ('sh-q', 'm-ssh-q', 'Box', 'box.internal', 22, 'manual', 1, 1000, 1000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at)
+             VALUES ('sh-q', 'connected', 1, 2000);
+             INSERT INTO ssh_host_runtime (host_id, conn_gen, remote_meta_json, updated_at)
+             VALUES ('sh-q', 1, '$meta_json', 2000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = std.sys.Env.snapshot()
+            .set("PATH", "$bin_dir:$old_path")?
+            .set("YUKI_SSH_CONFIG_DIR", ssh_dir)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            dsub_set_magpie_enabled(db, "m-ssh-q", false, now)?
+            let caller = CallerContext.local(1u64, now)
+            let res = domain_subscription_dispatch(
+                db, mut rt, "subscription", "refresh",
+                "{\"machineId\":\"m-ssh-q\",\"source\":\"codex\",\"force\":true}",
+                caller, now,
+            )
+            assert res is .Some(.Ok { .. })
+            w3c11_poll_dsub_until_idle(db, mut rt, "m-ssh-q", now + 50i64)
+            let cache = dsub_load_cache(db, "m-ssh-q")?
+            let .Some(codex) = dsub_find_cached(cache, "codex", .None) else { assert false; return }
+            assert codex.status == "ok"
+            assert codex.plan == .Some("pro")
+
+            let logged_args = std.sys.Fs.read_text(args_log)?
+            assert logged_args.contains("UserKnownHostsFile=") && logged_args.contains(own_kh)
+            assert logged_args.contains("ControlPath=$master_sock")
+            assert !logged_args.contains("-S none")
+            assert std.sys.Fs.exists(started_flag)?
+            let raw_in = std.sys.Fs.read(stdin_log)?
+            let in_text = std.bytes.Bytes.from_vec(move raw_in).into_str_lossy()
+            assert in_text.contains("\"probe\":true")
+            assert in_text.contains("\"readOnly\":true")
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// P1 #3: Devbox (`relay.devbox` & `relay.devboxPair` + route resolution)
+// works on disconnected SSH hosts and includes `<dataDir>/ssh/known_hosts`.
+// ----------------------------------------------------------------------------
+test "PM 270 P1 #3: Devbox works on disconnected SSH hosts and passes Yuki known_hosts with StrictHostKeyChecking=yes" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm270-p1-devbox")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = host_now_ms()
+        let dbx_dir = std.path.join(tmp.path(), "devbox-id")
+        std.sys.Fs.create_dir_mode(dbx_dir, 448u32)?
+        let id = host_relay_load_or_create_identity(dbx_dir)?
+        let ssh_dir = std.path.join(tmp.path(), "ssh")
+        std.sys.Fs.create_dir_mode(ssh_dir, 448u32)?
+        let own_kh = std.path.join(ssh_dir, "known_hosts")
+        std.sys.Fs.write_atomic(own_kh, host_str_bytes("dbx.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDBX\n").view_of())?
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir_mode(bin_dir, 448u32)?
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        let args_log = std.path.join(tmp.path(), "devbox-ssh.log")
+        let payload_file = std.path.join(tmp.path(), "devbox-payload")
+        pm270_write_exec(
+            mock_ssh,
+            "#!/bin/sh\nfor a in \"$$@\"; do if [ \"$$a\" = \"-G\" ]; then printf 'hostname dbx.internal\\nport 22\\n'; exit 0; fi; done\nprintf '%s\\n' \"$$*\" > \"$args_log\"\ncat \"$payload_file\"\n",
+        )?
+
+        // Notice: machine.status = 'offline' and ssh_connection.status = 'disconnected'!
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, home, created_at)
+             VALUES ('m-dbx-off', 'ssh', 'DevboxOff', 'offline', '/home/dbx', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, last_test_ok, created_at, updated_at)
+             VALUES ('sh-dbx-off', 'm-dbx-off', 'DevboxOff', 'dbx.internal', 22, 'manual', 1, 1000, 5000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at)
+             VALUES ('sh-dbx-off', 'disconnected', 0, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+        let exp = now + 300_000i64
+        let offer_json = "{\"relayHostId\":\"${id.relay_host_id}\",\"hostX25519PubB64\":\"${id.x25519_pub_b64}\",\"hostEd25519PubB64\":\"${id.ed25519_pub_b64}\",\"hostName\":\"DevboxOff\",\"pairNonce\":\"n-1\",\"expiresAt\":$exp,\"relayEpoch\":1,\"url\":\"\"}"
+        std.sys.Fs.write_atomic(payload_file, host_str_bytes(offer_json).view_of())?
+
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = std.sys.Env.snapshot()
+            .set("PATH", "$bin_dir:$old_path")?
+            .set("YUKI_SSH_CONFIG_DIR", ssh_dir)?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            match domain_relay_devbox_dispatch(db, mut rt, "relay", "devbox", "{\"hostId\":\"sh-dbx-off\"}", owner, now) {
+                .Some(.Ok { result_json, .. }) => assert result_json.contains("\"ticket\":\""),
+                _ => assert false,
+            }
+            let logged = std.sys.Fs.read_text(args_log)?
+            assert logged.contains("StrictHostKeyChecking=yes")
+            assert logged.contains("UserKnownHostsFile=") && logged.contains(own_kh)
+            assert logged.contains("yuki-devbox") && logged.contains("offer")
+
+            // Also verify devboxPair succeeds on the disconnected SSH host!
+            let pair_uri = host_relay_encode_pairing_uri(
+                id, "DevboxOff", "n-pair-1", exp, "wss://relay.devbox.test", 1i64, "inv-tok-1",
+            )
+            std.sys.Fs.write_atomic(payload_file, host_str_bytes("$pair_uri\n").view_of())?
+            match domain_relay_devbox_dispatch(
+                db, mut rt, "relay", "devboxPair",
+                "{\"hostId\":\"sh-dbx-off\",\"updatedAt\":5000}",
+                owner, now + 1i64,
+            ) {
+                .Some(.Ok { result_json, .. }) => assert result_json.contains("yuki://pair?v=2&code="),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// P1 #4: Multi-directory direct project chats prepare unified symlink workspace
+// + AGENTS.md locally on primary AND via `project.workspace` RPC on SSH.
+// ----------------------------------------------------------------------------
+test "PM 270 P1 #4: multi-directory direct chat prepares unified workspace locally and via remote project.workspace RPC" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm270-p1-multidir")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_200_000_000i64
+        let primary_mid = host_db_ensure_primary_machine(db, "primary-host", .Some(tmp.path()), server_platform(), now)?
+        let dir_a = std.path.join(tmp.path(), "repo-a")
+        let dir_b = std.path.join(tmp.path(), "repo-b")
+        std.sys.Fs.create_dir_mode(dir_a, 448u32)?
+        std.sys.Fs.create_dir_mode(dir_b, 448u32)?
+
+        db.exec(
+            "INSERT INTO project (id, name, kind, machine_id, project_mode, created_at, updated_at)
+             VALUES ('p-multi', 'Multi', 'project', '$primary_mid', 'local', 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+             VALUES ('d-a', '$primary_mid', '$dir_a', 0, 1000, 1000), ('d-b', '$primary_mid', '$dir_b', 0, 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position)
+             VALUES ('p-multi', 'd-a', 0), ('p-multi', 'd-b', 1);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+             VALUES ('ag-1', 'Lead', 'codex', 'o3', '$primary_mid', 1000, 1000);
+             INSERT INTO conversation (id, scope, project_id, kind, name, direct_agent_id, created_at, updated_at)
+             VALUES ('c-multi', 'project', 'p-multi', 'group', 'Direct', 'ag-1', 1000, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. Primary multi-dir direct chat -> unified symlink workspace + AGENTS.md + note.
+        let (ws_cwd, add_dirs, note_opt) = api_resolve_chat_workspace(
+            db, rt, "c-multi", .Some("p-multi"), true, .None, primary_mid, false,
+        )?
+        assert ws_cwd != dir_a && ws_cwd != dir_b
+        assert ws_cwd.contains("/projects/")
+        assert std.sys.Fs.exists(std.path.join(ws_cwd, "AGENTS.md"))?
+        assert std.sys.Fs.read_link(std.path.join(ws_cwd, "repo-a"))? == dir_a
+        assert std.sys.Fs.read_link(std.path.join(ws_cwd, "repo-b"))? == dir_b
+        assert add_dirs.len() == 2u64
+        let .Some(note) = note_opt else { assert false; return }
+        assert note.contains("[Project workspace: $ws_cwd]")
+        assert note.contains("repo-a") && note.contains("repo-b")
+
+        // 2. Remote SSH multi-dir direct chat -> invokes `project.workspace` RPC!
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir_mode(bin_dir, 448u32)?
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        let rpc_log = std.path.join(tmp.path(), "rpc.log")
+        let hello_hex = pm270_frame_json_hex(1u32, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"connGen\":2,\"capabilities\":[\"project.workspace\"]}}")?
+        let ws_hex = pm270_frame_json_hex(
+            2u32,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"cwd\":\"/remote/.yuki-remote/projects/abc123\",\"links\":[{\"name\":\"api\",\"path\":\"/remote/api\"},{\"name\":\"web\",\"path\":\"/remote/web\"}]}}",
+        )?
+        pm270_write_exec(
+            mock_ssh,
+            std.text.join([
+                "#!/bin/sh",
+                "for a in \"$$@\"; do if [ \"$$a\" = \"-G\" ]; then printf 'hostname rem.internal\\nport 22\\n'; exit 0; fi; done",
+                "printf 'YUKI-REMOTE v1 READY\\n'",
+                "python3 -c 'import sys, struct; log = open(sys.argv[1], \"wb\"); r = sys.stdin.buffer; w = sys.stdout.buffer\nfor hex_reply in sys.argv[2:]:\n hdr = r.read(13)\n if len(hdr) < 13: break\n n = struct.unpack(\">I\", hdr[9:13])[0]\n log.write(hdr + r.read(n)); log.flush()\n w.write(bytes.fromhex(hex_reply)); w.flush()\nlog.close()' \"$rpc_log\" \"$hello_hex\" \"$ws_hex\"",
+            ], "\n"),
+        )?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES ('m-rem-ws', 'ssh', 'Rem', 'online', 'SHA256:fp-rem', '/remote', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, last_test_ok, created_at, updated_at)
+             VALUES ('sh-rem-ws', 'm-rem-ws', 'Rem', 'rem.internal', 22, 'manual', 1, 1000, 1000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at)
+             VALUES ('sh-rem-ws', 'connected', 1, 1000);
+             INSERT INTO ssh_host_runtime (host_id, conn_gen, updated_at)
+             VALUES ('sh-rem-ws', 1, 1000);
+             INSERT INTO project (id, name, kind, machine_id, project_mode, created_at, updated_at)
+             VALUES ('p-rem', 'RemProj', 'project', 'm-rem-ws', 'local', 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+             VALUES ('dr-1', 'm-rem-ws', '/remote/api', 0, 1000, 1000), ('dr-2', 'm-rem-ws', '/remote/web', 0, 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position)
+             VALUES ('p-rem', 'dr-1', 0), ('p-rem', 'dr-2', 1);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+             VALUES ('ag-r', 'RemLead', 'codex', 'o3', 'm-rem-ws', 1000, 1000);
+             INSERT INTO conversation (id, scope, project_id, kind, name, direct_agent_id, created_at, updated_at)
+             VALUES ('c-rem', 'project', 'p-rem', 'group', 'RemDirect', 'ag-r', 1000, 1000);",
+        )?
+        let _ = dssh_bump_conn_gen_tx(db, "sh-rem-ws", now)?
+        dssh_upsert_connection_tx(db, "sh-rem-ws", "connected", .None, .None, 0i64, now, true)?
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = std.sys.Env.snapshot()
+            .set("PATH", "$bin_dir:$old_path")?
+            .set("YUKI_SSH_CONFIG_DIR", tmp.path())?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let (rcwd, rdirs, rnote_opt) = api_resolve_chat_workspace(
+                db, rt, "c-rem", .Some("p-rem"), true, .None, "m-rem-ws", true,
+            )?
+            assert rcwd == "/remote/.yuki-remote/projects/abc123"
+            assert rdirs.len() == 2u64
+            let .Some(rnote) = rnote_opt else { assert false; return }
+            assert rnote.contains("[Project workspace: /remote/.yuki-remote/projects/abc123]")
+            let wire_in = std.bytes.Bytes.from_vec(move (std.sys.Fs.read(rpc_log)?)).into_str_lossy()
+            assert wire_in.contains("\"method\":\"project.workspace\"")
+            assert wire_in.contains("\"probe\":true")
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// P1 #5: `sshHosts.stopSession` settles host active chat reply & task run
+// before disposing the session on the remote daemon.
+// ----------------------------------------------------------------------------
+test "PM 270 P1 #5: sshHosts.stopSession stops host-side chat reply and task run before remote dispose" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm270-p1-stop")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_200_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "primary-host", .Some(tmp.path()), server_platform(), now)?
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir_mode(bin_dir, 448u32)?
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        let hello_hex = pm270_frame_json_hex(1u32, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"connGen\":3}}")?
+        let status_hex = pm270_frame_json_hex(2u32, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessions\":[{\"sessionId\":\"rem-nat-1\",\"live\":true,\"lastSeq\":4}]}}")?
+        let attach_hex = pm270_frame_json_hex(3u32, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"attached\":true}}")?
+        let ctrl_hex = pm270_frame_json_hex(4u32, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"kind\":\"applied\"}}")?
+        pm270_write_exec(
+            mock_ssh,
+            std.text.join([
+                "#!/bin/sh",
+                "for a in \"$$@\"; do if [ \"$$a\" = \"-G\" ]; then printf 'hostname stop.internal\\nport 22\\n'; exit 0; fi; done",
+                "printf 'YUKI-REMOTE v1 READY\\n'",
+                "python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1])); sys.stdout.buffer.flush(); sys.stdin.buffer.read()' \"$hello_hex$status_hex$attach_hex$ctrl_hex\"",
+            ], "\n"),
+        )?
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES ('m-stop', 'ssh', 'StopBox', 'online', 'SHA256:fp-stop', '/home/stop', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, last_test_ok, created_at, updated_at)
+             VALUES ('sh-stop', 'm-stop', 'StopBox', 'stop.internal', 22, 'manual', 1, 1000, 1000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at)
+             VALUES ('sh-stop', 'connected', 1, 1000);
+             INSERT INTO ssh_host_runtime (host_id, conn_gen, updated_at)
+             VALUES ('sh-stop', 1, 1000);
+             INSERT INTO project (id, name, kind, machine_id, project_mode, created_at, updated_at)
+             VALUES ('p-stop', 'StopProj', 'project', 'm-stop', 'local', 1000, 1000);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+             VALUES ('ag-stop', 'Worker', 'codex', 'o3', 'm-stop', 1000, 1000);
+             INSERT INTO conversation (id, project_id, scope, kind, name, created_at, updated_at)
+             VALUES ('c-stop', 'p-stop', 'project', 'group', 'StopChat', 1000, 1000);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, native_id, retired, created_at, updated_at)
+             VALUES ('host-sess-stop', 'ag-stop', 'c-stop', 'codex', '/home/stop', 'chat', 'rem-nat-1', 0, 1000, 1000);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+             VALUES ('c-stop', 'ag-stop', 'host-sess-stop', 0, 1000);
+             INSERT INTO message (id, conversation_id, seq, author, agent_id, kind, status, text, created_at, updated_at)
+             VALUES
+               ('msg-work-1', 'c-stop', 1, 'agent', 'ag-stop', 'message', 'working', 'partial streamed answer', 1000, 1000),
+               ('msg-wait-1', 'c-stop', 2, 'agent', 'ag-stop', 'message', 'waiting_for_input', 'waiting prompt', 1001, 1001);
+             INSERT INTO task (id, title, description, status, machine_id, workspace_mode, created_at, updated_at)
+             VALUES ('t-stop', 'Remote Task', 'desc', 'in_progress', 'm-stop', 'local', 1000, 1000);
+             INSERT INTO task_run (id, task_id, status, session_id, machine_id, created_at)
+             VALUES ('run-stop-1', 't-stop', 'running', 'host-sess-stop', 'm-stop', 1000);",
+        )?
+        let _ = dssh_bump_conn_gen_tx(db, "sh-stop", now)?
+        dssh_upsert_connection_tx(db, "sh-stop", "connected", .None, .None, 0i64, now, true)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = std.sys.Env.snapshot()
+            .set("PATH", "$bin_dir:$old_path")?
+            .set("YUKI_SSH_CONFIG_DIR", tmp.path())?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let caller = CallerContext.local(1u64, now)
+            let res = domain_ssh_dispatch(
+                db, mut rt, "sshHosts", "stopSession",
+                "{\"hostId\":\"sh-stop\",\"sessionId\":\"rem-nat-1\"}",
+                caller, now,
+            )
+            match res {
+                .Some(.Ok { events, .. }) => {
+                    let saw_conv = false
+                    let saw_task = false
+                    for ei in 0..events.len() {
+                        if events[ei].target == "conversations.c-stop" && events[ei].name == "message:stopped" {
+                            saw_conv = true
+                        }
+                        if events[ei].target == "tasks.t-stop" && events[ei].name == "task:updated" {
+                            saw_task = true
+                        }
+                    }
+                    assert saw_conv
+                    assert saw_task
+                },
+                _ => assert false,
+            }
+            let msg_status = host_sql_query_opt_text_1(db, "SELECT status FROM message WHERE id = ?1;", "msg-work-1")?
+            assert msg_status == .Some("stopped")
+            let msg_text = host_sql_query_opt_text_1(db, "SELECT text FROM message WHERE id = ?1;", "msg-work-1")?
+            assert msg_text == .Some("partial streamed answer")
+            let wait_status = host_sql_query_opt_text_1(db, "SELECT status FROM message WHERE id = ?1;", "msg-wait-1")?
+            assert wait_status == .Some("stopped")
+            let run_status = host_sql_query_opt_text_1(db, "SELECT status FROM task_run WHERE id = ?1;", "run-stop-1")?
+            assert run_status == .Some("interrupted")
+
+            // When remote dispose is rejected AFTER local settlement, stop_events MUST be flushed onto rt.recovered_events!
+            let reject_ctrl_hex = pm270_frame_json_hex(4u32, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"kind\":\"rejected\",\"code\":\"busy\",\"reason\":\"busy\"}}")?
+            pm270_write_exec(
+                mock_ssh,
+                std.text.join([
+                    "#!/bin/sh",
+                    "for a in \"$$@\"; do if [ \"$$a\" = \"-G\" ]; then printf 'hostname stop.internal\\nport 22\\n'; exit 0; fi; done",
+                    "printf 'YUKI-REMOTE v1 READY\\n'",
+                    "python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1])); sys.stdout.buffer.flush(); sys.stdin.buffer.read()' \"$hello_hex$status_hex$attach_hex$reject_ctrl_hex\"",
+                ], "\n"),
+            )?
+            db.exec("UPDATE message SET status = 'stopping' WHERE id = 'msg-work-1';")?
+            rt.recovered_events.clear()
+            let err_res = domain_ssh_dispatch(
+                db, mut rt, "sshHosts", "stopSession",
+                "{\"hostId\":\"sh-stop\",\"sessionId\":\"rem-nat-1\"}",
+                caller, now + 10i64,
+            )
+            assert err_res is .Some(.Err { problem_code: .Some("busy"), .. })
+            let flushed_conv = for ei in 0..rt.recovered_events.len() {
+                if rt.recovered_events[ei].target == "conversations.c-stop" && rt.recovered_events[ei].name == "message:stopped" {
+                    break true
+                }
+            } else { false }
+            assert flushed_conv
+            assert host_sql_query_opt_text_1(db, "SELECT status FROM message WHERE id = ?1;", "msg-work-1")? == .Some("stopped")
+            assert host_sql_query_opt_text_1(db, "SELECT text FROM message WHERE id = ?1;", "msg-work-1")? == .Some("partial streamed answer")
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// P2 #7 + P2 #8: Remote workspace search (0-based UTF-16 column, trimmed
+// excerpt, no endColumn, 256-char query) & remote `agents.runtimeAccount` usage.
+// ----------------------------------------------------------------------------
+test "PM 270 P2 #7 + P2 #8: remote workspace search parity and remote runtimeAccount usage enrichment" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm270-p2-search-usage")?
+        defer tmp.close_quiet()
+
+        // 1. P2 #7: Remote workspace search emits 0-based UTF-16 column, trimmed excerpt, no endColumn, allows 256-char query.
+        let ws = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.create_dir_mode(ws, 448u32)?
+        let sample = "    \u{1F600} const target = 1;\n"
+        std.sys.Fs.write_atomic(std.path.join(ws, "a.ts"), host_str_bytes(sample).view_of())?
+        let op_json = "{\"op\":\"workspace\",\"root\":${std.json.encode<str>(ws)},\"scope\":\"s\",\"search\":{\"query\":\"target\",\"mode\":\"text\"}}"
+        let op_cur = std.json.Cursor.new(host_str_bytes(op_json).view_of())
+        let op_doc = op_cur.next_doc()?.get()?
+        let search_raw = remote_ws_serve_workspace_op(op_doc)
+        let sval = std.json.Value.parse(search_raw)?.get("search")?
+        let m0 = sval.get("matches")?.at(0)?
+        // 4 spaces + 2 UTF-16 code units (emoji) + " const " (7) = 13 (0-based UTF-16!)
+        assert m0.get("line")?.as_i64() == .Some(1i64)
+        assert m0.get("column")?.as_i64() == .Some(13i64)
+        assert (try m0.get("endColumn")) is .Err(_)
+        let excerpt = m0.get("text")?.as_str() ?? ""
+        assert !excerpt.starts_with(" ")
+        assert excerpt.contains("const target = 1;")
+
+        // 256-char query is accepted (not rejected at >200).
+        let q256 = std.bytes.Bytes.with_capacity(256)
+        for _ in 0..256 { q256.push_byte('x') }
+        let long_op = "{\"op\":\"workspace\",\"root\":${std.json.encode<str>(ws)},\"scope\":\"s\",\"search\":{\"query\":\"${q256.into_str_lossy()}\",\"mode\":\"text\"}}"
+        let long_cur = std.json.Cursor.new(host_str_bytes(long_op).view_of())
+        let long_res = remote_ws_serve_workspace_op(long_cur.next_doc()?.get()?)
+        assert long_res.contains("\"matches\":[]")
+
+        // 2. P2 #8: Remote `agents.runtimeAccount` enriches `usage` from `subscription_machine_cache`
+        //    when remote `runtime.admin` returns `{ actions, auth }` without `usage`.
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let now = 1_767_200_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "primary-host", .Some(tmp.path()), server_platform(), now)?
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.create_dir_mode(bin_dir, 448u32)?
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        let hello_hex = pm270_frame_json_hex(1u32, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"connGen\":2}}")?
+        let acct_hex = pm270_frame_json_hex(
+            2u32,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"kind\":\"account\",\"account\":{\"actions\":[\"check\",\"login\",\"logout\"],\"auth\":{\"kind\":\"logged_in\",\"email\":\"dev@box.test\",\"plan\":\"pro\"}}}}",
+        )?
+        pm270_write_exec(
+            mock_ssh,
+            std.text.join([
+                "#!/bin/sh",
+                "for a in \"$$@\"; do if [ \"$$a\" = \"-G\" ]; then printf 'hostname acct.internal\\nport 22\\n'; exit 0; fi; done",
+                "printf 'YUKI-REMOTE v1 READY\\n'",
+                "python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1])); sys.stdout.buffer.flush(); sys.stdin.buffer.read()' \"$hello_hex$acct_hex\"",
+            ], "\n"),
+        )?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES ('m-acct', 'ssh', 'AcctBox', 'online', 'SHA256:fp-acct', '/home/acct', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, last_test_ok, created_at, updated_at)
+             VALUES ('sh-acct', 'm-acct', 'AcctBox', 'acct.internal', 22, 'manual', 1, 1000, 1000);
+             INSERT INTO ssh_connection (host_id, status, attempts, at)
+             VALUES ('sh-acct', 'connected', 1, 1000);
+             INSERT INTO ssh_host_runtime (host_id, conn_gen, updated_at)
+             VALUES ('sh-acct', 1, 1000);
+             INSERT INTO subscription_machine_cache (machine_id, readings_json, magpie_detected, magpie_unread, magpie_accounts_json, updated_at)
+             VALUES ('m-acct', '[{\"source\":\"codex\",\"status\":\"available\",\"plan\":\"pro\",\"rateLimited\":false,\"pools\":[{\"id\":\"5h\",\"label\":\"5-hour\",\"usedRatio\":0.42}]}]', 0, 0, '[]', 2000);",
+        )?
+        let _ = dssh_bump_conn_gen_tx(db, "sh-acct", now)?
+        dssh_upsert_connection_tx(db, "sh-acct", "connected", .None, .None, 0i64, now, true)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = std.sys.Env.snapshot()
+            .set("PATH", "$bin_dir:$old_path")?
+            .set("YUKI_SSH_CONFIG_DIR", tmp.path())?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let arg_cur = std.json.Cursor.new(host_str_bytes("{\"runtime\":\"codex\",\"machineId\":\"m-acct\"}").view_of())
+            let res = da_handle_runtime_account_v2(db, mut rt, arg_cur.next_doc()?.get()?, now)
+            let .Ok { result_json, .. } = res else { assert false; return }
+            let acct = std.json.Value.parse(result_json)?.get("account")?
+            let usage = acct.get("usage")?
+            assert usage.get("kind")?.as_str() == .Some("available")
+            assert usage.get("plan")?.as_str() == .Some("pro")
+            assert usage.get("windows")?.at(0)?.get("label")?.as_str() == .Some("5-hour")
+        }
+    }
+}

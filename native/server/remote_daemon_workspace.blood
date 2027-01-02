@@ -306,19 +306,13 @@ priv fn rws_handle_repos_scan(params: std.json.Cursor) -> Result<str, str> needs
     .Ok(w.finish())
 }
 
-priv fn rws_handle_project_workspace(
-    daemon_root: str,
-    params: std.json.Cursor,
-) -> Result<str, (i64, str)> needs { std.sys.Fs } {
-    let .Some(project_id) = acp_json_opt_str(params, "projectId") else {
-        return .Err((BROKER_ERR_BAD_REQUEST, "projectId must be a string"))
-    }
+pub fn rws_prepare_project_workspace_local(
+    base_root: str,
+    project_id: str,
+    raw_dirs: Vec<str>,
+) -> Result<(str, Vec<(str, str)>), (i64, str)> needs { std.sys.Fs } {
     if project_id.is_empty() {
         return .Err((BROKER_ERR_BAD_REQUEST, "projectId must be non-empty"))
-    }
-    let raw_dirs = match host_json_opt_str_array(params, "directories") {
-        .Ok(.Some(ds)) => ds,
-        _ => return .Err((BROKER_ERR_BAD_REQUEST, "project.workspace requires at least two directories")),
     }
     let unique: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -344,7 +338,7 @@ priv fn rws_handle_project_workspace(
     kw.end_array()
     let key = host_str_slice(host_sha256_str(kw.finish()), 0u64, 24u64)
 
-    let projects_root = std.path.join(daemon_root, "projects")
+    let projects_root = std.path.join(base_root, "projects")
     let cwd = std.path.join(projects_root, key)
     if (try std.sys.Fs.make_dir_all(cwd)) is .Err(err) {
         return .Err((BROKER_ERR_RUNTIME_ERROR, "Failed to create project workspace: ${err.kind.message()}"))
@@ -420,6 +414,24 @@ priv fn rws_handle_project_workspace(
             }
         },
         .Err(err) => return .Err((BROKER_ERR_RUNTIME_ERROR, err.kind.message())),
+    }
+    .Ok((cwd, links))
+}
+
+priv fn rws_handle_project_workspace(
+    daemon_root: str,
+    params: std.json.Cursor,
+) -> Result<str, (i64, str)> needs { std.sys.Fs } {
+    let .Some(project_id) = acp_json_opt_str(params, "projectId") else {
+        return .Err((BROKER_ERR_BAD_REQUEST, "projectId must be a string"))
+    }
+    let raw_dirs = match host_json_opt_str_array(params, "directories") {
+        .Ok(.Some(ds)) => ds,
+        _ => return .Err((BROKER_ERR_BAD_REQUEST, "project.workspace requires at least two directories")),
+    }
+    let (cwd, links) = match rws_prepare_project_workspace_local(daemon_root, project_id, raw_dirs) {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err(err),
     }
 
     let w = std.json.Writer.with_capacity(256)

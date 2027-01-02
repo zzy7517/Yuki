@@ -596,7 +596,7 @@ priv fn art_mcp_pull_remote_workspace_file(
         .Ok(route) => route,
         .Err((code, msg)) => return .Err("$code: $msg"),
     }
-    let client_opt = match try ssh_client_open_bridge(spec, .Some(env), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+    let client_opt = match try ssh_client_open_bridge(spec, .Some(env), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS, .Probe) {
         .Ok(c) => move c,
         .Err(err) => return .Err("machine_offline: ${err.format()}"),
     }

@@ -49,6 +49,6 @@ wrangler dev --local --ip 127.0.0.1 --port 8787 --var JOIN_SECRET:lan-secret
 
 ### 独立 Blood Host 的 Devbox 配对
 
-[设置页请求](../../native/server/domain_relay_devbox.blood)通过已连接的 SSH 目标，以严格主机密钥检查执行远端 `yuki-devbox offer` 或 `yuki-devbox pair`，由该命令访问独立 Host 的 [Unix 套接字](../../native/server/host_devbox.blood)。桌面连接用 `/pair`，手机扫码用 `/phone`。手机邀请由已连接中继的 Devbox 签发。更换 SSH 目标后须重新打开配对页。
+[设置页请求](../../native/server/domain_relay_devbox.blood)与 [Devbox WebSocket 隧道](../../native/server/host_boot_devbox_ws.blood)经唯一 SSH 路由 `ssh_resolve_spec_for_host`（携带 `<dataDir>/ssh/known_hosts` 与严格主机密钥检查 `StrictHostKeyChecking=yes`，无需目标主机先建立远端守护进程连接）执行远端 `yuki-devbox offer` / `yuki-devbox pair` / `yuki-devbox connect`，由该命令访问独立 Host 的 [Unix 套接字](../../native/server/host_devbox.blood)。桌面连接用 `/pair`，手机扫码用 `/phone`。手机邀请由已连接中继的 Devbox 签发。更换 SSH 目标后须重新打开配对页。见[复盘 270](../../postmortem/270-blood-ssh-infra-upgrade-devbox-parity.md)。
 
 启用中继时写入的 `devbox.autosetup.*` 是启动计划。远端仍需启动独立 Host，并具备支持 Unix 套接字的 `curl`。计划本身不会发放配对凭据。[离线测试](../../apps/host/test/blood-w13-08-devbox-relay.test.ts)用本地脚本替代 SSH 传输，验证设置页返回的码能在本地 Relay 兑换。

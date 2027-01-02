@@ -192,6 +192,7 @@ pub struct HostRuntimeState {
     pub is_loopback: bool = true
     pub pending_ops_broadcast: bool = false
     pub title_refines: Vec<ConvTitleRefineJob> = []
+    pub supervisor_cfg: Option<UpgradeSupervisorConfig> = .None
 }
 
 pub fn HostRuntimeState.new(
@@ -811,6 +812,144 @@ pub fn host_api_cancel_session_live(
     .Cancelled { receipt_json, events: move out_events }
 }
 
+/// Cancels any live host turn and settles any active task run / reply owned by a
+/// remote daemon session (`native_id`) before `sshHosts.stopSession` disposes it remotely.
+pub fn host_api_stop_remote_session_by_native_id(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    native_id: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let reason = "stopped from SSH host settings"
+    let matched_sids: Vec<str> = []
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if api_backend_native_id(s.backend) == native_id || s.session_id == native_id {
+            if !host_vec_contains_str(matched_sids, s.session_id) {
+                matched_sids.push(s.session_id.clone())
+            }
+        }
+    }
+    {
+        let q = db.prepare("SELECT id FROM session WHERE native_id = ?1 AND retired = 0;")?
+        defer q.finalize_quiet()
+        q.bind_text(1, native_id)?
+        while q.step()? is .Row {
+            let sid = q.column_text(0)?
+            if !sid.is_empty() && !host_vec_contains_str(matched_sids, sid) {
+                matched_sids.push(sid)
+            }
+        }
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    for i in 0..matched_sids.len() {
+        let sid = matched_sids[i]
+        match host_api_cancel_session_live(db, mut rt, sid, reason, now_ms) {
+            .Cancelled { events, .. } => {
+                for ev in move events { out_events.push(move ev) }
+            },
+            .NotLive => {
+                let task_ids: Vec<str> = []
+                let stopped_msgs: Vec<(str, DomainMessageRow)> = []
+                db.with_transaction() {
+                    let rq = db.prepare(
+                        "SELECT id, task_id FROM task_run
+                         WHERE session_id = ?1 AND status IN ('queued', 'starting', 'running');",
+                    )?
+                    defer rq.finalize_quiet()
+                    rq.bind_text(1, sid)?
+                    let runs: Vec<(str, str)> = []
+                    while rq.step()? is .Row {
+                        runs.push((rq.column_text(0)?, rq.column_text(1)?))
+                    }
+                    for ri in 0..runs.len() {
+                        let (rid, tid) = runs[ri]
+                        let _ = dt_finish_task_run_tx(db, tid, rid, "interrupted", .Some(reason.clone()), .None, .None, now_ms)?
+                        if !host_vec_contains_str(task_ids, tid) {
+                            task_ids.push(tid.clone())
+                        }
+                    }
+                    let mq = db.prepare(
+                        "SELECT m.id, m.conversation_id FROM message m
+                         JOIN participant p ON p.conversation_id = m.conversation_id AND p.agent_id = m.agent_id
+                         WHERE p.session_id = ?1 AND m.author = 'agent'
+                           AND m.status IN ('working', 'queued', 'waiting_for_input', 'stopping');",
+                    )?
+                    defer mq.finalize_quiet()
+                    mq.bind_text(1, sid)?
+                    let mrows: Vec<(str, str)> = []
+                    while mq.step()? is .Row {
+                        mrows.push((mq.column_text(0)?, mq.column_text(1)?))
+                    }
+                    for mi in 0..mrows.len() {
+                        let (mid, mcid) = mrows[mi]
+                        conv_steer_withdraw(db, mid)?
+                        let _ = conv_clear_native_ask(db, mid, .None, now_ms)?
+                        let mu = db.prepare(
+                            "UPDATE message SET status = 'stopped', revision = revision + 1, updated_at = ?1 WHERE id = ?2;",
+                        )?
+                        defer mu.finalize_quiet()
+                        mu.bind_i64(1, now_ms)?
+                        mu.bind_text(2, mid)?
+                        let _ = mu.step()?
+                        domain_conv_dequeue(db, mid)?
+                        if domain_conv_load_message(db, mid)? is .Some(loaded) {
+                            stopped_msgs.push((mcid.clone(), loaded))
+                        }
+                    }
+                }?
+                let conv_ids: Vec<str> = []
+                for smi in 0..stopped_msgs.len() {
+                    let mcid = stopped_msgs[smi].0
+                    if !host_vec_contains_str(conv_ids, mcid) {
+                        conv_ids.push(mcid.clone())
+                    }
+                }
+                for ci in 0..conv_ids.len() {
+                    let mcid = conv_ids[ci]
+                    let out = std.bytes.Bytes.with_capacity(256)
+                    out.push_str("{\"stopped\":[")
+                    let wrote: u64 = 0u64
+                    for smi in 0..stopped_msgs.len() {
+                        if stopped_msgs[smi].0 == mcid {
+                            if wrote > 0u64 { out.push_byte(',') }
+                            out.push_str(domain_conv_encode_message(stopped_msgs[smi].1))
+                            wrote += 1u64
+                        }
+                    }
+                    out.push_str("]}")
+                    out_events.push(HostWireOutboundEvent {
+                        target: "conversations.$mcid",
+                        name: "message:stopped",
+                        data_json: out.into_str_lossy(),
+                        at_ms: now_ms,
+                    })
+                }
+                for ti in 0..task_ids.len() {
+                    let tid = task_ids[ti]
+                    rt.task_output.clear_task(tid, now_ms, mut out_events)
+                    if domain_tasks_encode_detail(db, tid)? is .Some(detail) {
+                        out_events.push(HostWireOutboundEvent {
+                            target: "tasks",
+                            name: "task:updated",
+                            data_json: detail.clone(),
+                            at_ms: now_ms,
+                        })
+                        out_events.push(HostWireOutboundEvent {
+                            target: "tasks.$tid",
+                            name: "task:updated",
+                            data_json: detail,
+                            at_ms: now_ms,
+                        })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out_events
+}
+
 pub fn host_api_prepare_delete_session_live(
     mut rt: HostRuntimeState,
     session_id: str,
@@ -1135,6 +1274,7 @@ priv fn api_open_live_session(
     now_ms: i64,
     restricted_override: bool = false,
     effort_override: Option<str> = .None,
+    extra_dirs: Vec<str> = [],
 ) -> HostLiveSession needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if !rt.retirement.try_begin_session_open(row.id) {
         fail ServerError.InvalidArg { detail: "session '${row.id}' is already opening or letting go" }
@@ -1199,6 +1339,12 @@ priv fn api_open_live_session(
             fork_dirs = fm.additional_directories
             fork_session_opt = .Some(fm.fork_from)
             fork_anchor_opt = fm.fork_through
+        }
+    }
+    for edi in 0..extra_dirs.len() {
+        let ed = extra_dirs[edi]
+        if !ed.is_empty() && !host_vec_contains_str(fork_dirs, ed) {
+            fork_dirs.push(ed.clone())
         }
     }
     let rust_res = match row.project_id {

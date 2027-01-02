@@ -252,7 +252,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: leg_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "leg.sock"), binary_path: leg_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(leg_client) = (ssh_client_open_bridge(leg_spec, .None, .Some(sha.clone()), 1u64, 5_000u64)?) else { assert false; return }
+            let .Some(leg_client) = (ssh_client_open_bridge(leg_spec, .None, .Some(sha.clone()), 1u64, 5_000u64, .Owner)?) else { assert false; return }
             assert match dsched_remote_bind_client(db, mut leg_client, "ssh-dev") {
                 .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
                 _ => false,
@@ -283,7 +283,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: ok_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "ok.sock"), binary_path: ok_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(client) = (ssh_client_open_bridge(ok_spec, .None, .Some(sha.clone()), 2u64, 5_000u64)?) else { assert false; return }
+            let .Some(client) = (ssh_client_open_bridge(ok_spec, .None, .Some(sha.clone()), 2u64, 5_000u64, .Owner)?) else { assert false; return }
             defer client.close()
 
             // Spec serialization includes isolated profile + owner.
@@ -332,7 +332,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
 
             // Remote `schedules.runNow` (non-blocking start + event-loop poll): upserts, runs remotely, ingests finished receipt, ACKs!
             let .Some(rec_fresh) = dsched_get(db, "sched-rem-1")? else { assert false; return }
-            let .Some(rn_client) = (ssh_client_open_bridge(ok_spec, .None, .Some(sha.clone()), 2u64, 5_000u64)?) else { assert false; return }
+            let .Some(rn_client) = (ssh_client_open_bridge(ok_spec, .None, .Some(sha.clone()), 2u64, 5_000u64, .Owner)?) else { assert false; return }
             let rn_rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
             defer { let _ = host_api_shutdown_all(db, move rn_rt) }
             let (_, init_run_opt, init_evs) = match dsched_remote_run_now_start_client(db, mut rn_rt, move rn_client, rec_fresh, now + 5000) {
@@ -369,7 +369,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: ep2_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "ep2.sock"), binary_path: ep2_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(c2) = (ssh_client_open_bridge(ep2_spec, .None, .Some(sha.clone()), 3u64, 5_000u64)?) else { assert false; return }
+            let .Some(c2) = (ssh_client_open_bridge(ep2_spec, .None, .Some(sha.clone()), 3u64, 5_000u64, .Owner)?) else { assert false; return }
             defer c2.close()
             assert match dsched_remote_bind_client(db, mut c2, "ssh-dev") {
                 .Err(.Err { problem_code: .Some("machine_offline"), .. }) => true,
@@ -386,7 +386,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: busy_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "busy.sock"), binary_path: busy_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(c3) = (ssh_client_open_bridge(busy_spec, .None, .Some(sha), 4u64, 5_000u64)?) else { assert false; return }
+            let .Some(c3) = (ssh_client_open_bridge(busy_spec, .None, .Some(sha), 4u64, 5_000u64, .Owner)?) else { assert false; return }
             defer c3.close()
             assert dsched_remote_bind_client(db, mut c3, "ssh-dev").is_ok()
             assert match dsched_remote_guard_prepare_client(mut c3, "ssh-dev", "tok-busy", DschedRemoteGuardReq {
@@ -1344,7 +1344,7 @@ test "PM 269: non-blocking remote SSH schedules.runNow returns immediately, reje
 
         // 1. Start remote runNow BEFORE `release.flag` exists: MUST return immediately (non-blocking)
         //    and register the handle in `rt.pending_remote_schedules`!
-        let .Some(c1) = (ssh_client_open_bridge(spec, .None, .Some(sha.clone()), 1u64, 5_000u64)?) else { assert false; return }
+        let .Some(c1) = (ssh_client_open_bridge(spec, .None, .Some(sha.clone()), 1u64, 5_000u64, .Owner)?) else { assert false; return }
         let start_res = dsched_remote_run_now_start_client(db, mut rt, move c1, rec, now)
         assert match start_res {
             .Ok((_, _, evs)) => !evs.is_empty() && evs[0].name == "schedule:run_started",
@@ -1354,7 +1354,7 @@ test "PM 269: non-blocking remote SSH schedules.runNow returns immediately, reje
         assert rt.has_active_sessions()
 
         // 2. Concurrent `runNow` for the same schedule while in-flight MUST be refused with `busy`!
-        let .Some(c2) = (ssh_client_open_bridge(spec, .None, .Some(sha), 1u64, 5_000u64)?) else { assert false; return }
+        let .Some(c2) = (ssh_client_open_bridge(spec, .None, .Some(sha), 1u64, 5_000u64, .Owner)?) else { assert false; return }
         assert match dsched_remote_run_now_start_client(db, mut rt, move c2, rec, now + 10) {
             .Err(.Err { problem_code: .Some("busy"), .. }) => true,
             _ => false,

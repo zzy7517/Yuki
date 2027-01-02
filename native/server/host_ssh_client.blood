@@ -615,12 +615,19 @@ pub fn SshRemoteClient.close(move c: SshRemoteClient) needs { std.sys.Process, s
     let _ = wait_pid_gone(child_pid, 500)
 }
 
+@derive(Copy, Eq)
+pub enum SshBridgeHelloMode {
+    Owner
+    Probe
+}
+
 pub fn ssh_client_open_bridge(
     spec: HostRemoteSshSpec,
     ssh_env_opt: Option<Vec<str>>,
     expected_sha256: Option<str>,
     client_id: u64,
     sentinel_ms: u64,
+    hello_mode: SshBridgeHelloMode,
 ) -> Option<SshRemoteClient> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
     let cmd = dssh_build_bridge_cmd(spec.ssh_bin, spec.base_args, spec.binary_path, spec.socket_path)
     if ssh_env_opt is .Some(env_pairs) && !env_pairs.is_empty() {
@@ -683,7 +690,8 @@ pub fn ssh_client_open_bridge(
         last_seen_ns: now_ns, last_keepalive_ns: now_ns, seen: Map.new(), attached: Map.new(),
         pending_notifications: [], notes, ended_reason: .None,
     }
-    let hello_raw = match client.rpc_call("hello", "{}", 8_000u64) {
+    let hello_params = if hello_mode == .Probe { "{\"probe\":true,\"readOnly\":true}" } else { "{}" }
+    let hello_raw = match client.rpc_call("hello", hello_params, 8_000u64) {
         .Ok(r) => r,
         .Err(err) => { client.close(); fail ServerError.Process { detail: "remote daemon hello failed: ${err.message}" } },
     }
@@ -1719,8 +1727,16 @@ pub fn ssh_send_layer_package(
 // Section 7: Unified Reusable Machine RPC Entrypoint (Waves 3B/3C)
 // ============================================================================
 
+priv fn ssh_method_needs_owner_gen(method: str) -> bool {
+    method == "drain"
+        || method == "shutdown"
+        || method == "daemon.stop"
+        || (host_starts_with(method, "session.") && method != "session.list")
+        || host_starts_with(method, "pty.")
+}
+
 pub fn ssh_remote_open_for_machine(
-    db: SqliteDb, rt: HostRuntimeState, machine_id: str, auto_start: bool,
+    db: SqliteDb, rt: HostRuntimeState, machine_id: str, auto_start: bool, hello_mode: SshBridgeHelloMode,
 ) -> Result<(SshRemoteClient, HostRemoteSshSpec), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let target = match try execution_resolve_target(db, machine_id, .None, rt.writer_epoch) {
         .Ok(t) => t,
@@ -1734,7 +1750,7 @@ pub fn ssh_remote_open_for_machine(
         .Ok(triple) => triple,
         .Err(e) => return .Err(e),
     }
-    let opened = match ssh_open_connected_bridge(spec, expected_sha, ssh_env, auto_start) {
+    let opened = match ssh_open_connected_bridge(spec, expected_sha, ssh_env, auto_start, hello_mode) {
         .Ok(client) => move client,
         .Err(e) => return .Err(e),
     }
@@ -1779,7 +1795,8 @@ pub fn ssh_remote_machine_rpc(
     // Passive probes (`daemon.status`, `daemon.stop`) never auto-start an idle-exited daemon;
     // all operational RPCs auto-start the remote daemon on `no-daemon` (PM 240).
     let auto_start = method != "daemon.status" && method != "daemon.stop"
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, auto_start) {
+    let hello_mode = if ssh_method_needs_owner_gen(method) { SshBridgeHelloMode.Owner } else { SshBridgeHelloMode.Probe }
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, auto_start, hello_mode) {
         .Ok(pair) => move pair,
         .Err(e) => return .Err(e),
     }

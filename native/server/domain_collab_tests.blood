@@ -1277,13 +1277,25 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
             "{\"uri\":\"yuki://pair?v=2&code=TESTCODE\",\"expiresAt\":$pair_exp,\"inviteExpiresAt\":$pair_exp}",
             now + 720,
         )?
-        match domain_relay_devbox_dispatch(
-            db, mut rt, "relay", "devboxPair",
-            "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}",
-            owner, now + 730,
-        ) {
-            .Some(.Err { problem_code: .Some("devbox_pair_failed"), .. }) => (),
-            _ => assert false,
+        let mock_bin = std.path.join(tmp.path(), "mock-ssh-bin")
+        std.sys.Fs.create_dir_mode(mock_bin, 448u32)?
+        let mock_ssh = std.path.join(mock_bin, "ssh")
+        std.sys.Fs.write_atomic(mock_ssh, host_str_bytes("#!/bin/sh\nexit 1\n").view_of())?
+        let chmod_c = std.sys.command("chmod")
+        std.sys.arg(mut chmod_c, "755")
+        std.sys.arg(mut chmod_c, mock_ssh)
+        let _ = std.sys.Process.run_status(chmod_c)?
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let env_map = std.sys.Env.snapshot().set("PATH", "$mock_bin:$old_path")?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            match domain_relay_devbox_dispatch(
+                db, mut rt, "relay", "devboxPair",
+                "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}",
+                owner, now + 730,
+            ) {
+                .Some(.Err { problem_code: .Some("devbox_pair_failed"), .. }) => (),
+                _ => assert false,
+            }
         }
 
         // 7b. Regression (#677 #1): `relay.devbox` validates `url` and re-serializes ONLY canonical 8 `DevboxOffer` fields!

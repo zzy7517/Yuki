@@ -1198,6 +1198,7 @@ pub fn host_compose_chat_turn_prompt(
     memory_note_override: Option<str>,
     now_ms: i64,
     rust_res_opt: Option<RustProjectResolution> = .None,
+    workspace_note: Option<str> = .None,
 ) -> HostComposedTurnPrompt needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ServerError } {
     let .Some(conv) = host_db_get_conversation(db, conv_id)? else {
         fail ServerError.InvalidArg { detail: "conversation '$conv_id' not found" }
@@ -1337,8 +1338,11 @@ pub fn host_compose_chat_turn_prompt(
         }
     }
 
-    // Non-verbatim enrichments: Rust prompt note, `<project_facts_delta>`, `SharedReports`, `domain_memory_prompt_note`.
+    // Non-verbatim enrichments: project workspace note, Rust prompt note, `<project_facts_delta>`, `SharedReports`, `domain_memory_prompt_note`.
     let prefix = std.bytes.Bytes.with_capacity(512)
+    if workspace_note is .Some(wn) && !wn.is_empty() {
+        prefix.push_str(wn)
+    }
     let rust_note_chars: i64 = 0i64
     if rust_res.prompt_note is .Some(rnote) && !rnote.is_empty() {
         rust_note_chars = rnote.len().to_i64()

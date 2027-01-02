@@ -1052,7 +1052,7 @@ priv fn art_dom_remote_write_workspace(
         .Ok(s) => s,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let client_opt = match try ssh_client_open_bridge(spec, .Some(env), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+    let client_opt = match try ssh_client_open_bridge(spec, .Some(env), sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS, .Probe) {
         .Ok(c) => move c,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("machine_offline") },
     }
