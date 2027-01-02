@@ -87,17 +87,17 @@ export function foldProjects(
     if (selected.length === 0) {
       return;
     }
-    const next = new Set(preference.get());
-    for (const id of selected) {
-      if (add) {
-        next.add(id);
-      } else {
-        next.delete(id);
+    preference.update((current) => {
+      const next = new Set(current);
+      for (const id of selected) {
+        if (add) {
+          next.add(id);
+        } else {
+          next.delete(id);
+        }
       }
-    }
-    if (next.size !== preference.get().length) {
-      preference.set([...next]);
-    }
+      return next.size === current.length ? current : [...next];
+    });
   };
   if (!direct) {
     update(foldedProjects, ids, fold);

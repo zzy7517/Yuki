@@ -1,7 +1,6 @@
 import type { ThemeColors } from "@yuki/client-contracts/themes";
 import { isRecord, isList, parseJson } from "@yuki/json";
-import { signal, Storage } from "nsh";
-import { readStored } from "../services/stored";
+import { createStoredSignal } from "../services/stored";
 
 /**
  * Themes of the user's own, kept on this device: made here, read from a file another device
@@ -113,76 +112,61 @@ export function themeFile(theme: LocalTheme): string {
   );
 }
 
-const themes = signal<readonly LocalTheme[]>([]);
-
-let loaded = false;
-let chosen = false;
-
-function load(): void {
-  if (loaded) {
-    return;
+function parseStoredThemes(raw: string): readonly LocalTheme[] | undefined {
+  let saved: unknown = undefined;
+  try {
+    saved = parseJson(raw);
+  } catch {
+    return undefined;
   }
-  loaded = true;
-  void readStored(key)
-    .then((raw) => {
-      // A change made before storage answered is newer than what it held.
-      if (chosen || raw === null || raw === "") {
-        return;
-      }
-      const saved: unknown = parseJson(raw);
-      if (!isList(saved)) {
-        return;
-      }
-      themes.set(
-        saved.flatMap((item) => {
-          if (!isRecord(item)) {
-            return [];
-          }
-          const read = parseThemeFile(JSON.stringify(item));
-          const { id } = item;
-          return "theme" in read &&
-            read.theme &&
-            typeof id === "string" &&
-            id.startsWith("local-")
-            ? [{ ...read.theme, id }]
-            : [];
-        }),
-      );
-    })
-    .catch(() => {});
+  if (!isList(saved)) {
+    return undefined;
+  }
+  return saved.flatMap((item) => {
+    if (!isRecord(item)) {
+      return [];
+    }
+    const read = parseThemeFile(JSON.stringify(item));
+    const { id } = item;
+    return "theme" in read && typeof id === "string" && id.startsWith("local-")
+      ? [{ ...read.theme, id }]
+      : [];
+  });
 }
 
-function keep(next: readonly LocalTheme[]): void {
-  themes.set(next);
-  void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
-}
+const storedThemes = createStoredSignal<readonly LocalTheme[]>({
+  key,
+  initial: [],
+  parse: parseStoredThemes,
+});
 
 /** The user's themes, as they were added. */
 export function localThemes(): readonly LocalTheme[] {
-  load();
-  return themes();
+  return storedThemes.get();
 }
 
 /** Adds a theme, or replaces the one with its id. The caller names one a file left unnamed. */
 export function addLocalTheme(
   theme: Omit<LocalTheme, "id"> & { id?: string },
 ): LocalTheme {
-  load();
-  chosen = true;
   const added: LocalTheme = {
     id: theme.id ?? `local-${crypto.randomUUID()}`,
     name: theme.name,
     light: theme.light,
     dark: theme.dark,
   };
-  keep([...localThemes().filter((one) => one.id !== added.id), added]);
+  storedThemes.update((current) => [
+    ...current.filter((one) => one.id !== added.id),
+    added,
+  ]);
   return added;
 }
 
 export function removeLocalTheme(id: string): void {
-  load();
-  chosen = true;
-  keep(localThemes().filter((one) => one.id !== id));
+  storedThemes.update((current) => {
+    const next = current.filter((one) => one.id !== id);
+    return next.length === current.length ? current : next;
+  });
 }
 
 /** The theme `local:<id>` names, or undefined for any other id. */

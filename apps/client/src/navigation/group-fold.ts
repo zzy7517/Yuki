@@ -49,5 +49,7 @@ export function setSectionFolded(
   section: GroupSectionName,
   value: boolean,
 ): void {
-  folded.set({ ...folded.get(), [section]: value });
+  folded.update((current) =>
+    current[section] === value ? current : { ...current, [section]: value },
+  );
 }

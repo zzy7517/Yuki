@@ -55,7 +55,7 @@ export function createNotificationPreferences() {
     parse: parseNotifications,
   });
   const patch = (next: Partial<NotificationState>): void => {
-    stored.set({ ...stored.get(), ...next });
+    stored.update((current) => ({ ...current, ...next }));
   };
   return {
     system: () => stored.get().system,
@@ -80,12 +80,16 @@ export function createNotificationPreferences() {
     },
     muted: (id: string) => stored.get().muted.includes(id),
     setMuted(id: string, next: boolean): void {
-      const current = stored.get().muted;
-      if (next === current.includes(id)) {
-        return;
-      }
-      patch({
-        muted: next ? [...current, id] : current.filter((one) => one !== id),
+      stored.update((current) => {
+        if (next === current.muted.includes(id)) {
+          return current;
+        }
+        return {
+          ...current,
+          muted: next
+            ? [...current.muted, id]
+            : current.muted.filter((one) => one !== id),
+        };
       });
     },
   };

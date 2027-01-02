@@ -27,22 +27,14 @@ import {
   spawn as spawnChild,
 } from "process";
 
-import {
-  cleanup,
-  context,
-  effect,
-  platform,
-  signal,
-  Storage,
-  untracked,
-} from "nsh";
+import { cleanup, context, effect, platform, signal, untracked } from "nsh";
 import { packagedBrowserAgentCommand } from "../../packaged-host-bootstrap";
 import { uiText } from "../i18n";
 import { isFlatpak } from "./flatpak";
 import type { useHost } from "./host";
 import { hostIdentity } from "./host-storage-key";
 import { logProblem, problemText } from "./problem-text";
-import { readStored } from "./stored";
+import { createStoredSignal } from "./stored";
 
 const STORAGE_KEY = "yuki.desktopBrowserNode";
 const DEFAULT_HOST_KEY = "__default__";
@@ -224,21 +216,15 @@ export function createBrowserHostBridge(
   const canRun = options.canRun ?? (isDesktop && !isFlatpak);
   const resolveCommand = options.command ?? packagedBrowserAgentCommand;
   const spawnProc = options.spawnProcess ?? spawnChild;
-  const loadStored =
-    options.loadStored ?? readStored.bind(undefined, STORAGE_KEY);
-  const saveStored =
-    options.saveStored ??
-    (async (raw: string): Promise<void> => {
-      try {
-        await Storage.setItem(STORAGE_KEY, raw);
-      } catch {
-        // A missing local preference store cannot prevent this node from running.
-      }
-    });
 
-  const persisted = signal<PersistedDesktopBrowserNodeState>(
-    DEFAULT_PERSISTED_STATE,
-  );
+  const persisted = createStoredSignal<PersistedDesktopBrowserNodeState>({
+    key: STORAGE_KEY,
+    initial: DEFAULT_PERSISTED_STATE,
+    eager: canRun,
+    parse: (raw) => parsePersistedDesktopBrowserNodeState(raw),
+    ...(options.loadStored ? { read: options.loadStored } : {}),
+    ...(options.saveStored ? { write: options.saveStored } : {}),
+  });
   const status = signal<DesktopBrowserNodeStatus>("off");
   const nodeId = signal<string | undefined>();
   const browserVersion = signal<string | undefined>();
@@ -249,7 +235,7 @@ export function createBrowserHostBridge(
   const currentHostKey = (): string =>
     hostIdentity(host.address?.()) ?? DEFAULT_HOST_KEY;
   const config = (): DesktopBrowserNodeConfig => {
-    const state = persisted();
+    const state = canRun ? persisted.get() : DEFAULT_PERSISTED_STATE;
     return {
       enabled: state.enabledHosts.includes(currentHostKey()),
       mode: state.mode,
@@ -265,7 +251,6 @@ export function createBrowserHostBridge(
   let offCommandEvent: (() => void) | undefined;
   let offTargetSub: (() => void) | undefined;
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
-  let hydrated = false;
   let lastSessionKey: string | null = null;
   let lastWire: ReturnType<typeof host.subscriptionWire> = undefined;
 
@@ -274,11 +259,6 @@ export function createBrowserHostBridge(
       ? host.status() === "open"
       : host.state().status === "open";
   const canEnable = (): boolean => canRun && host.can("browserHost.register");
-
-  function saveState(next: PersistedDesktopBrowserNodeState): void {
-    persisted.set(next);
-    void saveStored(JSON.stringify(next));
-  }
 
   function clearStartupTimer(): void {
     if (startupTimer !== undefined) {
@@ -579,21 +559,6 @@ export function createBrowserHostBridge(
     });
   }
 
-  // Hydrate persisted preference once; remains OFF unless user previously opted in for this host.
-  if (canRun) {
-    void loadStored()
-      .then((raw) => {
-        if (disposed || hydrated) {
-          return;
-        }
-        hydrated = true;
-        persisted.set(parsePersistedDesktopBrowserNodeState(raw));
-      })
-      .catch(() => {
-        hydrated = true;
-      });
-  }
-
   // Synchronize companion & host registration with explicit toggle, host status, wire epoch, and config.
   effect(() => {
     const hostKey = currentHostKey();
@@ -666,15 +631,19 @@ export function createBrowserHostBridge(
     diagnostics: () => diagnostics(),
     error: () => error(),
     setEnabled(enabled: boolean): void {
-      hydrated = true;
-      const prev = untracked(persisted);
       const hostKey = untracked(currentHostKey);
-      const nextHosts = enabled
-        ? [...new Set([...prev.enabledHosts, hostKey])]
-        : prev.enabledHosts.filter((item) => item !== hostKey);
-      saveState({
-        ...prev,
-        enabledHosts: nextHosts,
+      persisted.update((prev) => {
+        const hasHost = prev.enabledHosts.includes(hostKey);
+        if (enabled === hasHost) {
+          return prev;
+        }
+        const nextHosts = enabled
+          ? [...prev.enabledHosts, hostKey]
+          : prev.enabledHosts.filter((item) => item !== hostKey);
+        return {
+          ...prev,
+          enabledHosts: nextHosts,
+        };
       });
     },
     updateConfig(
@@ -682,21 +651,30 @@ export function createBrowserHostBridge(
         Pick<DesktopBrowserNodeConfig, "mode" | "attachPort" | "label">
       >,
     ): void {
-      hydrated = true;
-      const prev = untracked(persisted);
-      const nextPort =
-        patch.attachPort !== undefined && isValidLoopbackPort(patch.attachPort)
-          ? patch.attachPort
-          : prev.attachPort;
-      const nextLabel =
-        patch.label !== undefined
-          ? patch.label.trim().slice(0, 64)
-          : prev.label;
-      saveState({
-        enabledHosts: prev.enabledHosts,
-        mode: patch.mode ?? prev.mode,
-        attachPort: nextPort,
-        label: nextLabel,
+      persisted.update((prev) => {
+        const nextMode = patch.mode ?? prev.mode;
+        const nextPort =
+          patch.attachPort !== undefined &&
+          isValidLoopbackPort(patch.attachPort)
+            ? patch.attachPort
+            : prev.attachPort;
+        const nextLabel =
+          patch.label !== undefined
+            ? patch.label.trim().slice(0, 64)
+            : prev.label;
+        if (
+          nextMode === prev.mode &&
+          nextPort === prev.attachPort &&
+          nextLabel === prev.label
+        ) {
+          return prev;
+        }
+        return {
+          enabledHosts: prev.enabledHosts,
+          mode: nextMode,
+          attachPort: nextPort,
+          label: nextLabel,
+        };
       });
     },
     restart(): void {

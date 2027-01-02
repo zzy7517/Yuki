@@ -20,17 +20,20 @@ export interface WorkSection {
 }
 
 function fold(ids: string[], close: boolean): void {
-  const next = new Set(foldedTasks.get());
-  for (const id of ids) {
-    if (close) {
-      next.add(id);
-    } else {
-      next.delete(id);
+  if (ids.length === 0) {
+    return;
+  }
+  foldedTasks.update((current) => {
+    const next = new Set(current);
+    for (const id of ids) {
+      if (close) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
     }
-  }
-  if (next.size !== foldedTasks.get().length) {
-    foldedTasks.set([...next]);
-  }
+    return next.size === current.length ? current : [...next];
+  });
 }
 
 export function createWorkList(
