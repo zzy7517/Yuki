@@ -1785,10 +1785,9 @@ priv fn dsched_handle_run_now(
         .Ok(pid) => pid,
         .Err(err) => return dsched_db_err(err),
     }
-    // M-074: Remote schedules execute via remote daemon `schedules.upsert` + `schedules.runNow`.
+    // M-074: Remote schedules execute non-blockingly via `dsched_remote_run_now_start`.
     if !sched_is_primary_machine(current.machine_id, primary_outer) {
-        if dsched_guard_for_rec(db, rt, .PauseSchedule, current, false) is .Some(err) { return err }
-        let (updated_sched, finished_run, events) = match dsched_remote_run_now(db, rt, current, now_ms) {
+        let (updated_sched, run_opt, events) = match dsched_remote_run_now_start(db, mut rt, current, now_ms) {
             .Ok(v) => v,
             .Err(err) => return err,
         }
@@ -1796,7 +1795,10 @@ priv fn dsched_handle_run_now(
             .Ok(v) => v,
             .Err(err) => return dsched_db_err(err),
         }
-        let run_json = dsched_encode_run_view(finished_run)
+        let run_json = match run_opt {
+            .Some(r) => dsched_encode_run_view(r),
+            .None => "null",
+        }
         return .Ok { result_json: "{\"schedule\":$sched_json,\"run\":$run_json}", events }
     }
 

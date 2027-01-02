@@ -29,7 +29,7 @@ SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--st
 
 ### 已连接机器的运行方式
 
-[连接路由](../../native/server/host_ssh_client_route.blood)统一核对连接代次、私有 known_hosts、控制套接字和程序指纹。探测和聊天遇到 `no-daemon` 可请求启动，只有取得启动锁的 [broker_check_address](../../native/server/broker_lock.blood) 能核对并清理失效套接字。
+[连接路由](../../native/server/host_ssh_client_route.blood)经唯一入口 `ssh_resolve_spec_for_host` 统一核对连接代次、私有 `known_hosts`、控制套接字和程序指纹，供常规远端 RPC、[订阅额度](../../native/server/subscription_probe.blood)、[Magpie](../../native/server/magpie.blood) 与 Devbox 通道共用。非会话短连接桥接以只读 `probe` 方式发送 `hello`，不推进远端守护进程 `conn_gen`。探测、额度与聊天遇到 `no-daemon` 可请求启动，只有取得启动锁的 [broker_check_address](../../native/server/broker_lock.blood) 能核对并清理失效套接字。多目录项目直聊经 `project.workspace` 准备统一软链工作区与 `AGENTS.md`；从设置页执行 `sshHosts.stopSession` 会在远端销毁前先结算本机活跃聊天回复与任务运行。见[复盘 270](../../postmortem/270-blood-ssh-infra-upgrade-devbox-parity.md)。
 
 [远端守护进程](../../native/server/remote_daemon.blood)允许 `~/.yuki-remote` 或 `--root` 通过软链接放到数据盘。启动时解析链接，确认目标是当前用户拥有的私有目录（`0700` 或更严格），用解析后的路径读写状态。套接字保留原地址。见[复盘 246](../../postmortem/246-remote-session-linked-root.md)。
 

@@ -1290,7 +1290,8 @@ test "W3C11 regression: usage custom price mutations reprice stored usage rows a
         assert k2 == 1i64 && c2 < 0.0001
 
         // Shared `dusage_evaluate_row` agrees with repriced SQLite `usage.cost`!
-        let (customs, cat) = domain_usage_load_pricing_for(db, tmp.path(), "")?
+        let customs = dusage_load_custom_prices(db)?
+        let cat = dusage_load_effective_catalog(tmp.path(), "")
         let ev = dusage_evaluate_row(
             DusageRawRow {
                 at: now, agent_id: .None, provider: "acme", model: "acme-pro-1",
@@ -1375,7 +1376,7 @@ test "W3C11 regression: antigravity:gemini-4-neon pricing, write-time cost/price
         let _ = host_apply_migrations(db, host_embedded_migrations())?
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
-        dusage_warm_catalog_cache(mut rt.subs)
+        dusage_ensure_catalog_cached(mut rt.subs)
         let now = 1_770_000_000_000i64
 
         // 1. Bundled catalog prices `antigravity:gemini-4-neon` and `acp.devbox:claude-opus-4-6`.
@@ -1442,8 +1443,9 @@ test "W3C11 regression: antigravity:gemini-4-neon pricing, write-time cost/price
         let out1 = host_db_dispatch_commit_and_ack(db, dk1, f1, c1, .None, rt.subs.pricing_catalog)?
         assert out1 is .Committed { .. }
 
-        // Write-time pricing MUST populate `price_known = 1` and exact USD cost immediately on commit!
+        // Write-time pricing MUST populate `price_known = 1`, exact USD cost, AND strip `<provider>:` prefix on insert!
         assert db.query_i64("SELECT price_known FROM usage WHERE turn_id = 't-agy-1';")? == 1i64
+        assert host_sql_query_opt_text_1(db, "SELECT model FROM usage WHERE turn_id = ?1;", "t-agy-1")? == .Some("gemini-4-neon")
         let cost_txt = host_sql_query_opt_text_1(db, "SELECT CAST(cost AS TEXT) FROM usage WHERE turn_id = ?1;", "t-agy-1")? ?? "0"
         let cost_val = std.num.parse_f64(cost_txt)?
         // (100k*3 + 10k*15 + 200k*0.15) / 1e6 = 0.48
@@ -1504,6 +1506,34 @@ test "W3C11 regression: antigravity:gemini-4-neon pricing, write-time cost/price
         )?
         let .Some(snap) = domain_usage_project_state(db, rt, "usage", false, now + 30i64) else { assert false; return }
         assert !snap.sections[3].json.contains("\"unpriced\":1")
-        assert snap.sections[3].json.contains("\"model\":\"antigravity:gemini-4-neon\"")
+        assert snap.sections[3].json.contains("\"model\":\"gemini-4-neon\"")
+
+        // 6. Open-time resolved ACP model (`session/new` currentModelId) MUST be persisted into
+        //    SQLite `session.model` (replacing alias `claude:opus`) so restarts never revert to alias.
+        let open_model_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-cl-open","models":{"currentModelId":"claude-opus-4-6"}}}\n'
+      ;;
+  esac
+done
+"#
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-cl-alias', 'ClaudeAlias', 'claude', 'claude:opus', 'primary', 1, 1);
+             INSERT INTO session (id, agent_id, runtime, cwd, model, last_seq, purpose, created_at, updated_at)
+               VALUES ('sess-cl-alias', 'ag-cl-alias', 'claude', '${tmp.path()}', 'claude:opus', 0, 'chat', 1, 1);",
+        )?
+        let rt_open = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", open_model_script], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_open) }
+        let .Some(cl_srow) = host_db_get_session(db, "sess-cl-alias")? else { assert false; return }
+        let opened = api_open_live_session(db, mut rt_open, cl_srow, .Chat, .None, .None, .None, now + 40i64, false, .None)?
+        assert opened.model == "claude-opus-4-6"
+        rt_put_session(mut rt_open, move opened)
+        assert host_sql_query_opt_text_1(db, "SELECT model FROM session WHERE id = ?1;", "sess-cl-alias")? == .Some("claude-opus-4-6")
     }
 }

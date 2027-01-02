@@ -140,6 +140,43 @@ priv fn art_prev_parse_ip_addr_out(text: str) -> Vec<(str, str)> {
     out
 }
 
+/// Parses BSD/macOS `ifconfig` output into `(iface_name, ipv4)` candidates for
+/// `art_prev_pick_lan_ipv4_from` so virtual bridges (`bridge100`, `vmnet*`, etc.) are filtered.
+pub fn art_prev_parse_ifconfig_out(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = text.len()
+    let pos: u64 = 0
+    let cur_iface = ""
+    while pos < n {
+        let line_end = host_str_find_byte(text, '\n', pos) ?? n
+        let raw_line = host_str_slice(text, pos, line_end)
+        pos = line_end + 1
+        if raw_line.is_empty() { continue }
+        let first = raw_line.byte(0)
+        if first != ' ' && first != '\t' {
+            if host_str_find_byte(raw_line, ':', 0u64) is .Some(cpos) && cpos > 0u64 {
+                cur_iface = host_str_slice(raw_line, 0u64, cpos).trim()
+            } else {
+                cur_iface = ""
+            }
+            continue
+        }
+        if cur_iface.is_empty() { continue }
+        let trimmed = raw_line.trim()
+        if host_starts_with(trimmed, "inet ") {
+            let after = host_str_slice(trimmed, 5u64, trimmed.len()).trim()
+            let end_ip = for k in 0..after.len() {
+                let c = after.byte(k)
+                if c == ' ' || c == '\t' || c == '/' || c == '\r' { break k }
+            } else { after.len() }
+            if end_ip > 0u64 {
+                out.push((cur_iface.clone(), host_str_slice(after, 0u64, end_ip)))
+            }
+        }
+    }
+    out
+}
+
 /// Discovers a non-bridge RFC 1918 private IPv4 address on this machine.
 pub fn art_prev_pick_lan_ipv4() -> Option<str> needs { std.sys.Net, std.sys.Process } {
     if std.os.linux() {
@@ -151,10 +188,15 @@ pub fn art_prev_pick_lan_ipv4() -> Option<str> needs { std.sys.Net, std.sys.Proc
         std.sys.timeout(mut cmd, 2_000_000_000u64)
         if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
             if out.status is .Code { code: 0u8 } {
-                let parsed = art_prev_parse_ip_addr_out(out.stdout)
-                if art_prev_pick_lan_ipv4_from(parsed) is .Some(ip) {
-                    return .Some(ip)
-                }
+                return art_prev_pick_lan_ipv4_from(art_prev_parse_ip_addr_out(out.stdout))
+            }
+        }
+    } else if std.os.macos() {
+        let cmd = std.sys.command("ifconfig")
+        std.sys.timeout(mut cmd, 2_000_000_000u64)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            if out.status is .Code { code: 0u8 } {
+                return art_prev_pick_lan_ipv4_from(art_prev_parse_ifconfig_out(out.stdout))
             }
         }
     }

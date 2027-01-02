@@ -198,10 +198,10 @@ pub fn domain_usage_dispatch(
         return .Some(dusage_handle_refresh_pricing(db, mut rt, now_ms))
     }
     if action == "setCustomPrice" {
-        return .Some(dusage_handle_set_custom_price(db, rt, doc, now_ms))
+        return .Some(dusage_handle_set_custom_price(db, mut rt, doc, now_ms))
     }
     if action == "deleteCustomPrice" {
-        return .Some(dusage_handle_delete_custom_price(db, rt, doc, now_ms))
+        return .Some(dusage_handle_delete_custom_price(db, mut rt, doc, now_ms))
     }
     .None
 }
@@ -437,22 +437,10 @@ pub fn dusage_evaluate_row(
     }
 }
 
-/// Evaluates `(cost, price_known)` for a single `INSERT INTO usage` row using the caller's
-/// loaded custom price overrides and optional effective catalog (falling back to the offline
-/// built-in catalog when `.None`), honoring PM 200 `provider_cost` priority and context tiers.
-pub fn dusage_price_for_insert(
-    row: DusageRawRow,
-    customs: Vec<DusageCustomPrice>,
-    pricing: Option<DusageCatalog>,
-) -> (f64, i64) {
-    let ev = match pricing {
-        .Some(cat) => dusage_evaluate_row(row, customs, cat),
-        .None => {
-            let fallback = dusage_builtin_catalog()
-            dusage_evaluate_row(row, customs, fallback)
-        },
-    }
-    (ev.cost, if ev.price_known { 1i64 } else { 0i64 })
+/// Returns `.Some(dusage_builtin_catalog())` once outside per-row insert loops only when
+/// no cached effective catalog was supplied by the caller (zero clones of the 317-provider catalog).
+pub fn dusage_fallback_catalog_if_needed(pricing: Option<DusageCatalog>) -> Option<DusageCatalog> {
+    if pricing.is_none() { .Some(dusage_builtin_catalog()) } else { .None }
 }
 
 priv fn dusage_floor_div(a: i64, b: i64) -> i64 {
@@ -1072,18 +1060,6 @@ priv fn dusage_build_state_snapshot_with_catalog(
 // 3 Canonical P0 Operation Handlers
 // ============================================================================
 
-/// Loads custom price overrides from `usage_custom_price` and the effective pricing catalog
-/// (bundled + `<dataDir>/pricing-cache.json`) for repricing and usage projections.
-priv fn domain_usage_load_pricing_for(
-    db: SqliteDb,
-    data_dir: str,
-    checkout_dir: str,
-) -> (Vec<DusageCustomPrice>, DusageCatalog) needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let customs = dusage_load_custom_prices(db)?
-    let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
-    (customs, catalog)
-}
-
 /// Re-evaluates stored `usage.cost` and `usage.price_known` columns against current
 /// `usage_custom_price` overrides + effective `models.dev` catalog (preserving PM 200
 /// `provider_cost` priority) so SQL projections in conversations, tasks, and swarms
@@ -1167,15 +1143,6 @@ pub fn domain_usage_reprice_rows_with_catalog(
     updates.len()
 }
 
-pub fn domain_usage_reprice_rows(
-    db: SqliteDb,
-    data_dir: str,
-    checkout_dir: str,
-) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
-    domain_usage_reprice_rows_with_catalog(db, catalog)?
-}
-
 priv fn dusage_handle_refresh_pricing(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1186,12 +1153,13 @@ priv fn dusage_handle_refresh_pricing(
         .Ok(_) | .Err(_) => (),
     }
     let res = dusage_refresh_live_catalog(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms)
-    let fresh_cat = dusage_load_effective_catalog(rt.subs.data_dir, rt.subs.default_cwd)
-    match try domain_usage_reprice_rows_with_catalog(db, fresh_cat) {
-        .Ok(_) | .Err(_) => (),
+    rt.subs.pricing_catalog_fp = ""
+    dusage_ensure_catalog_cached(mut rt.subs)
+    if rt.subs.pricing_catalog is .Some(fresh_cat) {
+        match try domain_usage_reprice_rows_with_catalog(db, fresh_cat) {
+            .Ok(_) | .Err(_) => (),
+        }
     }
-    rt.subs.pricing_catalog_fp = dusage_cache_fingerprint(rt.subs.data_dir, rt.subs.default_cwd)
-    rt.subs.pricing_catalog = .Some(move fresh_cat)
     let w = std.json.Writer.with_capacity(160)
     w.begin_object()
     w.field_bool("ok", res.ok)
@@ -1218,7 +1186,7 @@ priv fn dusage_handle_refresh_pricing(
 
 priv fn dusage_handle_set_custom_price(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
@@ -1282,8 +1250,11 @@ priv fn dusage_handle_set_custom_price(
     if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
-        .Ok(_) | .Err(_) => (),
+    dusage_ensure_catalog_cached(mut rt.subs)
+    if rt.subs.pricing_catalog is .Some(cat) {
+        match try domain_usage_reprice_rows_with_catalog(db, cat) {
+            .Ok(_) | .Err(_) => (),
+        }
     }
 
     let saved = DusageCustomPrice {
@@ -1311,7 +1282,7 @@ priv fn dusage_handle_set_custom_price(
 
 priv fn dusage_handle_delete_custom_price(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
@@ -1340,8 +1311,11 @@ priv fn dusage_handle_delete_custom_price(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     if removed {
-        match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
-            .Ok(_) | .Err(_) => (),
+        dusage_ensure_catalog_cached(mut rt.subs)
+        if rt.subs.pricing_catalog is .Some(cat) {
+            match try domain_usage_reprice_rows_with_catalog(db, cat) {
+                .Ok(_) | .Err(_) => (),
+            }
         }
     }
     let res_json = "{\"removed\":${if removed { "true" } else { "false" }}}"

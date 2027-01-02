@@ -252,8 +252,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: leg_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "leg.sock"), binary_path: leg_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(leg_client) = (ssh_client_open_bridge(leg_spec, .None, .Some(sha.clone()), 1u64, 5_000u64)?) else { assert false; return }
-            defer leg_client.close()
+            let .Some(leg_client) = (ssh_client_open_bridge(leg_spec, .None, .Some(sha.clone()), 1u64, 5_000u64, .Owner)?) else { assert false; return }
             assert match dsched_remote_bind_client(db, mut leg_client, "ssh-dev") {
                 .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
                 _ => false,
@@ -266,7 +265,9 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
                 _ => false,
             }
-            assert match dsched_remote_run_now_client(db, mut leg_client, rec1, now) {
+            let leg_rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move leg_rt) }
+            assert match dsched_remote_run_now_start_client(db, mut leg_rt, move leg_client, rec1, now) {
                 .Err(.Err { problem_code: .Some("remote_upgrade_required"), .. }) => true,
                 _ => false,
             }
@@ -282,7 +283,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: ok_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "ok.sock"), binary_path: ok_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(client) = (ssh_client_open_bridge(ok_spec, .None, .Some(sha.clone()), 2u64, 5_000u64)?) else { assert false; return }
+            let .Some(client) = (ssh_client_open_bridge(ok_spec, .None, .Some(sha.clone()), 2u64, 5_000u64, .Owner)?) else { assert false; return }
             defer client.close()
 
             // Spec serialization includes isolated profile + owner.
@@ -329,17 +330,28 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
             assert dsched_remote_guard_apply_client(mut client, "ssh-dev", "tok-g1", "busy").is_ok()
             dsched_remote_guard_release_client(mut client, "tok-g1")
 
-            // Remote `schedules.runNow`: upserts, runs remotely, ingests finished receipt, ACKs!
+            // Remote `schedules.runNow` (non-blocking start + event-loop poll): upserts, runs remotely, ingests finished receipt, ACKs!
             let .Some(rec_fresh) = dsched_get(db, "sched-rem-1")? else { assert false; return }
-            let (_, manual_run, evs) = match dsched_remote_run_now_client(db, mut client, rec_fresh, now + 5000) {
+            let .Some(rn_client) = (ssh_client_open_bridge(ok_spec, .None, .Some(sha.clone()), 2u64, 5_000u64, .Owner)?) else { assert false; return }
+            let rn_rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rn_rt) }
+            let (_, init_run_opt, init_evs) = match dsched_remote_run_now_start_client(db, mut rn_rt, move rn_client, rec_fresh, now + 5000) {
                 .Ok(v) => v,
                 .Err(_) => { assert false; return },
             }
+            let all_evs = init_evs
+            let poll_dl = std.sys.Clock.now() + 5_000_000_000u64
+            while !rn_rt.pending_remote_schedules.is_empty() && std.sys.Clock.now() < poll_dl {
+                domain_schedules_poll_remote_run_now(db, mut rn_rt, now + 5100, mut all_evs)
+            }
+            assert rn_rt.pending_remote_schedules.is_empty()
+            let .Some(manual_run) = dsched_get_run(db, "rem-run-manual-1")? else { assert false; return }
+            let _ = init_run_opt
             assert manual_run.id == "rem-run-manual-1"
             assert manual_run.status == "succeeded"
             assert manual_run.trigger == "manual"
             assert manual_run.conversation_id.is_some()
-            assert evs.len() >= 2u64
+            assert all_evs.len() >= 2u64
 
             // Remote `schedules.delete`!
             assert match dsched_remote_delete_client(db, mut client, "ssh-dev", "sched-rem-1") {
@@ -357,7 +369,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: ep2_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "ep2.sock"), binary_path: ep2_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(c2) = (ssh_client_open_bridge(ep2_spec, .None, .Some(sha.clone()), 3u64, 5_000u64)?) else { assert false; return }
+            let .Some(c2) = (ssh_client_open_bridge(ep2_spec, .None, .Some(sha.clone()), 3u64, 5_000u64, .Owner)?) else { assert false; return }
             defer c2.close()
             assert match dsched_remote_bind_client(db, mut c2, "ssh-dev") {
                 .Err(.Err { problem_code: .Some("machine_offline"), .. }) => true,
@@ -374,7 +386,7 @@ test "W3B-8 M-074: Remote SSH schedules bind, guard, sync, upsert, delete, pullR
                 ssh_bin: busy_ssh, base_args: [], remote_root: tmp.path(),
                 socket_path: std.path.join(tmp.path(), "busy.sock"), binary_path: busy_py, remote_home: .Some(tmp.path()),
             }
-            let .Some(c3) = (ssh_client_open_bridge(busy_spec, .None, .Some(sha), 4u64, 5_000u64)?) else { assert false; return }
+            let .Some(c3) = (ssh_client_open_bridge(busy_spec, .None, .Some(sha), 4u64, 5_000u64, .Owner)?) else { assert false; return }
             defer c3.close()
             assert dsched_remote_bind_client(db, mut c3, "ssh-dev").is_ok()
             assert match dsched_remote_guard_prepare_client(mut c3, "ssh-dev", "tok-busy", DschedRemoteGuardReq {
@@ -1236,5 +1248,136 @@ test "w3b8 regression (#155 A#7): offline remote schedules.update fails closed w
         assert upd is .Some(.Err { problem_code: .Some("machine_offline"), .. })
         assert db.query_text("SELECT name FROM schedule WHERE id = 'sched-off-1';")? == "Remote Nightly"
         assert db.query_text("SELECT status FROM schedule WHERE id = 'sched-off-1';")? == "active"
+    }
+}
+
+priv fn w3b8_mock_async_run_now_daemon_py(release_flag: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import json, os, struct, sys, time\n")
+    b.push_str("SHA = 'c' * 64\n")
+    b.push_str("CAPS = ['hello','schedules.bind','schedules.guard','schedules.sync','schedules.upsert','schedules.delete','schedules.pullRuns','schedules.runNow']\n")
+    b.push_str("FLAG = ")
+    b.push_str(std.json.encode<str>(release_flag))
+    b.push_str("\n")
+    b.push_str("sys.stdout.buffer.write(b'YUKI-REMOTE v1 READY\\n'); sys.stdout.buffer.flush()\n")
+    b.push_str("fid = 1\n")
+    b.push_str("def send_json(obj):\n")
+    b.push_str("    global fid\n")
+    b.push_str("    p = json.dumps(obj, separators=(',', ':')).encode('utf-8')\n")
+    b.push_str("    sys.stdout.buffer.write(struct.pack('>BIII', 1, fid, 0, len(p)) + p)\n")
+    b.push_str("    fid += 1; sys.stdout.buffer.flush()\n")
+    b.push_str("def read_exact(n):\n")
+    b.push_str("    buf = bytearray()\n")
+    b.push_str("    while len(buf) < n:\n")
+    b.push_str("        c = sys.stdin.buffer.read(n - len(buf))\n")
+    b.push_str("        if not c: return None\n")
+    b.push_str("        buf.extend(c)\n")
+    b.push_str("    return bytes(buf)\n")
+    b.push_str("while True:\n")
+    b.push_str("    hdr = read_exact(13)\n")
+    b.push_str("    if hdr is None: break\n")
+    b.push_str("    kind, _, in_ack, ln = struct.unpack('>BIII', hdr)\n")
+    b.push_str("    body = read_exact(ln) if ln > 0 else b''\n")
+    b.push_str("    if body is None: break\n")
+    b.push_str("    if kind == 9:\n")
+    b.push_str("        sys.stdout.buffer.write(struct.pack('>BIII', 9, fid, in_ack, 0)); fid += 1; sys.stdout.buffer.flush(); continue\n")
+    b.push_str("    msg = json.loads(body.decode('utf-8'))\n")
+    b.push_str("    mid = msg.get('id'); method = msg.get('method', ''); params = msg.get('params', {})\n")
+    b.push_str("    if mid is None: continue\n")
+    b.push_str("    if method == 'hello':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood','platform':'linux','arch':'x64','libc':'glibc','pid':4321,'connGen':9,'home':'/home/dev','runtimes':['claude'],'capabilities':CAPS}})\n")
+    b.push_str("    elif method == 'schedules.bind':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'bound':True,'endpoint':'ep-async-1','protocol':1,'capabilities':CAPS}})\n")
+    b.push_str("    elif method == 'schedules.upsert':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'synced':True,'endpointId':'ep-async-1'}})\n")
+    b.push_str("    elif method == 'schedules.runNow':\n")
+    b.push_str("        sid = params.get('id', 'sched-async-1')\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','method':'schedules.runUpdated','params':{'run':{'id':'rem-run-async-1','scheduleId':sid,'trigger':'manual','scheduledFor':1767000010000,'startedAt':1767000010000,'status':'running','runtimeId':'claude','cwd':'/home/dev/repo'}}})\n")
+    b.push_str("        deadline = time.time() + 10.0\n")
+    b.push_str("        while not os.path.exists(FLAG) and time.time() < deadline:\n")
+    b.push_str("            time.sleep(0.01)\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'run':{'id':'rem-run-async-1','scheduleId':sid,'trigger':'manual','scheduledFor':1767000010000,'startedAt':1767000010000,'finishedAt':1767000015000,'status':'succeeded','runtimeId':'claude','cwd':'/home/dev/repo','output':'Async remote OK','definitionSnapshot':{'name':'Async Sched','prompt':'Run async','projectId':'proj-async','directoryId':'dir-async','ownerAgentId':'ag-async','archiveOnFinish':False}}}})\n")
+    b.push_str("    elif method == 'schedules.pullRuns':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'runs':[],'acked':params.get('ackRunIds', [])}})\n")
+    b.push_str("    else:\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True}})\n")
+    b.into_str_lossy()
+}
+
+test "PM 269: non-blocking remote SSH schedules.runNow returns immediately, rejects concurrent busy, and settles via event-loop poll" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm269-rsched")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now: i64 = 1767000010000
+
+        db.exec(
+            "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', $now);
+             INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+               VALUES ('ssh-async', 'ssh', 'AsyncBox', 'online', 'fp-async', '/home/dev', 'linux', $now, $now);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('proj-async', 'ssh-async', 'AsyncProj', 'project', $now, $now);
+             INSERT INTO directory (id, machine_id, path, created_at, updated_at)
+               VALUES ('dir-async', 'ssh-async', '/home/dev/repo', $now, $now);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-async', 'dir-async', 0);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-async', 'AsyncBot', 'claude', 'claude-sonnet', 'ssh-async', $now, $now);
+             INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, cron, timezone, isolation, archive_on_finish, status, next_run_at, created_by_kind, created_at, updated_at)
+               VALUES ('sched-async-1', 'Async Sched', 'Run async', 'proj-async', 'dir-async', 'ssh-async', 'ag-async', 'claude', '0 3 * * *', 'UTC', 'direct', 0, 'active', 9999999999999, 'user', $now, $now);",
+        )?
+
+        let flag_path = std.path.join(tmp.path(), "release.flag")
+        let py = w3b8_write_exec_script(tmp.path(), "async_daemon.py", w3b8_mock_async_run_now_daemon_py(flag_path))?
+        let ssh_sh = w3b8_write_exec_script(tmp.path(), "async_ssh.sh", "#!/bin/sh\nexec \"$py\"\n")?
+        let spec = HostRemoteSshSpec {
+            machine_id: "ssh-async", ssh_host_id: "sh-async", owner_host_id: "primary", ssh_conn_gen: 1u64,
+            ssh_bin: ssh_sh, base_args: [], remote_root: tmp.path(),
+            socket_path: std.path.join(tmp.path(), "async.sock"), binary_path: py, remote_home: .Some(tmp.path()),
+        }
+        let sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let .Some(rec) = dsched_get(db, "sched-async-1")? else { assert false; return }
+
+        // 1. Start remote runNow BEFORE `release.flag` exists: MUST return immediately (non-blocking)
+        //    and register the handle in `rt.pending_remote_schedules`!
+        let .Some(c1) = (ssh_client_open_bridge(spec, .None, .Some(sha.clone()), 1u64, 5_000u64, .Owner)?) else { assert false; return }
+        let start_res = dsched_remote_run_now_start_client(db, mut rt, move c1, rec, now)
+        assert match start_res {
+            .Ok((_, _, evs)) => !evs.is_empty() && evs[0].name == "schedule:run_started",
+            .Err(_) => false,
+        }
+        assert rt.pending_remote_schedules.len() == 1u64
+        assert rt.has_active_sessions()
+
+        // 2. Concurrent `runNow` for the same schedule while in-flight MUST be refused with `busy`!
+        let .Some(c2) = (ssh_client_open_bridge(spec, .None, .Some(sha), 1u64, 5_000u64, .Owner)?) else { assert false; return }
+        assert match dsched_remote_run_now_start_client(db, mut rt, move c2, rec, now + 10) {
+            .Err(.Err { problem_code: .Some("busy"), .. }) => true,
+            _ => false,
+        }
+
+        // 3. Event-loop poll while still running leaves handle pending (non-blocking).
+        let mid_evs: Vec<HostWireOutboundEvent> = []
+        domain_schedules_poll_remote_run_now(db, mut rt, now + 20, mut mid_evs)
+        assert rt.pending_remote_schedules.len() == 1u64
+
+        // 4. Release the remote daemon -> poll settles & ingests receipt + emits schedules/inbox events!
+        std.sys.Fs.write_atomic(flag_path, host_str_bytes("go").view_of())?
+        let done_evs: Vec<HostWireOutboundEvent> = []
+        let dl = std.sys.Clock.now() + 5_000_000_000u64
+        while !rt.pending_remote_schedules.is_empty() && std.sys.Clock.now() < dl {
+            domain_schedules_poll_remote_run_now(db, mut rt, now + 5000, mut done_evs)
+        }
+        assert rt.pending_remote_schedules.is_empty()
+        let .Some(saved) = dsched_get_run(db, "rem-run-async-1")? else { assert false; return }
+        assert saved.status == "succeeded"
+        assert saved.trigger == "manual"
+        assert saved.conversation_id.is_some()
+        assert (for i in 0..done_evs.len() { if done_evs[i].target == "schedules" { break true } } else { false })
+        assert (for i in 0..done_evs.len() { if done_evs[i].target == "inbox" { break true } } else { false })
     }
 }

@@ -120,7 +120,7 @@ pub fn da_create_remote_agent_home(
     agent_id: str,
     runtime: str,
 ) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -640,6 +640,75 @@ pub fn da_trigger_subscription_refresh_quiet(
     )
 }
 
+priv fn da_resolve_account_usage_json(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    machine_id: str,
+    runtime_id: str,
+    profile_id_opt: Option<str>,
+    installed: bool,
+    auth_kind: str,
+    auth_plan: Option<str>,
+    auth_email: Option<str>,
+    now_ms: i64,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let usage_kind = "unsupported"
+    let usage_reason: Option<str> = .Some("native usage query unavailable")
+    let usage_plan: Option<str> = .None
+    let usage_email: Option<str> = .None
+    let usage_rate_limited = false
+    let usage_windows_json = "[]"
+
+    if installed {
+        if auth_kind == "logged_out" {
+            usage_kind = "reauth_required"
+            usage_reason = .Some("not_logged_in")
+        } else {
+            match da_lookup_subscription_usage(db, machine_id, runtime_id, profile_id_opt) {
+                .Some(sub) => {
+                    if sub.status == "ok" || sub.status == "available" {
+                        usage_kind = "available"
+                        usage_reason = .None
+                        usage_plan = match sub.plan { .Some(v) => .Some(v), .None => auth_plan.clone() }
+                        usage_email = auth_email.clone()
+                        usage_rate_limited = sub.rate_limited
+                        usage_windows_json = sub.windows_json
+                    } else if sub.status == "unauthenticated" || sub.reason == .Some("needs_login") || sub.reason == .Some("not_logged_in") {
+                        usage_kind = "reauth_required"
+                        usage_reason = match sub.reason { .Some(r) => .Some(r), .None => .Some("needs_login") }
+                    } else if sub.status == "unavailable" || sub.status == "failed" || sub.status == "error" {
+                        usage_kind = "unavailable"
+                        usage_reason = match sub.reason { .Some(r) => .Some(r), .None => .Some("usage_unavailable") }
+                    }
+                },
+                .None => {
+                    if auth_kind == "logged_in" {
+                        da_trigger_subscription_refresh_quiet(db, mut rt, machine_id, runtime_id, profile_id_opt, now_ms)
+                    }
+                },
+            }
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("kind", usage_kind)
+    if usage_kind == "available" {
+        if usage_plan is .Some(p) { w.field_str("plan", p) }
+        if usage_email is .Some(e) { w.field_str("email", e) }
+        w.field_bool("rateLimited", usage_rate_limited)
+        w.field_raw("windows", usage_windows_json) ?? {
+            w.key("windows")
+            w.begin_array()
+            w.end_array()
+        }
+    } else if usage_reason is .Some(rsn) {
+        w.field_str("reason", rsn)
+    }
+    w.end_object()
+    w.finish()
+}
+
 pub fn da_probe_runtime_account(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -660,16 +729,11 @@ pub fn da_probe_runtime_account(
     } else {
         .Some("CLI binary not found on PATH")
     }
-
-    let usage_kind = "unsupported"
-    let usage_reason: Option<str> = .Some("native usage query unavailable")
-    let usage_plan: Option<str> = .None
-    let usage_email: Option<str> = .None
-    let usage_rate_limited = false
-    let usage_windows_json = "[]"
+    let has_exec_env = false
 
     if bin_opt is .Some(bin_path) {
         if domain_runtime_profiles_exec_env(rt.subs.data_dir, item.id, profile_id_opt, .Some(bin_path.clone())) is .Some(env_pairs) {
+            has_exec_env = true
             // 1. Probe real CLI auth status.
             let status_args = da_native_auth_status_args(item.id)
             match mcli_run_cli_probe(bin_path, status_args, env_pairs) {
@@ -704,42 +768,14 @@ pub fn da_probe_runtime_account(
                     auth_detail = .Some(em)
                 },
             }
-
-            // 2. Read real usage from `subscription_machine_cache` (populated by `subscription_probe.blood`),
-            //    kicking a non-blocking refresh when signed in and uncached instead of invoking nonexistent `<cli> quota --json`.
-            if auth_kind == "logged_out" {
-                usage_kind = "reauth_required"
-                usage_reason = .Some("not_logged_in")
-            } else {
-                match da_lookup_subscription_usage(db, machine_id, item.id, profile_id_opt) {
-                    .Some(sub) => {
-                        if sub.status == "ok" || sub.status == "available" {
-                            usage_kind = "available"
-                            usage_reason = .None
-                            usage_plan = match sub.plan { .Some(v) => .Some(v), .None => auth_plan.clone() }
-                            usage_email = auth_email.clone()
-                            usage_rate_limited = sub.rate_limited
-                            usage_windows_json = sub.windows_json
-                        } else if sub.status == "unauthenticated" || sub.reason == .Some("needs_login") || sub.reason == .Some("not_logged_in") {
-                            usage_kind = "reauth_required"
-                            usage_reason = match sub.reason { .Some(r) => .Some(r), .None => .Some("needs_login") }
-                        } else if sub.status == "unavailable" || sub.status == "failed" || sub.status == "error" {
-                            usage_kind = "unavailable"
-                            usage_reason = match sub.reason { .Some(r) => .Some(r), .None => .Some("usage_unavailable") }
-                        }
-                    },
-                    .None => {
-                        if auth_kind == "logged_in" {
-                            da_trigger_subscription_refresh_quiet(db, mut rt, machine_id, item.id, profile_id_opt, now_ms)
-                        }
-                    },
-                }
-            }
         } else {
             auth_kind = "unknown"
             auth_detail = .Some("isolated profile directory unavailable")
         }
     }
+    let usage_json = da_resolve_account_usage_json(
+        db, mut rt, machine_id, item.id, profile_id_opt, has_exec_env, auth_kind, auth_plan, auth_email, now_ms,
+    )
 
     let w = std.json.Writer.with_capacity(384)
     w.begin_object()
@@ -774,22 +810,7 @@ pub fn da_probe_runtime_account(
     }
     w.end_object()
 
-    w.key("usage")
-    w.begin_object()
-    w.field_str("kind", usage_kind)
-    if usage_kind == "available" {
-        if usage_plan is .Some(p) { w.field_str("plan", p) }
-        if usage_email is .Some(e) { w.field_str("email", e) }
-        w.field_bool("rateLimited", usage_rate_limited)
-        w.field_raw("windows", usage_windows_json) ?? {
-            w.key("windows")
-            w.begin_array()
-            w.end_array()
-        }
-    } else if usage_reason is .Some(rsn) {
-        w.field_str("reason", rsn)
-    }
-    w.end_object()
+    w.field_raw("usage", usage_json) ?? ()
     w.end_object()
     w.finish()
 }
@@ -1408,8 +1429,31 @@ pub fn da_handle_runtime_account_v2(
                 let c = std.json.Cursor.new(b.view_of())
                 if (try c.next_doc()) is .Ok(.Some(rdoc)) && acp_json_opt_str(rdoc, "kind") == .Some("account") {
                     if acp_json_opt_field(rdoc, "account") is .Some(af) {
-                        if (try acp_cursor_raw_str(af)) is .Ok(araw) {
-                            return .Ok { result_json: "{\"account\":$araw}", events: [] }
+                        if acp_json_opt_field(af, "usage").is_some() {
+                            if (try acp_cursor_raw_str(af)) is .Ok(araw) {
+                                return .Ok { result_json: "{\"account\":$araw}", events: [] }
+                            }
+                        } else if acp_json_opt_field(af, "actions") is .Some(act_f)
+                            && acp_json_opt_field(af, "auth") is .Some(auth_f)
+                        {
+                            let act_raw = match try acp_cursor_raw_str(act_f) { .Ok(v) => v, .Err(_) => "[]" }
+                            let auth_raw = match try acp_cursor_raw_str(auth_f) { .Ok(v) => v, .Err(_) => "{\"kind\":\"unknown\"}" }
+                            let actions_list = remote_parse_str_array(af, "actions")
+                            let installed = host_vec_contains_str(actions_list, "login")
+                            let ak = acp_json_opt_str(auth_f, "kind") ?? "unknown"
+                            let ap = acp_json_opt_str(auth_f, "plan")
+                            let ae = acp_json_opt_str(auth_f, "email")
+                            let pid_opt: Option<str> = match profile_opt { .Some(p) => .Some(p.id), .None => .None }
+                            let usage_json = da_resolve_account_usage_json(
+                                db, mut rt, machine_id, runtime, pid_opt, installed, ak, ap, ae, now_ms,
+                            )
+                            let aw = std.json.Writer.with_capacity(act_raw.len() + auth_raw.len() + usage_json.len() + 64)
+                            aw.begin_object()
+                            aw.field_raw("actions", act_raw) ?? ()
+                            aw.field_raw("auth", auth_raw) ?? ()
+                            aw.field_raw("usage", usage_json) ?? ()
+                            aw.end_object()
+                            return .Ok { result_json: "{\"account\":${aw.finish()}}", events: [] }
                         }
                     }
                 }

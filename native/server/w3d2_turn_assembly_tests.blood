@@ -2071,5 +2071,344 @@ done
         let _ = std.sys.Process.run(ln_cmd)?
         let link_json = "{\"images\":[{\"mimeType\":\"image/png\",\"path\":${std.json.encode<str>(link_png)}}]}"
         assert broker_parse_prompt_images(.Some(std.json.Cursor.new(link_json))) is .Err(_)
+
+        // (e) Cross-platform path validation (POSIX vs Windows drive/UNC, rejecting `..` on both).
+        assert broker_prompt_image_path_valid_for("/var/tmp/attachments/a.png", false)
+        assert !broker_prompt_image_path_valid_for("/var/tmp/../a.png", false)
+        assert !broker_prompt_image_path_valid_for("C:\\Users\\dev\\a.png", false)
+        assert broker_prompt_image_path_valid_for("C:\\Users\\dev\\attachments\\a.png", true)
+        assert broker_prompt_image_path_valid_for("C:/Users/dev/attachments/a.png", true)
+        assert broker_prompt_image_path_valid_for("\\\\filesrv\\share\\attachments\\a.png", true)
+        assert !broker_prompt_image_path_valid_for("C:\\Users\\dev\\..\\secret.png", true)
+        assert !broker_prompt_image_path_valid_for("\\\\filesrv\\onlyshare", true)
+        assert !broker_prompt_image_path_valid_for("relative\\pic.png", true)
+
+        // ====================================================================
+        // 5. Non-vision remote runtime MUST skip SSH upload completely (0 ssh invocations),
+        //    and large local image (> HOST_PROMPT_INLINE_IMAGE_RAW_CAP) defers Base64 (`data == ""`).
+        // ====================================================================
+        let ssh_sentinel = std.path.join(tmp.path(), "ssh-was-invoked")
+        let sentinel_ssh = std.path.join(bin_dir, "ssh-sentinel")
+        w3d2_write_file_bytes(
+            sentinel_ssh,
+            "#!/bin/sh\necho invoked > '${ssh_sentinel}'\nexit 1\n",
+        )?
+        let chmod_s = std.sys.command("chmod")
+        std.sys.arg(mut chmod_s, "+x")
+        std.sys.arg(mut chmod_s, sentinel_ssh)
+        let _ = std.sys.Process.run(chmod_s)?
+        db.exec(
+            "UPDATE ssh_host_runtime SET remote_meta_json = '{\"remoteRoot\":\"${rem_home}/.yuki-remote\",\"sshBin\":\"${sentinel_ssh}\"}' WHERE host_id = 'ssh-img';",
+        )?
+        let novis_rem_told = host_attachments_tell(
+            db, rt_plain, HostAttachmentOwner.Conversation { id: "c-rem-img" },
+            [HostAttachmentRef { id: "r1", name: "graviton.png", content_type: "image/png", size: 19 }],
+            HostAttachmentTarget { on_this_machine: false, machine_id: .Some("m-ssh-img"), takes_images: false },
+        )
+        assert novis_rem_told.images.is_empty()
+        assert novis_rem_told.lines.len() == 1u64 && novis_rem_told.lines[0].contains("this runtime takes no images")
+        assert (try std.sys.Fs.stat(ssh_sentinel)) is .Err(_)
+
+        let huge_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "c-huge-img")
+        let huge_file = std.path.join(huge_dir, "h1-huge.png")
+        std.sys.Fs.make_dir_all(huge_dir)?
+        let huge_buf = std.bytes.Bytes.with_capacity(HOST_PROMPT_INLINE_IMAGE_RAW_CAP + 64u64)
+        huge_buf.push_bytes(real_png_bytes.view_of())
+        while huge_buf.len() <= HOST_PROMPT_INLINE_IMAGE_RAW_CAP {
+            huge_buf.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        }
+        std.sys.Fs.write_atomic(huge_file, huge_buf.view_of())?
+        let huge_told = host_attachments_tell(
+            db, rt_plain, HostAttachmentOwner.Conversation { id: "c-huge-img" },
+            [HostAttachmentRef { id: "h1", name: "huge.png", content_type: "image/png", size: huge_buf.len().to_i64() }],
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+        )
+        assert huge_told.images.len() == 1u64
+        assert huge_told.images[0].data.is_empty()
+        assert huge_told.images[0].path == .Some(huge_file.clone())
+        let deferred_wire = host_broker_encode_prompt_args(HostBrokerPromptArgs {
+            turn_id: "t-huge", input: "see huge", dispatch_key: "dk-huge", run_token: "rt-huge",
+        }, huge_told.images)
+        assert deferred_wire.contains("\"path\"") && !deferred_wire.contains("\"data\"")
+        let local_mat = api_materialize_local_images(huge_told.images)?
+        assert local_mat.len() == 1u64 && !local_mat[0].data.is_empty()
+    }
+}
+
+test "PM 268: resume gating, task reply reservation, control connGen+rejected, shared-context queueing, and /goal" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm268-turns")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        domain_conv_ensure_temp_tables(db)?
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path()), "linux", 100i64)?
+        let pmid = host_db_primary_machine_id(db)?
+
+        // 1. P0 #1: `supportsResume` persistence & `host_session_resume_native_id` gating + error match.
+        assert session_is_unlisted_resume_error("agent did not advertise loadSession or resume")
+        let no_res_json = "{\"launch\":${host_api_build_launch_context_sources_json(HostLaunchContextSourcesInput {
+            runtime: "claude",
+            supports_breakdown: true,
+            supports_resume: false,
+            profile_id: .None,
+            instructions_chars: 10i64,
+            instructions_mode: .Some("system"),
+            has_project_style: false,
+            rust_chars: 0i64,
+            mcp_servers: ["yuki"],
+            additional_directories: [],
+            disallowed_tools: [],
+            restriction: .Some("leader"),
+            observed_at: 100i64,
+        })}}"
+        let yes_res_json = "{\"launch\":${host_api_build_launch_context_sources_json(HostLaunchContextSourcesInput {
+            runtime: "codex",
+            supports_breakdown: false,
+            supports_resume: true,
+            profile_id: .Some("prof-1"),
+            instructions_chars: 10i64,
+            instructions_mode: .Some("system"),
+            has_project_style: false,
+            rust_chars: 0i64,
+            mcp_servers: ["yuki"],
+            additional_directories: [],
+            disallowed_tools: [],
+            restriction: .Some("leader"),
+            observed_at: 100i64,
+        })}}"
+        let proj_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-pm268', 'PM268Bot', 'claude', 'claude-sonnet-4-6', '$pmid', 100, 100);
+             INSERT INTO project (id, name, kind, machine_id, project_mode, archived, created_at, updated_at)
+               VALUES ('proj-pm268', 'PM268Proj', 'project', '$pmid', 'local', 0, 100, 100);
+             INSERT INTO directory (id, path, machine_id, git, created_at, updated_at)
+               VALUES ('dir-pm268', '$proj_dir', '$pmid', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position)
+               VALUES ('proj-pm268', 'dir-pm268', 0);
+             INSERT INTO session (id, agent_id, runtime, native_id, cwd, purpose, retired, created_at, updated_at)
+               VALUES ('sess-nores', 'ag-pm268', 'claude', '11111111-2222-4333-8444-555555555555', '$proj_dir', 'chat', 0, 100, 100),
+                      ('sess-yesres', 'ag-pm268', 'codex', 'thr-1', '$proj_dir', 'chat', 0, 100, 100);",
+        )?
+        {
+            let u1 = db.prepare("UPDATE session SET context_sources_json = ?1 WHERE id = 'sess-nores';")?
+            defer u1.finalize_quiet()
+            u1.bind_text(1, no_res_json)?
+            let _ = u1.step()?
+            let u2 = db.prepare("UPDATE session SET context_sources_json = ?1 WHERE id = 'sess-yesres';")?
+            defer u2.finalize_quiet()
+            u2.bind_text(1, yes_res_json)?
+            let _ = u2.step()?
+        }
+        assert host_session_resume_native_id(db, "sess-nores", .Some("11111111-2222-4333-8444-555555555555"), .None, .Some("leader")).is_none()
+        assert host_session_resume_native_id(db, "sess-yesres", .Some("thr-1"), .Some("prof-1"), .Some("leader")) == .Some("thr-1")
+        assert host_session_resume_native_id(db, "sess-yesres", .Some("thr-1"), .Some("prof-2"), .Some("leader")).is_none()
+        assert host_session_resume_native_id(db, "sess-yesres", .Some("thr-1"), .Some("prof-1"), .None).is_none()
+
+        // 2. P1 #3: remote control payload embeds `connGen` and `host_api_control_reply_accepted` rejects `stale_owner`.
+        assert !host_api_control_reply_accepted(r#"{"kind":"rejected","code":"stale_owner"}"#)
+        assert !host_api_control_reply_accepted(r#"{"kind":"rejected","code":"not_running"}"#)
+        assert !host_api_control_reply_accepted(r#"{"kind":"error"}"#)
+        assert host_api_control_reply_accepted(r#"{"kind":"accepted"}"#)
+        let dummy_child = std.sys.spawn_io(std.sys.command("/bin/true"), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null,
+            own_group: false, reset_sigpipe: true, detached: false,
+        })?
+        let dummy_bridge = HostRemoteBridge {
+            machine_id: "m-rem",
+            ssh_host_id: "ssh-1",
+            owner_host_id: "host-1",
+            ssh_conn_gen: 1u64,
+            remote_conn_gen: 42u64,
+            remote_native_id: "rem-nat-1",
+            remote_caps: [],
+            capabilities: DriverCapabilities.default_acp("1", false, .Unknown, [], .Explicit),
+            child_pid: 0u32,
+            child: move dummy_child,
+            stdout_buf: std.bytes.Bytes.new(),
+            stderr_buf: AcpRedactedStderr.new(512u64),
+            next_rpc_id: 1i64,
+            next_frame_id: 1u32,
+            ack_count: 0u32,
+            last_acked_sent: 0u32,
+            last_remote_seq: -1i64,
+            pending_final_batch_seq: .None,
+            pending_final_turn_id: .None,
+            pending_final_to_seq: -1i64,
+            pending_events: [],
+            exited: true,
+        }
+        let ctrl_params = api_remote_build_control_params(dummy_bridge, "s-fallback", "abort", r#"{"turnId":"t-9"}"#)
+        assert ctrl_params.contains("\"connGen\":42")
+        assert ctrl_params.contains("\"turnId\":\"t-9\"")
+        assert ctrl_params.contains("\"sessionId\":\"rem-nat-1\"")
+        let HostRemoteBridge { child: dc, .. } = move dummy_bridge
+        dc.abort()
+
+        // 3. P0 #2: Task execution run reserves a real `message` row (`reply-<run>`) with `data.taskRunId`,
+        //    so native asks and failure/interrupt settlement work in the task execution chat.
+        let mock_acp = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-task-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-task-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"task-stream-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        db.exec(
+            "INSERT INTO task (id, project_id, title, description, status, assignee_agent, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-pm268', 'proj-pm268', 'Reserve Reply Task', 'Do work', 'todo', 'ag-pm268', 'local', 'single', 110, 110);
+             INSERT INTO task_run (id, task_id, role, status, created_at, last_event_at)
+               VALUES ('run-pm268', 'task-pm268', 'executor', 'queued', 110, 110);",
+        )?
+        let rt = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", mock_acp], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let task_res = api_run_task(db, mut rt, "run-pm268", "task-pm268", 200i64)?
+        assert task_res is .Ok { .. }
+        let task_reply_id = "reply-run-pm268"
+        let task_conv_id = db.query_text("SELECT conversation_id FROM message WHERE id = '$task_reply_id';")?
+        assert db.query_text("SELECT status FROM message WHERE id = '$task_reply_id';")? == "working"
+        assert db.query_text("SELECT json_extract(data, '$.taskRunId') FROM message WHERE id = '$task_reply_id';")? == "run-pm268"
+        // Native ask observation succeeds against the reserved task reply row (previously returned false!).
+        let ask_ok = conv_observe_native_ask(
+            db,
+            task_conv_id,
+            task_reply_id,
+            .Some(r#"{"requestId":"rq-task-1","questions":[{"id":"decision","question":"Approve tool?"}]}"#),
+            210i64,
+        )?
+        assert ask_ok
+        assert db.query_text("SELECT status FROM message WHERE id = '$task_reply_id';")? == "waiting_for_input"
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE id = 'ask:reply-run-pm268:rq-task-1' AND archived = 0;")? == 1i64
+        // Settling the failed task run via `dt_finish_task_run_tx` settles the reserved reply AND archives its ask inbox item.
+        db.with_transaction() {
+            let _ = dt_finish_task_run_tx(db, "task-pm268", "run-pm268", "failed", .Some("boom"), .None, .None, 220i64)?
+        }?
+        assert db.query_text("SELECT status FROM message WHERE id = '$task_reply_id';")? == "failed"
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE id = 'ask:reply-run-pm268:rq-task-1' AND archived = 1;")? == 1i64
+
+        // `tasks.stop` also settles reserved task replies & archives mirrored ask inbox items.
+        db.exec(
+            "INSERT INTO task_run (id, task_id, role, status, created_at, last_event_at)
+               VALUES ('run-pm268-stop', 'task-pm268', 'executor', 'running', 225, 225);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, mentions, data, created_at, updated_at)
+               VALUES ('reply-run-pm268-stop', '$task_conv_id', 9, 'message', 'agent', 'ag-pm268', '', 'working', '[]', '{\"taskRunId\":\"run-pm268-stop\"}', 225, 225);",
+        )?
+        assert conv_observe_native_ask(
+            db,
+            task_conv_id,
+            "reply-run-pm268-stop",
+            .Some(r#"{"requestId":"rq-task-2","questions":[{"id":"decision","question":"Continue?"}]}"#),
+            226i64,
+        )?
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE id = 'ask:reply-run-pm268-stop:rq-task-2' AND archived = 0;")? == 1i64
+        let stop_res = domain_tasks_dispatch(db, mut rt, "tasks", "stop", "{\"taskId\":\"task-pm268\"}", CallerContext.local(1u64, 230i64), 230i64)
+        assert stop_res is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM message WHERE id = 'reply-run-pm268-stop';")? == "stopped"
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE id = 'ask:reply-run-pm268-stop:rq-task-2' AND archived = 1;")? == 1i64
+
+        // 4. P1 #7: Shared project-context chat (`own_context == 0`) queues instead of failing with `session_busy`.
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id, archived, read_seq, last_seq, scope, own_context, created_at, updated_at)
+               VALUES ('conv-sh-a', 'proj-pm268', 'group', 'SharedA', 'user', '', '', 'ag-pm268', NULL, 0, 0, 2, 'project', 0, 250, 250),
+                      ('conv-sh-b', 'proj-pm268', 'group', 'SharedB', 'user', '', '', 'ag-pm268', NULL, 0, 0, 2, 'project', 0, 250, 250);
+             INSERT INTO conversation_directory (conversation_id, directory_id, position)
+               VALUES ('conv-sh-a', 'dir-pm268', 0),
+                      ('conv-sh-b', 'dir-pm268', 0);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, purpose, retired, created_at, updated_at)
+               VALUES ('sess-shared-1', 'ag-pm268', NULL, 'proj-pm268', 'claude', NULL, '$proj_dir', 'claude-sonnet-4-6', 'chat', 0, 250, 250);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('conv-sh-a', 'ag-pm268', 'sess-shared-1', 0, 250),
+                      ('conv-sh-b', 'ag-pm268', NULL, 0, 250);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+               VALUES ('msg-sh-b-u', 'conv-sh-b', 1, 'message', 'user', NULL, 'hello shared', 'done', '[]', 'msg-sh-b-u', NULL, '{}', 260, 260),
+                      ('msg-sh-b-r', 'conv-sh-b', 2, 'message', 'agent', 'ag-pm268', '', 'queued', '[]', 'msg-sh-b-u', 'msg-sh-b-u', '{}', 260, 260);",
+        )?
+        let .Some(sh_row) = host_db_get_session(db, "sess-shared-1")? else { assert false; return }
+        let sh_live = api_open_live_session(db, mut rt, sh_row, .Chat, .None, .None, .None, 260i64)?
+        sh_live.conversation_id = .Some("conv-sh-a")
+        sh_live.active_turn_id = .Some("turn-sh-a-active")
+        rt.sessions.push(move sh_live)
+        let sh_res = api_run_reply(db, mut rt, "msg-sh-b-r", 270i64)?
+        assert sh_res is .Ok { .. }
+        // Reply stayed `queued` (never failed with `session_busy`) and was re-pushed onto `rt.pending_replies`!
+        assert db.query_text("SELECT status FROM message WHERE id = 'msg-sh-b-r';")? == "queued"
+        assert host_vec_contains_str(rt.pending_replies, "msg-sh-b-r")
+
+        // 5. P2 #8: `/goal` slash command persists `session_goal` and broadcasts `conversations.<cid>` + `sessions.<sid>`.
+        //    Also tests P0 #1 end-to-end: `sess-goal-1` has a prior `native_id` but `mock_acp` advertises
+        //    `loadSession: false`, so opening seamlessly replaces it with a fresh session instead of failing!
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id, archived, read_seq, last_seq, scope, own_context, created_at, updated_at)
+               VALUES ('conv-goal', 'proj-pm268', 'group', 'GoalChat', 'user', '', '', 'ag-pm268', 'ag-pm268', 0, 0, 6, 'project', 1, 290, 290);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, purpose, retired, created_at, updated_at)
+               VALUES ('sess-goal-1', 'ag-pm268', 'conv-goal', 'proj-pm268', 'claude', 'nat-old-nonresumable', '$proj_dir', 'claude-sonnet-4-6', 'chat', 0, 290, 290);
+             INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+               VALUES ('conv-goal', 'ag-pm268', 'sess-goal-1', 0, 290);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+               VALUES ('msg-goal-u1', 'conv-goal', 1, 'message', 'user', NULL, '/goal Ship v2', 'done', '[]', 'msg-goal-u1', NULL, '{}', 300, 300),
+                      ('msg-goal-r1', 'conv-goal', 2, 'message', 'agent', 'ag-pm268', '', 'queued', '[]', 'msg-goal-u1', 'msg-goal-u1', '{}', 300, 300),
+                      ('msg-goal-u2', 'conv-goal', 3, 'message', 'user', NULL, '/goal', 'done', '[]', 'msg-goal-u2', NULL, '{}', 310, 310),
+                      ('msg-goal-r2', 'conv-goal', 4, 'message', 'agent', 'ag-pm268', '', 'queued', '[]', 'msg-goal-u2', 'msg-goal-u2', '{}', 310, 310),
+                      ('msg-goal-u3', 'conv-goal', 5, 'message', 'user', NULL, '/goal clear', 'done', '[]', 'msg-goal-u3', NULL, '{}', 320, 320),
+                      ('msg-goal-r3', 'conv-goal', 6, 'message', 'agent', 'ag-pm268', '', 'queued', '[]', 'msg-goal-u3', 'msg-goal-u3', '{}', 320, 320);",
+        )?
+        let gset_res = api_run_reply(db, mut rt, "msg-goal-r1", 305i64)?
+        assert gset_res is .Ok { .. }
+        let goal_sid = db.query_text("SELECT session_id FROM participant WHERE conversation_id = 'conv-goal' AND agent_id = 'ag-pm268';")?
+        assert !goal_sid.is_empty() && goal_sid != "sess-goal-1"
+        assert db.query_text("SELECT objective FROM session_goal WHERE session_id = '$goal_sid';")? == "Ship v2"
+        // Drain turn 1 through the real live-session poller so the dispatch ledger commits cleanly.
+        for _ in 0..500 {
+            let _ = host_api_poll_live_sessions(db, mut rt)
+            if db.query_text("SELECT status FROM message WHERE id = 'msg-goal-r1';")? == "done" {
+                break
+            }
+        }
+        assert db.query_text("SELECT status FROM message WHERE id = 'msg-goal-r1';")? == "done"
+        // Simulate restart / idle-reopen where in-memory `engine.goal` is empty: `/goal` must hydrate from `session_goal`
+        // AND release its claimed `execution_dispatch` row cleanly.
+        for si in 0..rt.sessions.len() {
+            if rt.sessions[si].session_id == goal_sid {
+                rt.sessions[si].engine.goal = .None
+                rt.sessions[si].engine.goal_status = .None
+                rt.sessions[si].engine.goal_token_budget = .None
+            }
+        }
+        rt.recovered_events.clear()
+        let gshow_res = api_run_reply(db, mut rt, "msg-goal-r2", 315i64)?
+        assert gshow_res is .Ok { .. }
+        assert db.query_text("SELECT status FROM message WHERE id = 'msg-goal-r2';")? == "done"
+        assert db.query_text("SELECT text FROM message WHERE id = 'msg-goal-r2';")? == "Ship v2"
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE phase = 'claimed' AND turn_id = 'msg-goal-r2';")? == 0i64
+        let saw_show_ev = for ev in rt.recovered_events {
+            if ev.target == "conversations.conv-goal" && ev.name == "message:done" { break true }
+        } else { false }
+        assert saw_show_ev
+        rt.recovered_events.clear()
+        let gclr_res = api_run_reply(db, mut rt, "msg-goal-r3", 325i64)?
+        assert gclr_res is .Ok { .. }
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = '$goal_sid';")? == 0i64
+        assert db.query_text("SELECT text FROM message WHERE id = 'msg-goal-r3';")? == "Goal cleared"
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE phase = 'claimed' AND turn_id = 'msg-goal-r3';")? == 0i64
+        let saw_clr_conv = for ev in rt.recovered_events {
+            if ev.target == "conversations.conv-goal" && ev.name == "message:done" { break true }
+        } else { false }
+        let saw_clr_sess = for ev in rt.recovered_events {
+            if ev.target == "sessions.$goal_sid" && ev.name == "session:goal" && ev.data_json == "null" { break true }
+        } else { false }
+        assert saw_clr_conv
+        assert saw_clr_sess
     }
 }

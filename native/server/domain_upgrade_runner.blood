@@ -1361,7 +1361,7 @@ pub fn domain_upgrade_poll(
         body_w.end_object()
         let restart_body = body_w.finish()
 
-        let taken = match upg_resolve_supervisor(db) {
+        let taken = match upg_resolve_supervisor(db, rt) {
             .Some(sup) => upg_supervisor_http_exchange_timeout(
                 sup, "POST", "/restart", .Some(restart_body), UPG_DEFAULT_HAND_MS / 1_000i64,
             ),

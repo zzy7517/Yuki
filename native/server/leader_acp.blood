@@ -228,6 +228,32 @@ priv fn leader_extract_claude_tool_result_text(block: std.json.Cursor) -> str {
     ext_raw(content)
 }
 
+pub fn leader_is_valid_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else {
+            let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+pub fn leader_resolve_claude_session_id(candidate: str) -> str needs { std.sys.Random } fails { ServerError } {
+    let trimmed = candidate.trim()
+    if leader_is_valid_uuid(trimmed) {
+        return trimmed
+    }
+    try {
+        std.Uuid.v4()?.text()
+    } catch {
+        err => fail ServerError.Process { detail: "failed generating UUIDv4 for Claude Leader session: ${err.code}" },
+    }
+}
+
 priv struct LeaderPeer {
     child: std.sys.IoChild
     output: std.bytes.Bytes
@@ -241,6 +267,9 @@ priv struct LeaderPeer {
     claude_steps: Option<SessionTokenTotals> = .None
     codex_total: Option<SessionTokenTotals> = .None
     retry_deadline_ms: u64 = 0
+    cancelling_claude: u64 = 0
+    cancel_drain_deadline_ms: u64 = 0
+    deferred_prompt: Option<(str, str)> = .None
 }
 
 priv const CODEX_CONNECTION_FAILED: str = "Codex could not connect to the model service. Check the connection and retry."
@@ -313,17 +342,18 @@ priv fn LeaderPeer.request(mut peer: LeaderPeer, id: u64, method: str, params: s
     }
 }
 
-priv fn leader_open(args: Vec<str>, params: std.json.Cursor, resume: Option<str>) -> LeaderPeer needs { std.sys.Process } fails { ServerError } {
+priv fn leader_open(args: Vec<str>, params: std.json.Cursor, resume: Option<str>) -> LeaderPeer needs { std.sys.Process, std.sys.Random } fails { ServerError } {
     let claude = args[1] == "claude"
     if resume is .Some(id) && id.is_empty() {
         fail ServerError.InvalidArg { detail: "Missing Leader session id" }
     }
+    let session_arg = if claude { leader_resolve_claude_session_id(args[3])? } else { args[3].clone() }
     let tools = leader_tools(params,claude)?
     let cmd = std.sys.command(args[2])
     for i in 4..args.len() { std.sys.arg(mut cmd,args[i]) }
     if claude {
         let servers = if tools.is_empty() { "{}" } else { "{\"yuki\":$tools}" }
-        for arg in ["--session-id",args[3].clone(),"--strict-mcp-config","--mcp-config","{\"mcpServers\":$servers}"] {
+        for arg in ["--session-id",session_arg.clone(),"--strict-mcp-config","--mcp-config","{\"mcpServers\":$servers}"] {
             std.sys.arg(mut cmd,arg)
         }
         if acp_json_opt_str(params,"appendSystemPrompt") is .Some(text) {
@@ -349,7 +379,7 @@ priv fn leader_open(args: Vec<str>, params: std.json.Cursor, resume: Option<str>
     }
     let peer = LeaderPeer {
         child: move child, output: std.bytes.Bytes.with_capacity(4096),
-        claude, session: args[3].clone(), streamed: false, streamed_thinking: false,
+        claude, session: session_arg, streamed: false, streamed_thinking: false,
         last_model: "", pending: "", turn: "",
     }
     if claude { return move peer }
@@ -479,6 +509,15 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
             return
         }
     }
+    if peer.claude && peer.cancelling_claude > 0u64 {
+        if ext_str(msg, "type") == "result" {
+            peer.cancelling_claude -= 1u64
+            if peer.cancelling_claude == 0u64 {
+                peer.cancel_drain_deadline_ms = 0u64
+            }
+        }
+        return
+    }
     if peer.pending.is_empty() { return }
     if peer.claude {
         let mtype = ext_str(msg, "type")
@@ -513,8 +552,7 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
         if mtype == "assistant" {
             if !ext_str(msg, "parent_tool_use_id").is_empty() { return }
             let .Some(message) = acp_json_opt_field(msg, "message") else { return }
-            let model = ext_str(message, "model")
-            if !model.is_empty() && model != "<synthetic>" && model != peer.last_model {
+            if session_clean_model_id("", ext_str(message, "model")) is .Some(model) && model != peer.last_model {
                 peer.last_model = model.clone()
                 leader_emit_model(peer.session, model)
             }
@@ -574,8 +612,7 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
                 let found_count: u64 = 0u64
                 loop {
                     let .Some(mf) = (mit.next_field() ?? .None) else { break }
-                    let mk = (mf.key_str() ?? "").trim()
-                    if !mk.is_empty() && mk != "<synthetic>" {
+                    if session_clean_model_id("", mf.key_str() ?? "") is .Some(mk) {
                         found_model = mk
                         found_count += 1u64
                     }
@@ -750,7 +787,7 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
 }
 
 priv fn leader_start(args: Vec<str>, mut input: std.bytes.Bytes) -> LeaderPeer needs {
-    std.sys.Stdio, std.sys.Process,
+    std.sys.Stdio, std.sys.Process, std.sys.Random,
 } fails { ServerError } {
     loop {
         let .Ready { line, consumed } = decode_line_frame(input,ACP_MAX_LINE_BYTES)? else {
@@ -795,6 +832,14 @@ priv fn leader_loop(mut peer: LeaderPeer, mut input: std.bytes.Bytes, mut poll: 
             let .Some(line) = peer.read(0)? else { break }
             peer.receive(line)?
         }
+        if peer.cancelling_claude == 0u64 {
+            if std.mem.replace(mut peer.deferred_prompt, .None) is .Some((did, dparams)) {
+                peer.prompt(did, std.json.Cursor.new(dparams))?
+            }
+        } else if peer.cancel_drain_deadline_ms > 0u64 && acp_now_ms() >= peer.cancel_drain_deadline_ms {
+            // Child did not emit a terminal result after interrupt; exit cleanly so host opens a fresh process.
+            return
+        }
         if peer.retry_deadline_ms > 0 && acp_now_ms() >= peer.retry_deadline_ms {
             let sid = std.json.encode<str>(peer.session)
             let tid = std.json.encode<str>(peer.turn)
@@ -818,6 +863,8 @@ priv fn leader_loop(mut peer: LeaderPeer, mut input: std.bytes.Bytes, mut poll: 
                         match try peer.send("{\"type\":\"control_request\",\"request_id\":\"cancel\",\"request\":{\"subtype\":\"interrupt\"}}") {
                             .Ok(_) | .Err(_) => (),
                         }
+                        peer.cancelling_claude += 1u64
+                        peer.cancel_drain_deadline_ms = acp_now_ms() + 5_000u64
                     }
                     acp_cli_reply_ok(peer.pending, "{\"stopReason\":\"cancelled\"}")
                     peer.pending = ""
@@ -826,19 +873,25 @@ priv fn leader_loop(mut peer: LeaderPeer, mut input: std.bytes.Bytes, mut poll: 
                     peer.streamed = false
                     peer.streamed_thinking = false
                     peer.claude_steps = .None
+                } else if std.mem.replace(mut peer.deferred_prompt, .None) is .Some((did, _)) {
+                    acp_cli_reply_ok(did, "{\"stopReason\":\"cancelled\"}")
                 }
                 continue
             }
             let .Some(id) = acp_json_opt_field(msg,"id") else { continue }
             let .Some(params) = acp_json_opt_field(msg,"params") else { continue }
             if method == "session/prompt" {
-                peer.prompt(ext_raw(id),params)?
+                if peer.claude && peer.cancelling_claude > 0u64 {
+                    peer.deferred_prompt = .Some((ext_raw(id), ext_raw(params)))
+                } else {
+                    peer.prompt(ext_raw(id),params)?
+                }
             } else {
                 acp_cli_reply_err(ext_raw(id),-32601,"Unsupported Leader operation")
             }
         }
         ready.clear()
-        let delay = if peer.pending.is_empty() { 500_000_000u64 } else { 5_000_000u64 }
+        let delay = if peer.pending.is_empty() && peer.cancelling_claude == 0u64 { 500_000_000u64 } else { 5_000_000u64 }
         let n = try {
             std.sys.Poll.wait(mut poll,mut ready,.Some(delay))?
         } catch { err => fail io_err("Leader poll",err) }
@@ -848,7 +901,7 @@ priv fn leader_loop(mut peer: LeaderPeer, mut input: std.bytes.Bytes, mut poll: 
     }
 }
 
-pub fn leader_acp_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Poll, std.sys.Clock } {
+pub fn leader_acp_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if args.len() < 4 || (args[1] != "codex" && args[1] != "claude") { return 2 }
     let input = std.bytes.Bytes.with_capacity(4096)
     let .Ok(peer) = (try leader_start(args,mut input)) else { return 1 }
@@ -911,4 +964,40 @@ test "PM 266: Leader encodes multimodal text and image blocks for Claude and Cod
     assert codex_caps.resume
     let claude_caps = acp_parse_initialize_result(r#"{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}"#)?
     assert claude_caps.images == .Supported
+}
+
+test "PM 268: Claude Leader UUIDv4 resolution and session/cancel stale-result fence" {
+    provide { std.sys.Host } {
+        // 1. Non-UUID session IDs (like `sess-chat-...`) MUST be replaced with a valid UUIDv4; valid UUIDs pass through.
+        assert !leader_is_valid_uuid("sess-chat-1700000000000-1")
+        let generated = leader_resolve_claude_session_id("sess-chat-1700000000000-1")?
+        assert leader_is_valid_uuid(generated)
+        let fixed_uuid = "11111111-2222-4333-8444-555555555555"
+        assert leader_resolve_claude_session_id(fixed_uuid)? == fixed_uuid
+
+        // 2. Stale cancelled Claude `result` MUST be drained without completing or failing a subsequent turn.
+        let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null,
+            own_group: false, reset_sigpipe: true, detached: false,
+        })?
+        let peer = LeaderPeer {
+            child: move child,
+            output: std.bytes.Bytes.with_capacity(256),
+            session: fixed_uuid,
+            claude: true,
+            streamed: false,
+            streamed_thinking: false,
+            last_model: "",
+            pending: "99",
+            turn: "",
+            cancelling_claude: 1u64,
+            cancel_drain_deadline_ms: 9_999_999_999u64,
+        }
+        defer peer.stop()
+        // While `cancelling_claude == 1`, a stale interrupted `result` decrements the fence and leaves `pending == "99"` intact.
+        peer.receive(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"cancelled"}"#)?
+        assert peer.cancelling_claude == 0u64
+        assert peer.cancel_drain_deadline_ms == 0u64
+        assert peer.pending == "99"
+    }
 }

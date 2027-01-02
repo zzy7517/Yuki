@@ -1811,10 +1811,44 @@ pub fn domain_plugins_collect_prompt_notes(
     out
 }
 
-/// Converts outbound Wire events carrying canonical domain event names into
-/// `HostPluginDomainEvent` JSON objects and forwards them to subscribed plugins,
-/// deduplicating paired `tasks` / `tasks.<id>` emissions and normalizing `BoardTaskDetail`
-/// payloads to `{ kind, taskId, change, at }` (`#36` #9).
+priv fn dplug_target_suffix(target: str, prefix: str) -> str {
+    if host_starts_with(target, prefix) && target.len() > prefix.len() {
+        host_str_slice(target, prefix.len(), target.len())
+    } else {
+        ""
+    }
+}
+
+priv fn dplug_track_task_status_change(
+    mut rt: HostRuntimeState,
+    task_id: str,
+    status: str,
+) -> bool needs { std.sys.Process } {
+    if task_id.is_empty() || status.is_empty() { return false }
+    let changed = false
+    if std.mem.take(mut rt.subs.plugins) is .Some(mgr) {
+        let prev = mgr.last_task_statuses.lookup(task_id)
+        if prev != .Some(status.clone()) {
+            mgr.last_task_statuses.insert(task_id.clone(), status.clone())
+            changed = true
+        }
+        dplug_return_manager(mut rt, move mgr)
+    }
+    changed
+}
+
+priv fn dplug_forget_task_status(mut rt: HostRuntimeState, task_id: str) needs { std.sys.Process } {
+    if task_id.is_empty() { return }
+    if std.mem.take(mut rt.subs.plugins) is .Some(mgr) {
+        let _ = mgr.last_task_statuses.remove(task_id)
+        dplug_return_manager(mut rt, move mgr)
+    }
+}
+
+/// Converts outbound Wire events into canonical `HostPluginDomainEvent` JSON objects
+/// (`task:updated`, `task:status_changed`, `workspace:changed`, `conversation:message`)
+/// and forwards them to subscribed plugins, deduplicating paired `tasks` / `tasks.<id>`
+/// emissions, translating user `message:created` events, and tracking task status transitions.
 pub fn domain_plugins_forward_wire_events(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1838,24 +1872,109 @@ pub fn domain_plugins_forward_wire_events(
     let seen_keys: Set<str> = Set.new()
     for i in 0..events.len() {
         let ev = events[i]
-        if !dplug_is_domain_event_kind(ev.name) { continue }
         let dbuf = host_str_bytes(if ev.data_json.is_empty() { "{}" } else { ev.data_json })
         let dcur = std.json.Cursor.new(dbuf.view_of())
-        let event_json = match host_json_parse_object(mut dcur) {
-            .Ok(doc) => {
+        let doc_opt: Option<std.json.Cursor> = match host_json_parse_object(mut dcur) {
+            .Ok(doc) => .Some(doc),
+            .Err(_) => .None,
+        }
+
+        // 1. User conversation messages (`message:created` -> canonical `conversation:message`).
+        if ev.name == "message:created" {
+            let cid = dplug_target_suffix(ev.target, "conversations.")
+            let mid = ""
+            let is_user = false
+            if doc_opt is .Some(doc) {
+                if acp_json_opt_field(doc, "message") is .Some(mobj) && acp_json_kind_or_null(mobj) == .Object {
+                    if cid.is_empty() { cid = acp_json_opt_str(mobj, "conversationId") ?? "" }
+                    mid = acp_json_opt_str(mobj, "id") ?? ""
+                    is_user = acp_json_opt_str(mobj, "author") == .Some("user")
+                } else {
+                    if cid.is_empty() { cid = acp_json_opt_str(doc, "conversationId") ?? "" }
+                    mid = acp_json_opt_str(doc, "messageId") ?? (acp_json_opt_str(doc, "id") ?? "")
+                    is_user = acp_json_opt_str(doc, "author") == .Some("user")
+                }
+            }
+            if is_user && !cid.is_empty() && !mid.is_empty() {
+                let dedup = "conversation:message:$cid:$mid:${ev.at_ms}"
+                if !seen_keys.contains(dedup) {
+                    seen_keys.insert(dedup)
+                    let payload = "{\"kind\":\"conversation:message\",\"conversationId\":${std.json.encode<str>(cid)},\"messageId\":${std.json.encode<str>(mid)},\"at\":${ev.at_ms}}"
+                    forwarded += domain_plugins_dispatch_event(db, mut rt, payload, now_ms)
+                }
+            }
+            continue
+        }
+
+        // 2. Task lifecycle events -> `task:updated` + `task:status_changed` on transitions.
+        if ev.name == "task:updated" || ev.name == "task:created" || ev.name == "task:deleted" {
+            let tid = ""
+            let change = if ev.name == "task:deleted" { "removed" } else { "changed" }
+            let status_hint = ""
+            let explicit_task_updated = false
+            if doc_opt is .Some(doc) {
+                if ev.name == "task:updated" && acp_json_opt_str(doc, "kind") == .Some("task:updated") {
+                    explicit_task_updated = true
+                }
+                tid = acp_json_opt_str(doc, "taskId") ?? (acp_json_opt_str(doc, "id") ?? "")
+                if acp_json_opt_str(doc, "change") is .Some(ch) && !ch.is_empty() { change = ch }
+                status_hint = acp_json_opt_str(doc, "status") ?? ""
+                if acp_json_opt_field(doc, "task") is .Some(tobj) && acp_json_kind_or_null(tobj) == .Object {
+                    if tid.is_empty() { tid = acp_json_opt_str(tobj, "id") ?? "" }
+                    if status_hint.is_empty() { status_hint = acp_json_opt_str(tobj, "status") ?? "" }
+                }
+            }
+            if tid.is_empty() {
+                tid = dplug_target_suffix(ev.target, "tasks.")
+            }
+            if tid.is_empty() {
+                continue
+            }
+            let dedup_upd = "task:updated:$tid:$change:${ev.at_ms}"
+            if !seen_keys.contains(dedup_upd) {
+                seen_keys.insert(dedup_upd)
+                let upd_json = if explicit_task_updated {
+                    ev.data_json.clone()
+                } else {
+                    "{\"kind\":\"task:updated\",\"taskId\":${std.json.encode<str>(tid)},\"change\":${std.json.encode<str>(change)},\"at\":${ev.at_ms}}"
+                }
+                forwarded += domain_plugins_dispatch_event(db, mut rt, upd_json, now_ms)
+            }
+            if ev.name == "task:deleted" {
+                dplug_forget_task_status(mut rt, tid)
+            } else {
+                let cur_status = if !status_hint.is_empty() {
+                    status_hint
+                } else {
+                    match try host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1 LIMIT 1;", tid) {
+                        .Ok(.Some(st)) => st,
+                        _ => "",
+                    }
+                }
+                if !cur_status.is_empty() && dplug_track_task_status_change(mut rt, tid, cur_status) {
+                    let dedup_st = "task:status_changed:$tid:$cur_status:${ev.at_ms}"
+                    if !seen_keys.contains(dedup_st) {
+                        seen_keys.insert(dedup_st)
+                        let st_json = "{\"kind\":\"task:status_changed\",\"taskId\":${std.json.encode<str>(tid)},\"status\":${std.json.encode<str>(cur_status)},\"at\":${ev.at_ms}}"
+                        forwarded += domain_plugins_dispatch_event(db, mut rt, st_json, now_ms)
+                    }
+                }
+            }
+            continue
+        }
+
+        if !dplug_is_domain_event_kind(ev.name) { continue }
+        let event_json = match doc_opt {
+            .Some(doc) => {
+                if ev.name == "task:status_changed" {
+                    let tid = acp_json_opt_str(doc, "taskId") ?? dplug_target_suffix(ev.target, "tasks.")
+                    let st = acp_json_opt_str(doc, "status") ?? ""
+                    if !tid.is_empty() && !st.is_empty() {
+                        let _ = dplug_track_task_status_change(mut rt, tid, st)
+                    }
+                }
                 if acp_json_opt_str(doc, "kind") is .Some(k) && k == ev.name {
                     ev.data_json.clone()
-                } else if ev.name == "task:updated" {
-                    let tid = acp_json_opt_str(doc, "taskId") ?? (acp_json_opt_str(doc, "id") ?? "")
-                    let change = acp_json_opt_str(doc, "change") ?? "changed"
-                    let dedup = "task:updated:$tid:$change:${ev.at_ms}"
-                    if !tid.is_empty() {
-                        if seen_keys.contains(dedup) { continue }
-                        seen_keys.insert(dedup)
-                        "{\"kind\":\"task:updated\",\"taskId\":${std.json.encode<str>(tid)},\"change\":${std.json.encode<str>(change)},\"at\":${ev.at_ms}}"
-                    } else {
-                        "{\"kind\":\"task:updated\",\"taskId\":\"\",\"change\":${std.json.encode<str>(change)},\"at\":${ev.at_ms}}"
-                    }
                 } else {
                     let trimmed = ev.data_json.trim()
                     if trimmed.len() >= 2u64 && trimmed.byte(0) == '{' && trimmed.byte(trimmed.len() - 1u64) == '}' {
@@ -1865,8 +1984,11 @@ pub fn domain_plugins_forward_wire_events(
                     } else { "{\"kind\":${std.json.encode<str>(ev.name)},\"at\":${ev.at_ms}}" }
                 }
             },
-            .Err(_) => "{\"kind\":${std.json.encode<str>(ev.name)},\"at\":${ev.at_ms}}",
+            .None => "{\"kind\":${std.json.encode<str>(ev.name)},\"at\":${ev.at_ms}}",
         }
+        let dedup = "${ev.name}:${ev.target}:${ev.at_ms}:$event_json"
+        if seen_keys.contains(dedup) { continue }
+        seen_keys.insert(dedup)
         forwarded += domain_plugins_dispatch_event(db, mut rt, event_json, now_ms)
     }
     forwarded

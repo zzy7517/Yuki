@@ -281,20 +281,18 @@ priv fn host_devbox_try_upgrade(
     let .Some(ssh_bin) = host_devbox_resolve_ssh_bin(meta) else {
         return false
     }
-    let config_dir = dssh_config_dir(rt)
-    let cfg_path = std.path.join(config_dir, "config")
-    let cfg_opt: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg_path) {
-        .Some(cfg_path)
-    } else {
-        .None
+    let (spec, _, ssh_env) = match ssh_resolve_spec_for_host(
+        db, ssh_route_dirs(rt), rec, "host-devbox", 0u64, .Some(ssh_bin), true, false,
+    ) {
+        .Ok(route) => route,
+        .Err(_) => return false,
     }
-    let cmd = std.sys.command(ssh_bin)
-    let ssh_args = dssh_connect_args(rec, config_dir, cfg_opt, true)
-    for i in 0..ssh_args.len() {
-        std.sys.arg(mut cmd, ssh_args[i])
+    let cmd = std.sys.command(spec.ssh_bin)
+    for i in 0..spec.base_args.len() {
+        std.sys.arg(mut cmd, spec.base_args[i])
     }
     std.sys.arg(mut cmd, HOST_DEVBOX_REMOTE_CMD)
-    cmd.env = .Some(host_sanitized_child_env())
+    cmd.env = .Some(ssh_env)
 
     let child = match try std.sys.spawn_io(
         cmd,

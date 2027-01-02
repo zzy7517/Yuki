@@ -862,7 +862,10 @@ priv fn dusage_cache_fingerprint(
     }
 }
 
-pub fn dusage_warm_catalog_cache(
+/// Ensures `subs.pricing_catalog` holds the up-to-date effective pricing catalog
+/// (bundled + `<dataDir>/pricing-cache.json`), reloading only when its stat fingerprint changes.
+/// Zero-copy: callers borrow `subs.pricing_catalog` directly without cloning the 317-provider maps.
+pub fn dusage_ensure_catalog_cached(
     mut subs: HostSubsystemsState,
 ) needs { std.sys.Env, std.sys.Fs } {
     let fp = dusage_cache_fingerprint(subs.data_dir, subs.default_cwd)
@@ -1356,22 +1359,26 @@ test "pricing normalization strips antigravity, acp.<slug>, and caller provider 
     }, empty_customs, cat)
     assert ev_zero_pc.price_known && ev_zero_pc.cost == 0.05 && ev_zero_pc.provider_cost == 0.05
 
-    // 6. ACP open-response model extraction and runtime-prefix stripping.
+    // 6. ACP open-response model extraction, `session_clean_model_id`, and runtime-prefix stripping.
     assert acp_extract_open_model("{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"gemini-4-neon\"}}") == .Some("gemini-4-neon")
     assert acp_extract_open_model("{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"claude-opus-4-6\"}]}") == .Some("claude-opus-4-6")
     assert acp_extract_open_model("{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"<synthetic>\"}}").is_none()
-    assert ab_strip_model_prefix("antigravity", "antigravity:gemini-4-neon") == "gemini-4-neon"
-    assert ab_strip_model_prefix("claude", "claude:opus") == "opus"
-    assert ab_strip_model_prefix("codex", "gpt-5.4:high") == "gpt-5.4:high"
+    assert session_clean_model_id("antigravity", " antigravity:gemini-4-neon ") == .Some("gemini-4-neon")
+    assert session_clean_model_id("claude", "claude:opus") == .Some("opus")
+    assert session_clean_model_id("claude", "claude:<synthetic>").is_none()
+    assert session_clean_model_id("", "  <synthetic>  ").is_none()
+    assert session_clean_model_id("codex", "gpt-5.4:high") == .Some("gpt-5.4:high")
 
-    // 7. Write-time insert pricing helper and 0-token fallback guard.
-    let (ins_cost, ins_known) = dusage_price_for_insert(DusageRawRow {
+    // 7. Fallback catalog hoisting and 0-token fallback guard.
+    let ev_ins = dusage_evaluate_row(DusageRawRow {
         at: 1000i64, agent_id: .None, provider: "antigravity", model: "antigravity:gemini-4-neon",
         input: 100_000, output: 10_000, cache_read: 200_000, cache_write: 0, cache_write_1h: 0,
         reasoning: 0, total: 310_000, cache_reported: true, provider_cost: .None,
         failed: false, request_boundary: true,
-    }, empty_customs, .Some(cat))
-    assert ins_known == 1i64 && (ins_cost - 0.48) > -1e-9 && (ins_cost - 0.48) < 1e-9
+    }, empty_customs, cat)
+    assert ev_ins.price_known && (ev_ins.cost - 0.48) > -1e-9 && (ev_ins.cost - 0.48) < 1e-9
+    assert dusage_fallback_catalog_if_needed(.Some(cat)).is_none()
+    assert dusage_fallback_catalog_if_needed(.None).is_some()
     assert !host_db_needs_fallback_usage(false, 0i64, 0i64)
     assert !host_db_needs_fallback_usage(true, 100i64, 50i64)
     assert host_db_needs_fallback_usage(false, 100i64, 0i64)

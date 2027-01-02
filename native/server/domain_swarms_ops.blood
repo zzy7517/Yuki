@@ -1441,8 +1441,9 @@ priv fn ds_handle_end(
     if (try ds_persist_board_tail_cursors(db, state, done_seq, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    if ds_complete_task_on_swarm_done(db, state.task_id, summary, now_ms) is .Err((c, m)) {
-        return .Err { message: m, problem_code: .Some(c) }
+    let done_res = match ds_complete_task_on_swarm_done(db, state.task_id, summary, now_ms) {
+        .Ok(r) => r,
+        .Err((c, m)) => return .Err { message: m, problem_code: .Some(c) },
     }
 
     let etag = ds_compute_etag_for_db(db, state)
@@ -1457,6 +1458,7 @@ priv fn ds_handle_end(
     w.field_str("etag", etag)
     w.end_object()
     let evs: Vec<HostWireOutboundEvent> = [domain_swarms_changed_event(state, now_ms)]
+    ds_apply_task_complete_side_effects(mut rt, state.task_id, done_res, now_ms, mut evs)
     .Ok { result_json: w.finish(), events: move evs }
 }
 

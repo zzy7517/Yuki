@@ -248,7 +248,13 @@ priv fn upg_supervisor_http_exchange(
     upg_supervisor_http_exchange_timeout(sup, method, path, body_opt, 3i64)
 }
 
-priv fn upg_resolve_supervisor(db: SqliteDb) -> Option<UpgradeSupervisorConfig> needs { SqliteFfi, std.sys.Env } {
+priv fn upg_resolve_supervisor(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+) -> Option<UpgradeSupervisorConfig> needs { SqliteFfi, std.sys.Env } {
+    if rt.supervisor_cfg is .Some(sup) {
+        return .Some(UpgradeSupervisorConfig { url: sup.url.clone(), token: sup.token.clone() })
+    }
     if domain_upgrade_capture_supervisor_env() is .Some(sup) {
         return .Some(sup)
     }
@@ -1315,7 +1321,7 @@ priv fn upg_evaluate_check(
     // Live-ping supervisor when configured (`M-112`); only checked when checkout is
     // otherwise updatable or under `pnpm dev` (matching `apps/host/src/upgrade/index.ts`).
     let supervised = if blocked.is_none() || blocked == .Some("dev") {
-        match upg_resolve_supervisor(db) {
+        match upg_resolve_supervisor(db, rt) {
             .Some(sup) => domain_upgrade_supervisor_ping(sup),
             .None => supervised_cfg,
         }

@@ -349,16 +349,18 @@ pub fn dt_resolve_project_dirs_and_mode(
     let dir_ids: Vec<str> = []
     let all_git = true
     if pmode == "git" {
+        let primary_mid = host_sql_primary_machine_id(db)?
         let s = db.prepare(
-            "SELECT d.id, d.git FROM project_repo_checkout c
+            "SELECT d.id, d.git, c.machine_id FROM project_repo_checkout c
              JOIN directory d ON d.id = c.directory_id
-             WHERE c.project_id = ?1 AND c.machine_id = ?2
+             WHERE c.project_id = ?1
              ORDER BY c.rowid ASC;",
         )?
         defer s.finalize_quiet()
         s.bind_text(1, project_id)?
-        s.bind_text(2, machine_id)?
         while s.step()? is .Row {
+            let cmid = s.column_text(2)?
+            if !dt_same_machine(cmid, machine_id, primary_mid) { continue }
             dir_ids.push(s.column_text(0)?)
             if s.column_i64_opt(1)? == .Some(0i64) { all_git = false }
         }
@@ -441,7 +443,58 @@ priv fn dt_run_status_to_u32(raw: str) -> u32 {
     TASK_RUN_INTERRUPTED
 }
 
-priv fn dt_has_review_snapshot_lock(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+/// Updates `task_run.queue_reason` for a still-queued run only when changed, emitting
+/// `tasks` / `tasks.<tid>` update events only on actual transitions to avoid poll spam.
+pub fn dt_set_run_queue_reason_tx(
+    db: SqliteDb,
+    run_id: str,
+    reason_opt: Option<str>,
+    task_id: str,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let upd = db.prepare(
+        "UPDATE task_run
+         SET queue_reason = ?1
+         WHERE id = ?2 AND status = 'queued' AND COALESCE(queue_reason, '') != COALESCE(?1, '');",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_opt_text(1, reason_opt)?
+    upd.bind_text(2, run_id)?
+    let _ = upd.step()?
+    if db.query_i64("SELECT changes();")? == 0i64 {
+        return false
+    }
+    out_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: now_ms })
+    out_events.push(HostWireOutboundEvent { target: "tasks.$task_id", name: "task:updated", data_json: "{}", at_ms: now_ms })
+    true
+}
+
+/// Durably queues one task-executor input (`reply_id = NULL, reviewer_id = NULL`) into
+/// `conversation_input` — either a `message_id` FK or a standalone `note` (per table CHECK).
+pub fn dt_queue_task_input_tx(
+    db: SqliteDb,
+    conv_id: str,
+    message_id_opt: Option<str>,
+    note_opt: Option<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    if conv_id.is_empty() || !host_sql_has_table(db, "conversation_input") { return }
+    let has_msg = match message_id_opt { .Some(m) if !m.is_empty() => true, _ => false }
+    let has_note = match note_opt { .Some(n) if !n.is_empty() => true, _ => false }
+    if has_msg == has_note { return }
+    let ins = db.prepare(
+        "INSERT OR IGNORE INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+         VALUES (?1, ?2, NULL, NULL, ?3, 0);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, conv_id)?
+    ins.bind_opt_text(2, if has_msg { message_id_opt } else { .None })?
+    ins.bind_opt_text(3, if has_note { note_opt } else { .None })?
+    let _ = ins.step()?
+}
+
+/// Checks if a task currently has an active read-only Bug Review snapshot lock.
+pub fn dt_has_review_snapshot_lock(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
     host_sql_exists_1(
         db,
         "SELECT 1 FROM task_bug_review
@@ -680,6 +733,45 @@ pub struct DtFinishRunOutcome {
 /// - Completed executor run transitions `in_progress`/`todo` -> `in_review` (or requested `blocked`),
 ///   OR starts attached Bug Review (`dt_br_begin_tx`) keeping parent `in_progress`, with activity,
 ///   parent propagation & downstream dependency sync!
+/// Settles a reserved task-execution-chat reply row (`reply-<run_id>`) and archives
+/// any mirrored native-ask `inbox_item` rows inside the caller's transaction.
+pub fn dt_settle_task_run_reply_tx(
+    db: SqliteDb,
+    run_id: str,
+    msg_status: str,
+    err_msg: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if run_id.is_empty() { return () }
+    let reply_id = "reply-$run_id"
+    let sm = db.prepare(
+        "UPDATE message
+         SET status = ?1,
+             text = CASE WHEN ?1 = 'failed' THEN COALESCE(NULLIF(text, ''), ?2) ELSE text END,
+             data = json_remove(COALESCE(NULLIF(data, ''), '{}'), '$.ask'),
+             revision = revision + 1,
+             text_revision = CASE WHEN ?1 = 'failed' THEN text_revision + 1 ELSE text_revision END,
+             updated_at = ?3
+         WHERE id = ?4 AND author = 'agent' AND status IN ('working', 'queued', 'waiting_for_input', 'stopping');",
+    )?
+    defer sm.finalize_quiet()
+    sm.bind_text(1, msg_status)?
+    sm.bind_text(2, err_msg)?
+    sm.bind_i64(3, now_ms)?
+    sm.bind_text(4, reply_id)?
+    let _ = sm.step()?
+    if host_sql_has_table(db, "inbox_item") {
+        let prefix = "ask:${host_escape_like_literal(reply_id)}:%"
+        let ai = db.prepare(
+            "UPDATE inbox_item SET archived = 1, unread = 0, status = 'canceled'
+             WHERE id LIKE ?1 ESCAPE '\\' AND archived = 0;",
+        )?
+        defer ai.finalize_quiet()
+        ai.bind_text(1, prefix)?
+        let _ = ai.step()?
+    }
+}
+
 pub fn dt_finish_task_run_tx(
     db: SqliteDb,
     task_id: str,
@@ -724,6 +816,10 @@ pub fn dt_finish_task_run_tx(
             ru.bind_i64(5, now_ms)?
             ru.bind_text(6, run_id)?
             let _ = ru.step()?
+
+            // Settle any reserved task-execution-chat reply row & mirrored ask inbox item.
+            let msg_status = if eff_run_status == "failed" { "failed" } else { "stopped" }
+            dt_settle_task_run_reply_tx(db, run_id, msg_status, err_msg, now_ms)?
         }
         let act_kind = if eff_run_status == "failed" { "run_failed" } else { "run_interrupted" }
         let aw = std.json.Writer.with_capacity(128)
@@ -780,7 +876,7 @@ pub fn dt_finish_task_run_tx(
     }
 
     // Trigger Bug Review loop when enabled on this task and moving to `in_review`!
-    if req_st == "in_review" {
+    if req_st == "in_review" && host_sql_has_table(db, "task_bug_review") {
         let sum_txt = summary_opt ?? "Executor completed work."
         if dt_br_begin_tx(db, task_id, sum_txt, now_ms)? is .Some((rev_run_id, _, _)) {
             if cur_task_status == "todo" {
@@ -796,6 +892,15 @@ pub fn dt_finish_task_run_tx(
                 bug_review_started: true,
                 review_run_id: .Some(rev_run_id),
                 changed_task_ids: [task_id.clone()],
+            }
+        }
+        if host_sql_query_opt_text_1(db, "SELECT phase FROM task_bug_review WHERE task_id = ?1 LIMIT 1;", task_id)? == .Some("reviewing") {
+            return DtFinishRunOutcome {
+                run_status: "completed",
+                next_task_status: cur_task_status,
+                bug_review_started: true,
+                review_run_id: .None,
+                changed_task_ids: [],
             }
         }
     }

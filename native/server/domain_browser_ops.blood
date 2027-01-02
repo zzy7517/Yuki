@@ -242,6 +242,7 @@ priv fn dbrow_handle_host_register(
 
 priv fn dbrow_unregister_client_node_internal(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     node_id: str,
     now_ms: i64,
 ) -> (bool, Vec<HostWireOutboundEvent>) needs { SqliteFfi } {
@@ -252,11 +253,12 @@ priv fn dbrow_unregister_client_node_internal(
         return (false, [])
     }
     let events: Vec<HostWireOutboundEvent> = []
+    let msg = "Browser node '${node.label}' disconnected"
+    domain_browser_fail_mcp_waiters_for_node(db, mut rt, node_id, "browser_unavailable", msg, now_ms, mut events)
     let tabs = dbrow_list_open_tabs(db)
     for i in 0..tabs.len() {
         if tabs[i].node_id == node_id {
-            let msg = "Browser node '${node.label}' disconnected"
-            let evs = dbrow_close_tab_internal(db, tabs[i], "node_disconnected", .Some(msg), now_ms, false)
+            let evs = dbrow_close_tab_internal(db, tabs[i], "node_disconnected", .Some(msg.clone()), now_ms, false)
             for ev in move evs { events.push(move ev) }
         }
     }
@@ -306,7 +308,7 @@ priv fn dbrow_handle_host_unregister(
             problem_code: .Some("forbidden"),
         }
     }
-    let (removed, events) = dbrow_unregister_client_node_internal(db, node_id, now_ms)
+    let (removed, events) = dbrow_unregister_client_node_internal(db, mut rt, node_id, now_ms)
     let json = if removed { "{\"unregistered\":true}" } else { "{\"unregistered\":false}" }
     .Ok { result_json: json, events: move events }
 }
@@ -1033,6 +1035,8 @@ priv fn dbrow_handle_open(
         if req_id.is_some() {
             rt.subs.browser.deferred_reply = true
             is_deferred_client_open = true
+        } else if rt.subs.browser.mcp_defer_active {
+            is_deferred_client_open = true
         }
         let cw = std.json.Writer.with_capacity(256)
         cw.begin_object()
@@ -1053,11 +1057,12 @@ priv fn dbrow_handle_open(
         cw.key("viewport")
         dbrow_write_viewport(mut cw, vp)
         cw.end_object()
-        let (_, ev) = dbrow_record_reverse_cmd_ex(
+        let (cmd_id, ev) = dbrow_record_reverse_cmd_ex(
             db, node.node_id, node.owner_conn_id, .Some(bid.clone()), "open", .None,
             .Some(where.scope.clone()), req_id, if req_id.is_some() { .Some(caller.conn_id) } else { .None },
             cw.finish(), now_ms,
         )
+        rt.subs.browser.last_reverse_cmd = .Some((cmd_id, node.node_id.clone()))
         events.push(move ev)
     }
 

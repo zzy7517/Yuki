@@ -1040,15 +1040,25 @@ pub fn host_context_select_for_turn(
 // Interrupted-Turn Continuation Planning (`interrupted-turn-continuation.ts`)
 // ============================================================================
 
-/// Scans recently interrupted chat replies & task runs (`host_restarted`) and plans safe
-/// single-shot continuations via `session_plan_chat_continuation` & `session_plan_task_continuation`.
-/// Returns `(planned_chat_continuations, planned_task_continuations)`.
-pub fn host_plan_interrupted_continuations(
+priv struct PlannedChatContinuation {
+    cid: str
+    agent_id: str
+    interrupted_reply_id: str
+    continuation_id: str
+}
+
+priv struct PlannedTaskContinuation {
+    task_id: str
+    interrupted_run_id: str
+    continuation_id: str
+}
+
+priv fn host_collect_interrupted_continuations(
     db: SqliteDb,
     now_ms: i64,
-) -> (Vec<(str, str)>, Vec<(str, str)>) needs { SqliteFfi } fails { ServerError } {
-    let chat_plans: Vec<(str, str)> = []
-    let task_plans: Vec<(str, str)> = []
+) -> (Vec<PlannedChatContinuation>, Vec<PlannedTaskContinuation>) needs { SqliteFfi } fails { ServerError } {
+    let chat_plans: Vec<PlannedChatContinuation> = []
+    let task_plans: Vec<PlannedTaskContinuation> = []
     let recent_cutoff = now_ms - 600_000i64
 
     // 1. Chat interrupted replies whose session still has a native_id.
@@ -1115,7 +1125,7 @@ pub fn host_plan_interrupted_continuations(
                 conversation_archived: conv_arch,
                 project_archived: proj_arch,
                 agent_available: !agent_del,
-                agent_id: aid,
+                agent_id: aid.clone(),
                 continuation_exists: cont_exists,
                 has_newer_user_message: has_newer,
                 queued_count: queued,
@@ -1123,7 +1133,14 @@ pub fn host_plan_interrupted_continuations(
                 trigger_is_slash_command: trig_text.trim().starts_with("/"),
             })
             if plan is .Continue { continuation_id, .. } {
-                chat_plans.push((cid, continuation_id))
+                if aid is .Some(agent_id) && !agent_id.is_empty() {
+                    chat_plans.push(PlannedChatContinuation {
+                        cid,
+                        agent_id,
+                        interrupted_reply_id: reply_id,
+                        continuation_id,
+                    })
+                }
             }
         }
     }
@@ -1187,11 +1204,183 @@ pub fn host_plan_interrupted_continuations(
                 has_newer_user_message: false,
             })
             if plan is .Continue { continuation_id, .. } {
-                task_plans.push((tid, continuation_id))
+                task_plans.push(PlannedTaskContinuation {
+                    task_id: tid,
+                    interrupted_run_id: run_id,
+                    continuation_id,
+                })
             }
         }
     }
     (chat_plans, task_plans)
+}
+
+/// Transactionally materializes eligible interrupted chat & task continuations (idempotent on
+/// `continuation_id`) and schedules them on `rt.pending_replies` / `task_run`.
+pub fn host_materialize_interrupted_continuations(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> (u64, u64) needs { SqliteFfi } fails { ServerError } {
+    let (chats, tasks) = host_collect_interrupted_continuations(db, now_ms)?
+    let chat_count: u64 = 0u64
+    let task_count: u64 = 0u64
+
+    for c in chats {
+        let reply_id = "reply-${c.continuation_id}"
+        let created = db.with_transaction() {
+            if host_sql_exists_1(db, "SELECT 1 FROM message WHERE id = ?1 LIMIT 1;", c.continuation_id)? {
+                return false
+            }
+            let base_seq = host_sql_query_opt_i64_1(
+                db,
+                "SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?1;",
+                c.cid,
+            )? ?? 0i64
+            let sys_seq = base_seq + 1i64
+            let rep_seq = base_seq + 2i64
+            let sys_data = "{\"event\":\"interrupted_turn_continuation\",\"continuationOf\":${std.json.encode<str>(c.interrupted_reply_id)}}"
+            let rep_data = "{\"continuationOf\":${std.json.encode<str>(c.interrupted_reply_id)}}"
+            {
+                let ins_sys = db.prepare(
+                    "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                          status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'system', 'system', NULL, ?4, '', 'done', 1, '[]', ?1, NULL, ?5, ?6, ?6);",
+                )?
+                defer ins_sys.finalize_quiet()
+                ins_sys.bind_text(1, c.continuation_id)?
+                ins_sys.bind_text(2, c.cid)?
+                ins_sys.bind_i64(3, sys_seq)?
+                ins_sys.bind_text(4, SESSION_CONTINUATION_TEXT)?
+                ins_sys.bind_text(5, sys_data)?
+                ins_sys.bind_i64(6, now_ms)?
+                let _ = ins_sys.step()?
+            }
+            {
+                let ins_rep = db.prepare(
+                    "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                          status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', 'queued', 1, '[]', ?5, ?5, ?6, ?7, ?7);",
+                )?
+                defer ins_rep.finalize_quiet()
+                ins_rep.bind_text(1, reply_id)?
+                ins_rep.bind_text(2, c.cid)?
+                ins_rep.bind_i64(3, rep_seq)?
+                ins_rep.bind_text(4, c.agent_id)?
+                ins_rep.bind_text(5, c.continuation_id)?
+                ins_rep.bind_text(6, rep_data)?
+                ins_rep.bind_i64(7, now_ms)?
+                let _ = ins_rep.step()?
+            }
+            {
+                let ins_q = db.prepare(
+                    "INSERT OR IGNORE INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+                     VALUES (?1, ?2, ?3, NULL, NULL, 0);",
+                )?
+                defer ins_q.finalize_quiet()
+                ins_q.bind_text(1, c.cid)?
+                ins_q.bind_text(2, c.continuation_id)?
+                ins_q.bind_text(3, reply_id)?
+                let _ = ins_q.step()?
+            }
+            {
+                let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+                defer uc.finalize_quiet()
+                uc.bind_i64(1, rep_seq)?
+                uc.bind_i64(2, now_ms)?
+                uc.bind_text(3, c.cid)?
+                let _ = uc.step()?
+            }
+            true
+        }?
+        if created {
+            chat_count += 1u64
+            if !host_vec_contains_str(rt.pending_replies, reply_id) {
+                rt.pending_replies.push(reply_id.clone())
+            }
+            rt.recovered_events.push(HostWireOutboundEvent {
+                target: "conversations.${c.cid}",
+                name: "message:created",
+                data_json: "{\"messageId\":${std.json.encode<str>(reply_id)},\"continuationId\":${std.json.encode<str>(c.continuation_id)}}",
+                at_ms: now_ms,
+            })
+        }
+    }
+
+    for t in tasks {
+        let created = db.with_transaction() {
+            let exists = {
+                let cs = db.prepare("SELECT 1 FROM task_run WHERE id = ?1 OR continues_run_id = ?2 LIMIT 1;")?
+                defer cs.finalize_quiet()
+                cs.bind_text(1, t.continuation_id)?
+                cs.bind_text(2, t.interrupted_run_id)?
+                cs.step()? is .Row
+            }
+            if exists { return false }
+            let has_open = {
+                let os = db.prepare("SELECT 1 FROM task_run WHERE task_id = ?1 AND status IN ('queued','starting','running') LIMIT 1;")?
+                defer os.finalize_quiet()
+                os.bind_text(1, t.task_id)?
+                os.step()? is .Row
+            }
+            if has_open { return false }
+            let exec_cid_opt = host_sql_query_opt_text_1(
+                db,
+                "SELECT id FROM conversation WHERE task_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;",
+                t.task_id,
+            )?
+            if exec_cid_opt is .Some(ecid) && !ecid.is_empty() {
+                if !host_sql_exists_1(db, "SELECT 1 FROM message WHERE id = ?1 LIMIT 1;", t.continuation_id)? {
+                    let next_seq = (host_sql_query_opt_i64_1(
+                        db,
+                        "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;",
+                        ecid,
+                    )? ?? 1i64)
+                    let sys_data = "{\"event\":\"interrupted_turn_continuation\",\"continuationOf\":${std.json.encode<str>(t.interrupted_run_id)}}"
+                    let ins_s = db.prepare(
+                        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                              status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'system', 'system', NULL, ?4, '', 'done', 1, '[]', ?1, NULL, ?5, ?6, ?6);",
+                    )?
+                    defer ins_s.finalize_quiet()
+                    ins_s.bind_text(1, t.continuation_id)?
+                    ins_s.bind_text(2, ecid)?
+                    ins_s.bind_i64(3, next_seq)?
+                    ins_s.bind_text(4, SESSION_CONTINUATION_TEXT)?
+                    ins_s.bind_text(5, sys_data)?
+                    ins_s.bind_i64(6, now_ms)?
+                    let _ = ins_s.step()?
+                    let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+                    defer uc.finalize_quiet()
+                    uc.bind_i64(1, next_seq)?
+                    uc.bind_i64(2, now_ms)?
+                    uc.bind_text(3, ecid)?
+                    let _ = uc.step()?
+                }
+            }
+            let ins_r = db.prepare(
+                "INSERT INTO task_run (id, task_id, role, status, continues_run_id, created_at, last_event_at)
+                 VALUES (?1, ?2, 'executor', 'queued', ?3, ?4, ?4);",
+            )?
+            defer ins_r.finalize_quiet()
+            ins_r.bind_text(1, t.continuation_id)?
+            ins_r.bind_text(2, t.task_id)?
+            ins_r.bind_text(3, t.interrupted_run_id)?
+            ins_r.bind_i64(4, now_ms)?
+            let _ = ins_r.step()?
+            true
+        }?
+        if created {
+            task_count += 1u64
+            rt.recovered_events.push(HostWireOutboundEvent {
+                target: "tasks",
+                name: "task:updated",
+                data_json: "{\"taskId\":${std.json.encode<str>(t.task_id)},\"runId\":${std.json.encode<str>(t.continuation_id)}}",
+                at_ms: now_ms,
+            })
+        }
+    }
+    (chat_count, task_count)
 }
 
 /// Executes a single verbatim, tool-less `oneshot` turn across `.Local`, `.Broker`, and `.Remote`
@@ -1395,7 +1584,10 @@ pub fn host_session_reconcile_codex_totals(
         turn_id: wm_key,
         seq: 0i64,
         index: 0u64,
-        model: ab_strip_model_prefix("codex", srow.model.clone() ?? "codex"),
+        model: match srow.model {
+            .Some(m) => session_clean_model_id("codex", m) ?? "codex",
+            .None => "codex",
+        },
         provider_cost: .None,
         usage: SessionUsageCounts {
             input: d_in,

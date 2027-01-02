@@ -315,3 +315,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 265  | 2027-01-02 | [独立 Blood 主机 MCP/插件、SQL 漂移、软链与分块、ACP 及热路径缺陷与卡顿](265-blood-server-parity-perf-hardening.md)                    | 本地排查          |
 | 266  | 2027-01-02 | [远端智能体收不到图片并提示不支持视觉，受限 Leader 与任务聊天同样丢图](266-remote-image-delivery-and-vision-capability.md)             | 用户反馈          |
 | 267  | 2027-01-02 | [用量统计将带前缀模型与零 token 补录判为未定价](267-usage-pricing-prefix-and-zero-rows.md)                                             | 用户反馈          |
+| 268  | 2027-01-02 | [Claude Leader、任务回复、远端停止与对话控制等 10 处退化](268-turns-acp-leader-task-reply-and-control-parity.md)                       | 本地排查          |
+| 269  | 2027-01-02 | [Blood 主机任务、蜂群与远端定时存在六处行为回退](269-blood-tasks-swarms-schedules-parity.md)                                           | 迁移对照审计      |
+| 270  | 2027-01-02 | [独立 Blood 主机托管升级回滚及 SSH 额度、Devbox 与多目录工作区退化](270-blood-ssh-infra-upgrade-devbox-parity.md)                      | 本地排查          |
+| 271  | 2027-01-02 | [独立 Blood 主机浏览器 MCP 假回退、目录 MCP 策略/SSE 缺失、插件事件断连与草稿/LAN 清理漂移](271-blood-features-parity-hardening.md)    | Blood 迁移对账    |

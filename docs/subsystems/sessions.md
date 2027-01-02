@@ -16,7 +16,7 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 本机探测、账号操作和会话启动共用[程序查找规则](../../native/server/domain_agents_connect.blood)，包括图形界面常缺少的 `~/.local/bin`。仅检测到 Claude 或 Codex 的路径时可以展示位置，用户允许复用后才能执行该程序。[WebSocket 延迟回复](../../native/server/host_boot_ws.blood)仅等待本机的模型探测并保留请求中的账号，SSH 结果直接返回。
 
-[独立 Blood 主机](../../native/server/host_api.blood)在聊天和任务复用会话前核对项目、对话、任务、用途和智能体。重启后按已保存的原生 ID 恢复 ACP 上下文，恢复失败返回 `resume_failed`。[SQLite 事务](../../native/server/host_db.blood)回滚时，主机在内存保留该轮，下一次输入前先补交原批次。补交失败返回 `commit_pending`，游标和累计用量停在上次成功提交的位置。关机时再尝试一次，仍失败则报告错误。见[独立主机回归](../../apps/host/test/blood-n7-standalone-e2e.test.ts)。
+[独立 Blood 主机](../../native/server/host_api.blood)在聊天和任务复用会话前核对项目、对话、任务、用途和智能体。本机与远端打开会话统一经 `host_session_resume_native_id` 核对持久化的 `context_sources_json.launch.supportsResume`、`profileId` 与 `restriction` 后才发送 `resumeNativeId`，非可恢复运行时（如 Claude 受限 Leader）改开新会话并保留系统指令；Claude `leader-acp` 统一生成并校验 UUIDv4 `--session-id`，取消轮次时先排空旧 `result` 再派发新提示。任务执行轮次先在执行聊天中预留带 `data.taskRunId` 的 `reply-<run>` 消息行，流式正文、终态收尾及原生工具审批/表单与普通聊天共用同一路径。Broker 与远端 `session.control` 经唯一 `host_api_session_control_live` 携带 `connGen`、遇 `stale_owner` 自动刷新重试一次并校验非 `rejected`。重启恢复经 `host_materialize_interrupted_continuations` 事务落库并调度续跑。见[复盘 268](../../postmortem/268-turns-acp-leader-task-reply-and-control-parity.md)。[SQLite 事务](../../native/server/host_db.blood)回滚时，主机在内存保留该轮，下一次输入前先补交原批次。补交失败返回 `commit_pending`，游标和累计用量停在上次成功提交的位置。关机时再尝试一次，仍失败则报告错误。见[独立主机回归](../../apps/host/test/blood-n7-standalone-e2e.test.ts)。
 
 Codex 的原生线程保存在当前 CLI 使用的目录中。切换账号或 `CODEX_HOME` 后，[Leader 驱动](../../native/server/leader_acp.blood)只在 Codex 明确报告原线程缺失时提示切回原环境或使用 `/new`。新上下文由用户主动开启，聊天记录保留，失败的消息不会自动重发。
 

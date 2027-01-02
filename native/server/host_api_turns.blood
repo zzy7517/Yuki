@@ -251,8 +251,7 @@ priv fn api_process_driver_events(
         }
         if !is_session_level && !turn_fence_ok { continue }
         if ev.payload is .ModelChanged { model } {
-            let clean_model = ab_strip_model_prefix(sess.provider, model.trim())
-            if clean_model.is_empty() || clean_model == "<synthetic>" {
+            let .Some(clean_model) = session_clean_model_id(sess.provider, model) else {
                 continue
             }
             sess.model = clean_model.clone()
@@ -635,6 +634,7 @@ pub fn host_api_poll_live_sessions(
     let now_ms = host_now_ms()
     let _ = host_broker_drain_tick(mut rt.local_broker, now_ms)
     host_api_poll_away_replies(db, mut rt, now_ms, mut out)
+    domain_schedules_poll_remote_run_now(db, mut rt, now_ms, mut out)
     if !rt.sessions.is_empty() {
         let mcp_writes: Vec<(str, str, str)> = []
         let mcp_closes: Vec<str> = []
@@ -873,6 +873,8 @@ priv enum HostTurnPromptPlan {
         is_remote: bool
         owner_machine: str
         memory_note: Option<str>
+        rust_res: RustProjectResolution
+        workspace_note: Option<str>
     }
     TaskBriefing {
         task_id: str
@@ -888,7 +890,159 @@ priv enum HostTurnPromptPlan {
         memory_note: Option<str>
         run_role: str
         swarm: bool
+        rust_res: RustProjectResolution
     }
+}
+
+priv struct HostMaterializedPrompt {
+    prompt_text: str
+    images: Vec<AcpImageBlock>
+    swarm_skill_task_to_mark: Option<str>
+}
+
+priv fn api_materialize_prompt_plan(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    prompt_plan: HostTurnPromptPlan,
+    session_takes_images: bool,
+    mut extras: HostTurnLaunchExtras,
+    now_ms: i64,
+) -> HostMaterializedPrompt needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net } fails { ServerError } {
+    match prompt_plan {
+        .Static { prompt, images } => HostMaterializedPrompt {
+            prompt_text: prompt.clone(),
+            images: images.clone(),
+            swarm_skill_task_to_mark: .None,
+        },
+        .ChatReply {
+            conv_id: cr_cid,
+            project_id: cr_pid,
+            agent: cr_agent,
+            trigger_id: cr_tid,
+            part_last_seq: cr_last_seq,
+            part_session_id: cr_part_sid,
+            cwd: cr_cwd,
+            is_remote: cr_remote,
+            owner_machine: cr_mach,
+            memory_note: cr_mem,
+            rust_res: cr_rust,
+            workspace_note: cr_ws_note,
+        } => {
+            let composed = host_compose_chat_turn_prompt(
+                db, mut rt, cr_cid, cr_agent, cr_tid, cr_last_seq, cr_part_sid, cr_cwd,
+                HostAttachmentTarget {
+                    on_this_machine: !cr_remote,
+                    machine_id: .Some(cr_mach.clone()),
+                    takes_images: session_takes_images,
+                },
+                cr_mem, now_ms, .Some(cr_rust.clone()), cr_ws_note,
+            )?
+            let plugin_notes_chars: i64 = 0i64
+            let final_prompt = composed.prompt.clone()
+            if !composed.verbatim && rt.subs.plugins.is_some() {
+                let sw = std.json.Writer.with_capacity(128)
+                sw.begin_object()
+                sw.field_str("conversationId", cr_cid)
+                sw.field_str("agentId", cr_agent.id)
+                if cr_pid is .Some(pid) && !pid.is_empty() { sw.field_str("projectId", pid) }
+                sw.end_object()
+                let pnotes = domain_plugins_collect_prompt_notes(db, mut rt, sw.finish(), composed.trigger_text, now_ms)
+                if !pnotes.is_empty() {
+                    let pb = std.bytes.Bytes.with_capacity(256 + final_prompt.len())
+                    for pi in 0..pnotes.len() {
+                        if !pnotes[pi].trim().is_empty() {
+                            plugin_notes_chars += pnotes[pi].len().to_i64()
+                            pb.push_str(pnotes[pi])
+                            pb.push_str("\n\n")
+                        }
+                    }
+                    pb.push_str(final_prompt)
+                    final_prompt = pb.into_str_lossy()
+                }
+            }
+            let ltw = std.json.Writer.with_capacity(256)
+            ltw.begin_object()
+            ltw.field_i64("observedAt", now_ms)
+            ltw.field_i64("promptChars", final_prompt.len().to_i64())
+            ltw.field_i64("memoryChars", composed.memory_note_chars)
+            ltw.field_i64("factsDeltaChars", composed.facts_delta_chars)
+            ltw.field_i64("sharedReportsChars", composed.shared_reports_chars)
+            ltw.field_i64("rustChars", composed.rust_note_chars)
+            ltw.field_i64("pluginNotesChars", plugin_notes_chars)
+            ltw.field_bool("verbatim", composed.verbatim)
+            ltw.end_object()
+            extras.briefing_seen_seq = .Some(composed.seen_seq)
+            extras.facts_delta_snaps = composed.facts_delta_snaps
+            extras.shared_reports_cursor = composed.shared_reports_cursor
+            extras.verbatim = composed.verbatim
+            extras.last_turn_context_json = .Some(ltw.finish())
+            HostMaterializedPrompt {
+                prompt_text: final_prompt,
+                images: composed.images,
+                swarm_skill_task_to_mark: .None,
+            }
+        },
+        .TaskBriefing {
+            task_id: tb_tid,
+            agent: tb_agent,
+            cwd: tb_cwd,
+            branch_opt: tb_branch,
+            is_review: tb_review,
+            carries_on: tb_carries,
+            is_remote: tb_remote,
+            owner_machine: tb_mach,
+            is_layerfs: tb_layerfs,
+            extra_words: tb_extra,
+            memory_note: tb_mem,
+            run_role: tb_role,
+            swarm: tb_swarm,
+            rust_res: tb_rust,
+        } => {
+            let (tb_prompt, tb_imgs, _, _, injected_swarm_skill) = host_build_task_briefing(
+                db, mut rt, tb_tid, tb_agent, tb_cwd, tb_branch,
+                HostTaskBriefingOpts {
+                    is_review: tb_review,
+                    carries_on: tb_carries,
+                    target: HostAttachmentTarget {
+                        on_this_machine: !tb_remote,
+                        machine_id: .Some(tb_mach.clone()),
+                        takes_images: session_takes_images,
+                    },
+                    is_layerfs: tb_layerfs,
+                },
+                tb_extra, tb_mem, now_ms, .Some(tb_rust.clone()),
+            )?
+            let tltw = std.json.Writer.with_capacity(160)
+            tltw.begin_object()
+            tltw.field_i64("observedAt", now_ms)
+            tltw.field_i64("promptChars", tb_prompt.len().to_i64())
+            tltw.field_i64("memoryChars", match tb_mem { .Some(mn) => mn.len().to_i64(), .None => 0i64 })
+            tltw.field_str("role", tb_role)
+            tltw.end_object()
+            extras.last_turn_context_json = .Some(tltw.finish())
+            HostMaterializedPrompt {
+                prompt_text: tb_prompt,
+                images: tb_imgs,
+                swarm_skill_task_to_mark: if tb_swarm && injected_swarm_skill { .Some(tb_tid.clone()) } else { .None },
+            }
+        },
+    }
+}
+
+priv fn api_materialize_local_images(images: Vec<AcpImageBlock>) -> Vec<AcpImageBlock> needs { std.sys.Fs } fails { ServerError } {
+    let out: Vec<AcpImageBlock> = Vec.with_capacity(images.len())
+    for img in images {
+        if img.data.is_empty() && img.path is .Some(p) && !p.is_empty() {
+            let b64 = match broker_read_prompt_image_file(img.mime_type, p) {
+                .Ok(d) => d,
+                .Err(e) => fail ServerError.InvalidArg { detail: e },
+            }
+            out.push(AcpImageBlock { mime_type: img.mime_type.clone(), data: b64, path: .Some(p.clone()) })
+        } else {
+            out.push(img.clone())
+        }
+    }
+    out
 }
 
 priv fn api_start_acp_turn(
@@ -982,6 +1136,7 @@ priv fn api_start_acp_turn(
                         now_ms,
                         false,
                         extras.effort_override,
+                        extras.asked_dirs,
                     ) {
                         .Ok((s, side)) => {
                             open_side_evs = move side
@@ -1000,7 +1155,7 @@ priv fn api_start_acp_turn(
                 .None => {
                     match try api_open_live_session(
                         db, mut rt, session_row, purpose, task_run_id, schedule_id, schedule_run_id,
-                        now_ms, false, extras.effort_override,
+                        now_ms, false, extras.effort_override, extras.asked_dirs,
                     ) {
                         .Ok(s) => move s,
                         .Err(err) => {
@@ -1041,141 +1196,22 @@ priv fn api_start_acp_turn(
     // Assemble chat/task prompt & attachments AFTER session open using the authoritative
     // negotiated vision capability (`sess.engine.capabilities.images == .Some(true)`).
     let session_takes_images = sess.engine.capabilities.images == .Some(true)
-    let prompt_text = ""
-    let images: Vec<AcpImageBlock> = []
-    let swarm_skill_task_to_mark: Option<str> = .None
-    match prompt_plan {
-        .Static { prompt: sp, images: simgs } => {
-            prompt_text = sp.clone()
-            images = simgs.clone()
-        },
-        .ChatReply {
-            conv_id: cr_cid,
-            project_id: cr_pid,
-            agent: cr_agent,
-            trigger_id: cr_tid,
-            part_last_seq: cr_last_seq,
-            part_session_id: cr_part_sid,
-            cwd: cr_cwd,
-            is_remote: cr_remote,
-            owner_machine: cr_mach,
-            memory_note: cr_mem,
-        } => {
-            let composed = match try host_compose_chat_turn_prompt(
-                db, mut rt, cr_cid, cr_agent, cr_tid, cr_last_seq, cr_part_sid, cr_cwd,
-                HostAttachmentTarget {
-                    on_this_machine: !cr_remote,
-                    machine_id: .Some(cr_mach.clone()),
-                    takes_images: session_takes_images,
-                },
-                cr_mem, now_ms,
-            ) {
-                .Ok(c) => move c,
-                .Err(err) => {
-                    rt_put_session(mut rt, move sess)
-                    let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
-                        .Ok(_) => "",
-                        .Err(e) => " (ledger: ${e.format()})",
-                    }
-                    return .Err { message: "${err.format()}$note", problem_code: .Some("prompt_assembly_failed") }
-                },
+    let materialized = match try api_materialize_prompt_plan(
+        db, mut rt, prompt_plan, session_takes_images, mut extras, now_ms,
+    ) {
+        .Ok(m) => move m,
+        .Err(err) => {
+            rt_put_session(mut rt, move sess)
+            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
+                .Ok(_) => "",
+                .Err(e) => " (ledger: ${e.format()})",
             }
-            let plugin_notes_chars: i64 = 0i64
-            let final_prompt = composed.prompt.clone()
-            if !composed.verbatim && rt.subs.plugins.is_some() {
-                let sw = std.json.Writer.with_capacity(128)
-                sw.begin_object()
-                sw.field_str("conversationId", cr_cid)
-                sw.field_str("agentId", cr_agent.id)
-                if cr_pid is .Some(pid) && !pid.is_empty() { sw.field_str("projectId", pid) }
-                sw.end_object()
-                let pnotes = domain_plugins_collect_prompt_notes(db, mut rt, sw.finish(), composed.trigger_text, now_ms)
-                if !pnotes.is_empty() {
-                    let pb = std.bytes.Bytes.with_capacity(256 + final_prompt.len())
-                    for pi in 0..pnotes.len() {
-                        if !pnotes[pi].trim().is_empty() {
-                            plugin_notes_chars += pnotes[pi].len().to_i64()
-                            pb.push_str(pnotes[pi])
-                            pb.push_str("\n\n")
-                        }
-                    }
-                    pb.push_str(final_prompt)
-                    final_prompt = pb.into_str_lossy()
-                }
-            }
-            let ltw = std.json.Writer.with_capacity(256)
-            ltw.begin_object()
-            ltw.field_i64("observedAt", now_ms)
-            ltw.field_i64("promptChars", final_prompt.len().to_i64())
-            ltw.field_i64("memoryChars", composed.memory_note_chars)
-            ltw.field_i64("factsDeltaChars", composed.facts_delta_chars)
-            ltw.field_i64("sharedReportsChars", composed.shared_reports_chars)
-            ltw.field_i64("rustChars", composed.rust_note_chars)
-            ltw.field_i64("pluginNotesChars", plugin_notes_chars)
-            ltw.field_bool("verbatim", composed.verbatim)
-            ltw.end_object()
-            extras.briefing_seen_seq = .Some(composed.seen_seq)
-            extras.facts_delta_snaps = composed.facts_delta_snaps
-            extras.shared_reports_cursor = composed.shared_reports_cursor
-            extras.verbatim = composed.verbatim
-            extras.last_turn_context_json = .Some(ltw.finish())
-            prompt_text = final_prompt
-            images = composed.images
-        },
-        .TaskBriefing {
-            task_id: tb_tid,
-            agent: tb_agent,
-            cwd: tb_cwd,
-            branch_opt: tb_branch,
-            is_review: tb_review,
-            carries_on: tb_carries,
-            is_remote: tb_remote,
-            owner_machine: tb_mach,
-            is_layerfs: tb_layerfs,
-            extra_words: tb_extra,
-            memory_note: tb_mem,
-            run_role: tb_role,
-            swarm: tb_swarm,
-        } => {
-            let (tb_prompt, tb_imgs, _, _, injected_swarm_skill) = match try host_build_task_briefing(
-                db, mut rt, tb_tid, tb_agent, tb_cwd, tb_branch,
-                HostTaskBriefingOpts {
-                    is_review: tb_review,
-                    carries_on: tb_carries,
-                    target: HostAttachmentTarget {
-                        on_this_machine: !tb_remote,
-                        machine_id: .Some(tb_mach.clone()),
-                        takes_images: session_takes_images,
-                    },
-                    is_layerfs: tb_layerfs,
-                },
-                tb_extra, tb_mem, now_ms,
-            ) {
-                .Ok(t) => move t,
-                .Err(err) => {
-                    rt_put_session(mut rt, move sess)
-                    let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
-                        .Ok(_) => "",
-                        .Err(e) => " (ledger: ${e.format()})",
-                    }
-                    return .Err { message: "${err.format()}$note", problem_code: .Some("prompt_assembly_failed") }
-                },
-            }
-            let tltw = std.json.Writer.with_capacity(160)
-            tltw.begin_object()
-            tltw.field_i64("observedAt", now_ms)
-            tltw.field_i64("promptChars", tb_prompt.len().to_i64())
-            tltw.field_i64("memoryChars", match tb_mem { .Some(mn) => mn.len().to_i64(), .None => 0i64 })
-            tltw.field_str("role", tb_role)
-            tltw.end_object()
-            extras.last_turn_context_json = .Some(tltw.finish())
-            if tb_swarm && injected_swarm_skill {
-                swarm_skill_task_to_mark = .Some(tb_tid.clone())
-            }
-            prompt_text = tb_prompt
-            images = tb_imgs
+            return .Err { message: "${err.format()}$note", problem_code: .Some("prompt_assembly_failed") }
         },
     }
+    let prompt_text = materialized.prompt_text
+    let images = materialized.images
+    let swarm_skill_task_to_mark = materialized.swarm_skill_task_to_mark
 
     // `/goal` slash command interception (`commands.ts` `executeGoalCommand`).
     // Never prepend inline instructions to verbatim runtime slash commands (`#39` #17b).
@@ -1187,39 +1223,92 @@ priv fn api_start_acp_turn(
     if session_parse_goal_command(prompt_text) is .Some(gact) {
         match gact {
             .Invalid { message } => {
+                if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
                 rt_put_session(mut rt, move sess)
                 return .Err { message: message.clone(), problem_code: .Some("invalid_goal") }
             },
             .Clear => {
+                let _ = host_api_session_forward_goal(mut sess, false, "", "", .None)
                 sess.engine.goal = .None
                 sess.engine.goal_status = .None
                 sess.engine.goal_token_budget = .None
-                if sess.conversation_id is .Some(_) {
+                if (try domain_sess_delete_goal(db, sess.session_id)) is .Err(_) { () }
+                let evs: Vec<HostWireOutboundEvent> = [
+                    HostWireOutboundEvent {
+                        target: "sessions.${sess.session_id}",
+                        name: "session:goal",
+                        data_json: "null",
+                        at_ms: now_ms,
+                    },
+                ]
+                if sess.conversation_id is .Some(cid) {
                     if (try host_db_finish_reply(db, turn_id, "done", "Goal cleared", now_ms)) is .Err(_) { () }
+                    evs.push(HostWireOutboundEvent {
+                        target: "conversations.$cid",
+                        name: "message:done",
+                        data_json: "{\"messageId\":${std.json.encode<str>(turn_id)},\"status\":\"done\"}",
+                        at_ms: now_ms,
+                    })
                 }
                 if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
+                for ev in evs { rt.recovered_events.push(ev.clone()) }
                 rt_put_session(mut rt, move sess)
-                return .Ok { result_json: "{\"controlText\":\"Goal cleared\"}", events: [] }
+                return .Ok { result_json: "{\"controlText\":\"Goal cleared\"}", events: move evs }
             },
             .Show | .SetStatus { .. } => {
-                if gact is .SetStatus { status: gst } && sess.engine.goal.is_some() {
+                if sess.engine.goal.is_none() {
+                    if (try domain_sess_load_goal(db, sess.session_id)) is .Ok(.Some((obj, st, bg))) {
+                        sess.engine.goal = .Some(obj)
+                        sess.engine.goal_status = .Some(st)
+                        sess.engine.goal_token_budget = bg
+                    }
+                }
+                let evs: Vec<HostWireOutboundEvent> = []
+                if gact is .SetStatus { status: gst } && sess.engine.goal is .Some(obj) {
+                    let gobj = obj.clone()
+                    let gbudget = sess.engine.goal_token_budget
+                    let _ = host_api_session_forward_goal(mut sess, true, gobj, gst, gbudget)
                     sess.engine.goal_status = .Some(gst.clone())
+                    if (try domain_sess_persist_goal(db, sess.session_id, gobj, gst, gbudget, now_ms)) is .Err(_) { () }
+                    let gjson = domain_sess_encode_goal_json(gobj, gst, gbudget)
+                    evs.push(HostWireOutboundEvent {
+                        target: "sessions.${sess.session_id}",
+                        name: "session:goal",
+                        data_json: gjson,
+                        at_ms: now_ms,
+                    })
                 }
                 let txt = match sess.engine.goal {
                     .Some(obj) => "$obj",
                     .None => "No goal set",
                 }
-                if sess.conversation_id is .Some(_) {
+                if sess.conversation_id is .Some(cid) {
                     if (try host_db_finish_reply(db, turn_id, "done", txt, now_ms)) is .Err(_) { () }
+                    evs.push(HostWireOutboundEvent {
+                        target: "conversations.$cid",
+                        name: "message:done",
+                        data_json: "{\"messageId\":${std.json.encode<str>(turn_id)},\"status\":\"done\"}",
+                        at_ms: now_ms,
+                    })
                 }
                 if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
+                for ev in evs { rt.recovered_events.push(ev.clone()) }
                 rt_put_session(mut rt, move sess)
-                return .Ok { result_json: "{\"controlText\":${std.json.encode<str>(txt)}}", events: [] }
+                return .Ok { result_json: "{\"controlText\":${std.json.encode<str>(txt)}}", events: move evs }
             },
             .SetObjective { objective, token_budget } => {
+                let _ = host_api_session_forward_goal(mut sess, true, objective, "active", token_budget)
                 sess.engine.goal = .Some(objective.clone())
                 sess.engine.goal_status = .Some("active")
                 sess.engine.goal_token_budget = token_budget
+                if (try domain_sess_persist_goal(db, sess.session_id, objective, "active", token_budget, now_ms)) is .Err(_) { () }
+                let gjson = domain_sess_encode_goal_json(objective, "active", token_budget)
+                rt.recovered_events.push(HostWireOutboundEvent {
+                    target: "sessions.${sess.session_id}",
+                    name: "session:goal",
+                    data_json: gjson,
+                    at_ms: now_ms,
+                })
                 effective_prompt = objective.clone()
             },
         }
@@ -1273,7 +1362,8 @@ priv fn api_start_acp_turn(
         .Closed => .Err(ServerError.Process { detail: "session backend closed" }),
         .Local { client } => {
             let r: Result<Vec<DriverEvent>, ServerError> = try {
-                .Ok(client.start_prompt_with_images(turn_id, effective_prompt, images, std.json.Cursor.new("{}"))?)
+                let local_imgs = api_materialize_local_images(images)?
+                .Ok(client.start_prompt_with_images(turn_id, effective_prompt, local_imgs, std.json.Cursor.new("{}"))?)
             } catch {
                 err => .Err(err),
             }
@@ -1838,6 +1928,116 @@ pub fn host_api_tick_schedules(
     }
 }
 
+priv fn api_format_project_workspace_note(cwd: str, links: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[Project workspace: $cwd]\nEach link below points to an original project directory. Edits affect the originals. Check branches separately in each repository. When asked where you work, include the workspace and the linked paths.\n")
+    for i in 0..links.len() {
+        out.push_str("- ${links[i].0} — ${links[i].1}\n")
+    }
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn api_format_multi_dir_note(dirs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[directories in this chat: ${dirs.len()}. Your session starts in the first; the others are reached by their paths.]\n")
+    for i in 0..dirs.len() {
+        out.push_str("- ${places_basename(dirs[i])} — ${dirs[i]}\n")
+    }
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn api_resolve_chat_workspace(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    cid: str,
+    project_id_opt: Option<str>,
+    is_direct: bool,
+    task_ws_path: Option<str>,
+    owner_machine: str,
+    is_remote: bool,
+) -> (str, Vec<str>, Option<str>) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let dirs: Vec<str> = []
+    {
+        let dq = db.prepare(
+            "SELECT d.path FROM effective_conversation_directory e
+             JOIN directory d ON d.id = e.directory_id
+             WHERE e.conversation_id = ?1 AND d.path IS NOT NULL AND d.path <> ''
+             ORDER BY e.position ASC;",
+        )?
+        defer dq.finalize_quiet()
+        dq.bind_text(1, cid)?
+        while dq.step()? is .Row {
+            let p = dq.column_text(0)?
+            if !p.is_empty() && !host_vec_contains_str(dirs, p) {
+                dirs.push(p)
+            }
+        }
+    }
+    if is_direct && task_ws_path.is_none() && dirs.len() > 1u64 {
+        if project_id_opt is .Some(pid) && !pid.is_empty() {
+            let (ws_cwd, links): (str, Vec<(str, str)>) = if !is_remote {
+                match rws_prepare_project_workspace_local(rt.subs.data_dir, pid, dirs) {
+                    .Ok(pair) => pair,
+                    .Err((_, msg)) => fail ServerError.InvalidArg { detail: msg },
+                }
+            } else {
+                let pw = std.json.Writer.with_capacity(256)
+                pw.begin_object()
+                pw.field_str("projectId", pid)
+                host_json_write_str_array(mut pw, "directories", dirs)
+                pw.end_object()
+                let (raw, _) = match ssh_remote_machine_rpc(db, rt, owner_machine, "project.workspace", pw.finish(), 15_000u64, .None) {
+                    .Ok(pair) => pair,
+                    .Err((_, msg)) => fail ServerError.InvalidArg { detail: msg },
+                }
+                let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let rc = std.json.Cursor.new(rb.view_of())
+                let .Ok(.Some(rdoc)) = (try rc.next_doc()) else {
+                    fail ServerError.InvalidArg { detail: "Invalid project.workspace response from remote machine" }
+                }
+                let .Some(rcwd) = acp_json_opt_str(rdoc, "cwd") else {
+                    fail ServerError.InvalidArg { detail: "Remote project.workspace response missing cwd" }
+                }
+                let rlinks: Vec<(str, str)> = []
+                if acp_json_opt_field(rdoc, "links") is .Some(la) && acp_json_kind_or_null(la) == .Array {
+                    let it = la
+                    while acp_json_next_elem(mut it) is .Some(el) {
+                        if acp_json_opt_str(el, "name") is .Some(ln) && acp_json_opt_str(el, "path") is .Some(lp) {
+                            rlinks.push((ln, lp))
+                        }
+                    }
+                }
+                (rcwd, rlinks)
+            }
+            let add_dirs: Vec<str> = Vec.with_capacity(links.len())
+            for li in 0..links.len() { add_dirs.push(links[li].1.clone()) }
+            return (ws_cwd.clone(), add_dirs, .Some(api_format_project_workspace_note(ws_cwd, links)))
+        }
+    }
+    if dirs.len() > 1u64 {
+        let extra: Vec<str> = Vec.with_capacity(dirs.len() - 1u64)
+        for di in 1..dirs.len() { extra.push(dirs[di].clone()) }
+        return (dirs[0].clone(), extra, .Some(api_format_multi_dir_note(dirs)))
+    }
+    if dirs.len() == 1u64 {
+        return (dirs[0].clone(), [], .None)
+    }
+    if task_ws_path is .Some(wp) && !wp.is_empty() {
+        return (wp.clone(), [], .None)
+    }
+    let fallback = if is_remote {
+        match host_db_get_machine(db, owner_machine)? {
+            .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." },
+            .None => ".",
+        }
+    } else {
+        rt.default_cwd.clone()
+    }
+    (fallback, [], .None)
+}
+
 priv fn api_run_reply(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, at: i64,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
@@ -1857,8 +2057,7 @@ priv fn api_run_reply_with_mem(
         "SELECT m.conversation_id, m.agent_id, u.id, p.session_id, c.project_id,
                 a.runtime, a.model, a.deleted_at, COALESCE(a.machine_id,'primary'), COALESCE(pr.machine_id,'primary'),
                 COALESCE(pr.archived,0), c.archived,
-                (SELECT d.path FROM effective_conversation_directory e JOIN directory d ON d.id=e.directory_id
-                 WHERE e.conversation_id=c.id ORDER BY e.position LIMIT 1),
+                c.direct_agent_id,
                 EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2),
                 a.profile_id, a.system_role, a.updated_at, COALESCE(p.last_seq, 0),
                 COALESCE(pr.project_mode,'local'), COALESCE(c.own_context, 0),
@@ -1910,15 +2109,10 @@ priv fn api_run_reply_with_mem(
         .RemoteSsh { .. } => true,
         other => { let (_, msg) = api_target_unavailable_msg(other); fail ServerError.InvalidArg { detail: msg } },
     }
-    let resolved_cwd = match q.column_text_opt(12)? {
-        .Some(p) if !p.is_empty() => p,
-        _ => match q.column_text_opt(20)? {
-            .Some(wp) if !wp.is_empty() => wp,
-            _ => if is_remote {
-                match host_db_get_machine(db, owner_machine)? { .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." }, .None => "." }
-            } else { rt.default_cwd.clone() },
-        },
-    }
+    let is_direct_chat = match q.column_text_opt(12)? { .Some(da) if !da.is_empty() => true, _ => false }
+    let (resolved_cwd, chat_additional_dirs, chat_workspace_note) = api_resolve_chat_workspace(
+        db, rt, cid, q.column_text_opt(4)?, is_direct_chat, q.column_text_opt(20)?, owner_machine, is_remote,
+    )?
     let .Some(agent_row) = host_db_get_agent(db, aid)? else { fail ServerError.InvalidArg { detail: "chat agent no longer exists" } }
     let .Some(conv_meta) = host_db_get_conversation(db, cid)? else {
         fail ServerError.InvalidArg { detail: "conversation '$cid' not found" }
@@ -1926,21 +2120,11 @@ priv fn api_run_reply_with_mem(
     // Check `cwd`-change clear before preparing/reusing the session (`reply-turn.ts`).
     let eff_part_sid = part_sid.clone()
     let eff_part_last_seq = part_last_seq
-    if conv_meta.scope != "task" {
-        if eff_part_sid is .Some(psid) && !psid.is_empty() {
-            if host_db_get_session(db, psid)? is .Some(srow) && !srow.cwd.is_empty() && srow.cwd != resolved_cwd {
-                host_db_retire_session(db, psid, at)?
-                let clr = db.prepare("UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ?1 AND agent_id = ?2;")?
-                defer clr.finalize_quiet()
-                clr.bind_text(1, cid)?
-                clr.bind_text(2, aid)?
-                let _ = clr.step()?
-                eff_part_sid = .None
-                eff_part_last_seq = 0i64
-                part_sid = .None
-                sid = api_next_id(mut rt, "sess-chat", at)
-            }
-        }
+    if host_retire_on_cwd_change(db, cid, conv_meta.scope, aid, eff_part_sid, resolved_cwd, at)? {
+        eff_part_sid = .None
+        eff_part_last_seq = 0i64
+        part_sid = .None
+        sid = api_next_id(mut rt, "sess-chat", at)
     }
     let chat_rust_res = domain_rust_resolve_for_project(db, rt, conv_meta.project_id, .Some(owner_machine.clone()))
     let runtime = q.column_text(5)?
@@ -1961,12 +2145,17 @@ priv fn api_run_reply_with_mem(
     } else if part_sid.is_some() && !own_context {
         if (try host_db_get_session(db, sid)) is .Ok(.Some(ex)) && ex.conversation_id.is_none() { session_conv_id = .None }
     }
+    if rt_session_is_busy(rt, sid) || host_api_has_active_chat_turn(rt, cid, aid) {
+        if !host_vec_contains_str(rt.pending_replies, id) {
+            rt.pending_replies.push(id.clone())
+        }
+        return .Ok { result_json: "{}", events: [] }
+    }
     let session = match api_prepare_session(db, mut rt, HostEnsureSessionInput {
         session_id: sid.clone(), agent_id: .Some(aid.clone()), conversation_id: session_conv_id,
         project_id: q.column_text_opt(4)?, task_id: .None, runtime: runtime.clone(),
         cwd: resolved_cwd.clone(), model: model.clone(), purpose: "chat", at,
     }) { .Ok(row) => row, .Err(err) => return err }
-    if host_api_has_active_chat_turn(rt, cid, aid) { return .Ok { result_json: "{}", events: [] } }
     session.conversation_id = .Some(cid.clone())
     let run_ref = RunRef { session_id: sid.clone(), source: .Reply { reply_id: id.clone() }, turn_id: id.clone() }
     let config_ref = RuntimeConfigRef { machine_id: owner_machine.clone(), agent_id: aid.clone(), runtime_id: runtime, profile_id, model, role, config_version }
@@ -1991,7 +2180,8 @@ priv fn api_run_reply_with_mem(
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
     }?
     let chat_extras = HostTurnLaunchExtras {
-        asked_rust_sig: chat_rust_res.signature,
+        asked_rust_sig: chat_rust_res.signature.clone(),
+        asked_dirs: chat_additional_dirs,
         asked_model_override: conv_meta.model_override.clone(),
     }
     let chat_plan = HostTurnPromptPlan.ChatReply {
@@ -2005,6 +2195,8 @@ priv fn api_run_reply_with_mem(
         is_remote,
         owner_machine,
         memory_note: mem_note.clone(),
+        rust_res: chat_rust_res,
+        workspace_note: chat_workspace_note,
     }
     api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, chat_plan, .Chat, .None, .None, .None, move chat_extras, at)?
 }
@@ -2060,16 +2252,24 @@ priv fn api_run_task_with_mem(
         || (proj_mode != "git" && !api_same_machine(proj_machine, owner_machine, primary_mid)) {
         fail ServerError.InvalidArg { detail: "task agent, directory, and project belong to different machines" }
     }
-    let owner_target = execution_resolve_target(db, owner_machine, .None, rt.writer_epoch)?
-    let is_remote = match owner_target {
-        .LocalBroker { .. } => false,
-        .RemoteSsh { .. } => true,
-        other => { let (_, msg) = api_target_unavailable_msg(other); fail ServerError.InvalidArg { detail: msg } },
-    }
     let swarm = q.column_text(7)? == "swarm"
     let run_role = q.column_text_opt(17)? ?? "executor"
     let is_bug_review = run_role == "bug_review"
     let is_review = run_role == "reviewer" || is_bug_review
+    if !is_bug_review && dt_has_review_snapshot_lock(db, tid)? {
+        let _ = dt_set_run_queue_reason_tx(db, run, .Some("task_busy"), tid, at, mut rt.recovered_events)?
+        return .Ok { result_json: "{}", events: [] }
+    }
+    let owner_target = execution_resolve_target(db, owner_machine, .None, rt.writer_epoch)?
+    let is_remote = match owner_target {
+        .LocalBroker { .. } => false,
+        .RemoteSsh { .. } => true,
+        .TemporarilyOffline { .. } => {
+            let _ = dt_set_run_queue_reason_tx(db, run, .Some("machine_offline"), tid, at, mut rt.recovered_events)?
+            return .Ok { result_json: "{}", events: [] }
+        },
+        other => { let (_, msg) = api_target_unavailable_msg(other); fail ServerError.InvalidArg { detail: msg } },
+    }
     let bug_review_prep: Option<DtBugReviewPreparedTurn> = .None
     let (cwd, is_layerfs_opt): (str, Option<bool>) = if is_bug_review {
         match domain_tasks_prepare_bug_review_turn(db, mut rt, tid, owner_machine, is_remote, at)? {
@@ -2099,16 +2299,43 @@ priv fn api_run_task_with_mem(
     } else {
         .None
     }
+    // Unified task wake-up input channel (`conversation_input`, `reply_id IS NULL AND reviewer_id IS NULL`):
+    // delivers Swarm wakes, user chat follow-ups, worker messages (`message_worker`, child `report_to_leader`/
+    // `ask_leader`), and Bug Review `needs_fix` findings; PM 115: executor runs only (never consumed by
+    // reviewer, bug_review, or PR delivery runs).
     let extra_words: Option<str> = .None
-    if swarm {
+    let consumed_input_max_seq: Option<i64> = .None
+    if !is_review && delivery_prompt.is_none() && host_sql_has_table(db, "conversation_input") {
         let input = db.prepare(
-            "SELECT m.text FROM conversation_input i JOIN message m ON m.id=i.message_id
-             JOIN conversation c ON c.id=i.conversation_id WHERE i.message_id=?1 AND c.task_id=?2 AND i.reply_id IS NULL;",
+            "SELECT i.seq, COALESCE(i.note, m.text)
+             FROM conversation_input i
+             JOIN conversation c ON c.id = i.conversation_id
+             LEFT JOIN message m ON m.id = i.message_id
+             WHERE c.task_id = ?1 AND i.reply_id IS NULL AND i.reviewer_id IS NULL
+             ORDER BY i.seq ASC;",
         )?
         defer input.finalize_quiet()
-        input.bind_text(1, run)?
-        input.bind_text(2, tid)?
-        if input.step()? is .Row { extra_words = .Some(input.column_text(0)?) }
+        input.bind_text(1, tid)?
+        let parts: Vec<str> = []
+        let max_seq: Option<i64> = .None
+        while input.step()? is .Row {
+            max_seq = .Some(input.column_i64(0))
+            if input.column_text_opt(1)? is .Some(txt) {
+                let tr = txt.trim()
+                if !tr.is_empty() { parts.push(tr) }
+            }
+        }
+        consumed_input_max_seq = max_seq
+        if !parts.is_empty() {
+            let buf = std.bytes.Bytes.with_capacity(256)
+            for pi in 0..parts.len() {
+                if pi > 0u64 { buf.push_str("\n\n") }
+                buf.push_str(parts[pi])
+            }
+            extra_words = .Some(buf.into_str_lossy())
+        }
+    }
+    if swarm {
         if domain_swarms_bind_task_coordinator(db, mut rt, tid, .Some(run.clone()), at) is .Err((_, reason)) {
             fail ServerError.InvalidArg { detail: reason }
         }
@@ -2150,14 +2377,15 @@ priv fn api_run_task_with_mem(
     }
     let carries_on = prior_sid.is_some()
     let sid = prior_sid ?? "sess-$run"
-    let task_rust_sig = if bug_review_prep.is_some() || delivery_prompt.is_some() {
-        "off"
+    let task_rust_res = if bug_review_prep.is_some() || delivery_prompt.is_some() {
+        RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None }
     } else {
         match proj_id_opt {
-            .Some(pid) if !pid.is_empty() => domain_rust_resolve_for_project(db, rt, pid, .Some(owner_machine.clone())).signature,
-            _ => "off",
+            .Some(pid) if !pid.is_empty() => domain_rust_resolve_for_project(db, rt, pid, .Some(owner_machine.clone())),
+            _ => RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None },
         }
     }
+    let task_rust_sig = task_rust_res.signature.clone()
     let static_task_prompt: Option<str> = if bug_review_prep is .Some(brp) {
         .Some(brp.prompt.clone())
     } else if delivery_prompt is .Some(dp) {
@@ -2170,10 +2398,65 @@ priv fn api_run_task_with_mem(
     let profile_id = q.column_text_opt(14)?
     let agent_updated = q.column_i64_opt(15)? ?? 1i64
     let config_version = if agent_updated > 0i64 { agent_updated.to_u64() } else { 1u64 }
-    let run_ref = RunRef { session_id: sid.clone(), source: .Task { task_run_id: run.clone() }, turn_id: run.clone() }
     let config_ref = RuntimeConfigRef { machine_id: owner_machine.clone(), agent_id: aid.clone(), runtime_id: runtime.clone(), profile_id, model: model.clone(), role: run_role.clone(), config_version }
-    let session = db.with_transaction() {
+    let reserved_reply_conv: Option<str> = .None
+    let (session, run_ref) = db.with_transaction() {
         let exec_cid = host_ensure_task_execution_chat(db, tid, proj_id_opt.clone(), task_title, aid, at)?
+        let turn_id = match exec_cid {
+            .Some(ecid) if !ecid.is_empty() => {
+                let rid = "reply-$run"
+                let existing_msg = host_sql_exists_1(db, "SELECT 1 FROM message WHERE id = ?1 LIMIT 1;", rid)?
+                if !existing_msg {
+                    let next_seq = (host_sql_query_opt_i64_1(
+                        db,
+                        "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;",
+                        ecid,
+                    )? ?? 1i64)
+                    let (reply_to, root_id): (Option<str>, Option<str>) = {
+                        let tq = db.prepare(
+                            "SELECT id, root_message_id FROM message
+                             WHERE conversation_id = ?1 AND author IN ('user', 'system')
+                             ORDER BY seq DESC LIMIT 1;",
+                        )?
+                        defer tq.finalize_quiet()
+                        tq.bind_text(1, ecid)?
+                        if tq.step()? is .Row {
+                            let tid_m = tq.column_text(0)?
+                            let r_m = tq.column_text_opt(1)? ?? tid_m.clone()
+                            (.Some(tid_m), .Some(r_m))
+                        } else {
+                            (.None, .Some(rid.clone()))
+                        }
+                    }
+                    let rdata = "{\"taskRunId\":${std.json.encode<str>(run)}}"
+                    let ins_r = db.prepare(
+                        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                              status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', 'working', 1, '[]', ?5, ?6, ?7, ?8, ?8);",
+                    )?
+                    defer ins_r.finalize_quiet()
+                    ins_r.bind_text(1, rid)?
+                    ins_r.bind_text(2, ecid)?
+                    ins_r.bind_i64(3, next_seq)?
+                    ins_r.bind_text(4, aid)?
+                    ins_r.bind_opt_text(5, root_id)?
+                    ins_r.bind_opt_text(6, reply_to)?
+                    ins_r.bind_text(7, rdata)?
+                    ins_r.bind_i64(8, at)?
+                    let _ = ins_r.step()?
+                    let uc = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+                    defer uc.finalize_quiet()
+                    uc.bind_i64(1, next_seq)?
+                    uc.bind_i64(2, at)?
+                    uc.bind_text(3, ecid)?
+                    let _ = uc.step()?
+                }
+                reserved_reply_conv = .Some(ecid.clone())
+                rid
+            },
+            _ => run.clone(),
+        }
+        let rref = RunRef { session_id: sid.clone(), source: .Task { task_run_id: run.clone() }, turn_id }
         let row = host_db_ensure_session(db, HostEnsureSessionInput {
             session_id: sid.clone(), agent_id: .Some(aid.clone()), task_id: .Some(tid.clone()),
             project_id: proj_id_opt.clone(), conversation_id: exec_cid.clone(), runtime: runtime.clone(),
@@ -2200,7 +2483,17 @@ priv fn api_run_task_with_mem(
             let _ = start.step()?
         }
         if db.query_i64("SELECT changes();")? != 1 { fail ServerError.InvalidArg { detail: "task no longer queued" } }
-        if swarm { host_sql_exec_1_text(db, "DELETE FROM conversation_input WHERE message_id=?1 AND reply_id IS NULL;", run)? }
+        if consumed_input_max_seq is .Some(mseq) {
+            let di = db.prepare(
+                "DELETE FROM conversation_input
+                 WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id = ?1)
+                   AND reply_id IS NULL AND reviewer_id IS NULL AND seq <= ?2;",
+            )?
+            defer di.finalize_quiet()
+            di.bind_text(1, tid)?
+            di.bind_i64(2, mseq)?
+            let _ = di.step()?
+        }
         {
             let upd = db.prepare("UPDATE task SET status='in_progress', updated_at=?2 WHERE id=?1 AND status IN ('todo','backlog');")?
             defer upd.finalize_quiet()
@@ -2208,9 +2501,17 @@ priv fn api_run_task_with_mem(
             upd.bind_i64(2, at)?
             let _ = upd.step()?
         }
-        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
-        row
+        let _ = host_db_dispatch_put_pending_tx(db, rref, config_ref, rt.writer_epoch, at)?
+        (row, rref)
     }?
+    if reserved_reply_conv is .Some(rcid) {
+        rt.recovered_events.push(HostWireOutboundEvent {
+            target: "conversations.$rcid",
+            name: "message:created",
+            data_json: "{\"messageId\":${std.json.encode<str>(run_ref.turn_id)},\"taskRunId\":${std.json.encode<str>(run)}}",
+            at_ms: at,
+        })
+    }
     let task_extras = HostTurnLaunchExtras {
         asked_rust_sig: task_rust_sig,
     }
@@ -2240,6 +2541,7 @@ priv fn api_run_task_with_mem(
             memory_note: mem_note.clone(),
             run_role,
             swarm,
+            rust_res: task_rust_res,
         },
     }
     api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, task_plan, .Task, .Some(run.clone()), .None, .None, move task_extras, at)?

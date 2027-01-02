@@ -22,6 +22,8 @@ priv struct DsubProbe {
     initialized: bool
     kind: DsubProbeKind
     bridge_ready: bool
+    bridge_restarted: bool = false
+    bridge_params: str = ""
     child: std.sys.IoChild
     output: std.bytes.Bytes
     stderr_buf: std.bytes.Bytes
@@ -38,6 +40,7 @@ priv struct DsubRemoteMeta {
 
 priv enum DsubBridgeStep {
     Pending
+    NoDaemon
     Result { raw: str }
     Error { code: Option<i64>, data: Option<str> }
     Offline
@@ -667,6 +670,7 @@ priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock, std.
     if job.kind == .DaemonRpc {
         return match dsub_bridge_step(mut job.child, mut job.output, mut job.bridge_ready) {
             .Pending => .None,
+            .NoDaemon => .Some("__no_daemon__"),
             .Offline => .Some("machine_offline"),
             .Error { code, data } => .Some(dsub_rpc_reason(code, data)),
             .Result { raw } => .Some(dsub_apply_account_read(mut job.reading, raw)),
@@ -755,45 +759,31 @@ priv fn dsub_remote_meta(db: SqliteDb, host_id: str) -> Option<DsubRemoteMeta> n
     })
 }
 
-priv fn dsub_ssh_env() -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = ["SSH_ASKPASS_REQUIRE=never"]
-    for key in ["PATH", "HOME", "USER", "SSH_AUTH_SOCK", "LANG"] {
-        if std.sys.Env.var(key) is .Some(v) { env.push("$key=$v") }
-    }
-    env
-}
-
-priv fn dsub_ssh_batch_cmd(
+priv fn dsub_resolve_ssh_route(
+    db: SqliteDb,
     rt: HostRuntimeState,
     h: DsshHostRow,
-) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(ssh) = places_find_in_path("ssh") else { return .None }
-    let dir = dssh_config_dir(rt)
-    let config = std.path.join(dir, "config")
-    let cfg: Option<str> = if dssh_is_confined_file_no_symlink(dir, config) { .Some(config) } else { .None }
-    .Some((ssh, dssh_batch_args(h, cfg, true)))
-}
-
-priv struct DsubBridgeRpcRequest {
-    ssh_bin: str
-    batch_args: Vec<str>
-    binary_path: str
-    socket_path: str
-    method: str
-    params_json: str
+) -> Option<(HostRemoteSshSpec, Vec<str>)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match ssh_resolve_spec_for_host(db, ssh_route_dirs(rt), h, "host-subscription", 0u64, .None, false, true) {
+        .Ok((spec, _, ssh_env)) => .Some((spec, ssh_env)),
+        .Err(_) => .None,
+    }
 }
 
 priv fn dsub_spawn_bridge_rpc(
-    req: DsubBridgeRpcRequest,
-) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
-    let wire_in = std.bytes.Bytes.with_capacity(req.params_json.len() + 256)
-    let hello_req = host_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
-    let rpc_w = std.json.Writer.with_capacity(req.params_json.len() + 96)
+    spec: HostRemoteSshSpec,
+    ssh_env: Vec<str>,
+    method: str,
+    params_json: str,
+) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let wire_in = std.bytes.Bytes.with_capacity(params_json.len() + 256)
+    let hello_req = host_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"probe\":true,\"readOnly\":true}}")
+    let rpc_w = std.json.Writer.with_capacity(params_json.len() + 96)
     rpc_w.begin_object()
     rpc_w.field_str("jsonrpc", "2.0")
     rpc_w.field_i64("id", 2i64)
-    rpc_w.field_str("method", req.method)
-    rpc_w.field_raw("params", req.params_json) ?? {
+    rpc_w.field_str("method", method)
+    rpc_w.field_raw("params", params_json) ?? {
         rpc_w.key("params")
         rpc_w.begin_object()
         rpc_w.end_object()
@@ -806,13 +796,11 @@ priv fn dsub_spawn_bridge_rpc(
     }
     if enc_res is .Err(_) { return .None }
 
-    let q_bin = ssh_shell_quote(req.binary_path)
-    let q_sock = ssh_shell_quote(req.socket_path)
-    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
-    let cmd = std.sys.command(req.ssh_bin)
-    for arg in req.batch_args { std.sys.arg(mut cmd, arg) }
+    let bridge_script = ssh_bridge_remote_script(spec.binary_path, spec.socket_path)
+    let cmd = std.sys.command(spec.ssh_bin)
+    for arg in spec.base_args { std.sys.arg(mut cmd, arg) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
-    cmd.env = .Some(dsub_ssh_env())
+    cmd.env = .Some(ssh_env.clone())
 
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -829,6 +817,25 @@ priv fn dsub_spawn_bridge_rpc(
         return .None
     }
     .Some(move child)
+}
+
+priv fn dsub_restart_and_respawn_bridge_rpc(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    mid: str,
+    method: str,
+    params_json: str,
+) -> Option<std.sys.IoChild> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let remote_opt = match try dsub_remote(db, mid) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let .Some((h, _)) = move remote_opt else { return .None }
+    let .Some((spec, ssh_env)) = dsub_resolve_ssh_route(db, rt, h) else { return .None }
+    if ssh_remote_ensure_daemon_started_env(spec, ssh_env) is .Err(_) {
+        return .None
+    }
+    dsub_spawn_bridge_rpc(spec, ssh_env, method, params_json)
 }
 
 priv fn dsub_bridge_step(
@@ -851,6 +858,9 @@ priv fn dsub_bridge_step(
                 let line_b = std.bytes.Bytes.with_capacity(nl)
                 for i in 0..nl { line_b.push_byte(view[i]) }
                 let sentinel = line_b.into_str_lossy()
+                if host_starts_with(sentinel, "YUKI-REMOTE v1 REFUSED") && sentinel.contains("no-daemon") {
+                    return .NoDaemon
+                }
                 if !host_starts_with(sentinel, "YUKI-REMOTE v1 READY") { return .Offline }
                 output.consume(nl + 1u64)
                 bridge_ready = true
@@ -1124,7 +1134,7 @@ priv fn dsub_probe_source(
     } else {
         let .Some((h, at)) = dsub_remote(db, mid)? else { return "machine_offline" }
         generation = .Some(at)
-        let .Some((ssh, batch_args)) = dsub_ssh_batch_cmd(rt, h) else { return "machine_offline" }
+        let .Some((spec, ssh_env)) = dsub_resolve_ssh_route(db, rt, h) else { return "machine_offline" }
         if r.profile_id is .Some(pid) {
             if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(pid) {
                 return "usage_unsupported"
@@ -1146,14 +1156,10 @@ priv fn dsub_probe_source(
                 pw.end_object()
             }
             pw.end_object()
-            let .Some(child) = dsub_spawn_bridge_rpc(DsubBridgeRpcRequest {
-                ssh_bin: ssh,
-                batch_args,
-                binary_path: meta.binary_path.clone(),
-                socket_path: meta.socket_path.clone(),
-                method: "runtime.accountUsage",
-                params_json: pw.finish(),
-            }) else { return "machine_offline" }
+            let params_json = pw.finish()
+            let .Some(child) = dsub_spawn_bridge_rpc(spec, ssh_env, "runtime.accountUsage", params_json) else {
+                return "machine_offline"
+            }
             rt.subs.quota_probes.push(DsubProbe {
                 machine_id: mid.clone(),
                 is_primary: false,
@@ -1163,6 +1169,8 @@ priv fn dsub_probe_source(
                 initialized: false,
                 kind: .DaemonRpc,
                 bridge_ready: false,
+                bridge_restarted: false,
+                bridge_params: params_json,
                 child: move child,
                 output: std.bytes.Bytes.with_capacity(4096),
                 stderr_buf: std.bytes.Bytes.new(),
@@ -1173,14 +1181,14 @@ priv fn dsub_probe_source(
         // Without a remote-daemon advertising `runtime.profilePrepare`, isolated remote
         // profiles fail closed as `usage_unsupported` (matching Node Host `route.ts`).
         if adapter.is_empty() || r.profile_id.is_some() { return "usage_unsupported" }
-        bin = ssh
-        args = move batch_args
+        bin = spec.ssh_bin
+        args = spec.base_args
         // Only allowlisted constants go to the remote shell. No local account,
         // profile directory, adapter path or caller-supplied argument is sent.
         let command = adapter.clone()
         let absent = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"data":{"reason":"not_installed"}}}"#
         args.push("if command -v $adapter >/dev/null; then exec $command; else printf '%s\\n' '$absent'; fi")
-        env = dsub_ssh_env()
+        env = ssh_env
     }
     let cmd = std.sys.command(bin)
     for arg in args { std.sys.arg(mut cmd, arg) }
@@ -1240,6 +1248,43 @@ priv fn dsub_poll(
             rt.subs.quota_probes.push(move job)
             continue
         }
+        if result == "__no_daemon__" && !job.bridge_restarted {
+            let DsubProbe { machine_id, is_primary, connection_at, reading, deadline, bridge_params, child, .. } = move job
+            child.abort()
+            if dsub_restart_and_respawn_bridge_rpc(db, rt, machine_id, "runtime.accountUsage", bridge_params) is .Some(next_child) {
+                rt.subs.quota_probes.push(DsubProbe {
+                    machine_id,
+                    is_primary,
+                    connection_at,
+                    reading,
+                    deadline,
+                    initialized: false,
+                    kind: .DaemonRpc,
+                    bridge_ready: false,
+                    bridge_restarted: true,
+                    bridge_params,
+                    child: move next_child,
+                    output: std.bytes.Bytes.with_capacity(4096),
+                    stderr_buf: std.bytes.Bytes.new(),
+                    vibe_ctx: .None,
+                })
+                continue
+            }
+            let reason = "machine_offline"
+            let saved = try {
+                let cache = dsub_load_cache(db, machine_id)?
+                let prior = dsub_find_cached(cache, reading.source, reading.profile_id) ??
+                    dsub_idle_reading(reading.source, reading.profile_id, reading.profile_label)
+                prior.asked_at = reading.asked_at
+                prior.read_at = .Some(now)
+                dsub_failure(mut prior, reason)
+                dsub_upsert_cached(mut cache, prior)
+                dsub_save_cache(db, machine_id, cache, now)?
+            }
+            if saved is .Err(_) { dirty.push("subscription") }
+            reg_push_unique(mut completed, machine_id)
+            continue
+        }
         let DsubProbe { machine_id, child, connection_at, reading, .. } = move job
         child.abort()
         let known = match try dsub_known_machines(db) {
@@ -1251,7 +1296,7 @@ priv fn dsub_poll(
             dirty.push("subscription")
             continue
         }
-        let reason = result
+        let reason = if result == "__no_daemon__" { "machine_offline" } else { result }
         let saved = try {
             let cache = dsub_load_cache(db, machine_id)?
             if connection_at is .Some(at) {

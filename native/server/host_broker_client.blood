@@ -795,20 +795,21 @@ pub fn host_broker_daemon_stop_if_idle(mut conn: HostBrokerConnection) -> Result
 }
 
 /// Encodes catalog `LibDomMcpSessionSpec` entries into `options.mcpServers` JSON matching
-/// `broker_parse_mcp_server_specs` (`{name, type:"http", url, headers:{...}}` or `{name, command, args, env:{...}}`).
+/// `broker_parse_mcp_server_specs` (`{name, type:"http"|"sse", url, headers:{...}, disabledTools:[...]}`
+/// or `{name, command, args, env:{...}, disabledTools:[...]}`).
 pub fn host_encode_broker_mcp_servers_json(specs: Vec<LibDomMcpSessionSpec>) -> str {
     let w = std.json.Writer.with_capacity(128u64 + specs.len() * 128u64)
     w.begin_array()
     for i in 0..specs.len() {
         let s = specs[i]
         if s.name.is_empty() { continue }
-        let is_http = s.transport != "stdio"
-        if is_http {
+        let tr = broker_mcp_norm_transport(s.transport, s.url.is_some())
+        if tr != "stdio" {
             let .Some(u) = s.url else { continue }
             if u.is_empty() { continue }
             w.begin_object()
             w.field_str("name", s.name)
-            w.field_str("type", "http")
+            w.field_str("type", tr)
             w.field_str("url", u)
             if !s.headers.is_empty() {
                 w.key("headers")
@@ -817,6 +818,9 @@ pub fn host_encode_broker_mcp_servers_json(specs: Vec<LibDomMcpSessionSpec>) -> 
                     w.field_str(s.headers[hi].0, s.headers[hi].1)
                 }
                 w.end_object()
+            }
+            if !s.disabled_tools.is_empty() {
+                host_json_write_str_array(mut w, "disabledTools", s.disabled_tools)
             }
             w.end_object()
         } else {
@@ -834,6 +838,9 @@ pub fn host_encode_broker_mcp_servers_json(specs: Vec<LibDomMcpSessionSpec>) -> 
                 }
                 w.end_object()
             }
+            if !s.disabled_tools.is_empty() {
+                host_json_write_str_array(mut w, "disabledTools", s.disabled_tools)
+            }
             w.end_object()
         }
     }
@@ -847,7 +854,7 @@ pub fn host_catalog_mcp_to_broker_specs(specs: Vec<LibDomMcpSessionSpec>) -> Vec
     for i in 0..specs.len() {
         let s = specs[i]
         if s.name.is_empty() { continue }
-        let is_http = s.transport != "stdio"
+        let transport = broker_mcp_norm_transport(s.transport, s.url.is_some())
         let env_map: Map<str, str> = Map.new()
         for ei in 0..s.env.len() { env_map.insert(s.env[ei].0.clone(), s.env[ei].1.clone()) }
         let hdr_map: Map<str, str> = Map.new()
@@ -856,12 +863,13 @@ pub fn host_catalog_mcp_to_broker_specs(specs: Vec<LibDomMcpSessionSpec>) -> Vec
         let url_str = match s.url { .Some(u) => u.clone(), .None => "" }
         out.push(BrokerMcpServerSpec {
             name: s.name.clone(),
-            is_http,
+            transport,
             command: cmd_str,
             args: s.args.clone(),
             url: url_str,
             env: env_map,
             headers: hdr_map,
+            disabled_tools: s.disabled_tools.clone(),
         })
     }
     out
@@ -1547,7 +1555,10 @@ pub fn host_broker_reattach_local_dispatches(
         let purpose: SessionPurpose = if task_run_id.is_some() { .Task } else { .Chat }
         let baseline = session_parse_charged_baseline(srow.charged_usage)
         rt.next_id += 1
-        let model_name = match srow.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(srow.runtime, m), _ => "acp-default" }
+        let model_name = match srow.model {
+            .Some(m) => session_clean_model_id(srow.runtime, m) ?? "acp-default",
+            .None => "acp-default",
+        }
         let eng = SessionEngine.new(SessionEngineConfig {
             identity: SessionIdentity {
                 session_id: srow.id.clone(), native_id: attach_nid.clone(), runtime: srow.runtime.clone(),
@@ -1627,9 +1638,14 @@ pub struct HostBrokerPromptArgs {
 /// execution machine so large screenshots never exceed `WIRE_MAX_PAYLOAD_BYTES` (4 MiB).
 pub const HOST_PROMPT_INLINE_IMAGE_WIRE_CAP: u64 = 2_621_440
 
+/// Raw byte threshold matching `HOST_PROMPT_INLINE_IMAGE_WIRE_CAP` (`1.875 MiB` raw -> `2.5 MiB` Base64).
+/// Placed images above this threshold skip eager Base64 encoding in `host_attachments_tell` and travel by path.
+pub const HOST_PROMPT_INLINE_IMAGE_RAW_CAP: u64 = 1_966_080
+
 /// Writes `"images": [...]` into an open JSON object writer. Uses inline `{ mimeType, data }`
 /// when the combined payload fits comfortably under `WIRE_MAX_PAYLOAD_BYTES`, and falls back
-/// to `{ mimeType, path }` for placed images when inline base64 would approach the frame limit.
+/// to `{ mimeType, path }` for placed images when inline base64 would approach the frame limit
+/// or was intentionally deferred (`img.data.is_empty()`).
 pub fn host_broker_write_prompt_images(
     mut w: std.json.Writer,
     images: Vec<AcpImageBlock>,
@@ -1646,7 +1662,7 @@ pub fn host_broker_write_prompt_images(
     for img in images {
         w.begin_object()
         w.field_str("mimeType", img.mime_type)
-        if use_path && img.path is .Some(p) && !p.is_empty() {
+        if (use_path || img.data.is_empty()) && img.path is .Some(p) && !p.is_empty() {
             w.field_str("path", p)
         } else {
             w.field_str("data", img.data)
@@ -1661,7 +1677,7 @@ pub fn host_broker_encode_prompt_args(req: HostBrokerPromptArgs, images: Vec<Acp
     let extra: u64 = 0u64
     for img in images {
         extra += img.mime_type.len() + 48u64
-        if img.data.len() <= HOST_PROMPT_INLINE_IMAGE_WIRE_CAP {
+        if !img.data.is_empty() && img.data.len() <= HOST_PROMPT_INLINE_IMAGE_WIRE_CAP {
             extra += img.data.len()
         } else if img.path is .Some(p) {
             extra += p.len()

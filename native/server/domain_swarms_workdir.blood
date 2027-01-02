@@ -598,7 +598,7 @@ priv fn dsw_remote_home(
     rt: HostRuntimeState,
     machine_id: str,
 ) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+    match ssh_remote_open_for_machine(db, rt, machine_id, false, .Probe) {
         .Ok((client, spec)) => {
             let home = if !client.hello.home.is_empty() { client.hello.home.clone() } else { spec.remote_home ?? "" }
             client.close()

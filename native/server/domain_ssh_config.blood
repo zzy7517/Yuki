@@ -811,45 +811,6 @@ priv fn dssh_count_refs_tx(
 }
 
 
-priv fn dssh_known_hosts_args(config_dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let out: Vec<str> = []
-    let kh_path = std.path.join(config_dir, "known_hosts")
-    let has_kh = dssh_is_confined_file_no_symlink(config_dir, kh_path)
-    let isolated_env = match std.sys.Env.var("YUKI_SSH_CONFIG_DIR") {
-        .Some(v) => !v.trim().is_empty(),
-        .None => false,
-    }
-    if has_kh || isolated_env {
-        out.push("-o")
-        out.push("UserKnownHostsFile=$kh_path")
-        out.push("-o")
-        out.push("GlobalKnownHostsFile=/dev/null")
-    }
-    out
-}
-
-priv fn dssh_connect_args(
-    rec: DsshHostRow,
-    config_dir: str,
-    cfg_file_opt: Option<str>,
-    require_known_host: bool,
-) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let base = dssh_batch_args(rec, cfg_file_opt, require_known_host)
-    let kh = dssh_known_hosts_args(config_dir)
-    if kh.is_empty() {
-        return base
-    }
-    let out: Vec<str> = Vec.with_capacity(base.len() + kh.len())
-    for i in 0..kh.len() {
-        out.push(kh[i].clone())
-    }
-    for i in 0..base.len() {
-        out.push(base[i].clone())
-    }
-    out
-}
-
-
 priv fn dssh_run_captured(
     cmd: std.sys.Command,
     timeout_ms: u64,

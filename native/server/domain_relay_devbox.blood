@@ -1354,18 +1354,16 @@ priv fn drelay_request_offer(
     } else {
         ("ssh_failed", "Cannot contact the Devbox Host over SSH")
     }
-    if info.machine_status != "online" { return .Err(default_err) }
     let .Some(rec) = dssh_get_host(db, info.host_id)? else { return .Err(default_err) }
-    let conn = dssh_get_connection(db, rec.id, rec.created_at)?
-    if conn.status != "connected" { return .Err(default_err) }
-    let .Some(ssh_bin) = places_find_in_path("ssh") else { return .Err(default_err) }
-    let config_dir = dssh_config_dir(rt)
-    let cfg = std.path.join(config_dir, "config")
-    let config: Option<str> = if dssh_is_confined_file_no_symlink(config_dir, cfg) { .Some(cfg) } else { .None }
-    let cmd = std.sys.command(ssh_bin)
-    cmd.env = .Some(if !rt.child_env.is_empty() { rt.child_env.clone() } else { host_sanitized_child_env() })
-    let args = dssh_connect_args(rec, config_dir, config, true)
-    for arg in args { std.sys.arg(mut cmd, arg) }
+    let (spec, _, ssh_env) = match ssh_resolve_spec_for_host(
+        db, ssh_route_dirs(rt), rec, "host-devbox", 0u64, .None, true, false,
+    ) {
+        .Ok(route) => route,
+        .Err(_) => return .Err(default_err),
+    }
+    let cmd = std.sys.command(spec.ssh_bin)
+    cmd.env = .Some(ssh_env)
+    for arg in spec.base_args { std.sys.arg(mut cmd, arg) }
     let helper_script = "exec \"$$HOME/.local/bin/yuki-devbox\" $verb"
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(helper_script)}")
     match dssh_run_captured(cmd, DRELAY_SSH_CONNECT_TIMEOUT_MS) {

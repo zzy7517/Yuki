@@ -408,30 +408,20 @@ priv fn dws_handle_session_create(
 
 priv fn dws_handle_session_discard(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let task_id = acp_json_opt_str(doc, "taskId") ?? ""
     let conv_id = acp_json_opt_str(doc, "conversationId") ?? ""
     if task_id.is_empty() || conv_id.is_empty() {
         return .Err { message: "taskWorkspace.sessionDiscard requires taskId and conversationId", problem_code: .Some("bad_args") }
     }
-    if !dws_has_temp_table(db, "_domain_workspace_drafts") {
-        return .Ok { result_json: "{\"discarded\":false}", events: [] }
+    match domain_conv_discard_draft_by_id(db, rt.subs.data_dir, conv_id, .Some(task_id), now_ms) {
+        .Ok(.Some(ev)) => .Ok { result_json: "{\"discarded\":true}", events: [move ev] },
+        .Ok(.None) => .Ok { result_json: "{\"discarded\":false}", events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let discarded = match try {
-        let del = db.prepare(
-            "DELETE FROM _domain_workspace_drafts WHERE conversation_id = ?1 AND task_id = ?2;",
-        )?
-        defer del.finalize_quiet()
-        del.bind_text(1, conv_id)?
-        del.bind_text(2, task_id)?
-        let _ = del.step()?
-        db.query_i64("SELECT changes();")? > 0
-    } {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    .Ok { result_json: if discarded { "{\"discarded\":true}" } else { "{\"discarded\":false}" }, events: [] }
 }
 
 /// M-084: `taskWorkspace.sessionList` — lists persisted non-archived workspace sessions for a task.

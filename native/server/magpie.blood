@@ -16,6 +16,8 @@ priv struct MagpieProbe {
     connection_at: Option<i64>
     enabled: bool
     bridge_ready: bool
+    bridge_restarted: bool = false
+    bridge_params: str = ""
     file: str
     port: u64
     selector: Option<str>
@@ -151,18 +153,18 @@ priv fn magpie_remote_ssh_script(enabled: bool, targeted: bool) -> str {
 }
 
 priv fn magpie_remote_ssh_post(
-    ssh_bin: str,
-    batch_args: Vec<str>,
+    spec: HostRemoteSshSpec,
+    ssh_env: Vec<str>,
     port: u64,
     query: str,
-) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
-    let cmd = std.sys.command(ssh_bin)
-    for arg in batch_args { std.sys.arg(mut cmd, arg) }
+) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(spec.ssh_bin)
+    for arg in spec.base_args { std.sys.arg(mut cmd, arg) }
     std.sys.arg(
         mut cmd,
         "sh -c 'curl -q --silent --fail --noproxy \"*\" --max-time 30 --max-filesize 4194304 --write-out \"\\n%{http_code}\" -X POST -K -'",
     )
-    cmd.env = .Some(dsub_ssh_env())
+    cmd.env = .Some(ssh_env.clone())
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
@@ -291,7 +293,7 @@ priv fn magpie_begin(
         .Err(_) => return .Unchanged,
     }
     let .Some((h, conn_at)) = move remote_opt else { return .Unchanged }
-    let .Some((ssh_bin, batch_args)) = dsub_ssh_batch_cmd(rt, h) else { return .Unchanged }
+    let .Some((spec, ssh_env)) = dsub_resolve_ssh_route(db, rt, h) else { return .Unchanged }
     let meta_opt: Option<DsubRemoteMeta> = match try dsub_remote_meta(db, h.id) {
         .Ok(m) => m,
         .Err(_) => .None,
@@ -304,14 +306,8 @@ priv fn magpie_begin(
             pw.field_str("refreshId", sel)
         }
         pw.end_object()
-        let .Some(child) = dsub_spawn_bridge_rpc(DsubBridgeRpcRequest {
-            ssh_bin,
-            batch_args,
-            binary_path: meta.binary_path.clone(),
-            socket_path: meta.socket_path.clone(),
-            method: "runtime.magpieCards",
-            params_json: pw.finish(),
-        }) else { return .Unchanged }
+        let params_json = pw.finish()
+        let .Some(child) = dsub_spawn_bridge_rpc(spec, ssh_env, "runtime.magpieCards", params_json) else { return .Unchanged }
         let timeout_ns = if enabled && selector.is_some() { 34_000_000_000u64 } else { 5_000_000_000u64 }
         rt.subs.magpie_probes.push(MagpieProbe {
             mid: mid.clone(),
@@ -319,6 +315,8 @@ priv fn magpie_begin(
             connection_at: .Some(conn_at),
             enabled,
             bridge_ready: false,
+            bridge_restarted: false,
+            bridge_params: params_json,
             file: "",
             port: 0,
             selector,
@@ -333,10 +331,10 @@ priv fn magpie_begin(
     }
 
     // Fallback: direct SSH Magpie probe on connected SSH host without remote-daemon Magpie RPC.
-    let cmd = std.sys.command(ssh_bin)
-    for arg in batch_args { std.sys.arg(mut cmd, arg) }
+    let cmd = std.sys.command(spec.ssh_bin)
+    for arg in spec.base_args { std.sys.arg(mut cmd, arg) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(magpie_remote_ssh_script(enabled, selector.is_some()))}")
-    cmd.env = .Some(dsub_ssh_env())
+    cmd.env = .Some(ssh_env.clone())
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
@@ -395,6 +393,38 @@ priv fn magpie_poll(
             }
             if step is .Pending {
                 rt.subs.magpie_probes.push(move job)
+                continue
+            }
+            if step is .NoDaemon && !job.bridge_restarted {
+                let MagpieProbe { child, mid, connection_at, enabled, selector, targets, force, deadline, bridge_params, .. } = move job
+                child.abort()
+                if magpie_connection_valid(db, mid, connection_at) {
+                    if dsub_restart_and_respawn_bridge_rpc(db, rt, mid, "runtime.magpieCards", bridge_params) is .Some(next_child) {
+                        rt.subs.magpie_probes.push(MagpieProbe {
+                            mid,
+                            mode: .RemoteDaemonRpc,
+                            connection_at,
+                            enabled,
+                            bridge_ready: false,
+                            bridge_restarted: true,
+                            bridge_params,
+                            file: "",
+                            port: 0,
+                            selector,
+                            post: false,
+                            force,
+                            targets,
+                            child: move next_child,
+                            output: std.bytes.Bytes.with_capacity(4096),
+                            deadline,
+                        })
+                        continue
+                    }
+                }
+                reg_push_unique(mut completed, mid)
+                if (try dsub_load_cache(db, mid)) is .Ok(cache) {
+                    let _ = dsub_ask(db, mut rt, mid, mut cache, move targets, force, now, false)
+                }
                 continue
             }
             let MagpieProbe { child, mid, connection_at, enabled, selector, targets, force, .. } = move job
@@ -477,8 +507,8 @@ priv fn magpie_poll(
                     let gw_port = magpie_parse_gateway_port(header)
                     if !query.is_empty() && gw_port is .Some(p) {
                         if (try dsub_remote(db, mid)) is .Ok(.Some((h, _))) {
-                            if dsub_ssh_batch_cmd(rt, h) is .Some((ssh_bin, batch_args)) {
-                                if magpie_remote_ssh_post(ssh_bin, batch_args, p, query) is .Some(next) {
+                            if dsub_resolve_ssh_route(db, rt, h) is .Some((spec, ssh_env)) {
+                                if magpie_remote_ssh_post(spec, ssh_env, p, query) is .Some(next) {
                                     rt.subs.magpie_probes.push(MagpieProbe {
                                         mid,
                                         mode: .RemoteSsh,

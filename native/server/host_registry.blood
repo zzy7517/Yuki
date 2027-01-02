@@ -774,7 +774,7 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
         return ["artifacts."]
     }
     if target == "taskWorkspace" || target == "workspaces" {
-        return ["taskWorkspace.terminals.", "taskWorkspace.browsers.", "browserHost.commands.", "tasks."]
+        return ["taskWorkspace.terminals.", "taskWorkspace.browsers.", "browserHost.commands.", "tasks.", "conversations."]
     }
     if target == "browserHost" {
         return ["browserHost.commands.", "taskWorkspace.browsers."]

@@ -1016,3 +1016,87 @@ test "W3C2 security: internal _* hooks reject WS/paired callers, read-scoped pai
         }
     }
 }
+
+test "PM 271 Shared draft-discard cleanup across sessionDiscard, discardDraft & tasks.delete" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm271-draft")?
+        defer tmp.close_quiet()
+        let db = w3c2_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 5000i64)
+
+        let repo_dir = std.path.join(tmp.path(), "repo-d")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'P', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('d1', 'm1', '$repo_dir', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-d1', 'Draft1', 'd', 'in_progress', 'a1', 'p1', 'local', 100, 100),
+                      ('t-d2', 'Draft2', 'd', 'in_progress', 'a1', 'p1', 'local', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path)
+               VALUES ('t-d1', 'd1', 0, '$repo_dir'), ('t-d2', 'd1', 0, '$repo_dir');",
+        )?
+
+        // Create workspace draft sessions via `taskWorkspace.sessionCreate`
+        let s1 = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionCreate", "{\"taskId\":\"t-d1\",\"agentId\":\"a1\"}", caller, 5001i64)
+        let .Some(.Ok { result_json: s1j, .. }) = s1 else { assert false; return }
+        let cid1 = std.json.Value.parse(s1j)?.get("session")?.get("conversationId")?.as_str() ?? ""
+        assert !cid1.is_empty()
+
+        let s2 = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "sessionCreate", "{\"taskId\":\"t-d2\",\"agentId\":\"a1\"}", caller, 5002i64)
+        let .Some(.Ok { result_json: s2j, .. }) = s2 else { assert false; return }
+        let cid2 = std.json.Value.parse(s2j)?.get("session")?.get("conversationId")?.as_str() ?? ""
+        assert !cid2.is_empty()
+
+        // Stage draft attachment rows + real files on disk for both drafts!
+        domain_conv_ensure_temp_tables(db)?
+        let att_dir1 = std.path.join(std.path.join(tmp.path(), "attachments"), cid1)
+        let att_dir2 = std.path.join(std.path.join(tmp.path(), "attachments"), cid2)
+        std.sys.Fs.make_dir_all(att_dir1)?
+        std.sys.Fs.make_dir_all(att_dir2)?
+        let f1 = std.path.join(att_dir1, "att-1-note.txt")
+        let f2 = std.path.join(att_dir2, "att-2-spec.txt")
+        std.sys.write_text(f1, "staged-1")?
+        std.sys.write_text(f2, "staged-2")?
+        db.exec(
+            "INSERT INTO _conv_draft_attachments (id, conversation_id, name, content_type, size, sha256, created_at) VALUES
+               ('att-1', '$cid1', 'note.txt', 'text/plain', 8, 'deadbeef', 5005),
+               ('att-2', '$cid2', 'spec.txt', 'text/plain', 8, 'deadbeef', 5005);",
+        )?
+
+        // 1. `host_registry_dynamic_prefixes_for_call` includes `"conversations."` for `taskWorkspace.sessionDiscard`!
+        let dyn_p = host_registry_dynamic_prefixes_for_call("taskWorkspace", "sessionDiscard")
+        assert host_vec_contains_str(dyn_p, "conversations.")
+
+        // 2. `taskWorkspace.sessionDiscard` deletes draft + attachment row + unlinks disk file + emits `target:missing`!
+        let d1 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "sessionDiscard",
+            "{\"taskId\":\"t-d1\",\"conversationId\":\"$cid1\"}",
+            caller, 5010i64,
+        )
+        let .Some(.Ok { events: d1_evs, .. }) = d1 else { assert false; return }
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_draft_attachments WHERE conversation_id = '$cid1';")? == 0i64
+        assert (try std.sys.Fs.lstat(f1)).is_err()
+        let saw_m1 = false
+        for i in 0..d1_evs.len() {
+            if d1_evs[i].target == "conversations.$cid1" && d1_evs[i].name == "target:missing" { saw_m1 = true }
+        }
+        assert saw_m1
+
+        // 3. `tasks.delete` also cleans up bound workspace drafts + unlinks staged files + emits `target:missing`!
+        let del2 = domain_tasks_dispatch(db, mut rt, "tasks", "delete", "{\"taskId\":\"t-d2\"}", caller, 5020i64)
+        let .Some(.Ok { events: d2_evs, .. }) = del2 else { assert false; return }
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_draft_attachments WHERE conversation_id = '$cid2';")? == 0i64
+        assert (try std.sys.Fs.lstat(f2)).is_err()
+        let saw_m2 = false
+        for i in 0..d2_evs.len() {
+            if d2_evs[i].target == "conversations.$cid2" && d2_evs[i].name == "target:missing" { saw_m2 = true }
+        }
+        assert saw_m2
+    }
+}

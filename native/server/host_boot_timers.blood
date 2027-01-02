@@ -788,6 +788,7 @@ pub fn host_boot_graceful_shutdown(
     std.sys.Random,
 } {
     let _ = domain_upgrade_halt(db, mut rt, now_ms)
+    domain_schedules_close_pending_remote_runs(mut rt)
     domain_ssh_shutdown_masters(db, mut rt.subs, now_ms)
     let _ = host_broker_detach_all(mut rt)
     let _ = domain_browser_shutdown(db, mut rt, now_ms)

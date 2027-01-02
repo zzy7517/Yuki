@@ -551,7 +551,7 @@ priv fn rp_remote_profile_prepare(
     shared_host_assets: bool,
     check_runtime_listed: bool,
 ) -> Result<(), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -1100,7 +1100,7 @@ priv fn da_check_remote_runtime_available(
             }
         }
     }
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true, .Probe) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }

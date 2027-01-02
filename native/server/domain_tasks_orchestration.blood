@@ -1783,3 +1783,50 @@ pub fn dt_orch_deliver_report_tx(
     let prompt = "This is not a comment from the user. $exec_name finished its work on task #${t.number}, \"${t.title}\", and you made the task, so the result comes to you first.\n\n## Result (status: $st_label)\n\n$summary"
     .Some((maker_id, prompt))
 }
+
+/// Canonical report delivery for `finish_task`, Swarm `[done]`/`swarms.end`, and Bug Review
+/// settlement: posts the report to any free (`agent_home`) origin chat and, when
+/// `tasks.reactToResults` is enabled, enqueues the maker's reaction reply.
+/// Returns `.Some((origin_conv_id, reply_id))` when a reaction reply was queued.
+pub fn dt_deliver_task_report_tx(
+    db: SqliteDb,
+    inp: DtDeliverReportInput,
+    now_ms: i64,
+) -> Option<(str, str)> needs { SqliteFfi } fails { ServerError } {
+    let task_id = inp.task_id
+    let eff_exec = if !inp.executor_id.is_empty() {
+        inp.executor_id.clone()
+    } else {
+        match host_db_get_task(db, task_id)? {
+            .Some(t) => t.assignee_agent ?? (dt_task_created_by_agent(db, task_id)? ?? ""),
+            .None => "",
+        }
+    }
+    if eff_exec.is_empty() { return .None }
+    let .Some((maker_id, react_prompt)) = dt_orch_deliver_report_tx(
+        db,
+        DtDeliverReportInput {
+            task_id: task_id.clone(),
+            executor_id: eff_exec,
+            summary: inp.summary.clone(),
+            status: inp.status.clone(),
+        },
+        now_ms,
+    )? else {
+        return .None
+    }
+    let .Some(orig_cid) = dt_task_origin_conversation_id(db, task_id)? else { return .None }
+    if orig_cid.is_empty() { return .None }
+    let rdata = "{\"kind\":\"task_reaction\",\"taskId\":${std.json.encode<str>(task_id)}}"
+    let rep_id = dt_orch_enqueue_agent_reply_tx(
+        db,
+        DtOrchAgentReplySpec {
+            conv_id: orig_cid.clone(),
+            agent_id: maker_id,
+            prompt_text: react_prompt,
+            data_json: rdata,
+        },
+        now_ms + 2i64,
+    )?
+    .Some((orig_cid, rep_id))
+}

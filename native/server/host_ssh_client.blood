@@ -444,12 +444,11 @@ priv fn ssh_client_drain_frames(
     }
 }
 
-pub fn SshRemoteClient.rpc_call(
+pub fn SshRemoteClient.rpc_send(
     mut c: SshRemoteClient,
     method: str,
     params_json: str,
-    timeout_ms: u64,
-) -> Result<str, SshRemoteRpcError> needs { std.sys.Clock } {
+) -> Result<i64, SshRemoteRpcError> {
     if c.ended_reason is .Some(why) {
         return .Err(SshRemoteRpcError { code: -1i64, message: "the remote program is not connected: $why", data_json: .None })
     }
@@ -466,21 +465,71 @@ pub fn SshRemoteClient.rpc_call(
     if (try c.send_frame(FRAME_TYPE_REGULAR, payload.view_of())) is .Err(err) {
         return .Err(SshRemoteRpcError { code: -1i64, message: err.format(), data_json: .None })
     }
+    .Ok(req_id)
+}
+
+pub fn SshRemoteClient.rpc_poll(
+    mut c: SshRemoteClient,
+    req_id: i64,
+    deadline_ns: u64,
+    method: str,
+) -> Result<Option<str>, SshRemoteRpcError> needs { std.sys.Clock } {
+    ssh_drain_child_stderr(mut c.child, mut c.stderr_buf)
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    for _ in 0..8 {
+        let got = ssh_read_stdout_slice(mut c.child, mut scratch, 0u64)
+        if got > 0i64 {
+            c.stdout_buf.push_bytes(scratch.view_of())
+            continue
+        }
+        if got == 0i64 {
+            let tail = c.stderr_buf.redacted_text()
+            let detail = if tail.is_empty() { "remote SSH bridge closed while awaiting $method" } else { "remote SSH bridge closed: $tail" }
+            c.ended_reason = .Some(detail.clone())
+            match ssh_client_drain_frames(mut c, .Some(req_id)) {
+                .Ok(.Some(res)) => return .Ok(.Some(res)),
+                .Err(err) => return .Err(err),
+                .Ok(.None) => return .Err(SshRemoteRpcError { code: -1i64, message: detail, data_json: .None }),
+            }
+        }
+        break
+    }
+    match ssh_client_drain_frames(mut c, .Some(req_id)) {
+        .Ok(.Some(res)) => return .Ok(.Some(res)),
+        .Err(err) => return .Err(err),
+        .Ok(.None) => (),
+    }
+    let now_ns = std.sys.Clock.now()
+    if !c.tick_keepalive(now_ns) {
+        let why_msg = match c.ended_reason { .Some(w) => w.clone(), .None => "remote client closed" }
+        return .Err(SshRemoteRpcError { code: -1i64, message: why_msg, data_json: .None })
+    }
+    if now_ns >= deadline_ns {
+        return .Err(SshRemoteRpcError { code: -1i64, message: "$method timed out", data_json: .None })
+    }
+    .Ok(.None)
+}
+
+pub fn SshRemoteClient.rpc_call(
+    mut c: SshRemoteClient,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> Result<str, SshRemoteRpcError> needs { std.sys.Clock } {
+    let req_id = match c.rpc_send(method, params_json) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
     let limit = if timeout_ms > 0u64 { timeout_ms } else { c.request_ms }
     let deadline = std.sys.Clock.now() + limit * 1_000_000u64
     let scratch = std.bytes.Bytes.with_capacity(8192)
     loop {
-        ssh_drain_child_stderr(mut c.child, mut c.stderr_buf)
-        match ssh_client_drain_frames(mut c, .Some(req_id)) {
+        match c.rpc_poll(req_id, deadline, method) {
             .Ok(.Some(res)) => return .Ok(res),
             .Err(err) => return .Err(err),
             .Ok(.None) => (),
         }
         let now_ns = std.sys.Clock.now()
-        if !c.tick_keepalive(now_ns) {
-            let why_msg = match c.ended_reason { .Some(w) => w.clone(), .None => "remote client closed" }
-            return .Err(SshRemoteRpcError { code: -1i64, message: why_msg, data_json: .None })
-        }
         if now_ns >= deadline {
             return .Err(SshRemoteRpcError { code: -1i64, message: "$method was not answered in $limit ms", data_json: .None })
         }
@@ -566,12 +615,19 @@ pub fn SshRemoteClient.close(move c: SshRemoteClient) needs { std.sys.Process, s
     let _ = wait_pid_gone(child_pid, 500)
 }
 
+@derive(Copy, Eq)
+pub enum SshBridgeHelloMode {
+    Owner
+    Probe
+}
+
 pub fn ssh_client_open_bridge(
     spec: HostRemoteSshSpec,
     ssh_env_opt: Option<Vec<str>>,
     expected_sha256: Option<str>,
     client_id: u64,
     sentinel_ms: u64,
+    hello_mode: SshBridgeHelloMode,
 ) -> Option<SshRemoteClient> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
     let cmd = dssh_build_bridge_cmd(spec.ssh_bin, spec.base_args, spec.binary_path, spec.socket_path)
     if ssh_env_opt is .Some(env_pairs) && !env_pairs.is_empty() {
@@ -634,7 +690,8 @@ pub fn ssh_client_open_bridge(
         last_seen_ns: now_ns, last_keepalive_ns: now_ns, seen: Map.new(), attached: Map.new(),
         pending_notifications: [], notes, ended_reason: .None,
     }
-    let hello_raw = match client.rpc_call("hello", "{}", 8_000u64) {
+    let hello_params = if hello_mode == .Probe { "{\"probe\":true,\"readOnly\":true}" } else { "{}" }
+    let hello_raw = match client.rpc_call("hello", hello_params, 8_000u64) {
         .Ok(r) => r,
         .Err(err) => { client.close(); fail ServerError.Process { detail: "remote daemon hello failed: ${err.message}" } },
     }
@@ -1670,8 +1727,16 @@ pub fn ssh_send_layer_package(
 // Section 7: Unified Reusable Machine RPC Entrypoint (Waves 3B/3C)
 // ============================================================================
 
+priv fn ssh_method_needs_owner_gen(method: str) -> bool {
+    method == "drain"
+        || method == "shutdown"
+        || method == "daemon.stop"
+        || (host_starts_with(method, "session.") && method != "session.list")
+        || host_starts_with(method, "pty.")
+}
+
 pub fn ssh_remote_open_for_machine(
-    db: SqliteDb, rt: HostRuntimeState, machine_id: str, auto_start: bool,
+    db: SqliteDb, rt: HostRuntimeState, machine_id: str, auto_start: bool, hello_mode: SshBridgeHelloMode,
 ) -> Result<(SshRemoteClient, HostRemoteSshSpec), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let target = match try execution_resolve_target(db, machine_id, .None, rt.writer_epoch) {
         .Ok(t) => t,
@@ -1685,7 +1750,7 @@ pub fn ssh_remote_open_for_machine(
         .Ok(triple) => triple,
         .Err(e) => return .Err(e),
     }
-    let opened = match ssh_open_connected_bridge(spec, expected_sha, ssh_env, auto_start) {
+    let opened = match ssh_open_connected_bridge(spec, expected_sha, ssh_env, auto_start, hello_mode) {
         .Ok(client) => move client,
         .Err(e) => return .Err(e),
     }
@@ -1730,7 +1795,8 @@ pub fn ssh_remote_machine_rpc(
     // Passive probes (`daemon.status`, `daemon.stop`) never auto-start an idle-exited daemon;
     // all operational RPCs auto-start the remote daemon on `no-daemon` (PM 240).
     let auto_start = method != "daemon.status" && method != "daemon.stop"
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, auto_start) {
+    let hello_mode = if ssh_method_needs_owner_gen(method) { SshBridgeHelloMode.Owner } else { SshBridgeHelloMode.Probe }
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, auto_start, hello_mode) {
         .Ok(pair) => move pair,
         .Err(e) => return .Err(e),
     }

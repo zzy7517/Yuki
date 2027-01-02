@@ -206,6 +206,8 @@ priv fn host_mcp_append_instructions(mut srv: HostMcpServer, extra: str) {
 pub struct HostLaunchContextSourcesInput {
     pub runtime: str
     pub supports_breakdown: bool
+    pub supports_resume: bool = false
+    pub profile_id: Option<str> = .None
     pub instructions_chars: i64
     pub instructions_mode: Option<str>
     pub has_project_style: bool
@@ -225,6 +227,10 @@ pub fn host_api_build_launch_context_sources_json(
     w.begin_object()
     w.field_str("runtime", input.runtime)
     w.field_bool("supportsBreakdown", input.supports_breakdown)
+    w.field_bool("supportsResume", input.supports_resume)
+    if input.profile_id is .Some(pid) && !pid.is_empty() {
+        w.field_str("profileId", pid)
+    }
     w.field_i64("observedAt", input.observed_at)
     if input.instructions_chars > 0i64 || input.instructions_mode.is_some() {
         w.key("instructions")
@@ -254,6 +260,54 @@ pub fn host_api_build_launch_context_sources_json(
     }
     w.end_object()
     w.finish()
+}
+
+priv fn host_norm_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim()),
+        _ => .None,
+    }
+}
+
+/// Authoritative resume gate shared by local and remote session opens:
+/// returns `native_id` only when persisted `context_sources_json.launch` allows resume
+/// (`supportsResume != false`, matching `profileId` and `restriction`).
+pub fn host_session_resume_native_id(
+    db: SqliteDb,
+    session_id: str,
+    native_id: Option<str>,
+    profile_id: Option<str>,
+    restriction: Option<str>,
+) -> Option<str> needs { SqliteFfi } {
+    let .Some(nid) = native_id else { return .None }
+    if nid.trim().is_empty() { return .None }
+    let raw_opt: Option<str> = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT context_sources_json FROM session WHERE id = ?1 LIMIT 1;",
+        session_id,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    let .Some(raw) = raw_opt else { return .Some(nid.clone()) }
+    if raw.trim().is_empty() { return .Some(nid.clone()) }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .Some(nid.clone()) }
+    let .Some(launch) = acp_json_opt_field(doc, "launch") else { return .Some(nid.clone()) }
+    match acp_json_opt_bool(launch, "supportsResume") {
+        .Some(false) => .None,
+        .Some(true) => {
+            let saved_prof = host_norm_opt_str(acp_json_opt_str(launch, "profileId"))
+            let saved_rest = host_norm_opt_str(acp_json_opt_str(launch, "restriction"))
+            if saved_prof != host_norm_opt_str(profile_id) || saved_rest != host_norm_opt_str(restriction) {
+                .None
+            } else {
+                .Some(nid.clone())
+            }
+        },
+        .None => .Some(nid.clone()),
+    }
 }
 
 /// Builds a unified role-scoped `HostMcpServer` registering ALL applicable domain MCP tool suites
@@ -880,6 +934,9 @@ priv fn host_api_dispatch_session_mcp_tool(
             agent_id: if ctx.agent_id.is_empty() { .None } else { .Some(ctx.agent_id.clone()) },
             agent_label,
             is_leader: ctx.eff_role == .GlobalLeader,
+            session_id: ctx.session_id.clone(),
+            bridge_id: ctx.bridge_id.clone(),
+            rpc_id_raw: id_raw.clone(),
         }
         if domain_browser_mcp_call_tool(db, mut rt, bctx, tname, ajson, now_ms) is .Some((res, evs)) {
             for ev in move evs { rt.recovered_events.push(move ev) }
@@ -1107,6 +1164,24 @@ pub fn host_api_flush_swarm_waiters(
         }
         inner.end_object()
         let reply_line = host_mcp_tool_result_rpc_line(id_raw, HostMcpToolCallResult.ok_text(inner.finish()))
+        let _ = host_api_send_session_mcp_write(mut rt, sid, bid, reply_line)
+        flushed.push((sid, bid, reply_line))
+    }
+    flushed
+}
+
+/// Flushes all resolved Scenario B deferred browser MCP replies (`browserHost.reply`, timeout,
+/// or node disconnect) over the matching live session's broker/remote `mcp.write` transport.
+pub fn host_api_flush_browser_mcp_waiters(
+    mut rt: HostRuntimeState,
+) -> Vec<(str, str, str)> needs { std.sys.Process } {
+    if rt.subs.browser.settled_mcp_replies.is_empty() {
+        return []
+    }
+    let settled = std.mem.replace(mut rt.subs.browser.settled_mcp_replies, [])
+    let flushed: Vec<(str, str, str)> = []
+    for item in move settled {
+        let (sid, bid, reply_line) = move item
         let _ = host_api_send_session_mcp_write(mut rt, sid, bid, reply_line)
         flushed.push((sid, bid, reply_line))
     }

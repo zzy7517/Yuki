@@ -177,6 +177,7 @@ pub struct HostRuntimeState {
     pub relay_live: Option<RelayLiveSnapshot>
     pub pending_replies: Vec<str>
     pub pending_schedules: Vec<(str, str)>
+    pub pending_remote_schedules: Vec<DschedPendingRemoteRun> = []
     priv failed_runs: Vec<PendingScheduleFailure>
     priv next_id: u64
     pub auth_required: bool
@@ -191,6 +192,7 @@ pub struct HostRuntimeState {
     pub is_loopback: bool = true
     pub pending_ops_broadcast: bool = false
     pub title_refines: Vec<ConvTitleRefineJob> = []
+    pub supervisor_cfg: Option<UpgradeSupervisorConfig> = .None
 }
 
 pub fn HostRuntimeState.new(
@@ -251,6 +253,7 @@ pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
     }
     !rt.sessions.is_empty()
         || !rt.title_refines.is_empty()
+        || !rt.pending_remote_schedules.is_empty()
         || !rt.recovered_events.is_empty()
         || !rt.away_replies.pending.is_empty()
         || !rt.subs.swarms.resolved_waiters.is_empty()
@@ -809,6 +812,144 @@ pub fn host_api_cancel_session_live(
     .Cancelled { receipt_json, events: move out_events }
 }
 
+/// Cancels any live host turn and settles any active task run / reply owned by a
+/// remote daemon session (`native_id`) before `sshHosts.stopSession` disposes it remotely.
+pub fn host_api_stop_remote_session_by_native_id(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    native_id: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let reason = "stopped from SSH host settings"
+    let matched_sids: Vec<str> = []
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if api_backend_native_id(s.backend) == native_id || s.session_id == native_id {
+            if !host_vec_contains_str(matched_sids, s.session_id) {
+                matched_sids.push(s.session_id.clone())
+            }
+        }
+    }
+    {
+        let q = db.prepare("SELECT id FROM session WHERE native_id = ?1 AND retired = 0;")?
+        defer q.finalize_quiet()
+        q.bind_text(1, native_id)?
+        while q.step()? is .Row {
+            let sid = q.column_text(0)?
+            if !sid.is_empty() && !host_vec_contains_str(matched_sids, sid) {
+                matched_sids.push(sid)
+            }
+        }
+    }
+    let out_events: Vec<HostWireOutboundEvent> = []
+    for i in 0..matched_sids.len() {
+        let sid = matched_sids[i]
+        match host_api_cancel_session_live(db, mut rt, sid, reason, now_ms) {
+            .Cancelled { events, .. } => {
+                for ev in move events { out_events.push(move ev) }
+            },
+            .NotLive => {
+                let task_ids: Vec<str> = []
+                let stopped_msgs: Vec<(str, DomainMessageRow)> = []
+                db.with_transaction() {
+                    let rq = db.prepare(
+                        "SELECT id, task_id FROM task_run
+                         WHERE session_id = ?1 AND status IN ('queued', 'starting', 'running');",
+                    )?
+                    defer rq.finalize_quiet()
+                    rq.bind_text(1, sid)?
+                    let runs: Vec<(str, str)> = []
+                    while rq.step()? is .Row {
+                        runs.push((rq.column_text(0)?, rq.column_text(1)?))
+                    }
+                    for ri in 0..runs.len() {
+                        let (rid, tid) = runs[ri]
+                        let _ = dt_finish_task_run_tx(db, tid, rid, "interrupted", .Some(reason.clone()), .None, .None, now_ms)?
+                        if !host_vec_contains_str(task_ids, tid) {
+                            task_ids.push(tid.clone())
+                        }
+                    }
+                    let mq = db.prepare(
+                        "SELECT m.id, m.conversation_id FROM message m
+                         JOIN participant p ON p.conversation_id = m.conversation_id AND p.agent_id = m.agent_id
+                         WHERE p.session_id = ?1 AND m.author = 'agent'
+                           AND m.status IN ('working', 'queued', 'waiting_for_input', 'stopping');",
+                    )?
+                    defer mq.finalize_quiet()
+                    mq.bind_text(1, sid)?
+                    let mrows: Vec<(str, str)> = []
+                    while mq.step()? is .Row {
+                        mrows.push((mq.column_text(0)?, mq.column_text(1)?))
+                    }
+                    for mi in 0..mrows.len() {
+                        let (mid, mcid) = mrows[mi]
+                        conv_steer_withdraw(db, mid)?
+                        let _ = conv_clear_native_ask(db, mid, .None, now_ms)?
+                        let mu = db.prepare(
+                            "UPDATE message SET status = 'stopped', revision = revision + 1, updated_at = ?1 WHERE id = ?2;",
+                        )?
+                        defer mu.finalize_quiet()
+                        mu.bind_i64(1, now_ms)?
+                        mu.bind_text(2, mid)?
+                        let _ = mu.step()?
+                        domain_conv_dequeue(db, mid)?
+                        if domain_conv_load_message(db, mid)? is .Some(loaded) {
+                            stopped_msgs.push((mcid.clone(), loaded))
+                        }
+                    }
+                }?
+                let conv_ids: Vec<str> = []
+                for smi in 0..stopped_msgs.len() {
+                    let mcid = stopped_msgs[smi].0
+                    if !host_vec_contains_str(conv_ids, mcid) {
+                        conv_ids.push(mcid.clone())
+                    }
+                }
+                for ci in 0..conv_ids.len() {
+                    let mcid = conv_ids[ci]
+                    let out = std.bytes.Bytes.with_capacity(256)
+                    out.push_str("{\"stopped\":[")
+                    let wrote: u64 = 0u64
+                    for smi in 0..stopped_msgs.len() {
+                        if stopped_msgs[smi].0 == mcid {
+                            if wrote > 0u64 { out.push_byte(',') }
+                            out.push_str(domain_conv_encode_message(stopped_msgs[smi].1))
+                            wrote += 1u64
+                        }
+                    }
+                    out.push_str("]}")
+                    out_events.push(HostWireOutboundEvent {
+                        target: "conversations.$mcid",
+                        name: "message:stopped",
+                        data_json: out.into_str_lossy(),
+                        at_ms: now_ms,
+                    })
+                }
+                for ti in 0..task_ids.len() {
+                    let tid = task_ids[ti]
+                    rt.task_output.clear_task(tid, now_ms, mut out_events)
+                    if domain_tasks_encode_detail(db, tid)? is .Some(detail) {
+                        out_events.push(HostWireOutboundEvent {
+                            target: "tasks",
+                            name: "task:updated",
+                            data_json: detail.clone(),
+                            at_ms: now_ms,
+                        })
+                        out_events.push(HostWireOutboundEvent {
+                            target: "tasks.$tid",
+                            name: "task:updated",
+                            data_json: detail,
+                            at_ms: now_ms,
+                        })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out_events
+}
+
 pub fn host_api_prepare_delete_session_live(
     mut rt: HostRuntimeState,
     session_id: str,
@@ -918,6 +1059,62 @@ priv fn host_api_session_send_steer(
             api_remote_stash_events(mut bridge, move side_evs)
             api_restore_backend(mut sess, .Remote { bridge: move bridge })
             res
+        },
+    }
+}
+
+/// True iff a Broker/Remote `session.control` JSON reply was accepted (not rejected/error).
+pub fn host_api_control_reply_accepted(raw: str) -> bool {
+    let kind = ext_str(std.json.Cursor.new(raw), "kind")
+    !kind.is_empty() && kind != "rejected" && kind != "error"
+}
+
+/// Single authoritative Broker/Remote `session.control` helper.
+/// Stamps `connGen` on remote calls, refreshes once via `api_remote_refresh_conn_gen`
+/// on `stale_owner`, stashes side events, and returns `.None` for `.Local` / `.Closed`.
+pub fn host_api_session_control_live(
+    mut sess: HostLiveSession,
+    op: str,
+    args_json: str,
+    timeout_ms: u64,
+) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock } {
+    let eff_args = if args_json.trim().is_empty() { "{}" } else { args_json }
+    let sid = sess.session_id.clone()
+    let provider = sess.provider.clone()
+    let b = std.mem.replace(mut sess.backend, .Closed)
+    match move b {
+        .Closed => .None,
+        .Local { client } => {
+            api_restore_backend(mut sess, .Local { client: move client })
+            .None
+        },
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let side: Vec<DriverEvent> = []
+            let res = host_broker_session_control(mut conn, HostBrokerControlReq {
+                native_id: native_id.clone(), host_id: sid, op: op.clone(), args_json: eff_args.clone(),
+            }, timeout_ms, mut side)
+            for ev in move side { conn.pending_events.push(move ev) }
+            api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+            .Some(res)
+        },
+        .Remote { bridge } => {
+            let side_evs: Vec<DriverEvent> = []
+            let res: Result<str, str> = loop (refreshed: bool = false) {
+                let params = api_remote_build_control_params(bridge, sid, op, eff_args)
+                match api_remote_rpc_call(mut bridge, "session.control", params, sid, timeout_ms, mut side_evs) {
+                    .Ok(ack) if !refreshed && api_remote_is_stale_owner(ack) => {
+                        if api_remote_refresh_conn_gen(mut bridge, sid, provider, false, mut side_evs) is .Err(_) {
+                            break .Ok(ack)
+                        }
+                        continue(true)
+                    },
+                    .Ok(ack) => break .Ok(ack),
+                    .Err((_, msg, _)) => break .Err(msg),
+                }
+            }
+            api_remote_stash_events(mut bridge, move side_evs)
+            api_restore_backend(mut sess, .Remote { bridge: move bridge })
+            .Some(res)
         },
     }
 }
@@ -1077,6 +1274,7 @@ priv fn api_open_live_session(
     now_ms: i64,
     restricted_override: bool = false,
     effort_override: Option<str> = .None,
+    extra_dirs: Vec<str> = [],
 ) -> HostLiveSession needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if !rt.retirement.try_begin_session_open(row.id) {
         fail ServerError.InvalidArg { detail: "session '${row.id}' is already opening or letting go" }
@@ -1129,7 +1327,7 @@ priv fn api_open_live_session(
         row.model.clone()
     }
     let launch_model: Option<str> = match session_model_for_launch(pref_model, agent_model_opt) {
-        .Some(m) => .Some(ab_strip_model_prefix(row.runtime, m)),
+        .Some(m) => session_clean_model_id(row.runtime, m),
         .None => .None,
     }
     // Consume `_conv_fork_meta` once on fresh open (`M-055`/`M-052`).
@@ -1141,6 +1339,12 @@ priv fn api_open_live_session(
             fork_dirs = fm.additional_directories
             fork_session_opt = .Some(fm.fork_from)
             fork_anchor_opt = fm.fork_through
+        }
+    }
+    for edi in 0..extra_dirs.len() {
+        let ed = extra_dirs[edi]
+        if !ed.is_empty() && !host_vec_contains_str(fork_dirs, ed) {
+            fork_dirs.push(ed.clone())
         }
     }
     let rust_res = match row.project_id {
@@ -1158,7 +1362,15 @@ priv fn api_open_live_session(
         extra_env_strs.push("$lk=$lv")
     }
     let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: is_restricted_role, is_bug_review }, row.runtime)
-    let kept_on_resume = row.native_id.is_some() && session_kept_on_resume(row.runtime)
+    let restriction_opt: Option<str> = if is_bug_review {
+        .Some("bug_review")
+    } else if is_restricted_role {
+        .Some("leader")
+    } else {
+        .None
+    }
+    let effective_resume_id = host_session_resume_native_id(db, row.id, row.native_id, profile_id, restriction_opt)
+    let kept_on_resume = effective_resume_id.is_some() && session_kept_on_resume(row.runtime)
     let effective_instructions: Option<str> = if kept_on_resume { .None } else { instructions.clone() }
     let (open_req, program, args) = if !leader && rt.default_acp_cmd is .Some(program) {
         let env = match profile_id {
@@ -1189,7 +1401,7 @@ priv fn api_open_live_session(
         let req = DriverOpenRequest {
             host_id: row.id.clone(), runtime_id: row.runtime.clone(), cwd: row.cwd.clone(),
             additional_directories: fork_dirs.clone(), model: launch_model.clone(), effort: effort.clone(), open_options: fork_opts_json,
-            resume_native_id: row.native_id.clone(), append_system_prompt: effective_instructions.clone(),
+            resume_native_id: effective_resume_id.clone(), append_system_prompt: effective_instructions.clone(),
             user_questions: true, goals: false, end_turn_processes_on_abort: true,
             has_profile_env: profile_id.is_some(), has_injected_env: !extra_env_strs.is_empty(), has_given_env: false,
             restricted: is_restricted_role || !disallowed.is_empty(), env_pairs: env,
@@ -1200,15 +1412,17 @@ priv fn api_open_live_session(
         request.model = launch_model.clone()
         request.effort = effort.clone()
         request.system_prompt = effective_instructions.clone()
-        request.resume_native_id = row.native_id.clone()
+        request.resume_native_id = effective_resume_id.clone()
         request.fork_native_id = fork_session_opt.clone()
         request.fork_turn_id = fork_anchor_opt.clone()
-        request.launch_kind = if row.native_id.is_some() { .Reconnect } else if schedule_id.is_some() {
+        request.launch_kind = if effective_resume_id.is_some() { .Reconnect } else if schedule_id.is_some() {
             .Schedule
         } else if task_run_id.is_some() { .Task } else { .Chat }
         if is_restricted_role {
             request.role = .RestrictedLeader
-            if row.runtime == "antigravity" {
+            if row.runtime == "claude" {
+                request.leader_session_uuid = .Some(leader_resolve_claude_session_id("")?)
+            } else if row.runtime == "antigravity" {
                 request.leader_verified_override = true
             }
         }
@@ -1334,8 +1548,7 @@ priv fn api_open_live_session(
                     .Ok((bnid, bcaps)) => {
                         for ev in move b_side {
                             if ev.payload is .ModelChanged { model } {
-                                let clean = ab_strip_model_prefix(active_row.runtime, model.trim())
-                                if !clean.is_empty() && clean != "<synthetic>" {
+                                if session_clean_model_id(active_row.runtime, model) is .Some(clean) {
                                     broker_open_model = .Some(clean)
                                 }
                             }
@@ -1394,7 +1607,7 @@ priv fn api_open_live_session(
                     move c
                 },
                 .Err(err) => {
-                    if active_row.native_id.is_some() && session_is_unlisted_resume_error(err.format()) {
+                    if effective_resume_id.is_some() && session_is_unlisted_resume_error(err.format()) {
                         let rep_id = api_next_id(mut rt, "sess-rep", now_ms)
                         active_row = match try host_db_replace_session(db, active_row, rep_id, now_ms) {
                             .Ok(r) => r,
@@ -1405,10 +1618,13 @@ priv fn api_open_live_session(
                         let fresh_req = direct_req.clone_req()
                         fresh_req.host_id = active_row.id.clone()
                         fresh_req.resume_native_id = .None
+                        fresh_req.append_system_prompt = instructions.clone()
                         let sp2 = try AcpClient.spawn(mut rt.driver_registry, fresh_req, program, args, 10_000u64)
                         match move sp2 {
                             .Ok((c2, init_evs2)) => {
                                 local_init_events = move init_evs2
+                                kept_on_resume = false
+                                effective_instructions = instructions.clone()
                                 move c2
                             },
                             .Err(e2) => { if active_row.conversation_id is .Some(cid) { let _ = rt.retirement.end_open(cid, true) }; fail e2 },
@@ -1443,6 +1659,8 @@ priv fn api_open_live_session(
     let launch_obj_json = host_api_build_launch_context_sources_json(HostLaunchContextSourcesInput {
         runtime: active_row.runtime.clone(),
         supports_breakdown: driver_caps.context_breakdown || active_row.runtime == "claude",
+        supports_resume: driver_caps.resume,
+        profile_id: profile_id.clone(),
         instructions_chars: inst_chars,
         instructions_mode: inst_mode,
         has_project_style,
@@ -1450,12 +1668,34 @@ priv fn api_open_live_session(
         mcp_servers: launch_mcp_names,
         additional_directories: open_req.additional_directories.clone(),
         disallowed_tools: disallowed,
-        restriction: if is_bug_review { .Some("bug_review") } else if is_restricted_role { .Some("leader") } else { .None },
+        restriction: restriction_opt,
         observed_at: now_ms,
     })
+    let model_name = match launch_model {
+        .Some(m) => session_clean_model_id(active_row.runtime, m) ?? "acp-default",
+        .None => match active_row.model {
+            .Some(m) => session_clean_model_id(active_row.runtime, m) ?? "acp-default",
+            .None => "acp-default",
+        },
+    }
+    if broker_open_model is .Some(bm) {
+        model_name = bm
+    }
+    for ie in local_init_events {
+        if ie.payload is .ModelChanged { model } {
+            if session_clean_model_id(active_row.runtime, model) is .Some(clean) {
+                model_name = clean
+            }
+        }
+    }
+    let persisted_model: Option<str> = if model_name != "acp-default" {
+        .Some(model_name.clone())
+    } else {
+        launch_model.clone()
+    }
     let launch_ctx_wrapper = "{\"launch\":$launch_obj_json}"
     if (try host_db_save_launch(
-        db, active_row.id, native_id, .None, .Some(launch_ctx_wrapper), launch_model, .None, now_ms,
+        db, active_row.id, native_id, .None, .Some(launch_ctx_wrapper), persisted_model, .None, now_ms,
     )) is .Err(err) {
         match move backend {
             .Local { client } => { let _ = client.cancel_and_reap(mut rt.driver_registry, "db_error", 100u64) },
@@ -1483,22 +1723,6 @@ priv fn api_open_live_session(
         }
     } else { .None }
     let baseline = session_parse_charged_baseline(active_row.charged_usage)
-
-    let model_name = match launch_model {
-        .Some(m) if !m.is_empty() => ab_strip_model_prefix(active_row.runtime, m),
-        _ => match active_row.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(active_row.runtime, m), _ => "acp-default" },
-    }
-    if broker_open_model is .Some(bm) {
-        model_name = bm
-    }
-    for ie in local_init_events {
-        if ie.payload is .ModelChanged { model } {
-            let clean = ab_strip_model_prefix(active_row.runtime, model.trim())
-            if !clean.is_empty() && clean != "<synthetic>" {
-                model_name = clean
-            }
-        }
-    }
     let caps = SessionCapabilities {
         steer: driver_caps.steer,
         queue: true,
@@ -1754,7 +1978,10 @@ pub fn host_api_reattach_remote_dispatches(
         }
         let purpose: SessionPurpose = if task_run_id.is_some() { .Task } else { .Chat }
         rt.next_id += 1
-        let model_name = match srow.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(srow.runtime, m), _ => "acp-default" }
+        let model_name = match srow.model {
+            .Some(m) => session_clean_model_id(srow.runtime, m) ?? "acp-default",
+            .None => "acp-default",
+        }
         let eng = SessionEngine.new(SessionEngineConfig {
             identity: SessionIdentity {
                 session_id: srow.id.clone(),
@@ -1845,22 +2072,7 @@ pub fn host_api_reattach_remote_dispatches(
     let live_ids: Set<str> = Set.new()
     for i in 0..rt.sessions.len() { live_ids.insert(rt.sessions[i].session_id.clone()) }
     if (try session_native_child_recover_on_boot(db, live_ids, now_ms)) is .Err(_) { () }
-    if (try host_plan_interrupted_continuations(db, now_ms)) is .Ok((chat_conts, task_conts)) {
-        for (cid, cont_id) in chat_conts {
-            rt.recovered_events.push(HostWireOutboundEvent {
-                target: "conversations.$cid", name: "chat:continuation_planned",
-                data_json: "{\"continuationId\":${std.json.encode<str>(cont_id)},\"text\":\"continue\"}",
-                at_ms: now_ms,
-            })
-        }
-        for (tid, cont_id) in task_conts {
-            rt.recovered_events.push(HostWireOutboundEvent {
-                target: "tasks.$tid", name: "task:continuation_planned",
-                data_json: "{\"continuationId\":${std.json.encode<str>(cont_id)},\"text\":\"continue\"}",
-                at_ms: now_ms,
-            })
-        }
-    }
+    if (try host_materialize_interrupted_continuations(db, mut rt, now_ms)) is .Err(_) { () }
 }
 
 /// Gracefully cancels and reaps all live in-process ACP child process groups, PTY process groups,
@@ -1871,7 +2083,12 @@ pub fn host_api_shutdown_all(
 ) -> Option<ServerError> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let _ = host_api_withdraw_queued_holds(mut rt)
     let _ = host_api_detach_remote(mut rt)
-    let HostRuntimeState { driver_registry, writer_epoch, sessions, subs, .. } = move rt
+    domain_schedules_close_pending_remote_runs(mut rt)
+    let HostRuntimeState { driver_registry, writer_epoch, sessions, pending_remote_schedules, subs, .. } = move rt
+    for p in move pending_remote_schedules {
+        let DschedPendingRemoteRun { client, .. } = move p
+        SshRemoteClient.close(move client)
+    }
     let failure: Option<ServerError> = .None
     for sess in move sessions {
         if (try session_native_child_save_all(db, sess.session_id, sess.engine.children, SESSION_MAX_NATIVE_CHILDREN)) is .Err(_) { () }

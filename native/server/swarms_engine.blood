@@ -1353,6 +1353,7 @@ pub fn swarm_append_post_full(
                 state.done_seq = .None
                 state.done_at = .None
                 state.done_summary = .None
+                state.paused = false
                 reopened = true
             }
         }

@@ -221,7 +221,7 @@ priv fn lfs_execute_action(
     }
 
     // Remote SSH machine path via `ssh_remote_open_for_machine`
-    let opened = match ssh_remote_open_for_machine(db, rt, resolved_mid, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, resolved_mid, false, .Probe) {
         .Ok(pair) => move pair,
         .Err(_) => return .Ok(LayerExecResult {
             guide: lfs_empty_guide("offline"),

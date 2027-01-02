@@ -1465,7 +1465,7 @@ test "Verifier #1148 regressions: async admin install/upgrade poll status, Local
         }
 
         let spec = BrokerMcpServerSpec {
-            name: "blocked-http", is_http: true, command: "", args: [],
+            name: "blocked-http", transport: "http", command: "", args: [],
             url: "http://127.0.0.1:9/mcp", env: Map.new(), headers: Map.new(),
         }
         let bridges = BrokerMcpBridges.new(5_000u64)
@@ -1609,7 +1609,7 @@ test "Audit #1163: runtime.admin non-shell upgrade/unsupported install, non-bloc
         let grace_proxy = std.path.join(tmp.path(), "grace-proxy")
         w3b1b_write_exec_script(grace_proxy, "#!/bin/sh\nsock=\"\"\nwhile [ $$# -gt 0 ]; do\n  case \"$$1\" in --local-proxy-socket) sock=\"$$2\"; shift 2 ;; *) shift ;; esac\ndone\nread _cfg\nexec python3 - \"$$sock\" '$child_pid_f' <<'PY'\nimport json, os, signal, socket, subprocess, sys, time\nsock_path, pid_file = sys.argv[1], sys.argv[2]\ngrand = subprocess.Popen(['sleep', '30'], start_new_session=True)\nwith open(pid_file, 'w') as f: f.write(str(grand.pid))\nstop = [False]\ndef on_term(_s, _f): stop[0] = True\nsignal.signal(signal.SIGTERM, on_term)\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nos.umask(0o177)\ns.bind(sock_path)\nos.chmod(sock_path, 0o600)\ns.listen(4)\nprint(json.dumps({\"ready\": True, \"socket\": sock_path}), flush=True)\nwhile not stop[0]: time.sleep(0.005)\ntime.sleep(0.02)\nos.killpg(grand.pid, signal.SIGKILL)\ngrand.wait()\nPY\n")?
         let spec_g = BrokerMcpServerSpec {
-            name: "stdio-grace", is_http: false, command: "true", args: [],
+            name: "stdio-grace", transport: "stdio", command: "true", args: [],
             url: "", env: Map.new(), headers: Map.new(),
         }
         let pool_g = LocalMcpProxyPool.new()

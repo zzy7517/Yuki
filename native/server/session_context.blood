@@ -960,6 +960,7 @@ pub fn session_is_unlisted_resume_error(err_msg: str) -> bool {
         || lower.contains("unlisted")
         || lower.contains("could not find session")
         || lower.contains("cannot resume session")
+        || lower.contains("did not advertise loadsession or resume")
 }
 
 /// Detects transient gone/exited process errors warranting a single automatic reopen retry (`turns.ts`).
