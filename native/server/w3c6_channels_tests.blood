@@ -2080,3 +2080,101 @@ test "W3C-6 Bug #7 inbound marks conversations dirty & disconnected channel reco
         assert ch_rt.terminal_deliveries.contains(rid)
     }
 }
+
+test "regression: Commit 11 SQL batching parity and channel poll rowid watermark transitions" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-c11-sql")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        host_db_set_setting(db, "library.home", "", 1000i64)?
+
+        // 1. Channel poll watermark + `watched_active_ids` catches queued->working->done AND direct done inserts
+        let mid = host_sql_primary_machine_id(db)?
+        db.exec("INSERT INTO channel (id, platform, name, conversation_id, allowed_senders, enabled, token, mirror, status, created_at, updated_at) VALUES ('ch-wm', 'telegram', 'WM', 'c1', '[\"42\"]', 1, 'tok', 1, 'error', 1000, 1000);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at) VALUES ('u-old', 'c1', 1, 'message', 'user', 'hi', 'done', '{\"channel\":{\"channelId\":\"ch-wm\",\"platform\":\"telegram\",\"senderId\":\"42\",\"replyTo\":\"42\"}}', 1000, 1000);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, root_message_id, data, created_at, updated_at) VALUES ('r-old', 'c1', 2, 'message', 'agent', 'old', 'done', 'u-old', '{}', 1000, 1000);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at) VALUES ('u-q', 'c1', 3, 'message', 'user', 'q', 'done', '{\"channel\":{\"channelId\":\"ch-wm\",\"platform\":\"telegram\",\"senderId\":\"42\",\"replyTo\":\"42\"}}', 1010, 1010);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, root_message_id, data, created_at, updated_at) VALUES ('r-q', 'c1', 4, 'message', 'agent', '', 'queued', 'u-q', '{}', 1010, 1010);")?
+
+        let ch_rt = ChannelRuntimeState.new(ChannelEndpoints.for_loopback("http://127.0.0.1:1"))
+        defer domain_channels_stop_all(move ch_rt)
+        ch_rt.loops.push(ChannelLoopEntry {
+            channel_id: "ch-wm", platform: "telegram", token: "tok", app_key: .None,
+            conversation_id: "c1", agent_id: .None, connecting_updated_at: 1000i64,
+            phase: .Backoff, delay_ms: 60_000i64, next_action_ms: 9_999_999_999_999i64,
+            ws: .None, http: .None, http_kind: .Idle, discord_seq: .None,
+            expected_account: "", slack_team_id: "", account_verified: false,
+        })
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        let rids: Vec<str> = []
+        // Poll 1: snapshots pre-existing `r-old`, records `r-q` in `watched_active_ids`, advances `done_scan_max_rowid`.
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1100i64, mut evs, mut dirty, mut rids)
+        assert ch_rt.terminal_deliveries.contains("r-old")
+        assert ch_rt.watched_active_ids.contains("r-q")
+        assert ch_rt.done_scan_max_rowid > 0i64
+        assert !ch_rt.terminal_deliveries.contains("r-q")
+
+        // Transition `r-q` from queued -> done in-place (NO new rowid!). Poll 2 MUST catch it via `watched_active_ids`!
+        db.exec("UPDATE message SET status = 'done', text = 'finished' WHERE id = 'r-q';")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1200i64, mut evs, mut dirty, mut rids)
+        assert !ch_rt.watched_active_ids.contains("r-q")
+        assert ch_rt.terminal_deliveries.contains("r-q")
+
+        // Direct insert of a new `done` row (higher rowid). Poll 3 MUST catch it via `rowid > done_scan_max_rowid`!
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, root_message_id, data, created_at, updated_at) VALUES ('r-new', 'c1', 5, 'message', 'agent', 'direct', 'done', 'u-q', '{}', 1250, 1250);")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1300i64, mut evs, mut dirty, mut rids)
+        assert ch_rt.terminal_deliveries.contains("r-new")
+
+        // 2. Byte-for-byte parity: batched vs per-row encoders across projects (local + git), agents, schedules, skills
+        db.exec("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('d-loc', '$mid', '/tmp/loc', 1, 1000, 1000);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, project_mode, created_at, updated_at) VALUES ('p-loc', '$mid', 'Loc', 'project', 'local', 1000, 1000);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-loc', 'd-loc', 0);")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, scope, name, created_at, updated_at) VALUES ('c-loc', 'p-loc', 'group', 'project', 'main', 1000, 1000);")?
+        db.exec("INSERT INTO task (id, title, status, project_id, created_at, updated_at) VALUES ('t-loc', 't', 'done', 'p-loc', 1000, 1500);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, project_mode, created_at, updated_at) VALUES ('p-git', NULL, 'GitP', 'project', 'git', 1001, 1001);")?
+        db.exec("INSERT INTO project_repo (id, project_id, position, name, remote_url, canonical_key, created_at, updated_at) VALUES ('r-git', 'p-git', 0, 'demo', 'https://github.com/acme/demo.git', 'github.com/acme/demo', 1001, 1001);")?
+        db.exec("INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, remote_name, created_at, updated_at) VALUES ('p-git', 'r-git', '$mid', 'd-loc', 'origin', 1001, 1001);")?
+        db.exec("INSERT INTO project_machine_config (project_id, machine_id, rust_acceleration, updated_at) VALUES ('p-git', '$mid', 'enabled', 1001);")?
+
+        let home = places_primary_home(rt.default_cwd)
+        let projs = project_lifecycle_list_full(db)?
+        let pcache = project_lifecycle_load_batch_cache(db, true)?
+        for i in 0..projs.len() {
+            let unbatched = project_lifecycle_encode_view(db, projs[i], home)?
+            let batched = project_lifecycle_encode_view_cached(pcache, projs[i], home)
+            assert batched == unbatched
+        }
+
+        // Agents parity (idle + working + waiting_for_input)
+        db.exec("INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('ag-idle', 'Idle', 'claude', 1000, 1000);")?
+        db.exec("INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('ag-wait', 'Wait', 'codex', 1001, 1001);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at) VALUES ('m-wait-c11', 'c-loc', 1, 'message', 'agent', 'ag-wait', '?', 'waiting_for_input', 1001, 1001);")?
+        let .Some(ag_snap) = domain_agents_project_state(db, rt, "agents", false, 2000i64) else { assert false; return }
+        assert ag_snap.sections[0].json.contains("\"id\":\"ag-wait\"") && ag_snap.sections[0].json.contains("\"status\":\"waiting_for_input\"")
+        assert ag_snap.sections[0].json.contains("\"id\":\"ag-idle\"") && ag_snap.sections[0].json.contains("\"status\":\"idle\"")
+
+        // Schedules parity (completed run count + latest status normalized from 'completed' -> 'succeeded')
+        db.exec("INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, status, created_at, updated_at) VALUES ('sc-c11', 'S', 'go', 'p-loc', 'd-loc', '$mid', '0 9 * * *', 'UTC', 'active', 1000, 1000);")?
+        db.exec("INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, finished_at, status) VALUES ('sr-1', 'sc-c11', 'schedule', 1000, 1000, 1005, 'failed');")?
+        db.exec("INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, finished_at, status) VALUES ('sr-2', 'sc-c11', 'schedule', 1010, 1010, 1015, 'completed');")?
+        let .Some(sc_snap) = domain_schedules_project_state(db, rt, "schedules", false, 2000i64) else { assert false; return }
+        assert sc_snap.sections[0].json.contains("\"runCount\":2")
+        assert sc_snap.sections[0].json.contains("\"lastRunStatus\":\"succeeded\"")
+        assert sc_snap.sections[0].json.contains("\"cwd\":\"/tmp/loc\"")
+
+        // Skills parity (batched vs unbatched `lib_dom_skill_encode_view`)
+        db.exec("INSERT INTO skill (id, name, description, source_kind, source, hash, frontmatter, agents, created_at, updated_at) VALUES ('sk-c11', 'my-skill', 'd', 'folder', '/tmp/s', 'h1', 'ok', '[]', 1000, 1000);")?
+        db.exec("INSERT INTO project_skill (project_id, skill_id, created_at) VALUES ('p-loc', 'sk-c11', 1000);")?
+        db.exec("INSERT INTO skill_kept (skill_id, place) VALUES ('sk-c11', 'user:claude');")?
+        let sk_rows = lib_dom_skill_list_rows(db)?
+        let sk_cache = lib_dom_skill_load_batch_cache(db)?
+        assert sk_rows.len() == 1u64
+        assert lib_dom_skill_encode_view_cached(sk_cache, tmp.path(), sk_rows[0]) == lib_dom_skill_encode_view(db, tmp.path(), sk_rows[0])?
+    }
+}

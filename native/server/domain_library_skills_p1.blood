@@ -1212,11 +1212,13 @@ priv fn lib_dom_skill_encode_all_views(
     data_dir: str,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
     let rows = lib_dom_skill_list_rows(db)?
+    if rows.is_empty() { return "[]" }
+    let cache = lib_dom_skill_load_batch_cache(db)?
     let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
     out.push_byte('[')
     for i in 0..rows.len() {
         if i > 0 { out.push_byte(',') }
-        out.push_str(lib_dom_skill_encode_view(db, data_dir, rows[i])?)
+        out.push_str(lib_dom_skill_encode_view_cached(cache, data_dir, rows[i]))
     }
     out.push_byte(']')
     out.into_str_lossy()

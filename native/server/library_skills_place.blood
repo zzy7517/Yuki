@@ -1325,18 +1325,201 @@ priv fn lib_dom_skill_encode_one_placement(
     w.finish()
 }
 
-/// Computes `(placements_json, shared_runtimes, synced_runtimes)` for a catalog skill.
-pub fn lib_dom_skill_project_placements(
-    db: SqliteDb,
-    data_dir: str,
+/// Batched metadata cache eliminating N+1 queries during `skills` state target & list encoding.
+pub struct LibDomSkillBatchCache {
+    pub home_opt: Option<str>
+    pub projects_by_skill: Map<str, Vec<str>>
+    pub kept_by_skill: Map<str, Vec<str>>
+    pub primary_agent_runtime: Map<str, str>
+    pub project_local_dirs: Map<str, Vec<str>>
+}
+
+pub fn lib_dom_skill_load_batch_cache(db: SqliteDb) -> LibDomSkillBatchCache needs { SqliteFfi, std.sys.Env } fails { ServerError } {
+    let home_opt = lib_dom_effective_home(db)
+    let primary_id = host_sql_primary_machine_id(db)?
+
+    let projects_by_skill: Map<str, Vec<str>> = Map.new()
+    {
+        let s = db.prepare("SELECT skill_id, project_id FROM project_skill ORDER BY skill_id ASC, created_at ASC;")?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let sid = s.column_text(0)?
+            let pid = s.column_text(1)?
+            if projects_by_skill.contains(sid) {
+                let list = projects_by_skill.remove(sid) ?? []
+                list.push(pid)
+                projects_by_skill.insert(sid, move list)
+            } else {
+                projects_by_skill.insert(sid, [pid])
+            }
+        }
+    }
+
+    let kept_by_skill: Map<str, Vec<str>> = Map.new()
+    {
+        let s = db.prepare("SELECT skill_id, place FROM skill_kept ORDER BY skill_id ASC, place ASC;")?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let sid = s.column_text(0)?
+            let pl = s.column_text(1)?
+            if kept_by_skill.contains(sid) {
+                let list = kept_by_skill.remove(sid) ?? []
+                list.push(pl)
+                kept_by_skill.insert(sid, move list)
+            } else {
+                kept_by_skill.insert(sid, [pl])
+            }
+        }
+    }
+
+    let primary_agent_runtime: Map<str, str> = Map.new()
+    if home_opt.is_some() {
+        let s = db.prepare(
+            "SELECT id, runtime FROM agent
+             WHERE machine_id IS NULL OR machine_id = '' OR machine_id = ?1 OR machine_id = 'primary';",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, primary_id)?
+        while s.step()? is .Row {
+            let rt = s.column_text(1)?
+            if !rt.is_empty() {
+                primary_agent_runtime.insert(s.column_text(0)?, rt)
+            }
+        }
+    }
+
+    let project_local_dirs: Map<str, Vec<str>> = Map.new()
+    {
+        let s1 = db.prepare(
+            "SELECT pd.project_id, d.path FROM project_directory pd
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE d.machine_id = ?1 OR d.machine_id = 'primary'
+             ORDER BY pd.project_id ASC, pd.position ASC;",
+        )?
+        defer s1.finalize_quiet()
+        s1.bind_text(1, primary_id)?
+        while s1.step()? is .Row {
+            let pid = s1.column_text(0)?
+            let p = s1.column_text(1)?.trim().clone()
+            if p.is_empty() { continue }
+            if project_local_dirs.contains(pid) {
+                let list = project_local_dirs.remove(pid) ?? []
+                if !host_vec_contains_str(list, p) { list.push(p) }
+                project_local_dirs.insert(pid, move list)
+            } else {
+                project_local_dirs.insert(pid, [p])
+            }
+        }
+    }
+    {
+        let s2 = db.prepare(
+            "SELECT pc.project_id, d.path FROM project_repo_checkout pc
+             JOIN directory d ON d.id = pc.directory_id
+             WHERE pc.machine_id = ?1 OR pc.machine_id = 'primary'
+             ORDER BY pc.project_id ASC, pc.created_at ASC;",
+        )?
+        defer s2.finalize_quiet()
+        s2.bind_text(1, primary_id)?
+        while s2.step()? is .Row {
+            let pid = s2.column_text(0)?
+            let p = s2.column_text(1)?.trim().clone()
+            if p.is_empty() { continue }
+            if project_local_dirs.contains(pid) {
+                let list = project_local_dirs.remove(pid) ?? []
+                if !host_vec_contains_str(list, p) { list.push(p) }
+                project_local_dirs.insert(pid, move list)
+            } else {
+                project_local_dirs.insert(pid, [p])
+            }
+        }
+    }
+
+    LibDomSkillBatchCache {
+        home_opt,
+        projects_by_skill,
+        kept_by_skill,
+        primary_agent_runtime,
+        project_local_dirs,
+    }
+}
+
+priv fn lib_dom_skill_wanted_placements_cached(
+    cache: LibDomSkillBatchCache,
     row: LibDomSkillRow,
     projects: Vec<str>,
+) -> Vec<LibDomSkillWanted> needs { std.sys.Env, std.sys.Fs } {
+    let wanted: Vec<LibDomSkillWanted> = []
+    if cache.home_opt is .Some(home) {
+        let roots = lib_dom_all_skill_roots(home)
+        let in_shared = lib_dom_skill_in_shared_dir(home, row.name)
+        let rt_pairs: Vec<(str, str)> = []
+        for a in row.agents {
+            if a.starts_with("runtime:") && a.len() > 8 {
+                rt_pairs.push((host_str_slice(a, 8u64, a.len()), a.clone()))
+            } else if cache.primary_agent_runtime.get_view(a) is .Some(rt) {
+                rt_pairs.push((rt.to_owned(), a.clone()))
+            }
+        }
+        for root in roots {
+            let grouped: Vec<str> = []
+            for i in 0..rt_pairs.len() {
+                let (rt, key) = rt_pairs[i]
+                if rt == root.runtime && !host_vec_contains_str(grouped, key) {
+                    grouped.push(key.clone())
+                }
+            }
+            if grouped.is_empty() { continue }
+            if in_shared && root.reads_shared { continue }
+            wanted.push(LibDomSkillWanted {
+                where_key: "user:${root.runtime}",
+                scope: "user",
+                runtime: .Some(root.runtime.clone()),
+                directory: std.path.join(root.directory, row.name),
+                agents: grouped,
+                requires_copy: root.requires_copy,
+                project_id: .None,
+                project_dir: .None,
+            })
+        }
+    }
+    for pid in projects {
+        let .Some(dirs) = cache.project_local_dirs.get_view(pid) else { continue }
+        for di in 0..dirs.len() {
+            let d = dirs[di]
+            wanted.push(LibDomSkillWanted {
+                where_key: "project:$pid:.claude/skills",
+                scope: "project",
+                runtime: .Some("claude"),
+                directory: std.path.join(std.path.join(d, ".claude/skills"), row.name),
+                agents: [],
+                requires_copy: false,
+                project_id: .Some(pid.clone()),
+                project_dir: .Some(d.clone()),
+            })
+            wanted.push(LibDomSkillWanted {
+                where_key: "project:$pid:.agents/skills",
+                scope: "project",
+                runtime: .None,
+                directory: std.path.join(std.path.join(d, ".agents/skills"), row.name),
+                agents: [],
+                requires_copy: false,
+                project_id: .Some(pid.clone()),
+                project_dir: .Some(d.clone()),
+            })
+        }
+    }
+    wanted
+}
+
+priv fn lib_dom_skill_encode_placements_common(
+    home_opt: Option<str>,
+    data_dir: str,
+    row: LibDomSkillRow,
+    wanted: Vec<LibDomSkillWanted>,
     kept: Vec<str>,
     missing: bool,
-) -> (str, Vec<str>, Vec<str>) needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    let home_opt = lib_dom_effective_home(db)
+) -> (str, Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
     let folder = lib_dom_skill_folder(data_dir, row.id)
-    let wanted = lib_dom_skill_wanted_placements(db, row, projects)
 
     let shared_rts: Vec<str> = []
     if home_opt is .Some(home) {
@@ -1353,7 +1536,6 @@ pub fn lib_dom_skill_project_placements(
     let emitted: u64 = 0
 
     if wanted.is_empty() && home_opt.is_none() {
-        // Offline test isolation mode without user home: preserve `skill_kept` rows & runtime:* synced list.
         for a in row.agents {
             if a.starts_with("runtime:") && a.len() > 8 {
                 synced_rts.push(host_str_slice(a, 8u64, a.len()))
@@ -1395,11 +1577,44 @@ pub fn lib_dom_skill_project_placements(
     (out.into_str_lossy(), shared_rts, synced_rts)
 }
 
-/// Projects `skills.projects` (`Record<string, ProjectSkillView[]>`) with real on-disk placements.
-pub fn lib_dom_skill_encode_projects_full(
+/// Computes `(placements_json, shared_runtimes, synced_runtimes)` using a pre-fetched batch cache (zero SQL).
+pub fn lib_dom_skill_project_placements_cached(
+    cache: LibDomSkillBatchCache,
+    data_dir: str,
+    row: LibDomSkillRow,
+    projects: Vec<str>,
+    kept: Vec<str>,
+    missing: bool,
+) -> (str, Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let wanted = lib_dom_skill_wanted_placements_cached(cache, row, projects)
+    lib_dom_skill_encode_placements_common(cache.home_opt, data_dir, row, wanted, kept, missing)
+}
+
+/// Computes `(placements_json, shared_runtimes, synced_runtimes)` for a catalog skill.
+pub fn lib_dom_skill_project_placements(
     db: SqliteDb,
     data_dir: str,
+    row: LibDomSkillRow,
+    projects: Vec<str>,
+    kept: Vec<str>,
+    missing: bool,
+) -> (str, Vec<str>, Vec<str>) needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let home_opt = lib_dom_effective_home(db)
+    let wanted = lib_dom_skill_wanted_placements(db, row, projects)
+    lib_dom_skill_encode_placements_common(home_opt, data_dir, row, wanted, kept, missing)
+}
+
+/// Projects `skills.projects` using pre-fetched rows & `LibDomSkillBatchCache` (1 query instead of 5*N).
+pub fn lib_dom_skill_encode_projects_full_cached(
+    db: SqliteDb,
+    data_dir: str,
+    rows: Vec<LibDomSkillRow>,
+    cache: LibDomSkillBatchCache,
 ) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let row_by_id: Map<str, LibDomSkillRow> = Map.new()
+    for ri in 0..rows.len() {
+        row_by_id.insert(rows[ri].id.clone(), rows[ri].clone())
+    }
     let stmt = db.prepare(
         "SELECT project_id, skill_id FROM project_skill ORDER BY project_id ASC, created_at ASC;",
     )?
@@ -1418,6 +1633,10 @@ pub fn lib_dom_skill_encode_projects_full(
         first_proj = false
         out.push_str(std.json.encode<str>(pid))
         out.push_str(":[")
+        let dirs: Vec<str> = match cache.project_local_dirs.get_view(pid) {
+            .Some(v) => v.to_owned(),
+            .None => [],
+        }
         let first_skill = true
         while i < pairs.len() {
             let (cur_pid, sid) = pairs[i]
@@ -1427,10 +1646,12 @@ pub fn lib_dom_skill_encode_projects_full(
             out.push_str("{\"skillId\":")
             out.push_str(std.json.encode<str>(sid))
             out.push_str(",\"placements\":[")
-            if lib_dom_skill_get_row(db, sid)? is .Some(row) {
+            if row_by_id.get_view(sid) is .Some(row) {
                 let folder = lib_dom_skill_folder(data_dir, sid)
-                let kept = lib_dom_skill_kept_places(db, sid)?
-                let dirs = lib_dom_skill_project_local_dirs(db, pid)
+                let kept: Vec<str> = match cache.kept_by_skill.get_view(sid) {
+                    .Some(v) => v.to_owned(),
+                    .None => [],
+                }
                 let emitted_p: u64 = 0
                 for d in dirs {
                     for (sub_dir, rt_opt) in [(".claude/skills", Option.Some("claude")), (".agents/skills", Option.None)] {

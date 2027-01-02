@@ -1161,10 +1161,6 @@ priv fn lib_dom_encode_skills_roots(db: SqliteDb, data_dir: str) -> str needs { 
     w.finish()
 }
 
-priv fn lib_dom_encode_skills_projects(db: SqliteDb, data_dir: str) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
-    lib_dom_skill_encode_projects_full(db, data_dir)?
-}
-
 // ============================================================================
 // Standard Wave 12 Domain Exports (`D08 Library: MCP & Skills` — 28/28 Ops)
 // ============================================================================
@@ -1295,33 +1291,22 @@ pub fn domain_library_project_state(
             .Err(_) => return .None,
         }
         let data_dir = rt.subs.data_dir.clone()
+        let cache = match try lib_dom_skill_load_batch_cache(db) {
+            .Ok(c) => c,
+            .Err(_) => return .None,
+        }
         let natives = lib_dom_skill_discover_native(db, data_dir)
         // Collect (name, json) pairs and sort by name for unified deterministic list.
         let items: Vec<(str, str)> = Vec.with_capacity(rows.len() + natives.len())
         for i in 0..rows.len() {
-            let vj = match try lib_dom_skill_encode_view(db, data_dir, rows[i]) {
-                .Ok(j) => j,
-                .Err(_) => return .None,
-            }
-            items.push((rows[i].name.clone(), vj))
+            items.push((rows[i].name.clone(), lib_dom_skill_encode_view_cached(cache, data_dir, rows[i])))
         }
         for n in natives {
             let nj = lib_dom_skill_encode_native_view(db, n)
             items.push((n.name.clone(), nj))
         }
-        // Sort by name ascending
-        let n_items = items.len()
-        for i in 0..n_items {
-            let best = i
-            for j in (i + 1)..n_items {
-                if items[j].0 < items[best].0 { best = j }
-            }
-            if best != i {
-                let a = (items[i].0.clone(), items[i].1.clone())
-                let b = (items[best].0.clone(), items[best].1.clone())
-                items[i] = b
-                items[best] = a
-            }
+        if items.len() > 1u64 {
+            items.sort_by { a, b => a.0.cmp(b.0) }
         }
         let out = std.bytes.Bytes.with_capacity(64 + items.len() * 384)
         out.push_byte('[')
@@ -1331,7 +1316,7 @@ pub fn domain_library_project_state(
         }
         out.push_byte(']')
         let roots_json = lib_dom_encode_skills_roots(db, data_dir)
-        let projects_json = match try lib_dom_encode_skills_projects(db, data_dir) {
+        let projects_json = match try lib_dom_skill_encode_projects_full_cached(db, data_dir, rows, cache) {
             .Ok(p) => p,
             .Err(_) => return .None,
         }

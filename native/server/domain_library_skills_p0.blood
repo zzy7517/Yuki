@@ -276,24 +276,15 @@ priv fn lib_dom_skill_kept_places(db: SqliteDb, skill_id: str) -> Vec<str> needs
     out
 }
 
-priv fn lib_dom_skill_encode_view(
-    db: SqliteDb,
-    data_dir: str,
+priv fn lib_dom_skill_encode_view_body(
     row: LibDomSkillRow,
-) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let folder = lib_dom_skill_folder(data_dir, row.id)
-    let cur_hash_opt = lib_dom_skill_tree_hash(folder)
-    let missing = cur_hash_opt.is_none()
-    let edited = match cur_hash_opt {
-        .Some(h) => h != row.hash,
-        .None => false,
-    }
-    let projects = lib_dom_skill_projects_for(db, row.id)?
-    let kept = lib_dom_skill_kept_places(db, row.id)?
-    let (placements_json, shared_rts, synced_rts) = lib_dom_skill_project_placements(
-        db, data_dir, row, projects, kept, missing,
-    )
-
+    edited: bool,
+    missing: bool,
+    projects: Vec<str>,
+    placements_json: str,
+    shared_rts: Vec<str>,
+    synced_rts: Vec<str>,
+) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"id\":")
     out.push_str(std.json.encode<str>(row.id))
@@ -353,6 +344,52 @@ priv fn lib_dom_skill_encode_view(
     out.push_str(host_json_encode_str_array(synced_rts))
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+priv fn lib_dom_skill_encode_view_cached(
+    cache: LibDomSkillBatchCache,
+    data_dir: str,
+    row: LibDomSkillRow,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    let cur_hash_opt = lib_dom_skill_tree_hash(folder)
+    let missing = cur_hash_opt.is_none()
+    let edited = match cur_hash_opt {
+        .Some(h) => h != row.hash,
+        .None => false,
+    }
+    let projects: Vec<str> = match cache.projects_by_skill.get_view(row.id) {
+        .Some(v) => v.to_owned(),
+        .None => [],
+    }
+    let kept: Vec<str> = match cache.kept_by_skill.get_view(row.id) {
+        .Some(v) => v.to_owned(),
+        .None => [],
+    }
+    let (placements_json, shared_rts, synced_rts) = lib_dom_skill_project_placements_cached(
+        cache, data_dir, row, projects, kept, missing,
+    )
+    lib_dom_skill_encode_view_body(row, edited, missing, projects, placements_json, shared_rts, synced_rts)
+}
+
+priv fn lib_dom_skill_encode_view(
+    db: SqliteDb,
+    data_dir: str,
+    row: LibDomSkillRow,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    let cur_hash_opt = lib_dom_skill_tree_hash(folder)
+    let missing = cur_hash_opt.is_none()
+    let edited = match cur_hash_opt {
+        .Some(h) => h != row.hash,
+        .None => false,
+    }
+    let projects = lib_dom_skill_projects_for(db, row.id)?
+    let kept = lib_dom_skill_kept_places(db, row.id)?
+    let (placements_json, shared_rts, synced_rts) = lib_dom_skill_project_placements(
+        db, data_dir, row, projects, kept, missing,
+    )
+    lib_dom_skill_encode_view_body(row, edited, missing, projects, placements_json, shared_rts, synced_rts)
 }
 
 priv fn lib_dom_skill_basename(path: str) -> str {

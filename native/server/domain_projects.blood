@@ -1622,15 +1622,20 @@ pub fn domain_projects_project_state(
         .Ok(r) => r,
         .Err(_) => return .None,
     }
-    let list_buf = std.bytes.Bytes.with_capacity(512)
+    let list_buf = std.bytes.Bytes.with_capacity(64 + list_rows.len() * 512)
     list_buf.push_byte('[')
-    for i in 0..list_rows.len() {
-        if i > 0 { list_buf.push_byte(',') }
-        let encoded = match try project_lifecycle_encode_view(db, list_rows[i], home) {
-            .Ok(s) => s,
+    if !list_rows.is_empty() {
+        let has_git = for i in 0..list_rows.len() {
+            if list_rows[i].mode == "git" { break true }
+        } else { false }
+        let cache = match try project_lifecycle_load_batch_cache(db, has_git) {
+            .Ok(c) => c,
             .Err(_) => return .None,
         }
-        list_buf.push_str(encoded)
+        for i in 0..list_rows.len() {
+            if i > 0 { list_buf.push_byte(',') }
+            list_buf.push_str(project_lifecycle_encode_view_cached(cache, list_rows[i], home))
+        }
     }
     list_buf.push_byte(']')
 

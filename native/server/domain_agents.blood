@@ -365,17 +365,16 @@ priv fn da_agent_status(db: SqliteDb, rt: HostRuntimeState, agent_id: str) -> st
     "idle"
 }
 
-/// Encodes one full, contract-compliant `AgentView` (`packages/client-contracts/src/product.ts`).
-priv fn da_encode_agent_view(
-    db: SqliteDb,
-    rt: HostRuntimeState,
+/// Pure encoder shared by single-agent views and batched `agents` state projection.
+priv fn da_encode_agent_view_resolved(
     a: DaFullAgentRow,
     default_agent_id: Option<str>,
     runtime_only: bool,
     include_is_default: bool,
-) -> str needs { SqliteFfi } fails { ServerError } {
-    let (home_path, home_project_id) = da_home_project_info(db, rt.subs.data_dir, a.id)?
-    let status = da_agent_status(db, rt, a.id)?
+    home_path: str,
+    home_project_id: str,
+    status: str,
+) -> str {
     let seeds = da_parse_avatar_seeds(a.avatar_seeds_json)
     let is_default = match default_agent_id {
         .Some(did) => did == a.id,
@@ -438,6 +437,20 @@ priv fn da_encode_agent_view(
     w.field_i64("updatedAt", a.updated_at)
     w.end_object()
     w.finish()
+}
+
+/// Encodes one full, contract-compliant `AgentView` (`packages/client-contracts/src/product.ts`).
+priv fn da_encode_agent_view(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    a: DaFullAgentRow,
+    default_agent_id: Option<str>,
+    runtime_only: bool,
+    include_is_default: bool,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let (home_path, home_project_id) = da_home_project_info(db, rt.subs.data_dir, a.id)?
+    let status = da_agent_status(db, rt, a.id)?
+    da_encode_agent_view_resolved(a, default_agent_id, runtime_only, include_is_default, home_path, home_project_id, status)
 }
 
 priv fn da_encode_deleted_agent(d: DaDeletedAgentRow) -> str {
@@ -1686,6 +1699,72 @@ pub fn domain_agents_dispatch(
     .None
 }
 
+/// Batch-loads home project info + indexed live statuses for all agents in 4 O(1) queries
+/// (replaces 4*N per-agent queries in `domain_agents_project_state`).
+priv fn da_load_batch_agent_state(
+    db: SqliteDb,
+) -> (Map<str, (str, str)>, Map<str, str>, Set<str>) needs { SqliteFfi } fails { ServerError } {
+    let homes: Map<str, (str, str)> = Map.new()
+    {
+        let s = db.prepare(
+            "SELECT p.owner_agent_id, p.id, COALESCE(
+                (SELECT d.path FROM project_directory pd
+                 JOIN directory d ON d.id = pd.directory_id
+                 WHERE pd.project_id = p.id ORDER BY pd.position ASC LIMIT 1),
+                ''
+             )
+             FROM project p
+             WHERE p.kind = 'agent_home' AND p.owner_agent_id IS NOT NULL AND p.deleted_at IS NULL;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let aid = s.column_text(0)?
+            if !homes.contains(aid) {
+                homes.insert(aid, (s.column_text(2)?, s.column_text(1)?))
+            }
+        }
+    }
+    let msg_status: Map<str, str> = Map.new()
+    {
+        let s = db.prepare(
+            "SELECT agent_id, MAX(CASE WHEN status = 'waiting_for_input' THEN 2 ELSE 1 END)
+             FROM message
+             WHERE status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+               AND agent_id IS NOT NULL
+             GROUP BY agent_id;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let aid = s.column_text(0)?
+            let prio = s.column_i64(1)
+            msg_status.insert(aid, if prio >= 2i64 { "waiting_for_input" } else { "working" })
+        }
+    }
+    let busy: Set<str> = Set.new()
+    {
+        let s = db.prepare(
+            "SELECT DISTINCT COALESCE(r.agent_id, t.assignee_agent, t.created_by_agent)
+             FROM task_run r JOIN task t ON t.id = r.task_id
+             WHERE r.status IN ('starting', 'running')
+               AND COALESCE(r.agent_id, t.assignee_agent, t.created_by_agent) IS NOT NULL;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            busy.insert(s.column_text(0)?)
+        }
+    }
+    {
+        let s = db.prepare(
+            "SELECT DISTINCT to_agent_id FROM agent_request WHERE status IN ('queued', 'working');",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            busy.insert(s.column_text(0)?)
+        }
+    }
+    (homes, msg_status, busy)
+}
+
 /// Standard Wave 11B state target projector for `agents` (`sections: { list, deleted }`).
 pub fn domain_agents_project_state(
     db: SqliteDb,
@@ -1709,16 +1788,40 @@ pub fn domain_agents_project_state(
         .Ok(b) => b,
         .Err(_) => return .None,
     }
-    let list_buf = std.bytes.Bytes.with_capacity(512)
+    let binding_set: Set<str> = Set.new()
+    for i in 0..bindings.len() { binding_set.insert(bindings[i].clone()) }
+    let (homes, msg_status, busy_agents): (Map<str, (str, str)>, Map<str, str>, Set<str>) = if rows.is_empty() {
+        (Map.new(), Map.new(), Set.new())
+    } else {
+        match try da_load_batch_agent_state(db) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+    }
+    let agents_root = std.path.join(rt.subs.data_dir, "agents")
+    let list_buf = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
     list_buf.push_byte('[')
     for i in 0..rows.len() {
         if i > 0 { list_buf.push_byte(',') }
-        let is_rt_only = host_vec_contains_str(bindings, rows[i].id)
-        let encoded = match try da_encode_agent_view(db, rt, rows[i], def_id, is_rt_only, true) {
-            .Ok(s) => s,
-            .Err(_) => return .None,
+        let aid = rows[i].id
+        let is_rt_only = binding_set.contains(aid)
+        let fallback_home = std.path.join(agents_root, aid)
+        let (home_path, home_project_id): (str, str) = match homes.get_view(aid) {
+            .Some(hp) => {
+                let (ppath, pid) = hp.to_owned()
+                (if ppath.is_empty() { fallback_home } else { ppath }, pid)
+            },
+            .None => (fallback_home, ""),
         }
-        list_buf.push_str(encoded)
+        let status: str = match msg_status.get_view(aid) {
+            .Some(st) => st.to_owned(),
+            .None => if host_api_has_active_turn_for_agent(rt, aid) || busy_agents.contains(aid) {
+                "working"
+            } else {
+                "idle"
+            },
+        }
+        list_buf.push_str(da_encode_agent_view_resolved(rows[i], def_id, is_rt_only, true, home_path, home_project_id, status))
     }
     list_buf.push_byte(']')
 

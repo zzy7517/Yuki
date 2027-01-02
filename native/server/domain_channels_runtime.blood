@@ -121,6 +121,10 @@ pub struct ChannelRuntimeState {
     pub active_outbound: Vec<ChAsyncOutboundJob>
     pub pending_slack_inbounds: Vec<ChPendingSlackInbound>
     pub slack_sender_names: Map<str, str>
+    pub done_scan_max_rowid: i64
+    pub done_scan_mirror_sig: str
+    pub watched_active_ids: Set<str>
+    pub pending_done_ids: Set<str>
 }
 
 pub fn ChannelRuntimeState.new(move endpoints: ChannelEndpoints) -> ChannelRuntimeState {
@@ -141,6 +145,10 @@ pub fn ChannelRuntimeState.new(move endpoints: ChannelEndpoints) -> ChannelRunti
         active_outbound: [],
         pending_slack_inbounds: [],
         slack_sender_names: Map.new(),
+        done_scan_max_rowid: 0i64,
+        done_scan_mirror_sig: "",
+        watched_active_ids: Set.new(),
+        pending_done_ids: Set.new(),
     }
 }
 
@@ -149,6 +157,7 @@ pub fn domain_channels_enqueue_working(mut state: ChannelRuntimeState, reply_id:
     if reply_id.is_empty() || state.typing_sent.contains(reply_id) {
         return
     }
+    state.watched_active_ids.insert(reply_id.clone())
     if !host_vec_contains_str(state.queued_working, reply_id) {
         state.queued_working.push(reply_id.clone())
     }
@@ -160,6 +169,7 @@ pub fn domain_channels_enqueue_deliver(mut state: ChannelRuntimeState, reply_id:
         return
     }
     state.explicit_deliver_ids.insert(reply_id.clone())
+    state.pending_done_ids.insert(reply_id.clone())
     let already = for i in 0..state.queued_deliver.len() {
         if state.queued_deliver[i].0 == reply_id { break true }
     } else { false }
@@ -1564,7 +1574,12 @@ priv fn ch_snapshot_existing_done_replies(db: SqliteDb, mut state: ChannelRuntim
             "SELECT r.id
              FROM message r
              JOIN message u ON u.id = r.root_message_id
-             WHERE r.author = 'agent'
+             WHERE r.conversation_id IN (
+               SELECT conversation_id FROM channel
+               UNION
+               SELECT conversation_id FROM channel_chat
+             )
+               AND r.author = 'agent'
                AND r.status = 'done'
                AND json_extract(u.data, '$.channel.channelId') IS NOT NULL;",
         )?
@@ -2086,74 +2101,300 @@ pub fn domain_channels_poll(
 
     // 4c. Poll DB for pending channel replies (`'stopped'`, `'failed'` — NOT `'error'`),
     //     never backfilling historical `mirror = 0` replies and bounding retries cleanly.
-    let pending_replies: Vec<(str, str, i64, str)> = match try {
+    //     Uses `message_active` partial index for live turns, O(1) `rowid` watermark for
+    //     newly-inserted `done` rows, and primary-key checks for watched/retrying replies
+    //     instead of scanning the entire historical `message` table on every tick.
+    let has_mirrored = false
+    let mirror_sig_b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..rows.len() {
+        if rows[i].enabled && rows[i].mirror {
+            has_mirrored = true
+            mirror_sig_b.push_str(rows[i].id)
+            mirror_sig_b.push_byte(',')
+        }
+    }
+    let mirror_sig = mirror_sig_b.into_str_lossy()
+    if mirror_sig != state.done_scan_mirror_sig {
+        state.done_scan_mirror_sig = mirror_sig
+        state.done_scan_max_rowid = 0i64
+    }
+
+    if rows.is_empty()
+        && state.typing_sent.is_empty()
+        && state.watched_active_ids.is_empty()
+        && state.pending_done_ids.is_empty()
+    {
+        return
+    }
+
+    let cur_max_rowid: i64 = match try db.query_i64("SELECT COALESCE(MAX(rowid), 0) FROM message;") {
+        .Ok(v) => v,
+        .Err(_) => 0i64,
+    }
+    if cur_max_rowid < state.done_scan_max_rowid {
+        state.done_scan_max_rowid = 0i64
+    }
+
+    // 4c.1 Active non-terminal turns via `message_active` partial index (0 rows when idle).
+    let active_rows: Vec<(str, str)> = match try {
         let stmt = db.prepare(
-            "SELECT r.id, r.status, r.updated_at, json_extract(u.data, '$.channel.channelId')
+            "SELECT r.id, r.status
              FROM message r
              JOIN message u ON u.id = r.root_message_id
-             WHERE r.author = 'agent'
+             WHERE r.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+               AND r.author = 'agent'
                AND json_extract(u.data, '$.channel.channelId') IS NOT NULL
-               AND (
-                 r.status = 'working'
-                 OR (r.status = 'done' AND NOT EXISTS (
-                   SELECT 1 FROM channel_outbound_dedup d
-                   WHERE d.channel_id = json_extract(u.data, '$.channel.channelId')
-                     AND d.reply_message_id = r.id
-                 ))
-                 OR r.status IN ('stopped', 'failed')
-               )
              ORDER BY r.seq ASC;",
         )?
         defer stmt.finalize_quiet()
-        let out: Vec<(str, str, i64, str)> = []
+        let out: Vec<(str, str)> = []
         while stmt.step()? is .Row {
-            out.push((
-                stmt.column_text(0)?,
-                stmt.column_text(1)?,
-                stmt.column_i64(2),
-                stmt.column_text(3)?,
-            ))
+            out.push((stmt.column_text(0)?, stmt.column_text(1)?))
         }
         out
     } {
         .Ok(v) => v,
         .Err(_) => [],
     }
-
-    for i in 0..pending_replies.len() {
-        let (rid, st, r_updated_at, ch_id) = pending_replies[i]
+    let live_active_set: Set<str> = Set.new()
+    for i in 0..active_rows.len() {
+        let (rid, st) = active_rows[i]
+        live_active_set.insert(rid.clone())
+        state.watched_active_ids.insert(rid.clone())
         if st == "working" {
             ch_start_async_working(db, mut state, rid, now_ms, mut out_dirty)
-        } else if st == "done" {
-            if !state.terminal_deliveries.contains(rid) {
-                let skip_unmirrored = match all_rows.get_view(ch_id) {
-                    .Some(ch_row) => !ch_row.enabled || !ch_row.mirror,
-                    .None => true,
+        }
+    }
+
+    // 4c.2 Collect candidate terminal replies:
+    //   (a) newly inserted `done` rows since `done_scan_max_rowid` (B-tree range seek / `message_wakes`)
+    //   (b) watched IDs that transitioned out of `active` or still have typing/retry pending (PK lookup).
+    let terminal_rows: Vec<(i64, str, str, i64, str)> = []
+    let seen_term: Set<str> = Set.new()
+
+    if has_mirrored && cur_max_rowid > state.done_scan_max_rowid {
+        let new_done: Vec<(i64, str, str, i64, str)> = match try {
+            let out: Vec<(i64, str, str, i64, str)> = []
+            if state.done_scan_max_rowid == 0i64 {
+                let s = db.prepare(
+                    "SELECT r.seq, r.id, r.status, r.updated_at, json_extract(u.data, '$.channel.channelId')
+                     FROM message r
+                     JOIN message u ON u.id = r.root_message_id
+                     WHERE r.conversation_id IN (
+                       SELECT conversation_id FROM channel WHERE enabled = 1 AND mirror = 1
+                       UNION
+                       SELECT cc.conversation_id FROM channel_chat cc
+                       JOIN channel c ON c.id = cc.channel_id
+                       WHERE c.enabled = 1 AND c.mirror = 1
+                     )
+                       AND r.rowid <= ?1
+                       AND r.author = 'agent'
+                       AND r.status = 'done'
+                       AND json_extract(u.data, '$.channel.channelId') IS NOT NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM channel_outbound_dedup d
+                         WHERE d.channel_id = json_extract(u.data, '$.channel.channelId')
+                           AND d.reply_message_id = r.id
+                       )
+                     ORDER BY r.seq ASC;",
+                )?
+                defer s.finalize_quiet()
+                s.bind_i64(1, cur_max_rowid)?
+                while s.step()? is .Row {
+                    out.push((
+                        s.column_i64(0),
+                        s.column_text(1)?,
+                        s.column_text(2)?,
+                        s.column_i64(3),
+                        s.column_text(4)?,
+                    ))
                 }
-                if skip_unmirrored {
+            } else {
+                let s = db.prepare(
+                    "SELECT r.seq, r.id, r.status, r.updated_at, json_extract(u.data, '$.channel.channelId')
+                     FROM message r
+                     JOIN message u ON u.id = r.root_message_id
+                     WHERE r.rowid > ?1
+                       AND r.rowid <= ?2
+                       AND r.author = 'agent'
+                       AND r.status = 'done'
+                       AND json_extract(u.data, '$.channel.channelId') IS NOT NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM channel_outbound_dedup d
+                         WHERE d.channel_id = json_extract(u.data, '$.channel.channelId')
+                           AND d.reply_message_id = r.id
+                       )
+                     ORDER BY r.seq ASC;",
+                )?
+                defer s.finalize_quiet()
+                s.bind_i64(1, state.done_scan_max_rowid)?
+                s.bind_i64(2, cur_max_rowid)?
+                while s.step()? is .Row {
+                    out.push((
+                        s.column_i64(0),
+                        s.column_text(1)?,
+                        s.column_text(2)?,
+                        s.column_i64(3),
+                        s.column_text(4)?,
+                    ))
+                }
+            }
+            out
+        } {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        state.done_scan_max_rowid = cur_max_rowid
+        for item in move new_done {
+            if !seen_term.contains(item.1) {
+                seen_term.insert(item.1.clone())
+                terminal_rows.push(move item)
+            }
+        }
+    } else if !has_mirrored {
+        state.done_scan_max_rowid = cur_max_rowid
+    }
+
+    if !state.watched_active_ids.is_empty()
+        || !state.typing_sent.is_empty()
+        || !state.pending_done_ids.is_empty()
+    {
+        let check_ids: Vec<str> = []
+        let check_seen: Set<str> = Set.new()
+        let watched_v = state.watched_active_ids.items_view()
+        for wi in 0..watched_v.len() {
+            let rid = watched_v[wi]
+            if !live_active_set.contains(rid) && !check_seen.contains(rid) {
+                check_seen.insert(rid.clone())
+                check_ids.push(rid.clone())
+            }
+        }
+        let typing_v = state.typing_sent.items_view()
+        for ti in 0..typing_v.len() {
+            let rid = typing_v[ti]
+            if !live_active_set.contains(rid) && !check_seen.contains(rid) {
+                check_seen.insert(rid.clone())
+                check_ids.push(rid.clone())
+            }
+        }
+        let pend_v = state.pending_done_ids.items_view()
+        let drop_done: Vec<str> = []
+        for pi in 0..pend_v.len() {
+            let rid = pend_v[pi]
+            if state.terminal_deliveries.contains(rid) {
+                drop_done.push(rid.clone())
+                continue
+            }
+            if !live_active_set.contains(rid) && !check_seen.contains(rid) {
+                check_seen.insert(rid.clone())
+                check_ids.push(rid.clone())
+            }
+        }
+        for i in 0..drop_done.len() { let _ = state.pending_done_ids.remove(drop_done[i]) }
+
+        if !check_ids.is_empty() {
+            if (try db.prepare(
+                "SELECT r.seq, r.status, r.updated_at, json_extract(u.data, '$.channel.channelId')
+                 FROM message r
+                 JOIN message u ON u.id = r.root_message_id
+                 WHERE r.id = ?1 AND r.author = 'agent'
+                   AND json_extract(u.data, '$.channel.channelId') IS NOT NULL
+                 LIMIT 1;",
+            )) is .Ok(pk_stmt) {
+                defer pk_stmt.finalize_quiet()
+                for ci in 0..check_ids.len() {
+                    let rid = check_ids[ci]
+                    if (try pk_stmt.reset()) is .Err(_) || (try pk_stmt.bind_text(1, rid)) is .Err(_) {
+                        continue
+                    }
+                    match try pk_stmt.step() {
+                        .Ok(.Row) => {
+                            let seq = pk_stmt.column_i64(0)
+                            let st = match try pk_stmt.column_text(1) { .Ok(v) => v, .Err(_) => continue }
+                            let r_upd = pk_stmt.column_i64(2)
+                            let ch_id = match try pk_stmt.column_text(3) { .Ok(v) => v, .Err(_) => continue }
+                            if st == "queued" || st == "working" || st == "waiting_for_input" || st == "stopping" {
+                                continue
+                            }
+                            let _ = state.watched_active_ids.remove(rid)
+                            if (st == "done" || st == "stopped" || st == "failed") && !seen_term.contains(rid) {
+                                seen_term.insert(rid.clone())
+                                terminal_rows.push((seq, rid.clone(), st, r_upd, ch_id))
+                            }
+                        },
+                        .Ok(.Done) => {
+                            let _ = state.watched_active_ids.remove(rid)
+                            let _ = state.pending_done_ids.remove(rid)
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            }
+        }
+    }
+
+    // Preserve exact `ORDER BY r.seq ASC` delivery order across newly-scanned & watched rows.
+    if terminal_rows.len() > 1u64 {
+        terminal_rows.sort_by { a, b => a.0.cmp(b.0) }
+    }
+
+    for i in 0..terminal_rows.len() {
+        let (_, rid, st, r_updated_at, ch_id) = terminal_rows[i]
+        if st == "done" {
+            if !state.terminal_deliveries.contains(rid) {
+                let already_deduped = match try {
+                    let ds = db.prepare(
+                        "SELECT 1 FROM channel_outbound_dedup WHERE channel_id = ?1 AND reply_message_id = ?2 LIMIT 1;",
+                    )?
+                    defer ds.finalize_quiet()
+                    ds.bind_text(1, ch_id)?
+                    ds.bind_text(2, rid)?
+                    ds.step()? is .Row
+                } {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                if already_deduped {
                     state.terminal_deliveries.insert(rid.clone())
+                    let _ = state.pending_done_ids.remove(rid)
                 } else {
-                    let before_mirror = if !state.explicit_deliver_ids.contains(rid) {
-                        match try ch_get_mirror_since(db, ch_id) {
-                            .Ok(.Some(ms_at)) => r_updated_at < ms_at,
-                            _ => false,
-                        }
-                    } else { false }
-                    if before_mirror {
+                    let skip_unmirrored = match all_rows.get_view(ch_id) {
+                        .Some(ch_row) => !ch_row.enabled || !ch_row.mirror,
+                        .None => true,
+                    }
+                    if skip_unmirrored {
                         state.terminal_deliveries.insert(rid.clone())
+                        let _ = state.pending_done_ids.remove(rid)
                     } else {
-                        let retry_at = state.delivery_retry_after.get_view(rid) ?? 0i64
-                        if now_ms >= retry_at {
-                            ch_start_async_deliver(db, mut state, data_dir, rid, now_ms, mut out_dirty)
+                        let before_mirror = if !state.explicit_deliver_ids.contains(rid) {
+                            match try ch_get_mirror_since(db, ch_id) {
+                                .Ok(.Some(ms_at)) => r_updated_at < ms_at,
+                                _ => false,
+                            }
+                        } else { false }
+                        if before_mirror {
+                            state.terminal_deliveries.insert(rid.clone())
+                            let _ = state.pending_done_ids.remove(rid)
+                        } else {
+                            state.pending_done_ids.insert(rid.clone())
+                            let retry_at = state.delivery_retry_after.get_view(rid) ?? 0i64
+                            if now_ms >= retry_at {
+                                ch_start_async_deliver(db, mut state, data_dir, rid, now_ms, mut out_dirty)
+                            }
                         }
                     }
                 }
+            } else {
+                let _ = state.pending_done_ids.remove(rid)
             }
             if state.typing_sent.contains(rid) {
                 ch_start_async_done(db, mut state, rid, now_ms, mut out_dirty)
             }
-        } else if state.typing_sent.contains(rid) {
-            ch_start_async_done(db, mut state, rid, now_ms, mut out_dirty)
+        } else {
+            let _ = state.pending_done_ids.remove(rid)
+            if state.typing_sent.contains(rid) {
+                ch_start_async_done(db, mut state, rid, now_ms, mut out_dirty)
+            }
         }
     }
 }

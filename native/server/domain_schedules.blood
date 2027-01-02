@@ -884,10 +884,12 @@ priv fn dsched_encode_run_view(r: DschedRunRecord) -> str {
     w.finish()
 }
 
-priv fn dsched_encode_view(db: SqliteDb, rec: DschedRecord) -> str needs { SqliteFfi } fails { ServerError } {
-    let cwd = dsched_resolve_cwd(db, rec.project_id, rec.directory_id)
-    let run_count = dsched_count_completed_runs(db, rec.id)?
-    let last_status = dsched_last_run_status(db, rec.id)?
+priv fn dsched_encode_view_resolved(
+    rec: DschedRecord,
+    cwd: str,
+    run_count: i64,
+    last_status: Option<str>,
+) -> str {
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("id", rec.id)
@@ -923,6 +925,13 @@ priv fn dsched_encode_view(db: SqliteDb, rec: DschedRecord) -> str needs { Sqlit
     w.finish()
 }
 
+priv fn dsched_encode_view(db: SqliteDb, rec: DschedRecord) -> str needs { SqliteFfi } fails { ServerError } {
+    let cwd = dsched_resolve_cwd(db, rec.project_id, rec.directory_id)
+    let run_count = dsched_count_completed_runs(db, rec.id)?
+    let last_status = dsched_last_run_status(db, rec.id)?
+    dsched_encode_view_resolved(rec, cwd, run_count, last_status)
+}
+
 priv fn dsched_encode_all_views(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT s.id, s.name, s.prompt, s.project_id, s.directory_id, s.machine_id, s.agent_id,
@@ -936,11 +945,70 @@ priv fn dsched_encode_all_views(db: SqliteDb) -> str needs { SqliteFfi } fails {
     defer stmt.finalize_quiet()
     let rows: Vec<DschedRecord> = []
     while stmt.step()? is .Row { rows.push(dsched_read_record(stmt)?) }
-    let out = std.bytes.Bytes.with_capacity(256)
+    if rows.is_empty() {
+        return "[]"
+    }
+    // Batch-load completed run counts, latest run status, and referenced directory paths in 3 queries
+    // instead of 3-5*N per-schedule queries.
+    let run_counts: Map<str, i64> = Map.new()
+    {
+        let cs = db.prepare(
+            "SELECT schedule_id, COUNT(*)
+             FROM schedule_run
+             WHERE trigger = 'schedule' AND status != 'running'
+             GROUP BY schedule_id;",
+        )?
+        defer cs.finalize_quiet()
+        while cs.step()? is .Row {
+            run_counts.insert(cs.column_text(0)?, cs.column_i64(1))
+        }
+    }
+    let last_statuses: Map<str, str> = Map.new()
+    {
+        let ls = db.prepare(
+            "SELECT schedule_id, status FROM (
+               SELECT schedule_id, status,
+                      ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY started_at DESC, rowid DESC) AS rn
+               FROM schedule_run
+             ) WHERE rn = 1;",
+        )?
+        defer ls.finalize_quiet()
+        while ls.step()? is .Row {
+            last_statuses.insert(ls.column_text(0)?, dsched_wire_run_status(ls.column_text(1)?))
+        }
+    }
+    let dir_paths: Map<str, str> = Map.new()
+    {
+        let ds = db.prepare(
+            "SELECT d.id, d.path FROM directory d
+             WHERE d.id IN (SELECT DISTINCT directory_id FROM schedule);",
+        )?
+        defer ds.finalize_quiet()
+        while ds.step()? is .Row {
+            dir_paths.insert(ds.column_text(0)?, ds.column_text(1)?)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 512)
     out.push_byte('[')
     for i in 0..rows.len() {
         if i > 0 { out.push_byte(',') }
-        out.push_str(dsched_encode_view(db, rows[i])?)
+        let rec = rows[i]
+        let dir_trim = rec.directory_id.trim()
+        let cwd: str = if !dir_trim.is_empty() {
+            match dir_paths.get_view(dir_trim) {
+                .Some(p) if !p.is_empty() => p.to_owned(),
+                _ => dsched_resolve_cwd(db, rec.project_id, rec.directory_id),
+            }
+        } else {
+            dsched_resolve_cwd(db, rec.project_id, rec.directory_id)
+        }
+        let run_count = run_counts.get_view(rec.id) ?? 0i64
+        let last_status: Option<str> = match last_statuses.get_view(rec.id) {
+            .Some(st) => .Some(st.to_owned()),
+            .None => .None,
+        }
+        out.push_str(dsched_encode_view_resolved(rec, cwd, run_count, last_status))
     }
     out.push_byte(']')
     out.into_str_lossy()

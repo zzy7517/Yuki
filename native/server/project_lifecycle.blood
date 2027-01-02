@@ -289,17 +289,122 @@ pub fn project_lifecycle_encode_directory_view(d: ProjectDirRecord, home: str) -
     w.finish()
 }
 
-/// Encodes a complete, contract-compliant `ProjectView` (`packages/client-contracts/src/product.ts`).
-pub fn project_lifecycle_encode_view(
+/// Batched metadata cache eliminating 3-5*N per-project queries in `domain_projects_project_state`.
+pub struct PlProjectBatchCache {
+    pub dirs_by_project: Map<str, Vec<ProjectDirRecord>>
+    pub task_facts_by_project: Map<str, PlTaskFacts>
+    pub main_conv_by_project: Map<str, str>
+    pub repos_by_project: Map<str, Vec<DpRepoRecord>>
+    pub checkouts_by_project: Map<str, Vec<DpCheckoutRecord>>
+    pub mcfgs_by_project: Map<str, Vec<DpMachineConfigRecord>>
+}
+
+pub fn project_lifecycle_load_batch_cache(
     db: SqliteDb,
+    has_git: bool,
+) -> PlProjectBatchCache needs { SqliteFfi } fails { ServerError } {
+    let dirs_by_project: Map<str, Vec<ProjectDirRecord>> = Map.new()
+    {
+        let stmt = db.prepare(
+            "SELECT pd.project_id, d.id, d.machine_id, d.path, d.git, pd.default_branch, pd.position, d.created_at, d.updated_at,
+                    CASE WHEN m.kind <> 'primary' THEN COALESCE(m.home, '/') END
+             FROM project_directory pd
+             JOIN directory d ON d.id = pd.directory_id
+             JOIN machine m ON m.id = d.machine_id
+             ORDER BY pd.project_id ASC, pd.position ASC, d.id ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let pid = stmt.column_text(0)?
+            let rec = ProjectDirRecord {
+                id: stmt.column_text(1)?,
+                machine_id: stmt.column_text(2)?,
+                remote_home: stmt.column_text_opt(9)?,
+                path: stmt.column_text(3)?,
+                git: if stmt.column_is_null(4)? { .None } else { .Some(stmt.column_i64(4) != 0) },
+                default_branch: if stmt.column_is_null(5)? { .None } else { .Some(stmt.column_text(5)?) },
+                position: stmt.column_i64(6),
+                created_at: stmt.column_i64(7),
+                updated_at: stmt.column_i64(8),
+            }
+            if dirs_by_project.contains(pid) {
+                let list = dirs_by_project.remove(pid) ?? []
+                list.push(rec)
+                dirs_by_project.insert(pid, move list)
+            } else {
+                dirs_by_project.insert(pid, [rec])
+            }
+        }
+    }
+    let task_facts_by_project: Map<str, PlTaskFacts> = Map.new()
+    {
+        let stmt = db.prepare(
+            "SELECT project_id,
+                    COUNT(*) FILTER (WHERE archived_at IS NULL AND status <> 'cancelled'),
+                    COUNT(*) FILTER (WHERE archived_at IS NULL AND status = 'done'),
+                    MAX(updated_at)
+             FROM task
+             WHERE project_id IS NOT NULL
+             GROUP BY project_id;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let pid = stmt.column_text(0)?
+            let last_u: Option<i64> = if stmt.column_is_null(3)? { .None } else { .Some(stmt.column_i64(3)) }
+            task_facts_by_project.insert(pid, PlTaskFacts {
+                total: stmt.column_i64(1),
+                done: stmt.column_i64(2),
+                last_updated: last_u,
+            })
+        }
+    }
+    let main_conv_by_project: Map<str, str> = Map.new()
+    {
+        let stmt = db.prepare(
+            "SELECT project_id, id FROM conversation
+             WHERE project_id IS NOT NULL AND deleted_at IS NULL AND archived = 0
+               AND kind = 'group' AND scope = 'project' AND direct_agent_id IS NULL
+             ORDER BY project_id ASC, created_at ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let pid = stmt.column_text(0)?
+            if !main_conv_by_project.contains(pid) {
+                main_conv_by_project.insert(pid, stmt.column_text(1)?)
+            }
+        }
+    }
+    let (repos_by_project, checkouts_by_project, mcfgs_by_project): (
+        Map<str, Vec<DpRepoRecord>>,
+        Map<str, Vec<DpCheckoutRecord>>,
+        Map<str, Vec<DpMachineConfigRecord>>,
+    ) = if has_git {
+        (
+            dp_load_all_repos_map(db)?,
+            dp_load_all_checkouts_map(db)?,
+            dp_load_all_machine_configs_map(db)?,
+        )
+    } else {
+        (Map.new(), Map.new(), Map.new())
+    }
+    PlProjectBatchCache {
+        dirs_by_project,
+        task_facts_by_project,
+        main_conv_by_project,
+        repos_by_project,
+        checkouts_by_project,
+        mcfgs_by_project,
+    }
+}
+
+/// Pure encoder for a local `ProjectView`, shared by single-project and batched projection paths.
+pub fn project_lifecycle_encode_local_view_resolved(
     p: FullProjectRecord,
     home: str,
-) -> str needs { SqliteFfi } fails { ServerError } {
-    if p.mode == "git" {
-        return dp_encode_git_project_view(db, p, home)?
-    }
-    let dirs = project_lifecycle_list_dirs(db, p.id)?
-    let facts = pl_task_facts(db, p.id)?
+    dirs: Vec<ProjectDirRecord>,
+    facts: PlTaskFacts,
+    main_conv: Option<str>,
+) -> str {
     let primary_path = if dirs.is_empty() { "" } else { dirs[0].path.clone() }
     let primary_id: Option<str> = if dirs.is_empty() { .None } else { .Some(dirs[0].id.clone()) }
     let display = if dirs.is_empty() {
@@ -315,11 +420,6 @@ pub fn project_lifecycle_encode_view(
     let last_activity = match facts.last_updated {
         .Some(ts) if ts > p.updated_at => ts,
         _ => p.updated_at,
-    }
-    let main_conv: Option<str> = if p.kind == "project" {
-        pl_main_conversation_id(db, p.id)?
-    } else {
-        .None
     }
 
     let out = std.bytes.Bytes.with_capacity(512)
@@ -381,6 +481,56 @@ pub fn project_lifecycle_encode_view(
     out.push_i64(p.updated_at)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+/// Encodes one `ProjectView` from a pre-fetched `PlProjectBatchCache` (zero per-project SQL).
+pub fn project_lifecycle_encode_view_cached(
+    cache: PlProjectBatchCache,
+    p: FullProjectRecord,
+    home: str,
+) -> str {
+    let dirs: Vec<ProjectDirRecord> = match cache.dirs_by_project.get_view(p.id) {
+        .Some(v) => v.to_owned(),
+        .None => [],
+    }
+    let facts: PlTaskFacts = match cache.task_facts_by_project.get_view(p.id) {
+        .Some(f) => f.to_owned(),
+        .None => PlTaskFacts { total: 0, done: 0, last_updated: .None },
+    }
+    if p.mode == "git" {
+        let repos: Vec<DpRepoRecord> = match cache.repos_by_project.get_view(p.id) { .Some(v) => v.to_owned(), .None => [] }
+        let checkouts: Vec<DpCheckoutRecord> = match cache.checkouts_by_project.get_view(p.id) { .Some(v) => v.to_owned(), .None => [] }
+        let mcfgs: Vec<DpMachineConfigRecord> = match cache.mcfgs_by_project.get_view(p.id) { .Some(v) => v.to_owned(), .None => [] }
+        return dp_encode_git_project_view_resolved(p, home, dirs, facts.total, facts.done, facts.last_updated, repos, checkouts, mcfgs)
+    }
+    let main_conv: Option<str> = if p.kind == "project" {
+        match cache.main_conv_by_project.get_view(p.id) {
+            .Some(cid) => .Some(cid.to_owned()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    project_lifecycle_encode_local_view_resolved(p, home, dirs, facts, main_conv)
+}
+
+/// Encodes a complete, contract-compliant `ProjectView` (`packages/client-contracts/src/product.ts`).
+pub fn project_lifecycle_encode_view(
+    db: SqliteDb,
+    p: FullProjectRecord,
+    home: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    if p.mode == "git" {
+        return dp_encode_git_project_view(db, p, home)?
+    }
+    let dirs = project_lifecycle_list_dirs(db, p.id)?
+    let facts = pl_task_facts(db, p.id)?
+    let main_conv: Option<str> = if p.kind == "project" {
+        pl_main_conversation_id(db, p.id)?
+    } else {
+        .None
+    }
+    project_lifecycle_encode_local_view_resolved(p, home, dirs, facts, main_conv)
 }
 
 /// Encodes one `DeletedProjectView` (`id, name, mode, deletedAt`).

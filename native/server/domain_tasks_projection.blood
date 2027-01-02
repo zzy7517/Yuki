@@ -1670,6 +1670,29 @@ priv fn dt_encode_token_totals(
     out.push_byte('}')
 }
 
+priv struct DtUsageRunRow {
+    id: str
+    task_id: str
+    agent_id: Option<str>
+    assignee_agent: Option<str>
+    status: str
+    started_at: Option<i64>
+    finished_at: Option<i64>
+}
+
+priv struct DtUsageAggRow {
+    reqs: i64
+    t_in: i64
+    t_out: i64
+    t_cr: i64
+    t_cw: i64
+    t_reas: Option<i64>
+    t_tot: i64
+    t_priced: i64
+    t_unpriced: i64
+    cost_text: str
+}
+
 /// Computes `TaskUsageView` JSON matching `packages/client-contracts/src/task-requests.ts`
 /// with Postmortem 200 provider-cost priority (explicit `0.0` authoritative over catalog `cost`),
 /// `cost`/`unpriced`, and per-model breakdowns on both runs and top-level `models`.
@@ -1678,232 +1701,6 @@ pub fn domain_tasks_compute_usage_json(
     task_id: str,
     include_subtasks: bool,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let task_ids: Vec<str> = []
-    if include_subtasks {
-        let ts = db.prepare(
-            "WITH RECURSIVE tree(id) AS (
-               SELECT id FROM task WHERE id = ?1
-               UNION
-               SELECT t.id FROM task t JOIN tree ON t.parent_id = tree.id
-             )
-             SELECT id FROM tree;",
-        )?
-        defer ts.finalize_quiet()
-        ts.bind_text(1, task_id)?
-        while ts.step()? is .Row {
-            task_ids.push(ts.column_text(0)?)
-        }
-    } else {
-        task_ids.push(task_id.clone())
-    }
-
-    let total_runs: i64 = 0
-    let runs_without_data: i64 = 0
-    let run_items: Vec<str> = []
-    for ti in 0..task_ids.len() {
-        let tid = task_ids[ti]
-        let rs = db.prepare(
-            "SELECT r.id, r.task_id, r.agent_id, t.assignee_agent, r.status, r.started_at, r.finished_at, r.session_id
-             FROM task_run r JOIN task t ON t.id = r.task_id
-             WHERE r.task_id = ?1 AND r.session_id IS NOT NULL
-             ORDER BY r.created_at ASC, r.id ASC;",
-        )?
-        defer rs.finalize_quiet()
-        rs.bind_text(1, tid)?
-        while rs.step()? is .Row {
-            total_runs += 1
-            let rid = rs.column_text(0)?
-            let rtid = rs.column_text(1)?
-            let raid = rs.column_text_opt(2)?
-            let rexe = rs.column_text_opt(3)?
-            let rstatus = rs.column_text(4)?
-            let rstarted = rs.column_i64_opt(5)?
-            let rfinished = rs.column_i64_opt(6)?
-            let rsess = rs.column_text_opt(7)?
-            let mentioned = raid.is_some()
-            let eff_agent = if mentioned { raid } else { rexe }
-
-            let us = db.prepare(
-                "SELECT COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),
-                        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
-                        SUM(reasoning), COALESCE(SUM(total),0),
-                        SUM(CASE
-                            WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
-                              OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
-                            THEN 1 ELSE 0 END),
-                        SUM(CASE
-                            WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
-                              OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
-                            THEN 0 ELSE 1 END),
-                        CAST(COALESCE(SUM(CASE
-                            WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
-                            WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
-                            ELSE 0.0
-                        END), 0.0) AS TEXT)
-                 FROM usage u
-                 WHERE u.task_run_id = ?1
-                    OR (u.task_run_id IS NULL
-                        AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
-                        AND ?1 = COALESCE(
-                          (SELECT o.id FROM task_run o
-                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
-                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
-                             AND u.at >= COALESCE(o.started_at, o.created_at)
-                             AND (o.finished_at IS NULL OR u.at <= o.finished_at)
-                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
-                          (SELECT o.id FROM task_run o
-                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
-                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
-                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
-                        ));",
-            )?
-            defer us.finalize_quiet()
-            us.bind_text(1, rid)?
-            us.bind_text(2, rtid)?
-            us.bind_opt_text(3, rsess)?
-            let r_has_data = false
-            let r_in: i64 = 0
-            let r_out: i64 = 0
-            let r_cr: i64 = 0
-            let r_cw: i64 = 0
-            let r_reas: Option<i64> = .None
-            let r_tot: i64 = 0
-            let r_reqs: i64 = 0
-            let r_priced: i64 = 0
-            let r_unpriced: i64 = 0
-            let r_cost_text = "0"
-            if us.step()? is .Row {
-                r_reqs = us.column_i64(0)
-                if r_reqs > 0 {
-                    r_has_data = true
-                    r_in = us.column_i64(1)
-                    r_out = us.column_i64(2)
-                    r_cr = us.column_i64(3)
-                    r_cw = us.column_i64(4)
-                    r_reas = us.column_i64_opt(5)?
-                    r_tot = us.column_i64(6)
-                    r_priced = us.column_i64(7)
-                    r_unpriced = us.column_i64(8)
-                    r_cost_text = dt_num_or_zero(us.column_text_opt(9)?)
-                }
-            }
-            if !r_has_data {
-                runs_without_data += 1
-            }
-
-            // Per-model breakdown for this run (most tokens first).
-            let rmodels = std.bytes.Bytes.with_capacity(128)
-            rmodels.push_byte('[')
-            if r_has_data {
-                let rms = db.prepare(
-                    "SELECT COALESCE(provider, ''), COALESCE(model, ''),
-                            COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),
-                            COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
-                            SUM(reasoning), COALESCE(SUM(total),0),
-                            SUM(CASE
-                                WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
-                                  OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
-                                THEN 1 ELSE 0 END),
-                            SUM(CASE
-                                WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
-                                  OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
-                                THEN 0 ELSE 1 END),
-                            CAST(COALESCE(SUM(CASE
-                                WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
-                                WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
-                                ELSE 0.0
-                            END), 0.0) AS TEXT)
-                     FROM usage u
-                     WHERE u.task_run_id = ?1
-                        OR (u.task_run_id IS NULL
-                            AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
-                            AND ?1 = COALESCE(
-                              (SELECT o.id FROM task_run o
-                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
-                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
-                                 AND u.at >= COALESCE(o.started_at, o.created_at)
-                                 AND (o.finished_at IS NULL OR u.at <= o.finished_at)
-                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
-                              (SELECT o.id FROM task_run o
-                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
-                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
-                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
-                            ))
-                     GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
-                     ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
-                )?
-                defer rms.finalize_quiet()
-                rms.bind_text(1, rid)?
-                rms.bind_text(2, rtid)?
-                rms.bind_opt_text(3, rsess)?
-                let rm_idx: u64 = 0
-                while rms.step()? is .Row {
-                    if rm_idx > 0u64 { rmodels.push_byte(',') }
-                    rmodels.push_str("{\"provider\":")
-                    rmodels.push_str(std.json.encode<str>(rms.column_text(0)?))
-                    rmodels.push_str(",\"model\":")
-                    rmodels.push_str(std.json.encode<str>(rms.column_text(1)?))
-                    rmodels.push_str(",\"tokens\":")
-                    dt_encode_token_totals(
-                        mut rmodels,
-                        rms.column_i64(3),
-                        rms.column_i64(4),
-                        rms.column_i64(5),
-                        rms.column_i64(6),
-                        rms.column_i64_opt(7)?,
-                        rms.column_i64(8),
-                        rms.column_i64(2),
-                        rms.column_i64(9),
-                        rms.column_i64(10),
-                        dt_num_or_zero(rms.column_text_opt(11)?),
-                    )
-                    rmodels.push_byte('}')
-                    rm_idx += 1u64
-                }
-            }
-            rmodels.push_byte(']')
-
-            let rw = std.bytes.Bytes.with_capacity(288)
-            rw.push_str("{\"runId\":")
-            rw.push_str(std.json.encode<str>(rid))
-            rw.push_str(",\"taskId\":")
-            rw.push_str(std.json.encode<str>(rtid))
-            rw.push_str(",\"agentId\":")
-            match eff_agent { .Some(v) => rw.push_str(std.json.encode<str>(v)), .None => rw.push_str("null") }
-            rw.push_str(",\"mentioned\":")
-            rw.push_str(if mentioned { "true" } else { "false" })
-            rw.push_str(",\"status\":")
-            rw.push_str(std.json.encode<str>(rstatus))
-            rw.push_str(",\"startedAt\":")
-            match rstarted { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
-            rw.push_str(",\"finishedAt\":")
-            match rfinished { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
-            rw.push_str(",\"tokens\":")
-            if r_has_data {
-                dt_encode_token_totals(
-                    mut rw,
-                    r_in,
-                    r_out,
-                    r_cr,
-                    r_cw,
-                    r_reas,
-                    r_tot,
-                    r_reqs,
-                    r_priced,
-                    r_unpriced,
-                    r_cost_text,
-                )
-            } else {
-                rw.push_str("null")
-            }
-            rw.push_str(",\"models\":")
-            rw.push_bytes(rmodels.view_of())
-            rw.push_byte('}')
-            run_items.push(rw.into_str_lossy())
-        }
-    }
-
-    // Aggregate totals and per-model breakdown directly in SQLite (PM 200 priority, zero Blood float ops).
     let cte = if include_subtasks {
         "WITH RECURSIVE tree(id) AS (
            SELECT id FROM task WHERE id = ?1
@@ -1914,13 +1711,273 @@ pub fn domain_tasks_compute_usage_json(
         "WITH tree(id) AS (SELECT ?1)"
     }
 
-    let swarm_worker_cond = if host_sql_has_table(db, "swarm") && host_sql_has_table(db, "conversation") {
-        let sess_part = if host_sql_has_table(db, "session") {
-            " OR (u.conversation_id IS NULL AND u.session_id IN (SELECT s.id FROM session s JOIN conversation c ON c.id = s.conversation_id JOIN swarm sw ON sw.id = c.swarm_id WHERE sw.task_id IN (SELECT id FROM tree)))"
+    let task_ids: Vec<str> = []
+    if include_subtasks {
+        let ts = db.prepare("$cte SELECT id FROM tree;")?
+        defer ts.finalize_quiet()
+        ts.bind_text(1, task_id)?
+        while ts.step()? is .Row {
+            task_ids.push(ts.column_text(0)?)
+        }
+    } else {
+        task_ids.push(task_id.clone())
+    }
+
+    // Batch-load all runs for the task tree in 1 query, grouped by `task_id` to preserve exact order.
+    let runs_by_task: Map<str, Vec<DtUsageRunRow>> = Map.new()
+    let total_runs: i64 = 0
+    {
+        let rs = db.prepare(
+            "$cte
+             SELECT r.id, r.task_id, r.agent_id, t.assignee_agent, r.status, r.started_at, r.finished_at
+             FROM task_run r JOIN task t ON t.id = r.task_id
+             WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL
+             ORDER BY r.created_at ASC, r.id ASC;",
+        )?
+        defer rs.finalize_quiet()
+        rs.bind_text(1, task_id)?
+        while rs.step()? is .Row {
+            total_runs += 1
+            let rtid = rs.column_text(1)?
+            let row = DtUsageRunRow {
+                id: rs.column_text(0)?,
+                task_id: rtid.clone(),
+                agent_id: rs.column_text_opt(2)?,
+                assignee_agent: rs.column_text_opt(3)?,
+                status: rs.column_text(4)?,
+                started_at: rs.column_i64_opt(5)?,
+                finished_at: rs.column_i64_opt(6)?,
+            }
+            if runs_by_task.contains(rtid) {
+                let list = runs_by_task.remove(rtid) ?? []
+                list.push(row)
+                runs_by_task.insert(rtid, move list)
+            } else {
+                runs_by_task.insert(rtid, [row])
+            }
+        }
+    }
+
+    // Batch-compute BOTH per-run totals AND per-run per-model breakdowns from a SINGLE
+    // `MATERIALIZED` CTE pass over indexed `usage` branches (`usage_task_run`, `usage_task`, `usage_session`).
+    let run_totals: Map<str, DtUsageAggRow> = Map.new()
+    let run_models: Map<str, Vec<str>> = Map.new()
+    if total_runs > 0 {
+        let us = db.prepare(
+            "$cte,
+             tree_ids(id) AS MATERIALIZED (SELECT id FROM tree),
+             tree_runs(id, task_id, session_id) AS MATERIALIZED (
+               SELECT r.id, r.task_id, r.session_id
+               FROM task_run r
+               WHERE r.task_id IN (SELECT id FROM tree_ids) AND r.session_id IS NOT NULL
+             ),
+             run_usage AS MATERIALIZED (
+               SELECT u.task_run_id AS run_id, u.provider, u.model, u.input, u.output,
+                      u.cache_read, u.cache_write, u.reasoning, u.total,
+                      u.provider_cost, u.price_known, u.cost
+               FROM usage u
+               WHERE u.task_run_id IN (SELECT id FROM tree_runs)
+               UNION ALL
+               SELECT COALESCE(
+                        (SELECT o.id FROM task_run o
+                         WHERE o.task_id = u.task_id AND o.session_id IS NOT NULL
+                           AND u.at >= COALESCE(o.started_at, o.created_at)
+                           AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                         ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                        (SELECT o.id FROM task_run o
+                         WHERE o.task_id = u.task_id AND o.session_id IS NOT NULL
+                         ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                      ) AS run_id,
+                      u.provider, u.model, u.input, u.output,
+                      u.cache_read, u.cache_write, u.reasoning, u.total,
+                      u.provider_cost, u.price_known, u.cost
+               FROM usage u
+               WHERE u.task_id IN (SELECT id FROM tree_ids) AND (+u.task_run_id) IS NULL
+               UNION ALL
+               SELECT COALESCE(
+                        (SELECT o.id FROM task_run o
+                         WHERE o.task_id = ts.task_id AND o.session_id = u.session_id
+                           AND u.at >= COALESCE(o.started_at, o.created_at)
+                           AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                         ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                        (SELECT o.id FROM task_run o
+                         WHERE o.task_id = ts.task_id AND o.session_id = u.session_id
+                         ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                      ) AS run_id,
+                      u.provider, u.model, u.input, u.output,
+                      u.cache_read, u.cache_write, u.reasoning, u.total,
+                      u.provider_cost, u.price_known, u.cost
+               FROM (SELECT DISTINCT task_id, session_id FROM tree_runs) ts
+               CROSS JOIN usage u
+               WHERE u.session_id = ts.session_id AND (+u.task_run_id) IS NULL AND (+u.task_id) IS NULL
+             )
+             SELECT is_tot, run_id, prov, mdl, reqs, s_in, s_out, s_cr, s_cw, s_reas, s_tot, s_priced, s_unpriced, s_cost
+             FROM (
+               SELECT 1 AS is_tot, run_id, '' AS prov, '' AS mdl,
+                      COUNT(*) AS reqs, COALESCE(SUM(input),0) AS s_in, COALESCE(SUM(output),0) AS s_out,
+                      COALESCE(SUM(cache_read),0) AS s_cr, COALESCE(SUM(cache_write),0) AS s_cw,
+                      SUM(reasoning) AS s_reas, COALESCE(SUM(total),0) AS s_tot,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 1 ELSE 0 END) AS s_priced,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 0 ELSE 1 END) AS s_unpriced,
+                      CAST(COALESCE(SUM(CASE
+                          WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                          WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                          ELSE 0.0
+                      END), 0.0) AS TEXT) AS s_cost
+               FROM run_usage
+               WHERE run_id IS NOT NULL
+               GROUP BY run_id
+               UNION ALL
+               SELECT 0 AS is_tot, run_id, COALESCE(provider, '') AS prov, COALESCE(model, '') AS mdl,
+                      COUNT(*) AS reqs, COALESCE(SUM(input),0) AS s_in, COALESCE(SUM(output),0) AS s_out,
+                      COALESCE(SUM(cache_read),0) AS s_cr, COALESCE(SUM(cache_write),0) AS s_cw,
+                      SUM(reasoning) AS s_reas, COALESCE(SUM(total),0) AS s_tot,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 1 ELSE 0 END) AS s_priced,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 0 ELSE 1 END) AS s_unpriced,
+                      CAST(COALESCE(SUM(CASE
+                          WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                          WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                          ELSE 0.0
+                      END), 0.0) AS TEXT) AS s_cost
+               FROM run_usage
+               WHERE run_id IS NOT NULL
+               GROUP BY run_id, COALESCE(provider, ''), COALESCE(model, '')
+             )
+             ORDER BY is_tot DESC, run_id ASC, s_tot DESC, prov ASC, mdl ASC;",
+        )?
+        defer us.finalize_quiet()
+        us.bind_text(1, task_id)?
+        while us.step()? is .Row {
+            let is_tot = us.column_i64(0)
+            let rid = us.column_text(1)?
+            let reqs = us.column_i64(4)
+            if is_tot == 1i64 {
+                if reqs > 0 {
+                    run_totals.insert(rid, DtUsageAggRow {
+                        reqs,
+                        t_in: us.column_i64(5),
+                        t_out: us.column_i64(6),
+                        t_cr: us.column_i64(7),
+                        t_cw: us.column_i64(8),
+                        t_reas: us.column_i64_opt(9)?,
+                        t_tot: us.column_i64(10),
+                        t_priced: us.column_i64(11),
+                        t_unpriced: us.column_i64(12),
+                        cost_text: dt_num_or_zero(us.column_text_opt(13)?),
+                    })
+                }
+            } else {
+                let item = std.bytes.Bytes.with_capacity(192)
+                item.push_str("{\"provider\":")
+                item.push_str(std.json.encode<str>(us.column_text(2)?))
+                item.push_str(",\"model\":")
+                item.push_str(std.json.encode<str>(us.column_text(3)?))
+                item.push_str(",\"tokens\":")
+                dt_encode_token_totals(
+                    mut item,
+                    us.column_i64(5),
+                    us.column_i64(6),
+                    us.column_i64(7),
+                    us.column_i64(8),
+                    us.column_i64_opt(9)?,
+                    us.column_i64(10),
+                    reqs,
+                    us.column_i64(11),
+                    us.column_i64(12),
+                    dt_num_or_zero(us.column_text_opt(13)?),
+                )
+                item.push_byte('}')
+                let item_s = item.into_str_lossy()
+                if run_models.contains(rid) {
+                    let list = run_models.remove(rid) ?? []
+                    list.push(item_s)
+                    run_models.insert(rid, move list)
+                } else {
+                    run_models.insert(rid, [item_s])
+                }
+            }
+        }
+    }
+
+    let runs_without_data: i64 = 0
+    let run_items: Vec<str> = []
+    for ti in 0..task_ids.len() {
+        let tid = task_ids[ti]
+        let .Some(t_runs) = runs_by_task.get_view(tid) else { continue }
+        for ri in 0..t_runs.len() {
+            let r = t_runs[ri]
+            let mentioned = r.agent_id.is_some()
+            let eff_agent = if mentioned { r.agent_id } else { r.assignee_agent }
+            let agg_opt = run_totals.get_view(r.id)
+            if agg_opt.is_none() {
+                runs_without_data += 1
+            }
+
+            let rw = std.bytes.Bytes.with_capacity(288)
+            rw.push_str("{\"runId\":")
+            rw.push_str(std.json.encode<str>(r.id))
+            rw.push_str(",\"taskId\":")
+            rw.push_str(std.json.encode<str>(r.task_id))
+            rw.push_str(",\"agentId\":")
+            match eff_agent { .Some(v) => rw.push_str(std.json.encode<str>(v)), .None => rw.push_str("null") }
+            rw.push_str(",\"mentioned\":")
+            rw.push_str(if mentioned { "true" } else { "false" })
+            rw.push_str(",\"status\":")
+            rw.push_str(std.json.encode<str>(r.status))
+            rw.push_str(",\"startedAt\":")
+            match r.started_at { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
+            rw.push_str(",\"finishedAt\":")
+            match r.finished_at { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
+            rw.push_str(",\"tokens\":")
+            match agg_opt {
+                .Some(a) => dt_encode_token_totals(
+                    mut rw,
+                    a.t_in,
+                    a.t_out,
+                    a.t_cr,
+                    a.t_cw,
+                    a.t_reas,
+                    a.t_tot,
+                    a.reqs,
+                    a.t_priced,
+                    a.t_unpriced,
+                    a.cost_text,
+                ),
+                .None => rw.push_str("null"),
+            }
+            rw.push_str(",\"models\":[")
+            if run_models.get_view(r.id) is .Some(mlist) {
+                for mi in 0..mlist.len() {
+                    if mi > 0u64 { rw.push_byte(',') }
+                    rw.push_str(mlist[mi])
+                }
+            }
+            rw.push_str("]}")
+            run_items.push(rw.into_str_lossy())
+        }
+    }
+
+    // Aggregate top-level totals AND per-model breakdown from a SINGLE `MATERIALIZED` CTE pass
+    // over indexed `UNION` branches (`usage_task_run`, `usage_task`, `usage_session`, `usage_conversation`).
+    let swarm_union = if host_sql_has_table(db, "swarm") && host_sql_has_table(db, "conversation") {
+        let sess_u = if host_sql_has_table(db, "session") {
+            " UNION SELECT u.id FROM usage u WHERE u.session_id IN (SELECT s.id FROM session s JOIN conversation c ON c.id = s.conversation_id JOIN swarm sw ON sw.id = c.swarm_id WHERE sw.task_id IN (SELECT id FROM tree_ids)) AND (+u.task_run_id) IS NULL AND (+u.task_id) IS NULL AND (+u.conversation_id) IS NULL"
         } else {
             ""
         }
-        " OR u.conversation_id IN (SELECT c.id FROM conversation c JOIN swarm sw ON sw.id = c.swarm_id WHERE sw.task_id IN (SELECT id FROM tree))$sess_part"
+        " UNION SELECT u.id FROM usage u WHERE u.conversation_id IN (SELECT c.id FROM conversation c JOIN swarm sw ON sw.id = c.swarm_id WHERE sw.task_id IN (SELECT id FROM tree_ids)) AND (+u.task_run_id) IS NULL AND (+u.task_id) IS NULL$sess_u"
     } else {
         ""
     }
@@ -1935,115 +1992,119 @@ pub fn domain_tasks_compute_usage_json(
     let total_priced: i64 = 0
     let total_unpriced: i64 = 0
     let total_cost_text = "0"
+    let top_models = std.bytes.Bytes.with_capacity(192)
+    top_models.push_byte('[')
     {
         let tot_s = db.prepare(
-            "$cte
-             SELECT COUNT(*), COALESCE(SUM(u.input),0), COALESCE(SUM(u.output),0),
-                    COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.cache_write),0),
-                    SUM(u.reasoning), COALESCE(SUM(u.total),0),
-                    SUM(CASE
-                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
-                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
-                        THEN 1 ELSE 0 END),
-                    SUM(CASE
-                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
-                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
-                        THEN 0 ELSE 1 END),
-                    CAST(COALESCE(SUM(CASE
-                        WHEN u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308 THEN u.provider_cost
-                        WHEN u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308 THEN u.cost
-                        ELSE 0.0
-                    END), 0.0) AS TEXT)
-             FROM usage u
-             WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
-                OR (u.task_run_id IS NULL AND (
-                    u.task_id IN (SELECT id FROM tree)
-                    OR (u.task_id IS NULL AND (
-                        u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
-                        $swarm_worker_cond
-                    ))
-                ));",
+            "$cte,
+             tree_ids(id) AS MATERIALIZED (SELECT id FROM tree),
+             tree_runs(id, session_id) AS MATERIALIZED (
+               SELECT r.id, r.session_id FROM task_run r
+               WHERE r.task_id IN (SELECT id FROM tree_ids) AND r.session_id IS NOT NULL
+             ),
+             matched_usage(id) AS (
+               SELECT u.id FROM usage u WHERE u.task_run_id IN (SELECT id FROM tree_runs)
+               UNION
+               SELECT u.id FROM usage u WHERE u.task_id IN (SELECT id FROM tree_ids) AND (+u.task_run_id) IS NULL
+               UNION
+               SELECT u.id FROM usage u WHERE u.session_id IN (SELECT session_id FROM tree_runs) AND (+u.task_run_id) IS NULL AND (+u.task_id) IS NULL
+               $swarm_union
+             ),
+             matched_rows AS MATERIALIZED (
+               SELECT u.task_run_id, u.provider, u.model, u.input, u.output,
+                      u.cache_read, u.cache_write, u.reasoning, u.total,
+                      u.provider_cost, u.price_known, u.cost
+               FROM matched_usage mu JOIN usage u ON u.id = mu.id
+             )
+             SELECT is_tot, prov, mdl, reqs, dist_runs, s_in, s_out, s_cr, s_cw, s_reas, s_tot, s_priced, s_unpriced, s_cost
+             FROM (
+               SELECT 1 AS is_tot, '' AS prov, '' AS mdl,
+                      COUNT(*) AS reqs, 0 AS dist_runs,
+                      COALESCE(SUM(input),0) AS s_in, COALESCE(SUM(output),0) AS s_out,
+                      COALESCE(SUM(cache_read),0) AS s_cr, COALESCE(SUM(cache_write),0) AS s_cw,
+                      SUM(reasoning) AS s_reas, COALESCE(SUM(total),0) AS s_tot,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 1 ELSE 0 END) AS s_priced,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 0 ELSE 1 END) AS s_unpriced,
+                      CAST(COALESCE(SUM(CASE
+                          WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                          WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                          ELSE 0.0
+                      END), 0.0) AS TEXT) AS s_cost
+               FROM matched_rows
+               UNION ALL
+               SELECT 0 AS is_tot, COALESCE(provider, '') AS prov, COALESCE(model, '') AS mdl,
+                      COUNT(*) AS reqs, COUNT(DISTINCT task_run_id) AS dist_runs,
+                      COALESCE(SUM(input),0) AS s_in, COALESCE(SUM(output),0) AS s_out,
+                      COALESCE(SUM(cache_read),0) AS s_cr, COALESCE(SUM(cache_write),0) AS s_cw,
+                      SUM(reasoning) AS s_reas, COALESCE(SUM(total),0) AS s_tot,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 1 ELSE 0 END) AS s_priced,
+                      SUM(CASE
+                          WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                            OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                          THEN 0 ELSE 1 END) AS s_unpriced,
+                      CAST(COALESCE(SUM(CASE
+                          WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                          WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                          ELSE 0.0
+                      END), 0.0) AS TEXT) AS s_cost
+               FROM matched_rows
+               GROUP BY COALESCE(provider, ''), COALESCE(model, '')
+             )
+             ORDER BY is_tot DESC, s_tot DESC, prov ASC, mdl ASC;",
         )?
         defer tot_s.finalize_quiet()
         tot_s.bind_text(1, task_id)?
-        if tot_s.step()? is .Row {
-            total_reqs = tot_s.column_i64(0)
-            if total_reqs > 0 {
-                total_in = tot_s.column_i64(1)
-                total_out = tot_s.column_i64(2)
-                total_cr = tot_s.column_i64(3)
-                total_cw = tot_s.column_i64(4)
-                total_reas = tot_s.column_i64_opt(5)?
-                total_tok = tot_s.column_i64(6)
-                total_priced = tot_s.column_i64(7)
-                total_unpriced = tot_s.column_i64(8)
-                total_cost_text = dt_num_or_zero(tot_s.column_text_opt(9)?)
-            }
-        }
-    }
-
-    let top_models = std.bytes.Bytes.with_capacity(192)
-    top_models.push_byte('[')
-    if total_reqs > 0 {
-        let ms = db.prepare(
-            "$cte
-             SELECT COALESCE(u.provider, ''), COALESCE(u.model, ''),
-                    COUNT(*), COUNT(DISTINCT u.task_run_id),
-                    COALESCE(SUM(u.input),0), COALESCE(SUM(u.output),0),
-                    COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.cache_write),0),
-                    SUM(u.reasoning), COALESCE(SUM(u.total),0),
-                    SUM(CASE
-                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
-                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
-                        THEN 1 ELSE 0 END),
-                    SUM(CASE
-                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
-                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
-                        THEN 0 ELSE 1 END),
-                    CAST(COALESCE(SUM(CASE
-                        WHEN u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308 THEN u.provider_cost
-                        WHEN u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308 THEN u.cost
-                        ELSE 0.0
-                    END), 0.0) AS TEXT)
-             FROM usage u
-             WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
-                OR (u.task_run_id IS NULL AND (
-                    u.task_id IN (SELECT id FROM tree)
-                    OR (u.task_id IS NULL AND (
-                        u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
-                        $swarm_worker_cond
-                    ))
-                ))
-             GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
-             ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
-        )?
-        defer ms.finalize_quiet()
-        ms.bind_text(1, task_id)?
         let mi: u64 = 0
-        while ms.step()? is .Row {
-            if mi > 0u64 { top_models.push_byte(',') }
-            top_models.push_str("{\"provider\":")
-            top_models.push_str(std.json.encode<str>(ms.column_text(0)?))
-            top_models.push_str(",\"model\":")
-            top_models.push_str(std.json.encode<str>(ms.column_text(1)?))
-            top_models.push_str(",\"tokens\":")
-            dt_encode_token_totals(
-                mut top_models,
-                ms.column_i64(4),
-                ms.column_i64(5),
-                ms.column_i64(6),
-                ms.column_i64(7),
-                ms.column_i64_opt(8)?,
-                ms.column_i64(9),
-                ms.column_i64(2),
-                ms.column_i64(10),
-                ms.column_i64(11),
-                dt_num_or_zero(ms.column_text_opt(12)?),
-            )
-            top_models.push_str(",\"runs\":")
-            top_models.push_i64(ms.column_i64(3))
-            top_models.push_str(",\"runsWithoutData\":0}")
-            mi += 1u64
+        while tot_s.step()? is .Row {
+            let is_tot = tot_s.column_i64(0)
+            let reqs = tot_s.column_i64(3)
+            if is_tot == 1i64 {
+                total_reqs = reqs
+                if total_reqs > 0 {
+                    total_in = tot_s.column_i64(5)
+                    total_out = tot_s.column_i64(6)
+                    total_cr = tot_s.column_i64(7)
+                    total_cw = tot_s.column_i64(8)
+                    total_reas = tot_s.column_i64_opt(9)?
+                    total_tok = tot_s.column_i64(10)
+                    total_priced = tot_s.column_i64(11)
+                    total_unpriced = tot_s.column_i64(12)
+                    total_cost_text = dt_num_or_zero(tot_s.column_text_opt(13)?)
+                }
+            } else if reqs > 0 {
+                if mi > 0u64 { top_models.push_byte(',') }
+                top_models.push_str("{\"provider\":")
+                top_models.push_str(std.json.encode<str>(tot_s.column_text(1)?))
+                top_models.push_str(",\"model\":")
+                top_models.push_str(std.json.encode<str>(tot_s.column_text(2)?))
+                top_models.push_str(",\"tokens\":")
+                dt_encode_token_totals(
+                    mut top_models,
+                    tot_s.column_i64(5),
+                    tot_s.column_i64(6),
+                    tot_s.column_i64(7),
+                    tot_s.column_i64(8),
+                    tot_s.column_i64_opt(9)?,
+                    tot_s.column_i64(10),
+                    reqs,
+                    tot_s.column_i64(11),
+                    tot_s.column_i64(12),
+                    dt_num_or_zero(tot_s.column_text_opt(13)?),
+                )
+                top_models.push_str(",\"runs\":")
+                top_models.push_i64(tot_s.column_i64(4))
+                top_models.push_str(",\"runsWithoutData\":0}")
+                mi += 1u64
+            }
         }
     }
     top_models.push_byte(']')
