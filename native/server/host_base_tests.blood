@@ -428,3 +428,47 @@ test "host_sql bind_opt_*, bind_bool, column_bool*, single-param queries, has_ta
         assert !host_sql_is_primary_machine(db, "unknown-id")?
     }
 }
+
+test "host_child_read_stdout classifies TimedOut/WouldBlock/EINTR distinctly from EOF and fatal errors" {
+    provide { std.sys.Host } {
+        let s_to = host_child_read_step_of_io(std.sys.IoError { kind: .TimedOut, path: "" })
+        assert s_to is .Wait
+        let s_wb = host_child_read_step_of_io(std.sys.IoError { kind: .WouldBlock, path: "" })
+        assert s_wb is .Wait
+        let s_intr = host_child_read_step_of_io(std.sys.IoError { kind: .Other { code: std.os.EINTR }, path: "" })
+        assert s_intr is .Interrupted
+        let s_pipe = host_child_read_step_of_io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+        assert s_pipe is .Err { .. }
+
+        // Real subprocess: timeout=0 on silent pipe returns .Wait (never .Eof/.Err), then .Data, then .Eof.
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 0.08; printf 'hello\\n'")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        defer child.abort()
+        let buf = std.bytes.Bytes.new()
+        let first = host_child_read_stdout(mut child, mut buf, 0u64)
+        assert first is .Wait | .Interrupted
+        let deadline = std.sys.Clock.now() + 2_000_000_000u64
+        let saw_eof = false
+        while std.sys.Clock.now() < deadline {
+            match host_child_read_stdout(mut child, mut buf, 25_000_000u64) {
+                .Data { .. } | .Wait | .Interrupted => (),
+                .Eof => { saw_eof = true; break },
+                .Err { msg } => {
+                    dbg(msg)
+                    assert false
+                },
+            }
+        }
+        assert saw_eof
+        assert buf.into_str_lossy() == "hello\n"
+    }
+}

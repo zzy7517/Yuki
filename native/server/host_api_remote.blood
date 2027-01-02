@@ -440,20 +440,17 @@ priv fn api_remote_rpc_call(
         let rem = deadline - now_ns
         let slice = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
         scratch.clear()
-        let got: i64 = try {
-            bridge.child.read_stdout_within(mut scratch, slice)?.to_i64()
-        } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-            std.sys.IoError { .. } => 0i64,
-        }
-        if got == 0i64 {
-            bridge.exited = true
-            let err_tail = bridge.stderr_buf.redacted_text()
-            let detail = if err_tail.is_empty() { "remote SSH bridge closed while awaiting $method" } else { "remote SSH bridge closed: $err_tail" }
-            return .Err((-1i64, detail, .None))
-        }
-        if got > 0i64 {
-            bridge.stdout_buf.push_bytes(scratch.view_of())
+        match host_child_read_stdout(mut bridge.child, mut scratch, slice) {
+            .Data { .. } => {
+                bridge.stdout_buf.push_bytes(scratch.view_of())
+            },
+            .Interrupted | .Wait => (),
+            .Eof | .Err { .. } => {
+                bridge.exited = true
+                let err_tail = bridge.stderr_buf.redacted_text()
+                let detail = if err_tail.is_empty() { "remote SSH bridge closed while awaiting $method" } else { "remote SSH bridge closed: $err_tail" }
+                return .Err((-1i64, detail, .None))
+            },
         }
         api_remote_tick_keepalive(mut bridge)
         continue
@@ -609,26 +606,21 @@ priv fn api_remote_poll_events(
             break
         }
         let timeout = if i == 0 { wait_ns } else { 0u64 }
-        let got: i64 = try {
-            bridge.child.read_stdout_within(mut bridge.stdout_buf, timeout)?.to_i64()
-        } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-            std.sys.IoError { .. } => 0i64,
+        match host_child_read_stdout(mut bridge.child, mut bridge.stdout_buf, timeout) {
+            .Data { .. } | .Interrupted => continue,
+            .Wait => break,
+            .Eof | .Err { .. } => {
+                bridge.exited = true
+                events.push(DriverEvent {
+                    session_id: host_session_id.clone(),
+                    native_id: bridge.remote_native_id.clone(),
+                    seq: 0u64,
+                    received_at_ms: host_now_ms().to_u64(),
+                    payload: .Exited { code: .None, signal: .None, reason: "ssh_bridge_eof" },
+                })
+                break
+            },
         }
-        if got > 0i64 {
-            continue
-        }
-        if got == 0i64 {
-            bridge.exited = true
-            events.push(DriverEvent {
-                session_id: host_session_id.clone(),
-                native_id: bridge.remote_native_id.clone(),
-                seq: 0u64,
-                received_at_ms: host_now_ms().to_u64(),
-                payload: .Exited { code: .None, signal: .None, reason: "ssh_bridge_eof" },
-            })
-        }
-        break
     }
     loop {
         let dec = match try decode_wire_frame(bridge.stdout_buf, WIRE_MAX_PAYLOAD_BYTES) {

@@ -565,16 +565,15 @@ pub fn host_broker_rpc_poll_step(
     if !conn.pending_mcp_writes.is_empty() || !conn.pending_mcp_closes.is_empty() {
         return .Pending
     }
-    match try conn.child.read_stdout_within(mut conn.inbox, wait_ns) {
-        .Ok(0u64) => {
+    match host_child_read_stdout(mut conn.child, mut conn.inbox, wait_ns) {
+        .Data { .. } | .Interrupted | .Wait => .Pending,
+        .Eof => {
             conn.closed = true
             .Err { code: -1i64, message: "broker disconnected during '$method'" }
         },
-        .Ok(_) => .Pending,
-        .Err(std.sys.IoError { kind: .TimedOut, .. }) => .Pending,
-        .Err(err) => {
+        .Err { msg } => {
             conn.closed = true
-            .Err { code: -1i64, message: "broker read error during '$method': ${err.kind.message()}" }
+            .Err { code: -1i64, message: "broker read error during '$method': $msg" }
         },
     }
 }
@@ -627,11 +626,10 @@ pub fn host_broker_poll_events(
         if conn.inbox.len() >= 2_097_152u64 {
             break
         }
-        match try conn.child.read_stdout_within(mut conn.inbox, 0u64) {
-            .Ok(0u64) => { conn.closed = true; break },
-            .Ok(_) => continue,
-            .Err(std.sys.IoError { kind: .TimedOut, .. }) => break,
-            .Err(_) => { conn.closed = true; break },
+        match host_child_read_stdout(mut conn.child, mut conn.inbox, 0u64) {
+            .Data { .. } | .Interrupted => continue,
+            .Wait => break,
+            .Eof | .Err { .. } => { conn.closed = true; break },
         }
     }
     loop {

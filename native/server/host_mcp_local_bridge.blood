@@ -332,13 +332,10 @@ pub fn LocalMcpProxyPool.start_proxies(
                 .Ok(.Incomplete) => {
                     let rem = deadline_ns - now_ns
                     let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
-                    let got: i64 = try {
-                        child.read_stdout_within(mut out_buf, step)?.to_i64()
-                    } catch {
-                        std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-                        std.sys.IoError { .. } => 0i64,
+                    match host_child_read_stdout(mut child, mut out_buf, step) {
+                        .Data { .. } | .Interrupted | .Wait => (),
+                        .Eof | .Err { .. } => break,
                     }
-                    if got == 0i64 { break }
                 },
                 .Err(_) => break,
             }
@@ -663,16 +660,14 @@ pub fn local_proxy_serve_stdio_conn(
             child.close_stdin()
             stdin_closed = true
         }
-        let got: i64 = try {
-            child.read_stdout_within(mut out_buf, 0u64)?.to_i64()
-        } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-            std.sys.IoError { .. } => 0i64,
-        }
-        if got == 0i64 {
-            child_eof = true
-        } else if got > 0i64 {
-            progressed = true
+        match host_child_read_stdout(mut child, mut out_buf, 0u64) {
+            .Data { .. } => {
+                progressed = true
+            },
+            .Interrupted | .Wait => (),
+            .Eof | .Err { .. } => {
+                child_eof = true
+            },
         }
         if out_buf.len() > 0u64 {
             if !local_proxy_write_all_fd(cfd, out_buf) {

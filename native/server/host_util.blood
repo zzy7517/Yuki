@@ -166,16 +166,49 @@ pub enum HostFdIoStep {
 /// Classifies an `std.sys.IoError` from a non-blocking FD operation.
 /// Treats both `WouldBlock` and `EINTR` as retryable `.WouldBlock`.
 pub fn host_fd_step_of_io(err: std.sys.IoError) -> HostFdIoStep {
+    if err.is_interrupted() {
+        return .WouldBlock
+    }
     match err.kind {
         .WouldBlock => .WouldBlock,
-        .Other { code } => {
-            if code == std.os.EINTR {
-                .WouldBlock
-            } else {
-                .Err { msg: err.kind.message() }
-            }
-        },
         _ => .Err { msg: err.kind.message() },
+    }
+}
+
+/// Outcome of one bounded child-process pipe read (`IoChild.read_stdout_within`).
+/// Distinguishes retryable `EINTR` / `TimedOut` / `WouldBlock` from true EOF (`Ok(0)`)
+/// and fatal I/O errors so callers never mistake a transient signal or empty poll
+/// for a dead subprocess.
+pub enum HostChildReadStep {
+    Data { n: u64 }
+    Interrupted
+    Wait
+    Eof
+    Err { msg: str }
+}
+
+/// Classifies an `std.sys.IoError` from `IoChild.read_stdout_within` / `read_stderr_within`.
+pub fn host_child_read_step_of_io(err: std.sys.IoError) -> HostChildReadStep {
+    if err.is_interrupted() {
+        return .Interrupted
+    }
+    match err.kind {
+        .TimedOut | .WouldBlock => .Wait,
+        _ => .Err { msg: err.kind.message() },
+    }
+}
+
+/// Reads child stdout into `into` with timeout `timeout_ns`, classifying retryable
+/// `EINTR` / `TimedOut` / `WouldBlock` distinctly from EOF (`Ok(0)`) and fatal errors.
+pub fn host_child_read_stdout(
+    mut child: std.sys.IoChild,
+    mut into: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> HostChildReadStep {
+    match try child.read_stdout_within(mut into, timeout_ns) {
+        .Ok(0u64) => .Eof,
+        .Ok(n) => .Data { n },
+        .Err(err) => host_child_read_step_of_io(err),
     }
 }
 

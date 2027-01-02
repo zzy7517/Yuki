@@ -385,17 +385,15 @@ priv fn broker_load_runtime_library_mcp_specs(
         if !eof {
             let rem = deadline_ns - now_ns
             let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
-            let got: i64 = try {
-                child.read_stdout_within(mut out_buf, step)?.to_i64()
-            } catch {
-                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-                std.sys.IoError { .. } => 0i64,
-            }
+            let read_step = host_child_read_stdout(mut child, mut out_buf, step)
             if out_buf.len() > 2_097_152u64 {
                 child.abort()
                 return .Err("machine library catalog exceeded 2 MiB limit")
             }
-            if got == 0i64 { eof = true }
+            match read_step {
+                .Data { .. } | .Interrupted | .Wait => (),
+                .Eof | .Err { .. } => { eof = true },
+            }
         }
         if eof {
             if (try child.try_wait()) is .Ok(.Some(st)) {
