@@ -457,28 +457,33 @@ priv fn HostRoStmt.step(stmt: HostRoStmt) -> StepResult needs { SqliteFfi } fail
 }
 
 priv fn HostRoStmt.column_text_or_empty(stmt: HostRoStmt, col: i32) -> str needs { SqliteFfi } fails { ServerError } {
-    let is_null = SqliteFfi.column_is_null(stmt.raw, col)
-    if is_null < 0 {
-        fail ServerError.Sqlite { code: is_null, detail: "column_type failed" }
-    }
-    if is_null == 1 {
+    let stack_buf: [u8; 256] = [0u8; 256]
+    let got = SqliteFfi.column_text(stmt.raw, col, mut stack_buf)
+    if got == SQLITE_ERR_NULL_COLUMN || got == 0 {
         return ""
     }
-    let needed = SqliteFfi.column_bytes(stmt.raw, col)
-    if needed < 0 {
-        fail ServerError.Sqlite { code: needed, detail: "column_bytes failed" }
-    }
-    if needed == 0 {
-        return ""
-    }
-    let cap = needed.to_u64()
-    let buf = std.bytes.Bytes.new()
-    buf.resize(cap, 0)
-    let got = SqliteFfi.column_text(stmt.raw, col, mut buf.slice_mut(0, cap))
     if got < 0 {
         fail ServerError.Sqlite { code: got, detail: "column_text failed" }
     }
-    let len = if got.to_u64() > cap { cap } else { got.to_u64() }
+    let cap = got.to_u64()
+    if cap <= 256u64 {
+        return try {
+            std.text.from_utf8_slice(stack_buf[0..cap])?
+        } catch {
+            std.Malformed { .. } => {
+                let b = std.bytes.Bytes.with_capacity(cap)
+                b.push_bytes(stack_buf[0..cap])
+                b.into_str_lossy()
+            },
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(cap, 0)
+    let got2 = SqliteFfi.column_text(stmt.raw, col, mut buf.slice_mut(0, cap))
+    if got2 < 0 {
+        fail ServerError.Sqlite { code: got2, detail: "column_text failed" }
+    }
+    let len = if got2.to_u64() > cap { cap } else { got2.to_u64() }
     buf.truncate(len)
     buf.into_str_lossy()
 }

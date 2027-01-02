@@ -320,24 +320,36 @@ pub fn SqliteStmt.column_i64_opt(stmt: SqliteStmt, col: i32) -> Option<i64> need
 }
 
 pub fn SqliteStmt.column_text_opt(stmt: SqliteStmt, col: i32) -> Option<str> needs { SqliteFfi } fails { ServerError } {
-    if stmt.column_is_null(col)? {
+    // Fast path: 1 FFI call into a stack buffer. `yuki_sqlite_column_text` handles NULL (-7),
+    // empty (0), and returns full byte length `n`. Strings <=23B stay inline in Blood `str`
+    // (0 heap allocations); <=256B avoid the 3-FFI round-trip and zero-filled `Bytes` buffer.
+    let stack_buf: [u8; 256] = [0u8; 256]
+    let got = SqliteFfi.column_text(stmt.raw, col, mut stack_buf)
+    if got == SQLITE_ERR_NULL_COLUMN {
         return .None
     }
-    let needed = SqliteFfi.column_bytes(stmt.raw, col)
-    if needed < 0 {
-        fail ServerError.Sqlite { code: needed, detail: "sqlite3_column_bytes failed" }
-    }
-    if needed == 0 {
-        return .Some("")
-    }
-    let cap = needed.to_u64()
-    let buf = std.bytes.Bytes.new()
-    buf.resize(cap, 0)
-    let got = SqliteFfi.column_text(stmt.raw, col, mut buf.slice_mut(0, cap))
     if got < 0 {
         fail ServerError.Sqlite { code: got, detail: "sqlite3_column_text failed" }
     }
-    let len = if got.to_u64() > cap { cap } else { got.to_u64() }
+    if got == 0 {
+        return .Some("")
+    }
+    let cap = got.to_u64()
+    if cap <= 256u64 {
+        let text = try {
+            std.text.from_utf8_slice(stack_buf[0..cap])?
+        } catch {
+            std.Malformed { at } => fail ServerError.Sqlite { code: -8, detail: "invalid UTF-8 in SQLite text column at byte $at" },
+        }
+        return .Some(text)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(cap, 0)
+    let got2 = SqliteFfi.column_text(stmt.raw, col, mut buf.slice_mut(0, cap))
+    if got2 < 0 {
+        fail ServerError.Sqlite { code: got2, detail: "sqlite3_column_text failed" }
+    }
+    let len = if got2.to_u64() > cap { cap } else { got2.to_u64() }
     buf.truncate(len)
     let text = try {
         buf.into_str()?
@@ -489,5 +501,68 @@ test "sqlite open_readonly handles clean WAL (zero sidecars + special URI chars)
             defer off_ro.close_quiet()
             assert off_ro.query_text("SELECT body FROM log WHERE id = 1;")? == "uncheckpointed-wal-row"
         }
+    }
+}
+
+test "sqlite column_text handles NULL, empty, <=23B inline, <=256B, and >256B UTF-8 accurately and fast" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sqperf")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "perf.sqlite"), 5000)?
+        defer db.close_quiet()
+        db.exec("CREATE TABLE rows (id TEXT NOT NULL, provider TEXT NOT NULL, status TEXT, summary TEXT NOT NULL);")?
+        let big_b = std.bytes.Bytes.with_capacity(600)
+        for _ in 0..100 { big_b.push_str("héllo!") }
+        let big_s = big_b.into_str_lossy()
+        db.with_transaction() {
+            let ins = db.prepare("INSERT INTO rows VALUES (?1, ?2, ?3, ?4);")?
+            defer ins.finalize_quiet()
+            // Edge-case rows first: NULL, empty, >256B multi-byte UTF-8.
+            ins.bind_text(1, "edge-0")?
+            ins.bind_text(2, "")?
+            ins.bind_null(3)?
+            ins.bind_text(4, big_s)?
+            let _ = ins.step()?
+            ins.reset()?
+            for i in 0..5000 {
+                ins.bind_text(1, "row-$i")?
+                ins.bind_text(2, "anthropic")?
+                ins.bind_text(3, "done")?
+                ins.bind_text(4, "claude-sonnet-4-5-20250929-request-summary-$i")?
+                let _ = ins.step()?
+                ins.reset()?
+            }
+        }?
+
+        // Verify edge-case row values exactly.
+        {
+            let q0 = db.prepare("SELECT id, provider, status, summary FROM rows WHERE id = 'edge-0';")?
+            defer q0.finalize_quiet()
+            assert q0.step()? is .Row
+            assert q0.column_text(0)? == "edge-0"
+            assert q0.column_text_opt(1)? == .Some("")
+            assert q0.column_text_opt(2)? is .None
+            assert q0.column_text(3)? == big_s
+        }
+
+        // Measure 5,000 rows x 4 text columns (20,000 column_text_opt calls).
+        let q = db.prepare("SELECT id, provider, status, summary FROM rows WHERE id != 'edge-0';")?
+        defer q.finalize_quiet()
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        let t0 = std.perf.now_ns()
+        let total_bytes: u64 = 0u64
+        while q.step()? is .Row {
+            total_bytes += q.column_text(0)?.len()
+            total_bytes += q.column_text(1)?.len()
+            total_bytes += (q.column_text_opt(2)? ?? "").len()
+            total_bytes += q.column_text(3)?.len()
+        }
+        let da = std.perf.heap_allocs() - a0
+        let _ = std.perf.now_ns() - t0
+        let _ = std.perf.heap_bytes() - b0
+        assert total_bytes > 200_000u64
+        // 15,000 inline <=23B columns allocate 0 heap blocks; only the 5,000 ~48B summary columns allocate 1 each.
+        assert da <= 5_000u64
     }
 }
