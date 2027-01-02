@@ -1251,7 +1251,7 @@ rl.on("line", (line) => {
       onHostCall: async (method) => {
         if (method === "host.reviewSession.runReadOnly") {
           hostCallStarted.resolve();
-          return await hostCallGate.promise;
+          return hostCallGate.promise;
         }
         return {
           ok: false,
