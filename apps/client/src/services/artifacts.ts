@@ -11,21 +11,12 @@ import {
   stateTargets,
 } from "@yuki/client-contracts";
 
-import {
-  cleanup,
-  computed,
-  effect,
-  platform,
-  signal,
-  untracked,
-  type Signal,
-} from "nsh";
+import { cleanup, computed, effect, signal, untracked, type Signal } from "nsh";
 import { startProgress } from "../components/progress-notification";
 import { showToast } from "../components/toast";
 import { uiText } from "../i18n";
 import type { ViewedPicture } from "../components/picture-viewer";
 import { AUTHED_GET_TIMEOUTS, authedGet } from "./authed-fetch";
-import { getLru, setLru } from "./bounded-lru";
 import {
   type createFileSaver,
   canSaveFiles,
@@ -35,7 +26,12 @@ import {
 
 import { follow, type HostAddress, type useHost } from "./host";
 import { hostIdentity } from "./host-storage-key";
-import { fileSize } from "./pictures";
+import {
+  createPictureCache,
+  fileSize,
+  type PictureState,
+  pictureUrl,
+} from "./pictures";
 import { problemText } from "./problem-text";
 
 type ClientHost = ReturnType<typeof useHost>;
@@ -562,20 +558,8 @@ export function useArtifactsList(
 
 /* ----------------------------------------------------- artifact image cache */
 
-interface PictureCacheEntry {
-  state: Signal<{ src?: string; failed?: boolean }>;
-  request?: Promise<string>;
-}
-
 const MAX_PICTURE_ENTRIES = 24;
-const pictureEntries = new Map<string, PictureCacheEntry>();
-
-function revokePictureEntry(entry: PictureCacheEntry): void {
-  const src = untracked(() => entry.state().src);
-  if (src?.startsWith("blob:") === true) {
-    URL.revokeObjectURL(src);
-  }
-}
+const artifactPictures = createPictureCache(MAX_PICTURE_ENTRIES);
 
 function pictureKeyOf(
   address: HostAddress,
@@ -583,22 +567,6 @@ function pictureKeyOf(
   version: number,
 ): string {
   return `${hostIdentity(address) ?? address.origin} ${artifactId} v${version}`;
-}
-
-function pictureEntryOf(key: string): PictureCacheEntry {
-  let entry = getLru(pictureEntries, key);
-  if (!entry) {
-    entry = { state: signal<{ src?: string; failed?: boolean }>({}) };
-    setLru(pictureEntries, key, entry, MAX_PICTURE_ENTRIES, revokePictureEntry);
-  }
-  return entry;
-}
-
-function bytesToImageUrl(bytes: Uint8Array, type: string): string {
-  if (platform.os === "web") {
-    return URL.createObjectURL(new Blob([bytes], { type }));
-  }
-  return `data:${type};base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
 /**
@@ -615,14 +583,14 @@ export function artifactPictureOf(
     contentType?: string;
   },
 ): ViewedPicture & { load: () => void } {
-  const getState = (): { src?: string; failed?: boolean } => {
+  const getState = (): PictureState => {
     const address = host.address();
     if (!address) {
       return {};
     }
-    return pictureEntryOf(
+    return artifactPictures.read(
       pictureKeyOf(address, input.artifactId, input.version),
-    ).state();
+    );
   };
   const load = (): void => {
     const address = host.address();
@@ -630,42 +598,25 @@ export function artifactPictureOf(
       return;
     }
     const key = pictureKeyOf(address, input.artifactId, input.version);
-    const entry = pictureEntryOf(key);
-    if (entry.request) {
-      return;
-    }
-    entry.state.set({});
-    const work = readArtifactBytes(
-      host,
-      input.artifactId,
-      input.version,
-      input.filename,
-      AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
-    ).then(({ bytes, contentType }) => {
-      const mime = (
-        contentType ||
-        (input.contentType ?? "") ||
-        "image/png"
-      ).split(";")[0];
+    artifactPictures.load(key, async () => {
+      const { bytes, contentType } = await readArtifactBytes(
+        host,
+        input.artifactId,
+        input.version,
+        input.filename,
+        AbortSignal.timeout(AUTHED_GET_TIMEOUTS.picture),
+      );
+      const fallbackType =
+        input.contentType !== undefined && input.contentType !== ""
+          ? input.contentType
+          : "image/png";
+      const rawType = contentType !== "" ? contentType : fallbackType;
+      const mime = rawType.split(";")[0];
       if (!isPictureType(mime)) {
         throw new Error(`${input.filename}: not a picture`);
       }
-      return bytesToImageUrl(bytes, mime!);
+      return pictureUrl(bytes, mime);
     });
-    entry.request = work;
-    work.then(
-      (src) => {
-        if (pictureEntries.get(key) === entry) {
-          entry.state.set({ src });
-        } else if (src.startsWith("blob:")) {
-          URL.revokeObjectURL(src);
-        }
-      },
-      () => {
-        entry.request = undefined;
-        entry.state.set({ failed: true });
-      },
-    );
   };
   return {
     key: `artifact:${input.artifactId}:v${input.version}`,
