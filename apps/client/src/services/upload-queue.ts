@@ -163,6 +163,13 @@ export function prepareTaskSubmission(
   return { initialStatus, finish };
 }
 
+class UploadClearedError extends Error {
+  constructor() {
+    super("upload_cleared");
+    this.name = "UploadClearedError";
+  }
+}
+
 /**
  * A draft's uploads: each file's state by its block id (uploading, failed, done), the files in
  * chunks one after another, a picture's thumbnail from its own bytes while the app has them. The
@@ -180,8 +187,9 @@ export function createUploadQueue(
   const uploading = signal(false);
   const bytes = new Map<string, File>();
   const thumbnails = new Map<string, string>();
-  let jobs = Promise.resolve();
+  let jobs: Promise<void> = Promise.resolve();
   let count = 0;
+  let generation = 0;
   function clearProgress(id: string): void {
     progresses.update((all) => {
       if (!(id in all)) {
@@ -200,6 +208,26 @@ export function createUploadQueue(
       options.onDone?.(id, state.attachment);
     }
   }
+  async function loadThumbnail(
+    mine: number,
+    id: string,
+    file: File,
+  ): Promise<void> {
+    try {
+      const data = await file.arrayBuffer();
+      if (mine !== generation || bytes.get(id) !== file) {
+        return;
+      }
+      thumbnails.set(
+        id,
+        `data:${file.type};base64,${Buffer.from(new Uint8Array(data)).toString("base64")}`,
+      );
+      // The block reads its thumbnail with its state: tell it.
+      states.update((all) => ({ ...all }));
+    } catch {
+      // Ignore thumbnail read errors; chunk upload reports file read failures.
+    }
+  }
   /** Uploads one file in chunks as the attachment `id`, after the uploads before it. */
   function queue(
     id: string,
@@ -208,54 +236,70 @@ export function createUploadQueue(
     target: UploadTarget,
   ): void {
     const origin = hostIdentity(host.address());
+    const mine = generation;
     count++;
     uploading.set(true);
     progresses.update((all) => ({ ...all, [id]: 0 }));
     setState(id, { state: "uploading" });
-    const job = async (): Promise<void> => {
+    const previous = jobs;
+    const run = async (): Promise<void> => {
+      await previous;
+      if (mine !== generation) {
+        return;
+      }
       try {
         const { data, attachment } = await sendFileInChunks({
           target,
           uploadId: id,
           file,
           beforeChunk: () => {
+            if (mine !== generation) {
+              throw new UploadClearedError();
+            }
             if (hostIdentity(host.address()) !== origin) {
               throw new Error(uiText("connectionLostReconnecting"));
             }
           },
           onProgress: (fraction) => {
-            progresses.update((all) => ({ ...all, [id]: fraction }));
+            if (mine === generation) {
+              progresses.update((all) => ({ ...all, [id]: fraction }));
+            }
           },
         });
-        if (attachment) {
-          // The draft shows the picture from the bytes it sent, not the host's copy (#735).
-          if (origin !== undefined && origin !== "") {
-            rememberPicture(
-              origin,
-              attachment.id,
-              data,
-              attachment.contentType,
-            );
+        if (mine !== generation) {
+          if (hostIdentity(host.address()) === origin) {
+            await target.unattach(attachment?.id ?? id).catch(() => {});
           }
-          setState(id, { state: "done", attachment });
+          return;
         }
+        if (!attachment) {
+          throw new Error("upload_incomplete");
+        }
+        // The draft shows the picture from the bytes it sent, not the host's copy (#735).
+        if (origin !== undefined && origin !== "") {
+          rememberPicture(origin, attachment.id, data, attachment.contentType);
+        }
+        setState(id, { state: "done", attachment });
       } catch (error) {
         if (hostIdentity(host.address()) === origin) {
           await target.unattach(id).catch(() => {});
+        }
+        if (mine !== generation || error instanceof UploadClearedError) {
+          return;
         }
         setState(id, {
           state: "failed",
           error: problemText(error),
           retry: true,
         });
+      } finally {
+        if (mine === generation && --count === 0) {
+          uploading.set(false);
+          options.onIdle?.();
+        }
       }
     };
-    jobs = jobs.then(job).finally(() => {
-      if (--count === 0) {
-        uploading.set(false);
-        options.onIdle?.();
-      }
-    });
+    jobs = run();
   }
   return {
     states,
@@ -279,16 +323,10 @@ export function createUploadQueue(
             setState(id, { state: "failed", error });
             return;
           }
+          const mine = generation;
           bytes.set(id, file);
           if (file.type.startsWith("image/") && file.size <= 4 * 1024 * 1024) {
-            void file.arrayBuffer().then((data) => {
-              thumbnails.set(
-                id,
-                `data:${file.type};base64,${Buffer.from(new Uint8Array(data)).toString("base64")}`,
-              );
-              // The block reads its thumbnail with its state: tell it.
-              states.update((all) => ({ ...all }));
-            });
+            void loadThumbnail(mine, id, file);
           }
           queue(id, file, host, target);
         },
@@ -313,6 +351,9 @@ export function createUploadQueue(
      * their pictures forgotten, and the queue starts empty.
      */
     clear(host: Host, target: UploadTarget, left: readonly string[]): void {
+      generation += 1;
+      count = 0;
+      uploading.set(false);
       const origin = hostIdentity(host.address());
       for (const id of left) {
         void target.unattach(id).catch(() => {});
