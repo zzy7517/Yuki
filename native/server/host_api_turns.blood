@@ -405,8 +405,18 @@ priv fn api_process_driver_events(
             },
             .Signal { name, data } if name == "steer_receipt" => {
                 let receipt = std.json.Cursor.new(data)
-                if ext_str(receipt, "outcome") == "rejected" {
-                    let retry = try domain_conv_steer_receipt(db, ext_str(receipt, "turnId"), ext_str(receipt, "steerId"), false, at)
+                let rid = ext_str(receipt, "turnId")
+                let token = ext_str(receipt, "steerId")
+                let outcome = ext_str(receipt, "outcome")
+                if sess.active_turn_id != .Some(rid.clone()) || token.is_empty() { continue }
+                if outcome == "failed" || outcome == "unknown" {
+                    if (try db.with_transaction() {
+                        conv_steer_unconfirmed_tx(db, rid, .Some(token.clone()), at)?
+                    }) is .Err(_) {
+                        api_emit_for_session(sess, "chat:protocol_error", "{\"detail\":\"Cannot record uncertain steer\"}", at, mut out)
+                    }
+                } else if outcome == "rejected" {
+                    let retry = try domain_conv_steer_receipt(db, rid, token, false, at)
                     match retry {
                         .Ok(.Some(id)) => pending.push(id),
                         .Ok(.None) => (),

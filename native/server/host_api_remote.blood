@@ -344,13 +344,18 @@ priv fn api_remote_apply_notification_to_bridge(
                 }
             }
         },
-        .SessionControlResult { op, outcome, turn_id, id, .. } => {
-            if op == "steer" && outcome == "rejected" {
+        .SessionControlResult { op, outcome, turn_id, id, params_json } => {
+            // Applied receipts arrive in-order in session.record. Do not cut the
+            // assistant stream twice when the broker also sends a control result.
+            let params = std.json.Cursor.new(params_json)
+            if acp_json_opt_u64(params, "connGen") is .Some(gen) && gen != bridge.remote_conn_gen { return }
+            if acp_json_opt_str(params, "nativeId") is .Some(nid) && nid != bridge.remote_native_id { return }
+            if op == "steer" && (outcome == "rejected" || outcome == "failed" || outcome == "unknown") {
                 let sw = std.json.Writer.with_capacity(128)
                 sw.begin_object()
                 sw.field_str("turnId", turn_id)
                 sw.field_str("steerId", id)
-                sw.field_str("outcome", "rejected")
+                sw.field_str("outcome", outcome)
                 sw.end_object()
                 events.push(DriverEvent {
                     session_id: host_session_id.clone(),

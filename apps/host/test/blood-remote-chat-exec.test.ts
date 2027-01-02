@@ -1183,6 +1183,14 @@ process.stdout.write("echo:" + prompt + "\\n");
           () => Number(progress.get(burstId)?.n) > 0,
           "thinking stream started",
         );
+        const uncertain: string[] = [];
+        for (const text of ["failed-receipt", "missing-receipt"]) {
+          const follow = await wireCall(client1, "conversations", "send", {
+            conversationId: convId,
+            text,
+          });
+          uncertain.push(strOf(follow.message, "id"));
+        }
         for (const text of ["first", "second"]) {
           const follow = await wireCall(client1, "conversations", "send", {
             conversationId: convId,
@@ -1209,6 +1217,20 @@ process.stdout.write("echo:" + prompt + "\\n");
         );
         expect(firstReply.get(burstId)?.text).toBe("first|second");
         expect(progress.get(burstId)?.n).toBe(512);
+        for (const id of uncertain) {
+          expect(
+            db
+              .prepare(
+                "SELECT status, json_extract(data, '$.code') AS code FROM message WHERE reply_to_id=?",
+              )
+              .all(id),
+          ).toEqual([{ status: "failed", code: "delivery_unknown" }]);
+        }
+        expect(
+          db
+            .prepare("SELECT 1 FROM steer_intent WHERE reply_id=?")
+            .get(burstId),
+        ).toBeUndefined();
 
         if (runtime !== "codex") {
           expect(spawns.some((spawn) => spawn.cwd === remoteRepo)).toBe(true);

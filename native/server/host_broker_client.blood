@@ -447,6 +447,8 @@ priv fn broker_cli_handle_notify(
         return
     }
     if method == "session.controlResult" {
+        if acp_json_opt_u64(params, "connGen") is .Some(gen) && gen != conn.conn_gen { return }
+        if acp_json_opt_str(params, "sessionId") is .Some(sid) && sid != host_session_id { return }
         let op = acp_json_opt_str(params, "operation") ?? ""
         if op == "steer" {
             let turn_id = acp_json_opt_str(params, "turnId") ?? ""

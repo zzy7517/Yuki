@@ -496,6 +496,18 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
         api_remote_stash_events(mut bridge, move side_evs)
         assert bridge.pending_events.len() == 2u64
 
+        // Exercise the actual broker envelope, independent of ring replay.
+        let (_, method, raw) = broker_control_receipt(9u64, "s-live", "rem-native-1", BrokerControlReceipt {
+            op: "steer", turn: "t-1", id: "t-1/7", outcome: "rejected",
+        })
+        let receipts: Vec<DriverEvent> = []
+        api_remote_handle_notification(mut bridge, method, std.json.Cursor.new(raw), "s-live", mut receipts)
+        assert receipts.len() == 1u64
+        assert match receipts[0].payload {
+            .Signal { name, data } => name == "steer_receipt" && ext_str(std.json.Cursor.new(data), "steerId") == "t-1/7",
+            _ => false,
+        }
+
         // Even if the bridge closes before the next poll, `api_remote_poll_events` MUST still
         // deliver all stashed events (never silently dropping `TextDelta` / `TurnEnded`).
         bridge.exited = true

@@ -627,7 +627,24 @@ rl.on("line", (line) => {
     msg.method ===
       (steering === "standard" ? "session/steer" : "_lody/session/steer")
   ) {
-    burst.steers.push(extractPromptText(msg.params));
+    const text = extractPromptText(msg.params);
+    if (text === "missing-receipt") {
+      sendFrame({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { outcome: "injected" },
+      });
+      return;
+    }
+    if (text === "failed-receipt") {
+      sendFrame({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32_603, message: "outcome uncertain" },
+      });
+      return;
+    }
+    burst.steers.push(text);
     if (steering === "standard") {
       sendFrame({ jsonrpc: "2.0", id: msg.id, result: { outcome: "applied" } });
     } else {

@@ -713,6 +713,24 @@ priv fn conv_steer_mark_unknown_tx(
     let _ = ins.step()?
 }
 
+// A submitted steer without a terminal receipt cannot safely be replayed.
+// A missing token settles the remaining attempts at the end of this reply.
+priv fn conv_steer_unconfirmed_tx(
+    db: SqliteDb, reply_id: str, token: Option<str>, at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let pending = db.prepare("SELECT message_id, agent_id FROM steer_intent
+        WHERE reply_id=?1 AND input_id IS NOT NULL AND outcome IS NULL
+        AND (?2 IS NULL OR input_id=?2) ORDER BY seq;")?
+    defer pending.finalize_quiet()
+    pending.bind_text(1, reply_id)?
+    pending.bind_opt_text(2, token)?
+    let attempts: Vec<(str,str)> = []
+    while pending.step()? is .Row {
+        attempts.push((pending.column_text(0)?, pending.column_text(1)?))
+    }
+    for (mid, aid) in attempts { conv_steer_mark_unknown_tx(db, mid, aid, at)? }
+}
+
 /// Startup recovery for durable `steer_intent` rows (port of `steers.ts:SteerDeliveries.recover()`).
 /// - `outcome == 'accepted'` or already in `joinedReplies`/`joined`: confirms & advances `last_seq`.
 /// - `input_id IS NULL` or `outcome == 'rejected'`: atomically falls back to queued reply / `conversation_input`.

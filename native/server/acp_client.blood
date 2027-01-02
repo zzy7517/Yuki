@@ -669,7 +669,7 @@ pub fn AcpClient.invalidate_controls(mut client: AcpClient, takeover: bool) {
 }
 
 /// Prompts have their own lifetime. Keep injected steers bounded until applied as well.
-priv fn AcpClient.expire_controls(mut client: AcpClient, now: u64) {
+priv fn AcpClient.expire_controls(mut client: AcpClient, now: u64, mut events: Vec<DriverEvent>) {
     if client.next_expiry_ms == 0 || now < client.next_expiry_ms { return }
     client.next_expiry_ms = 0
     let keys = client.pending.keys()
@@ -686,7 +686,9 @@ priv fn AcpClient.expire_controls(mut client: AcpClient, now: u64) {
             }
         }
         if expired {
-            if steer_token is .Some(tok) { let _ = client.machine.steers.remove(tok) }
+            if steer_token is .Some(tok) && client.machine.steers.remove(tok) is .Some((turn, _)) {
+                events.push(client.machine.steer_event(turn, tok, "unknown", now))
+            }
             let _ = client.pending.remove(keys[i])
         }
     }
@@ -714,7 +716,8 @@ pub fn AcpClient.control_fenced(
         return ("{\"kind\":\"answered\"}",[event])
     }
     let now = acp_now_ms()
-    client.expire_controls(now)
+    let side: Vec<DriverEvent> = []
+    client.expire_controls(now, mut side)
     if client.pending.len() >= 256 {
         fail ServerError.InvalidArg { detail: "ACP control limit reached" }
     }
@@ -729,7 +732,7 @@ pub fn AcpClient.control_fenced(
         client.machine.steers.insert(pending.token.clone(),(pending.turn.clone(),ext_str(args,"input")))
     }
     client.pending.insert("$id",pending)
-    ("{\"kind\":\"accepted\",\"requestId\":$token}",[])
+    ("{\"kind\":\"accepted\",\"requestId\":$token}",move side)
 }
 
 pub fn AcpClient.control(
@@ -832,7 +835,7 @@ pub fn AcpClient.poll_events(
     acp_drain_stderr(mut client.child, mut client.stderr_buf)
 
     let poll_now = acp_now_ms()
-    client.expire_controls(poll_now)
+    client.expire_controls(poll_now, mut events)
     let (exp_replies, exp_events) = client.machine.expire_pending_requests(poll_now)
     for ei in 0..exp_replies.len() {
         let _ = acp_try_write_line(mut client.child, exp_replies[ei])
@@ -853,7 +856,7 @@ pub fn AcpClient.poll_events(
         let .Ready { line, consumed } = decoded else { break }
         client.stdout_buf.consume(consumed)
         let now = acp_now_ms()
-        client.expire_controls(now)
+        client.expire_controls(now, mut events)
         let parsed = try {
             acp_parse_frame(line)?
         } catch {
