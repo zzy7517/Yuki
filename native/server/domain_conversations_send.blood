@@ -594,6 +594,119 @@ priv fn domain_conv_handle_create(
     }
 }
 
+/// Single shared draft-discard cleanup helper used by `conversations.discardDraft`,
+/// `taskWorkspace.sessionDiscard`, and `tasks.delete`.
+/// Deletes matching `_conv_drafts` / `_domain_workspace_drafts` + `_conv_draft_attachments`,
+/// unlinks staged files via `domain_attachments_verify_contained`, and returns the
+/// `target:missing` outbound event for `conversations.<cid>` when a draft existed.
+pub fn domain_conv_discard_draft_by_id(
+    db: SqliteDb,
+    data_dir: str,
+    cid: str,
+    task_id_filter: Option<str>,
+    now_ms: i64,
+) -> Result<Option<HostWireOutboundEvent>, ServerError> needs { SqliteFfi, std.sys.Fs } {
+    if cid.is_empty() {
+        return .Ok(.None)
+    }
+    try {
+        let draft_opt = if conv_has_temp_table(db, "_conv_drafts") {
+            domain_conv_load_draft(db, cid)?
+        } else {
+            conv_load_workspace_draft(db, cid)?
+        }
+        let .Some(draft) = draft_opt else {
+            return .Ok(.None)
+        }
+        if task_id_filter is .Some(want_tid) {
+            if draft.workspace_task_id != .Some(want_tid.clone()) {
+                return .Ok(.None)
+            }
+        }
+        let staged_files: Vec<(str, str)> = []
+        if conv_has_temp_table(db, "_conv_draft_attachments") {
+            let q = db.prepare("SELECT id, name FROM _conv_draft_attachments WHERE conversation_id = ?1;")?
+            defer q.finalize_quiet()
+            q.bind_text(1, cid)?
+            while q.step()? is .Row {
+                staged_files.push((q.column_text(0)?, q.column_text(1)?))
+            }
+        }
+        if conv_has_temp_table(db, "_conv_drafts") {
+            let s = db.prepare("DELETE FROM _conv_drafts WHERE id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            let _ = s.step()?
+        }
+        let _ = conv_delete_workspace_draft(db, cid)?
+        if conv_has_temp_table(db, "_conv_draft_attachments") {
+            let sa = db.prepare("DELETE FROM _conv_draft_attachments WHERE conversation_id = ?1;")?
+            defer sa.finalize_quiet()
+            sa.bind_text(1, cid)?
+            let _ = sa.step()?
+        }
+        for i in 0..staged_files.len() {
+            let (aid, fname) = staged_files[i]
+            let safe_name = domain_attachments_stored_name(fname)
+            let rel = "attachments/$cid/$aid-$safe_name"
+            if domain_attachments_verify_contained(data_dir, rel, false) is .Ok(full) {
+                std.sys.Fs.remove(full) ?? ()
+            }
+        }
+        .Some(HostWireOutboundEvent {
+            target: "conversations.$cid",
+            name: "target:missing",
+            data_json: "null",
+            at_ms: now_ms,
+        })
+    }
+}
+
+/// Discards all unsaved drafts bound to `task_id` (used by `tasks.delete`),
+/// cleaning up staged attachment files and returning `target:missing` events.
+pub fn domain_conv_discard_drafts_for_task(
+    db: SqliteDb,
+    data_dir: str,
+    task_id: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Fs } {
+    if task_id.is_empty() {
+        return []
+    }
+    let draft_ids: Vec<str> = []
+    if conv_has_temp_table(db, "_domain_workspace_drafts") {
+        if (try {
+            let s = db.prepare("SELECT conversation_id FROM _domain_workspace_drafts WHERE task_id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, task_id)?
+            while s.step()? is .Row {
+                let cid = s.column_text(0)?
+                if !host_vec_contains_str(draft_ids, cid) { draft_ids.push(cid) }
+            }
+            ()
+        }) is .Err(_) { () }
+    }
+    if conv_has_temp_table(db, "_conv_drafts") {
+        if (try {
+            let s = db.prepare("SELECT id FROM _conv_drafts WHERE workspace_task_id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, task_id)?
+            while s.step()? is .Row {
+                let cid = s.column_text(0)?
+                if !host_vec_contains_str(draft_ids, cid) { draft_ids.push(cid) }
+            }
+            ()
+        }) is .Err(_) { () }
+    }
+    let evs: Vec<HostWireOutboundEvent> = []
+    for i in 0..draft_ids.len() {
+        if domain_conv_discard_draft_by_id(db, data_dir, draft_ids[i], .Some(task_id.clone()), now_ms) is .Ok(.Some(ev)) {
+            evs.push(move ev)
+        }
+    }
+    evs
+}
+
 priv fn domain_conv_handle_discard_draft(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -604,52 +717,10 @@ priv fn domain_conv_handle_discard_draft(
     if cid.is_empty() {
         return .Err { message: "conversations.discardDraft requires conversationId", problem_code: .Some("invalid_args") }
     }
-    let existed = match try domain_conv_load_draft(db, cid) {
-        .Ok(opt) => opt.is_some(),
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if !existed {
-        return .Ok { result_json: "{\"discarded\":false}", events: [] }
-    }
-    // Collect staged draft attachments so we unlink their files on disk cleanly.
-    let staged_files: Vec<(str, str)> = match try {
-        let q = db.prepare("SELECT id, name FROM _conv_draft_attachments WHERE conversation_id = ?1;")?
-        defer q.finalize_quiet()
-        q.bind_text(1, cid)?
-        let out: Vec<(str, str)> = []
-        while q.step()? is .Row {
-            out.push((q.column_text(0)?, q.column_text(1)?))
-        }
-        out
-    } {
-        .Ok(list) => list,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if (try {
-        let s = db.prepare("DELETE FROM _conv_drafts WHERE id = ?1;")?
-        defer s.finalize_quiet()
-        s.bind_text(1, cid)?
-        let _ = s.step()?
-        let _ = conv_delete_workspace_draft(db, cid)?
-        let sa = db.prepare("DELETE FROM _conv_draft_attachments WHERE conversation_id = ?1;")?
-        defer sa.finalize_quiet()
-        sa.bind_text(1, cid)?
-        let _ = sa.step()?
-        ()
-    }) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-    for i in 0..staged_files.len() {
-        let (aid, fname) = staged_files[i]
-        let safe_name = domain_attachments_stored_name(fname)
-        let rel = "attachments/$cid/$aid-$safe_name"
-        if domain_attachments_verify_contained(rt.subs.data_dir, rel, false) is .Ok(full) {
-            std.sys.Fs.remove(full) ?? ()
-        }
-    }
-    .Ok {
-        result_json: "{\"discarded\":true}",
-        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "target:missing", data_json: "null", at_ms: now_ms }],
+    match domain_conv_discard_draft_by_id(db, rt.subs.data_dir, cid, .None, now_ms) {
+        .Ok(.Some(ev)) => .Ok { result_json: "{\"discarded\":true}", events: [move ev] },
+        .Ok(.None) => .Ok { result_json: "{\"discarded\":false}", events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 }
 

@@ -795,20 +795,21 @@ pub fn host_broker_daemon_stop_if_idle(mut conn: HostBrokerConnection) -> Result
 }
 
 /// Encodes catalog `LibDomMcpSessionSpec` entries into `options.mcpServers` JSON matching
-/// `broker_parse_mcp_server_specs` (`{name, type:"http", url, headers:{...}}` or `{name, command, args, env:{...}}`).
+/// `broker_parse_mcp_server_specs` (`{name, type:"http"|"sse", url, headers:{...}, disabledTools:[...]}`
+/// or `{name, command, args, env:{...}, disabledTools:[...]}`).
 pub fn host_encode_broker_mcp_servers_json(specs: Vec<LibDomMcpSessionSpec>) -> str {
     let w = std.json.Writer.with_capacity(128u64 + specs.len() * 128u64)
     w.begin_array()
     for i in 0..specs.len() {
         let s = specs[i]
         if s.name.is_empty() { continue }
-        let is_http = s.transport != "stdio"
-        if is_http {
+        let tr = broker_mcp_norm_transport(s.transport, s.url.is_some())
+        if tr != "stdio" {
             let .Some(u) = s.url else { continue }
             if u.is_empty() { continue }
             w.begin_object()
             w.field_str("name", s.name)
-            w.field_str("type", "http")
+            w.field_str("type", tr)
             w.field_str("url", u)
             if !s.headers.is_empty() {
                 w.key("headers")
@@ -817,6 +818,9 @@ pub fn host_encode_broker_mcp_servers_json(specs: Vec<LibDomMcpSessionSpec>) -> 
                     w.field_str(s.headers[hi].0, s.headers[hi].1)
                 }
                 w.end_object()
+            }
+            if !s.disabled_tools.is_empty() {
+                host_json_write_str_array(mut w, "disabledTools", s.disabled_tools)
             }
             w.end_object()
         } else {
@@ -834,6 +838,9 @@ pub fn host_encode_broker_mcp_servers_json(specs: Vec<LibDomMcpSessionSpec>) -> 
                 }
                 w.end_object()
             }
+            if !s.disabled_tools.is_empty() {
+                host_json_write_str_array(mut w, "disabledTools", s.disabled_tools)
+            }
             w.end_object()
         }
     }
@@ -847,7 +854,7 @@ pub fn host_catalog_mcp_to_broker_specs(specs: Vec<LibDomMcpSessionSpec>) -> Vec
     for i in 0..specs.len() {
         let s = specs[i]
         if s.name.is_empty() { continue }
-        let is_http = s.transport != "stdio"
+        let transport = broker_mcp_norm_transport(s.transport, s.url.is_some())
         let env_map: Map<str, str> = Map.new()
         for ei in 0..s.env.len() { env_map.insert(s.env[ei].0.clone(), s.env[ei].1.clone()) }
         let hdr_map: Map<str, str> = Map.new()
@@ -856,12 +863,13 @@ pub fn host_catalog_mcp_to_broker_specs(specs: Vec<LibDomMcpSessionSpec>) -> Vec
         let url_str = match s.url { .Some(u) => u.clone(), .None => "" }
         out.push(BrokerMcpServerSpec {
             name: s.name.clone(),
-            is_http,
+            transport,
             command: cmd_str,
             args: s.args.clone(),
             url: url_str,
             env: env_map,
             headers: hdr_map,
+            disabled_tools: s.disabled_tools.clone(),
         })
     }
     out

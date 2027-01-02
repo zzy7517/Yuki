@@ -126,6 +126,7 @@ pub struct DomainPluginsManager {
     pub crash_restore_attempts: u64 = 0u64
     pub crash_exclude_plugin: Option<str> = .None
     pub healthy_since_ms: i64 = 0i64
+    pub last_task_statuses: Map<str, str> = Map.new()
 }
 
 // ============================================================================

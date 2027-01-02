@@ -691,5 +691,66 @@ done
             now_ms + 21,
         )
         assert !list_after.body.contains("\"show_widget\"")
+
+        // PM 271: Canonical plugin domain event translation & emission:
+        // Re-enable plugin to test `conversation:message`, `task:status_changed`,
+        // `task:updated` target fallback (empty payload on `tasks.<tid>`), and `workspace:changed` from `taskWorkspace.save`!
+        assert domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.defaulton\",\"enabled\":true}", owner, now_ms + 30) is .Some(.Ok { .. })
+        db.exec(
+            "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT OR IGNORE INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p-ev', 'm1', 'EvP', 'project', 100, 100);
+             INSERT INTO task (id, title, description, status, project_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-ev-1', 'EvTask', '', 'in_progress', 'p-ev', 'local', 100, 100);",
+        )?
+        let ws_ev_dir = std.path.join(tmp.path(), "ws-ev")
+        std.sys.Fs.make_dir_all(ws_ev_dir)?
+        std.sys.write_text(std.path.join(ws_ev_dir, "hello.txt"), "v1\n")?
+        db.exec(
+            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('d-ev', 'm1', '$ws_ev_dir', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-ev', 'd-ev', 0);
+             INSERT INTO task_workspace (task_id, directory_id, position, path) VALUES ('t-ev-1', 'd-ev', 0, '$ws_ev_dir');",
+        )?
+
+        let ev_batch: Vec<HostWireOutboundEvent> = [
+            // User message -> forwarded as `conversation:message`; agent message -> NOT forwarded.
+            HostWireOutboundEvent { conn_id: .None, target: "conversations.c-ev", name: "message:created", data_json: "{\"id\":\"m-u1\",\"author\":\"user\",\"text\":\"hello plugin\"}", at_ms: now_ms + 31 },
+            HostWireOutboundEvent { conn_id: .None, target: "conversations.c-ev", name: "message:created", data_json: "{\"id\":\"m-a1\",\"author\":\"agent\",\"text\":\"agent reply\"}", at_ms: now_ms + 32 },
+            // Empty-payload `task:updated` on `tasks.t-ev-1` -> extracts `taskId:"t-ev-1"` from target AND emits `task:status_changed` (`in_progress`)!
+            HostWireOutboundEvent { conn_id: .None, target: "tasks.t-ev-1", name: "task:updated", data_json: "{}", at_ms: now_ms + 33 },
+            // Bare `tasks` with empty payload -> ignored (never emits empty `taskId:""`).
+            HostWireOutboundEvent { conn_id: .None, target: "tasks", name: "task:updated", data_json: "{}", at_ms: now_ms + 34 },
+            // Same status again -> MUST NOT emit duplicate `task:status_changed`!
+            HostWireOutboundEvent { conn_id: .None, target: "tasks.t-ev-1", name: "task:updated", data_json: "{\"taskId\":\"t-ev-1\",\"status\":\"in_progress\"}", at_ms: now_ms + 35 },
+        ]
+        let settled_p: Vec<DomainPluginSettledReply> = []
+        let _ = domain_plugins_poll_with_replies(db, mut rt, now_ms + 35, mut ev_batch, mut settled_p)
+
+        // Transition status to `in_review` -> emits `task:status_changed` with `"status":"in_review"`!
+        db.exec("UPDATE task SET status = 'in_review' WHERE id = 't-ev-1';")?
+        let ev_batch2: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { conn_id: .None, target: "tasks.t-ev-1", name: "task:updated", data_json: "{}", at_ms: now_ms + 36 },
+        ]
+        let _ = domain_plugins_poll_with_replies(db, mut rt, now_ms + 36, mut ev_batch2, mut settled_p)
+
+        // `taskWorkspace.save` emits `workspace:changed` and forwards it to the plugin!
+        let f_read = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"t-ev-1\",\"path\":\"hello.txt\"}", owner, now_ms + 37)
+        let .Some(.Ok { result_json: frj, .. }) = f_read else { assert false; return }
+        let fver = std.json.Value.parse(frj)?.get("edit")?.get("version")?.as_str() ?? ""
+        assert !fver.is_empty()
+        let f_save = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "save",
+            "{\"taskId\":\"t-ev-1\",\"path\":\"hello.txt\",\"version\":${std.json.encode<str>(fver)},\"text\":\"v2\\n\"}",
+            owner, now_ms + 38,
+        )
+        let .Some(.Ok { events: save_evs, .. }) = f_save else { assert false; return }
+        assert !save_evs.is_empty() && save_evs[0].name == "workspace:changed"
+        let _ = domain_plugins_poll_with_replies(db, mut rt, now_ms + 38, mut save_evs, mut settled_p)
+
+        let log_all = std.sys.Fs.read_text(events_log)?
+        assert log_all.contains("\"kind\":\"conversation:message\"") && log_all.contains("\"conversationId\":\"c-ev\"") && log_all.contains("\"messageId\":\"m-u1\"")
+        assert !log_all.contains("m-a1")
+        assert log_all.contains("\"taskId\":\"t-ev-1\"") && log_all.contains("\"status\":\"in_review\"")
+        assert !log_all.contains("\"taskId\":\"\"")
+        assert log_all.contains("\"directoryId\":\"d-ev\"")
     }
 }

@@ -189,7 +189,7 @@ priv fn local_mcp_encode_proxy_config_json(spec: BrokerMcpServerSpec) -> str {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("name", spec.name)
-    w.field_str("transport", if spec.is_http { "http" } else { "stdio" })
+    w.field_str("transport", broker_mcp_norm_transport(spec.transport, !spec.url.is_empty()))
     if !spec.command.is_empty() { w.field_str("command", spec.command) }
     if !spec.args.is_empty() { host_json_write_str_array(mut w, "args", spec.args) }
     if !spec.url.is_empty() { w.field_str("url", spec.url) }
@@ -201,6 +201,9 @@ priv fn local_mcp_encode_proxy_config_json(spec: BrokerMcpServerSpec) -> str {
     w.begin_object()
     spec.headers.for_each { k, v => w.field_str(k, v) }
     w.end_object()
+    if !spec.disabled_tools.is_empty() {
+        host_json_write_str_array(mut w, "disabledTools", spec.disabled_tools)
+    }
     w.end_object()
     w.finish()
 }
@@ -397,12 +400,13 @@ pub fn LocalMcpProxyPool.start_proxies(
         })
         out_specs.push(BrokerMcpServerSpec {
             name: s.name.clone(),
-            is_http: false,
+            transport: "stdio",
             command: exec_path.clone(),
             args: ["mcp", "--local-socket", sock_path],
             url: "",
             env: Map.new(),
             headers: Map.new(),
+            disabled_tools: [],
         })
     }
     .Ok(out_specs)
@@ -441,26 +445,27 @@ pub fn host_mcp_load_library_catalog_specs(
     let target_tag = "runtime:$runtime_id"
     match try {
         let s = db.prepare(
-            "SELECT name, transport, command, args_json, env_json, url, headers_json, targets_json
+            "SELECT name, transport, command, args_json, env_json, url, headers_json, targets_json, disabled_tools_json
              FROM lib_mcp_servers WHERE enabled != 0 ORDER BY name ASC;",
         )?
         defer s.finalize_quiet()
         while s.step()? is .Row {
             let name = s.column_text(0)?
-            let transport = host_ascii_lower(s.column_text(1)?.trim())
+            let raw_tr = s.column_text(1)?
             let command = s.column_text_opt(2)? ?? ""
             let args = broker_decode_json_str_vec(s.column_text(3)?)
             let env = broker_decode_kv_json_map(s.column_text(4)?)
             let url = s.column_text_opt(5)? ?? ""
             let headers = broker_decode_kv_json_map(s.column_text(6)?)
             let targets = broker_decode_json_str_vec(s.column_text(7)?)
+            let disabled_tools = broker_decode_json_str_vec(s.column_text(8)?)
             if !targets.is_empty() && !host_vec_contains_str(targets, target_tag) && !host_vec_contains_str(targets, "all") {
                 continue
             }
-            let is_http = transport == "http" || transport == "sse"
-            if is_http && url.is_empty() { continue }
-            if !is_http && command.is_empty() { continue }
-            out.push(BrokerMcpServerSpec { name, is_http, command, args, url, env, headers })
+            let transport = broker_mcp_norm_transport(raw_tr, !url.is_empty())
+            if transport != "stdio" && url.is_empty() { continue }
+            if transport == "stdio" && command.is_empty() { continue }
+            out.push(BrokerMcpServerSpec { name, transport, command, args, url, env, headers, disabled_tools })
         }
     } {
         .Ok(_) => .Ok(out),
@@ -502,6 +507,7 @@ pub struct LocalProxyConfig {
     pub url: str
     pub env: Map<str, str>
     pub headers: Vec<(str, str)>
+    pub disabled_tools: Vec<str> = []
 }
 
 priv fn local_proxy_read_stdin_config() -> Option<LocalProxyConfig> needs { std.sys.Stdio } {
@@ -534,14 +540,16 @@ priv fn local_proxy_read_stdin_config() -> Option<LocalProxyConfig> needs { std.
                     }
                 }
             }
+            let url = acp_json_opt_str(doc, "url") ?? ""
             return .Some(LocalProxyConfig {
                 name: acp_json_opt_str(doc, "name") ?? "mcp",
-                transport: acp_json_opt_str(doc, "transport") ?? "stdio",
+                transport: broker_mcp_norm_transport(acp_json_opt_str(doc, "transport") ?? "", !url.is_empty()),
                 command: acp_json_opt_str(doc, "command") ?? "",
                 args: broker_parse_str_array_opt(doc, "args"),
-                url: acp_json_opt_str(doc, "url") ?? "",
+                url,
                 env,
                 headers,
+                disabled_tools: broker_parse_str_array_opt(doc, "disabledTools"),
             })
         }
         let got = try { std.sys.Stdio.read_in_max(mut buf, 16_384u64)? } catch { std.sys.IoError { .. } => 0u64 }
@@ -550,6 +558,182 @@ priv fn local_proxy_read_stdin_config() -> Option<LocalProxyConfig> needs { std.
             buf.push_byte('\n')
         }
     }
+}
+
+priv fn local_proxy_disabled_call_reply(id_raw: str, tool_name: str) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_raw("id", id_raw) ?? ()
+    w.key("result")
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", "The tool $tool_name is disabled.")
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", true)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn local_proxy_check_disabled_call_obj(
+    doc: std.json.Cursor,
+    disabled: Vec<str>,
+) -> Option<Option<str>> {
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    if (acp_json_opt_str(doc, "method") ?? "") != "tools/call" { return .None }
+    let .Some(params) = acp_json_opt_field(doc, "params") else { return .None }
+    let tool_name = acp_json_opt_str(params, "name") ?? ""
+    if tool_name.is_empty() || !host_vec_contains_str(disabled, tool_name) { return .None }
+    match acp_json_opt_field(doc, "id") {
+        .Some(id_c) => .Some(.Some(local_proxy_disabled_call_reply(ext_raw(id_c), tool_name))),
+        .None => .Some(.None),
+    }
+}
+
+/// Intercepts client JSON-RPC lines when `disabled` is non-empty:
+/// refuses `tools/call` targeting any disabled tool (single object or batch) with `isError: true`,
+/// returning `(forward_line_opt, immediate_reply_lines)`.
+pub fn local_proxy_intercept_client_line(line: str, disabled: Vec<str>) -> (Option<str>, Vec<str>) {
+    if disabled.is_empty() {
+        return (.Some(line.clone()), [])
+    }
+    let b = host_str_bytes(line)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return (.Some(line.clone()), []) }
+    let kind = acp_json_kind_or_null(doc)
+    if kind == .Object {
+        return match local_proxy_check_disabled_call_obj(doc, disabled) {
+            .Some(.Some(reply)) => (.None, [reply]),
+            .Some(.None) => (.None, []),
+            .None => (.Some(line.clone()), []),
+        }
+    }
+    if kind != .Array {
+        return (.Some(line.clone()), [])
+    }
+    let kept_raw: Vec<str> = []
+    let blocked_replies: Vec<str> = []
+    let any_blocked = false
+    let it = doc
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        match local_proxy_check_disabled_call_obj(el, disabled) {
+            .Some(.Some(reply)) => {
+                any_blocked = true
+                blocked_replies.push(reply)
+            },
+            .Some(.None) => { any_blocked = true },
+            .None => kept_raw.push(ext_raw(el)),
+        }
+    }
+    if !any_blocked {
+        return (.Some(line.clone()), [])
+    }
+    let fwd: Option<str> = if kept_raw.is_empty() {
+        .None
+    } else {
+        let w = std.json.Writer.with_capacity(line.len())
+        w.begin_array()
+        for i in 0..kept_raw.len() { w.raw(kept_raw[i]) ?? () }
+        w.end_array()
+        .Some(w.finish())
+    }
+    (fwd, blocked_replies)
+}
+
+priv fn local_proxy_filter_tools_obj(doc: std.json.Cursor, disabled: Vec<str>) -> Option<str> {
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    let .Some(res_c) = acp_json_opt_field(doc, "result") else { return .None }
+    if acp_json_kind_or_null(res_c) != .Object { return .None }
+    let .Some(tools_c) = acp_json_opt_field(res_c, "tools") else { return .None }
+    if acp_json_kind_or_null(tools_c) != .Array { return .None }
+
+    let kept_tools: Vec<str> = []
+    let dropped = false
+    let tit = tools_c
+    loop {
+        let .Some(te) = acp_json_next_elem(mut tit) else { break }
+        let tname = acp_json_opt_str(te, "name") ?? ""
+        if !tname.is_empty() && host_vec_contains_str(disabled, tname) {
+            dropped = true
+        } else {
+            kept_tools.push(ext_raw(te))
+        }
+    }
+    if !dropped { return .None }
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    let dit = doc
+    loop {
+        let .Some(f) = (dit.next_field() ?? .None) else { break }
+        let k = f.key_str() ?? ""
+        if k.is_empty() { continue }
+        if k != "result" {
+            w.field_raw(k, ext_raw(f.value)) ?? ()
+            continue
+        }
+        w.key("result")
+        w.begin_object()
+        let rit = f.value
+        loop {
+            let .Some(rf) = (rit.next_field() ?? .None) else { break }
+            let rk = rf.key_str() ?? ""
+            if rk.is_empty() { continue }
+            if rk != "tools" {
+                w.field_raw(rk, ext_raw(rf.value)) ?? ()
+                continue
+            }
+            w.key("tools")
+            w.begin_array()
+            for ti in 0..kept_tools.len() { w.raw(kept_tools[ti]) ?? () }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+/// Strips any tool listed in `disabled` from `tools/list` JSON-RPC replies (single object or batch).
+pub fn local_proxy_filter_server_reply(line: str, disabled: Vec<str>) -> str {
+    if disabled.is_empty() {
+        return line.clone()
+    }
+    let b = host_str_bytes(line)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return line.clone() }
+    let kind = acp_json_kind_or_null(doc)
+    if kind == .Object {
+        return local_proxy_filter_tools_obj(doc, disabled) ?? line.clone()
+    }
+    if kind != .Array {
+        return line.clone()
+    }
+    let items: Vec<str> = []
+    let changed = false
+    let it = doc
+    loop {
+        let .Some(el) = acp_json_next_elem(mut it) else { break }
+        match local_proxy_filter_tools_obj(el, disabled) {
+            .Some(filtered) => {
+                changed = true
+                items.push(filtered)
+            },
+            .None => items.push(ext_raw(el)),
+        }
+    }
+    if !changed { return line.clone() }
+    let w = std.json.Writer.with_capacity(line.len())
+    w.begin_array()
+    for i in 0..items.len() { w.raw(items[i]) ?? () }
+    w.end_array()
+    w.finish()
 }
 
 priv fn local_proxy_still_alive(parent_pid: u32, alive_file: str) -> bool needs { PtyFfi, std.sys.Fs } {
@@ -638,10 +822,20 @@ pub fn local_proxy_serve_stdio_conn(
             match try decode_line_frame(in_buf, max_line_bytes) {
                 .Ok(.Ready { line, consumed }) => {
                     in_buf.consume(consumed)
-                    let payload = host_str_bytes("$line\n")
-                    if (try child.write_all(payload.view_of())) is .Err(_) {
-                        child_eof = true
-                        break
+                    let (fwd_opt, blocked) = local_proxy_intercept_client_line(line, cfg.disabled_tools)
+                    for bi in 0..blocked.len() {
+                        if !local_proxy_write_all_fd(cfd, host_str_bytes("${blocked[bi]}\n")) {
+                            child_eof = true
+                            break
+                        }
+                    }
+                    if child_eof { break }
+                    if fwd_opt is .Some(fwd) {
+                        let payload = host_str_bytes("$fwd\n")
+                        if (try child.write_all(payload.view_of())) is .Err(_) {
+                            child_eof = true
+                            break
+                        }
                     }
                     progressed = true
                 },
@@ -654,10 +848,17 @@ pub fn local_proxy_serve_stdio_conn(
         }
         if peer_eof && !stdin_closed {
             if in_buf.len() > 0u64 {
-                let tail = host_str_bytes("${in_buf.into_str_lossy()}\n")
+                let tail_str = in_buf.into_str_lossy()
                 in_buf = std.bytes.Bytes.new()
-                if (try child.write_all(tail.view_of())) is .Err(_) {
-                    child_eof = true
+                let (fwd_opt, blocked) = local_proxy_intercept_client_line(tail_str, cfg.disabled_tools)
+                for bi in 0..blocked.len() {
+                    let _ = local_proxy_write_all_fd(cfd, host_str_bytes("${blocked[bi]}\n"))
+                }
+                if fwd_opt is .Some(fwd) {
+                    let tail = host_str_bytes("$fwd\n")
+                    if (try child.write_all(tail.view_of())) is .Err(_) {
+                        child_eof = true
+                    }
                 }
             }
             child.close_stdin()
@@ -674,11 +875,37 @@ pub fn local_proxy_serve_stdio_conn(
         } else if got > 0i64 {
             progressed = true
         }
-        if out_buf.len() > 0u64 {
-            if !local_proxy_write_all_fd(cfd, out_buf) {
-                break
+        if cfg.disabled_tools.is_empty() {
+            if out_buf.len() > 0u64 {
+                if !local_proxy_write_all_fd(cfd, out_buf) {
+                    break
+                }
+                out_buf.clear()
             }
-            out_buf.clear()
+        } else {
+            loop {
+                match try decode_line_frame(out_buf, max_line_bytes) {
+                    .Ok(.Ready { line, consumed }) => {
+                        out_buf.consume(consumed)
+                        let filtered = local_proxy_filter_server_reply(line, cfg.disabled_tools)
+                        if !local_proxy_write_all_fd(cfd, host_str_bytes("$filtered\n")) {
+                            child_eof = true
+                            break
+                        }
+                    },
+                    .Ok(.Incomplete) => break,
+                    .Err(_) => {
+                        child_eof = true
+                        break
+                    },
+                }
+            }
+            if child_eof && out_buf.len() > 0u64 {
+                let tail = out_buf.into_str_lossy()
+                out_buf = std.bytes.Bytes.new()
+                let filtered = local_proxy_filter_server_reply(tail, cfg.disabled_tools)
+                let _ = local_proxy_write_all_fd(cfd, host_str_bytes(filtered))
+            }
         }
         if !progressed {
             std.sys.Clock.sleep(std.time.millis(5))
@@ -703,6 +930,9 @@ pub fn local_proxy_forward_http_line(
     line: str,
     mut mcp_session_id: Option<str>,
 ) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let (fwd_opt, blocked) = local_proxy_intercept_client_line(line, cfg.disabled_tools)
+    let out: Vec<str> = blocked
+    let .Some(fwd) = fwd_opt else { return out }
     let hdrs: Vec<(str, str)> = []
     for i in 0..cfg.headers.len() {
         hdrs.push((cfg.headers[i].0.clone(), cfg.headers[i].1.clone()))
@@ -712,38 +942,45 @@ pub fn local_proxy_forward_http_line(
     if mcp_session_id is .Some(sid) && !sid.is_empty() {
         hdrs.push(("Mcp-Session-Id", sid.clone()))
     }
-    let resp = match lib_http_request("POST", cfg.url, hdrs, .Some(line.clone()), LOCAL_PROXY_HTTP_TIMEOUT_MS) {
+    let resp = match lib_http_request("POST", cfg.url, hdrs, .Some(fwd.clone()), LOCAL_PROXY_HTTP_TIMEOUT_MS) {
         .Ok(r) => r,
         .Err((_, msg)) => {
-            return mcp_jsonrpc_error_lines(mcp_jsonrpc_ids_of(line), BROKER_ERR_BRIDGE_DISCONNECTED, msg)
+            for e in mcp_jsonrpc_error_lines(mcp_jsonrpc_ids_of(fwd), BROKER_ERR_BRIDGE_DISCONNECTED, msg) {
+                out.push(e.clone())
+            }
+            return out
         },
     }
     if lib_http_header_get(resp.headers, "mcp-session-id") is .Some(nsid) && !nsid.trim().is_empty() {
         mcp_session_id = .Some(nsid.trim())
     }
     if resp.status == 202u16 || resp.status == 204u16 || resp.body.trim().is_empty() {
-        return []
+        return out
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
-        return mcp_jsonrpc_error_lines(
-            mcp_jsonrpc_ids_of(line),
+        for e in mcp_jsonrpc_error_lines(
+            mcp_jsonrpc_ids_of(fwd),
             BROKER_ERR_BRIDGE_DISCONNECTED,
             "MCP server HTTP ${resp.status}",
-        )
+        ) {
+            out.push(e.clone())
+        }
+        return out
     }
     let ctype = host_ascii_lower(lib_http_header_get(resp.headers, "content-type") ?? "")
-    let out: Vec<str> = []
     if ctype.contains("text/event-stream") {
         let (evs, _) = lib_mcp_sse_take_events("${resp.body}\n\n")
         for i in 0..evs.len() {
             let d = evs[i].data.trim()
-            if !d.is_empty() { out.push(d) }
+            if !d.is_empty() {
+                out.push(local_proxy_filter_server_reply(d, cfg.disabled_tools))
+            }
         }
         return out
     }
     let body_trimmed = resp.body.trim()
     if !body_trimmed.is_empty() {
-        out.push(body_trimmed)
+        out.push(local_proxy_filter_server_reply(body_trimmed, cfg.disabled_tools))
     }
     out
 }
@@ -802,6 +1039,520 @@ priv fn local_proxy_serve_http_conn(
             std.sys.Clock.sleep(std.time.millis(5))
         }
     }
+}
+
+priv struct LocalSseStream {
+    fd: i32
+    is_chunked: bool
+    raw_buf: str
+    curl_child: Option<std.sys.IoChild>
+}
+
+priv fn local_sse_close(move stream: LocalSseStream) needs { std.sys.Net, std.sys.Process } {
+    let LocalSseStream { fd, curl_child, .. } = move stream
+    if fd >= 0i32 {
+        host_fd_close(fd)
+    }
+    match move curl_child {
+        .Some(child) => child.abort(),
+        .None => (),
+    }
+}
+
+priv fn local_sse_read_events(
+    move stream: LocalSseStream,
+    mut sse_buf: str,
+) -> (LocalSseStream, Result<Vec<LibSseEvent>, bool>) needs { std.sys.Net } {
+    let LocalSseStream { fd, is_chunked, raw_buf, curl_child } = move stream
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let piece = ""
+    let closed = false
+    if fd >= 0i32 {
+        match host_fd_read(fd, mut chunk) {
+            .Done { n } if n > 0u64 => {
+                let s = chunk.into_str_lossy()
+                piece = if is_chunked {
+                    let combined = "$raw_buf$s"
+                    let decoded = lib_mcp_sse_decode_chunked_stream(mut combined)
+                    raw_buf = combined
+                    decoded
+                } else {
+                    s
+                }
+            },
+            .WouldBlock | .Done { .. } => (),
+            .Eof | .Err { .. } => closed = true,
+        }
+    } else {
+        match move curl_child {
+            .Some(child) => {
+                let got: i64 = try {
+                    child.read_stdout_within(mut chunk, 0u64)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                    std.sys.IoError { .. } => 0i64,
+                }
+                curl_child = .Some(move child)
+                if got == 0i64 {
+                    closed = true
+                } else if got > 0i64 {
+                    piece = chunk.into_str_lossy()
+                }
+            },
+            .None => {
+                curl_child = .None
+                closed = true
+            },
+        }
+    }
+    let next_stream = LocalSseStream { fd, is_chunked, raw_buf, curl_child: move curl_child }
+    if closed {
+        return (move next_stream, .Err(true))
+    }
+    if piece.is_empty() {
+        return (move next_stream, .Ok([]))
+    }
+    let appended = "$sse_buf$piece"
+    let (evs, rest) = lib_mcp_sse_take_events(appended)
+    sse_buf = rest
+    (move next_stream, .Ok(evs))
+}
+
+priv fn local_sse_open_stream(
+    cfg: LocalProxyConfig,
+    deadline_ns: u64,
+) -> Result<(LocalSseStream, Vec<LibSseEvent>, str), str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+} {
+    if lib_http_validate_headers(cfg.headers) is .Err(m) {
+        return .Err(m)
+    }
+    let parsed = match lib_http_parse_url(cfg.url) {
+        .Ok(u) => u,
+        .Err(m) => return .Err(m),
+    }
+    let is_lo = lib_http_is_loopback_host(parsed.host)
+    if !is_lo && lib_http_is_offline_env() {
+        return .Err("offline mode blocks non-loopback network request")
+    }
+    if parsed.scheme == "http" && is_lo {
+        let addr = match lib_http_connect_addr(parsed) {
+            .Ok(a) => a,
+            .Err(m) => return .Err(m),
+        }
+        let sock = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) {
+            .Ok(s) => s,
+            .Err(err) => {
+                let (_, d) = lib_http_classify_connect_err(err)
+                return .Err(d)
+            },
+        }
+        let sse_fd = std.os.into_raw(move sock)
+        let sf = std.os.from_raw(sse_fd)
+        std.sys.Net.set_nonblocking(sf, true) ?? ()
+        let _ = std.os.into_raw(move sf)
+        let req = std.bytes.Bytes.with_capacity(256)
+        req.push_str("GET ${parsed.path_and_query} HTTP/1.1\r\nHost: ${parsed.host}:${parsed.port}\r\nAccept: text/event-stream\r\n")
+        for i in 0..cfg.headers.len() {
+            req.push_str("${cfg.headers[i].0}: ${cfg.headers[i].1}\r\n")
+        }
+        req.push_str("\r\n")
+        if lib_http_write_all(sse_fd, req, deadline_ns) is .Err(m) {
+            host_fd_close(sse_fd)
+            return .Err(m)
+        }
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        let sep_opt: Option<(u64, u64)> = .None
+        loop {
+            if lib_http_find_hdr_sep(rx) is .Some(sp) {
+                sep_opt = .Some(sp)
+                break
+            }
+            match host_fd_read(sse_fd, mut rx) {
+                .Done { n } if n > 0u64 => continue,
+                .WouldBlock | .Done { .. } => {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        host_fd_close(sse_fd)
+                        return .Err("SSE handshake timed out")
+                    }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                },
+                .Eof => {
+                    host_fd_close(sse_fd)
+                    return .Err("SSE server closed connection before headers")
+                },
+                .Err { msg } => {
+                    host_fd_close(sse_fd)
+                    return .Err(msg.clone())
+                },
+            }
+        }
+        let .Some((sep_at, sep_len)) = sep_opt else {
+            host_fd_close(sse_fd)
+            return .Err("incomplete SSE HTTP response")
+        }
+        let head_b = std.bytes.Bytes.with_capacity(sep_at)
+        for k in 0..sep_at { head_b.push_byte(rx.byte(k)) }
+        let (status, hdrs) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+            .Ok(p) => p,
+            .Err(m) => {
+                host_fd_close(sse_fd)
+                return .Err(m)
+            },
+        }
+        if status < 200u16 || status >= 300u16 {
+            host_fd_close(sse_fd)
+            return .Err("SSE server answered HTTP $status")
+        }
+        rx.consume(sep_at + sep_len)
+        let te = host_ascii_lower(lib_http_header_get(hdrs, "transfer-encoding") ?? "")
+        let is_chunked = te.contains("chunked")
+        let raw_buf = ""
+        let init_body = rx.into_str_lossy()
+        let decoded = if is_chunked {
+            raw_buf = init_body
+            lib_mcp_sse_decode_chunked_stream(mut raw_buf)
+        } else {
+            init_body
+        }
+        let (evs, sse_buf) = lib_mcp_sse_take_events(decoded)
+        return .Ok((LocalSseStream { fd: sse_fd, is_chunked, raw_buf, curl_child: .None }, evs, sse_buf))
+    }
+
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return .Err("curl is unavailable for HTTPS SSE request")
+    }
+    let cmd = std.sys.command(curl_bin)
+    for arg in ["-N", "-q", "--silent", "--show-error", "--tlsv1.2", "--include", "--suppress-connect-headers", "-K", "-"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err(err.kind.message()),
+    }
+    let ccfg = std.bytes.Bytes.with_capacity(256)
+    ccfg.push_str("url = ${lib_http_curl_quote(cfg.url)}\n")
+    ccfg.push_str("header = ${lib_http_curl_quote("Accept: text/event-stream")}\n")
+    for i in 0..cfg.headers.len() {
+        ccfg.push_str("header = ${lib_http_curl_quote("${cfg.headers[i].0}: ${cfg.headers[i].1}")}\n")
+    }
+    if (try child.write_all(ccfg.view_of())) is .Err(err) {
+        child.abort()
+        return .Err(err.kind.message())
+    }
+    child.close_stdin()
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let status: u16 = 0
+    loop {
+        if lib_http_find_hdr_sep(rx) is .Some((sep_at, sep_len)) {
+            let head_b = std.bytes.Bytes.with_capacity(sep_at)
+            for k in 0..sep_at { head_b.push_byte(rx.byte(k)) }
+            let (st, _) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+                .Ok(p) => p,
+                .Err(m) => {
+                    child.abort()
+                    return .Err(m)
+                },
+            }
+            rx.consume(sep_at + sep_len)
+            if st >= 100u16 && st < 200u16 { continue }
+            status = st
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            return .Err("SSE handshake timed out")
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        let got: i64 = try {
+            child.read_stdout_within(mut rx, step)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            err => {
+                child.abort()
+                return .Err(err.kind.message())
+            },
+        }
+        if got == 0i64 { break }
+    }
+    if status < 200u16 || status >= 300u16 {
+        child.abort()
+        return .Err(if status == 0u16 { "incomplete SSE HTTP response" } else { "SSE server answered HTTP $status" })
+    }
+    let (evs, sse_buf) = lib_mcp_sse_take_events(rx.into_str_lossy())
+    .Ok((LocalSseStream { fd: -1i32, is_chunked: false, raw_buf: "", curl_child: .Some(move child) }, evs, sse_buf))
+}
+
+priv fn local_proxy_sse_post_line(
+    cfd: i32,
+    post_url: str,
+    post_hdrs: Vec<(str, str)>,
+    disabled: Vec<str>,
+    trimmed: str,
+    mut pending_ids: Vec<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let (fwd_opt, blocked) = local_proxy_intercept_client_line(trimmed, disabled)
+    for bi in 0..blocked.len() {
+        if !local_proxy_write_all_fd(cfd, host_str_bytes("${blocked[bi]}\n")) {
+            return false
+        }
+    }
+    let .Some(fwd) = fwd_opt else { return true }
+    let req_ids = mcp_jsonrpc_ids_of(fwd)
+    match lib_http_request("POST", post_url, post_hdrs, .Some(fwd.clone()), LOCAL_PROXY_HTTP_TIMEOUT_MS) {
+        .Ok(r) if r.status >= 200u16 && r.status < 300u16 => {
+            let rb = r.body.trim()
+            if r.status != 202u16 && r.status != 204u16 && (rb.starts_with("{") || rb.starts_with("[")) {
+                let filtered = local_proxy_filter_server_reply(rb, disabled)
+                return local_proxy_write_all_fd(cfd, host_str_bytes("$filtered\n"))
+            }
+            for rid in req_ids { pending_ids.push(rid.clone()) }
+            true
+        },
+        .Ok(r) => {
+            for e in mcp_jsonrpc_error_lines(req_ids, BROKER_ERR_BRIDGE_DISCONNECTED, "MCP SSE POST HTTP ${r.status}") {
+                if !local_proxy_write_all_fd(cfd, host_str_bytes("$e\n")) { return false }
+            }
+            true
+        },
+        .Err((_, msg)) => {
+            for e in mcp_jsonrpc_error_lines(req_ids, BROKER_ERR_BRIDGE_DISCONNECTED, msg) {
+                if !local_proxy_write_all_fd(cfd, host_str_bytes("$e\n")) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn local_proxy_remove_pending_ids(mut pending: Vec<str>, reply_line: str) {
+    if pending.is_empty() { return }
+    let rids = mcp_jsonrpc_ids_of(reply_line)
+    if rids.is_empty() { return }
+    let kept: Vec<str> = []
+    for i in 0..pending.len() {
+        if !host_vec_contains_str(rids, pending[i]) {
+            kept.push(pending[i].clone())
+        }
+    }
+    pending = move kept
+}
+
+priv fn local_proxy_sse_fail_client(cfd: i32, msg: str, max_line_bytes: u64) needs { std.sys.Net, std.sys.Clock } {
+    let inbox = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..20 {
+        match host_fd_read(cfd, mut inbox) {
+            .Done { n } if n > 0u64 => (),
+            .WouldBlock => {
+                if inbox.len() > 0u64 { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+            _ => break,
+        }
+    }
+    loop {
+        match try decode_line_frame(inbox, max_line_bytes) {
+            .Ok(.Ready { line, consumed }) => {
+                inbox.consume(consumed)
+                for e in mcp_jsonrpc_error_lines(mcp_jsonrpc_ids_of(line), BROKER_ERR_BRIDGE_DISCONNECTED, msg) {
+                    let _ = local_proxy_write_all_fd(cfd, host_str_bytes("$e\n"))
+                }
+            },
+            _ => break,
+        }
+    }
+    if inbox.len() > 0u64 {
+        let tail = inbox.into_str_lossy().trim()
+        if !tail.is_empty() {
+            for e in mcp_jsonrpc_error_lines(mcp_jsonrpc_ids_of(tail), BROKER_ERR_BRIDGE_DISCONNECTED, msg) {
+                let _ = local_proxy_write_all_fd(cfd, host_str_bytes("$e\n"))
+            }
+        }
+    }
+}
+
+/// Bridges a client UDS NDJSON stream over Legacy MCP SSE (`GET` -> `event: endpoint` -> `POST`),
+/// reusing `lib_mcp_sse_take_events` and applying `disabled_tools` filtering on both directions.
+pub fn local_proxy_serve_sse_conn(
+    cfd: i32,
+    cfg: LocalProxyConfig,
+    parent_pid: u32,
+    alive_file: str,
+    max_line_bytes: u64,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let connect_dl = std.sys.Clock.now() + 15_000_000_000u64
+    let open_res = local_sse_open_stream(cfg, connect_dl)
+    let (stream, init_evs, sse_buf) = match move open_res {
+        .Ok((s, evs, buf)) => (move s, move evs, move buf),
+        .Err(m) => {
+            local_proxy_sse_fail_client(cfd, m, max_line_bytes)
+            return
+        },
+    }
+    let post_url = ""
+    let queued_msgs: Vec<str> = []
+    for i in 0..init_evs.len() {
+        let ev = init_evs[i]
+        if ev.event == "endpoint" && !ev.data.is_empty() {
+            if lib_http_resolve_url(cfg.url, ev.data) is .Ok(u) && lib_http_same_origin(cfg.url, u) {
+                post_url = u
+            } else {
+                local_sse_close(move stream)
+                local_proxy_sse_fail_client(cfd, "SSE endpoint rejected (invalid or cross-origin)", max_line_bytes)
+                return
+            }
+        } else if (ev.event == "message" || ev.event.is_empty()) && !ev.data.trim().is_empty() {
+            queued_msgs.push(ev.data.trim())
+        }
+    }
+    while post_url.is_empty() && local_proxy_still_alive(parent_pid, alive_file) {
+        if std.sys.Clock.now() >= connect_dl {
+            local_sse_close(move stream)
+            local_proxy_sse_fail_client(cfd, "SSE server did not emit endpoint event in time", max_line_bytes)
+            return
+        }
+        let (next_stream, rd_res) = local_sse_read_events(move stream, mut sse_buf)
+        stream = move next_stream
+        match rd_res {
+            .Ok(evs) => {
+                if evs.is_empty() {
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+                for i in 0..evs.len() {
+                    let ev = evs[i]
+                    if ev.event == "endpoint" && !ev.data.is_empty() {
+                        if lib_http_resolve_url(cfg.url, ev.data) is .Ok(u) && lib_http_same_origin(cfg.url, u) {
+                            post_url = u
+                        } else {
+                            local_sse_close(move stream)
+                            local_proxy_sse_fail_client(cfd, "SSE endpoint rejected (invalid or cross-origin)", max_line_bytes)
+                            return
+                        }
+                    } else if (ev.event == "message" || ev.event.is_empty()) && !ev.data.trim().is_empty() {
+                        queued_msgs.push(ev.data.trim())
+                    }
+                }
+            },
+            .Err(_) => {
+                local_sse_close(move stream)
+                local_proxy_sse_fail_client(cfd, "SSE server closed before emitting endpoint", max_line_bytes)
+                return
+            },
+        }
+    }
+    if post_url.is_empty() {
+        local_sse_close(move stream)
+        return
+    }
+
+    let post_hdrs: Vec<(str, str)> = []
+    for i in 0..cfg.headers.len() {
+        post_hdrs.push((cfg.headers[i].0.clone(), cfg.headers[i].1.clone()))
+    }
+    post_hdrs.push(("Content-Type", "application/json"))
+
+    let pending_ids: Vec<str> = []
+    for i in 0..queued_msgs.len() {
+        let filtered = local_proxy_filter_server_reply(queued_msgs[i], cfg.disabled_tools)
+        if !local_proxy_write_all_fd(cfd, host_str_bytes("$filtered\n")) {
+            local_sse_close(move stream)
+            return
+        }
+    }
+
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let peer_eof = false
+    let peer_eof_dl: u64 = 0u64
+    let sse_closed = false
+    while !sse_closed && local_proxy_still_alive(parent_pid, alive_file) {
+        let progressed = false
+        let (next_stream, rd_res) = local_sse_read_events(move stream, mut sse_buf)
+        stream = move next_stream
+        match rd_res {
+            .Ok(evs) => {
+                for i in 0..evs.len() {
+                    let ev = evs[i]
+                    if ev.event == "endpoint" && !ev.data.is_empty() {
+                        if lib_http_resolve_url(cfg.url, ev.data) is .Ok(u) && lib_http_same_origin(cfg.url, u) {
+                            post_url = u
+                        }
+                    } else if ev.event == "message" || ev.event.is_empty() {
+                        let d = ev.data.trim()
+                        if !d.is_empty() {
+                            progressed = true
+                            local_proxy_remove_pending_ids(mut pending_ids, d)
+                            let filtered = local_proxy_filter_server_reply(d, cfg.disabled_tools)
+                            if !local_proxy_write_all_fd(cfd, host_str_bytes("$filtered\n")) {
+                                local_sse_close(move stream)
+                                return
+                            }
+                        }
+                    }
+                }
+            },
+            .Err(_) => {
+                sse_closed = true
+                if !pending_ids.is_empty() {
+                    for e in mcp_jsonrpc_error_lines(pending_ids, BROKER_ERR_BRIDGE_DISCONNECTED, "MCP SSE stream closed") {
+                        let _ = local_proxy_write_all_fd(cfd, host_str_bytes("$e\n"))
+                    }
+                }
+                break
+            },
+        }
+        if !peer_eof {
+            match host_fd_read(cfd, mut inbox) {
+                .Done { n } if n > 0u64 => progressed = true,
+                .Eof => {
+                    peer_eof = true
+                    peer_eof_dl = std.sys.Clock.now() + LOCAL_PROXY_HTTP_TIMEOUT_MS * 1_000_000u64
+                },
+                .Err { .. } => break,
+                _ => (),
+            }
+        }
+        loop {
+            match try decode_line_frame(inbox, max_line_bytes) {
+                .Ok(.Ready { line, consumed }) => {
+                    inbox.consume(consumed)
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() { continue }
+                    progressed = true
+                    if !local_proxy_sse_post_line(cfd, post_url, post_hdrs, cfg.disabled_tools, trimmed, mut pending_ids) {
+                        local_sse_close(move stream)
+                        return
+                    }
+                },
+                .Ok(.Incomplete) => break,
+                .Err(_) => {
+                    peer_eof = true
+                    break
+                },
+            }
+        }
+        if peer_eof {
+            if inbox.len() > 0u64 {
+                let tail = inbox.into_str_lossy().trim()
+                inbox = std.bytes.Bytes.new()
+                if !tail.is_empty() {
+                    let _ = local_proxy_sse_post_line(cfd, post_url, post_hdrs, cfg.disabled_tools, tail, mut pending_ids)
+                }
+            }
+            if pending_ids.is_empty() || std.sys.Clock.now() >= peer_eof_dl {
+                break
+            }
+        }
+        if !progressed {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    local_sse_close(move stream)
 }
 
 /// Entrypoint for `yuki-server mcp --local-proxy-socket <sock> --parent-pid <pid> [--alive-file <f>]`.
@@ -937,6 +1688,8 @@ pub fn host_mcp_run_local_proxy_server(
                 let cfd = std.os.into_raw(move cfd_owned)
                 if cfg.transport == "stdio" {
                     local_proxy_serve_stdio_conn(cfd, cfg, parent_pid, alive_file, max_line_bytes)
+                } else if cfg.transport == "sse" {
+                    local_proxy_serve_sse_conn(cfd, cfg, parent_pid, alive_file, max_line_bytes)
                 } else {
                     local_proxy_serve_http_conn(cfd, cfg, parent_pid, alive_file, max_line_bytes)
                 }

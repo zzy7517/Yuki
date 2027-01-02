@@ -934,6 +934,9 @@ priv fn host_api_dispatch_session_mcp_tool(
             agent_id: if ctx.agent_id.is_empty() { .None } else { .Some(ctx.agent_id.clone()) },
             agent_label,
             is_leader: ctx.eff_role == .GlobalLeader,
+            session_id: ctx.session_id.clone(),
+            bridge_id: ctx.bridge_id.clone(),
+            rpc_id_raw: id_raw.clone(),
         }
         if domain_browser_mcp_call_tool(db, mut rt, bctx, tname, ajson, now_ms) is .Some((res, evs)) {
             for ev in move evs { rt.recovered_events.push(move ev) }
@@ -1161,6 +1164,24 @@ pub fn host_api_flush_swarm_waiters(
         }
         inner.end_object()
         let reply_line = host_mcp_tool_result_rpc_line(id_raw, HostMcpToolCallResult.ok_text(inner.finish()))
+        let _ = host_api_send_session_mcp_write(mut rt, sid, bid, reply_line)
+        flushed.push((sid, bid, reply_line))
+    }
+    flushed
+}
+
+/// Flushes all resolved Scenario B deferred browser MCP replies (`browserHost.reply`, timeout,
+/// or node disconnect) over the matching live session's broker/remote `mcp.write` transport.
+pub fn host_api_flush_browser_mcp_waiters(
+    mut rt: HostRuntimeState,
+) -> Vec<(str, str, str)> needs { std.sys.Process } {
+    if rt.subs.browser.settled_mcp_replies.is_empty() {
+        return []
+    }
+    let settled = std.mem.replace(mut rt.subs.browser.settled_mcp_replies, [])
+    let flushed: Vec<(str, str, str)> = []
+    for item in move settled {
+        let (sid, bid, reply_line) = move item
         let _ = host_api_send_session_mcp_write(mut rt, sid, bid, reply_line)
         flushed.push((sid, bid, reply_line))
     }

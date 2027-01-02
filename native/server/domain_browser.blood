@@ -1221,7 +1221,7 @@ pub fn domain_browser_on_socket_drop(
     }
     for i in 0..owned_nodes.len() {
         let nid = owned_nodes[i]
-        let (_, evs) = dbrow_unregister_client_node_internal(db, nid, now_ms)
+        let (_, evs) = dbrow_unregister_client_node_internal(db, mut rt, nid, now_ms)
         rt.wire.event_ring.clear_target(dbrow_cmd_target(nid))
         for ev in move evs {
             rt.wire.event_ring.clear_target(ev.target)
@@ -1581,9 +1581,10 @@ pub fn domain_browser_correlate_client_result(
                                     for ev in move evs { events.push(move ev) }
                                 }
                                 if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
-                                    let frame = host_wire_encode_reply_err(rid, msg, .Some(code))
+                                    let frame = host_wire_encode_reply_err(rid, msg, .Some(code.clone()))
                                     settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
                                 }
+                                let _ = domain_browser_settle_mcp_waiter(db, mut rt, cmd_id, false, "", code, msg, now_ms, mut events)
                                 return .Ok((true, move events, settled))
                             },
                         }
@@ -1679,11 +1680,13 @@ pub fn domain_browser_correlate_client_result(
                 deferred_result_json = .Some(payload_raw.clone())
             }
         }
+        let res_j = deferred_result_json ?? payload_raw.clone()
         if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
-            let res_j = deferred_result_json ?? payload_raw.clone()
             let frame = host_wire_encode_reply_ok(rid, res_j)
             settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
         }
+        let mcp_res_j = if pending.kind == "open" { res_j } else { payload_raw.clone() }
+        let _ = domain_browser_settle_mcp_waiter(db, mut rt, cmd_id, true, mcp_res_j, "", "", now_ms, mut events)
     } else {
         // Error reply: if a deferred `open` failed, roll back the provisional tab and propagate real CDP/launch error!
         let err_code = match pdoc_opt {
@@ -1704,9 +1707,10 @@ pub fn domain_browser_correlate_client_result(
             }
         }
         if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
-            let frame = host_wire_encode_reply_err(rid, err_msg, .Some(err_code))
+            let frame = host_wire_encode_reply_err(rid, err_msg, .Some(err_code.clone()))
             settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
         }
+        let _ = domain_browser_settle_mcp_waiter(db, mut rt, cmd_id, false, "", err_code, err_msg, now_ms, mut events)
     }
     .Ok((true, move events, settled))
 }
@@ -1781,13 +1785,13 @@ pub fn domain_browser_sweep_pending_cmds(
                 }
             }
         }
+        let tmsg = "Client browser node '${cmd.node_id}' timed out executing '${cmd.kind}'"
         if cmd.request_id is .Some(rid) && cmd.caller_conn_id is .Some(cid) {
-            let msg = "Client browser node '${cmd.node_id}' timed out executing '${cmd.kind}'"
-            let frame = host_wire_encode_reply_err(rid, msg, .Some("browser_timeout"))
+            let frame = host_wire_encode_reply_err(rid, tmsg, .Some("browser_timeout"))
             settled.push(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd.command_id.clone(), frame_json: frame })
         }
+        let _ = domain_browser_settle_mcp_waiter(db, mut rt, cmd.command_id, false, "", "browser_timeout", tmsg, now_ms, mut events)
     }
-    let _ = rt
     (settled, move events)
 }
 

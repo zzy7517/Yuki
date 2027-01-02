@@ -624,8 +624,18 @@ test "W3C-5 M-096: yuki-browser MCP registration, Leader & policy.mcpTools gates
         assert host_vec_contains_str(names, "browser_list")
         assert host_vec_contains_str(names, "browser_tabs")
 
-        // 5. End-to-end JSON-RPC `tools/list` & `tools/call` via `domain_browser_mcp_route_jsonrpc`!
+        // 5. End-to-end JSON-RPC `tools/list` & `tools/call` via `domain_browser_mcp_route_jsonrpc`
+        //    backed by a real POSIX mock companion (no fabricated local-store fallback!).
+        let mock_agent_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "packages"), "browser-engine"), "bin")
+        std.sys.Fs.make_dir_all(mock_agent_dir)?
+        let mock_agent_path = std.path.join(mock_agent_dir, "browser-agent.mjs")
+        let mock_mcp_sh = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"ready\",\"registration\":{\"label\":\"McpMock\",\"platform\":\"linux\",\"arch\":\"x64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"],\"browserVersion\":\"Chromium 137.0\",\"capabilities\":{\"managed\":true,\"attach\":false,\"headless\":true,\"persistentProfiles\":true,\"maxTabs\":16,\"maxFrameBytes\":262144}}}'\nwhile IFS= read -r line; do\n  case \"$$line\" in *'\"type\":\"shutdown\"'*) exit 0 ;; esac\n  cid=$$(printf '%s' \"$$line\" | sed -n 's/.*\"commandId\":\"\\([^\"]*\\)\".*/\\1/p')\n  case \"$$line\" in\n    *'\"kind\":\"open\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"mcp-tab-1\",\"mode\":\"managed\",\"startedAt\":40002,\"state\":{\"browserId\":\"mcp-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://mcp.test\",\"title\":\"MCP Home\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":40002}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"navigate\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"action\",\"state\":{\"browserId\":\"mcp-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://mcp.test/docs\",\"title\":\"MCP Docs\",\"loading\":false,\"canGoBack\":true,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":40003},\"effects\":{\"urlChanged\":true,\"url\":\"https://mcp.test/docs\",\"title\":\"MCP Docs\",\"newConsoleErrors\":[],\"dialogsHandled\":[],\"openedTabIds\":[]}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"upload\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"action\",\"state\":{\"browserId\":\"mcp-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://mcp.test/docs\",\"title\":\"MCP Docs\",\"loading\":false,\"canGoBack\":true,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":40003},\"effects\":{\"urlChanged\":false,\"url\":\"https://mcp.test/docs\",\"title\":\"MCP Docs\",\"newConsoleErrors\":[],\"dialogsHandled\":[],\"openedTabIds\":[]}}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"screenshot\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"screenshot\",\"jpegBase64\":\"/9j/4AAQSkZJRgABAQAAAQAB/9k=\",\"width\":1280,\"height\":800,\"url\":\"https://mcp.test/docs\",\"title\":\"MCP Docs\"}}\\n' \"$$cid\"\n      ;;\n    *'\"kind\":\"close\"'*)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"close\",\"closed\":true}}\\n' \"$$cid\"\n      ;;\n    *)\n      printf '{\"type\":\"result\",\"commandId\":\"%s\",\"ok\":true,\"result\":{\"kind\":\"action\",\"state\":{\"browserId\":\"mcp-tab-1\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://mcp.test/docs\",\"title\":\"MCP Docs\",\"loading\":false,\"canGoBack\":true,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":40004},\"effects\":{\"urlChanged\":false,\"url\":\"https://mcp.test/docs\",\"title\":\"MCP Docs\",\"newConsoleErrors\":[],\"dialogsHandled\":[],\"openedTabIds\":[]}}}\\n' \"$$cid\"\n      ;;\n  esac\ndone\n"
+        w3c5_write_str_file(mock_agent_path, mock_mcp_sh)?
         let comps: Vec<DomainBrowserCompanion> = []
+        if domain_browser_companion_for_runtime(rt) is .Some(mc) {
+            comps.push(move mc)
+        }
+        assert comps.len() == 1u64
         defer { for c in move comps { domain_browser_companion_close(move c, 100u64) } }
 
         let (list_out, _) = match domain_browser_mcp_route_jsonrpc(
@@ -1106,7 +1116,8 @@ test "W3C-5 #24: persistent companion, MCP call_tool, smuggling defense, live dr
         assert acp_json_opt_i64(eobj, "code") == .Some(-32_602i64)
         assert (acp_json_opt_str(eobj, "message") ?? "").contains("bad\"tool\\line\ninject")
 
-        // #24 #11: Local-store MCP fallback shapes match `@yuki/client-contracts`!
+        // PM 271: Host node without a live companion MUST fail closed (`browser_unavailable`) —
+        // zero fabricated 1x1 JPEG screenshots or synthetic snapshots!
         let rt_local = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt_local) }
         let .Some((lo_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_open", "{\"url\":\"https://shape.test\"}", 60_050) else {
@@ -1122,19 +1133,15 @@ test "W3C-5 #24: persistent companion, MCP call_tool, smuggling defense, live dr
         let .Some((ls_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_snapshot", "{\"browserId\":\"$shape_bid\"}", 60_051) else {
             fail ServerError.Assertion { detail: "local snapshot failed" }
         }
-        assert ls_res.content_json.contains("\\\"tree\\\":") && ls_res.content_json.contains("\\\"truncated\\\":false") && ls_res.content_json.contains("\\\"delta\\\":false")
-        let .Some((ln_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_navigate", "{\"browserId\":\"$shape_bid\",\"url\":\"https://shape.test/2\"}", 60_052) else {
+        assert ls_res.is_error && ls_res.content_json.contains("browser_unavailable")
+        let .Some((lss_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_screenshot", "{\"browserId\":\"$shape_bid\"}", 60_052) else {
+            fail ServerError.Assertion { detail: "local screenshot failed" }
+        }
+        assert lss_res.is_error && lss_res.content_json.contains("browser_unavailable") && !lss_res.content_json.contains("image/jpeg")
+        let .Some((ln_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_navigate", "{\"browserId\":\"$shape_bid\",\"url\":\"https://shape.test/2\"}", 60_053) else {
             fail ServerError.Assertion { detail: "local nav failed" }
         }
-        assert ln_res.content_json.contains("\\\"newConsoleErrors\\\":[]") && ln_res.content_json.contains("\\\"dialogsHandled\\\":[]") && ln_res.content_json.contains("\\\"openedTabIds\\\":[]")
-        let .Some((lc_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_console", "{\"browserId\":\"$shape_bid\"}", 60_053) else {
-            fail ServerError.Assertion { detail: "local console failed" }
-        }
-        assert lc_res.content_json.contains("\\\"droppedCount\\\":0")
-        let .Some((lnet_res, _)) = domain_browser_mcp_call_tool(db, mut rt_local, ctx, "browser_network", "{\"browserId\":\"$shape_bid\"}", 60_054) else {
-            fail ServerError.Assertion { detail: "local network failed" }
-        }
-        assert lnet_res.content_json.contains("\\\"droppedCount\\\":0")
+        assert ln_res.is_error && ln_res.content_json.contains("browser_unavailable")
 
         // #24 #16 + #3 (outer `current_request_id`!) + #18 (`domain_browser_close_scope`):
         let cli_c = CallerContext.local(901u64, 60_060)
@@ -1431,5 +1438,123 @@ process.stdin.on("end", () => process.exit(0));
             rt.subs.browser.companion[0].active_tabs = 0u64
             assert !rt.subs.browser.has_active_io()
         }
+    }
+}
+
+test "PM 271 Browser MCP: Scenario B deferred client replies, timeout & disconnect settle real MCP JSON-RPC" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm271-brw")?
+        defer tmp.close_quiet()
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = w3c5_seed_workspace_db(db, ws1, ws2, 80_000)?
+        db.exec(
+            "INSERT INTO conversation (id, project_id, name, kind, task_id, workspace_task_id, deleted_at, created_at, updated_at)
+             VALUES ('conv-pm271', 'proj-w3c5', 'Task Chat', 'group', 'task-w1', NULL, NULL, 80000, 80000);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let cli_c = CallerContext.local(701u64, 80_000)
+        let cli_reg = "{\"nodeId\":\"cli-mcp-1\",\"label\":\"Desktop Client\",\"platform\":\"darwin\",\"arch\":\"arm64\",\"defaultMode\":\"managed\",\"supportedModes\":[\"managed\"],\"capabilities\":{\"managed\":true,\"attach\":false,\"headless\":false,\"persistentProfiles\":true,\"maxTabs\":8,\"maxFrameBytes\":262144}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "register", cli_reg, cli_c, 80_001) is .Some(.Ok { .. })
+
+        // 1. Deferred `browser_open` on Scenario B client node settles real `browserId` on `browserHost.reply`!
+        let ctx_open = DomainBrowserMcpContext {
+            conversation_id: .Some("conv-pm271"), task_id: .Some("task-w1"), directory_id: .None,
+            agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
+            session_id: "sess-mcp-1", bridge_id: "br-mcp-1", rpc_id_raw: "101",
+        }
+        let .Some((open_res, open_evs)) = domain_browser_mcp_call_tool(
+            db, mut rt, ctx_open, "browser_open", "{\"node\":\"cli-mcp-1\",\"url\":\"https://client-mcp.test\"}", 80_010,
+        ) else { fail ServerError.Assertion { detail: "client mcp open returned None" } }
+        assert open_res.deferred
+        assert rt.subs.browser.mcp_waiters.len() == 1u64
+        let (open_cmd, _) = w3c5_extract_cmd_id(open_evs)
+        let open_rep = "{\"kind\":\"result\",\"nodeId\":\"cli-mcp-1\",\"commandId\":\"$open_cmd\",\"ok\":true,\"result\":{\"kind\":\"open\",\"browserId\":\"cli-tab-real\",\"mode\":\"managed\",\"state\":{\"browserId\":\"cli-tab-real\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://client-mcp.test\",\"title\":\"Real Client Page\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":80015}}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", open_rep, cli_c, 80_015) is .Some(.Ok { .. })
+        assert rt.subs.browser.mcp_waiters.is_empty()
+        assert rt.subs.browser.settled_mcp_replies.len() == 1u64
+        let (o_sid, o_bid, o_line) = rt.subs.browser.settled_mcp_replies[0]
+        assert o_sid == "sess-mcp-1" && o_bid == "br-mcp-1"
+        assert o_line.contains("\"id\":101") && o_line.contains("cli-tab-real") && !o_line.contains("\"isError\":true")
+        rt.subs.browser.settled_mcp_replies.clear()
+
+        // 2. Deferred mutating `browser_navigate` holds `activeAgentOps == 1` until `browserHost.reply` settles it,
+        //    and deferred `browser_screenshot` settles real JPEG image + text content blocks!
+        let ctx_nav = DomainBrowserMcpContext {
+            conversation_id: .Some("conv-pm271"), task_id: .Some("task-w1"), directory_id: .None,
+            agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
+            session_id: "sess-mcp-1", bridge_id: "br-mcp-1", rpc_id_raw: "1020",
+        }
+        let .Some((nav_res, nav_evs)) = domain_browser_mcp_call_tool(
+            db, mut rt, ctx_nav, "browser_navigate", "{\"browserId\":\"cli-tab-real\",\"url\":\"https://client-mcp.test/p2\"}", 80_018,
+        ) else { fail ServerError.Assertion { detail: "client mcp navigate returned None" } }
+        assert nav_res.deferred
+        let t_mid = dbrow_get_tab(db, "cli-tab-real") ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert t_mid.active_agent_ops == 1i64
+        let (nav_cmd, _) = w3c5_extract_cmd_id(nav_evs)
+        let nav_rep = "{\"kind\":\"result\",\"nodeId\":\"cli-mcp-1\",\"commandId\":\"$nav_cmd\",\"ok\":true,\"result\":{\"kind\":\"action\",\"state\":{\"browserId\":\"cli-tab-real\",\"control\":\"idle\",\"secretTaint\":false,\"url\":\"https://client-mcp.test/p2\",\"title\":\"Page 2\",\"loading\":false,\"canGoBack\":true,\"canGoForward\":false,\"consoleErrorCount\":0,\"viewport\":{\"width\":1280,\"height\":800,\"dpr\":1},\"viewerCount\":0,\"updatedAt\":80019},\"effects\":{\"urlChanged\":true,\"url\":\"https://client-mcp.test/p2\",\"title\":\"Page 2\",\"newConsoleErrors\":[],\"dialogsHandled\":[],\"openedTabIds\":[]}}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", nav_rep, cli_c, 80_019) is .Some(.Ok { .. })
+        let t_done = dbrow_get_tab(db, "cli-tab-real") ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert t_done.active_agent_ops == 0i64 && t_done.control == "idle"
+        assert rt.subs.browser.settled_mcp_replies.len() == 1u64
+        rt.subs.browser.settled_mcp_replies.clear()
+
+        let ctx_ss = DomainBrowserMcpContext {
+            conversation_id: .Some("conv-pm271"), task_id: .Some("task-w1"), directory_id: .None,
+            agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
+            session_id: "sess-mcp-1", bridge_id: "br-mcp-1", rpc_id_raw: "102",
+        }
+        let .Some((ss_res, ss_evs)) = domain_browser_mcp_call_tool(
+            db, mut rt, ctx_ss, "browser_screenshot", "{\"browserId\":\"cli-tab-real\"}", 80_020,
+        ) else { fail ServerError.Assertion { detail: "client mcp screenshot returned None" } }
+        assert ss_res.deferred
+        let (ss_cmd, _) = w3c5_extract_cmd_id(ss_evs)
+        let ss_rep = "{\"kind\":\"result\",\"nodeId\":\"cli-mcp-1\",\"commandId\":\"$ss_cmd\",\"ok\":true,\"result\":{\"kind\":\"screenshot\",\"jpegBase64\":\"REAL_CLIENT_JPEG_B64\",\"width\":1024,\"height\":768,\"url\":\"https://client-mcp.test\",\"title\":\"Real Client Page\"}}"
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "reply", ss_rep, cli_c, 80_025) is .Some(.Ok { .. })
+        assert rt.subs.browser.settled_mcp_replies.len() == 1u64
+        let (_, _, ss_line) = rt.subs.browser.settled_mcp_replies[0]
+        assert ss_line.contains("\"id\":102") && ss_line.contains("\"type\":\"image\"") && ss_line.contains("REAL_CLIENT_JPEG_B64")
+        rt.subs.browser.settled_mcp_replies.clear()
+
+        // 3. Deferred `browser_snapshot` settles `browser_timeout` + releases `activeAgentOps` on 30s sweep!
+        let ctx_to = DomainBrowserMcpContext {
+            conversation_id: .Some("conv-pm271"), task_id: .Some("task-w1"), directory_id: .None,
+            agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
+            session_id: "sess-mcp-1", bridge_id: "br-mcp-1", rpc_id_raw: "103",
+        }
+        let .Some((to_res, _)) = domain_browser_mcp_call_tool(
+            db, mut rt, ctx_to, "browser_snapshot", "{\"browserId\":\"cli-tab-real\"}", 80_030,
+        ) else { fail ServerError.Assertion { detail: "client mcp snapshot returned None" } }
+        assert to_res.deferred
+        let (_, _) = domain_browser_sweep_pending_cmds(db, mut rt, 111_000)
+        let t_after_to = dbrow_get_tab(db, "cli-tab-real") ?? fail ServerError.Assertion { detail: "missing tab" }
+        assert t_after_to.active_agent_ops == 0i64
+        assert rt.subs.browser.settled_mcp_replies.len() == 1u64
+        let (_, _, to_line) = rt.subs.browser.settled_mcp_replies[0]
+        assert to_line.contains("\"id\":103") && to_line.contains("\"isError\":true") && to_line.contains("browser_timeout")
+        rt.subs.browser.settled_mcp_replies.clear()
+
+        // 4. Client node disconnect fails any in-flight MCP waiter with `browser_unavailable`!
+        let ctx_dc = DomainBrowserMcpContext {
+            conversation_id: .Some("conv-pm271"), task_id: .Some("task-w1"), directory_id: .None,
+            agent_id: .Some("ag-w3c5"), agent_label: .Some("Worker"), is_leader: false,
+            session_id: "sess-mcp-1", bridge_id: "br-mcp-1", rpc_id_raw: "104",
+        }
+        let .Some((dc_res, _)) = domain_browser_mcp_call_tool(
+            db, mut rt, ctx_dc, "browser_click", "{\"browserId\":\"cli-tab-real\",\"ref\":\"@e1\"}", 112_000,
+        ) else { fail ServerError.Assertion { detail: "client mcp click returned None" } }
+        assert dc_res.deferred
+        assert domain_browser_dispatch(db, mut rt, "browserHost", "unregister", "{\"nodeId\":\"cli-mcp-1\"}", cli_c, 112_010) is .Some(.Ok { .. })
+        assert rt.subs.browser.mcp_waiters.is_empty()
+        assert rt.subs.browser.settled_mcp_replies.len() == 1u64
+        let (_, _, dc_line) = rt.subs.browser.settled_mcp_replies[0]
+        assert dc_line.contains("\"id\":104") && dc_line.contains("\"isError\":true") && dc_line.contains("browser_unavailable")
     }
 }

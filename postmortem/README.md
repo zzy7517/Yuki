@@ -318,3 +318,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 268  | 2027-01-02 | [Claude Leader、任务回复、远端停止与对话控制等 10 处退化](268-turns-acp-leader-task-reply-and-control-parity.md)                       | 本地排查          |
 | 269  | 2027-01-02 | [Blood 主机任务、蜂群与远端定时存在六处行为回退](269-blood-tasks-swarms-schedules-parity.md)                                           | 迁移对照审计      |
 | 270  | 2027-01-02 | [独立 Blood 主机托管升级回滚及 SSH 额度、Devbox 与多目录工作区退化](270-blood-ssh-infra-upgrade-devbox-parity.md)                      | 本地排查          |
+| 271  | 2027-01-02 | [独立 Blood 主机浏览器 MCP 假回退、目录 MCP 策略/SSE 缺失、插件事件断连与草稿/LAN 清理漂移](271-blood-features-parity-hardening.md)    | Blood 迁移对账    |

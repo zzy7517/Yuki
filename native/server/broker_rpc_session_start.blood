@@ -219,10 +219,12 @@ priv fn broker_parse_mcp_server_specs(opts: std.json.Cursor) -> Vec<BrokerMcpSer
         if name.is_empty() {
             continue
         }
-        let is_http = (acp_json_opt_str(el, "type") ?? "") == "http" || acp_json_opt_str(el, "url").is_some()
+        let url = acp_json_opt_str(el, "url") ?? ""
+        let raw_type = acp_json_opt_str(el, "type") ?? (acp_json_opt_str(el, "transport") ?? "")
+        let transport = broker_mcp_norm_transport(raw_type, !url.is_empty())
         let command = acp_json_opt_str(el, "command") ?? ""
         let args = broker_parse_str_array_opt(el, "args")
-        let url = acp_json_opt_str(el, "url") ?? ""
+        let disabled_tools = broker_parse_str_array_opt(el, "disabledTools")
         let env: Map<str, str> = Map.new()
         if acp_json_opt_field(el, "env") is .Some(ev) && acp_json_kind_or_null(ev) == .Object {
             let ecur = ev
@@ -249,7 +251,7 @@ priv fn broker_parse_mcp_server_specs(opts: std.json.Cursor) -> Vec<BrokerMcpSer
                 }
             }
         }
-        out.push(BrokerMcpServerSpec { name, is_http, command, args, url, env, headers })
+        out.push(BrokerMcpServerSpec { name, transport, command, args, url, env, headers, disabled_tools })
     }
     out
 }
@@ -426,11 +428,11 @@ priv fn broker_load_runtime_library_mcp_specs(
         if acp_json_kind_or_null(el) != .Object { continue }
         let name = acp_json_opt_str(el, "name") ?? ""
         if name.is_empty() { continue }
-        let tr = acp_json_opt_str(el, "transport") ?? "stdio"
-        let is_http = tr == "http" || tr == "sse"
+        let url = acp_json_opt_str(el, "url") ?? ""
+        let transport = broker_mcp_norm_transport(acp_json_opt_str(el, "transport") ?? "", !url.is_empty())
         let command = acp_json_opt_str(el, "command") ?? ""
         let args = broker_parse_str_array_opt(el, "args")
-        let url = acp_json_opt_str(el, "url") ?? ""
+        let disabled_tools = broker_parse_str_array_opt(el, "disabledTools")
         let env: Map<str, str> = Map.new()
         if acp_json_opt_field(el, "env") is .Some(ev) && acp_json_kind_or_null(ev) == .Object {
             let ec = ev
@@ -453,7 +455,7 @@ priv fn broker_load_runtime_library_mcp_specs(
                 }
             }
         }
-        out.push(BrokerMcpServerSpec { name, is_http, command, args, url, env, headers })
+        out.push(BrokerMcpServerSpec { name, transport, command, args, url, env, headers, disabled_tools })
     }
     .Ok(out)
 }
@@ -779,28 +781,7 @@ priv fn broker_handle_session_start(
     )
     let local_to_bridge: Vec<BrokerMcpServerSpec> = selected_mcp.local
     for di in 0..selected_mcp.direct.len() {
-        let d = selected_mcp.direct[di]
-        if d.is_http && d.headers.len() > 0u64 {
-            local_to_bridge.push(BrokerMcpServerSpec {
-                name: d.name.clone(),
-                is_http: d.is_http,
-                command: d.command.clone(),
-                args: d.args.clone(),
-                url: d.url.clone(),
-                env: d.env.clone(),
-                headers: d.headers.clone(),
-            })
-        } else {
-            bridged_specs.push(BrokerMcpServerSpec {
-                name: d.name.clone(),
-                is_http: d.is_http,
-                command: d.command.clone(),
-                args: d.args.clone(),
-                url: d.url.clone(),
-                env: d.env.clone(),
-                headers: d.headers.clone(),
-            })
-        }
+        bridged_specs.push(mcp_clone_spec(selected_mcp.direct[di]))
     }
     let started_local_proxies = false
     if !local_to_bridge.is_empty() {
@@ -814,16 +795,7 @@ priv fn broker_handle_session_start(
             .Ok(proxy_specs) => {
                 started_local_proxies = true
                 for pi in 0..proxy_specs.len() {
-                    let ps = proxy_specs[pi]
-                    bridged_specs.push(BrokerMcpServerSpec {
-                        name: ps.name.clone(),
-                        is_http: ps.is_http,
-                        command: ps.command.clone(),
-                        args: ps.args.clone(),
-                        url: ps.url.clone(),
-                        env: ps.env.clone(),
-                        headers: ps.headers.clone(),
-                    })
+                    bridged_specs.push(mcp_clone_spec(proxy_specs[pi]))
                 }
             },
             .Err(emsg) => {

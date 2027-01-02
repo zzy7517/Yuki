@@ -754,15 +754,24 @@ pub fn BrokerMcpBridges.write_status_json(m: BrokerMcpBridges, mut w: std.json.W
 // `selectMcpServers` & `machineOptions` (`apps/remote/src/daemon/permissions.ts`)
 // ============================================================================
 
+/// Normalizes MCP transport wire values (`"stdio" | "http" | "sse"`).
+pub fn broker_mcp_norm_transport(raw: str, has_url: bool) -> str {
+    let low = host_ascii_lower(raw.trim())
+    if low == "sse" { return "sse" }
+    if low == "http" || (low.is_empty() && has_url) { return "http" }
+    "stdio"
+}
+
 /// Structured MCP server specification parsed from `session.start` `options.mcpServers`.
 pub struct BrokerMcpServerSpec {
     pub name: str
-    pub is_http: bool
+    pub transport: str = "stdio"
     pub command: str
     pub args: Vec<str>
     pub url: str
     pub env: Map<str, str>
     pub headers: Map<str, str>
+    pub disabled_tools: Vec<str> = []
 }
 
 pub struct BrokerSelectedMcpServers {
@@ -771,21 +780,22 @@ pub struct BrokerSelectedMcpServers {
     pub direct: Vec<BrokerMcpServerSpec>
 }
 
-priv fn mcp_clone_spec(s: BrokerMcpServerSpec) -> BrokerMcpServerSpec {
+pub fn mcp_clone_spec(s: BrokerMcpServerSpec) -> BrokerMcpServerSpec {
     BrokerMcpServerSpec {
         name: s.name.clone(),
-        is_http: s.is_http,
+        transport: s.transport.clone(),
         command: s.command.clone(),
         args: s.args.clone(),
         url: s.url.clone(),
         env: s.env.clone(),
         headers: s.headers.clone(),
+        disabled_tools: s.disabled_tools.clone(),
     }
 }
 
 priv fn mcp_with_login_env(s: BrokerMcpServerSpec, login_overlay: Map<str, str>) -> BrokerMcpServerSpec {
     let out = mcp_clone_spec(s)
-    if out.is_http || login_overlay.len() == 0u64 {
+    if out.transport != "stdio" || login_overlay.len() == 0u64 {
         return out
     }
     let merged: Map<str, str> = login_overlay.clone()
@@ -804,11 +814,14 @@ pub struct BrokerMcpSelectOptions {
     pub can_bridge_local_stdio: bool
 }
 
-/// Exact port of `selectMcpServers()` (`apps/remote/src/daemon/permissions.ts`):
+/// Single authoritative routing policy for `session.start` MCP servers:
 /// - Leader launches receive empty `local` and `direct` (only the host's `yuki` bridge may be added).
-/// - For `host_build && can_bridge_local_stdio`, caller-supplied stdio servers carrying non-empty `env`
-///   are moved to `local` (credential-free socket bridge) with `login_overlay` merged underneath.
-/// - Catalog servers are routed to `local` when `can_bridge_local_stdio`, else `direct`.
+/// - Servers carrying `disabled_tools` or Legacy `sse` transport ALWAYS route through the local UDS
+///   proxy (both local broker and remote daemon) so `tools/list` filtering, `tools/call` refusal,
+///   and Legacy SSE `GET -> endpoint -> POST` bridging are enforced uniformly.
+/// - For `host_build && can_bridge_local_stdio`, credential-bearing `given` servers move to `local`.
+/// - Catalog servers route to `local` when `can_bridge_local_stdio`, Legacy `sse`, `disabled_tools`
+///   non-empty, or remote HTTP/SSE carrying `headers`; otherwise `direct`.
 pub fn broker_select_mcp_servers(
     given: Vec<BrokerMcpServerSpec>,
     catalog: Vec<BrokerMcpServerSpec>,
@@ -824,24 +837,25 @@ pub fn broker_select_mcp_servers(
     }
     let kept: Vec<BrokerMcpServerSpec> = []
     let local: Vec<BrokerMcpServerSpec> = []
-    if opts.host_build && opts.can_bridge_local_stdio {
-        for i in 0..given.len() {
-            let s = given[i]
-            if (!s.is_http && s.env.len() > 0u64) || (s.is_http && s.headers.len() > 0u64) {
-                local.push(mcp_with_login_env(s, login_overlay))
-            } else {
-                kept.push(mcp_clone_spec(s))
-            }
-        }
-    } else {
-        for i in 0..given.len() {
-            kept.push(mcp_clone_spec(given[i]))
+    for i in 0..given.len() {
+        let s = given[i]
+        let cred_bridge = opts.host_build && opts.can_bridge_local_stdio
+            && ((s.transport == "stdio" && s.env.len() > 0u64) || (s.transport != "stdio" && s.headers.len() > 0u64))
+        let policy_bridge = s.transport == "sse" || !s.disabled_tools.is_empty()
+        if cred_bridge || policy_bridge {
+            local.push(mcp_with_login_env(s, login_overlay))
+        } else {
+            kept.push(mcp_clone_spec(s))
         }
     }
     let direct: Vec<BrokerMcpServerSpec> = []
     for i in 0..catalog.len() {
         let overlaid = mcp_with_login_env(catalog[i], login_overlay)
-        if opts.can_bridge_local_stdio {
+        if opts.can_bridge_local_stdio
+            || overlaid.transport == "sse"
+            || !overlaid.disabled_tools.is_empty()
+            || (overlaid.transport != "stdio" && overlaid.headers.len() > 0u64)
+        {
             local.push(move overlaid)
         } else {
             direct.push(move overlaid)
@@ -887,12 +901,13 @@ pub fn broker_host_mcp_server_specs(
     for i in 0..servers.len() {
         out.push(BrokerMcpServerSpec {
             name: servers[i].name.clone(),
-            is_http: false,
+            transport: "stdio",
             command: exec_path.clone(),
             args: ["mcp", "--bridge", servers[i].bridge_id.clone(), "--root", root.clone()],
             url: "",
             env: Map.new(),
             headers: Map.new(),
+            disabled_tools: [],
         })
     }
     out
@@ -906,8 +921,8 @@ pub fn broker_encode_acp_mcp_servers_json(specs: Vec<BrokerMcpServerSpec>) -> st
         let s = specs[i]
         w.begin_object()
         w.field_str("name", s.name)
-        if s.is_http {
-            w.field_str("type", "http")
+        if s.transport != "stdio" {
+            w.field_str("type", if s.transport == "sse" { "sse" } else { "http" })
             w.field_str("url", s.url)
             w.key("headers")
             w.begin_array()

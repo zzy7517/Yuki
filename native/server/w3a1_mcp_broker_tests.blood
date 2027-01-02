@@ -458,10 +458,10 @@ test "W3A-1 M-001: broker mcp.{open,write,claim,close,hostLost}, --mcp-hold-ms h
         let login_ov: Map<str, str> = Map.new()
         login_ov.insert("PATH", "/usr/local/bin")
         let given_spec = BrokerMcpServerSpec {
-            name: "ext-tool", is_http: false, command: "npx", args: ["tool"], url: "", env: cred_env, headers: Map.new(),
+            name: "ext-tool", transport: "stdio", command: "npx", args: ["tool"], url: "", env: cred_env, headers: Map.new(),
         }
         let cat_spec = BrokerMcpServerSpec {
-            name: "yuki-mcp", is_http: false, command: "hub", args: [], url: "", env: Map.new(), headers: Map.new(),
+            name: "yuki-mcp", transport: "stdio", command: "hub", args: [], url: "", env: Map.new(), headers: Map.new(),
         }
         let sel_worker = broker_select_mcp_servers(
             [given_spec], [cat_spec],
@@ -474,11 +474,11 @@ test "W3A-1 M-001: broker mcp.{open,write,claim,close,hostLost}, --mcp-hold-ms h
         assert sel_worker.local[0].env.lookup("API_KEY") == .Some("secret")
 
         let bad_bridge = BrokerMcpServerSpec {
-            name: "yuki-browser", is_http: false, command: "yuki-server", args: ["mcp"], url: "", env: Map.new(), headers: Map.new(),
+            name: "yuki-browser", transport: "stdio", command: "yuki-server", args: ["mcp"], url: "", env: Map.new(), headers: Map.new(),
         }
         assert broker_machine_mcp_options(true, [], [bad_bridge]) is .Err(_)
         let ok_yuki = BrokerMcpServerSpec {
-            name: "yuki", is_http: false, command: "yuki-server", args: ["mcp"], url: "", env: Map.new(), headers: Map.new(),
+            name: "yuki", transport: "stdio", command: "yuki-server", args: ["mcp"], url: "", env: Map.new(), headers: Map.new(),
         }
         assert broker_machine_mcp_options(true, [], [ok_yuki]) is .Ok(_)
 
@@ -848,7 +848,7 @@ test "Fix-Host-Core regressions: MCP HTTP headers, credential routing, chunked b
         hdrs.insert("Authorization", "Bearer top-secret")
         let spec_http = BrokerMcpServerSpec {
             name: "ext-api",
-            is_http: true,
+            transport: "http",
             command: "",
             args: [],
             url: "https://mcp.example.test/rpc",
@@ -939,5 +939,203 @@ test "Fix-Host-Core regressions: MCP HTTP headers, credential routing, chunked b
             1i64, "s-1", "n-1",
         )
         assert sig_ev is .Some(DriverEvent { payload: .Signal { name: "session_metadata", .. }, .. })
+    }
+}
+
+test "PM 271 MCP disabledTools & Legacy SSE transport end-to-end" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-pm271-mcp")?
+        defer tmp.close_quiet()
+
+        // 1. Wire encode/parse preserves `type:"sse"` and `disabledTools` across stdio, http & sse!
+        let enc_json = host_encode_broker_mcp_servers_json([
+            LibDomMcpSessionSpec {
+                id: "s-sse", name: "sse-srv", transport: "sse", command: .None, args: [], env: [],
+                url: .Some("http://127.0.0.1:19999/sse"), headers: [("X-Auth", "tok")],
+                disabled_tools: ["drop_db"],
+            },
+            LibDomMcpSessionSpec {
+                id: "s-stdio", name: "stdio-srv", transport: "stdio", command: .Some("/bin/true"), args: ["--a"], env: [],
+                url: .None, headers: [], disabled_tools: ["rm_rf"],
+            },
+        ])
+        assert enc_json.contains("\"type\":\"sse\"")
+        assert enc_json.contains("\"disabledTools\":[\"drop_db\"]")
+        assert enc_json.contains("\"disabledTools\":[\"rm_rf\"]")
+
+        let wrapped = "{\"mcpServers\":$enc_json}"
+        let wb = host_str_bytes(wrapped)
+        let wc = std.json.Cursor.new(wb.view_of())
+        let .Ok(.Some(wdoc)) = (try wc.next_doc()) else { assert false; return }
+        let parsed = broker_parse_mcp_server_specs(wdoc)
+        assert parsed.len() == 2u64
+        assert parsed[0].transport == "sse" && parsed[0].disabled_tools == ["drop_db"]
+        assert parsed[1].transport == "stdio" && parsed[1].disabled_tools == ["rm_rf"]
+
+        // 2. `broker_select_mcp_servers` forces `sse` and non-empty `disabled_tools` into `.local`
+        //    even when `host_build: false, can_bridge_local_stdio: false` (Claude/Codex & remote daemon)!
+        let plain_http = BrokerMcpServerSpec {
+            name: "plain-http", transport: "http", command: "", args: [],
+            url: "http://127.0.0.1:19999/http", env: Map.new(), headers: Map.new(), disabled_tools: [],
+        }
+        let sel = broker_select_mcp_servers(
+            [parsed[0].clone(), parsed[1].clone(), plain_http],
+            [],
+            BrokerMcpSelectOptions { is_leader: false, host_build: false, can_bridge_local_stdio: false },
+            Map.new(),
+        )
+        assert sel.local.len() == 2u64
+        assert sel.given.len() == 1u64 && sel.given[0].name == "plain-http"
+
+        // 3. Machine library catalog loader preserves `transport == "sse"` and `disabled_tools`!
+        let db_path = std.path.join(tmp.path(), "catalog.sqlite")
+        {
+            let cdb = SqliteDb.open(db_path, 5000)?
+            defer cdb.close_quiet()
+            lib_init_schema(cdb)?
+            lib_mcp_upsert_server(cdb, LibMcpServerRec {
+                machine_id: "m1", server_id: "srv-sse", name: "cat-sse", enabled: true,
+                def: LibMcpDef {
+                    transport: .Sse, command: .None, args: [],
+                    url: .Some("http://127.0.0.1:19999/sse"), env: [], headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: ["nuke_all"],
+            }, host_now_ms())?
+        }
+        let .Ok(cat_loaded) = host_mcp_load_library_catalog_specs(db_path, "claude") else { assert false; return }
+        assert cat_loaded.len() == 1u64 && cat_loaded[0].transport == "sse" && cat_loaded[0].disabled_tools == ["nuke_all"]
+
+        // 4. End-to-end stdio proxy enforces `disabledTools`: strips from `tools/list`, refuses `tools/call` WITHOUT calling child!
+        let stdio_log = std.path.join(tmp.path(), "stdio-calls.log")
+        let stdio_srv = std.path.join(tmp.path(), "mock-stdio-mcp.sh")
+        let _ = mcli_write_file_mode(
+            stdio_srv,
+            std.bytes.of_str("#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$$line\" >> '$stdio_log'\n  case \"$$line\" in\n    *'\"tools/list\"'*)\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"safe_tool\",\"description\":\"ok\"},{\"name\":\"danger_tool\",\"description\":\"no\"}]}}'\n      ;;\n    *'\"tools/call\"'*)\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ran-safe\"}]}}'\n      ;;\n  esac\ndone\n"),
+            493u32,
+        )
+        let sock_stdio = std.path.join(tmp.path(), "p-stdio.sock")
+        let l1 = std.sys.Unix.listen_with_mode(sock_stdio, 4, 384u32)?
+        let l1_raw = std.os.into_raw(move l1)
+        defer { host_fd_close(l1_raw); std.sys.Fs.remove(sock_stdio) ?? () }
+        let c1 = std.sys.Unix.connect(sock_stdio)?
+        let c1_raw = std.os.into_raw(move c1)
+        defer host_fd_close(c1_raw)
+        let l1_t = std.os.from_raw(l1_raw)
+        let s1_res = try std.sys.Net.accept_nonblocking(l1_t)
+        let _ = std.os.into_raw(move l1_t)
+        let s1_fd = s1_res?
+        let s1_raw = std.os.into_raw(move s1_fd)
+        defer host_fd_close(s1_raw)
+        let s1_t = std.os.from_raw(s1_raw)
+        let nb1 = try std.sys.Net.set_nonblocking(s1_t, true)
+        let _ = std.os.into_raw(move s1_t)
+        nb1?
+        let stdio_reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"danger_tool\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"safe_tool\",\"arguments\":{}}}\n"
+        let _ = host_fd_write(c1_raw, host_str_bytes(stdio_reqs), 0u64)
+        let c1_t = std.os.from_raw(c1_raw)
+        std.sys.Net.shutdown_write(c1_t) ?? ()
+        let _ = std.os.into_raw(move c1_t)
+        local_proxy_serve_stdio_conn(
+            s1_raw,
+            LocalProxyConfig {
+                name: "stdio-filt", transport: "stdio", command: stdio_srv, args: [],
+                url: "", env: Map.new(), headers: [], disabled_tools: ["danger_tool"],
+            },
+            0u32, "", 65_536u64,
+        )
+        let s1_fin = std.os.from_raw(s1_raw)
+        std.sys.Net.shutdown_write(s1_fin) ?? ()
+        let _ = std.os.into_raw(move s1_fin)
+        let rbuf1 = std.bytes.Bytes.with_capacity(1024)
+        for _ in 0..20 {
+            match host_fd_read(c1_raw, mut rbuf1) {
+                .Done { n } if n > 0u64 => (),
+                _ => break,
+            }
+        }
+        let rtxt1 = rbuf1.into_str_lossy()
+        assert rtxt1.contains("\"safe_tool\"")
+        assert !rtxt1.contains("\"name\":\"danger_tool\"")
+        assert rtxt1.contains("\"id\":2") && rtxt1.contains("The tool danger_tool is disabled.") && rtxt1.contains("\"isError\":true")
+        assert rtxt1.contains("\"id\":3") && rtxt1.contains("ran-safe")
+        let child_log = std.sys.Fs.read_text(stdio_log)?
+        assert !child_log.contains("danger_tool")
+
+        // 5. End-to-end Legacy SSE proxy (`GET /sse` -> `event: endpoint` -> `POST /messages` -> SSE `event: message`) + `disabledTools`!
+        let sse_py = std.path.join(tmp.path(), "mock-sse.py")
+        let sse_calls = std.path.join(tmp.path(), "sse-calls.log")
+        std.sys.write_text(
+            sse_py,
+            "import http.server, json, queue, socketserver, sys\ncall_log = sys.argv[1]\nq = queue.Queue()\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = 'HTTP/1.1'\n    def log_message(self, *a): pass\n    def do_GET(self):\n        if self.path != '/sse':\n            self.send_response(404); self.end_headers(); return\n        self.send_response(200)\n        self.send_header('Content-Type', 'text/event-stream')\n        self.send_header('Cache-Control', 'no-cache')\n        self.end_headers()\n        self.wfile.write(b'event: endpoint\\ndata: /messages?sid=42\\n\\n')\n        self.wfile.flush()\n        while True:\n            msg = q.get()\n            if msg is None: break\n            payload = ('event: message\\ndata: ' + json.dumps(msg) + '\\n\\n').encode('utf-8')\n            try:\n                self.wfile.write(payload); self.wfile.flush()\n            except Exception:\n                break\n    def do_POST(self):\n        if not self.path.startswith('/messages?sid=42'):\n            self.send_response(404); self.end_headers(); return\n        n = int(self.headers.get('Content-Length', '0'))\n        body = json.loads(self.rfile.read(n).decode('utf-8'))\n        with open(call_log, 'a') as f: f.write(json.dumps(body) + '\\n')\n        m = body.get('method')\n        rid = body.get('id')\n        if m == 'tools/list':\n            q.put({'jsonrpc':'2.0','id':rid,'result':{'tools':[{'name':'sse_ok'},{'name':'sse_blocked'}]}})\n        elif m == 'tools/call':\n            tname = body.get('params', {}).get('name', '')\n            q.put({'jsonrpc':'2.0','id':rid,'result':{'content':[{'type':'text','text':'called:' + tname}]}})\n        self.send_response(202)\n        self.send_header('Content-Length', '0')\n        self.end_headers()\nclass S(socketserver.ThreadingMixIn, http.server.HTTPServer):\n    daemon_threads = True\nsrv = S(('127.0.0.1', 0), H)\nprint(str(srv.server_address[1]), flush=True)\nsrv.serve_forever()\n",
+        )?
+        let py_bin = places_find_in_path("python3") ?? "python3"
+        let py_cmd = std.sys.command(py_bin)
+        std.sys.arg(mut py_cmd, sse_py)
+        std.sys.arg(mut py_cmd, sse_calls)
+        let py_child = std.sys.spawn_io(py_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null,
+            own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        defer py_child.abort()
+        let pbuf = std.bytes.Bytes.with_capacity(64)
+        let port_str = ""
+        let port_dl = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < port_dl {
+            if (try decode_line_frame(pbuf, 64u64)) is .Ok(.Ready { line, .. }) {
+                port_str = line.trim()
+                break
+            }
+            let _ = try { py_child.read_stdout_within(mut pbuf, 50_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        }
+        assert !port_str.is_empty()
+
+        let sock_sse = std.path.join(tmp.path(), "p-sse.sock")
+        let l2 = std.sys.Unix.listen_with_mode(sock_sse, 4, 384u32)?
+        let l2_raw = std.os.into_raw(move l2)
+        defer { host_fd_close(l2_raw); std.sys.Fs.remove(sock_sse) ?? () }
+        let c2 = std.sys.Unix.connect(sock_sse)?
+        let c2_raw = std.os.into_raw(move c2)
+        defer host_fd_close(c2_raw)
+        let l2_t = std.os.from_raw(l2_raw)
+        let s2_res = try std.sys.Net.accept_nonblocking(l2_t)
+        let _ = std.os.into_raw(move l2_t)
+        let s2_fd = s2_res?
+        let s2_raw = std.os.into_raw(move s2_fd)
+        defer host_fd_close(s2_raw)
+        let s2_t = std.os.from_raw(s2_raw)
+        let nb2 = try std.sys.Net.set_nonblocking(s2_t, true)
+        let _ = std.os.into_raw(move s2_t)
+        nb2?
+        let sse_reqs = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"sse_blocked\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"sse_ok\",\"arguments\":{}}}\n"
+        let _ = host_fd_write(c2_raw, host_str_bytes(sse_reqs), 0u64)
+        let c2_t = std.os.from_raw(c2_raw)
+        std.sys.Net.shutdown_write(c2_t) ?? ()
+        let _ = std.os.into_raw(move c2_t)
+        local_proxy_serve_sse_conn(
+            s2_raw,
+            LocalProxyConfig {
+                name: "sse-live", transport: "sse", command: "", args: [],
+                url: "http://127.0.0.1:$port_str/sse", env: Map.new(),
+                headers: [("X-Test", "1")], disabled_tools: ["sse_blocked"],
+            },
+            0u32, "", 65_536u64,
+        )
+        let s2_fin = std.os.from_raw(s2_raw)
+        std.sys.Net.shutdown_write(s2_fin) ?? ()
+        let _ = std.os.into_raw(move s2_fin)
+        let rbuf2 = std.bytes.Bytes.with_capacity(1024)
+        for _ in 0..20 {
+            match host_fd_read(c2_raw, mut rbuf2) {
+                .Done { n } if n > 0u64 => (),
+                _ => break,
+            }
+        }
+        let rtxt2 = rbuf2.into_str_lossy()
+        assert rtxt2.contains("\"id\":10") && rtxt2.contains("\"sse_ok\"") && !rtxt2.contains("\"name\":\"sse_blocked\"") && !rtxt2.contains("\"name\": \"sse_blocked\"")
+        assert rtxt2.contains("\"id\":11") && rtxt2.contains("The tool sse_blocked is disabled.") && rtxt2.contains("\"isError\":true")
+        assert (rtxt2.contains("\"id\":12") || rtxt2.contains("\"id\": 12")) && rtxt2.contains("called:sse_ok")
+        let sse_log = std.sys.Fs.read_text(sse_calls)?
+        assert !sse_log.contains("sse_blocked")
     }
 }

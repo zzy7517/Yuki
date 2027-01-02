@@ -1345,7 +1345,7 @@ priv fn lib_mcp_sse_match_rpc_id(events: Vec<LibSseEvent>, want_id: u64) -> Opti
     .None
 }
 
-priv fn lib_mcp_sse_decode_chunked_stream(mut raw_buf: str) -> str {
+pub fn lib_mcp_sse_decode_chunked_stream(mut raw_buf: str) -> str {
     let raw_bytes = host_str_bytes(raw_buf)
     let out = std.bytes.Bytes.with_capacity(raw_bytes.len())
     match host_wire_decode_chunked_stream(raw_bytes.view_of(), mut out, LIB_HTTP_MAX_BODY_BYTES) {

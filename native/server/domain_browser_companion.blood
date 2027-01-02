@@ -45,11 +45,23 @@ pub struct DbrowSshChannel {
     pub client: SshRemoteClient
 }
 
+/// Pending deferred MCP tool call awaiting a Scenario B desktop client `browserHost.reply`.
+pub struct DomainBrowserMcpWaiter {
+    pub command_id: str
+    pub node_id: str
+    pub session_id: str
+    pub bridge_id: str
+    pub rpc_id_raw: str
+    pub browser_id: Option<str>
+    pub cmd_kind: str
+    pub counted_agent_op: bool
+}
+
 /// Unified persistent runtime state for the browser domain held on `HostSubsystemsState`.
 /// Starts completely empty (0 spawned processes, 0 SSH sockets) and lazily hosts:
 /// - Scenario A persistent `browser-agent.mjs` companion (`companion`)
 /// - Persistent per-machine SSH browser channels (`ssh_clients`)
-/// - Deferred Scenario B WS reply tracking (`current_request_id`, `deferred_reply`, `settled_replies`)
+/// - Deferred Scenario B WS & MCP reply tracking (`current_request_id`, `deferred_reply`, `settled_replies`, `mcp_waiters`, `settled_mcp_replies`)
 /// - Outbound events queued from non-event-returning error/refusal paths (`pending_events`)
 pub struct DomainBrowserRuntime {
     pub companion: Vec<DomainBrowserCompanion>
@@ -59,6 +71,10 @@ pub struct DomainBrowserRuntime {
     pub current_request_id: Option<str>
     pub deferred_reply: bool
     pub auto_companion: bool
+    pub mcp_waiters: Vec<DomainBrowserMcpWaiter> = []
+    pub settled_mcp_replies: Vec<(str, str, str)> = []
+    pub last_reverse_cmd: Option<(str, str)> = .None
+    pub mcp_defer_active: bool = false
     priv pending_detaches: Vec<(str, str, str, Option<str>)>
 }
 
@@ -71,12 +87,17 @@ pub fn DomainBrowserRuntime.new() -> DomainBrowserRuntime {
         current_request_id: .None,
         deferred_reply: false,
         auto_companion: false,
+        mcp_waiters: [],
+        settled_mcp_replies: [],
+        last_reverse_cmd: .None,
+        mcp_defer_active: false,
         pending_detaches: [],
     }
 }
 
 pub fn DomainBrowserRuntime.has_active_io(b: DomainBrowserRuntime) -> bool {
     if !b.settled_replies.is_empty()
+        || !b.settled_mcp_replies.is_empty()
         || !b.pending_events.is_empty()
         || !b.pending_detaches.is_empty()
         || !b.ssh_clients.is_empty()

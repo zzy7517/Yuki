@@ -546,6 +546,9 @@ priv fn host_boot_run_loop(
             if !b_settled.is_empty() {
                 host_boot_deliver_browser_settled(db, mut poll, mut runtime, mut ctx.conns, b_settled, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
             }
+            if !runtime.subs.browser.settled_mcp_replies.is_empty() {
+                let _ = host_api_flush_browser_mcp_waiters(mut runtime)
+            }
         }
         if !ctx.stopping && (art_sharing_ready || art_sharing_has_active_work(runtime.subs.artifact_sharing)) {
             let _ = art_sharing_poll(db, mut runtime.subs.artifact_sharing, now_ns, tick_wall_ms)
@@ -620,6 +623,9 @@ priv fn host_boot_run_loop(
                     tick_wall_ms,
                 )
             }
+            if !runtime.subs.browser.settled_mcp_replies.is_empty() {
+                let _ = host_api_flush_browser_mcp_waiters(mut runtime)
+            }
             if !tick_rep.plugin_settled.is_empty() {
                 let p_pairs: Vec<(u64, str)> = Vec.with_capacity(tick_rep.plugin_settled.len())
                 for ps in move tick_rep.plugin_settled {
@@ -659,6 +665,9 @@ priv fn host_boot_run_loop(
             domain_browser_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut b_settled2)
             if !b_settled2.is_empty() {
                 host_boot_deliver_browser_settled(db, mut poll, mut runtime, mut ctx.conns, b_settled2, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
+            }
+            if !runtime.subs.browser.settled_mcp_replies.is_empty() {
+                let _ = host_api_flush_browser_mcp_waiters(mut runtime)
             }
         }
 

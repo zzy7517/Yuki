@@ -1574,6 +1574,8 @@ priv fn dt_handle_delete(
     let _ = host_api_reap_sessions_for_task(mut rt, tid, "task_deleted")
     let br_evs = domain_browser_close_scope(db, mut rt, "task", tid, "workspace_closed", now_ms)
     for bev in move br_evs { evs.push(move bev) }
+    let draft_evs = domain_conv_discard_drafts_for_task(db, rt.subs.data_dir, tid, now_ms)
+    for dev in move draft_evs { evs.push(move dev) }
     .Ok { result_json: json, events: move evs }
 }
 

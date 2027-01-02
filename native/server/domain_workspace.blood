@@ -1275,16 +1275,16 @@ pub fn domain_workspace_dispatch(
             return .Some(dws_handle_search(db, rt, doc))
         }
         if action == "save" {
-            return .Some(dws_handle_save(db, rt, doc))
+            return .Some(dws_handle_save(db, rt, doc, now_ms))
         }
         if action == "commit" {
-            return .Some(dws_handle_commit(db, rt, doc))
+            return .Some(dws_handle_commit(db, rt, doc, now_ms))
         }
         if action == "sessionCreate" {
             return .Some(dws_handle_session_create(db, rt, doc, now_ms))
         }
         if action == "sessionDiscard" {
-            return .Some(dws_handle_session_discard(db, doc))
+            return .Some(dws_handle_session_discard(db, rt, doc, now_ms))
         }
         if action == "sessionList" {
             return .Some(dws_handle_session_list(db, doc))
