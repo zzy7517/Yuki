@@ -245,7 +245,7 @@ test "broker ring uses independent UUID journal dirs, rotates segments, substitu
             disk_replayed += 1
         }
         assert disk_replayed >= 2
-        let all_kept = r1.all()
+        let .Ok(all_kept) = r1.all() else { assert false; return }
         assert all_kept.len() > 0
         assert all_kept[0].seq == r1.first_seq
         assert all_kept[all_kept.len() - 1].seq == 29
@@ -1601,7 +1601,7 @@ test "Wave 2 regression: BrokerRing keeps active WAL FD open across appends/rota
         assert r.active_seg_fd >= 0i32
         assert r.active_seg_file != seg0
         assert r.segments.len() >= 2u64
-        let all_recs = r.all()
+        let .Ok(all_recs) = r.all() else { assert false; return }
         assert !all_recs.is_empty()
         assert all_recs[all_recs.len() - 1].seq == 39i64
 
@@ -1636,14 +1636,17 @@ test "BrokerRing.next and broker_pump_client emit session.gap instead of silentl
         let lost_after = r.first_seq - 1
         // Delete the oldest evicted disk WAL segment file on disk.
         std.sys.Fs.remove(r.segments[0].file)?
+        // 0. `BrokerRing.all` MUST fail closed with `.Err` (never silently omit lost disk records).
+        assert r.all() is .Err(_)
         // 1. Direct `BrokerRing.next` MUST return `.None` (never silently jump to hot memory) and advance `first_seq`.
         let r_copy_check = r.next(lost_after)
         assert r_copy_check is .None
         assert r.first_seq > lost_after + 1
         r.forget()
 
-        // 2. End-to-end through `broker_pump_client`: corrupt evicted segment emits `session.gap`,
-        //    detaches the session, and never silently skips evicted records or hangs.
+        // 2. End-to-end through `broker_handle_session_records` AND `broker_pump_client`:
+        //    corrupt evicted segment returns `BROKER_ERR_GAP` on `session.records` and emits
+        //    `session.gap` during pump instead of silently omitting records or hanging.
         let r2 = BrokerRing.new(512, .Some(state.paths.journal_dir.clone()), 16_384, 1024)
         for seq in 0..20 {
             let s = seq.to_i64()
@@ -1683,6 +1686,14 @@ test "BrokerRing.next and broker_pump_client emit session.gap instead of silentl
             in_flight_final: false,
         }
         state.sessions.insert("s-pump-loss", move sess)
+        let cli_rec = BrokerClient.new(9u64, 109i32, now_ms)
+        broker_handle_session_records(mut state, mut cli_rec, 77i64, std.json.Cursor.new("{\"sessionId\":\"s-pump-loss\"}"))
+        let .Ok(.Ready { frame: rec_err_f, .. }) = (try decode_wire_frame(cli_rec.outbox, WIRE_MAX_PAYLOAD_BYTES)) else {
+            assert false; return
+        }
+        let rec_err_json = rec_err_f.payload.into_str_lossy()
+        assert rec_err_json.contains("\"error\"") && rec_err_json.contains("$BROKER_ERR_GAP")
+
         let cli = BrokerClient.new(1u64, 100i32, now_ms)
         cli.attached.insert("s-pump-loss", pump_after)
         broker_pump_client(mut state, mut cli)
@@ -1720,11 +1731,33 @@ test "broker_compute_machine_usage and write_cpu handle zero totals, available >
     let (u3, p3, c3) = broker_compute_machine_usage(huge, huge / 4u64, -1.0, 8u32)
     assert u3 == huge - huge / 4u64 && p3 == 75u64 && c3 == -1i64
 
-    // 4. round_2dp and write_cpu handle negative values and logical == 0 cleanly.
-    let w = std.json.Writer.new()
-    w.begin_object()
-    write_cpu(mut w, 1.0, 0u32, true, .Some(-0.5))
-    w.end_object()
-    let js = w.finish()
-    assert js.contains("\"usedCores\":null") && js.contains("\"loadAvg1m\":0")
+    // 4. Non-finite (`NaN`, `+Inf`, `-Inf`) and negative values fail closed to `-1` / `null` and omit `loadAvg1m`.
+    let nan_v = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    let (_, _, c_nan) = broker_compute_machine_usage(1024u64, 512u64, nan_v, 4u32)
+    let (_, _, c_inf) = broker_compute_machine_usage(1024u64, 512u64, pos_inf, 4u32)
+    let (_, _, c_ninf) = broker_compute_machine_usage(1024u64, 512u64, neg_inf, 4u32)
+    assert c_nan == -1i64 && c_inf == -1i64 && c_ninf == -1i64
+
+    let w_inf = std.json.Writer.new()
+    w_inf.begin_object()
+    write_cpu(mut w_inf, pos_inf, 4u32, true, .Some(pos_inf))
+    w_inf.end_object()
+    let js_inf = w_inf.finish()
+    assert js_inf.contains("\"usedCores\":null") && js_inf.contains("\"percent\":null") && !js_inf.contains("loadAvg1m")
+
+    let w_nan = std.json.Writer.new()
+    w_nan.begin_object()
+    write_cpu(mut w_nan, nan_v, 4u32, true, .Some(nan_v))
+    w_nan.end_object()
+    let js_nan = w_nan.finish()
+    assert js_nan.contains("\"usedCores\":null") && js_nan.contains("\"percent\":null") && !js_nan.contains("loadAvg1m")
+
+    let w_neg = std.json.Writer.new()
+    w_neg.begin_object()
+    write_cpu(mut w_neg, 1.0, 0u32, true, .Some(-0.5))
+    w_neg.end_object()
+    let js_neg = w_neg.finish()
+    assert js_neg.contains("\"usedCores\":null") && !js_neg.contains("loadAvg1m")
 }

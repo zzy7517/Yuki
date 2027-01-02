@@ -330,14 +330,15 @@ pub fn broker_attribute_trees_exclusive(
 }
 
 priv fn round_2dp(v: f64) -> f64 {
-    if !(v >= 0.0) {
+    if !v.is_finite() || v < 0.0 {
         return 0.0
     }
-    ((v * 100.0 + 0.5).to_u64()).to_f64() / 100.0
+    let clamped = if v > 1.0e15 { 1.0e15 } else { v }
+    ((clamped * 100.0 + 0.5).to_u64()).to_f64() / 100.0
 }
 
 /// Computes `(mem_used_bytes, mem_used_percent, cpu_percent)` safely without underflow,
-/// integer multiplication overflow, NaN conversion trap, or divide-by-zero when
+/// integer multiplication overflow, NaN/Inf conversion trap, or divide-by-zero when
 /// `mem_available_bytes > mem_total_bytes`, `mem_total_bytes == 0`, or `logical_cores == 0`.
 pub fn broker_compute_machine_usage(
     mem_total_bytes: u64,
@@ -356,12 +357,12 @@ pub fn broker_compute_machine_usage(
         let p = (used.to_f64() * 100.0 / mem_total_bytes.to_f64() + 0.5).to_u64()
         if p > 100u64 { 100u64 } else { p }
     }
-    let cpu_pct = if !(cores >= 0.0) || logical_cores == 0u32 {
+    let cpu_pct = if !cores.is_finite() || cores < 0.0 || logical_cores == 0u32 {
         -1i64
     } else {
         let p = cores / logical_cores.to_f64() * 100.0
-        if !(p >= 0.0) {
-            0i64
+        if !p.is_finite() || p < 0.0 {
+            -1i64
         } else if p >= 100.0 {
             100i64
         } else {
@@ -374,16 +375,16 @@ pub fn broker_compute_machine_usage(
 priv fn write_cpu(mut w: std.json.Writer, cores: f64, logical: u32, machine: bool, load_avg_1m: Option<f64>) {
     let used = if machine { "usedCores" } else { "cpuCores" }
     let percent = if machine { "percent" } else { "cpuPercentOfMachine" }
-    if !(cores >= 0.0) || logical == 0u32 {
+    if !cores.is_finite() || cores < 0.0 || logical == 0u32 {
         w.field_null(used)
         w.field_null(percent)
     } else {
         let pct = cores / logical.to_f64() * 100.0
         w.field_f64(used, round_2dp(cores))
-        w.field_u64(percent, if !(pct >= 0.0) { 0u64 } else if pct >= 100.0 { 100u64 } else { (pct + 0.5).to_u64() })
+        w.field_u64(percent, if !pct.is_finite() || pct < 0.0 { 0u64 } else if pct >= 100.0 { 100u64 } else { (pct + 0.5).to_u64() })
     }
     if machine {
-        if load_avg_1m is .Some(la) {
+        if load_avg_1m is .Some(la) && la.is_finite() && la >= 0.0 {
             w.field_f64("loadAvg1m", round_2dp(la))
         }
     }

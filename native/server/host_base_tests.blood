@@ -508,6 +508,27 @@ test "LocalMcpProxyPool.start_proxies falls back to private 0700 /tmp dir when r
         pool.end_all()
         assert !(std.sys.Fs.exists(sock_path)?)
         assert !(std.sys.Fs.exists(fallback_dir)?)
+
+        // Failed startup (proxy binds socket with bad mode 0644) MUST clean up BOTH
+        // the created socket AND the private fallback dir under /tmp (zero leaks!).
+        let bad_sock_log = std.path.join(tmp.path(), "bad-sock-path.txt")
+        let bad_proxy = std.path.join(tmp.path(), "bad-mode-proxy")
+        assert mcli_write_file_mode(
+            bad_proxy,
+            std.bytes.of_str("#!/bin/sh\nsock=\"\"\nwhile [ $$# -gt 0 ]; do\n  case \"$$1\" in --local-proxy-socket) sock=\"$$2\"; shift 2 ;; *) shift ;; esac\ndone\nread _cfg\nprintf '%s' \"$$sock\" > '$bad_sock_log'\nexec python3 - \"$$sock\" <<'PY'\nimport json, os, socket, sys, time\nsock_path = sys.argv[1]\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(sock_path)\nos.chmod(sock_path, 0o644)\ns.listen(2)\nprint(json.dumps({\"ready\": True, \"socket\": sock_path}), flush=True)\ntime.sleep(5)\nPY\n"),
+            493u32,
+        ) is .Ok(_)
+        let spec_bad = BrokerMcpServerSpec {
+            name: "bad-mode-mcp", is_http: false, command: "true", args: [],
+            url: "", env: Map.new(), headers: Map.new(),
+        }
+        let pool_bad = LocalMcpProxyPool.new()
+        assert pool_bad.start_proxies("h-bad", bad_proxy, deep, std.os.current_pid(), [spec_bad]) is .Err(_)
+        let leaked_sock = std.sys.Fs.read_text(bad_sock_log)?.trim()
+        assert !leaked_sock.is_empty()
+        let leaked_dir = std.path.parent(leaked_sock)?
+        assert !(std.sys.Fs.exists(leaked_sock)?)
+        assert !(std.sys.Fs.exists(leaked_dir)?)
     }
 }
 

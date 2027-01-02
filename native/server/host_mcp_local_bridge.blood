@@ -91,6 +91,44 @@ priv fn local_mcp_rmdir_verified(dir_opt: Option<(str, std.sys.FileId)>) needs {
     }
 }
 
+/// Unified cleanup for failed `start_proxies` attempts: unlinks verified sentinel/socket
+/// (and any socket created inside our exclusively-owned `0700` fallback dir, even if its
+/// mode check failed) before removing `owned_sock_dir` and tearing down prior entries.
+priv fn local_mcp_cleanup_failed_start(
+    mut p: LocalMcpProxyPool,
+    host_id: str,
+    sock_path: str,
+    alive_path: str,
+    alive_id_opt: Option<std.sys.FileId>,
+    sock_id_opt: Option<std.sys.FileId>,
+    owned_sock_dir: Option<(str, std.sys.FileId)>,
+) needs { PtyFfi, std.sys.Fs } {
+    match alive_id_opt {
+        .Some(aid) => local_mcp_unlink_verified(alive_path, aid, false),
+        .None => if !alive_path.is_empty() { std.sys.Fs.remove(alive_path) ?? () },
+    }
+    match sock_id_opt {
+        .Some(sid) => local_mcp_unlink_verified(sock_path, sid, true),
+        .None => {
+            // If `sock_path` lives inside our exclusively-created `0700` fallback dir (verified
+            // by FileId), unlink any non-symlink socket/file the proxy created before failing
+            // readiness or 0600 verification so `rmdir` succeeds without leaking `/tmp/ym-*`.
+            if owned_sock_dir is .Some((dir, expected_dir_id)) && !sock_path.is_empty() {
+                if (try std.sys.Fs.lstat(dir)) is .Ok(dst)
+                    && dst.kind == .Dir
+                    && dst.file_id() == .Some(expected_dir_id)
+                {
+                    if (try std.sys.Fs.lstat(sock_path)) is .Ok(sst) && sst.kind != .Symlink && sst.kind != .Dir {
+                        std.sys.Fs.remove(sock_path) ?? ()
+                    }
+                }
+            }
+        },
+    }
+    local_mcp_rmdir_verified(owned_sock_dir)
+    p.end_for_host(host_id)
+}
+
 /// Unlinks verified sentinel & socket and sends `SIGTERM` to the verified proxy group.
 /// Returns `.Some(cpid)` if the child is still alive (caller grants a bounded grace before `SIGKILL`).
 priv fn local_mcp_teardown_entry(entry: LocalMcpProxyEntry) -> Option<i32> needs { PtyFfi, std.sys.Fs } {
@@ -300,24 +338,19 @@ pub fn LocalMcpProxyPool.start_proxies(
         }
         let alive_path = "$sock_path.alive"
         if mcli_write_file_mode(alive_path, std.bytes.of_str("1"), 384u32) is .Err((_, em)) {
-            local_mcp_rmdir_verified(owned_sock_dir)
-            p.end_for_host(host_id)
+            local_mcp_cleanup_failed_start(mut p, host_id, sock_path, "", .None, .None, owned_sock_dir)
             return .Err("failed creating proxy sentinel file: $em")
         }
         let alive_id = match try std.sys.Fs.lstat(alive_path) {
             .Ok(ast) if ast.kind == .File => match ast.file_id() {
                 .Some(id) => id,
                 .None => {
-                    std.sys.Fs.remove(alive_path) ?? ()
-                    local_mcp_rmdir_verified(owned_sock_dir)
-                    p.end_for_host(host_id)
+                    local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .None, .None, owned_sock_dir)
                     return .Err("proxy sentinel file_id unavailable")
                 },
             },
             _ => {
-                std.sys.Fs.remove(alive_path) ?? ()
-                local_mcp_rmdir_verified(owned_sock_dir)
-                p.end_for_host(host_id)
+                local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .None, .None, owned_sock_dir)
                 return .Err("failed statting proxy sentinel file")
             },
         }
@@ -340,9 +373,7 @@ pub fn LocalMcpProxyPool.start_proxies(
         }) {
             .Ok(c) => move c,
             .Err(err) => {
-                local_mcp_unlink_verified(alive_path, alive_id, false)
-                local_mcp_rmdir_verified(owned_sock_dir)
-                p.end_for_host(host_id)
+                local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .Some(alive_id), .None, owned_sock_dir)
                 return .Err("failed spawning local MCP proxy for ${s.name}: ${err.kind.message()}")
             },
         }
@@ -359,9 +390,7 @@ pub fn LocalMcpProxyPool.start_proxies(
         child.close_stdin()
         if !write_ok {
             child.abort()
-            local_mcp_unlink_verified(alive_path, alive_id, false)
-            local_mcp_rmdir_verified(owned_sock_dir)
-            p.end_for_host(host_id)
+            local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .Some(alive_id), .None, owned_sock_dir)
             return .Err("failed delivering config to local MCP proxy for ${s.name}")
         }
 
@@ -402,9 +431,7 @@ pub fn LocalMcpProxyPool.start_proxies(
         if !ready_ok {
             let err_txt = err_buf.into_str_lossy().trim()
             child.abort()
-            local_mcp_unlink_verified(alive_path, alive_id, false)
-            local_mcp_rmdir_verified(owned_sock_dir)
-            p.end_for_host(host_id)
+            local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .Some(alive_id), .None, owned_sock_dir)
             return .Err("local MCP proxy for ${s.name} did not become ready: $err_txt")
         }
 
@@ -414,17 +441,13 @@ pub fn LocalMcpProxyPool.start_proxies(
                 .Some(id) => id,
                 .None => {
                     child.abort()
-                    local_mcp_unlink_verified(alive_path, alive_id, false)
-                    local_mcp_rmdir_verified(owned_sock_dir)
-                    p.end_for_host(host_id)
+                    local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .Some(alive_id), .None, owned_sock_dir)
                     return .Err("local MCP proxy socket for ${s.name} missing FileId")
                 },
             },
             _ => {
                 child.abort()
-                local_mcp_unlink_verified(alive_path, alive_id, false)
-                local_mcp_rmdir_verified(owned_sock_dir)
-                p.end_for_host(host_id)
+                local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .Some(alive_id), .None, owned_sock_dir)
                 return .Err("local MCP proxy socket for ${s.name} failed 0600 verification")
             },
         }
@@ -438,10 +461,7 @@ pub fn LocalMcpProxyPool.start_proxies(
             .Err(err) => {
                 let std.sys.IoDetachError { child: leftover, .. } = move err
                 leftover.abort()
-                local_mcp_unlink_verified(alive_path, alive_id, false)
-                local_mcp_unlink_verified(sock_path, sock_id, true)
-                local_mcp_rmdir_verified(owned_sock_dir)
-                p.end_for_host(host_id)
+                local_mcp_cleanup_failed_start(mut p, host_id, sock_path, alive_path, .Some(alive_id), .Some(sock_id), owned_sock_dir)
                 return .Err("failed detaching local MCP proxy for ${s.name}")
             },
         }

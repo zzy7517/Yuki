@@ -898,8 +898,27 @@ priv fn broker_handle_session_records(
             return
         },
     }
-    let all_recs = session.ring.all()
+    let all_res = session.ring.all()
+    let first_seq = session.ring.first_seq
+    let last_seq = session.ring.last_seq
     state.sessions.insert(session_id.clone(), move session)
+    let all_recs = match move all_res {
+        .Ok(r) => move r,
+        .Err(_) => {
+            let data = broker_gap_data_json(session_id, first_seq - 1, first_seq, last_seq)
+            broker_send_error(
+                mut state,
+                mut client,
+                req_id,
+                BrokerRpcError {
+                    code: BROKER_ERR_GAP,
+                    message: "The session replay log is incomplete. Attach again from the available records.",
+                    data_json: .Some(data),
+                },
+            )
+            return
+        },
+    }
 
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()

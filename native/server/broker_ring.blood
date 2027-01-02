@@ -529,10 +529,6 @@ priv fn broker_drop_corrupt_disk_prefix(mut ring: BrokerRing, drop_through_idx: 
             let next_segs: Vec<BrokerDiskSegment> = Vec.with_capacity(ring.segments.len() - (idx + 1u64))
             let new_disk_bytes: u64 = 0u64
             for i in (idx + 1u64)..ring.segments.len() {
-                if ring.segments[i].file == ring.active_seg_file {
-                    // Keep active FD open when only an older rotated segment was lost.
-                    ()
-                }
                 new_disk_bytes += ring.segments[i].bytes
                 next_segs.push(BrokerDiskSegment {
                     file: ring.segments[i].file.clone(),
@@ -604,22 +600,42 @@ pub fn BrokerRing.next(mut ring: BrokerRing, after_seq: i64) -> Option<BrokerRec
 }
 
 /// Returns every retained record in `seq` order (disk segments preceding hot memory, then hot memory).
-pub fn BrokerRing.all(ring: BrokerRing) -> Vec<BrokerRecord> needs { std.sys.Fs } {
+/// Fails closed with `.Err` if any retained evicted disk WAL segment is missing, unreadable, or truncated.
+pub fn BrokerRing.all(ring: BrokerRing) -> Result<Vec<BrokerRecord>, str> needs { std.sys.Fs } {
     let out: Vec<BrokerRecord> = []
+    if ring.last_seq < 0 {
+        return .Ok(out)
+    }
+    let expected_seq = ring.first_seq
     for i in 0..ring.segments.len() {
         if ring.segments[i].first_seq >= ring.memory_first_seq {
             break
         }
-        let .Ok(recs) = broker_load_segment(ring.segments[i].file) else { continue }
-        for j in 0..recs.len() {
-            if recs[j].seq < ring.memory_first_seq {
-                out.push(BrokerRecord {
-                    seq: recs[j].seq,
-                    json: recs[j].json.clone(),
-                    size: recs[j].size,
-                })
-            }
+        let seg = ring.segments[i]
+        let recs = match broker_load_segment(seg.file) {
+            .Ok(r) => move r,
+            .Err(em) => return .Err("broker WAL segment unreadable: $em"),
         }
+        for j in 0..recs.len() {
+            if recs[j].seq < expected_seq {
+                continue
+            }
+            if recs[j].seq >= ring.memory_first_seq {
+                break
+            }
+            if recs[j].seq != expected_seq {
+                return .Err("broker WAL segment missing seq $expected_seq")
+            }
+            out.push(BrokerRecord {
+                seq: recs[j].seq,
+                json: recs[j].json.clone(),
+                size: recs[j].size,
+            })
+            expected_seq += 1
+        }
+    }
+    if ring.len() > 0 && expected_seq < ring.memory_first_seq {
+        return .Err("broker WAL truncated before hot memory window (missing seq $expected_seq)")
     }
     for i in ring.head..ring.records.len() {
         out.push(BrokerRecord {
@@ -628,7 +644,7 @@ pub fn BrokerRing.all(ring: BrokerRing) -> Vec<BrokerRecord> needs { std.sys.Fs 
             size: ring.records[i].size,
         })
     }
-    out
+    .Ok(out)
 }
 
 /// Drops all memory buffers, closes any open WAL segment FD, and removes this ring's private UUID journal directory from disk.
