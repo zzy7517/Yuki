@@ -210,6 +210,9 @@ function makeControllerHarness(options: {
   return {
     calls,
     docText: (): string => docText(docSig()),
+    setDocText: (next: string): void => {
+      docSig.set(textDoc(next));
+    },
     focusCount: (): number => focusCount,
     flushCount: (): number => flushCount,
     lastFlushedText: (): string => lastFlushedText,
@@ -421,5 +424,51 @@ test("drainOutbox aborts immediately in catch on host switch without sleeping or
     expect(store.outgoing().at(0)?.failure).toBeUndefined();
   } finally {
     dispose();
+  }
+});
+
+test("canceling queued edit while saveQueuedEdit is in flight prevents late save settlement from clobbering new draft", async () => {
+  const msgA = makeHeldMessage("q-save-race", "queued original");
+  const saveGate = deferred<{ saved: boolean }>();
+
+  const harness = makeControllerHarness({
+    origin: "http://composer-save-race.invalid",
+    conversationId: "conv-save-race",
+    initialDraftText: "stashed draft",
+    heldMessages: [msgA],
+    onCall: async (_target, action) => {
+      if (action === "editQueuedLock") {
+        return { locked: true };
+      }
+      if (action === "editQueuedSave") {
+        return saveGate.promise;
+      }
+      return { unlocked: true };
+    },
+  });
+
+  try {
+    await harness.store().loaded;
+    expect(await harness.controller().heldQueue.startEdit(msgA)).toBe(true);
+    harness.setDocText("queued edited text");
+
+    // Start saving queued edit (editQueuedSave stays in flight).
+    const saving = harness.controller().saveQueuedEdit();
+    expect(harness.controller().savingQueuedEdit()).toBe(true);
+
+    // User cancels (Escape / Cancel) while save is in flight and types a brand new draft.
+    harness.controller().cancelQueuedEdit();
+    expect(harness.controller().editingQueued()).toBeUndefined();
+    expect(harness.controller().savingQueuedEdit()).toBe(false);
+    expect(harness.docText()).toBe("stashed draft");
+    harness.setDocText("brand new user draft");
+
+    // Late editQueuedSave resolves -> MUST NOT clobber "brand new user draft" with old stashedDoc!
+    saveGate.resolve({ saved: true });
+    await saving;
+    expect(harness.docText()).toBe("brand new user draft");
+    expect(harness.controller().editingQueued()).toBeUndefined();
+  } finally {
+    harness.dispose();
   }
 });

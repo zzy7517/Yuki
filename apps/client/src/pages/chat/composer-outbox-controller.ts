@@ -396,6 +396,7 @@ export function createComposerOutboxController(options: {
 
   function cancelQueuedEdit(opts?: { unlock?: boolean }): void {
     editLockSeq += 1;
+    savingQueuedEdit.set(false);
     const session = untracked(editingQueued);
     if (!session) {
       return;
@@ -431,6 +432,7 @@ export function createComposerOutboxController(options: {
       cancelQueuedEdit({ unlock: true });
       return true;
     }
+    const saveSeq = editLockSeq;
     savingQueuedEdit.set(true);
     try {
       const answer = await host.call<ConversationResults["editQueuedSave"]>(
@@ -445,7 +447,12 @@ export function createComposerOutboxController(options: {
             : {}),
         },
       );
-      if (disposed) {
+      if (
+        disposed ||
+        saveSeq !== editLockSeq ||
+        untracked(editingQueued) !== session ||
+        hostIdentity(untracked(host.address)) !== origin
+      ) {
         return answer.saved;
       }
       if (!answer.saved) {
@@ -458,14 +465,21 @@ export function createComposerOutboxController(options: {
       options.editor().focus();
       return true;
     } catch (error) {
-      if (!disposed) {
+      if (
+        !disposed &&
+        saveSeq === editLockSeq &&
+        untracked(editingQueued) === session &&
+        hostIdentity(untracked(host.address)) === origin
+      ) {
         heldQueue.setNotice(
           uiText("queueEditSaveFailed", { reason: problemText(error) }),
         );
       }
       return false;
     } finally {
-      savingQueuedEdit.set(false);
+      if (saveSeq === editLockSeq) {
+        savingQueuedEdit.set(false);
+      }
     }
   }
 
