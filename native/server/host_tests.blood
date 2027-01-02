@@ -913,3 +913,120 @@ test "migration 0085 backfills structured settings into normalized tables, guard
         assert db.query_i64("SELECT COUNT(*) FROM places_clone WHERE id = 'cl1' AND pid = 4242;")? == 1
     }
 }
+
+test "host_dispatch_http enforces owner scope on /api/n7/* and read scope on /attachments/* and /upgrade/*" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-http-scope")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let meta = HostHttpMeta {
+            pid: 1u32,
+            port: 8788u16,
+            is_loopback: true,
+            bind_host: "127.0.0.1",
+            display_host: "127.0.0.1",
+            web_dir: .None,
+            worktrees_dir: tmp.path(),
+            allow_origins: [],
+            lock_path: std.path.join(tmp.path(), "host.lock"),
+            sqlite_version: "3.50.0",
+            schema_migrations: 85u64,
+            latest_migration_id: "0085-blood-native-tables",
+            latest_migration_sha256: "00",
+            probe_token: "probe",
+            auth_token: .Some("master-tok"),
+            checkout_dir: "",
+            running_commit: .None,
+            ws_max_frame_bytes: 1_048_576u64,
+            ws_max_outbox_bytes: 4_194_304u64,
+        }
+
+        // Seed an attachment on disk and in SQLite.
+        let payload = "secret-attachment-body"
+        let sha = host_sha256_str(payload)
+        let att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "c-sec")
+        std.sys.Fs.make_dir_all(att_dir)?
+        host_publish_new(std.path.join(att_dir, "att-sec-1-note.txt"), host_str_bytes(payload).view_of())?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-sec', 'primary', 'Local', 1000);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p-sec', 'm-sec', 'P', 1000, 1000);
+             INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c-sec', 'p-sec', 'group', 'C', 1000, 1000);
+             INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at)
+             VALUES ('att-sec-1', 'c-sec', NULL, 'note.txt', 'text/plain', ${payload.len()}, '$sha', 1, 1000);",
+        )?
+
+        let narrow = CallerContext {
+            conn_id: 2u64,
+            device_id: .Some("dev-narrow"),
+            transport: .ScopedBearer,
+            scopes: .Some(["usage.read"]),
+            peer_uid: .None,
+            authenticated_at_ms: 1000i64,
+        }
+        let read_caller = CallerContext {
+            conn_id: 3u64,
+            device_id: .Some("dev-reader"),
+            transport: .ScopedBearer,
+            scopes: .Some(["read"]),
+            peer_uid: .None,
+            authenticated_at_ms: 1000i64,
+        }
+        let owner = CallerContext.local(1u64, 1000i64)
+
+        // 1. Narrowly-scoped paired device MUST be rejected with 403 on /api/n7/*, /attachments/*, and /upgrade/*.
+        for pair in [
+            ("POST", "/api/n7/project", "{\"projectId\":\"p-evil\",\"projectName\":\"Evil\",\"conversationId\":\"c-evil\",\"conversationName\":\"Evil\"}"),
+            ("POST", "/api/n7/commit-turn", "{}"),
+            ("GET", "/api/n7/status", ""),
+            ("GET", "/api/n7/dispatches", ""),
+            ("GET", "/attachments/att-sec-1", ""),
+            ("GET", "/upgrade/status", ""),
+        ] {
+            let (m, p, b) = pair
+            let out = std.bytes.Bytes.new()
+            let evs: Vec<HostWireOutboundEvent> = []
+            host_dispatch_http(
+                db, mut rt, meta,
+                HostHttpRequestInfo { method: m.clone(), path: p.clone(), query: "", headers_text: "$m $p HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+                b, narrow, .None, mut out, mut evs,
+            )
+            let resp = out.into_str_lossy()
+            assert resp.starts_with("HTTP/1.1 403 Forbidden")
+            assert resp.contains("insufficient_scope")
+        }
+        assert db.query_i64("SELECT COUNT(*) FROM project WHERE id = 'p-evil';")? == 0i64
+
+        // 2. Generic `read` paired device MAY read /attachments/*, MUST still be denied /api/n7/*.
+        let out_att = std.bytes.Bytes.new()
+        let evs_att: Vec<HostWireOutboundEvent> = []
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/attachments/att-sec-1", query: "", headers_text: "GET /attachments/att-sec-1 HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", read_caller, .None, mut out_att, mut evs_att,
+        )
+        assert out_att.into_str_lossy().starts_with("HTTP/1.1 200 OK")
+
+        let out_n7_r = std.bytes.Bytes.new()
+        let evs_n7_r: Vec<HostWireOutboundEvent> = []
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/api/n7/status", query: "", headers_text: "GET /api/n7/status HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", read_caller, .None, mut out_n7_r, mut evs_n7_r,
+        )
+        assert out_n7_r.into_str_lossy().starts_with("HTTP/1.1 403 Forbidden")
+
+        // 3. Local owner retains full access to /api/n7/status.
+        let out_own = std.bytes.Bytes.new()
+        let evs_own: Vec<HostWireOutboundEvent> = []
+        host_dispatch_http(
+            db, mut rt, meta,
+            HostHttpRequestInfo { method: "GET", path: "/api/n7/status", query: "", headers_text: "GET /api/n7/status HTTP/1.1\r\nHost: 127.0.0.1:8788" },
+            "", owner, .None, mut out_own, mut evs_own,
+        )
+        assert out_own.into_str_lossy().starts_with("HTTP/1.1 200 OK")
+    }
+}

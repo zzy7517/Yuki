@@ -1418,6 +1418,10 @@ priv fn host_dispatch_http(
         host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
         return
     }
+    if host_starts_with(path, "/api/n7/") && !caller_is_owner(caller) {
+        host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("insufficient_scope"), cors_origin)
+        return
+    }
     if method == "GET" && path == "/api/n7/status" {
         let counts = try {
             host_read_product_counts(db)?
@@ -1507,6 +1511,13 @@ priv fn host_dispatch_http(
         return
     }
     if host_starts_with(path, "/attachments/") {
+        if !caller_permits_op(caller, "attachments", "read")
+            && !caller_permits_op(caller, "conversations", "read")
+            && !caller_permits_op(caller, "tasks", "read")
+        {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("insufficient_scope"), cors_origin)
+            return
+        }
         let att_method = if is_head { "GET" } else { method }
         if domain_attachments_http_get(db, rt.subs.data_dir, att_method, path) is .Some(att_resp) {
             host_write_attachment_http_response(mut out, att_resp, is_head, cors_origin)
@@ -1521,6 +1532,10 @@ priv fn host_dispatch_http(
         return
     }
     if path == "/upgrade/status" || path == "/upgrade/verification" {
+        if !caller_permits_op(caller, "upgrade", "status") {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("insufficient_scope"), cors_origin)
+            return
+        }
         let upg_req = UpgradeHttpRequest {
             method: method.clone(),
             pathname: path.clone(),
