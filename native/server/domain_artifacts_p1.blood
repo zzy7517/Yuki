@@ -156,14 +156,13 @@ priv fn art_dom_read_asset_chunk(
         return .Err(.Err { message: "invalid asset offset", problem_code: .Some("bad_args") })
     }
     let rel = "artifacts/$artifact_id/assets/$asset_id"
-    let bytes = match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
-        .Ok(b) => move b,
+    let start = offset.to_u64()
+    let (total, chunk) = match art_dom_read_safe_range(data_dir, rel, start, ART_DOM_CHUNK_BYTES, .Some(ART_DOM_MAX_BINARY_BYTES)) {
+        .Ok(pair) => pair,
         .Err((msg, code)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
-    let total = bytes.len()
-    let start = offset.to_u64()
-    let end = if start >= total { total } else if start + ART_DOM_CHUNK_BYTES < total { start + ART_DOM_CHUNK_BYTES } else { total }
-    let b64 = if start < end { host_base64_encode(bytes.view_range(start, end)) } else { "" }
+    let end = if start >= total { total } else { start + chunk.len() }
+    let b64 = if !chunk.is_empty() { host_base64_encode(chunk.view_of()) } else { "" }
     let cw = std.json.Writer.with_capacity(192 + b64.len())
     cw.begin_object()
     cw.field_str("data", b64)
@@ -441,16 +440,51 @@ priv fn art_dom_handle_resource(
     let needs_compile = is_compiled || module_script
     let start = offset.to_u64()
 
-    // Fast path for compiled single-file scripts: symlink-safe `lstat` validation + stat-tagged
-    // cache slice avoids re-reading, UTF-8-scanning, and SHA-256-hashing 512 KiB+ on chunk 1+.
-    let full_and_stat: Option<(str, std.sys.Stat)> = if is_compiled {
+    // Non-compiled resources: read ONLY the requested chunk via `O_NOFOLLOW` + `pread` (`read_at`).
+    if !needs_compile {
+        let (total, chunk) = match art_dom_read_safe_range(data_dir, rel, start, ART_DOM_CHUNK_BYTES, .Some(ART_DOM_MAX_BINARY_BYTES)) {
+            .Ok(pair) => pair,
+            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let end = if start >= total { total } else { start + chunk.len() }
+        let b64 = if !chunk.is_empty() { host_base64_encode(chunk.view_of()) } else { "" }
+        let w = std.json.Writer.with_capacity(192 + b64.len())
+        w.begin_object()
+        w.field_str("data", b64)
+        w.field_u64("offset", start)
+        w.field_u64("nextOffset", end)
+        w.field_u64("size", total)
+        w.field_str("contentType", content_type)
+        w.field_str("name", path)
+        w.field_bool("done", end >= total)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    // Fast path for compiled single-file scripts: single `O_NOFOLLOW` open + `fstat` closes
+    // symlink/size TOCTOU AND validates cache hit before reading any script bytes.
+    let full_and_stat: Option<(str, std.sys.Stat)> = .None
+    let raw_bytes = if is_compiled {
         let full = match art_dom_resolve_safe_path(data_dir, rel, false) {
             .Ok(p) => p,
             .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
         }
-        let st = match try std.sys.Fs.lstat(full) {
-            .Ok(s) => s,
+        let fd = match try std.sys.Fs.open(full, .ReadNonBlockNoFollow) {
+            .Ok(f) => move f,
             .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err { message: "there is no such artifact file", problem_code: .Some("not_found") },
+            .Err(err) => {
+                if (try std.sys.Fs.lstat(full)) is .Ok(lst) && !(lst.kind is .File) {
+                    return .Err { message: "refusing symlink or non-regular artifact file", problem_code: .Some("bad_path") }
+                }
+                if err.kind is .IsDir || err.kind is .Invalid {
+                    return .Err { message: "refusing symlink or non-regular artifact file", problem_code: .Some("bad_path") }
+                }
+                return .Err { message: "the artifact file could not be read: ${err.kind.message()}", problem_code: .Some("unreadable") }
+            },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = match try std.sys.Fs.stat_fd(fd) {
+            .Ok(s) => s,
             .Err(err) => return .Err { message: "the artifact file could not be read: ${err.kind.message()}", problem_code: .Some("unreadable") },
         }
         if !(st.kind is .File) || st.nlink < 1 {
@@ -474,25 +508,23 @@ priv fn art_dom_handle_resource(
             w.end_object()
             return .Ok { result_json: w.finish(), events: [] }
         }
-        .Some((full, st))
-    } else {
-        .None
-    }
-
-    let raw_bytes = match full_and_stat {
-        .Some((full, st)) => {
-            let buf = std.bytes.Bytes.with_capacity(st.len)
-            if (try std.sys.Fs.read_into(full, mut buf)) is .Err(err) {
-                return .Err { message: "the artifact file could not be read: ${err.kind.message()}", problem_code: .Some("unreadable") }
+        let buf = std.bytes.Bytes.with_capacity(st.len)
+        while buf.len() < st.len {
+            match try std.sys.Fs.read_at(fd, buf.len(), st.len - buf.len(), mut buf) {
+                .Ok(0u64) => break,
+                .Ok(_) => (),
+                .Err(err) => return .Err { message: "the artifact file could not be read: ${err.kind.message()}", problem_code: .Some("unreadable") },
             }
-            move buf
-        },
-        .None => match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
+        }
+        full_and_stat = .Some((full, st))
+        move buf
+    } else {
+        match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
             .Ok(b) => move b,
             .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
-        },
+        }
     }
-    let (total, end, b64, final_ct) = if needs_compile {
+    let (total, end, b64, final_ct) = {
         let src = raw_bytes.into_str_lossy()
         let uses_comp = art_uses_companion_scripts(src)
         if module_script && !uses_comp && !is_compiled {
@@ -532,11 +564,6 @@ priv fn art_dom_handle_resource(
                 .Err((m, c)) => return .Err { message: m, problem_code: .Some(c) },
             }
         }
-    } else {
-        let t = raw_bytes.len()
-        let e = if start >= t { t } else if start + ART_DOM_CHUNK_BYTES < t { start + ART_DOM_CHUNK_BYTES } else { t }
-        let enc = if start < e { host_base64_encode(raw_bytes.view_range(start, e)) } else { "" }
-        (t, e, enc, content_type)
     }
     let w = std.json.Writer.with_capacity(192 + b64.len())
     w.begin_object()

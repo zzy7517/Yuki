@@ -356,31 +356,71 @@ priv fn art_dom_resolve_safe_path(
     .Ok(std.path.join(cur, segs[dir_count]))
 }
 
-pub fn art_dom_read_safe_file(
+/// Opens a confined artifact file once with `O_NOFOLLOW | O_NONBLOCK`, validates via `fstat`
+/// on the open descriptor (eliminating symlink/FIFO/size TOCTOU), and reads `[offset, offset+max_len)`
+/// via `pread` (`Fs.read_at`). Returns `(total_file_size, chunk_bytes)`.
+pub fn art_dom_read_safe_range(
     root_dir: str,
     rel_path: str,
-    max_bytes: u64,
-) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    offset: u64,
+    max_len: u64,
+    max_file_bytes: Option<u64>,
+) -> Result<(u64, std.bytes.Bytes), (str, str)> needs { std.sys.Fs } {
     let full = match art_dom_resolve_safe_path(root_dir, rel_path, false) {
         .Ok(p) => p,
         .Err(e) => return .Err(e),
     }
-    let st = match try std.sys.Fs.lstat(full) {
-        .Ok(s) => s,
+    let fd = match try std.sys.Fs.open(full, .ReadNonBlockNoFollow) {
+        .Ok(f) => move f,
         .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such artifact file", "not_found")),
+        .Err(err) => {
+            if (try std.sys.Fs.lstat(full)) is .Ok(lst) && !(lst.kind is .File) {
+                return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
+            }
+            if err.kind is .IsDir || err.kind is .Invalid {
+                return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
+            }
+            return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable"))
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
         .Err(err) => return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
     }
     if !(st.kind is .File) || st.nlink < 1 {
         return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
     }
-    if st.len > max_bytes {
+    if max_file_bytes is .Some(limit) && st.len > limit {
         return .Err(("artifact exceeds maximum size", "artifact_too_large"))
     }
-    let buf = std.bytes.Bytes.with_capacity(st.len)
-    if (try std.sys.Fs.read_into(full, mut buf)) is .Err(err) {
-        return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable"))
+    let to_read: u64 = if offset >= st.len || max_len == 0u64 {
+        0u64
+    } else {
+        let rem = st.len - offset
+        if rem < max_len { rem } else { max_len }
     }
-    .Ok(move buf)
+    let buf = std.bytes.Bytes.with_capacity(to_read)
+    while buf.len() < to_read {
+        let want = to_read - buf.len()
+        match try std.sys.Fs.read_at(fd, offset + buf.len(), want, mut buf) {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(err) => return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
+        }
+    }
+    .Ok((st.len, move buf))
+}
+
+pub fn art_dom_read_safe_file(
+    root_dir: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    match art_dom_read_safe_range(root_dir, rel_path, 0u64, max_bytes, .Some(max_bytes)) {
+        .Ok((_, buf)) => .Ok(move buf),
+        .Err(e) => .Err(e),
+    }
 }
 
 /// Reads at most `max_bytes` from a safe regular artifact file without failing on larger files
@@ -390,33 +430,9 @@ pub fn art_dom_read_safe_prefix(
     rel_path: str,
     max_bytes: u64,
 ) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
-    let full = match art_dom_resolve_safe_path(root_dir, rel_path, false) {
-        .Ok(p) => p,
-        .Err(e) => return .Err(e),
-    }
-    let st = match try std.sys.Fs.lstat(full) {
-        .Ok(s) => s,
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such artifact file", "not_found")),
-        .Err(err) => return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
-    }
-    if !(st.kind is .File) || st.nlink < 1 {
-        return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
-    }
-    let to_read = if st.len < max_bytes { st.len } else { max_bytes }
-    let full_buf = std.bytes.Bytes.with_capacity(st.len)
-    if st.len <= max_bytes {
-        if (try std.sys.Fs.read_into(full, mut full_buf)) is .Err(err) {
-            return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable"))
-        }
-        return .Ok(move full_buf)
-    }
-    match try std.sys.Fs.read_regular_bounded_nofollow(full, ART_DOM_MAX_BINARY_BYTES) {
-        .Ok(b) => {
-            let sub = std.bytes.Bytes.with_capacity(to_read)
-            sub.push_bytes(b.view_range(0u64, to_read))
-            .Ok(move sub)
-        },
-        .Err(err) => .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
+    match art_dom_read_safe_range(root_dir, rel_path, 0u64, max_bytes, .None) {
+        .Ok((_, buf)) => .Ok(move buf),
+        .Err(e) => .Err(e),
     }
 }
 

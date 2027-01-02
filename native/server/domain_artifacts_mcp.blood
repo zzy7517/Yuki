@@ -122,9 +122,10 @@ priv fn art_mcp_is_active_code_project(p: Option<ArtMcpProjectInfo>) -> bool {
 
 priv fn art_mcp_conv_has_citation(db: SqliteDb, conv_id: str, artifact_id: str) -> bool needs { SqliteFfi } {
     if conv_id.is_empty() || artifact_id.is_empty() { return false }
-    let pat = "%\"artifactId\":\"$artifact_id\"%"
+    let esc_id = host_escape_like_literal(artifact_id)
+    let pat = "%\"artifactId\":\"$esc_id\"%"
     let res: Result<bool, ServerError> = try {
-        let s = db.prepare("SELECT data FROM message WHERE conversation_id = ?1 AND data LIKE ?2 LIMIT 20;")?
+        let s = db.prepare("SELECT data FROM message WHERE conversation_id = ?1 AND data LIKE ?2 ESCAPE '\\' LIMIT 20;")?
         defer s.finalize_quiet()
         s.bind_text(1, conv_id)?
         s.bind_text(2, pat)?

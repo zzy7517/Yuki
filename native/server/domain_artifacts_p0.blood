@@ -159,21 +159,14 @@ priv fn art_dom_handle_read_chunk(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let rel = "artifacts/$artifact_id/v${v.version}/${v.filename}"
-    let bytes = match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
-        .Ok(b) => move b,
+    let start = offset.to_u64()
+    let (total, chunk) = match art_dom_read_safe_range(data_dir, rel, start, ART_DOM_CHUNK_BYTES, .Some(ART_DOM_MAX_BINARY_BYTES)) {
+        .Ok(pair) => pair,
         .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let total = bytes.len()
-    let start = offset.to_u64()
-    let end = if start >= total {
-        total
-    } else if start + ART_DOM_CHUNK_BYTES < total {
-        start + ART_DOM_CHUNK_BYTES
-    } else {
-        total
-    }
-    let data_b64 = if start < end {
-        host_base64_encode(bytes.view_range(start, end))
+    let end = if start >= total { total } else { start + chunk.len() }
+    let data_b64 = if !chunk.is_empty() {
+        host_base64_encode(chunk.view_of())
     } else {
         ""
     }

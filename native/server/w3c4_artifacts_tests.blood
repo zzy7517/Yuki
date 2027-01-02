@@ -1785,3 +1785,233 @@ test "w3c4_jsx_deep_nested_and_template_exprs" {
     assert !out.contains("drop me")
     assert !out.contains("<section")
 }
+
+priv layer ArtFailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5i32 }
+    }
+}
+
+test "regression: preview HTTP rejects Transfer-Encoding, duplicate/malformed/truncated Content-Length, and slices pipelined bodies" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-art-prev-frame")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let created = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Frame Doc\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><p>ok</p>\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let viewer = ArtSharingViewer {
+            listener_fd: -1,
+            host: "192.168.1.50",
+            port: 44123u16,
+            data_dir: tmp.path().clone(),
+            is_lan: true,
+            grants: [ArtShareGrant {
+                id: aid.clone(),
+                shell: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                session: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                pages: Map.new(),
+                writes: [],
+            }],
+            script_cache: ArtScriptCache.new(),
+        }
+
+        // 1. Transfer-Encoding MUST be rejected with 400 Bad Request (smuggling defense).
+        let te_get = art_prev_handle_http(
+            db, mut viewer,
+            host_str_bytes("GET /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nTransfer-Encoding: chunked\r\n\r\n").view_of(),
+            0xC0A8_0105u32, 2000i64,
+        ).into_str_lossy()
+        assert te_get.starts_with("HTTP/1.1 400")
+
+        // 2. Duplicate Content-Length headers MUST be rejected with 400 Bad Request.
+        let body = "{\"body\":\"ok\",\"version\":1}"
+        let dup_cl = art_prev_handle_http(
+            db, mut viewer,
+            host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nContent-Length: 5\r\n\r\n$body").view_of(),
+            0xC0A8_0105u32, 2001i64,
+        ).into_str_lossy()
+        assert dup_cl.starts_with("HTTP/1.1 400")
+
+        // 3. Truncated body (received < Content-Length) MUST be rejected with 400 Bad Request.
+        let trunc_cl = art_prev_handle_http(
+            db, mut viewer,
+            host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n$body").view_of(),
+            0xC0A8_0105u32, 2002i64,
+        ).into_str_lossy()
+        assert trunc_cl.starts_with("HTTP/1.1 400")
+
+        // 4. Pipelined trailing bytes past exact Content-Length MUST NOT bleed into body JSON.
+        let pipe_req = "POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}GET /smuggled HTTP/1.1\r\n\r\n"
+        let pipe_resp = art_prev_handle_http(
+            db, mut viewer,
+            host_str_bytes(pipe_req).view_of(),
+            0xC0A8_0105u32, 2003i64,
+        ).into_str_lossy()
+        assert pipe_resp.starts_with("HTTP/1.1 200 OK")
+
+        // 5. Malformed Content-Length MUST be rejected with 400 Bad Request.
+        let bad_cl = art_prev_handle_http(
+            db, mut viewer,
+            host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nContent-Type: application/json\r\nContent-Length: 12abc\r\n\r\n$body").view_of(),
+            0xC0A8_0105u32, 2004i64,
+        ).into_str_lossy()
+        assert bad_cl.starts_with("HTTP/1.1 400")
+    }
+}
+
+test "regression: preview viewer shell fails closed instead of emitting all-zero CSP nonce when Random fails" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-art-csp-rng")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let created = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"RNG Doc\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><p>hi</p>\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let pages: Map<i64, str> = Map.new()
+        pages.insert(1i64, "cccccccccccccccccccccccccccccccccccccccccccccccc")
+        let viewer = ArtSharingViewer {
+            listener_fd: -1,
+            host: "127.0.0.1",
+            port: 44124u16,
+            data_dir: tmp.path().clone(),
+            is_lan: false,
+            grants: [ArtShareGrant {
+                id: aid.clone(),
+                shell: "dddddddddddddddddddddddddddddddddddddddddddddddd",
+                session: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                pages,
+                writes: [],
+            }],
+            script_cache: ArtScriptCache.new(),
+        }
+        provide { ArtFailingRandom } {
+            let resp = art_prev_handle_http(
+                db, mut viewer,
+                host_str_bytes("GET /s/dddddddddddddddddddddddddddddddddddddddddddddddd/ HTTP/1.1\r\nHost: 127.0.0.1:44124\r\n\r\n").view_of(),
+                0x7F00_0001u32, 2000i64,
+            ).into_str_lossy()
+            assert !resp.starts_with("HTTP/1.1 200")
+            assert !resp.contains("nonce-AAAAAAAAAAAAAAAAAAAAAAAA")
+        }
+    }
+}
+
+test "regression: art_mcp_conv_has_citation escapes SQL LIKE wildcards in artifactId" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-art-mcp-like")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'Local', 'online', 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'P', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c-like', 'p1', 'group', 'T', 100, 100);",
+        )?
+        // 25 decoy messages whose artifactId matches SQL `_` wildcard (`artx1` matches `art_1`!).
+        for i in 0u64..25u64 {
+            let mid = "m-decoy-$i"
+            let seq = (i + 1u64).to_i64()
+            db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES ('$mid', 'c-like', $seq, 'message', 'agent', 'done', '', '{\"artifactRefs\":[{\"artifactId\":\"artx1\"}]}', ${100i64 + seq}, ${100i64 + seq});")?
+        }
+        // Message #26 cites the actual artifact `art_1` (beyond `LIMIT 20` if `_` is unescaped!).
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES ('m-real', 'c-like', 26, 'message', 'agent', 'done', '', '{\"artifactRefs\":[{\"artifactId\":\"art_1\"}]}', 200, 200);")?
+        assert art_mcp_conv_has_citation(db, "c-like", "art_1")
+    }
+}
+
+test "regression: art_prev_rewrite_virtual_prefixes, art_pwa_icon exact PNG parity, and readChunk symlink/multi-chunk" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. Virtual prefix rewriter edge cases (all 6 prefixes, all boundary chars, non-boundaries untouched)
+        let base = "http://127.0.0.1:9999/p/tok/1/"
+        let html = "/_libs/a.js src=\"/artifacts/_libs/b.js\" href='/a/_blob/c.png' url(/_blob/d.svg) data=/artifacts/_blob/e.bin `/a/_libs/f.js` keep/foo/_libs/g.js https://x.com/_blob/h.png"
+        let rewritten = art_prev_rewrite_virtual_prefixes(html, base)
+        assert rewritten == "${base}_libs/a.js src=\"${base}_libs/b.js\" href='${base}_blob/c.png' url(${base}_blob/d.svg) data=${base}_blob/e.bin `${base}_libs/f.js` keep/foo/_libs/g.js https://x.com/_blob/h.png"
+
+        // 2. Exact PNG byte count, header, chunk CRCs, and Adler-32 parity for 192 & 512 icons
+        let .Some(p192) = art_pwa_icon("icon-192.png") else { assert false; return }
+        let .Some(p512) = art_pwa_icon("icon-512.png") else { assert false; return }
+        assert p192.len() == 37_124u64 && p512.len() == 262_744u64
+        // Verify SHA-256 against exact reference grayscale PNG output
+        let h192 = std.enc.hex_str(std.crypto.sha256(p192.view_of()))
+        let h512 = std.enc.hex_str(std.crypto.sha256(p512.view_of()))
+        assert h192 == "22b7b0913123b72fee152b6dc493ab6c85409212fa221ec0a4be1ea0baf3e74c"
+        assert h512 == "e59b1e7527e461176198f32352b0a2c64aca2fcdbefea0a986b4f9ae04e1bd27"
+
+        // 3. Multi-chunk readChunk (600 KiB across 3 chunks) + symlink rejection
+        let tmp = std.r#test.TempDir.with_prefix("ys-art-chunk-sym")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let payload = std.bytes.Bytes.with_capacity(600_000u64)
+        for i in 0u64..600_000u64 { payload.push_byte((65u64 + (i % 26u64)).to_u8()) }
+        let payload_str = payload.into_str_lossy()
+        let created = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Big\",\"kind\":\"markdown\",\"filename\":\"big.md\",\"content\":${std.json.encode<str>(payload_str)}}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
+
+        let reassembled = std.bytes.Bytes.with_capacity(600_000u64)
+        let off: u64 = 0u64
+        let chunks: u64 = 0u64
+        loop {
+            let ch = domain_artifacts_dispatch(
+                db, mut rt, "artifacts", "readChunk",
+                "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"offset\":$off}",
+                caller, 1001i64,
+            )
+            let .Some(.Ok { result_json: cj, .. }) = ch else { assert false; return }
+            let cv = std.json.Value.parse(cj)?
+            let b64 = cv.get("data")?.as_str() ?? ""
+            let dec = host_base64_decode(b64) ?? std.bytes.Bytes.new()
+            reassembled.push_bytes(dec.view_of())
+            off = cv.get("nextOffset")?.as_u64() ?? 0u64
+            chunks += 1u64
+            if cv.get("done")?.as_bool() ?? false { break }
+            assert chunks < 10u64
+        }
+        assert chunks == 2u64 && reassembled.into_str_lossy() == payload_str
+
+        // Replace artifact file with a symlink -> readChunk MUST fail closed with bad_path
+        let secret = std.path.join(tmp.path(), "secret.txt")
+        std.sys.Fs.write(secret, std.bytes.of_str("TOP_SECRET"))?
+        let art_file = std.path.join(std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), aid), "v1"), "big.md")
+        std.sys.Fs.remove(art_file)?
+        std.sys.Fs.symlink(secret, art_file)?
+        let sym_r = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readChunk",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"offset\":0}",
+            caller, 1002i64,
+        )
+        assert sym_r is .Some(.Err { problem_code: .Some("bad_path"), .. })
+    }
+}
