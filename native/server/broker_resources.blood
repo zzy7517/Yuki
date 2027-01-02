@@ -330,19 +330,57 @@ pub fn broker_attribute_trees_exclusive(
 }
 
 priv fn round_2dp(v: f64) -> f64 {
+    if !(v >= 0.0) {
+        return 0.0
+    }
     ((v * 100.0 + 0.5).to_u64()).to_f64() / 100.0
+}
+
+/// Computes `(mem_used_bytes, mem_used_percent, cpu_percent)` safely without underflow,
+/// integer multiplication overflow, NaN conversion trap, or divide-by-zero when
+/// `mem_available_bytes > mem_total_bytes`, `mem_total_bytes == 0`, or `logical_cores == 0`.
+pub fn broker_compute_machine_usage(
+    mem_total_bytes: u64,
+    mem_available_bytes: u64,
+    cores: f64,
+    logical_cores: u32,
+) -> (u64, u64, i64) {
+    let used = if mem_total_bytes >= mem_available_bytes {
+        mem_total_bytes - mem_available_bytes
+    } else {
+        0u64
+    }
+    let used_pct = if mem_total_bytes == 0u64 {
+        0u64
+    } else {
+        let p = (used.to_f64() * 100.0 / mem_total_bytes.to_f64() + 0.5).to_u64()
+        if p > 100u64 { 100u64 } else { p }
+    }
+    let cpu_pct = if !(cores >= 0.0) || logical_cores == 0u32 {
+        -1i64
+    } else {
+        let p = cores / logical_cores.to_f64() * 100.0
+        if !(p >= 0.0) {
+            0i64
+        } else if p >= 100.0 {
+            100i64
+        } else {
+            (p + 0.5).to_i64()
+        }
+    }
+    (used, used_pct, cpu_pct)
 }
 
 priv fn write_cpu(mut w: std.json.Writer, cores: f64, logical: u32, machine: bool, load_avg_1m: Option<f64>) {
     let used = if machine { "usedCores" } else { "cpuCores" }
     let percent = if machine { "percent" } else { "cpuPercentOfMachine" }
-    if cores < 0.0 {
+    if !(cores >= 0.0) || logical == 0u32 {
         w.field_null(used)
         w.field_null(percent)
     } else {
         let pct = cores / logical.to_f64() * 100.0
         w.field_f64(used, round_2dp(cores))
-        w.field_u64(percent, if pct >= 100.0 { 100u64 } else { (pct + 0.5).to_u64() })
+        w.field_u64(percent, if !(pct >= 0.0) { 0u64 } else if pct >= 100.0 { 100u64 } else { (pct + 0.5).to_u64() })
     }
     if machine {
         if load_avg_1m is .Some(la) {
@@ -391,14 +429,12 @@ pub fn broker_sample_machine_view(
             }
         },
     }
-    let used = machine.mem_total_bytes - machine.mem_available_bytes
-    let used_pct = (used * 100u64 + machine.mem_total_bytes / 2u64) / machine.mem_total_bytes
-    let cpu_pct = if cores < 0.0 {
-        -1i64
-    } else {
-        let p = cores / machine.logical_cores.to_f64() * 100.0
-        if p >= 100.0 { 100i64 } else { (p + 0.5).to_i64() }
-    }
+    let (used, used_pct, cpu_pct) = broker_compute_machine_usage(
+        machine.mem_total_bytes,
+        machine.mem_available_bytes,
+        cores,
+        machine.logical_cores,
+    )
     let pressure = match machine.pressure_level { 2 => "critical", 1 => "warning", _ => "normal" }
     let load_avg_1m = sysmon_read_loadavg_1m()
     let disk: Option<SysmonDiskSnapshot> = if disk_path.is_empty() { .None } else { sysmon_read_disk(disk_path) }

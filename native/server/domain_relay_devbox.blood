@@ -363,8 +363,22 @@ priv fn drelay_save_config(
     drelay_save_config_with_connect(db, cfg, .None, now_ms)?
 }
 
-priv fn drelay_load_identity(data_dir: str) -> HostRelayIdentity needs { TlsFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
-    host_relay_load_or_create_identity(data_dir)?
+/// Public-only view of the host relay identity; private key buffers are wiped immediately
+/// inside `drelay_load_identity` so callers never retain raw private key material in memory.
+priv struct DrelayPublicIdentity {
+    relay_host_id: str
+    x25519_pub_b64: str
+    ed25519_pub_b64: str
+}
+
+priv fn drelay_load_identity(data_dir: str) -> DrelayPublicIdentity needs { TlsFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let raw = host_relay_load_or_create_identity(data_dir)?
+    defer raw.wipe()
+    DrelayPublicIdentity {
+        relay_host_id: raw.relay_host_id.clone(),
+        x25519_pub_b64: raw.x25519_pub_b64.clone(),
+        ed25519_pub_b64: raw.ed25519_pub_b64.clone(),
+    }
 }
 
 priv fn drelay_encode_status_json(

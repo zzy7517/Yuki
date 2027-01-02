@@ -245,10 +245,7 @@ pub fn host_broker_save_generations(
     w.end_object()
     let body = w.finish()
     let target = std.path.join(base_root, BROKER_GENERATIONS_FILE)
-    let tmp = "$target.tmp.${std.os.current_pid()}"
-    if (try std.sys.Fs.write(tmp, std.bytes.of_str(body))) is .Ok(_) {
-        if (try std.sys.Fs.rename(tmp, target)) is .Err(_) { () }
-    }
+    std.sys.Fs.write_atomic(target, std.bytes.of_str(body)) ?? ()
 }
 
 // ============================================================================

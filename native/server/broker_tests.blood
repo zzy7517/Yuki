@@ -1705,3 +1705,26 @@ test "BrokerRing.next and broker_pump_client emit session.gap instead of silentl
         }
     }
 }
+
+test "broker_compute_machine_usage and write_cpu handle zero totals, available > total, and negative/NaN values without trapping" {
+    // 1. mem_available > mem_total MUST clamp used=0 instead of u64 underflow trap.
+    let (u1, p1, c1) = broker_compute_machine_usage(1024u64, 2048u64, 2.5, 4u32)
+    assert u1 == 0u64 && p1 == 0u64 && c1 == 63i64
+
+    // 2. mem_total == 0 and logical_cores == 0 MUST NOT divide by zero.
+    let (u2, p2, c2) = broker_compute_machine_usage(0u64, 0u64, 1.0, 0u32)
+    assert u2 == 0u64 && p2 == 0u64 && c2 == -1i64
+
+    // 3. Large memory values (> u64::MAX / 100) MUST NOT overflow u64 multiplication.
+    let huge: u64 = 1_000_000_000_000_000_000u64
+    let (u3, p3, c3) = broker_compute_machine_usage(huge, huge / 4u64, -1.0, 8u32)
+    assert u3 == huge - huge / 4u64 && p3 == 75u64 && c3 == -1i64
+
+    // 4. round_2dp and write_cpu handle negative values and logical == 0 cleanly.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_cpu(mut w, 1.0, 0u32, true, .Some(-0.5))
+    w.end_object()
+    let js = w.finish()
+    assert js.contains("\"usedCores\":null") && js.contains("\"loadAvg1m\":0")
+}
