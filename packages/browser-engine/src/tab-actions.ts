@@ -83,12 +83,14 @@ export class TabActions {
   readonly #refMap = new Map<string, SnapshotRefEntry>();
   #lastSnapshotKey: string | null = null;
   #lastSnapshotLines: readonly string[] | null = null;
+  #resetEpoch = 0;
 
   constructor(access: ActionAccess) {
     this.#access = access;
   }
 
   reset(): void {
+    this.#resetEpoch += 1;
     this.#refMap.clear();
     this.#lastSnapshotKey = null;
     this.#lastSnapshotLines = null;
@@ -99,8 +101,16 @@ export class TabActions {
     this.#access.assertOpen();
     assertNotSecretTainted(this.#access.secretTaint(), "snapshot");
     this.#access.touch();
+    const epoch = this.#resetEpoch;
     await this.#access.refreshPageMeta();
+    this.#access.assertOpen();
     assertNotSecretTainted(this.#access.secretTaint(), "snapshot");
+    if (this.#resetEpoch !== epoch) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        "Document navigated while capturing snapshot.",
+      );
+    }
 
     const selector =
       options.selector !== undefined && options.selector.trim().length > 0
@@ -121,7 +131,14 @@ export class TabActions {
     const axResult = await this.#access.session.send(
       "Accessibility.getFullAXTree",
     );
+    this.#access.assertOpen();
     assertNotSecretTainted(this.#access.secretTaint(), "snapshot");
+    if (this.#resetEpoch !== epoch) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        "Document navigated while capturing snapshot.",
+      );
+    }
     const rawNodes = parseRawAxNodes(readArray(axResult, "nodes") ?? []);
     const built = buildAriaSnapshot(rawNodes, options, {
       ...(rootBackendNodeId !== undefined ? { rootBackendNodeId } : {}),

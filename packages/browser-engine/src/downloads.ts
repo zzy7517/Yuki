@@ -25,7 +25,7 @@ interface TrackedDownloadRecord {
   readonly filename: string;
   readonly url: string;
   readonly filePath: string | null;
-  readonly tainted: boolean;
+  tainted: boolean;
   state: DownloadEventState;
   receivedBytes: number;
   totalBytes: number;
@@ -37,6 +37,7 @@ export class BrowserDownloads {
   readonly #emit: (event: EngineEvent) => void;
   readonly #closed: () => boolean;
   readonly #downloads = new Map<string, TrackedDownloadRecord>();
+  readonly #unattributedFiles = new Map<string, string>();
   #downloadPath: string | null = null;
   #unsubDownloadBegin: (() => void) | null = null;
   #unsubDownloadProgress: (() => void) | null = null;
@@ -111,6 +112,12 @@ export class BrowserDownloads {
         "Download read offset must be a non-negative integer.",
       );
     }
+    if (!Number.isFinite(maxBytes) || maxBytes < 1) {
+      throw new BrowserEngineError(
+        "ACTION_FAILED",
+        "Download read maxBytes must be a positive finite number.",
+      );
+    }
     const clampedMax = Math.max(
       1,
       Math.min(MAX_DOWNLOAD_CHUNK_BYTES, Math.floor(maxBytes)),
@@ -121,6 +128,16 @@ export class BrowserDownloads {
       offset,
       maxBytes: clampedMax,
     });
+    if (
+      options?.actor === "agent" &&
+      (record.tainted || this.#tabs.get(record.tabId)?.secretTaint() === true)
+    ) {
+      throw new BrowserEngineError(
+        "SECRET_TAINT_BLOCKED",
+        "Agent cannot read downloads captured while secret taint is active.",
+        { details: { downloadId } },
+      );
+    }
     if (chunk.eof && discardOnEof) {
       await this.discardDownload(downloadId, { expectedTabId: record.tabId });
     }
@@ -201,7 +218,9 @@ export class BrowserDownloads {
         }
         if (tabId === undefined) {
           // Fail closed: never attribute an unidentifiable download to another tab/workspace.
+          // Unlink immediately if already staged AND track for deferred cleanup on completion/cancel.
           if (filePath !== null) {
+            this.#unattributedFiles.set(guid, filePath);
             void removeStagedDownloadFile(
               filePath,
               this.#downloadPath ?? undefined,
@@ -254,9 +273,24 @@ export class BrowserDownloads {
         if (guid === undefined) {
           return;
         }
+        const rawState = readString(params, "state");
+        const unattributedPath = this.#unattributedFiles.get(guid);
+        if (unattributedPath !== undefined) {
+          if (rawState === "completed" || rawState === "canceled") {
+            this.#unattributedFiles.delete(guid);
+            void removeStagedDownloadFile(
+              unattributedPath,
+              this.#downloadPath ?? undefined,
+            );
+          }
+          return;
+        }
         const record = this.#downloads.get(guid);
         if (record === undefined) {
           return;
+        }
+        if (this.#tabs.get(record.tabId)?.secretTaint() === true) {
+          record.tainted = true;
         }
         const receivedBytes = readNumber(params, "receivedBytes");
         const totalBytes = readNumber(params, "totalBytes");
@@ -266,7 +300,6 @@ export class BrowserDownloads {
         if (totalBytes !== undefined) {
           record.totalBytes = Math.max(0, Math.floor(totalBytes));
         }
-        const rawState = readString(params, "state");
         if (rawState === "completed") {
           if (record.state === "completed") {
             return;
@@ -318,6 +351,9 @@ export class BrowserDownloads {
   async #finalizeCompletedDownload(
     record: TrackedDownloadRecord,
   ): Promise<void> {
+    if (this.#tabs.get(record.tabId)?.secretTaint() === true) {
+      record.tainted = true;
+    }
     if (record.filePath !== null) {
       const size = await statStagedDownloadSize(record.filePath);
       if (size !== null) {
@@ -326,6 +362,9 @@ export class BrowserDownloads {
           record.totalBytes = size;
         }
       }
+    }
+    if (this.#tabs.get(record.tabId)?.secretTaint() === true) {
+      record.tainted = true;
     }
     if (
       this.#closed() ||
@@ -364,11 +403,18 @@ export class BrowserDownloads {
     this.#unsubDownloadProgress = null;
     const staged = [...this.#downloads.values()];
     this.#downloads.clear();
+    const unattributed = [...this.#unattributedFiles.values()];
+    this.#unattributedFiles.clear();
     const root = this.#downloadPath;
     this.#downloadPath = null;
     for (const record of staged) {
       if (record.filePath !== null && root !== null) {
         await removeStagedDownloadFile(record.filePath, root);
+      }
+    }
+    for (const filePath of unattributed) {
+      if (root !== null) {
+        await removeStagedDownloadFile(filePath, root);
       }
     }
   }

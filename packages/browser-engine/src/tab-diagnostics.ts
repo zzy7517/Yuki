@@ -232,7 +232,10 @@ export class TabDiagnostics {
               requestId: item.requestId,
             },
           );
-          assertNotSecretTainted(this.#access.secretTaint(), "networkBody");
+          assertNotSecretTainted(
+            this.#access.secretTaint() || item.tainted,
+            "networkBody",
+          );
           responseBody = readString(bodyRes, "body");
           responseBodyBase64Encoded = readBoolean(bodyRes, "base64Encoded");
         } catch (error: unknown) {
@@ -305,7 +308,10 @@ export class TabDiagnostics {
     const res = await this.#access.session.send("Network.getResponseBody", {
       requestId,
     });
-    assertNotSecretTainted(this.#access.secretTaint(), "networkBody");
+    assertNotSecretTainted(
+      this.#access.secretTaint() || recorded.tainted,
+      "networkBody",
+    );
     return {
       body: readString(res, "body") ?? "",
       base64Encoded: readBoolean(res, "base64Encoded") ?? false,
@@ -527,6 +533,9 @@ export class TabDiagnostics {
         const existing = this.#networkById.get(requestId);
         if (existing !== undefined) {
           existing.finishedAt = this.#access.now();
+          if (this.#access.secretTaint()) {
+            existing.tainted = true;
+          }
           const encoded = readNumber(params, "encodedDataLength");
           if (encoded !== undefined) {
             existing.encodedDataLength = encoded;
@@ -550,6 +559,9 @@ export class TabDiagnostics {
           existing.failed = true;
           existing.errorText = errorText;
           existing.finishedAt = this.#access.now();
+          if (this.#access.secretTaint()) {
+            existing.tainted = true;
+          }
           this.#networkBuffer.updateBytes(existing);
         }
         if (resourceType === "Document") {

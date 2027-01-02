@@ -451,6 +451,65 @@ describe("Ack-gated ScreencastController", () => {
     conn.close();
   });
 
+  it("does not mutate viewport when setDeviceMetricsOverride fails and restores limitToCssPixels on fallback", async () => {
+    vi.useFakeTimers();
+    const server = new FakeCdpServer();
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "vp-fallback");
+    const sc = new ScreencastController(session, {
+      highQuality: 35,
+      lowQuality: 35,
+      minQuality: 35,
+      maxFrameBytes: 16,
+      initialViewport: { width: 800, height: 600, dpr: 2 },
+    });
+
+    // 1. Failing Emulation.setDeviceMetricsOverride must leave currentViewport unchanged.
+    server.onCommand("Emulation.setDeviceMetricsOverride", () => {
+      throw new Error("override rejected");
+    });
+    await expect(
+      sc.setViewport({ width: 1024, height: 768, dpr: 1 }),
+    ).rejects.toThrow("override rejected");
+    expect(sc.currentViewport()).toEqual({ width: 800, height: 600, dpr: 2 });
+
+    // 2. Attach at dpr=2 (maxWidth=1600), fail the first CSS-pixel fallback (maxWidth=800),
+    // then emit another oversized frame — controller must retry maxWidth=800 instead of staying stuck!
+    server.onCommand("Emulation.setDeviceMetricsOverride", () => ({}));
+    let cssFallbackAttempts = 0;
+    server.onCommand("Page.startScreencast", ({ params }) => {
+      if (params?.maxWidth === 800) {
+        cssFallbackAttempts += 1;
+        if (cssFallbackAttempts === 1) {
+          throw new Error("transient css-pixel start failure");
+        }
+      }
+      return {};
+    });
+
+    await sc.attachViewer("viewer", { onFrame: () => {} });
+    server.emitEvent(
+      "Page.screencastFrame",
+      { data: "A".repeat(32), sessionId: 1 },
+      "vp-fallback",
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cssFallbackAttempts).toBe(1);
+
+    // Emit another oversized frame: since first CSS-pixel switch fell back to dpr=2, it must retry!
+    server.emitEvent(
+      "Page.screencastFrame",
+      { data: "A".repeat(32), sessionId: 2 },
+      "vp-fallback",
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cssFallbackAttempts).toBe(2);
+
+    sc.dispose();
+    session.dispose();
+    conn.close();
+  });
+
   it("falls back to CSS resolution only when even minimum quality exceeds the frame budget", async () => {
     const server = new FakeCdpServer();
     const conn = new CdpConnection(server.createSocket());

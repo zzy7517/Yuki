@@ -36,6 +36,7 @@ interface Encoder {
   quality: number;
   maxWidth: number;
   maxHeight: number;
+  limitToCssPixels: boolean;
 }
 
 interface ViewerState {
@@ -339,19 +340,21 @@ export class ScreencastController {
   }
 
   async #applyViewport(viewport: Viewport): Promise<void> {
+    if (!this.#session.isClosed()) {
+      await this.#session.send("Emulation.setDeviceMetricsOverride", {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: viewport.dpr,
+        mobile: false,
+      });
+    }
+    if (this.#disposed) {
+      return;
+    }
     if (!sameViewport(this.#viewport, viewport)) {
       this.#resetQuality();
     }
     this.#viewport = viewport;
-    if (this.#session.isClosed()) {
-      return;
-    }
-    await this.#session.send("Emulation.setDeviceMetricsOverride", {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: viewport.dpr,
-      mobile: false,
-    });
   }
 
   // Chromium requires a stop before a new start. Read the latest desired
@@ -367,10 +370,11 @@ export class ScreencastController {
       }
       const { width, height, dpr } = this.#viewport;
       const scale = this.#limitToCssPixels ? 1 : dpr;
-      const desired = {
+      const desired: Encoder = {
         quality: this.#currentQuality,
         maxWidth: Math.max(1, Math.round(width * scale)),
         maxHeight: Math.max(1, Math.round(height * scale)),
+        limitToCssPixels: this.#limitToCssPixels,
       };
       const previous = this.#encoder;
       if (previous) {
@@ -407,6 +411,7 @@ export class ScreencastController {
         }
         await this.#startEncoder(previous);
         this.#currentQuality = previous.quality;
+        this.#limitToCssPixels = previous.limitToCssPixels;
       }
     } finally {
       slot.resolve();
@@ -417,6 +422,7 @@ export class ScreencastController {
     if (!this.#disposed) {
       this.#encoder = previous;
       this.#currentQuality = previous.quality;
+      this.#limitToCssPixels = previous.limitToCssPixels;
     }
   }
 
@@ -426,7 +432,9 @@ export class ScreencastController {
     try {
       await this.#session.sendBypass("Page.startScreencast", {
         format: "jpeg",
-        ...encoder,
+        quality: encoder.quality,
+        maxWidth: encoder.maxWidth,
+        maxHeight: encoder.maxHeight,
         everyNthFrame: 1,
       });
     } catch (error) {

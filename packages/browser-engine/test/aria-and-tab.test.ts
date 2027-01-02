@@ -640,4 +640,88 @@ describe("BrowserTab security, ring buffers, effects, and input", () => {
     tab.dispose();
     conn.close();
   });
+
+  it("blocks networkBody if request becomes tainted mid-flight and rejects stale snapshots after navigation", async () => {
+    const server = new FakeCdpServer();
+    server.onCommand("Page.getNavigationHistory", () => ({
+      currentIndex: 0,
+      entries: [{ id: 1, url: "https://example.test/page1", title: "Page 1" }],
+    }));
+
+    const bodyGate = Promise.withResolvers<void>();
+    server.onCommand("Network.getResponseBody", async () => {
+      await bodyGate.promise;
+      return { body: '{"secret":"leaked"}', base64Encoded: false };
+    });
+
+    const axGate = Promise.withResolvers<void>();
+    server.onCommand("Accessibility.getFullAXTree", async () => {
+      await axGate.promise;
+      return { nodes: SAMPLE_AX_TREE };
+    });
+
+    const conn = new CdpConnection(server.createSocket());
+    const session = new CdpSession(conn, "sess-races");
+    const tab = new BrowserTab({
+      tabId: "tab_races",
+      targetId: "tgt_races",
+      scope: "default",
+      contextKey: "default",
+      session,
+      defaultViewport: { width: 1280, height: 800, dpr: 1 },
+      allowedUploadRoots: [],
+    });
+    await tab.initialize();
+
+    // 1. Request starts untainted; while networkBody awaits CDP, taint turns ON, marks request tainted, then turns OFF.
+    server.emitEvent(
+      "Network.requestWillBeSent",
+      {
+        requestId: "req-race",
+        request: {
+          url: "https://example.test/secret",
+          method: "GET",
+          headers: {},
+        },
+      },
+      "sess-races",
+    );
+    const pendingBody = tab.networkBody("req-race");
+    tab.setSecretTaint(true);
+    server.emitEvent(
+      "Network.responseReceived",
+      {
+        requestId: "req-race",
+        response: { status: 200, statusText: "OK", headers: {} },
+      },
+      "sess-races",
+    );
+    tab.setSecretTaint(false);
+    bodyGate.resolve();
+    await expect(pendingBody).rejects.toSatisfy((error: unknown) =>
+      isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
+    );
+
+    // 2. While snapshot() awaits getFullAXTree, top-level navigation resets refs; stale AX tree must not commit.
+    const pendingSnap = tab.snapshot({ interactive: true });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    server.emitEvent(
+      "Page.frameNavigated",
+      { frame: { id: "main-frame", url: "https://example.test/page2" } },
+      "sess-races",
+    );
+    axGate.resolve();
+    await expect(pendingSnap).rejects.toSatisfy((error: unknown) =>
+      isBrowserEngineError(error, "ACTION_FAILED"),
+    );
+    // Ref map must remain empty (no stale @e1 committed from pre-navigation page).
+    await expect(tab.click("@e1")).rejects.toSatisfy((error: unknown) =>
+      isBrowserEngineError(error, "REF_NOT_FOUND"),
+    );
+
+    tab.dispose();
+    conn.close();
+  });
 });

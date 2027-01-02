@@ -331,6 +331,103 @@ describe("R4 security, isolation, and protocol regressions", () => {
     }
   });
 
+  it("validates readDownloadChunk maxBytes, latches mid-download taint, and cleans deferred unattributed files", async () => {
+    const dataDir = await makeTempDir("yuki-r4-dl-race-");
+    const { server, downloadPath } = createDownloadMockServer();
+    const engine = new BrowserEngine({
+      mode: "managed",
+      managed: { dataDir },
+      launchManaged: createMockManagedLauncher(dataDir),
+      socketFactory: async () => server.createSocket(),
+    });
+
+    try {
+      const tabA = await engine.openTab({ scope: "ws-a" });
+      await engine.openTab({ scope: "ws-b" });
+      const liveTabA = engine.getTab(tabA.tabId);
+
+      const dlDir = downloadPath();
+      expect(dlDir).not.toBeNull();
+      if (dlDir === null) {
+        throw new Error("downloadPath was not configured");
+      }
+
+      // 1. Download starts while untainted, then secretTaint flickers ON during progress and OFF before read.
+      const fileTainted = join(dlDir, "dl-mid-taint");
+      await writeFile(fileTainted, "secret-token-payload");
+      server.emitEvent("Browser.downloadWillBegin", {
+        guid: "dl-mid-taint",
+        frameId: "frame_sess_1",
+        suggestedFilename: "secret.txt",
+        url: "https://a.test/secret.txt",
+      });
+      liveTabA.setSecretTaint(true);
+      server.emitEvent("Browser.downloadProgress", {
+        guid: "dl-mid-taint",
+        state: "inProgress",
+        receivedBytes: 10,
+        totalBytes: 20,
+      });
+      liveTabA.setSecretTaint(false);
+      server.emitEvent("Browser.downloadProgress", {
+        guid: "dl-mid-taint",
+        state: "completed",
+        receivedBytes: 20,
+        totalBytes: 20,
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+
+      // Agent must be blocked because the download crossed a secretTaint window.
+      await expect(
+        engine.readDownloadChunk("dl-mid-taint", 0, 64, false, {
+          expectedTabId: tabA.tabId,
+          actor: "agent",
+        }),
+      ).rejects.toSatisfy((error: unknown) =>
+        isBrowserEngineError(error, "SECRET_TAINT_BLOCKED"),
+      );
+
+      // Human actor can read, but invalid maxBytes (NaN, 0, -5, Infinity) must fail closed.
+      for (const badMax of [Number.NaN, 0, -5, Number.POSITIVE_INFINITY]) {
+        await expect(
+          engine.readDownloadChunk("dl-mid-taint", 0, badMax, false, {
+            expectedTabId: tabA.tabId,
+            actor: "human",
+          }),
+        ).rejects.toSatisfy((error: unknown) =>
+          isBrowserEngineError(error, "ACTION_FAILED"),
+        );
+      }
+
+      // 2. Unattributed download whose file is created by Chromium AFTER downloadWillBegin.
+      const deferredOrphan = join(dlDir, "dl-deferred-orphan");
+      server.emitEvent("Browser.downloadWillBegin", {
+        guid: "dl-deferred-orphan",
+        frameId: "frame_unknown_888",
+        suggestedFilename: "late.bin",
+        url: "https://unknown.test/late.bin",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      await writeFile(deferredOrphan, "created-after-begin");
+      server.emitEvent("Browser.downloadProgress", {
+        guid: "dl-deferred-orphan",
+        state: "completed",
+        receivedBytes: 19,
+        totalBytes: 19,
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(existsSync(deferredOrphan)).toBe(false);
+    } finally {
+      await engine.close();
+    }
+  });
+
   it("returns defaultMode inside supportedModes when Chromium is missing and no attachPort is set", async () => {
     const dataDir = await makeTempDir("yuki-r4-probe-");
     const runner = createBrowserNodeRunner({
