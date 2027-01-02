@@ -98,7 +98,7 @@ loginctl show-user "$(id -u)" -p Linger
 ### 连接与恢复
 
 1. 在桌面端「设置 → 机器」登记 SSH 主机，核实指纹，确保非交互公钥登录可用。选「打开独立主机（仅 SSH）」即可在没有 Relay 的情况下配对。
-2. 手机访问需要 Devbox 已连接到手机可达的中继。首次在 Devbox 上通过标准输入配置 WSS 注册密钥，此后在 Mac 本机的「设置 → 机器」选择「配对手机」由 [domain_relay_devbox.blood](../../native/server/domain_relay_devbox.blood) 经 SSH 向 Devbox 请求二维码和短期链接。
+2. 手机访问需要 Devbox 已连接到手机可达的中继。首次在 Devbox 上通过标准输入配置 WSS 注册密钥，此后在桌面端「设置 → 手机远程连接」找到已连接的 Devbox，点「配对手机」。也可以从「设置 → 机器」发起。两处都由 [domain_relay_devbox.blood](../../native/server/domain_relay_devbox.blood) 经 SSH 向 Devbox 请求二维码和短期链接。
 3. 桌面端选择「打开独立主机（SSH 优先）」时，按 [Blood 选路](../../native/transport/route.blood)仅在收到远端数据之前、OpenSSH 确认网络故障时授权回退。认证失败、指纹变化和撤销不能触发回退。[客户端](../../apps/client/src/services/paired-connection.ts)只在 SSH 建连前收到 `4410` 时尝试一次中继，见[重试与授权测试](../../apps/client/test/mobile-wake.test.tsx)。
 4. 首次 SSH 配对丢失确认时，桌面用保存的设备密钥签名重连。仅当主机明确回复设备未登记时才重试原配对。撤销和身份不符时停止自动重试。
 

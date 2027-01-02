@@ -1,3 +1,4 @@
+import { isRecord } from "@yuki/json";
 import { expectPresent } from "../../../../test/expect-present";
 import { scriptedCall } from "./scripted-call";
 import { layerMachine, layerOps } from "./layerfs-machine";
@@ -479,6 +480,9 @@ export function sshFakeHost(variant: string): {
       ops: [
         ...opsOf(variant),
         ...(variant.includes("pair-phone") ? ["relay.devboxPair"] : []),
+        ...(variant.includes("phone-settings")
+          ? ["relay.startLocal", "relay.configure", "relay.createPairingCode"]
+          : []),
         ...extra.ops,
         ...(variant.includes("layer-")
           ? layerOps
@@ -642,10 +646,10 @@ export function sshFakeHost(variant: string): {
   host.call = scriptedCall(async (target, action, args) => {
     log(target, action, args);
     if (target === "relay" && action === "devboxPair") {
-      if (variant.includes("pair-moved")) {
+      if (variant.includes("pair-moved") && isRecord(args)) {
         setTimeout(() => {
           hosts = hosts.map((item) =>
-            item.id === build.id
+            item.id === args.hostId
               ? {
                   ...item,
                   name: "new-build",

@@ -129,6 +129,8 @@ import { Conversation } from "../pages/chat/conversation";
 import { GlobalLeaderHome } from "../pages/chat/global-leader-home";
 import { ConversationEmpty } from "../pages/chat/conversation-empty";
 import { ReconnectingBanner } from "../pages/connection/reconnecting-banner";
+import { connectionMode } from "../pages/connection/mode";
+import { PhoneHostSwitcher } from "../pages/settings/paired-hosts";
 import { More } from "../pages/more";
 import {
   lastChatAgent,
@@ -1677,6 +1679,13 @@ export function Workspace(props: {
                       }
                     >
                       <ChatList
+                        phoneTitle={
+                          phone() &&
+                          connectionMode(platform.os) === "mobile-pair" &&
+                          host.address()?.relay ? (
+                            <PhoneHostSwitcher />
+                          ) : undefined
+                        }
                         phoneStatus={listStatus() ? status : undefined}
                         width={
                           windowSize().width < sizes.wideListAt

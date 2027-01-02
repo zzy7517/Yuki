@@ -4,8 +4,43 @@ import { cleanup, effect, signal, View, type JSX } from "nsh";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
-import { Button, CopyButton, Label, Modal, space } from "../../../ui";
+import { sshAddress } from "../../../services/ssh-hosts";
+import {
+  Button,
+  CopyButton,
+  Label,
+  Modal,
+  SettingRow,
+  space,
+} from "../../../ui";
 import { PairingQr } from "../pairing-qr";
+
+export function DevboxPairRow(props: { item: SshHostView }): JSX.Element {
+  const open = signal(false);
+  return (
+    <>
+      <SettingRow name={props.item.name} hint={sshAddress(props.item)}>
+        <Button
+          label={uiText("devboxPairPhone")}
+          accessibilityLabel={uiText("devboxPairTarget", {
+            name: props.item.name,
+          })}
+          onPress={() => {
+            open.set(true);
+          }}
+        />
+      </SettingRow>
+      <If when={open()}>
+        <DevboxPairing
+          item={props.item}
+          onClose={() => {
+            open.set(false);
+          }}
+        />
+      </If>
+    </>
+  );
+}
 
 export function DevboxPairing(props: {
   item: SshHostView;
@@ -34,6 +69,7 @@ export function DevboxPairing(props: {
         "relay",
         "devboxPair",
         { hostId: target.id, updatedAt: target.updatedAt },
+        { blocksHeartbeat: true },
       );
       if (closed) {
         return;

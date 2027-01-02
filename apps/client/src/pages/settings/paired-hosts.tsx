@@ -5,6 +5,9 @@ import { openDevbox } from "../../services/devbox";
 import { canPairHere, forgetPair } from "../../services/remembered-host";
 import {
   Button,
+  control,
+  SmoothScroll,
+  space,
   Field,
   settingFieldStyle,
   Callout,
@@ -19,16 +22,63 @@ import { Scanner } from "../connection/scanner";
 import { connectionMode } from "../connection/mode";
 import { startLocalHost } from "../connection/local-host";
 
-/** Stored pairings belong to the device, not to the currently selected Host. */
-export function PairedHosts(props: { phone: boolean }): JSX.Element {
+export function PhoneHostSwitcher(): JSX.Element {
   const host = useHost();
-  const { saved, failed } = createSavedHosts();
+  const open = signal(false);
+  const close = (): void => {
+    open.set(false);
+  };
+  const name = (): string => host.address()?.relay?.hostName ?? "";
+  return (
+    <>
+      <Button
+        label={name()}
+        accessibilityLabel={`${uiText("devboxOpen")} · ${name()}`}
+        end="down"
+        labelVariant="body"
+        tone="ghost"
+        size={control.touch}
+        style={{ marginLeft: -space[8], minWidth: 0 }}
+        onPress={() => {
+          open.set(true);
+        }}
+      />
+      <If when={open()}>
+        <Modal
+          phone
+          sheet
+          overPhoneNavigation
+          title={uiText("devboxOpen")}
+          onClose={close}
+        >
+          <SmoothScroll
+            style={{ flexShrink: 1 }}
+            contentStyle={{ padding: space[16] }}
+          >
+            <PairedHosts phone onSwitch={close} />
+          </SmoothScroll>
+        </Modal>
+      </If>
+    </>
+  );
+}
+
+/** Stored pairings belong to the device, not to the currently selected Host. */
+export function PairedHosts(props: {
+  phone: boolean;
+  onSwitch?: () => void;
+}): JSX.Element {
+  const host = useHost();
+  const { saved, available, failed } = createSavedHosts();
   const forgetting = signal<string>();
   const mode = connectionMode(platform.os);
   const canReturn = mode !== "mobile-pair";
-  const pairing = createPairingInput((target) => {
+  const quick = props.onSwitch !== undefined;
+  function connect(target: HostAddress): void {
+    props.onSwitch?.();
     host.start(target);
-  });
+  }
+  const pairing = createPairingInput(connect);
   const closeScanner = (): void => {
     pairing.scanned.set(false);
   };
@@ -64,6 +114,15 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
     }
   }
 
+  function choiceName(name: string, id: string): string {
+    const duplicate =
+      host.address()?.relay?.hostName === name ||
+      saved().some(
+        ({ relay }) => relay.hostName === name && relay.relayHostId !== id,
+      );
+    return duplicate ? `${name} · ${id.slice(-8)}` : name;
+  }
+
   function select(item: HostAddress): void {
     const hostId = item.sshHostId;
     if (
@@ -75,13 +134,13 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
         await openDevbox(host, hostId, true);
       });
     } else if (item.relay && item.relay.url !== "") {
-      host.start(item);
+      connect(item);
     }
   }
 
   return (
     <If when={add() || saved().length > 0 || failed() || host.address()?.relay}>
-      <SettingGroup title={uiText("devboxHosts")}>
+      <SettingGroup title={quick ? undefined : uiText("devboxHosts")}>
         <If when={host.address()?.relay}>
           <SettingRow
             name={host.address()?.relay?.hostName ?? ""}
@@ -100,42 +159,64 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
         <If when={failed()}>
           <Callout tone="danger" title={uiText("devboxStorageError")} />
         </If>
-        <Each of={saved()} key={(item) => item.relay.relayHostId}>
-          {(item) => (
-            <SettingRow
-              name={item().relay.hostName}
-              hint={item().relay.relayHostId}
-            >
-              <Button
-                label={uiText("devboxForget")}
-                onPress={() => {
-                  forgetting.set(item().relay.relayHostId);
-                }}
-              />
-              <If
-                when={
-                  item().sshHostId !== undefined &&
-                  item().relay.url !== "" &&
-                  item().relay.resumeBundle.current &&
-                  host.address()?.local === true &&
-                  host.can("relay.devbox")
-                }
-              >
+        <Each
+          of={quick ? available() : saved()}
+          key={(item) => item.relay.relayHostId}
+        >
+          {(item) => {
+            if (quick) {
+              return (
                 <Button
-                  label={uiText("devboxRelay")}
+                  label={choiceName(
+                    item().relay.hostName,
+                    item().relay.relayHostId,
+                  )}
+                  tone="ghost"
+                  size={control.touch}
+                  labelVariant="body"
+                  disabled={pairing.preparing()}
                   onPress={() => {
-                    host.start(item());
+                    connect(item());
                   }}
                 />
-              </If>
-              <Button
-                label={uiText("devboxOpen")}
-                onPress={() => {
-                  select(item());
-                }}
-              />
-            </SettingRow>
-          )}
+              );
+            }
+            return (
+              <SettingRow
+                name={item().relay.hostName}
+                hint={item().relay.relayHostId}
+              >
+                <Button
+                  label={uiText("devboxForget")}
+                  onPress={() => {
+                    forgetting.set(item().relay.relayHostId);
+                  }}
+                />
+                <If
+                  when={
+                    item().sshHostId !== undefined &&
+                    item().relay.url !== "" &&
+                    item().relay.resumeBundle.current &&
+                    host.address()?.local === true &&
+                    host.can("relay.devbox")
+                  }
+                >
+                  <Button
+                    label={uiText("devboxRelay")}
+                    onPress={() => {
+                      host.start(item());
+                    }}
+                  />
+                </If>
+                <Button
+                  label={uiText("devboxOpen")}
+                  onPress={() => {
+                    select(item());
+                  }}
+                />
+              </SettingRow>
+            );
+          }}
         </Each>
         <If when={add()}>
           <If when={mode === "mobile-pair"}>
@@ -160,10 +241,17 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
               <Callout tone="danger" title={pairing.scanNotice()} />
             </If>
           </If>
-          <SettingRow wide name={uiText("connectPairingLink")}>
+          <SettingRow
+            wide
+            name={uiText(
+              mode === "mobile-pair" ? "connectAddHost" : "connectPairingLink",
+            )}
+          >
             <If when={mode === "mobile-pair"}>
               <Button
                 label={uiText("connectScanComputerCode")}
+                tone="primary"
+                size={control.touch}
                 disabled={pairing.preparing()}
                 onPress={pairing.scan}
               />

@@ -194,22 +194,7 @@ test("desktop Retry reconnects the selected host instead of booting the local se
 
 for (const platform of ["android", "ios", "macos", "web"] as const) {
   test(`${platform} only offers stored hosts in a trusted context`, async () => {
-    const initial = await createRelayProfileFromOffer(await makeOffer());
-    const {
-      origin,
-      relay: { pair: _pair, ...profile },
-    } = await createRelayProfileFromOffer(
-      await makeOffer({ directOrigins: [], hostName: "Other" }),
-    );
-    const other = {
-      origin,
-      relay: {
-        ...profile,
-        resumeBundle: {
-          current: { token: "current", expiresAt: Date.now() + 600_000 },
-        },
-      },
-    };
+    const { initial, other, profile, origin } = await storedHosts();
     const app = await open(fixture, {
       width: platform === "android" ? 390 : 1024,
       height: 844,
@@ -234,3 +219,78 @@ for (const platform of ["android", "ios", "macos", "web"] as const) {
     await app.waitFor(`text:connected:${origin}|relay:${profile.url}`);
   });
 }
+
+async function storedHosts(hostName = "Other") {
+  const initial = await createRelayProfileFromOffer(await makeOffer());
+  const {
+    origin,
+    relay: { pair: _pair, ...profile },
+  } = await createRelayProfileFromOffer(
+    await makeOffer({ directOrigins: [], hostName }),
+  );
+  const other = {
+    origin,
+    relay: {
+      ...profile,
+      resumeBundle: {
+        current: { token: "current", expiresAt: Date.now() + 600_000 },
+      },
+    },
+  };
+  return { initial, other, profile, origin };
+}
+
+for (const platform of ["android", "ios"] as const) {
+  test(`${platform} switches from the chat title or scans a new host without opening Settings`, async () => {
+    const { initial, other, profile } = await storedHosts();
+    const app = await open("./fixtures/tablet-list.tsx", {
+      width: 360,
+      height: 780,
+      locale: "en-US",
+      platform,
+      storage: {
+        "yuki.host": JSON.stringify(initial),
+        [`yuki.paired.${profile.relayHostId}`]: JSON.stringify(other),
+      },
+    });
+    await app.waitFor("label:Switch host · studio");
+    await app.press("label:Switch host · studio");
+    await app.waitFor("label:Other");
+    expect(app.layout("label:Other")?.clipped).toBe(false);
+    expect(app.layout("label:Scan the code on your computer")?.clipped).toBe(
+      false,
+    );
+    expect(app.shows("text:Current host")).toBe(true);
+    expect(app.shows("label:Forget pairing")).toBe(false);
+    expect(app.shows("label:Relay address")).toBe(false);
+    await app.press("label:Other");
+    await app.waitFor("label:Switch host · Other");
+    expect(app.shows("text:Current host")).toBe(false);
+    await app.press("label:Switch host · Other");
+    await app.press("label:Scan the code on your computer");
+    await app.waitFor("id:pairing-scanner");
+    app.dispose();
+  });
+}
+
+test("the switcher disambiguates matching names and skips expired pairings", async () => {
+  const { initial, other, profile } = await storedHosts("studio");
+  const { other: expired } = await storedHosts("offline");
+  expired.relay.resumeBundle.current.expiresAt = Date.now() - 1;
+  const app = await open("./fixtures/tablet-list.tsx", {
+    width: 360,
+    height: 780,
+    locale: "en-US",
+    platform: "android",
+    storage: {
+      "yuki.host": JSON.stringify(initial),
+      [`yuki.paired.${profile.relayHostId}`]: JSON.stringify(other),
+      [`yuki.paired.${expired.relay.relayHostId}`]: JSON.stringify(expired),
+    },
+  });
+  await app.waitFor("label:Switch host · studio");
+  await app.press("label:Switch host · studio");
+  await app.waitFor(`label:studio · ${profile.relayHostId.slice(-8)}`);
+  expect(app.shows("label:offline")).toBe(false);
+  app.dispose();
+});

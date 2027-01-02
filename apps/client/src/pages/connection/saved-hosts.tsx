@@ -8,6 +8,7 @@ import { Button, control, SmoothScroll } from "../../ui";
 
 export function createSavedHosts(): {
   saved: Signal<PairedAddress[]>;
+  available: () => PairedAddress[];
   failed: Signal<boolean>;
 } {
   const host = useHost();
@@ -43,19 +44,19 @@ export function createSavedHosts(): {
     }
     void load();
   });
-  return { saved, failed };
+  const available = (): PairedAddress[] =>
+    saved().filter(
+      ({ relay }) =>
+        !relay.pair && relay.url !== "" && selectDialCredential(relay) !== null,
+    );
+  return { saved, available, failed };
 }
 
 /** Offline there is no local Host to issue a new SSH grant. */
 export function SavedHosts(props: {
   onSelect: (address: HostAddress) => void;
 }): JSX.Element {
-  const { saved } = createSavedHosts();
-  const available = (): PairedAddress[] =>
-    saved().filter(
-      ({ relay }) =>
-        !relay.pair && relay.url !== "" && selectDialCredential(relay) !== null,
-    );
+  const { available } = createSavedHosts();
   return (
     <If when={available().length > 0}>
       <SmoothScroll style={{ flexShrink: 1, maxHeight: control.touch * 3 }}>

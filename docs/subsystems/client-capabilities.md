@@ -178,7 +178,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 ## 手机配对
 
-[手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)按主机声明的操作提供配对方式。未配置时优先选「同一 Wi-Fi」，一次点击启动本机中转并生成二维码。跨网使用「公网中转」，首次填写自建中转地址，连接后可更换。切换选项只清除当前二维码，点击连接或启动才会改动主机。配对码先到时等待对应地址的连接状态，断开后撤下。见[配对交互测试](../../apps/client/test/remote-access-settings.test.tsx)。
+[手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx)按主机声明的操作提供配对方式。本机声明 `relay.devboxPair` 时，可[为已连接的 Devbox 生成二维码](relay.md#手机配对)，使用该 Devbox 已配置的中继。本机未配置时优先选「同一 Wi-Fi」，一次点击启动本机中转并生成二维码。本机跨网使用「公网中转」，首次填写自建中转地址，连接后可更换。切换选项只清除当前二维码，点击连接或启动才会改动主机。配对码先到时等待对应地址的连接状态，断开后撤下。见[配对交互测试](../../apps/client/test/remote-access-settings.test.tsx)。
 
 [手机远程连接](../../apps/client/src/pages/settings/remote-access.tsx) 按主机配对码和中转邀请中较早的过期时间撤下二维码和复制入口。扫码、粘贴和从系统链接打开都由 [createRelayProfileFromOffer](../../apps/client/src/services/relay-transport.ts) 检查有效期。新配对码过期，或启动时已没有可用的恢复凭据，手机会提示在电脑上生成新的二维码。
 

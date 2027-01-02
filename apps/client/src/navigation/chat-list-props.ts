@@ -22,6 +22,7 @@ export interface ChatListProps {
 }
 
 export interface ChatPanelProps extends ChatListProps {
+  phoneTitle?: JSX.Element;
   phoneStatus?: () => JSX.Element;
   width?: number;
   selectedTask?: string;
