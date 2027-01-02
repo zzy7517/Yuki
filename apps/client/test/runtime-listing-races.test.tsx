@@ -291,3 +291,154 @@ test("configureRuntime invalidates both default and custom profile account state
     harness.dispose();
   }
 });
+
+test("refresh(machine) and machine offline invalidate in-flight refreshRuntime probes via machineGen", async () => {
+  const bgRuntimeProbe = deferred<{ runtimes: AgentRuntimeInfo[] }>();
+  const freshMachineList = deferred<{ runtimes: AgentRuntimeInfo[] }>();
+  const sshOfflineProbe = deferred<{ runtimes: AgentRuntimeInfo[] }>();
+  const sshReconnectedProbe = deferred<{ runtimes: AgentRuntimeInfo[] }>();
+  let sshProbeCount = 0;
+
+  const sshOnline: MachineView = {
+    ...primaryMachine,
+    id: "m-ssh",
+    name: "SSH Box",
+    kind: "ssh",
+    status: "online",
+  };
+
+  const harness = mountListing(async (_target, action, args) => {
+    if (
+      action === "runtimes" &&
+      args.machineId === undefined &&
+      args.runtime === undefined
+    ) {
+      return args.fresh === true
+        ? freshMachineList.promise
+        : {
+            runtimes: [
+              makeRuntime("claude", { modelsPending: true, models: [] }),
+            ],
+          };
+    }
+    if (
+      action === "runtimes" &&
+      args.machineId === undefined &&
+      args.runtime === "claude"
+    ) {
+      return bgRuntimeProbe.promise;
+    }
+    if (
+      action === "runtimes" &&
+      args.machineId === "m-ssh" &&
+      args.runtime === "claude"
+    ) {
+      sshProbeCount++;
+      return sshProbeCount === 1
+        ? sshOfflineProbe.promise
+        : sshReconnectedProbe.promise;
+    }
+    if (action === "runtimes" && args.machineId === "m-ssh") {
+      return { runtimes: [makeRuntime("claude")] };
+    }
+    await Promise.resolve();
+    return {};
+  });
+
+  try {
+    const listing = harness.listing();
+    listing.ensureLoaded(primaryMachine);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    expect(listing.probing(primaryMachine, "claude")).toBe(true);
+
+    // Full machine refresh bumps machineGen and must invalidate the slow background runtime probe.
+    const refreshing = listing.refresh(primaryMachine);
+    const freshRows = [
+      makeRuntime("claude", { models: [makeModel("fresh-machine-model")] }),
+    ];
+    freshMachineList.resolve({ runtimes: freshRows });
+    await refreshing;
+    expect(listing.runtimes(primaryMachine)).toEqual(freshRows);
+
+    // Stale background refreshRuntime resolves late -> must NOT overwrite freshRows!
+    bgRuntimeProbe.resolve({
+      runtimes: [makeRuntime("claude", { models: [makeModel("stale-bg")] })],
+    });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    expect(listing.runtimes(primaryMachine)).toEqual(freshRows);
+
+    // Now verify offline transition clears an in-flight fresh refreshRuntime so reconnect is not blocked.
+    const host = harness.host();
+    host.state.update((s) => ({
+      ...s,
+      targets: {
+        ...s.targets,
+        machines: {
+          version: 2,
+          revisions: { list: "2" },
+          sections: { list: [primaryMachine, sshOnline] },
+        },
+      },
+    }));
+    listing.ensureLoaded(sshOnline);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    const staleSshProbe = listing.refreshRuntime(sshOnline, "claude");
+    expect(sshProbeCount).toBe(1);
+    expect(listing.probing(sshOnline, "claude")).toBe(true);
+
+    // Machine drops offline -> bumpMachine must clear probingRuntime for m-ssh.
+    host.state.update((s) => ({
+      ...s,
+      targets: {
+        ...s.targets,
+        machines: {
+          version: 3,
+          revisions: { list: "3" },
+          sections: {
+            list: [primaryMachine, { ...sshOnline, status: "offline" }],
+          },
+        },
+      },
+    }));
+    expect(listing.probing(sshOnline, "claude")).toBe(false);
+
+    // Machine reconnects and user probes again -> must NOT be blocked by the stale probe!
+    host.state.update((s) => ({
+      ...s,
+      targets: {
+        ...s.targets,
+        machines: {
+          version: 4,
+          revisions: { list: "4" },
+          sections: { list: [primaryMachine, sshOnline] },
+        },
+      },
+    }));
+    const newSshProbe = listing.refreshRuntime(sshOnline, "claude");
+    expect(sshProbeCount).toBe(2);
+
+    const newInfo = makeRuntime("claude", {
+      models: [makeModel("reconnected-model")],
+    });
+    sshReconnectedProbe.resolve({ runtimes: [newInfo] });
+    expect(await newSshProbe).toEqual(newInfo);
+
+    sshOfflineProbe.resolve({
+      runtimes: [
+        makeRuntime("claude", { models: [makeModel("offline-stale")] }),
+      ],
+    });
+    expect(await staleSshProbe).toBeUndefined();
+    expect(listing.runtimes(sshOnline)?.at(0)?.models).toEqual([
+      makeModel("reconnected-model"),
+    ]);
+  } finally {
+    harness.dispose();
+  }
+});

@@ -91,9 +91,30 @@ export function createRuntimeListing(): RuntimeListing {
   const machineGen = new Map<string, number>();
   let disposed = false;
 
+  function clearMachineProbes(machineId: string): void {
+    const prefix = `${machineId}\n`;
+    const current = untracked(probingRuntime);
+    let changed = false;
+    const next: Record<string, { token: symbol; fresh: boolean } | undefined> =
+      {};
+    for (const [key, value] of Object.entries(current)) {
+      if (key.startsWith(prefix)) {
+        if (value !== undefined) {
+          changed = true;
+        }
+      } else {
+        next[key] = value;
+      }
+    }
+    if (changed) {
+      probingRuntime.set(next);
+    }
+  }
+
   function bumpMachine(machineId: string): number {
     const next = (machineGen.get(machineId) ?? 0) + 1;
     machineGen.set(machineId, next);
+    clearMachineProbes(machineId);
     return next;
   }
 
@@ -279,12 +300,14 @@ export function createRuntimeListing(): RuntimeListing {
       return undefined;
     }
     const token = Symbol("probe");
+    const gen = machineGen.get(machine.id) ?? 0;
     const origin = hostIdentity(untracked(host.address));
     setEntry(probingRuntime, key, { token, fresh });
     try {
       const info = await askRuntime(host, askedId(machine), runtimeId, fresh);
       if (
         disposed ||
+        (machineGen.get(machine.id) ?? 0) !== gen ||
         hostIdentity(untracked(host.address)) !== origin ||
         untracked(() => probingRuntime()[key]?.token) !== token
       ) {
@@ -296,6 +319,7 @@ export function createRuntimeListing(): RuntimeListing {
     } catch (error) {
       if (
         !disposed &&
+        (machineGen.get(machine.id) ?? 0) === gen &&
         hostIdentity(untracked(host.address)) === origin &&
         untracked(() => probingRuntime()[key]?.token) === token
       ) {
