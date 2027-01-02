@@ -319,7 +319,7 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
             let eb = host_str_bytes(encoded)
             let cur = std.json.Cursor.new(eb.view_of())
             let .Some(doc) = cur.next_doc()? else { assert false; return }
-            let .Some(parsed) = api_remote_parse_driver_event_json(doc, "s1", "n1") else { assert false; return }
+            let .Some(parsed) = host_parse_driver_event(doc, "s1", "n1") else { assert false; return }
             if i == 0 {
                 assert match parsed.payload { .TurnStarted { turn_id } => turn_id == "t1", _ => false }
             } else if i == 1 {
@@ -519,4 +519,15 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
 
         let _ = api_remote_bridge_reap(move bridge, "s-live", .None, "host_shutdown")
     }
+}
+
+test "Host usage_delta restores metered model increments over a cached session baseline" {
+    let base = SessionTokenTotals { input: 100, output: 20, cache_read: .Some(40), cache_write: .Some(5), reasoning: .Some(3) }
+    let raw = r#"{"model":"claude-test","input":2,"output":7,"cacheRead":11,"cacheWrite":5,"reasoning":4,"costUSD":0}"#
+    let .Some(.Metered { totals, meter, .. }) = host_metered_delta(raw, .Some(base)) else { assert false; return }
+    let step = session_step_usage_counter(.Some(base), totals, false)
+    assert step.usage.input == 2 && step.usage.output == 7 && step.usage.total_tokens == 25
+    assert step.usage.cache_read == 11 && step.usage.cache_write == 5 && step.usage.reasoning == .Some(4)
+    assert meter.model == "claude-test" && meter.provider_cost == .Some(0.0)
+    assert host_metered_delta(r#"{"model":"bad","input":-1,"output":1,"cacheRead":0}"#, .None).is_none()
 }

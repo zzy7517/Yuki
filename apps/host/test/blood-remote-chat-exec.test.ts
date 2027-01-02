@@ -966,6 +966,9 @@ process.stdout.write("echo:" + prompt + "\\n");
         "--unique-session",
         "--steering",
         { claude: "apply", codex: "active", "acp.devbox": "standard" }[runtime],
+        ...(runtime === "acp.devbox"
+          ? []
+          : ["--usage-model", `${runtime}-metered`]),
         "--split-working",
         "--load-session",
         "--context-file",
@@ -1108,6 +1111,12 @@ process.stdout.write("echo:" + prompt + "\\n");
           "initial remote conversation snapshot",
         );
 
+        const unsubUsage = client1.wire.subscribe("usage");
+        await waitUntil(
+          () => (client1.state().targets.usage?.version ?? 0) > 0,
+          "usage snapshot",
+        );
+        const usageVersion = client1.state().targets.usage?.version ?? 0;
         const send1 = await wireCall(client1, "conversations", "send", {
           conversationId: convId,
           text: "delayed-turn:1500:19:27:hello-from-devbox",
@@ -1149,9 +1158,36 @@ process.stdout.write("echo:" + prompt + "\\n");
         expect(firstReply.get(reply1Id)?.text).toBe(
           "working:hello-from-devbox",
         );
-        expect(
-          Number(db.prepare("SELECT COUNT(*) AS n FROM usage").get()?.n ?? 0),
-        ).toBeGreaterThanOrEqual(1);
+        // A zero-valued fallback row used to pass a row-count check.
+        const metered = runtime !== "acp.devbox";
+        const expected = {
+          input: 19,
+          output: 27,
+          cacheRead: metered ? 41 : 0,
+          cacheWrite: metered ? 7 : 0,
+          total: metered ? 94 : 46,
+        };
+        const rows = db
+          .prepare(
+            "SELECT input, output, cache_read AS cacheRead, cache_write AS cacheWrite, total, model, provider_cost AS providerCost FROM usage WHERE turn_id=?",
+          )
+          .all(reply1Id);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject(expected);
+        if (metered) {
+          expect(rows[0]).toMatchObject({
+            model: `${runtime}-metered`,
+            providerCost: 0.125,
+          });
+        }
+        await waitUntil(
+          () => (client1.state().targets.usage?.version ?? 0) > usageVersion,
+          "live usage after turn commit",
+        );
+        expect(client1.state().targets.usage?.sections.models).toContainEqual(
+          expect.objectContaining(expected),
+        );
+        unsubUsage();
 
         // Verify ACP spawned INSIDE remote SSH daemon in `remoteRepo`, NEVER locally!
         const spawns = readFileSync(markerLog, "utf8")

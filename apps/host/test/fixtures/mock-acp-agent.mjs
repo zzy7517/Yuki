@@ -33,6 +33,7 @@ let nextReqId = 100;
 let activeChild = null;
 let formPrompt = undefined;
 const steering = flagValue("--steering");
+const usageModel = flagValue("--usage-model");
 let burst = undefined;
 
 /** @type {Map<string, (outcome: { outcome: string; optionId?: string }) => void>} */
@@ -403,6 +404,28 @@ async function handlePrompt(id, params) {
         inputTokens,
         outputTokens,
       });
+      if (usageModel) {
+        const usage = {
+          inputTokens,
+          outputTokens,
+          cacheReadInputTokens: 41,
+          cacheCreationInputTokens: 7,
+        };
+        const modelUsage = { [usageModel]: { ...usage, costUSD: 0.125 } };
+        const frame = {
+          jsonrpc: "2.0",
+          method: "_lody/session/usage_update",
+          params: {
+            sessionId,
+            usage,
+            modelUsage,
+            delta: { modelUsage },
+            _meta: { lody: { usageScopeId: String(id) } },
+          },
+        };
+        sendFrame(frame);
+        sendFrame(frame);
+      }
       sendUpdate({
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: replyText },
@@ -528,6 +551,7 @@ rl.on("line", (line) => {
       capabilities = {
         _meta: {
           lody: {
+            ...(usageModel ? { usage: { version: 1 } } : {}),
             steering: {
               version: 1,
               transport: "request",

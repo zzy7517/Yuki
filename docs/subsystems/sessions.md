@@ -129,6 +129,8 @@ Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统�
 
 [ACP 表单](../../native/server/acp_input.blood)按轮次和事件序号标识每次提问。接管保留待答 ID，重复使用的 RPC 编号只用于回包。驱动在消费卡片前检查必答项和枚举。客户端允许可选备注留空，旧卡片没有可选标志时仍按必答处理。插话、子代理停止和目标变更的确认规则见 [ACP 控制协议](../acp-extensions.md)。
 
+本机 Broker 与 SSH 通过 [host_parse_driver_event](../../native/server/host_api.blood) 读取相同的用量事件。[会话主机](../../native/server/host_api_turns.blood)把已去重的模型增量加到当前基线，缓存读写只计一次。账本新增记录后刷新 `usage` 订阅。上下文占用单独展示。见[复盘 261](../../postmortem/261-claude-usage-delta.md)。
+
 [Blood Fold](../../native/server/session_fold.blood) 按分项写入用量账本。无助手文字也只计一次。ACP 计时用单调时钟，Broker 接收事件时写入 Unix 毫秒。分项保留模型和可选报价，明确零价优先于目录价格。见[账本回归](../../apps/host/test/blood-usage-ledger.test.ts)。
 
 ## 全局回复风格

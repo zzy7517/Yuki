@@ -46,6 +46,9 @@ priv fn api_flush_commit(
             return .None
         },
         .Ok(.Committed { result: cr, ack_json }) => {
+            if cr.usage_inserted > 0 {
+                out.push(HostWireOutboundEvent { target: "usage", name: "usage:updated", data_json: "{}", at_ms: at })
+            }
             sess.remote_seq = cr.remote_seq
             sess.usage_seq = cr.usage_seq
             sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
@@ -187,6 +190,37 @@ priv fn api_flush_commit(
     .None
 }
 
+// The wire carries one disjoint model increment. Fold expects a session
+// counter with both cache buckets included in input, even across a reconnect.
+priv fn host_metered_delta(data: str, previous: Option<SessionTokenTotals>) -> Option<DriverEventPayload> {
+    let doc = std.json.Cursor.new(data)
+    let model = ext_str(doc, "model")
+    if model.is_empty() { return .None }
+    let limit = 9007199254740991i64
+    for key in ["input", "output", "cacheRead", "cacheWrite", "reasoning"] {
+        if acp_json_opt_field(doc, key).is_none() && (key == "cacheWrite" || key == "reasoning") { continue }
+        let n = acp_json_opt_i64(doc, key) ?? -1i64
+        if n < 0 || n > limit { return .None }
+    }
+    let cost: Option<f64> = .None
+    if acp_json_opt_field(doc, "costUSD") is .Some(v) {
+        let amount = v.as_f64() ?? -1.0
+        if amount < 0.0 || !amount.is_finite() { return .None }
+        cost = .Some(amount)
+    }
+    let totals = previous ?? acp_empty_counts()
+    let read = acp_json_opt_i64(doc, "cacheRead") ?? 0i64
+    let write = acp_json_opt_i64(doc, "cacheWrite")
+    let reasoning = acp_json_opt_i64(doc, "reasoning")
+    totals.input += (acp_json_opt_i64(doc, "input") ?? 0i64) + read + (write ?? 0i64)
+    totals.output += acp_json_opt_i64(doc, "output") ?? 0i64
+    totals.cache_read = .Some((totals.cache_read ?? 0i64) + read)
+    if write is .Some(w) { totals.cache_write = .Some((totals.cache_write ?? 0i64) + w) }
+    if reasoning is .Some(r) { totals.reasoning = .Some((totals.reasoning ?? 0i64) + r) }
+    if totals.input > limit || totals.output > limit || (totals.reasoning ?? 0i64) > limit { return .None }
+    .Some(.Metered { totals, meter: SessionMeter { model, provider_cost: cost }, delta: data.clone() })
+}
+
 priv fn api_process_driver_events(
     db: SqliteDb,
     mut sess: HostLiveSession,
@@ -212,7 +246,30 @@ priv fn api_process_driver_events(
         }
         if !is_session_level && !turn_fence_ok { continue }
         // Two-world bridge (`M-009`): feed EVERY DriverEvent through `SessionEngine` + live reply fold (`M-053`).
-        let (_, ch_dirty, ext_title, upd_cmds) = sess.engine.on_driver_event(ev.clone(), at)
+        let usage: Option<(i64, i64)> = .None
+        if ev.payload is .Signal { name: "usage_delta", data } {
+            let .Some(payload) = host_metered_delta(data, sess.engine.usage_root()) else { continue }
+            ev.payload = move payload
+        }
+        if ev.payload is .Metered { totals, .. } {
+            let step = session_step_usage_counter(sess.engine.usage_root(), totals, sess.engine.charged_unknown)
+            usage = .Some((step.usage.input, step.usage.output))
+        } else if ev.payload is .UsageReported { input, output, .. } {
+            usage = .Some((input, output))
+        }
+        if usage.is_some() && sess.backend is .Local { .. } { ev.received_at_ms = at.to_u64() }
+        let (verdict, ch_dirty, ext_title, upd_cmds) = sess.engine.on_driver_event(ev.clone(), at)
+        if usage is .Some((input, output)) && verdict == .Ok {
+            sess.turn_input_tokens += input
+            sess.turn_output_tokens += output
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("sessionId", sess.session_id)
+            w.field_i64("input", input)
+            w.field_i64("output", output)
+            w.end_object()
+            api_emit_for_session(sess, "chat:usage", w.finish(), at, mut out)
+        }
         let fold_changed = host_reply_fold_on_event(mut sess.reply_fold, ev.clone())
         if fold_changed {
             let force_save = ev.payload is .ToolCallStarted { .. } || ev.payload is .ToolCallFinished { .. }
@@ -277,17 +334,6 @@ priv fn api_process_driver_events(
                 w.field_bool("isError", is_error)
                 w.end_object()
                 api_emit_for_session(sess, "tool:finished", w.finish(), at, mut out)
-            },
-            .UsageReported { input, output, .. } => {
-                sess.turn_input_tokens += input
-                sess.turn_output_tokens += output
-                let w = std.json.Writer.with_capacity(128)
-                w.begin_object()
-                w.field_str("sessionId", sess.session_id)
-                w.field_i64("input", input)
-                w.field_i64("output", output)
-                w.end_object()
-                api_emit_for_session(sess, "chat:usage", w.finish(), at, mut out)
             },
             .ContextUsage { used, size } => {
                 let w = std.json.Writer.with_capacity(128)

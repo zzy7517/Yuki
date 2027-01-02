@@ -285,97 +285,6 @@ priv fn broker_cli_send_json(mut conn: HostBrokerConnection, json: str) -> Resul
     broker_cli_send_frame(mut conn, FRAME_TYPE_REGULAR, b.view_of())
 }
 
-priv fn broker_cli_parse_driver_event(
-    ev_cur: std.json.Cursor,
-    fallback_sid: str,
-    fallback_nid: str,
-) -> Option<DriverEvent> {
-    let sid = acp_json_opt_str(ev_cur, "sessionId") ?? fallback_sid.clone()
-    let nid = acp_json_opt_str(ev_cur, "nativeId") ?? fallback_nid.clone()
-    let seq = acp_json_opt_u64(ev_cur, "seq") ?? 0u64
-    let ts = acp_json_opt_u64(ev_cur, "receivedAtMs") ?? 0u64
-    let .Some(pcur) = acp_json_opt_field(ev_cur, "payload") else { return .None }
-    let kind = acp_json_opt_str(pcur, "kind") ?? ""
-    let payload: DriverEventPayload = if kind == "turn_started" {
-        .TurnStarted { turn_id: acp_json_opt_str(pcur, "turnId") ?? "" }
-    } else if kind == "text_delta" {
-        .TextDelta { text: acp_json_opt_str(pcur, "text") ?? "" }
-    } else if kind == "thinking_delta" {
-        .ThinkingDelta { text: acp_json_opt_str(pcur, "text") ?? "" }
-    } else if kind == "model_changed" {
-        .ModelChanged { model: acp_json_opt_str(pcur, "model") ?? "" }
-    } else if kind == "context_usage" {
-        .ContextUsage {
-            used: acp_json_opt_u64(pcur, "used") ?? 0u64,
-            size: acp_json_opt_u64(pcur, "size") ?? 0u64,
-        }
-    } else if kind == "usage_reported" {
-        .UsageReported {
-            input: acp_json_opt_i64(pcur, "input") ?? 0i64,
-            output: acp_json_opt_i64(pcur, "output") ?? 0i64,
-            cache_read: acp_json_opt_i64(pcur, "cacheRead"),
-            cache_write: acp_json_opt_i64(pcur, "cacheWrite"),
-        }
-    } else if kind == "tool_call_started" {
-        .ToolCallStarted {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            name: acp_json_opt_str(pcur, "name") ?? "",
-            raw_input: acp_json_opt_str(pcur, "rawInput") ?? "",
-        }
-    } else if kind == "tool_call_input" {
-        .ToolCallInput {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            delta: acp_json_opt_str(pcur, "delta") ?? "",
-        }
-    } else if kind == "tool_call_finished" {
-        .ToolCallFinished {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            result: acp_json_opt_str(pcur, "result") ?? "",
-            is_error: acp_json_bool_or(pcur, "isError", false),
-        }
-    } else if kind == "commands_updated" {
-        let cmds: Vec<str> = []
-        if acp_json_opt_field(pcur, "commands") is .Some(arr) {
-            let it = arr
-            loop {
-                let .Some(el) = acp_json_next_elem(mut it) else { break }
-                if (try el.as_str()) is .Ok(cs) { cmds.push(cs) }
-            }
-        }
-        .CommandsUpdated { commands: cmds }
-    } else if kind == "title_updated" {
-        .TitleUpdated { title: acp_json_opt_str(pcur, "title") ?? "" }
-    } else if kind == "app_request_cancelled" {
-        .AppRequestCancelled { request_id: acp_json_opt_str(pcur, "requestId") ?? "" }
-    } else if kind == "app_answered" {
-        .AppAnswered {
-            request_id: acp_json_opt_str(pcur, "requestId") ?? "",
-            outcome: acp_json_opt_str(pcur, "outcome") ?? "",
-        }
-    } else if kind == "turn_ended" {
-        .TurnEnded {
-            turn_id: acp_json_opt_str(pcur, "turnId") ?? "",
-            status: acp_json_opt_str(pcur, "status") ?? "completed",
-            error: acp_json_opt_str(pcur, "error"),
-        }
-    } else if kind == "protocol_error" {
-        .ProtocolError { detail: acp_json_opt_str(pcur, "detail") ?? "" }
-    } else if kind == "exited" {
-        let code_opt: Option<u8> = match acp_json_opt_u64(pcur, "code") {
-            .Some(c) if c <= 255u64 => .Some(c.to_u8()),
-            _ => .None,
-        }
-        let sig_opt: Option<i32> = match acp_json_opt_i64(pcur, "signal") {
-            .Some(s) => .Some(s.to_i32()),
-            .None => .None,
-        }
-        .Exited { code: code_opt, signal: sig_opt, reason: acp_json_opt_str(pcur, "reason") ?? "exited" }
-    } else {
-        return .None
-    }
-    .Some(DriverEvent { session_id: sid, native_id: nid, seq, received_at_ms: ts, payload })
-}
-
 priv fn broker_cli_handle_notify(
     mut conn: HostBrokerConnection,
     method: str,
@@ -398,7 +307,9 @@ priv fn broker_cli_handle_notify(
                 let iter = arr
                 loop {
                     let .Some(elem) = acp_json_next_elem(mut iter) else { break }
-                    if broker_cli_parse_driver_event(elem, host_session_id, rec_nid) is .Some(ev) {
+                    if host_parse_driver_event(elem, host_session_id, rec_nid) is .Some(ev) {
+                        // Local controlResult already delivers terminal steer receipts.
+                        if ev.payload is .SteerApplied { .. } || ev.payload is .Signal { name: "steer_receipt", .. } { continue }
                         let ev_seq = if ev.seq > 0u64 { ev.seq } else if rec_seq > 0i64 { rec_seq.to_u64() } else { 0u64 }
                         events.push(DriverEvent {
                             session_id: ev.session_id, native_id: ev.native_id,
