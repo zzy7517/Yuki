@@ -309,20 +309,26 @@ pub fn host_db_ensure_session(
     }
 }
 
-/// Updates `session.native_id` and `updated_at` once the ACP driver opens or loads the session.
+/// Bind the remote stream atomically. A new ring invalidates only its cursors;
+/// charged_usage belongs to the conversation and survives session/load.
 pub fn host_db_update_session_native_id(
     db: SqliteDb,
     session_id: str,
     native_id: str,
+    new_stream: bool,
     at: i64,
 ) needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "UPDATE session SET native_id = ?1, updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END WHERE id = ?3;",
+        "UPDATE session SET native_id = ?1,
+            remote_seq = CASE WHEN ?4 THEN NULL ELSE remote_seq END,
+            usage_seq = CASE WHEN ?4 THEN NULL ELSE usage_seq END,
+            updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END WHERE id = ?3;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, native_id)?
     stmt.bind_i64(2, at)?
     stmt.bind_text(3, session_id)?
+    stmt.bind_bool(4, new_stream)?
     let _ = stmt.step()?
 }
 

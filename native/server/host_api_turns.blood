@@ -208,7 +208,7 @@ priv fn host_metered_delta(data: str, previous: Option<SessionTokenTotals>) -> O
         if amount < 0.0 || !amount.is_finite() { return .None }
         cost = .Some(amount)
     }
-    let totals = previous ?? acp_empty_counts()
+    let totals = previous ?? SessionTokenTotals.zero()
     let read = acp_json_opt_i64(doc, "cacheRead") ?? 0i64
     let write = acp_json_opt_i64(doc, "cacheWrite")
     let reasoning = acp_json_opt_i64(doc, "reasoning")
@@ -247,7 +247,14 @@ priv fn api_process_driver_events(
         if !is_session_level && !turn_fence_ok { continue }
         // Two-world bridge (`M-009`): feed EVERY DriverEvent through `SessionEngine` + live reply fold (`M-053`).
         let usage: Option<(i64, i64)> = .None
-        if ev.payload is .Signal { name: "usage_delta", data } {
+        // Process-local totals restart with the adapter. Only the model delta
+        // has the same meaning for direct ACP, Broker and SSH sessions.
+        let increment: Option<str> = match ev.payload {
+            .Signal { name: "usage_delta", data } => .Some(data.clone()),
+            .Metered { delta, .. } => .Some(delta.clone()),
+            _ => .None,
+        }
+        if increment is .Some(data) {
             let .Some(payload) = host_metered_delta(data, sess.engine.usage_root()) else { continue }
             ev.payload = move payload
         }

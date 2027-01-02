@@ -969,6 +969,7 @@ process.stdout.write("echo:" + prompt + "\\n");
         ...(runtime === "acp.devbox"
           ? []
           : ["--usage-model", `${runtime}-metered`]),
+        ...(runtime === "claude" ? ["--exit-after-burst"] : []),
         "--split-working",
         "--load-session",
         "--context-file",
@@ -1268,6 +1269,32 @@ process.stdout.write("echo:" + prompt + "\\n");
             .get(burstId),
         ).toBeUndefined();
 
+        if (runtime === "claude") {
+          // A new adapter can load the same native session but owns a new broker ring.
+          const pid = Number(
+            spawns.find((spawn) => spawn.cwd === remoteRepo)?.pid,
+          );
+          expect(pid).toBeGreaterThan(0);
+          await waitUntil(
+            () => !isPidAlive(pid),
+            "first Claude process exited",
+          );
+          const resumed = await wireCall(client1, "conversations", "send", {
+            conversationId: convId,
+            text: "delayed-turn:10:11:13:resumed-claude",
+          });
+          const id = Array.isArray(resumed.replies)
+            ? strOf(resumed.replies[0], "id")
+            : "";
+          await waitUntil(
+            () => firstReply.get(id)?.status === "done",
+            () => JSON.stringify(firstReply.get(id)),
+          );
+          expect(
+            db.prepare("SELECT total FROM usage WHERE turn_id=?").all(id),
+          ).toEqual([{ total: 72 }]);
+        }
+
         if (runtime !== "codex") {
           expect(spawns.some((spawn) => spawn.cwd === remoteRepo)).toBe(true);
           unsubConv();
@@ -1490,6 +1517,29 @@ process.stdout.write("echo:" + prompt + "\\n");
           db.prepare("SELECT text FROM message WHERE id=?").get(restartReplyId)
             ?.text,
         ).toBe("working:survives-local-restart");
+
+        expect(
+          db
+            .prepare(
+              "SELECT input, output, cache_read, cache_write, total FROM usage WHERE turn_id=?",
+            )
+            .all(restartReplyId),
+        ).toEqual([
+          { input: 11, output: 13, cache_read: 41, cache_write: 7, total: 72 },
+        ]);
+        const charged = db
+          .prepare(
+            "SELECT charged_usage FROM session WHERE id=(SELECT session_id FROM usage WHERE turn_id=? LIMIT 1)",
+          )
+          .get(restartReplyId);
+        expect(
+          parseJsonRecord(String(charged?.charged_usage)).root,
+        ).toMatchObject({
+          input: 126,
+          output: 40,
+          cacheRead: 82,
+          cacheWrite: 14,
+        });
 
         // 9. Offline Fail-Closed across Chat, Task, and Schedule (ZERO local fallback!):
         const spawnsBeforeOffline = readFileSync(markerLog, "utf8")

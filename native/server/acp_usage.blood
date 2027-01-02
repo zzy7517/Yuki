@@ -8,10 +8,6 @@ pub struct AcpMeter {
     pub cost: Option<f64>
 }
 
-pub fn acp_empty_counts() -> SessionTokenTotals {
-    SessionTokenTotals { input: 0, output: 0, cache_read: .None, cache_write: .None, reasoning: .None }
-}
-
 pub fn acp_meter(c: std.json.Cursor) -> Option<AcpMeter> {
     for key in ["inputTokens","outputTokens","cacheReadInputTokens","cacheCreationInputTokens",
         "reasoningOutputTokens","webSearchRequests"] {
@@ -65,7 +61,7 @@ pub fn AcpSessionMachine.meter_usage(mut m: AcpSessionMachine, c: std.json.Curso
         let key = "$n:$scope_id$model"
         let (before, prev_searches, prev_cost): (SessionTokenTotals, i64, Option<f64>) = match m.meters.get_view(key) {
             .Some(prev) => (prev.counts, prev.searches, prev.cost),
-            .None => (acp_empty_counts(), 0i64, .Some(0.0)),
+            .None => (SessionTokenTotals.zero(), 0i64, .Some(0.0)),
         }
         let after = row.counts
         let input = after.input - before.input

@@ -319,7 +319,8 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
             let eb = host_str_bytes(encoded)
             let cur = std.json.Cursor.new(eb.view_of())
             let .Some(doc) = cur.next_doc()? else { assert false; return }
-            let .Some(parsed) = host_parse_driver_event(doc, "s1", "n1") else { assert false; return }
+            let .Some(parsed) = host_parse_driver_event(doc, 127i64, "s1", "n1") else { assert false; return }
+            assert parsed.seq == 127u64
             if i == 0 {
                 assert match parsed.payload { .TurnStarted { turn_id } => turn_id == "t1", _ => false }
             } else if i == 1 {

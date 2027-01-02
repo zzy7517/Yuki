@@ -36,7 +36,7 @@ pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilit
         tool_progress: Map.new(),
         tool_ended: Set.new(),
         early_notifications: Vec.new(),
-        meters: Map.new(), meter_totals: acp_empty_counts(),
+        meters: Map.new(), meter_totals: SessionTokenTotals.zero(),
         runs: Set.new(), apps: Set.new(), steers: Map.new(), forms: Map.new(),
     }
 }

@@ -370,6 +370,10 @@ async function handlePrompt(id, params) {
         content: { type: "text", text: received },
       });
       sendFrame({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      if (hasFlag("--exit-after-burst")) {
+        rl.close();
+        process.stdin.unref();
+      }
       return;
     }
 

@@ -335,6 +335,7 @@ describe.skipIf(process.platform === "win32")(
       authToken?: string;
       acpArgs?: readonly string[];
       extraArgs?: readonly string[];
+      direct?: boolean;
     }): Promise<{
       child: ChildProcess;
       ready: Record<string, unknown>;
@@ -368,7 +369,10 @@ describe.skipIf(process.platform === "win32")(
 
       const child = spawn(bloodServerBin, args, {
         cwd: repoRoot,
-        env: bloodEnv(),
+        env:
+          opts.direct === true
+            ? { ...bloodEnv(), HOME: opts.dataDir, YUKI_LOCAL_BROKER: "0" }
+            : bloodEnv(),
         stdio: ["ignore", "pipe", "pipe"],
       });
       children.push(child);
@@ -676,6 +680,89 @@ describe.skipIf(process.platform === "win32")(
         expect(applyMigrations(db, loadMigrations(migrationsDir))).toEqual([]);
       } finally {
         db.close();
+      }
+    });
+
+    test("Claude usage stays additive after reopening the same direct ACP session", async () => {
+      const dataDir = makeTempDir("yuki-n7-usage-");
+      const project = makeTempDir("yuki-n7-usage-project-");
+      let conversationId = "";
+      for (const input of [19, 23]) {
+        const host = await bootStandaloneBloodHost({
+          dataDir,
+          readyFile: `${dataDir}/ready-${input}.json`,
+          direct: true,
+          acpArgs: [
+            mockAcpAgentPath,
+            "--load-session",
+            "--steering",
+            "apply",
+            "--usage-model",
+            "claude-metered",
+          ],
+        });
+        const client = await WireTestClient.connect(
+          `ws://127.0.0.1:${host.port}/ws`,
+        );
+        const db = openDatabase(`${dataDir}/yuki.sqlite`);
+        try {
+          await client.hello();
+          if (!conversationId) {
+            const agent = await client.callOk("agents", "create", {
+              name: "Meter",
+              runtime: "claude",
+            });
+            const proj = await client.callOk("projects", "create", {
+              name: "Usage",
+              path: project,
+            });
+            const chat = await client.callOk("conversations", "create", {
+              projectId: stringField(recordField(proj, "project"), "id"),
+              agentIds: [stringField(recordField(agent, "agent"), "id")],
+            });
+            conversationId = stringField(
+              recordField(chat, "conversation"),
+              "id",
+            );
+          }
+          const sent = await client.callOk("conversations", "send", {
+            conversationId,
+            text: `delayed-turn:20:${input}:27:usage-ok`,
+          });
+          const replyId = stringField(
+            asRecord(arrayField(sent, "replies")[0], "reply"),
+            "id",
+          );
+          await vi.waitFor(
+            () => {
+              expect(
+                db.prepare("SELECT status FROM message WHERE id=?").get(replyId)
+                  ?.status,
+              ).toBe("done");
+            },
+            { timeout: 5000, interval: 25 },
+          );
+          expect(
+            db
+              .prepare(
+                "SELECT input, output, cache_read, cache_write, total FROM usage WHERE turn_id=?",
+              )
+              .all(replyId),
+          ).toEqual([
+            {
+              input,
+              output: 27,
+              cache_read: 41,
+              cache_write: 7,
+              total: input + 75,
+            },
+          ]);
+        } finally {
+          db.close();
+          await client.close();
+          host.child.kill("SIGTERM");
+          await host.exited;
+        }
       }
     });
 

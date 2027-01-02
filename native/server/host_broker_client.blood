@@ -296,29 +296,17 @@ priv fn broker_cli_handle_notify(
 ) needs { std.sys.Clock } {
     if method == "session.record" {
         conn.ack_count += 1u32
-        let rec_seq = acp_json_opt_i64(params, "seq") ?? 0i64
+        let rec_seq = acp_json_opt_i64(params, "seq") ?? -1i64
         if rec_seq > conn.last_remote_seq {
             conn.last_remote_seq = rec_seq
         }
         let rec_nid = acp_json_opt_str(params, "sessionId") ?? ""
         let .Some(rec) = acp_json_opt_field(params, "record") else { return }
-        let rkind = acp_json_opt_str(rec, "kind") ?? ""
-        if rkind == "frame" {
-            let .Some(body) = acp_json_opt_field(rec, "body") else { return }
-            if acp_json_opt_field(body, "events") is .Some(arr) {
-                let iter = arr
-                loop {
-                    let .Some(elem) = acp_json_next_elem(mut iter) else { break }
-                    if host_parse_driver_event(elem, host_session_id, rec_nid) is .Some(ev) {
-                        // Local controlResult already delivers terminal steer receipts.
-                        if ev.payload is .SteerApplied { .. } || ev.payload is .Signal { name: "steer_receipt", .. } { continue }
-                        let ev_seq = if ev.seq > 0u64 { ev.seq } else if rec_seq > 0i64 { rec_seq.to_u64() } else { 0u64 }
-                        events.push(DriverEvent {
-                            session_id: ev.session_id, native_id: ev.native_id,
-                            seq: ev_seq, received_at_ms: ev.received_at_ms, payload: ev.payload,
-                        })
-                    }
-                }
+        // Terminal steer results arrive separately on this connection.
+        if ext_str(rec, "kind") == "frame" && acp_json_opt_field(rec, "body") is .Some(body) {
+            for ev in move host_driver_frame(body, rec_seq, host_session_id, rec_nid) {
+                if ev.payload is .SteerApplied { .. } || ev.payload is .Signal { name: "steer_receipt", .. } { continue }
+                events.push(move ev)
             }
         }
         return
@@ -716,7 +704,6 @@ pub fn host_broker_session_start(
     program: str,
     args: Vec<str>,
     profile_id: Option<str>,
-    persisted_remote_seq: Option<i64>,
     purpose_str: str,
     mcp_bridges: Vec<(str, str)>,
     mut side_events: Vec<DriverEvent>,
@@ -771,7 +758,6 @@ pub fn host_broker_session_start(
         for ep in req.env_pairs { w.str(ep) }
         w.end_array()
     }
-    if persisted_remote_seq is .Some(prs) { w.field_i64("persistedRemoteSeq", prs) }
     w.end_object()
     w.end_object()
 
@@ -1308,7 +1294,6 @@ pub fn host_broker_reattach_local_dispatches(
         }
         let purpose: SessionPurpose = if task_run_id.is_some() { .Task } else { .Chat }
         let baseline = session_parse_charged_baseline(srow.charged_usage)
-        let (base_in, base_out) = api_parse_charged_root(srow.charged_usage)
         rt.next_id += 1
         let model_name = match srow.model { .Some(m) if !m.is_empty() => m.clone(), _ => "acp-default" }
         let eng = SessionEngine.new(SessionEngineConfig {
@@ -1329,6 +1314,7 @@ pub fn host_broker_reattach_local_dispatches(
         })
         if (try session_native_child_hydrate(db, srow.id, mut eng.children)) is .Err(_) { () }
         let _ = eng.begin_turn(.Some(rec.run_ref.turn_id.clone()), .None, now_ms)
+        let root = eng.usage_root() ?? SessionTokenTotals.zero()
         let init_rseq = if to_seq > (srow.remote_seq ?? 0) { to_seq } else { srow.remote_seq ?? 0 }
         let init_useq = srow.usage_seq ?? init_rseq
         let live = HostLiveSession {
@@ -1345,14 +1331,14 @@ pub fn host_broker_reattach_local_dispatches(
             cli_lease_id: .None, active_turn_id: .Some(rec.run_ref.turn_id.clone()),
             active_user_text: "", active_assistant_text: std.bytes.Bytes.new(),
             turn_input_tokens: 0, turn_output_tokens: 0,
-            cumulative_input_tokens: base_in, cumulative_output_tokens: base_out,
+            cumulative_input_tokens: root.input, cumulative_output_tokens: root.output,
             remote_seq: init_rseq, usage_seq: init_useq, pending_commit: .None,
             open_model_override: srow.model.clone(), open_leader: is_restricted,
             open_profile_id: rec.config_ref.profile_id.clone(), open_dirs: [], open_rust_sig: "off",
             inline_instructions: .None, is_draining_gen: gen_fp != rt.local_broker.fingerprint,
         }
         if !replay_evs.is_empty() {
-            let filtered_evs = host_broker_filter_replay_for_turn(move replay_evs, rec.run_ref.turn_id)
+            let filtered_evs = host_filter_replay_for_turn(move replay_evs, rec.run_ref.turn_id)
             api_process_driver_events(
                 db, mut live, .Some(fence), rt.writer_epoch, move filtered_evs, now_ms,
                 mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
@@ -1409,25 +1395,4 @@ pub fn host_broker_image_cap_opt(cap: DriverImageSupport) -> Option<bool> {
         .Unsupported => .Some(false),
         .Unknown => .None,
     }
-}
-
-/// Filters replayed `BrokerRing` events so earlier turns before `target_tid`'s `.TurnStarted`
-/// never bleed into the recovered turn when `from_seq` resets to `-1`.
-pub fn host_broker_filter_replay_for_turn(
-    move replay_evs: Vec<DriverEvent>,
-    target_tid: str,
-) -> Vec<DriverEvent> {
-    let start_idx: u64 = 0u64
-    for ei in 0..replay_evs.len() {
-        if replay_evs[ei].payload is .TurnStarted { turn_id } && turn_id == target_tid {
-            start_idx = ei
-        }
-    }
-    let out: Vec<DriverEvent> = []
-    let idx: u64 = 0u64
-    for ev in move replay_evs {
-        if idx >= start_idx { out.push(move ev) }
-        idx += 1u64
-    }
-    out
 }

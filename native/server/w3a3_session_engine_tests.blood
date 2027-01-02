@@ -792,7 +792,7 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
         assert sum_cr == 350i64
         assert sum_in + sum_cr == 530i64
 
-        // Regression #6: `host_broker_filter_replay_for_turn` slices strictly from matching `.TurnStarted`.
+        // Regression #6: `host_filter_replay_for_turn` slices strictly from matching `.TurnStarted`.
         let raw_replay: Vec<DriverEvent> = [
             DriverEvent { session_id: "s1", native_id: "n1", seq: 1u64, received_at_ms: 1u64, payload: .TurnStarted { turn_id: "t-old" } },
             DriverEvent { session_id: "s1", native_id: "n1", seq: 2u64, received_at_ms: 2u64, payload: .TextDelta { text: "old text" } },
@@ -800,7 +800,7 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
             DriverEvent { session_id: "s1", native_id: "n1", seq: 4u64, received_at_ms: 4u64, payload: .TurnStarted { turn_id: "t-cur" } },
             DriverEvent { session_id: "s1", native_id: "n1", seq: 5u64, received_at_ms: 5u64, payload: .TextDelta { text: "cur text" } },
         ]
-        let filtered = host_broker_filter_replay_for_turn(move raw_replay, "t-cur")
+        let filtered = host_filter_replay_for_turn(move raw_replay, "t-cur")
         assert filtered.len() == 2u64
         assert filtered[0].seq == 4u64
         assert filtered[1].seq == 5u64
