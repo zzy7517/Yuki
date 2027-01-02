@@ -1454,6 +1454,422 @@ test "domain_tasks PM 198 cascade cancel, rerun, interrupt, stop, enableSwarm, c
     }
 }
 
+priv fn dt_test_mk_session(
+    sid: str,
+    cid: str,
+    tid: str,
+    active_turn: Option<str>,
+    now_ms: i64,
+) -> HostLiveSession {
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity {
+            session_id: sid.clone(),
+            native_id: "nat-$sid",
+            runtime: "claude",
+            conn_gen: 1u64,
+            instance_id: 1u64,
+        },
+        purpose: .Task,
+        restricted: false,
+        capabilities: SessionCapabilities {
+            steer: true, queue: true, withdraw: true, stop_task: true,
+            resume: true, images: .Some(true), subagent_no_terminal: false,
+        },
+        model: "claude-sonnet-4",
+        scope: .Task,
+        persisted_committed_seq: .None,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms,
+    })
+    HostLiveSession {
+        session_id: sid.clone(),
+        conversation_id: .Some(cid.clone()),
+        task_id: .Some(tid.clone()),
+        task_run_id: .None,
+        schedule_id: .None,
+        schedule_run_id: .None,
+        agent_id: "agent-1",
+        provider: "claude",
+        model: "claude-sonnet-4",
+        conn_gen: 1u64,
+        active_dispatch_key: .None,
+        active_fence: .None,
+        driver_turn_fence: .None,
+        pending_dispatch_key: .None,
+        pending_fence: .None,
+        last_commit_ack_json: .None,
+        engine: move eng,
+        backend: .Closed,
+        cli_lease_id: .None,
+        active_turn_id: active_turn.clone(),
+        active_user_text: "",
+        active_assistant_text: std.bytes.Bytes.new(),
+        turn_input_tokens: 0i64,
+        turn_output_tokens: 0i64,
+        cumulative_input_tokens: 0i64,
+        cumulative_output_tokens: 0i64,
+        remote_seq: 0i64,
+        usage_seq: 0i64,
+        pending_commit: .None,
+    }
+}
+
+test "Phase 0 Track C: tasks.enableSwarm persistence & session release, update done/reopen, rerun, archive/unarchive & delete active-worker guard" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p0c-lifecycle")?
+        defer tmp.close_quiet()
+        let work_dir = std.path.join(tmp.path(), "work")
+        std.sys.Fs.make_dir_all(work_dir)?
+        let db = dt_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        db.exec(
+            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('dir-1', 'primary', '${work_dir}', 0, 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position)
+               VALUES ('proj-1', 'dir-1', 0);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. tasks.enableSwarm: persists swarm + swarm_member to SQLite (survives fresh reload),
+        //    emits swarm_changed, and releases idle live session while preserving SQLite retired=0 & native_id.
+        let c1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"proj-1\",\"tasks\":[{\"title\":\"Swarm Lifecycle\",\"assignee\":\"agent-1\"}]}",
+            caller, 2000i64,
+        )
+        assert c1 is .Some(.Ok { .. })
+        let t1 = domain_tasks_find_id(db, "#1")? ?? ""
+        assert !t1.is_empty()
+        let cid1 = "chat-$t1"
+        assert host_sql_exists_1(db, "SELECT 1 FROM conversation WHERE id = ?1;", cid1)?
+
+        db.exec(
+            "INSERT INTO session (id, agent_id, conversation_id, project_id, task_id, runtime, cwd, native_id, purpose, retired, created_at, updated_at)
+               VALUES ('s-idle-1', 'agent-1', '${cid1}', 'proj-1', '${t1}', 'claude', '${work_dir}', 'nat-keep-1', 'task', 0, 2000, 2000);",
+        )?
+        rt.sessions.push(dt_test_mk_session("s-idle-1", cid1, t1, .None, 2000i64))
+        assert rt.sessions.len() == 1u64
+
+        let en1 = domain_tasks_dispatch(db, mut rt, "tasks", "enableSwarm", "{\"taskId\":\"$t1\"}", caller, 2100i64)
+        let en1_has_sc = match en1 {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert en1_has_sc
+        // Idle live session released without retiring SQLite session or clearing native_id!
+        assert rt.sessions.is_empty()
+        assert db.query_i64("SELECT retired FROM session WHERE id = 's-idle-1';")? == 0i64
+        assert db.query_text("SELECT native_id FROM session WHERE id = 's-idle-1';")? == "nat-keep-1"
+
+        let .Some(sw1_id) = rt.subs.swarms.current_swarm_for_task(t1) else { assert false; return }
+        assert db.query_i64("SELECT COUNT(*) FROM swarm WHERE id = '${sw1_id}' AND task_id = '${t1}' AND retired = 0;")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM swarm_member WHERE swarm_id = '${sw1_id}' AND role = 'coordinator';")? == 1i64
+
+        // Survives reload into a fresh HostRuntimeState!
+        let rt_reload = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_reload) }
+        domain_swarms_restore_from_db(db, mut rt_reload)
+        assert rt_reload.subs.swarms.current_swarm_for_task(t1) == .Some(sw1_id.clone())
+
+        // 2. tasks.enableSwarm on a task with an active turn defers release instead of reaping mid-turn.
+        let c2 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"proj-1\",\"tasks\":[{\"title\":\"Busy Swarm\",\"assignee\":\"agent-1\"}]}",
+            caller, 2110i64,
+        )
+        assert c2 is .Some(.Ok { .. })
+        let t2 = domain_tasks_find_id(db, "#2")? ?? ""
+        let cid2 = "chat-$t2"
+        rt.sessions.push(dt_test_mk_session("s-busy-2", cid2, t2, .Some("turn-2"), 2120i64))
+        rt.retirement.begin_run(cid2)
+        let en2 = domain_tasks_dispatch(db, mut rt, "tasks", "enableSwarm", "{\"taskId\":\"$t2\"}", caller, 2130i64)
+        assert en2 is .Some(.Ok { .. })
+        assert rt.sessions.len() == 1u64
+        assert !rt.retirement.can_flush_deferred_conversation(cid2)
+        let _ = rt.retirement.end_run(cid2)
+        assert rt.retirement.can_flush_deferred_conversation(cid2)
+        assert rt.retirement.consume_deferred_conversation(cid2)
+        let _ = host_api_reap_sessions_for_conversation(mut rt, cid2, "cleanup")
+
+        // 3. tasks.update(status='done') marks Swarm done WITHOUT retiring/killing workers;
+        //    reopening (done -> in_progress) restores the SAME Swarm & workers + emits swarm_changed!
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, steward_id, swarm_id, scope, archived, created_at, updated_at)
+               VALUES ('conv-w1', 'proj-1', 'group', 'worker-1', 'agent-1', '${sw1_id}', 'free', 0, 2150, 2150);",
+        )?
+        let .Some(s1_idx) = ds_find_active_index_by_task(rt.subs.swarms, t1) else { assert false; return }
+        let st_with_w = rt.subs.swarms.swarms[s1_idx].clone()
+        st_with_w.members.push(SwarmMember {
+            name: "worker-1",
+            role: .Worker,
+            conversation_id: "conv-w1",
+            agent_id: "agent-1",
+            cwd: work_dir.clone(),
+            workdir: .None,
+            killed: false,
+            done: false,
+            last_read_seq: 0,
+            woke_at: 0,
+            nudged_at: 0,
+            has_intro: false,
+            intro_through: 0,
+            runtime: "claude",
+            model: .Some("claude-sonnet-4"),
+            channels: [SWARM_MAIN_CHANNEL],
+            joined_at: 2150i64,
+        })
+        rt.subs.swarms.register(st_with_w)
+        swarm_persist_state_tx(db, st_with_w, 2150i64)?
+
+        let done_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$t1\",\"status\":\"done\"}",
+            caller, 2200i64,
+        )
+        let done_has_sc = match done_res {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert done_has_sc
+        assert rt.subs.swarms.current_swarm_for_task(t1) == .Some(sw1_id.clone())
+        let .Some(d_idx) = ds_find_active_index_by_task(rt.subs.swarms, t1) else { assert false; return }
+        let d_st = rt.subs.swarms.swarms[d_idx]
+        assert !d_st.retired
+        assert d_st.done_seq.is_some()
+        let w1_alive_after_done = for mi in 0..d_st.members.len() {
+            if d_st.members[mi].name == "worker-1" && !d_st.members[mi].killed { break true }
+        } else { false }
+        assert w1_alive_after_done
+        assert db.query_i64("SELECT archived FROM conversation WHERE id = 'conv-w1';")? == 0i64
+
+        // Reopen: done -> in_progress restores SAME Swarm!
+        let reopen_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$t1\",\"status\":\"in_progress\"}",
+            caller, 2250i64,
+        )
+        let reopen_has_sc = match reopen_res {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert reopen_has_sc
+        assert rt.subs.swarms.current_swarm_for_task(t1) == .Some(sw1_id.clone())
+        let .Some(r_idx) = ds_find_active_index_by_task(rt.subs.swarms, t1) else { assert false; return }
+        assert rt.subs.swarms.swarms[r_idx].done_seq.is_none()
+        assert !rt.subs.swarms.swarms[r_idx].paused
+
+        // 4. tasks.rerun resets coordinator_skill_injected = 0, reopens done Swarm, and emits swarm_changed.
+        assert domain_swarms_mark_coordinator_skill_injected(db, mut rt, t1, true, 2300i64)
+        assert !domain_swarms_needs_coordinator_skill(db, mut rt, t1)
+        assert domain_swarms_mark_done_by_task(db, mut rt, t1, "pre-rerun", 2310i64).is_some()
+        db.exec("UPDATE task_run SET status = 'completed' WHERE task_id = '${t1}';")?
+        let rr_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"$t1\",\"clientMutationId\":\"rr-sw-p0c\"}",
+            caller, 2320i64,
+        )
+        let rr_has_sc = match rr_res {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert rr_has_sc
+        assert domain_swarms_needs_coordinator_skill(db, mut rt, t1)
+        assert db.query_i64("SELECT coordinator_skill_injected FROM swarm WHERE id = '${sw1_id}';")? == 0i64
+        let .Some(rr_idx) = ds_find_active_index_by_task(rt.subs.swarms, t1) else { assert false; return }
+        assert rt.subs.swarms.swarms[rr_idx].done_seq.is_none()
+
+        // 5. Active Swarm worker blocks tasks.archive (!stopRuns) AND tasks.delete with task_busy;
+        //    tasks.archive(stopRuns: true) retires Swarm + archives worker chat;
+        //    tasks.unarchive re-ensures active Swarm + emits swarm_changed!
+        db.exec(
+            "UPDATE task_run SET status = 'completed' WHERE task_id = '${t1}';
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+               VALUES ('m-w1-busy', 'conv-w1', 1, 'message', 'agent', 'agent-1', 'Working', 'working', '{}', 2350, 2350);",
+        )?
+        assert domain_swarms_has_active_workers(db, rt, t1, 2400i64)
+
+        let arch_busy = domain_tasks_dispatch(db, mut rt, "tasks", "archive", "{\"taskId\":\"$t1\"}", caller, 2410i64)
+        assert arch_busy is .Some(.Err { problem_code: .Some("task_busy"), .. })
+
+        let del_busy = domain_tasks_dispatch(db, mut rt, "tasks", "delete", "{\"taskId\":\"$t1\"}", caller, 2420i64)
+        assert del_busy is .Some(.Err { problem_code: .Some("task_busy"), .. })
+
+        let arch_stop = domain_tasks_dispatch(
+            db, mut rt, "tasks", "archive",
+            "{\"taskId\":\"$t1\",\"stopRuns\":true}",
+            caller, 2430i64,
+        )
+        let arch_has_sc = match arch_stop {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert arch_has_sc
+        assert rt.subs.swarms.current_swarm_for_task(t1).is_none()
+        assert db.query_i64("SELECT retired FROM swarm WHERE id = '${sw1_id}';")? == 1i64
+        assert db.query_i64("SELECT archived FROM conversation WHERE id = 'conv-w1';")? == 1i64
+
+        let unarch_res = domain_tasks_dispatch(db, mut rt, "tasks", "unarchive", "{\"taskId\":\"$t1\"}", caller, 2460i64)
+        let unarch_has_sc = match unarch_res {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert unarch_has_sc
+        assert rt.subs.swarms.current_swarm_for_task(t1).is_some()
+    }
+}
+
+test "Phase 0 #75: domain_swarms_bind_task_coordinator preserves coordinator conversation_id without session owner mismatch on hot-switch and eager draft_task(swarm)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p0-75-sess")?
+        defer tmp.close_quiet()
+        let work_dir = std.path.join(tmp.path(), "work")
+        std.sys.Fs.make_dir_all(work_dir)?
+        let db = dt_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        db.exec(
+            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('dir-1', 'primary', '${work_dir}', 0, 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position)
+               VALUES ('proj-1', 'dir-1', 0);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, created_at, updated_at)
+               VALUES ('conv-gl-75', 'proj-1', 'group', 'Global Leader', 'agent-1', 'project', 1000, 1000);
+             INSERT OR REPLACE INTO setting (key, value, updated_at)
+               VALUES ('leader.globalChat', '\"conv-gl-75\"', 1000),
+                      ('tasks.createTasksDirectly', 'true', 1000);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Case 1: Hot-switch (`tasks.enableSwarm`) after a prior single-mode task run whose session
+        // was created by `host_api_turns` with `conversation_id = exec_cid` (`chat-$t_hot`).
+        let c_hot = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"proj-1\",\"tasks\":[{\"title\":\"Hot Switch Task\",\"assignee\":\"agent-1\"}]}",
+            caller, 2000i64,
+        )
+        assert c_hot is .Some(.Ok { .. })
+        let t_hot = domain_tasks_find_id(db, "#1")? ?? ""
+        assert !t_hot.is_empty()
+        let hot_exec_cid = host_ensure_task_execution_chat(db, t_hot, .Some("proj-1"), "Hot Switch Task", "agent-1", 2010i64)?
+        assert hot_exec_cid == .Some("chat-$t_hot")
+        db.exec(
+            "INSERT INTO task_run (id, task_id, status, session_id, workspace, created_at, started_at, last_event_at)
+               VALUES ('run-hot-1', '${t_hot}', 'completed', 'sess-run-hot-1', '${work_dir}', 2010, 2010, 2020);",
+        )?
+        let prior_sess = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-run-hot-1",
+            agent_id: .Some("agent-1"),
+            conversation_id: hot_exec_cid.clone(),
+            project_id: .Some("proj-1"),
+            task_id: .Some(t_hot.clone()),
+            runtime: "claude",
+            cwd: work_dir.clone(),
+            model: "acp-default",
+            purpose: "task",
+            at: 2010i64,
+        })?
+        assert prior_sess.conversation_id == hot_exec_cid
+
+        // Hot-switching MUST NOT fail with "session 'sess-run-hot-1' owner mismatch"!
+        let en_hot = domain_tasks_dispatch(db, mut rt, "tasks", "enableSwarm", "{\"taskId\":\"$t_hot\"}", caller, 2100i64)
+        assert en_hot is .Some(.Ok { .. })
+        let .Some(hot_sess_after) = host_db_get_session(db, "sess-run-hot-1")? else { assert false; return }
+        assert hot_sess_after.conversation_id == hot_exec_cid
+
+        // Subsequent turn dispatch re-ensuring the same session with `conversation_id = exec_cid` also succeeds.
+        let hot_sess_re = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-run-hot-1",
+            agent_id: .Some("agent-1"),
+            conversation_id: hot_exec_cid.clone(),
+            project_id: .Some("proj-1"),
+            task_id: .Some(t_hot.clone()),
+            runtime: "claude",
+            cwd: work_dir.clone(),
+            model: "acp-default",
+            purpose: "task",
+            at: 2110i64,
+        })?
+        assert hot_sess_re.conversation_id == hot_exec_cid
+
+        // Case 2: Eagerly-bound `draft_task(execution_mode: "swarm")` -> `host_ensure_task_execution_chat`
+        // + `host_db_ensure_session(..., conversation_id = exec_cid)` succeeds with zero owner mismatch
+        // for both the eagerly-bound session and a newly bound first-run session.
+        let guard = DtWorkerMessageGuard.new()
+        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+        let ctx_gl = DtTaskMcpContext {
+            role: .GlobalLeader, conversation_id: "conv-gl-75", agent_id: "agent-1",
+            task_id: .None, run_id: .None, turn_id: "turn-gl-75", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 2200i64,
+        }
+        let draft_res = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_gl, "draft_task",
+            "{\"title\":\"Eager Swarm Task\",\"description\":\"eager swarm desc\",\"project\":\"proj-1\",\"assignee\":\"agent-1\",\"execution_mode\":\"swarm\"}",
+        )
+        assert !draft_res.is_error
+        let t_eager = domain_tasks_find_id(db, "#2")? ?? ""
+        assert !t_eager.is_empty()
+        let .Some(eager_sw_id) = rt.subs.swarms.current_swarm_for_task(t_eager) else { assert false; return }
+        let .Some(eager_sw_idx) = ds_find_active_index_by_task(rt.subs.swarms, t_eager) else { assert false; return }
+        let eager_coord_sid = rt.subs.swarms.swarms[eager_sw_idx].members[0].session_id.clone()
+        let eager_coord_conv = rt.subs.swarms.swarms[eager_sw_idx].members[0].conversation_id.clone()
+        assert !eager_sw_id.is_empty() && !eager_coord_sid.is_empty() && !eager_coord_conv.is_empty()
+
+        let eager_exec_cid = host_ensure_task_execution_chat(db, t_eager, .Some("proj-1"), "Eager Swarm Task", "agent-1", 2210i64)?
+        assert eager_exec_cid == .Some(eager_coord_conv.clone())
+
+        // Re-ensuring the eagerly-bound session with `conversation_id = eager_exec_cid` MUST NOT mismatch!
+        let eager_sess = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: eager_coord_sid.clone(),
+            agent_id: .Some("agent-1"),
+            conversation_id: eager_exec_cid.clone(),
+            project_id: .Some("proj-1"),
+            task_id: .Some(t_eager.clone()),
+            runtime: "claude",
+            cwd: work_dir.clone(),
+            model: "acp-default",
+            purpose: "task",
+            at: 2210i64,
+        })?
+        assert eager_sess.conversation_id == eager_exec_cid
+
+        // And binding a concrete first task run (`host_api_turns` sequence) followed by `host_db_ensure_session`
+        // with `conversation_id = eager_exec_cid` MUST also match cleanly!
+        let .Ok(_) = domain_swarms_bind_task_coordinator(db, mut rt, t_eager, .Some("run-eager-1"), 2220i64) else {
+            assert false
+            return
+        }
+        let first_run_sess = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-run-eager-1",
+            agent_id: .Some("agent-1"),
+            conversation_id: eager_exec_cid.clone(),
+            project_id: .Some("proj-1"),
+            task_id: .Some(t_eager.clone()),
+            runtime: "claude",
+            cwd: work_dir.clone(),
+            model: "acp-default",
+            purpose: "task",
+            at: 2220i64,
+        })?
+        assert first_run_sess.conversation_id == eager_exec_cid
+    }
+}
+
 // ---- Tests from native/server/domain_terminal.blood ----
 
 

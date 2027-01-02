@@ -15,6 +15,8 @@ namespace yuki_server
 //     list_agents, list_tasks, message_worker, report_to_leader, ask_leader,
 //     update_task, link_pull_request, comment_task, draft_task, create_subtask,
 //     ask_user, finish_task
+//   - Task Swarm Coordinator (13 tools): same as Task Worker minus draft_task
+//     and create_subtask (ADR-0014: parallel work uses swarm_add instead)
 //   - Bug Reviewer (1 tool): submit_bug_review
 // ============================================================================
 
@@ -23,6 +25,7 @@ pub enum DtTaskMcpRole {
     GlobalLeader
     ProjectChat
     TaskWorker
+    TaskSwarmCoordinator
     BugReviewer
 }
 
@@ -75,7 +78,7 @@ priv fn dt_json_opt_bool_ok(doc: std.json.Cursor, key: str) -> bool {
     }
 }
 
-priv fn dt_mcp_propose_schema(tiers: Vec<str>, custom_prompt: str) -> str {
+priv fn dt_mcp_propose_schema(tiers: Vec<str>, custom_prompt: str, allow_swarm: bool) -> str {
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("type", "object")
@@ -134,6 +137,18 @@ priv fn dt_mcp_propose_schema(tiers: Vec<str>, custom_prompt: str) -> str {
     w.begin_object()
     w.field_str("type", "boolean")
     w.end_object()
+    if allow_swarm {
+        w.key("execution_mode")
+        w.begin_object()
+        w.field_str("type", "string")
+        w.key("enum")
+        w.begin_array()
+        w.str("single")
+        w.str("swarm")
+        w.end_array()
+        w.field_str("description", "Execution mode: 'single' (default) or 'swarm' for a Coordinator + parallel Swarm workers.")
+        w.end_object()
+    }
     if !tiers.is_empty() {
         w.key("tier")
         w.begin_object()
@@ -185,7 +200,7 @@ pub fn domain_tasks_register_mcp_tools(
         },
         .None => "",
     }
-    let propose_schema = dt_mcp_propose_schema(tiers, custom_prompt)
+    let propose_schema = dt_mcp_propose_schema(tiers, custom_prompt, role == .GlobalLeader)
     let empty_obj = "{\"type\":\"object\",\"properties\":{}}"
 
     // Shared discovery & inspection tools
@@ -194,7 +209,9 @@ pub fn domain_tasks_register_mcp_tools(
     tools.push(dt_mcp_tool("list_agents", "List named agents and their machine compatibility.", "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}}}", false))
     tools.push(dt_mcp_tool("list_tasks", "List open or closed tasks with standing summary.", "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"view\":{\"type\":\"string\"},\"include_closed\":{\"type\":\"boolean\"}}}", false))
     tools.push(dt_mcp_tool("get_task", "Read task details, status, workspaces, and latest report.", "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\"},\"detail\":{\"type\":\"string\"}}}", false))
-    tools.push(dt_mcp_tool("draft_task", "Propose or directly create a task on the board.", propose_schema, true))
+    if role != .TaskSwarmCoordinator {
+        tools.push(dt_mcp_tool("draft_task", "Propose or directly create a task on the board.", propose_schema, true))
+    }
     tools.push(dt_mcp_tool("comment_task", "Record a progress note or comment on a task.", "{\"type\":\"object\",\"required\":[\"body\"],\"properties\":{\"task\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}}}", true))
 
     if role == .GlobalLeader {
@@ -205,8 +222,10 @@ pub fn domain_tasks_register_mcp_tools(
         tools.push(dt_mcp_tool("archive_inbox", "Archive an inbox item.", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}", true))
         tools.push(dt_mcp_tool("enable_task_swarm", "Switch an eligible leaf task into Swarm mode.", "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\"}}}", true))
         tools.push(dt_mcp_tool("update_task", "Update a task title, description, or status.", "{\"type\":\"object\",\"required\":[\"task\"],\"properties\":{\"task\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"}}}", true))
-    } else if role == .TaskWorker {
-        tools.push(dt_mcp_tool("create_subtask", "Delegate a subtask under the current task.", propose_schema, true))
+    } else if role == .TaskWorker || role == .TaskSwarmCoordinator {
+        if role == .TaskWorker {
+            tools.push(dt_mcp_tool("create_subtask", "Delegate a subtask under the current task.", propose_schema, true))
+        }
         tools.push(dt_mcp_tool("message_worker", "Send a queued message to another open task Worker.", "{\"type\":\"object\",\"required\":[\"task\",\"body\"],\"properties\":{\"task\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}}}", true))
         tools.push(dt_mcp_tool("report_to_leader", "Send a progress report upward to parent Worker or Global Leader.", "{\"type\":\"object\",\"required\":[\"report\"],\"properties\":{\"report\":{\"type\":\"string\"}}}", true))
         tools.push(dt_mcp_tool("ask_leader", "Ask parent Worker or Global Leader a question.", "{\"type\":\"object\",\"required\":[\"question\"],\"properties\":{\"question\":{\"type\":\"string\"}}}", true))
@@ -389,13 +408,28 @@ priv fn dt_mcp_exec_locate_task_session(
 
 priv fn dt_mcp_exec_propose(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     ctx: DtTaskMcpContext,
     tool_name: str,
     doc: std.json.Cursor,
-) -> HostMcpToolCallResult needs { SqliteFfi } {
+) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Reject deprecated `workspace` parameter (host decides workspace mode).
     if acp_json_opt_field(doc, "workspace").is_some() {
         return HostMcpToolCallResult.err_text("workspace is decided by the host from the target directory; omit workspace.")
+    }
+    let exec_mode = match host_json_opt_str_checked(doc, "execution_mode") {
+        .Ok(.Some(raw_em)) => {
+            let em = raw_em.trim()
+            if em != "single" && em != "swarm" {
+                return HostMcpToolCallResult.err_text("execution_mode must be 'single' or 'swarm', not '$em'.")
+            }
+            em
+        },
+        .Ok(.None) => "single",
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    if exec_mode == "swarm" && ctx.role != .GlobalLeader {
+        return HostMcpToolCallResult.err_text("execution_mode 'swarm' is only available to the Global Leader via draft_task.")
     }
     let (next_depth, depth_note) = match dt_orch_check_chain_depth(ctx.chain_depth) {
         .Ok(pair) => pair,
@@ -438,16 +472,34 @@ priv fn dt_mcp_exec_propose(
     let runtime_opt = dt_json_opt_str_ok(doc, "runtime")
     let model_opt = dt_json_opt_str_ok(doc, "model")
     let project_arg = dt_json_opt_str_ok(doc, "project")
+    let parent_arg = dt_json_opt_str_ok(doc, "parent")
 
     if tier_opt.is_some() && (assignee_opt.is_some() || runtime_opt.is_some() || model_opt.is_some()) {
         return HostMcpToolCallResult.err_text("Choose only one of tier, assignee, or explicit runtime/model/thinkingLevel.")
     }
 
-    let tx_res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, Option<str>), str>, ServerError> = try db.with_transaction() {
         let parent_tid: Option<str> = if ctx.role == .TaskWorker {
-            match ctx.task_id { .Some(s) => .Some(s.clone()), .None => .None }
+            match ctx.task_id { .Some(s) if !s.trim().is_empty() => .Some(s.trim()), _ => .None }
         } else {
-            .None
+            match parent_arg {
+                .Some(pa) if !pa.trim().is_empty() => match domain_tasks_find_id(db, pa)? {
+                    .Some(pid) => .Some(pid),
+                    .None => return .Err("parent task '${pa.trim()}' not found"),
+                },
+                _ => .None,
+            }
+        }
+        if parent_tid is .Some(ptid) {
+            if dt_br_is_review_task(db, ptid)? {
+                return .Err("Cannot add subtasks to a Bug Review subtask.")
+            }
+            if host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", ptid)? == .Some("swarm") {
+                return .Err("swarm_no_subtasks: Swarm tasks manage parallel work via Swarm workers and cannot have subtasks.")
+            }
+            if exec_mode == "swarm" {
+                return .Err("swarm_no_subtasks: Swarm tasks cannot be created as subtasks.")
+            }
         }
         let target_proj_id: Option<str> = match project_arg {
             .Some(pa) if !pa.trim().is_empty() => match dt_orch_resolve_code_project(db, pa)? {
@@ -544,7 +596,7 @@ priv fn dt_mcp_exec_propose(
                     assignee_agent, model_override, conversation_id, origin_conversation_id,
                     project_id, machine_id, workspace_mode, execution_mode, base_branch,
                     base_task_number, branch_slug, dispatch, parent_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, 'single', ?12, ?13, ?14, ?15, ?16, ?17, ?17);",
+                 VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?18, ?12, ?13, ?14, ?15, ?16, ?17, ?17);",
             )?
             defer ins.finalize_quiet()
             ins.bind_text(1, tid)?
@@ -564,6 +616,7 @@ priv fn dt_mcp_exec_propose(
             ins.bind_opt_text(15, dispatch_json)?
             ins.bind_opt_text(16, parent_tid)?
             ins.bind_i64(17, ctx.now_ms)?
+            ins.bind_text(18, exec_mode)?
             let _ = ins.step()?
             for di in 0..dir_ids.len() {
                 let wi = db.prepare("INSERT OR IGNORE INTO task_workspace (task_id, directory_id, position) VALUES (?1, ?2, ?3);")?
@@ -582,7 +635,8 @@ priv fn dt_mcp_exec_propose(
             let _ = dt_queue_initial_run_tx(db, tid, ctx.now_ms)?
             let tnum = match host_db_get_task(db, tid)? { .Some(r) => r.number, .None => 0i64 }
             let tail = match depth_note { .Some(n) => "\n$n", .None => "" }
-            return .Ok("Created task #$tnum \"$title\" (id=$tid, status=$status).$tail")
+            let sw_tid: Option<str> = if exec_mode == "swarm" { .Some(tid.clone()) } else { .None }
+            return .Ok(("Created task #$tnum \"$title\" (id=$tid, status=$status).$tail", sw_tid))
         }
 
         // Otherwise create a `task_draft` message in `ctx.conversation_id`!
@@ -595,6 +649,9 @@ priv fn dt_mcp_exec_propose(
         dw.field_str("status", status)
         dw.field_str("assignee", eff_assignee)
         dw.field_str("projectId", pid)
+        if exec_mode == "swarm" {
+            dw.field_str("executionMode", "swarm")
+        }
         if parent_tid is .Some(ptid) {
             dw.field_str("parentId", ptid)
             if delegated { dw.field_bool("delegated", true) }
@@ -631,18 +688,91 @@ priv fn dt_mcp_exec_propose(
         let _ = uc.step()?
 
         let tail = match depth_note { .Some(n) => "\n$n", .None => "" }
-        .Ok("Drafted task \"$title\" (draftId=$msg_id) for user confirmation.$tail")
+        .Ok(("Drafted task \"$title\" (draftId=$msg_id) for user confirmation.$tail", .None))
     }
     match tx_res {
-        .Ok(.Ok(text)) => HostMcpToolCallResult.ok_text(text),
+        .Ok(.Ok((text, created_swarm_tid))) => {
+            if created_swarm_tid is .Some(sw_tid) {
+                if domain_swarms_bind_task_coordinator(db, mut rt, sw_tid, .None, ctx.now_ms) is .Ok(st) {
+                    rt.recovered_events.push(domain_swarms_changed_event(st, ctx.now_ms))
+                }
+            }
+            HostMcpToolCallResult.ok_text(text)
+        },
         .Ok(.Err(msg)) => HostMcpToolCallResult.err_text(msg),
         .Err(err) => HostMcpToolCallResult.err_text(err.format()),
     }
 }
 
 // ============================================================================
-// Main MCP Tool Dispatcher (`domain_tasks_mcp_call_tool`)
+// Main MCP Tool Dispatcher (`domain_tasks_mcp_try_call_tool` / `domain_tasks_mcp_call_tool`)
 // ============================================================================
+
+/// Executes any registered Task / Global Leader / Chat / Bug Reviewer MCP tool against SQLite,
+/// returning `.None` if `tool_name` is not a Task MCP tool.
+pub fn domain_tasks_mcp_try_call_tool(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut guard: DtWorkerMessageGuard,
+    mut budget: DtLeaderRoundBudget,
+    ctx: DtTaskMcpContext,
+    tool_name: str,
+    args_json: str,
+) -> Option<HostMcpToolCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    // Bug Reviewer may ONLY call `submit_bug_review`.
+    if ctx.role == .BugReviewer {
+        if tool_name != DT_BUG_REVIEW_TOOL {
+            return .Some(HostMcpToolCallResult.err_text("Bug Reviewer may only invoke $DT_BUG_REVIEW_TOOL."))
+        }
+        let bytes = host_str_bytes(if args_json.is_empty() { "{}" } else { args_json })
+        let cur = std.json.Cursor.new(bytes.view_of())
+        if host_json_parse_object(mut cur) is .Err(m) {
+            return .Some(HostMcpToolCallResult.err_text(m))
+        }
+        let target_tid = match ctx.task_id {
+            .Some(tid) => tid,
+            .None => match try dt_br_owner_of_conversation(db, ctx.conversation_id) {
+                .Ok(.Some(pid)) => pid,
+                _ => return .Some(HostMcpToolCallResult.err_text("No active Bug Review for this session.")),
+            },
+        }
+        let res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
+            dt_br_submit_verdict_tx(db, target_tid, args_json, ctx.now_ms)?
+        }
+        return .Some(match res {
+            .Ok(.Ok(msg)) => HostMcpToolCallResult.ok_text(msg),
+            .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
+            .Err(err) => HostMcpToolCallResult.err_text(err.format()),
+        })
+    }
+
+    let bytes = host_str_bytes(if args_json.is_empty() { "{}" } else { args_json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(m) => return .Some(HostMcpToolCallResult.err_text(m)),
+    }
+
+    let .Some(result) = dt_mcp_dispatch_non_reviewer(db, mut rt, mut guard, ctx, tool_name, doc) else {
+        return .None
+    }
+
+    // Attach 3-round soft reminder for Global Leader read-only survey tools.
+    if ctx.role == .GlobalLeader {
+        if dt_orch_survey_record_call(mut budget, ctx.turn_id, ctx.wave_seq, tool_name, result.is_error) is .Some(rem) {
+            let b = std.bytes.Bytes.with_capacity(result.content_json.len() + rem.len() + 48u64)
+            // Append as an additional text block in the MCP content array so JSON payloads stay intact.
+            if result.content_json.len() >= 2u64 && result.content_json.byte(result.content_json.len() - 1u64) == ']' {
+                b.push_str(host_str_slice(result.content_json, 0u64, result.content_json.len() - 1u64))
+                b.push_str(",{\"type\":\"text\",\"text\":")
+                b.push_str(std.json.encode<str>(rem))
+                b.push_str("}]")
+                return .Some(HostMcpToolCallResult { content_json: b.into_str_lossy(), is_error: result.is_error })
+            }
+        }
+    }
+    .Some(result)
+}
 
 /// Executes any registered Task / Global Leader / Chat / Bug Reviewer MCP tool against SQLite,
 /// applying role authorization, `WorkerMessageGuard`, chain-depth 8/16, Bug Review hooks,
@@ -656,52 +786,8 @@ pub fn domain_tasks_mcp_call_tool(
     tool_name: str,
     args_json: str,
 ) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let bytes = host_str_bytes(if args_json.is_empty() { "{}" } else { args_json })
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let doc = match host_json_parse_object(mut cur) {
-        .Ok(d) => d,
-        .Err(m) => return HostMcpToolCallResult.err_text(m),
-    }
-
-    // Bug Reviewer may ONLY call `submit_bug_review`.
-    if ctx.role == .BugReviewer {
-        if tool_name != DT_BUG_REVIEW_TOOL {
-            return HostMcpToolCallResult.err_text("Bug Reviewer may only invoke $DT_BUG_REVIEW_TOOL.")
-        }
-        let target_tid = match ctx.task_id {
-            .Some(tid) => tid,
-            .None => match try dt_br_owner_of_conversation(db, ctx.conversation_id) {
-                .Ok(.Some(pid)) => pid,
-                _ => return HostMcpToolCallResult.err_text("No active Bug Review for this session."),
-            },
-        }
-        let res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
-            dt_br_submit_verdict_tx(db, target_tid, args_json, ctx.now_ms)?
-        }
-        return match res {
-            .Ok(.Ok(msg)) => HostMcpToolCallResult.ok_text(msg),
-            .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
-            .Err(err) => HostMcpToolCallResult.err_text(err.format()),
-        }
-    }
-
-    let result = dt_mcp_dispatch_non_reviewer(db, mut rt, mut guard, ctx, tool_name, doc)
-
-    // Attach 3-round soft reminder for Global Leader read-only survey tools.
-    if ctx.role == .GlobalLeader {
-        if dt_orch_survey_record_call(mut budget, ctx.turn_id, ctx.wave_seq, tool_name, result.is_error) is .Some(rem) {
-            let b = std.bytes.Bytes.with_capacity(result.content_json.len() + rem.len() + 48u64)
-            // Append as an additional text block in the MCP content array so JSON payloads stay intact.
-            if result.content_json.len() >= 2u64 && result.content_json.byte(result.content_json.len() - 1u64) == ']' {
-                b.push_str(host_str_slice(result.content_json, 0u64, result.content_json.len() - 1u64))
-                b.push_str(",{\"type\":\"text\",\"text\":")
-                b.push_str(std.json.encode<str>(rem))
-                b.push_str("}]")
-                return HostMcpToolCallResult { content_json: b.into_str_lossy(), is_error: result.is_error }
-            }
-        }
-    }
-    result
+    domain_tasks_mcp_try_call_tool(db, mut rt, mut guard, mut budget, ctx, tool_name, args_json)
+        ?? HostMcpToolCallResult.err_text("unknown tool: $tool_name")
 }
 
 priv fn dt_mcp_dispatch_non_reviewer(
@@ -711,96 +797,102 @@ priv fn dt_mcp_dispatch_non_reviewer(
     ctx: DtTaskMcpContext,
     tool_name: str,
     doc: std.json.Cursor,
-) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> Option<HostMcpToolCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if tool_name == "list_projects" {
-        return match try dt_orch_format_projects_list(db) {
+        return .Some(match try dt_orch_format_projects_list(db) {
             .Ok(s) => HostMcpToolCallResult.ok_text(s),
             .Err(err) => HostMcpToolCallResult.err_text(err.format()),
-        }
+        })
     }
     if tool_name == "list_host_runtimes" {
         let host_opt = dt_json_opt_str_ok(doc, "host")
-        return match try dt_orch_format_host_runtimes(db, host_opt) {
+        return .Some(match try dt_orch_format_host_runtimes(db, host_opt) {
             .Ok(.Ok(s)) => HostMcpToolCallResult.ok_text(s),
             .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
             .Err(err) => HostMcpToolCallResult.err_text(err.format()),
-        }
+        })
     }
     if tool_name == "list_agents" {
         let proj_opt = dt_json_opt_str_ok(doc, "project")
-        return match try dt_orch_format_agents_list(db, proj_opt) {
+        return .Some(match try dt_orch_format_agents_list(db, proj_opt) {
             .Ok(.Ok(s)) => HostMcpToolCallResult.ok_text(s),
             .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
             .Err(err) => HostMcpToolCallResult.err_text(err.format()),
-        }
+        })
     }
     if tool_name == "locate_task_session" {
         if ctx.role != .GlobalLeader {
-            return HostMcpToolCallResult.err_text("locate_task_session is only available to the Global Leader.")
+            return .Some(HostMcpToolCallResult.err_text("locate_task_session is only available to the Global Leader."))
         }
-        return dt_mcp_exec_locate_task_session(db, doc)
+        return .Some(dt_mcp_exec_locate_task_session(db, doc))
     }
     if tool_name == "draft_task" || tool_name == "create_subtask" {
-        if tool_name == "create_subtask" && ctx.role != .TaskWorker {
-            return HostMcpToolCallResult.err_text("create_subtask is only available to a task Worker.")
+        if ctx.role == .TaskSwarmCoordinator {
+            return .Some(HostMcpToolCallResult.err_text("$tool_name is not available to a Swarm Coordinator; use swarm_add instead."))
         }
-        return dt_mcp_exec_propose(db, ctx, tool_name, doc)
+        if tool_name == "create_subtask" && ctx.role != .TaskWorker {
+            return .Some(HostMcpToolCallResult.err_text("create_subtask is only available to a task Worker."))
+        }
+        return .Some(dt_mcp_exec_propose(db, mut rt, ctx, tool_name, doc))
     }
     if tool_name == "list_tasks" {
-        return dt_mcp_exec_list_tasks(db, doc)
+        return .Some(dt_mcp_exec_list_tasks(db, doc))
     }
     if tool_name == "get_task" {
-        return dt_mcp_exec_get_task(db, ctx, doc)
+        return .Some(dt_mcp_exec_get_task(db, ctx, doc))
     }
     if tool_name == "finish_task" {
-        return dt_mcp_exec_finish_task(db, ctx, doc)
+        return .Some(dt_mcp_exec_finish_task(db, mut rt, ctx, doc))
     }
     if tool_name == "ask_user" {
-        return dt_mcp_exec_ask_user(db, ctx, doc)
+        return .Some(dt_mcp_exec_ask_user(db, ctx, doc))
     }
     if tool_name == "report_to_leader" || tool_name == "ask_leader" {
-        return dt_mcp_exec_leader_comm(db, ctx, tool_name, doc)
+        return .Some(dt_mcp_exec_leader_comm(db, ctx, tool_name, doc))
     }
     if tool_name == "message_worker" {
-        return dt_mcp_exec_message_worker(db, mut guard, ctx, doc)
+        return .Some(dt_mcp_exec_message_worker(db, mut guard, ctx, doc))
     }
     if tool_name == "comment_task" {
-        return dt_mcp_exec_comment_task(db, ctx, doc)
+        return .Some(dt_mcp_exec_comment_task(db, ctx, doc))
     }
     if tool_name == "update_task" {
-        if ctx.role != .GlobalLeader && ctx.role != .TaskWorker {
-            return HostMcpToolCallResult.err_text("update_task is not available in this chat.")
+        if ctx.role != .GlobalLeader && ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
+            return .Some(HostMcpToolCallResult.err_text("update_task is not available in this chat."))
         }
-        return dt_mcp_exec_update_task(db, mut rt, ctx, doc)
+        return .Some(dt_mcp_exec_update_task(db, mut rt, ctx, doc))
     }
     if tool_name == "link_pull_request" {
-        if ctx.role != .TaskWorker {
-            return HostMcpToolCallResult.err_text("link_pull_request is only available to a task Worker.")
+        if ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
+            return .Some(HostMcpToolCallResult.err_text("link_pull_request is only available to a task Worker."))
         }
-        return dt_mcp_exec_link_pr(db, mut rt, ctx, doc)
+        return .Some(dt_mcp_exec_link_pr(db, mut rt, ctx, doc))
     }
     if tool_name == "enable_task_swarm" {
         if ctx.role != .GlobalLeader {
-            return HostMcpToolCallResult.err_text("enable_task_swarm is only available to the Global Leader.")
+            return .Some(HostMcpToolCallResult.err_text("enable_task_swarm is only available to the Global Leader."))
         }
         let tref = match host_json_opt_str_checked(doc, "task") {
             .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
-            _ => return HostMcpToolCallResult.err_text("enable_task_swarm requires 'task'"),
+            _ => return .Some(HostMcpToolCallResult.err_text("enable_task_swarm requires 'task'")),
         }
         let caller = CallerContext.local(0u64, ctx.now_ms)
-        return match domain_tasks_dispatch(db, mut rt, "tasks", "enableSwarm", "{\"taskId\":${std.json.encode<str>(tref)}}", caller, ctx.now_ms) {
-            .Some(.Ok { .. }) => HostMcpToolCallResult.ok_text("Enabled Swarm mode on $tref."),
+        return .Some(match domain_tasks_dispatch(db, mut rt, "tasks", "enableSwarm", "{\"taskId\":${std.json.encode<str>(tref)}}", caller, ctx.now_ms) {
+            .Some(.Ok { events, .. }) => {
+                for ev in move events { rt.recovered_events.push(move ev) }
+                HostMcpToolCallResult.ok_text("Enabled Swarm mode on $tref.")
+            },
             .Some(.Err { message, .. }) => HostMcpToolCallResult.err_text(message),
             .None => HostMcpToolCallResult.err_text("enableSwarm unavailable"),
-        }
+        })
     }
     if tool_name == "list_inbox" || tool_name == "inbox_unread" || tool_name == "mark_inbox_read" || tool_name == "archive_inbox" {
         if ctx.role != .GlobalLeader {
-            return HostMcpToolCallResult.err_text("$tool_name is only available to the Global Leader.")
+            return .Some(HostMcpToolCallResult.err_text("$tool_name is only available to the Global Leader."))
         }
-        return dt_mcp_exec_inbox_tool(db, tool_name, doc)
+        return .Some(dt_mcp_exec_inbox_tool(db, tool_name, doc))
     }
-    HostMcpToolCallResult.err_text("unknown tool: $tool_name")
+    .None
 }
 
 priv fn dt_mcp_list_tasks_inner(
@@ -898,8 +990,13 @@ priv fn dt_mcp_exec_get_task(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.
     }
 }
 
-priv fn dt_mcp_exec_finish_task(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
-    if ctx.role != .TaskWorker {
+priv fn dt_mcp_exec_finish_task(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DtTaskMcpContext,
+    doc: std.json.Cursor,
+) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
         return HostMcpToolCallResult.err_text("finish_task is only available to a task Worker.")
     }
     let .Some(tid) = ctx.task_id else {
@@ -916,7 +1013,8 @@ priv fn dt_mcp_exec_finish_task(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.js
     }
     let run_id = ctx.run_id ?? ""
 
-    let tx_res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, bool), str>, ServerError> = try db.with_transaction() {
+        let is_swarm_task = host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", tid)? == .Some("swarm")
         // Record formal `taskReport` message in execution chat if present.
         if dt_execution_conversation_id(db, tid)? is .Some(ecid) {
             let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", ecid)? ?? 1i64)
@@ -969,21 +1067,29 @@ priv fn dt_mcp_exec_finish_task(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.js
                 ctx.now_ms,
             )?
         }
+        let mark_swarm_done = is_swarm_task && req_status == "in_review"
         if outcome.bug_review_started {
-            .Ok("Report recorded. Attached Bug Review started before moving to in_review.")
+            .Ok(("Report recorded. Attached Bug Review started before moving to in_review.", mark_swarm_done))
         } else {
-            .Ok("Task report recorded. Status is now ${outcome.next_task_status}.")
+            .Ok(("Task report recorded. Status is now ${outcome.next_task_status}.", mark_swarm_done))
         }
     }
     match tx_res {
-        .Ok(.Ok(msg)) => HostMcpToolCallResult.ok_text(msg),
+        .Ok(.Ok((msg, mark_swarm_done))) => {
+            if mark_swarm_done {
+                if domain_swarms_mark_done_by_task(db, mut rt, tid, summary, ctx.now_ms) is .Some(st) {
+                    rt.recovered_events.push(domain_swarms_changed_event(st, ctx.now_ms))
+                }
+            }
+            HostMcpToolCallResult.ok_text(msg)
+        },
         .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
         .Err(err) => HostMcpToolCallResult.err_text(err.format()),
     }
 }
 
 priv fn dt_mcp_exec_ask_user(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
-    if ctx.role != .TaskWorker {
+    if ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
         return HostMcpToolCallResult.err_text("ask_user is only available to a task Worker.")
     }
     let .Some(tid) = ctx.task_id else {
@@ -1035,7 +1141,7 @@ priv fn dt_mcp_exec_leader_comm(
     tool_name: str,
     doc: std.json.Cursor,
 ) -> HostMcpToolCallResult needs { SqliteFfi } {
-    if ctx.role != .TaskWorker {
+    if ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
         return HostMcpToolCallResult.err_text("$tool_name is only available to a task Worker.")
     }
     let .Some(tid) = ctx.task_id else {
@@ -1118,7 +1224,7 @@ priv fn dt_mcp_exec_message_worker(
     ctx: DtTaskMcpContext,
     doc: std.json.Cursor,
 ) -> HostMcpToolCallResult needs { SqliteFfi } {
-    if ctx.role != .TaskWorker {
+    if ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
         return HostMcpToolCallResult.err_text("message_worker is only available to a task Worker.")
     }
     let .Some(src_tid) = ctx.task_id else {
@@ -1225,7 +1331,8 @@ priv fn dt_mcp_exec_update_task(
     ctx: DtTaskMcpContext,
     doc: std.json.Cursor,
 ) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let tref = if ctx.role == .TaskWorker {
+    let is_task_exec = ctx.role == .TaskWorker || ctx.role == .TaskSwarmCoordinator
+    let tref = if is_task_exec {
         let .Some(own_tid) = ctx.task_id else {
             return HostMcpToolCallResult.err_text("update_task requires an active task context.")
         }
@@ -1252,7 +1359,7 @@ priv fn dt_mcp_exec_update_task(
     if dt_json_opt_str_ok(doc, "title") is .Some(t) { w.field_str("title", t) }
     if dt_json_opt_str_ok(doc, "description") is .Some(d) { w.field_str("description", d) }
     if dt_json_opt_str_ok(doc, "status") is .Some(s) {
-        if ctx.role == .TaskWorker {
+        if is_task_exec {
             if s != "backlog" && s != "todo" && s != "in_progress" && s != "blocked" {
                 return HostMcpToolCallResult.err_text("Task Worker cannot set status to '$s'; use finish_task instead.")
             }
@@ -1262,7 +1369,10 @@ priv fn dt_mcp_exec_update_task(
     w.end_object()
     let caller = CallerContext.local(0u64, ctx.now_ms)
     match domain_tasks_dispatch(db, mut rt, "tasks", "update", w.finish(), caller, ctx.now_ms) {
-        .Some(.Ok { .. }) => HostMcpToolCallResult.ok_text("Updated task $tref."),
+        .Some(.Ok { events, .. }) => {
+            for ev in move events { rt.recovered_events.push(move ev) }
+            HostMcpToolCallResult.ok_text("Updated task $tref.")
+        },
         .Some(.Err { message, .. }) => HostMcpToolCallResult.err_text(message),
         .None => HostMcpToolCallResult.err_text("update unavailable"),
     }
@@ -1708,6 +1818,8 @@ priv fn dt_dispatch_internal_hook(
             DtTaskMcpRole.ProjectChat
         } else if role_raw == "bug_reviewer" {
             DtTaskMcpRole.BugReviewer
+        } else if role_raw == "task_swarm_coordinator" || role_raw == "swarm_coordinator" {
+            DtTaskMcpRole.TaskSwarmCoordinator
         } else {
             DtTaskMcpRole.TaskWorker
         }

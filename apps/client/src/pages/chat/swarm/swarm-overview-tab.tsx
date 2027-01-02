@@ -42,6 +42,9 @@ import {
   weight,
 } from "../../../ui";
 import { tabularStyle } from "./swarm-shared";
+import { SwarmUsageBadge } from "./swarm-worker-bar";
+
+export { formatSwarmUsageCompact } from "./swarm-worker-bar";
 
 const threadColumnWidth = 148;
 const COMPACT_BAR_THRESHOLD = 24;
@@ -323,12 +326,19 @@ export function SwarmOverviewTab(props: SwarmOverviewTabProps): JSX.Element {
                   )}
                 </Each>
               </View>
-              <Label variant="caption" tone="mutedInk" style={tabularStyle}>
-                {uiText("swarmOfDone", {
-                  done: doneWorkers(),
-                  total: workers().length,
-                })}
-              </Label>
+              <View style={{ ...row, flexWrap: "wrap", gap: space[12] }}>
+                <SwarmUsageBadge
+                  testID="swarm-overview-usage"
+                  usage={props.snapshot().swarm.usage}
+                  tone="mutedInk"
+                />
+                <Label variant="caption" tone="mutedInk" style={tabularStyle}>
+                  {uiText("swarmOfDone", {
+                    done: doneWorkers(),
+                    total: workers().length,
+                  })}
+                </Label>
+              </View>
             </View>
           </View>
         </If>

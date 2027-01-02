@@ -110,6 +110,7 @@ pub fn host_mcp_baseline_server_names(
 pub struct HostMcpToolCallResult {
     pub content_json: str
     pub is_error: bool
+    pub deferred: bool = false
 }
 
 pub fn HostMcpToolCallResult.ok_text(text: str) -> HostMcpToolCallResult {
@@ -132,6 +133,12 @@ pub fn HostMcpToolCallResult.err_text(text: str) -> HostMcpToolCallResult {
     w.end_object()
     w.end_array()
     HostMcpToolCallResult { content_json: w.finish(), is_error: true }
+}
+
+/// Signals an async/deferred MCP tool call (e.g. pending `swarm_wait`) whose JSON-RPC reply
+/// will be sent out-of-band later; `HostMcpServer` emits no reply line and skips idempotency cache.
+pub fn HostMcpToolCallResult.defer_reply() -> HostMcpToolCallResult {
+    HostMcpToolCallResult { content_json: "[]", is_error: false, deferred: true }
 }
 
 /// One registered MCP tool exposed by `HostMcpServer`.
@@ -728,25 +735,25 @@ priv fn host_mcp_default_execute(
     HostMcpToolCallResult.ok_text(w.finish())
 }
 
-/// Handles a single JSON-RPC 2.0 object cursor against `srv` with a custom handler callback
-/// (return `.None` from `custom_handler` to fall back to the built-in tool executor).
-priv fn host_mcp_dispatch_single(
+/// Encodes a `HostMcpToolCallResult` into a canonical JSON-RPC 2.0 `tools/call` reply line.
+pub fn host_mcp_tool_result_rpc_line(id_raw: str, call_res: HostMcpToolCallResult) -> str {
+    let rw = std.json.Writer.with_capacity(call_res.content_json.len() + 64)
+    rw.begin_object()
+    rw.field_raw("content", call_res.content_json) ?? rw.field_raw("content", "[]") ?? ()
+    if call_res.is_error {
+        rw.field_bool("isError", true)
+    }
+    rw.end_object()
+    host_mcp_rpc_result_line(id_raw, rw.finish())
+}
+
+priv fn host_mcp_dispatch_non_call(
     mut srv: HostMcpServer,
-    db_opt: Option<SqliteDb>,
-    bridge_id: str,
-    shim_epoch: i64,
+    method: str,
     doc: std.json.Cursor,
+    id_raw: str,
     now_ms: i64,
-    custom_handler: (str, str) -> Option<HostMcpToolCallResult>,
-) -> (Option<str>, bool) needs { SqliteFfi, std.sys.Random } {
-    let .Some(method) = acp_json_opt_str(doc, "method") else {
-        return (.None, false)
-    }
-    let id_parsed = host_mcp_parse_rpc_id(doc)
-    let .Some((_, _, id_raw)) = id_parsed else {
-        // Notification (`notifications/initialized`, `notifications/cancelled`, etc.) -> no reply.
-        return (.None, false)
-    }
+) -> (Option<str>, bool) needs { std.sys.Random } {
     if method == "initialize" {
         let req_ver: Option<str> = match acp_json_opt_field(doc, "params") {
             .Some(p) => acp_json_opt_str(p, "protocolVersion"),
@@ -806,69 +813,195 @@ priv fn host_mcp_dispatch_single(
         w.end_object()
         return (.Some(host_mcp_rpc_result_line(id_raw, w.finish())), false)
     }
-    if method == "tools/call" {
-        let .Some(params) = acp_json_opt_field(doc, "params") else {
-            return (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "missing params")), false)
-        }
-        let tool_name = acp_json_opt_str(params, "name") ?? ""
-        let tool_copy: Option<HostMcpTool> = match srv.tools.get_view(tool_name) {
-            .Some(t) if host_mcp_role_allowed(srv, t.role) => .Some(HostMcpTool {
-                name: t.name.clone(),
-                role: t.role,
-                description: match t.description { .Some(s) => .Some(s.clone()), .None => .None },
-                input_schema_json: t.input_schema_json.clone(),
-                annotations_json: match t.annotations_json { .Some(s) => .Some(s.clone()), .None => .None },
-                mutating: t.mutating,
-                static_response: match t.static_response { .Some(s) => .Some(s.clone()), .None => .None },
-            }),
-            _ => .None,
-        }
-        let .Some(tool) = tool_copy else {
-            return (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "unknown tool: $tool_name")), false)
-        }
-        let args_json = match acp_json_opt_field(params, "arguments") {
-            .None => "{}",
-            .Some(ac) => {
-                let k = acp_json_kind_or_null(ac)
-                if k == .Null {
-                    "{}"
-                } else if k == .Object {
-                    acp_cursor_raw_str(ac) ?? "{}"
-                } else {
-                    return (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "arguments must be an object")), false)
-                }
-            },
-        }
-        // Check `mcp_tool_idempotency` dedup BEFORE invoking handler!
-        let idem_key_opt = host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc)
-        if idem_key_opt is .Some(ikey) {
-            if srv.idempotency.get(db_opt, ikey, now_ms) is .Some(cached_line) {
-                srv.dedup_hits += 1u64
-                return (.Some(cached_line), false)
-            }
-        }
-        srv.tool_invocations += 1u64
-        let call_res = match custom_handler(tool.name.clone(), args_json.clone()) {
-            .Some(res) => res,
-            .None => host_mcp_default_execute(tool, args_json),
-        }
-        let rw = std.json.Writer.with_capacity(call_res.content_json.len() + 64)
-        rw.begin_object()
-        rw.field_raw("content", call_res.content_json) ?? rw.field_raw("content", "[]") ?? ()
-        if call_res.is_error {
-            rw.field_bool("isError", true)
-        }
-        rw.end_object()
-        let line = host_mcp_rpc_result_line(id_raw, rw.finish())
-        // Persist successful non-error single-line responses in `mcp_tool_idempotency` (10m TTL).
-        if !call_res.is_error {
-            if idem_key_opt is .Some(ikey) {
-                let _ = srv.idempotency.set(db_opt, ikey, line, now_ms)
-            }
-        }
-        return (.Some(line), false)
-    }
     (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_METHOD_NOT_FOUND, "method not found: $method")), false)
+}
+
+priv fn host_mcp_prepare_tool_call(
+    srv: HostMcpServer,
+    doc: std.json.Cursor,
+    id_raw: str,
+) -> Result<(HostMcpTool, str), str> {
+    let .Some(params) = acp_json_opt_field(doc, "params") else {
+        return .Err(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "missing params"))
+    }
+    let tool_name = acp_json_opt_str(params, "name") ?? ""
+    let tool_copy: Option<HostMcpTool> = match srv.tools.get_view(tool_name) {
+        .Some(t) if host_mcp_role_allowed(srv, t.role) => .Some(HostMcpTool {
+            name: t.name.clone(),
+            role: t.role,
+            description: match t.description { .Some(s) => .Some(s.clone()), .None => .None },
+            input_schema_json: t.input_schema_json.clone(),
+            annotations_json: match t.annotations_json { .Some(s) => .Some(s.clone()), .None => .None },
+            mutating: t.mutating,
+            static_response: match t.static_response { .Some(s) => .Some(s.clone()), .None => .None },
+        }),
+        _ => .None,
+    }
+    let .Some(tool) = tool_copy else {
+        return .Err(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "unknown tool: $tool_name"))
+    }
+    let args_json = match acp_json_opt_field(params, "arguments") {
+        .None => "{}",
+        .Some(ac) => {
+            let k = acp_json_kind_or_null(ac)
+            if k == .Null {
+                "{}"
+            } else if k == .Object {
+                acp_cursor_raw_str(ac) ?? "{}"
+            } else {
+                return .Err(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "arguments must be an object"))
+            }
+        },
+    }
+    .Ok((tool, args_json))
+}
+
+/// Handles a single JSON-RPC 2.0 object cursor against `srv` with a custom handler callback
+/// (return `.None` from `custom_handler` to fall back to the built-in tool executor).
+priv fn host_mcp_dispatch_single(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    bridge_id: str,
+    shim_epoch: i64,
+    doc: std.json.Cursor,
+    now_ms: i64,
+    custom_handler: (str, str) -> Option<HostMcpToolCallResult>,
+) -> (Option<str>, bool) needs { SqliteFfi, std.sys.Random } {
+    let .Some(method) = acp_json_opt_str(doc, "method") else {
+        return (.None, false)
+    }
+    let .Some((_, _, id_raw)) = host_mcp_parse_rpc_id(doc) else {
+        // Notification (`notifications/initialized`, `notifications/cancelled`, etc.) -> no reply.
+        return (.None, false)
+    }
+    if method != "tools/call" {
+        return host_mcp_dispatch_non_call(mut srv, method, doc, id_raw, now_ms)
+    }
+    let (tool, args_json) = match host_mcp_prepare_tool_call(srv, doc, id_raw) {
+        .Ok(pair) => pair,
+        .Err(err_line) => return (.Some(err_line), false),
+    }
+    // Check `mcp_tool_idempotency` dedup BEFORE invoking handler!
+    let idem_key_opt = host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc)
+    if idem_key_opt is .Some(ikey) {
+        if srv.idempotency.get(db_opt, ikey, now_ms) is .Some(cached_line) {
+            srv.dedup_hits += 1u64
+            return (.Some(cached_line), false)
+        }
+    }
+    srv.tool_invocations += 1u64
+    let call_res = match custom_handler(tool.name.clone(), args_json.clone()) {
+        .Some(res) => res,
+        .None => host_mcp_default_execute(tool, args_json),
+    }
+    if call_res.deferred {
+        return (.None, false)
+    }
+    let line = host_mcp_tool_result_rpc_line(id_raw, call_res)
+    // Persist successful non-error single-line responses in `mcp_tool_idempotency` (10m TTL).
+    if !call_res.is_error {
+        if idem_key_opt is .Some(ikey) {
+            let _ = srv.idempotency.set(db_opt, ikey, line, now_ms)
+        }
+    }
+    (.Some(line), false)
+}
+
+priv fn host_mcp_dispatch_single_db(
+    mut srv: HostMcpServer,
+    db: SqliteDb,
+    bridge_id: str,
+    shim_epoch: i64,
+    doc: std.json.Cursor,
+    now_ms: i64,
+    custom_handler: (str, str, str, bool) -> Option<HostMcpToolCallResult>,
+) -> (Option<str>, bool) needs { SqliteFfi, std.sys.Random } {
+    let .Some(method) = acp_json_opt_str(doc, "method") else {
+        return (.None, false)
+    }
+    let .Some((_, _, id_raw)) = host_mcp_parse_rpc_id(doc) else {
+        return (.None, false)
+    }
+    if method != "tools/call" {
+        return host_mcp_dispatch_non_call(mut srv, method, doc, id_raw, now_ms)
+    }
+    let (tool, args_json) = match host_mcp_prepare_tool_call(srv, doc, id_raw) {
+        .Ok(pair) => pair,
+        .Err(err_line) => return (.Some(err_line), false),
+    }
+    let idem_key_opt = host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc)
+    if idem_key_opt is .Some(ikey) {
+        if (try lib_mcp_idem_get(db, ikey, now_ms, srv.idempotency.ttl_ms)) is .Ok(.Some(cached_line)) {
+            srv.dedup_hits += 1u64
+            return (.Some(cached_line), false)
+        }
+    }
+    srv.tool_invocations += 1u64
+    let call_res = match custom_handler(tool.name.clone(), args_json.clone(), id_raw.clone(), tool.mutating) {
+        .Some(res) => res,
+        .None => host_mcp_default_execute(tool, args_json),
+    }
+    if call_res.deferred {
+        return (.None, false)
+    }
+    let line = host_mcp_tool_result_rpc_line(id_raw, call_res)
+    if !call_res.is_error {
+        if idem_key_opt is .Some(ikey) {
+            if (try lib_mcp_idem_set(db, ikey, line, now_ms)) is .Err(_) { () }
+        }
+    }
+    (.Some(line), false)
+}
+
+priv fn host_mcp_parse_error_outcome() -> HostMcpRouteOutcome {
+    let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_PARSE, "parse error")
+    HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }
+}
+
+priv fn host_mcp_invalid_request_outcome(is_batch: bool) -> HostMcpRouteOutcome {
+    let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
+    HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch, replies: [], initialized: false }
+}
+
+priv fn host_mcp_finalize_single_outcome(reply_opt: Option<str>, did_init: bool) -> HostMcpRouteOutcome {
+    match reply_opt {
+        .Some(line) => HostMcpRouteOutcome {
+            status_code: 200u16,
+            body: line.clone(),
+            is_batch: false,
+            replies: [line.clone()],
+            initialized: did_init,
+        },
+        .None => HostMcpRouteOutcome {
+            status_code: 202u16,
+            body: "",
+            is_batch: false,
+            replies: [],
+            initialized: did_init,
+        },
+    }
+}
+
+priv fn host_mcp_finalize_batch_outcome(count: u64, move replies: Vec<str>, did_init: bool) -> HostMcpRouteOutcome {
+    if count == 0u64 {
+        return host_mcp_invalid_request_outcome(true)
+    }
+    if replies.is_empty() {
+        return HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: true, replies: [], initialized: did_init }
+    }
+    let bw = std.json.Writer.with_capacity(256)
+    bw.begin_array()
+    for i in 0..replies.len() {
+        bw.raw(replies[i]) ?? ()
+    }
+    bw.end_array()
+    HostMcpRouteOutcome {
+        status_code: 200u16,
+        body: bw.finish(),
+        is_batch: true,
+        replies,
+        initialized: did_init,
+    }
 }
 
 /// Outcome of routing a raw JSON-RPC payload (single message or batch) through `HostMcpServer`.
@@ -896,36 +1029,15 @@ pub fn HostMcpServer.route_jsonrpc_with(
     let doc_opt = try {
         cur.next_doc()?
     } catch {
-        std.json.Bad { .. } => {
-            let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_PARSE, "parse error")
-            return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }
-        },
+        std.json.Bad { .. } => return host_mcp_parse_error_outcome(),
     }
-    let .Some(doc) = doc_opt else {
-        let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_PARSE, "parse error")
-        return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }
-    }
+    let .Some(doc) = doc_opt else { return host_mcp_parse_error_outcome() }
     let kind = acp_json_kind_or_null(doc)
     if kind == .Object {
         let (reply_opt, did_init) = host_mcp_dispatch_single(
             mut srv, db_opt, bridge_id, shim_epoch, doc, now_ms, custom_handler,
         )
-        match reply_opt {
-            .Some(line) => return HostMcpRouteOutcome {
-                status_code: 200u16,
-                body: line.clone(),
-                is_batch: false,
-                replies: [line],
-                initialized: did_init,
-            },
-            .None => return HostMcpRouteOutcome {
-                status_code: 202u16,
-                body: "",
-                is_batch: false,
-                replies: [],
-                initialized: did_init,
-            },
-        }
+        return host_mcp_finalize_single_outcome(reply_opt, did_init)
     }
     if kind == .Array {
         let arr = doc
@@ -935,43 +1047,67 @@ pub fn HostMcpServer.route_jsonrpc_with(
         loop {
             let .Some(el) = acp_json_next_elem(mut arr) else { break }
             if acp_json_kind_or_null(el) != .Object {
-                let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
-                return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: true, replies: [], initialized: false }
+                return host_mcp_invalid_request_outcome(true)
             }
             count += 1u64
             let (r_opt, init_one) = host_mcp_dispatch_single(
                 mut srv, db_opt, bridge_id, shim_epoch, el, now_ms, custom_handler,
             )
-            if init_one {
-                did_init = true
-            }
-            if r_opt is .Some(line) {
-                replies.push(line)
-            }
+            if init_one { did_init = true }
+            if r_opt is .Some(line) { replies.push(line) }
         }
-        if count == 0u64 {
-            let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
-            return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: true, replies: [], initialized: false }
-        }
-        if replies.is_empty() {
-            return HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: true, replies: [], initialized: did_init }
-        }
-        let bw = std.json.Writer.with_capacity(256)
-        bw.begin_array()
-        for i in 0..replies.len() {
-            bw.raw(replies[i]) ?? ()
-        }
-        bw.end_array()
-        return HostMcpRouteOutcome {
-            status_code: 200u16,
-            body: bw.finish(),
-            is_batch: true,
-            replies,
-            initialized: did_init,
-        }
+        return host_mcp_finalize_batch_outcome(count, move replies, did_init)
     }
-    let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
-    HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }
+    host_mcp_invalid_request_outcome(false)
+}
+
+/// Routes a raw JSON-RPC 2.0 payload (single object or batch array) through `HostMcpServer`
+/// using a borrowed `SqliteDb` for durable `mcp_tool_idempotency` dedup and passing
+/// `(tool_name, args_json, rpc_id_raw, mutating)` to `custom_handler` in a single JSON parse.
+pub fn HostMcpServer.route_jsonrpc_with_db(
+    mut srv: HostMcpServer,
+    db: SqliteDb,
+    bridge_id: str,
+    shim_epoch: i64,
+    raw_json: str,
+    now_ms: i64,
+    custom_handler: (str, str, str, bool) -> Option<HostMcpToolCallResult>,
+) -> HostMcpRouteOutcome needs { SqliteFfi, std.sys.Random } {
+    let bytes = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return host_mcp_parse_error_outcome(),
+    }
+    let .Some(doc) = doc_opt else { return host_mcp_parse_error_outcome() }
+    let kind = acp_json_kind_or_null(doc)
+    if kind == .Object {
+        let (reply_opt, did_init) = host_mcp_dispatch_single_db(
+            mut srv, db, bridge_id, shim_epoch, doc, now_ms, custom_handler,
+        )
+        return host_mcp_finalize_single_outcome(reply_opt, did_init)
+    }
+    if kind == .Array {
+        let arr = doc
+        let replies: Vec<str> = []
+        let count: u64 = 0u64
+        let did_init = false
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_json_kind_or_null(el) != .Object {
+                return host_mcp_invalid_request_outcome(true)
+            }
+            count += 1u64
+            let (r_opt, init_one) = host_mcp_dispatch_single_db(
+                mut srv, db, bridge_id, shim_epoch, el, now_ms, custom_handler,
+            )
+            if init_one { did_init = true }
+            if r_opt is .Some(line) { replies.push(line) }
+        }
+        return host_mcp_finalize_batch_outcome(count, move replies, did_init)
+    }
+    host_mcp_invalid_request_outcome(false)
 }
 
 /// Routes a raw JSON-RPC 2.0 payload using built-in/registered handlers.

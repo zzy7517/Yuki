@@ -346,7 +346,7 @@ pub fn host_boot_timers_tick(
         }
     }
 
-    // 4. 5s Swarm sweep (`domain_swarms_sweep_tick`).
+    // 4. 5s Swarm sweep (`domain_swarms_sweep_tick`) + non-blocking `swarm_wait` expiry sweep.
     if now_ns >= timers.next_swarms_ns {
         timers.next_swarms_ns = now_ns + HOST_TIMER_SWARMS_NS
         let srep = domain_swarms_sweep_tick(db, mut rt, now_ms, false)
@@ -361,6 +361,7 @@ pub fn host_boot_timers_tick(
             timers_push_dirty(mut out_dirty, "swarms")
         }
     }
+    let _ = domain_swarms_sweep_expired_waiters(mut rt, now_ms)
 
     // 5. 1s Browser pending-command timeout sweep + 45m idle tab sweep.
     if now_ns >= timers.next_browser_ns {

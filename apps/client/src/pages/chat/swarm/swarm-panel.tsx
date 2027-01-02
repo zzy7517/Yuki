@@ -20,7 +20,10 @@ import {
 import { SwarmBoardTab } from "./swarm-board-tab";
 import { SwarmGraphTab } from "./swarm-graph-tab";
 import { SwarmMembersTab } from "./swarm-members-tab";
-import { SwarmOverviewTab } from "./swarm-overview-tab";
+import {
+  formatSwarmUsageCompact,
+  SwarmOverviewTab,
+} from "./swarm-overview-tab";
 import { tabularStyle } from "./swarm-shared";
 
 const swarmPanelWidth = 880;
@@ -57,6 +60,10 @@ function panelMetaLine(snapshot: SwarmSnapshot): string {
       : uiText("swarmPostsCount", { count: snapshot.total }),
     uiText("swarmSince", { time: clock(snapshot.swarm.createdAt) }),
   ];
+  const usageSummary = formatSwarmUsageCompact(snapshot.swarm.usage);
+  if (usageSummary !== "") {
+    parts.push(usageSummary);
+  }
   return parts.join(" · ");
 }
 

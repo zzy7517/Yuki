@@ -1,4 +1,5 @@
 /** Shared wire contracts for Swarm mode (ADR-0012, PROTOCOL_VERSION = 1). */
+import type { TaskTokenTotals } from "./task-usage";
 
 export type SwarmMemberRole = "coordinator" | "worker";
 
@@ -73,6 +74,8 @@ export interface SwarmSummaryView {
   /** Ascending seqs of open `@you` asks. */
   asks: number[];
   stalls: number;
+  /** Aggregated token and cost usage across swarm member sessions; null when none recorded, absent on older hosts. */
+  usage?: TaskTokenTotals | null;
   /** Epoch milliseconds. */
   createdAt: number;
   /** Epoch milliseconds. */
@@ -94,6 +97,8 @@ export interface SwarmInfoView {
   stalls: number;
   /** Ascending seqs of open `@you` asks. */
   asks: number[];
+  /** Aggregated token and cost usage across swarm member sessions; null when none recorded, absent on older hosts. */
+  usage?: TaskTokenTotals | null;
 }
 
 export interface SwarmMemberView {
@@ -119,6 +124,8 @@ export interface SwarmMemberView {
   workdir: string | null;
   /** Git branch name for `share`/`branch` working copies; null or absent when inherited. */
   branch?: string | null;
+  /** Cumulative token and cost usage for this member (including revived sessions); null when none recorded, absent on older hosts. */
+  usage?: TaskTokenTotals | null;
   /** Epoch milliseconds. */
   joinedAt: number;
 }

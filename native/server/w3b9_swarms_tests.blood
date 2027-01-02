@@ -125,6 +125,7 @@ test "W3B-9 M-077: all 10 swarm_* MCP tools, closed allowlist, batch JSON-RPC, c
         assert w3b9_contains(list_out.body, "\"swarm_read\"")
         assert w3b9_contains(list_out.body, "\"swarm_wait\"")
         assert w3b9_contains(list_out.body, "\"swarm_status\"")
+        assert !w3b9_contains(list_out.body, "\"swarm_diff\"")
         assert w3b9_contains(list_out.body, "\"swarm_title\"")
         assert w3b9_contains(list_out.body, "\"swarm_plan\"")
         assert w3b9_contains(list_out.body, "\"swarm_channel\"")
@@ -304,7 +305,9 @@ test "W3B-9 M-077: all 10 swarm_* MCP tools, closed allowlist, batch JSON-RPC, c
 
         // 6. All 9 prompt constants & builders produce expected structured prompt text.
         assert w3b9_contains(SWARM_COORDINATOR_SKILL, "swarm_add")
+        assert !w3b9_contains(SWARM_COORDINATOR_SKILL, "swarm_diff")
         assert w3b9_contains(SWARM_TOOLS_INSTRUCTIONS, "swarm_post")
+        assert !w3b9_contains(SWARM_TOOLS_INSTRUCTIONS, "swarm_diff")
         let hdr = swarm_worker_identity_header("alpha", "Batch Title")
         assert w3b9_contains(hdr, "@alpha") && w3b9_contains(hdr, "Batch Title")
         let br = swarm_format_member_brief("Fix bug", "alpha", 2u64, .Some("Slice 1"), .Some("/tmp/wt"), .Share, .Some("swarm/abc/alpha"), "coordinator")
@@ -816,5 +819,775 @@ test "W3B-9 M-080: swarms.list, channels, legacy migration, UTF-16, exact kill, 
             fail ServerError.Assertion { detail: "swarms.list failed" }
         }
         assert !w3b9_contains(list_ret_json, sw_id)
+    }
+}
+
+priv fn w3b9_json_f64_opt(doc: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(fc) = acp_json_opt_field(doc, key) else { return .None }
+    if acp_json_kind_or_null(fc) == .Null { return .None }
+    match try fc.as_f64() {
+        .Ok(v) => .Some(v),
+        .Err(_) => match try fc.as_i64() {
+            .Ok(i) => .Some(i.to_f64()),
+            .Err(_) => .None,
+        },
+    }
+}
+
+priv fn w3b9_approx_eq(a: f64, b: f64) -> bool {
+    let diff = a - b
+    diff > -0.000001 && diff < 0.000001
+}
+
+test "Phase 0 Track B: non-blocking swarm_wait (pending, timeout clamp, wake/filter, cancel on kill/end/done, timer expiry & RPC reply)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b9-wait")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3b9_seed_task_db(db, "task-wait-1", "Non-Blocking Wait Swarm", repo_dir, 50_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-wait-1", .Some("trun-wait-1"), 50_100) {
+            .Ok(st) => st,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let sw_id = bound.id.clone()
+        let coord_conv = bound.members[0].conversation_id.clone()
+
+        let sp_a = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "alpha", brief: .Some("Backend work"), strict_names: true },
+            50_200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let alpha_conv = sp_a.conversation_ids[0].clone()
+
+        let sp_b = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "beta", brief: .Some("Frontend work"), strict_names: true },
+            50_210,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let beta_conv = sp_b.conversation_ids[0].clone()
+
+        // Create `#backend` channel with `alpha` only (not `beta`).
+        let _ = match domain_swarms_channel_op_by_conv(db, mut rt, coord_conv, "create", .Some("backend"), ["alpha"], .None, 50_220) {
+            .Ok(s) => s,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+
+        // Advance both workers' cursors to current head via `domain_swarms_read`.
+        let _ = match domain_swarms_read(db, mut rt, alpha_conv, .None, false, 50_230) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let _ = match domain_swarms_read(db, mut rt, beta_conv, .None, false, 50_231) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+
+        // 1. Timeout clamping in `domain_swarms_wait_try_immediate`:
+        //    1s -> SWARM_WAIT_MIN_SEC (5s), 999s -> SWARM_WAIT_MAX_SEC (280s), None -> SWARM_WAIT_DEFAULT_SEC (240s).
+        let p_min = match domain_swarms_wait_try_immediate(db, mut rt, alpha_conv, .None, false, .Some(1i64), 60_000) {
+            .Ok(.Pending { swarm_id: psid, member_name: pmem, since: psince, mentions_only: pmo, deadline_ms: pdl, board_tail: _ }) => {
+                assert psid == sw_id && pmem == "alpha" && pmo
+                assert pdl == 60_000 + SWARM_WAIT_MIN_SEC * 1000i64
+                (psince, pdl)
+            },
+            _ => fail ServerError.Assertion { detail: "expected Pending for alpha min timeout" },
+        }
+        let p_max = match domain_swarms_wait_try_immediate(db, mut rt, beta_conv, .None, true, .Some(999i64), 60_000) {
+            .Ok(.Pending { mentions_only: pmo, deadline_ms: pdl, since: psince, .. }) => {
+                assert !pmo
+                assert pdl == 60_000 + SWARM_WAIT_MAX_SEC * 1000i64
+                (psince, pdl)
+            },
+            _ => fail ServerError.Assertion { detail: "expected Pending for beta max timeout" },
+        }
+        let _ = match domain_swarms_wait_try_immediate(db, mut rt, coord_conv, .None, false, .None, 60_000) {
+            .Ok(.Pending { deadline_ms: pdl, .. }) => {
+                assert pdl == 60_000 + SWARM_WAIT_DEFAULT_SEC * 1000i64
+                pdl
+            },
+            _ => fail ServerError.Assertion { detail: "expected Pending for coordinator default timeout" },
+        }
+
+        // 2. Register non-blocking waiters for `alpha` (mentions_only=true) and `beta` (all=true).
+        domain_swarms_register_waiter(mut rt, SwarmWaiter {
+            waiter_id: "w-alpha-1",
+            swarm_id: sw_id.clone(),
+            conversation_id: alpha_conv.clone(),
+            member_name: "alpha",
+            session_id: "sess-alpha",
+            bridge_id: "mcp-sess-alpha",
+            rpc_id_raw: "41",
+            since: p_min.0,
+            mentions_only: true,
+            deadline_ms: p_min.1,
+        })
+        domain_swarms_register_waiter(mut rt, SwarmWaiter {
+            waiter_id: "w-beta-1",
+            swarm_id: sw_id.clone(),
+            conversation_id: beta_conv.clone(),
+            member_name: "beta",
+            session_id: "sess-beta",
+            bridge_id: "mcp-sess-beta",
+            rpc_id_raw: "42",
+            since: p_max.0,
+            mentions_only: false,
+            deadline_ms: p_max.1,
+        })
+        assert rt.subs.swarms.waiters.len() == 2u64
+
+        // 3. Posting in `#backend` without mentioning `alpha`:
+        //    - `alpha` has `mentions_only = true` -> does NOT wake!
+        //    - `beta` is NOT in `#backend` (even with `all = true`) -> does NOT wake!
+        let _ = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv.clone(), text: "backend status note", channel: .Some("backend") },
+            60_100,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert rt.subs.swarms.waiters.len() == 2u64
+        assert rt.subs.swarms.resolved_waiters.is_empty()
+
+        // 4. Posting in `#main` mentioning `@beta`: wakes ONLY `beta`, keeps `alpha` waiting!
+        let _ = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv.clone(), text: "@beta check main UI" },
+            60_200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert rt.subs.swarms.waiters.len() == 1u64
+        assert rt.subs.swarms.waiters[0].member_name == "alpha"
+        assert rt.subs.swarms.resolved_waiters.len() == 1u64
+        let res_beta = rt.subs.swarms.resolved_waiters[0].clone()
+        assert res_beta.waiter.member_name == "beta"
+        assert !res_beta.timed_out && !res_beta.cancelled
+        assert w3b9_contains(res_beta.text, "check main UI")
+        let flushed_beta = host_api_flush_swarm_waiters(mut rt)
+        assert flushed_beta.len() == 1u64
+        let rpc_beta = flushed_beta[0].2
+        assert w3b9_contains(rpc_beta, "\"jsonrpc\":\"2.0\"")
+        assert w3b9_contains(rpc_beta, "\"id\":42")
+        assert w3b9_contains(rpc_beta, "check main UI")
+        assert w3b9_contains(rpc_beta, "\\\"timedOut\\\":false")
+
+        // 5. Human `swarms.post` mentioning `@alpha` wakes `alpha` immediately!
+        let owner = CallerContext.local(1u64, 60_300)
+        let human_p = domain_swarms_dispatch(
+            db, mut rt, "swarms", "post",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)},\"text\":\"@alpha urgent fix\"}",
+            owner, 60_300,
+        )
+        assert human_p is .Some(.Ok { .. })
+        assert rt.subs.swarms.waiters.is_empty()
+        assert rt.subs.swarms.resolved_waiters.len() == 1u64
+        assert rt.subs.swarms.resolved_waiters[0].waiter.member_name == "alpha"
+        assert !rt.subs.swarms.resolved_waiters[0].timed_out && !rt.subs.swarms.resolved_waiters[0].cancelled
+        assert w3b9_contains(rt.subs.swarms.resolved_waiters[0].text, "urgent fix")
+        rt.subs.swarms.resolved_waiters.clear()
+
+        // 6. `swarm_kill` cancels ONLY killed member's waiter; surviving waiter expires via `host_boot_timers_tick`!
+        domain_swarms_register_waiter(mut rt, SwarmWaiter {
+            waiter_id: "w-alpha-2",
+            swarm_id: sw_id.clone(),
+            conversation_id: alpha_conv.clone(),
+            member_name: "alpha",
+            session_id: "sess-alpha",
+            bridge_id: "mcp-sess-alpha",
+            rpc_id_raw: "43",
+            since: 100i64,
+            mentions_only: true,
+            deadline_ms: 70_000i64,
+        })
+        domain_swarms_register_waiter(mut rt, SwarmWaiter {
+            waiter_id: "w-beta-2",
+            swarm_id: sw_id.clone(),
+            conversation_id: beta_conv.clone(),
+            member_name: "beta",
+            session_id: "sess-beta",
+            bridge_id: "mcp-sess-beta",
+            rpc_id_raw: "\"req-beta-kill\"",
+            since: 100i64,
+            mentions_only: true,
+            deadline_ms: 70_000i64,
+        })
+        let _ = match domain_swarms_kill_by_conv(db, mut rt, coord_conv, "beta", 61_000) {
+            .Ok(k) => k,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert rt.subs.swarms.waiters.len() == 1u64
+        assert rt.subs.swarms.waiters[0].member_name == "alpha"
+        assert rt.subs.swarms.resolved_waiters.len() == 1u64
+        assert rt.subs.swarms.resolved_waiters[0].waiter.member_name == "beta"
+        assert rt.subs.swarms.resolved_waiters[0].cancelled && !rt.subs.swarms.resolved_waiters[0].timed_out
+        let flushed_cancel = host_api_flush_swarm_waiters(mut rt)
+        assert flushed_cancel.len() == 1u64
+        let rpc_cancel = flushed_cancel[0].2
+        assert w3b9_contains(rpc_cancel, "\"id\":\"req-beta-kill\"")
+        assert w3b9_contains(rpc_cancel, "\\\"cancelled\\\":true")
+
+        // Timer tick BEFORE deadline_ms (69_999 < 70_000): `alpha` stays parked!
+        let timers = HostBootTimers.new(100_000_000_000u64)
+        defer {
+            let HostBootTimers { channels, .. } = move timers
+            match move channels {
+                .Some(ch_st) => domain_channels_stop_all(move ch_st),
+                .None => (),
+            }
+        }
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        let _ = host_boot_timers_tick(db, mut rt, mut timers, 100_000_000_000u64, 69_999i64, mut evs, mut dirty)
+        assert rt.subs.swarms.waiters.len() == 1u64
+        assert rt.subs.swarms.resolved_waiters.is_empty()
+
+        // Timer tick AT deadline_ms (70_000 >= 70_000): `alpha` times out!
+        let _ = host_boot_timers_tick(db, mut rt, mut timers, 100_100_000_000u64, 70_000i64, mut evs, mut dirty)
+        assert rt.subs.swarms.waiters.is_empty()
+        assert rt.subs.swarms.resolved_waiters.len() == 1u64
+        assert rt.subs.swarms.resolved_waiters[0].timed_out && !rt.subs.swarms.resolved_waiters[0].cancelled
+        assert rt.subs.swarms.resolved_waiters[0].text.is_empty()
+        rt.subs.swarms.resolved_waiters.clear()
+
+        // 7. Closing `[done]` post by coordinator cancels pending waiters (ADR-0014 §4).
+        domain_swarms_register_waiter(mut rt, SwarmWaiter {
+            waiter_id: "w-alpha-3",
+            swarm_id: sw_id.clone(),
+            conversation_id: alpha_conv.clone(),
+            member_name: "alpha",
+            session_id: "sess-alpha",
+            bridge_id: "mcp-sess-alpha",
+            rpc_id_raw: "44",
+            since: 0i64,
+            mentions_only: false,
+            deadline_ms: 99_999i64,
+        })
+        let done_p = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv.clone(), text: "[done] All finished" },
+            71_000,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert done_p.coordinator_completed_task
+        assert rt.subs.swarms.waiters.is_empty()
+        assert rt.subs.swarms.resolved_waiters.len() == 1u64
+        assert rt.subs.swarms.resolved_waiters[0].cancelled
+    }
+}
+
+test "Phase 0 Track B: Swarm usage SQL (PM 200 provider_cost=0.0, unpriced, revived & killed workers, zero double-count, ETag invalidation)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b9-usage")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3b9_seed_task_db(db, "task-usage-1", "Usage Swarm", repo_dir, 80_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-usage-1", .Some("trun-u1"), 80_100) {
+            .Ok(st) => st,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let sw_id = bound.id.clone()
+        let coord_conv = bound.members[0].conversation_id.clone()
+
+        let sp_a = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "alpha", brief: .Some("Worker A"), strict_names: true },
+            80_200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let alpha_conv_1 = sp_a.conversation_ids[0].clone()
+
+        let sp_b = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "beta", brief: .Some("Worker B"), strict_names: true },
+            80_210,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let beta_conv = sp_b.conversation_ids[0].clone()
+
+        let sp_g = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "gamma", brief: .Some("Worker G"), strict_names: true },
+            80_215,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let gamma_conv = sp_g.conversation_ids[0].clone()
+
+        // Simulate revival of `alpha`: archive `alpha_conv_1`, create `alpha_conv_2` with same `swarm_id` & `name = 'alpha'`,
+        // and update `alpha.conversation_id = alpha_conv_2`.
+        let alpha_conv_2 = "conv-$sw_id-alpha-r80300"
+        {
+            let arch = db.prepare("UPDATE conversation SET archived = 1, archived_at = 80300 WHERE id = ?1;")?
+            defer arch.finalize_quiet()
+            arch.bind_text(1, alpha_conv_1)?
+            let _ = arch.step()?
+            let ins_rev = db.prepare(
+                "INSERT INTO conversation (id, project_id, kind, name, direct_agent_id, swarm_id, own_context, created_at, updated_at)
+                 VALUES (?1, 'proj-w3b9', 'group', 'alpha', 'agent-w3b9', ?2, 1, 80300, 80300);",
+            )?
+            defer ins_rev.finalize_quiet()
+            ins_rev.bind_text(1, alpha_conv_2)?
+            ins_rev.bind_text(2, sw_id)?
+            let _ = ins_rev.step()?
+        }
+        let st_rev = rt.subs.swarms.swarms[0].clone()
+        for mi in 0..st_rev.members.len() {
+            if st_rev.members[mi].name == "alpha" { st_rev.members[mi].conversation_id = alpha_conv_2.clone() }
+        }
+        rt.subs.swarms.register(st_rev)
+        swarm_persist_state_tx(db, st_rev, 80_300)?
+
+        // Kill `beta` so we verify killed workers STILL count toward Swarm usage & per-member usage.
+        let owner = CallerContext.local(1u64, 80_350)
+        let _ = domain_swarms_dispatch(db, mut rt, "swarms", "kill", "{\"swarmId\":${std.json.encode<str>(sw_id)},\"name\":\"beta\"}", owner, 80_350)
+
+        // Before any usage rows: `"usage":null` on summary, snapshot swarm info, and members; ETag matches base ETag.
+        let g0 = domain_swarms_dispatch(db, mut rt, "swarms", "get", "{\"swarmId\":${std.json.encode<str>(sw_id)}}", owner, 80_400)
+        let .Some(.Ok { result_json: g0_json, .. }) = g0 else { fail ServerError.Assertion { detail: "swarms.get 0 failed" } }
+        assert w3b9_contains(g0_json, "\"usage\":null")
+        let etag0 = {
+            let b = host_str_bytes(g0_json)
+            let c = std.json.Cursor.new(b.view_of())
+            let doc = match host_json_parse_object(mut c) { .Ok(d) => d, .Err(m) => fail ServerError.Assertion { detail: m } }
+            acp_json_opt_str(doc, "etag") ?? ""
+        }
+        assert !etag0.is_empty()
+
+        // Seed `task_run` rows (executor + unrelated bug_review) and `usage` rows exercising PM 200 edge cases!
+        db.exec(
+            "INSERT INTO task_run (id, task_id, machine_id, status, role, created_at)
+               VALUES ('trun-u1', 'task-usage-1', 'primary', 'running', 'executor', 80100);
+             INSERT INTO task_run (id, task_id, machine_id, status, role, created_at)
+               VALUES ('trun-br1', 'task-usage-1', 'primary', 'running', 'bug_review', 80110);",
+        )?
+        {
+            let ins_u = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id,
+                   provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning,
+                   total, cache_reported, cost, price_known, provider_cost, status, usage_source)
+                 VALUES (?1, NULL, 'agent-w3b9', ?2, ?3, ?4, 'openai', 'gpt-5',
+                   ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, CAST(?13 AS REAL), ?14, CAST(?15 AS REAL), 'ok', 'native');",
+            )?
+            defer ins_u.finalize_quiet()
+            // Row 1: Coordinator (priced via price_known=1 & cost=0.12, cache_reported=1, cache_write_1h=50, reasoning=120)
+            ins_u.bind_i64(1, 80_500)?
+            ins_u.bind_text(2, coord_conv)?
+            ins_u.bind_text(3, "task-usage-1")?
+            ins_u.bind_text(4, "trun-u1")?
+            ins_u.bind_i64(5, 1000)?
+            ins_u.bind_i64(6, 500)?
+            ins_u.bind_i64(7, 200)?
+            ins_u.bind_i64(8, 100)?
+            ins_u.bind_i64(9, 50)?
+            ins_u.bind_i64(10, 120)?
+            ins_u.bind_i64(11, 1800)?
+            ins_u.bind_i64(12, 1)?
+            ins_u.bind_text(13, "0.12")?
+            ins_u.bind_i64(14, 1)?
+            ins_u.bind_null(15)?
+            let _ = ins_u.step()?
+
+            // Row 2: `alpha` OLD pre-revival conversation (PM 200: explicit `provider_cost = 0.0` MUST beat `cost = 9.99`!)
+            ins_u.reset()?
+            ins_u.bind_i64(1, 80_510)?
+            ins_u.bind_text(2, alpha_conv_1)?
+            ins_u.bind_null(3)?
+            ins_u.bind_null(4)?
+            ins_u.bind_i64(5, 400)?
+            ins_u.bind_i64(6, 200)?
+            ins_u.bind_i64(7, 0)?
+            ins_u.bind_i64(8, 0)?
+            ins_u.bind_i64(9, 0)?
+            ins_u.bind_null(10)?
+            ins_u.bind_i64(11, 600)?
+            ins_u.bind_i64(12, 0)?
+            ins_u.bind_text(13, "9.99")?
+            ins_u.bind_i64(14, 1)?
+            ins_u.bind_text(15, "0.0")?
+            let _ = ins_u.step()?
+
+            // Row 3: `alpha` NEW revived conversation (unpriced: `price_known = 0`, `provider_cost = NULL`, stale `cost = 0.05` ignored!)
+            ins_u.reset()?
+            ins_u.bind_i64(1, 80_520)?
+            ins_u.bind_text(2, alpha_conv_2)?
+            ins_u.bind_null(3)?
+            ins_u.bind_null(4)?
+            ins_u.bind_i64(5, 300)?
+            ins_u.bind_i64(6, 100)?
+            ins_u.bind_i64(7, 50)?
+            ins_u.bind_i64(8, 0)?
+            ins_u.bind_i64(9, 0)?
+            ins_u.bind_null(10)?
+            ins_u.bind_i64(11, 450)?
+            ins_u.bind_i64(12, 1)?
+            ins_u.bind_text(13, "0.05")?
+            ins_u.bind_i64(14, 0)?
+            ins_u.bind_null(15)?
+            let _ = ins_u.step()?
+
+            // Row 4: Killed worker `beta` (`provider_cost = 0.25` beats `cost = 0.01`, reasoning = 30)
+            ins_u.reset()?
+            ins_u.bind_i64(1, 80_530)?
+            ins_u.bind_text(2, beta_conv)?
+            ins_u.bind_null(3)?
+            ins_u.bind_null(4)?
+            ins_u.bind_i64(5, 500)?
+            ins_u.bind_i64(6, 250)?
+            ins_u.bind_i64(7, 0)?
+            ins_u.bind_i64(8, 0)?
+            ins_u.bind_i64(9, 0)?
+            ins_u.bind_i64(10, 30)?
+            ins_u.bind_i64(11, 750)?
+            ins_u.bind_i64(12, 0)?
+            ins_u.bind_text(13, "0.01")?
+            ins_u.bind_i64(14, 1)?
+            ins_u.bind_text(15, "0.25")?
+            let _ = ins_u.step()?
+
+            // Row 5: Unrelated bug_review run on same task -> MUST be excluded from Swarm totals!
+            ins_u.reset()?
+            ins_u.bind_i64(1, 80_540)?
+            ins_u.bind_text(2, "conv-bug-review-other")?
+            ins_u.bind_text(3, "task-usage-1")?
+            ins_u.bind_text(4, "trun-br1")?
+            ins_u.bind_i64(5, 9999)?
+            ins_u.bind_i64(6, 9999)?
+            ins_u.bind_i64(7, 0)?
+            ins_u.bind_i64(8, 0)?
+            ins_u.bind_i64(9, 0)?
+            ins_u.bind_i64(10, 0)?
+            ins_u.bind_i64(11, 19998)?
+            ins_u.bind_i64(12, 0)?
+            ins_u.bind_text(13, "50.0")?
+            ins_u.bind_i64(14, 1)?
+            ins_u.bind_text(15, "50.0")?
+            let _ = ins_u.step()?
+        }
+
+        // 1. Passing stale `etag0` MUST NOT return `unchanged:true` because usage accrued!
+        let g1 = domain_swarms_dispatch(
+            db, mut rt, "swarms", "get",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)},\"etag\":${std.json.encode<str>(etag0)}}",
+            owner, 80_600,
+        )
+        let .Some(.Ok { result_json: g1_json, .. }) = g1 else { fail ServerError.Assertion { detail: "swarms.get 1 failed" } }
+        assert !w3b9_contains(g1_json, "\"unchanged\":true")
+
+        let etag1 = {
+            let b = host_str_bytes(g1_json)
+            let c = std.json.Cursor.new(b.view_of())
+            let doc = match host_json_parse_object(mut c) { .Ok(d) => d, .Err(m) => fail ServerError.Assertion { detail: m } }
+            let et = acp_json_opt_str(doc, "etag") ?? ""
+            assert et != etag0
+
+            // Verify `swarm.usage` total fields (0 double-counting, PM 200 cost = 0.12 + 0.0 + 0.25 = 0.37).
+            let .Some(sw_obj) = acp_json_opt_field(doc, "swarm") else { fail ServerError.Assertion { detail: "missing swarm" } }
+            let .Some(tu) = acp_json_opt_field(sw_obj, "usage") else { fail ServerError.Assertion { detail: "missing swarm.usage" } }
+            assert acp_json_opt_i64(tu, "input") == .Some(2200i64)
+            assert acp_json_opt_i64(tu, "output") == .Some(1050i64)
+            assert acp_json_opt_i64(tu, "cacheRead") == .Some(250i64)
+            assert acp_json_opt_i64(tu, "cacheWrite") == .Some(100i64)
+            assert acp_json_opt_i64(tu, "cacheWrite1h") == .Some(50i64)
+            assert acp_json_opt_i64(tu, "reasoning") == .Some(150i64)
+            assert acp_json_opt_i64(tu, "total") == .Some(3600i64)
+            assert acp_json_opt_i64(tu, "requests") == .Some(4i64)
+            assert acp_json_opt_i64(tu, "unpriced") == .Some(1i64)
+            assert acp_json_opt_i64(tu, "cacheReportedRead") == .Some(250i64)
+            assert acp_json_opt_i64(tu, "cacheReportedPrompt") == .Some(1650i64)
+            let .Some(tot_cost) = w3b9_json_f64_opt(tu, "cost") else { fail ServerError.Assertion { detail: "missing swarm.usage.cost" } }
+            assert w3b9_approx_eq(tot_cost, 0.37)
+
+            // Verify per-member `members[i].usage` for coordinator, revived `alpha`, killed `beta`, and unused `gamma`.
+            let .Some(marr) = acp_json_opt_field(doc, "members") else { fail ServerError.Assertion { detail: "missing members" } }
+            let saw_coord = false
+            let saw_alpha = false
+            let saw_beta = false
+            let saw_gamma = false
+            let cur_m = marr
+            loop {
+                let .Some(el) = acp_json_next_elem(mut cur_m) else { break }
+                let mname = acp_json_opt_str(el, "name") ?? ""
+                let .Ok(.Some(mu)) = (try el.get_field("usage")) else { fail ServerError.Assertion { detail: "missing usage on $mname" } }
+                if mname == "coordinator" {
+                    saw_coord = true
+                    assert acp_json_opt_i64(mu, "requests") == .Some(1i64)
+                    assert acp_json_opt_i64(mu, "total") == .Some(1800i64)
+                    assert acp_json_opt_i64(mu, "reasoning") == .Some(120i64)
+                    assert acp_json_opt_i64(mu, "unpriced") == .Some(0i64)
+                    let .Some(cc) = w3b9_json_f64_opt(mu, "cost") else { fail ServerError.Assertion { detail: "coord cost" } }
+                    assert w3b9_approx_eq(cc, 0.12)
+                } else if mname == "alpha" {
+                    saw_alpha = true
+                    assert acp_json_opt_i64(mu, "requests") == .Some(2i64)
+                    assert acp_json_opt_i64(mu, "total") == .Some(1050i64)
+                    assert acp_json_opt_i64(mu, "unpriced") == .Some(1i64)
+                    assert (try mu.get_field("reasoning")) is .Ok(.Some(rf)) && acp_json_kind_or_null(rf) == .Null
+                    // Explicit provider_cost = 0.0 -> priced 0.0 (NOT null, NOT 9.99)!
+                    let .Some(ac) = w3b9_json_f64_opt(mu, "cost") else { fail ServerError.Assertion { detail: "alpha cost should be 0.0" } }
+                    assert w3b9_approx_eq(ac, 0.0)
+                } else if mname == "beta" {
+                    saw_beta = true
+                    assert acp_json_opt_i64(mu, "requests") == .Some(1i64)
+                    assert acp_json_opt_i64(mu, "total") == .Some(750i64)
+                    assert acp_json_opt_i64(mu, "reasoning") == .Some(30i64)
+                    let .Some(bc) = w3b9_json_f64_opt(mu, "cost") else { fail ServerError.Assertion { detail: "beta cost" } }
+                    assert w3b9_approx_eq(bc, 0.25)
+                } else if mname == "gamma" {
+                    saw_gamma = true
+                    assert acp_json_kind_or_null(mu) == .Null
+                }
+            }
+            assert saw_coord && saw_alpha && saw_beta && saw_gamma
+            et
+        }
+
+        // 2. Verify `swarms.list` ALSO emits populated `usage` total!
+        let list_res = domain_swarms_dispatch(db, mut rt, "swarms", "list", "{}", owner, 80_610)
+        let .Some(.Ok { result_json: list_json, .. }) = list_res else { fail ServerError.Assertion { detail: "swarms.list failed" } }
+        assert w3b9_contains(list_json, "\"total\":3600")
+        assert w3b9_contains(list_json, "\"requests\":4")
+
+        // 3. Matching `etag1` returns `unchanged:true`, then adding an unpriced row on `gamma` invalidates ETag
+        //    and sets `gamma.usage.cost` to `null` with `unpriced: 1`!
+        let g1_same = domain_swarms_dispatch(
+            db, mut rt, "swarms", "get",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)},\"etag\":${std.json.encode<str>(etag1)}}",
+            owner, 80_620,
+        )
+        let .Some(.Ok { result_json: g1_same_json, .. }) = g1_same else { fail ServerError.Assertion { detail: "swarms.get unchanged failed" } }
+        assert w3b9_contains(g1_same_json, "\"unchanged\":true")
+
+        {
+            let ins_g = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
+                   input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status, usage_source)
+                 VALUES (80630, NULL, 'agent-w3b9', ?1, 'custom', 'mystery-model', 100, 50, 0, 0, 150, 0, 7.77, 0, NULL, 'ok', 'native');",
+            )?
+            defer ins_g.finalize_quiet()
+            ins_g.bind_text(1, gamma_conv)?
+            let _ = ins_g.step()?
+        }
+        let g2 = domain_swarms_dispatch(
+            db, mut rt, "swarms", "get",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)},\"etag\":${std.json.encode<str>(etag1)}}",
+            owner, 80_640,
+        )
+        let .Some(.Ok { result_json: g2_json, .. }) = g2 else { fail ServerError.Assertion { detail: "swarms.get 2 failed" } }
+        assert !w3b9_contains(g2_json, "\"unchanged\":true")
+        {
+            let b = host_str_bytes(g2_json)
+            let c = std.json.Cursor.new(b.view_of())
+            let doc = match host_json_parse_object(mut c) { .Ok(d) => d, .Err(m) => fail ServerError.Assertion { detail: m } }
+            assert (acp_json_opt_str(doc, "etag") ?? "") != etag1
+            let .Some(marr) = acp_json_opt_field(doc, "members") else { fail ServerError.Assertion { detail: "missing members" } }
+            let cur_m = marr
+            let checked_gamma = false
+            loop {
+                let .Some(el) = acp_json_next_elem(mut cur_m) else { break }
+                if (acp_json_opt_str(el, "name") ?? "") == "gamma" {
+                    checked_gamma = true
+                    let .Some(gu) = acp_json_opt_field(el, "usage") else { fail ServerError.Assertion { detail: "missing gamma usage" } }
+                    assert acp_json_opt_i64(gu, "total") == .Some(150i64)
+                    assert acp_json_opt_i64(gu, "unpriced") == .Some(1i64)
+                    assert (try gu.get_field("cost")) is .Ok(.Some(cf)) && acp_json_kind_or_null(cf) == .Null
+                }
+            }
+            assert checked_gamma
+        }
+    }
+}
+
+priv fn w3b9_explain_plan_lines(
+    db: SqliteDb,
+    sql: str,
+    swarm_id: str,
+    task_id: str,
+    coord_conv: str,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("EXPLAIN QUERY PLAN $sql")?
+    defer stmt.finalize_quiet()
+    ds_swarm_usage_bind(stmt, swarm_id, task_id, coord_conv)?
+    let lines: Vec<str> = []
+    while stmt.step()? is .Row {
+        lines.push(stmt.column_text(3)?)
+    }
+    lines
+}
+
+test "Phase 0 Perf: EXPLAIN QUERY PLAN proves Swarm usage queries use indexed SEARCH usage and NEVER full-scan usage" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b9-usage-eqp")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3b9_seed_task_db(db, "task-eqp-1", "Indexed Usage Swarm", repo_dir, 90_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-eqp-1", .Some("trun-eqp-1"), 90_100) {
+            .Ok(st) => st,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let sw_id = bound.id.clone()
+        let coord_conv = bound.members[0].conversation_id.clone()
+        let sp = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "alpha", brief: .Some("Perf check"), strict_names: true },
+            90_200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let alpha_conv = sp.conversation_ids[0].clone()
+
+        // Seed 200 unrelated usage rows + 2 swarm rows + ANALYZE so SQLite stats reflect a real 90-day ledger.
+        {
+            let ins_other = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id,
+                   provider, model, input, output, cache_read, cache_write, total, cache_reported,
+                   cost, price_known, provider_cost, status, usage_source)
+                 VALUES (?1, NULL, 'agent-w3b9', ?2, ?3, ?4, 'openai', 'gpt-5',
+                   100, 50, 0, 0, 150, 0, 0.01, 1, 0.01, 'ok', 'native');",
+            )?
+            defer ins_other.finalize_quiet()
+            for i in 0..200u64 {
+                ins_other.reset()?
+                ins_other.bind_i64(1, 10_000i64 + i.to_i64())?
+                ins_other.bind_text(2, "conv-unrelated-$i")?
+                ins_other.bind_text(3, "task-unrelated-$i")?
+                ins_other.bind_text(4, "trun-unrelated-$i")?
+                let _ = ins_other.step()?
+            }
+            ins_other.reset()?
+            ins_other.bind_i64(1, 90_300i64)?
+            ins_other.bind_text(2, coord_conv)?
+            ins_other.bind_text(3, "task-eqp-1")?
+            ins_other.bind_text(4, "trun-eqp-1")?
+            let _ = ins_other.step()?
+
+            ins_other.reset()?
+            ins_other.bind_i64(1, 90_310i64)?
+            ins_other.bind_text(2, alpha_conv)?
+            ins_other.bind_null(3)?
+            ins_other.bind_null(4)?
+            let _ = ins_other.step()?
+        }
+        db.exec("ANALYZE;")?
+
+        // Verify ALL 3 production Swarm usage queries use indexed `SEARCH usage USING INDEX` and NEVER `SCAN usage`!
+        let queries: Vec<str> = [
+            ds_swarm_usage_grouped_sql(db, true, true),
+            ds_swarm_usage_total_sql(db, true, true),
+            ds_swarm_usage_watermark_sql(db, true, true),
+        ]
+        for qi in 0..queries.len() {
+            let lines = w3b9_explain_plan_lines(db, queries[qi], sw_id, "task-eqp-1", coord_conv)?
+            assert !lines.is_empty()
+            let saw_search_idx = false
+            let saw_conv_idx = false
+            let saw_task_run_idx = false
+            let saw_task_idx = false
+            let saw_sess_idx = false
+            for li in 0..lines.len() {
+                let line = lines[li]
+                assert !w3b9_contains(line, "SCAN usage")
+                assert !w3b9_contains(line, "SCAN TABLE usage")
+                if w3b9_contains(line, "SEARCH usage USING INDEX") || w3b9_contains(line, "SEARCH usage USING COVERING INDEX") {
+                    saw_search_idx = true
+                    if w3b9_contains(line, "(conversation_id=?)") { saw_conv_idx = true }
+                    if w3b9_contains(line, "(task_run_id=?)") { saw_task_run_idx = true }
+                    if w3b9_contains(line, "(task_id=?)") { saw_task_idx = true }
+                    // SQLite may pick either `usage_session (session_id=?)` or the unique covering
+                    // index `usage_request (session_id=?)` — both are covering lookups on `session_id`.
+                    if w3b9_contains(line, "(session_id=?)") { saw_sess_idx = true }
+                }
+            }
+            assert saw_search_idx && saw_conv_idx && saw_task_run_idx && saw_task_idx && saw_sess_idx
+        }
+
+        // Also verify `(has_task=false, has_coord=false)` uses covering indexes even under skewed NULL `session_id` stats!
+        let min_lines = w3b9_explain_plan_lines(db, ds_swarm_usage_grouped_sql(db, false, false), sw_id, "", "")?
+        assert !min_lines.is_empty()
+        let saw_min_idx = false
+        for li in 0..min_lines.len() {
+            let line = min_lines[li]
+            assert !w3b9_contains(line, "SCAN usage")
+            assert !w3b9_contains(line, "SCAN TABLE usage")
+            if w3b9_contains(line, "SEARCH usage USING INDEX") || w3b9_contains(line, "SEARCH usage USING COVERING INDEX") {
+                saw_min_idx = true
+            }
+        }
+        assert saw_min_idx
+
+        // Verify ETag computed by lightweight watermark (`ds_compute_etag_for_db`) matches `swarms.get` ETag bit-for-bit!
+        let owner = CallerContext.local(1u64, 90_400)
+        let cur_state = rt.subs.swarms.swarms[0].clone()
+        let wm_etag = ds_compute_etag_for_db(db, cur_state)
+        let g_full = domain_swarms_dispatch(
+            db, mut rt, "swarms", "get",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)}}",
+            owner, 90_400,
+        )
+        let .Some(.Ok { result_json: full_json, .. }) = g_full else {
+            fail ServerError.Assertion { detail: "swarms.get failed" }
+        }
+        assert w3b9_contains(full_json, "\"etag\":${std.json.encode<str>(wm_etag)}")
+        assert w3b9_contains(full_json, "\"total\":300")
+        assert w3b9_contains(full_json, "\"requests\":2")
+
+        // Passing `wm_etag` back to `swarms.get` hits the fast watermark short-circuit (`unchanged:true`).
+        let g_same = domain_swarms_dispatch(
+            db, mut rt, "swarms", "get",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)},\"etag\":${std.json.encode<str>(wm_etag)}}",
+            owner, 90_410,
+        )
+        let .Some(.Ok { result_json: same_json, .. }) = g_same else {
+            fail ServerError.Assertion { detail: "swarms.get unchanged failed" }
+        }
+        assert w3b9_contains(same_json, "\"unchanged\":true")
     }
 }

@@ -466,7 +466,7 @@ priv fn dt_handle_create_subtask(
 
         let ps = db.prepare(
             "SELECT id, number, title, status, project_id, machine_id, workspace_mode,
-                    assignee_agent, created_by_agent, model_override, archived_at, runs_with_children
+                    assignee_agent, created_by_agent, model_override, archived_at, runs_with_children, execution_mode
              FROM task WHERE id = ?1 LIMIT 1;",
         )?
         defer ps.finalize_quiet()
@@ -483,6 +483,10 @@ priv fn dt_handle_create_subtask(
         let p_model = ps.column_text_opt(9)?
         let p_archived = ps.column_i64_opt(10)?
         let p_rwc = ps.column_i64(11) != 0
+        let p_exec_mode = ps.column_text_opt(12)? ?? "single"
+        if p_exec_mode == "swarm" {
+            return .Err(("swarm_no_subtasks", "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks."))
+        }
 
         let proj_ok = match host_db_get_project(db, c_proj_id)? {
             .Some(pr) => pr.kind == "project" && !pr.archived && p_proj == .Some(pr.id),
@@ -590,9 +594,10 @@ priv fn dt_handle_create_subtask(
 
 priv fn dt_handle_confirm_draft(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let conv_id = match host_json_opt_str_checked(doc, "conversationId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "tasks.confirmDraft requires conversationId", problem_code: .Some("invalid_args") },
@@ -605,7 +610,7 @@ priv fn dt_handle_confirm_draft(
     }
     let edits_c = acp_json_opt_field(doc, "edits")
 
-    let outcome: Result<Result<(str, Vec<HostWireOutboundEvent>), (str, str)>, ServerError> = try db.with_transaction() {
+    let outcome: Result<Result<(str, Vec<HostWireOutboundEvent>, Option<str>), (str, str)>, ServerError> = try db.with_transaction() {
         let ms = db.prepare(
             "SELECT id, conversation_id, kind, agent_id, text, data FROM message WHERE id = ?1 LIMIT 1;",
         )?
@@ -640,7 +645,7 @@ priv fn dt_handle_confirm_draft(
                     return .Err(("not_found", "the task this draft made is gone: $existing_tid"))
                 }
                 let mview = dt_encode_message_view(db, msg_id)? ?? "{}"
-                return .Ok(("{\"task\":$tdetail,\"message\":$mview}", []))
+                return .Ok(("{\"task\":$tdetail,\"message\":$mview}", [], .None))
             }
             return .Err(("draft_confirmed", "this draft is already a task"))
         }
@@ -661,7 +666,10 @@ priv fn dt_handle_confirm_draft(
         let draft_status = acp_json_opt_str(ddoc, "status") ?? "todo"
         let draft_assignee = acp_json_opt_str(ddoc, "assignee")
         let draft_project = acp_json_opt_str(ddoc, "projectId")
-        let draft_parent = acp_json_opt_str(ddoc, "parentId")
+        let draft_parent: Option<str> = match acp_json_opt_str(ddoc, "parentId") {
+            .Some(p) if !p.trim().is_empty() => .Some(p.trim()),
+            _ => .None,
+        }
         let draft_delegated = acp_json_bool_or(ddoc, "delegated", false)
         let draft_exec_mode = acp_json_opt_str(ddoc, "executionMode") ?? "single"
         let draft_turn_msg = acp_json_opt_str(ddoc, "turnMessageId")
@@ -790,6 +798,15 @@ priv fn dt_handle_confirm_draft(
             .Some(pid) => dt_resolve_project_dirs_and_mode(db, pid, eff_machine_id ?? primary_mid.clone())?,
             .None => ([], "local"),
         }
+        let eff_exec_mode = if draft_exec_mode == "swarm" { "swarm" } else { "single" }
+        if draft_parent is .Some(dpid) {
+            if eff_exec_mode == "swarm" {
+                return .Err(("swarm_no_subtasks", "Swarm tasks cannot be subtasks; create a top-level Swarm task instead."))
+            }
+            if host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", dpid)? == .Some("swarm") {
+                return .Err(("swarm_no_subtasks", "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks."))
+            }
+        }
         if draft_parent is .Some(dpid) && draft_delegated {
             let up = db.prepare("UPDATE task SET runs_with_children = 1, updated_at = ?1 WHERE id = ?2;")?
             defer up.finalize_quiet()
@@ -799,7 +816,6 @@ priv fn dt_handle_confirm_draft(
         }
 
         let tid = dt_unique_id(db, "task", now_ms)?
-        let eff_exec_mode = if draft_exec_mode == "swarm" { "swarm" } else { "single" }
         let base_num: Option<i64> = match draft_base { .Some(b) => dt_parse_base_task_number(b), .None => .None }
         let base_br: Option<str> = match draft_base { .Some(b) if base_num.is_none() && !b.trim().is_empty() => .Some(b.trim()), _ => .None }
         let ins = db.prepare(
@@ -919,11 +935,20 @@ priv fn dt_handle_confirm_draft(
             HostWireOutboundEvent { target: "tasks.$tid", name: "task:created", data_json: tdetail, at_ms: now_ms },
             HostWireOutboundEvent { target: "conversations.$conv_id", name: "message:updated", data_json: mview, at_ms: now_ms },
         ]
-        .Ok((resp, move evs))
+        let swarm_bind_tid: Option<str> = if eff_exec_mode == "swarm" { .Some(tid.clone()) } else { .None }
+        .Ok((resp, move evs, swarm_bind_tid))
     }
 
     match outcome {
-        .Ok(.Ok((result_json, events))) => .Ok { result_json, events: move events },
+        .Ok(.Ok((result_json, events, swarm_bind_tid))) => {
+            let out_evs = move events
+            if swarm_bind_tid is .Some(sw_tid) {
+                if domain_swarms_bind_task_coordinator(db, mut rt, sw_tid, .None, now_ms) is .Ok(st) {
+                    out_evs.push(domain_swarms_changed_event(st, now_ms))
+                }
+            }
+            .Ok { result_json, events: move out_evs }
+        },
         .Ok(.Err((code, message))) => .Err { message, problem_code: .Some(code) },
         .Err(ServerError.InvalidArg { detail }) => {
             let sep: Option<u64> = for i in 0..detail.len() {
@@ -1037,7 +1062,7 @@ priv fn dt_handle_update(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let tid_raw = match host_json_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => "",
@@ -1249,7 +1274,7 @@ priv fn dt_handle_update(
         }
     }
 
-    let upd_res: Result<(str, Vec<(str, str)>, bool), ServerError> = try db.with_transaction() {
+    let upd_res: Result<(str, Vec<(str, str)>, bool, bool), ServerError> = try db.with_transaction() {
         let _ = host_db_update_task(db, update_inp)?
         if title_opt.is_some() && next_title != existing.title {
             let tdata = "{\"from\":${std.json.encode<str>(existing.title)},\"to\":${std.json.encode<str>(next_title)}}"
@@ -1296,9 +1321,11 @@ priv fn dt_handle_update(
         }
         let extra_changed: Vec<(str, str)> = []
         let moved_to_done = false
+        let reopened_swarm = false
         if status_opt.is_some() && next_status != existing.status {
             let sdata = "{\"from\":${std.json.encode<str>(existing.status)},\"to\":${std.json.encode<str>(next_status)}}"
             let _ = domain_tasks_log_activity(db, tid, .None, "status", "user", .None, .None, sdata, .None, now_ms)?
+            let is_swarm_task = host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", tid)? == .Some("swarm")
             if next_status == "done" {
                 moved_to_done = true
                 let sr = db.prepare(
@@ -1316,6 +1343,11 @@ priv fn dt_handle_update(
                 let _ = dt_orch_deliver_completion_tx(db, tid, now_ms)?
             } else if !task_status_workable(existing.status) && task_status_workable(next_status) {
                 let _ = dt_queue_initial_run_tx(db, tid, now_ms)?
+                if is_swarm_task {
+                    reopened_swarm = true
+                }
+            } else if is_swarm_task && existing.status == "in_review" && (next_status == "todo" || next_status == "in_progress") {
+                reopened_swarm = true
             }
             let extra_ids = domain_tasks_propagate_parents_tx(db, now_ms)?
             for ei in 0..extra_ids.len() {
@@ -1325,17 +1357,23 @@ priv fn dt_handle_update(
                 }
             }
         }
-        (domain_tasks_encode_detail(db, tid)? ?? "{}", move extra_changed, moved_to_done)
+        (domain_tasks_encode_detail(db, tid)? ?? "{}", move extra_changed, moved_to_done, reopened_swarm)
     }
     match upd_res {
-        .Ok((detail, extra_changed, moved_to_done)) => {
+        .Ok((detail, extra_changed, moved_to_done, reopened_swarm)) => {
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
             ]
             if moved_to_done {
-                let _ = dt_stop_task_swarm_post_commit(db, mut rt, tid, true, "task_done", now_ms, mut evs)
+                if domain_swarms_mark_done_by_task(db, mut rt, tid, "Task marked done.", now_ms) is .Some(st) {
+                    evs.push(domain_swarms_changed_event(st, now_ms))
+                }
                 let _ = host_api_reap_sessions_for_task(mut rt, tid, "done")
+            } else if reopened_swarm {
+                if domain_swarms_reopen_or_ensure_for_task(db, mut rt, tid, now_ms) is .Some(st) {
+                    evs.push(domain_swarms_changed_event(st, now_ms))
+                }
             }
             for ei in 0..extra_changed.len() {
                 let (eid, ed) = extra_changed[ei]
@@ -1365,7 +1403,7 @@ priv fn dt_handle_delete(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let tid_raw = match host_json_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => "",
@@ -1387,6 +1425,9 @@ priv fn dt_handle_delete(
     }
     if host_api_has_active_turn_for_task(rt, tid) {
         return .Err { message: "task '$tid' has an active live session; stop or cancel it first", problem_code: .Some("task_busy") }
+    }
+    if domain_swarms_has_active_workers(db, rt, tid, now_ms) {
+        return .Err { message: "task '$tid' has active Swarm workers; stop or cancel it first", problem_code: .Some("task_busy") }
     }
     match try dt_check_open_runs_for_task(db, tid, rt.subs.cleanup_lock.is_taking(tid)) {
         .Ok(.Some("remote_running")) => return .Err { message: "task '$tid' has a remote running execution; wait or stop it first", problem_code: .Some("task_busy") },

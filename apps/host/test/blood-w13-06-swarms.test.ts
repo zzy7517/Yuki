@@ -967,5 +967,343 @@ describe.skipIf(!hasBloodBin)(
         db.close();
       }
     }, 35_000);
+
+    it("persists tasks.enableSwarm across Blood restart and rolls up worker + coordinator usage into swarms.get and tasks.usage without double-counting", async () => {
+      const homeDir = makeTempDir("yuki-p0-swarm-home-");
+      const dataDir = makeTempDir("yuki-p0-swarm-data-");
+      const repoDir = makeTempDir("yuki-p0-swarm-repo-");
+      const workerDir = mkdtempSync(join(repoDir, "yuki-p0-swarm-wd-"));
+      writeFileSync(join(repoDir, "README.md"), "# Phase 0 Swarm\n", "utf8");
+
+      // Host #1: create task and call `tasks.enableSwarm` ONLY (no `swarms.bindCoordinator`), then cold-restart!
+      const host1 = await startTestHost(dataDir, homeDir);
+      const client1 = connectRealWire(host1.wsUrl);
+      clients.push(client1);
+      await client1.greeted;
+
+      const resolved = await wireCallRecord(
+        client1,
+        "agents",
+        "resolveRuntime",
+        { runtime: "codex" },
+      );
+      const agentId = isRecord(resolved.agent) ? asStr(resolved.agent.id) : "";
+      expect(agentId).not.toBe("");
+
+      const projRes = await wireCallRecord(client1, "projects", "create", {
+        name: "Phase0-Live-Swarm",
+        path: repoDir,
+      });
+      const projObj = isRecord(projRes.project) ? projRes.project : {};
+      const projectId = asStr(projObj.id);
+      const dirId =
+        Array.isArray(projObj.directories) && isRecord(projObj.directories[0])
+          ? asStr(projObj.directories[0].id)
+          : undefined;
+      expect(projectId).not.toBe("");
+
+      const taskCreate = await wireCallRecord(client1, "tasks", "create", {
+        projectId,
+        tasks: [
+          {
+            projectId,
+            directoryId: dirId,
+            workspaceMode: "direct",
+            title: "Phase 0 Live Swarm Task",
+            description:
+              "Verify tasks.enableSwarm restart persistence and usage rollup",
+            assignee: agentId,
+          },
+        ],
+      });
+      const taskId =
+        Array.isArray(taskCreate.tasks) && isRecord(taskCreate.tasks[0])
+          ? asStr(taskCreate.tasks[0].id)
+          : "";
+      expect(taskId).not.toBe("");
+
+      await wireCallRecord(client1, "tasks", "enableSwarm", { taskId });
+
+      const listedBefore = await wireCallRecord(client1, "swarms", "list", {});
+      const listArrBefore = Array.isArray(listedBefore.swarms)
+        ? listedBefore.swarms
+        : [];
+      const createdSwarm: unknown = listArrBefore.find(
+        (entry) => isRecord(entry) && entry.taskId === taskId,
+      );
+      expect(isRecord(createdSwarm)).toBe(true);
+      const swarmId = isRecord(createdSwarm) ? asStr(createdSwarm.id) : "";
+      const coordConvId = isRecord(createdSwarm)
+        ? asStr(createdSwarm.coordinatorConversationId)
+        : "";
+      expect(swarmId).toMatch(/^sw_/u);
+      expect(coordConvId).not.toBe("");
+
+      // Shut down Host #1 completely and cold-restart Host #2 against the same dataDir.
+      client1.close();
+      await host1.stop();
+      hosts.pop();
+
+      // Quiesce any auto-queued initial mock-acp executor run and clear its zero-token live usage
+      // row while no host is running, so Host #2 boots deterministically idle for exact usage math.
+      const prepDb = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        prepDb
+          .prepare(
+            "UPDATE task_run SET status = 'cancelled', queue_reason = NULL WHERE task_id = ? AND status IN ('queued', 'starting', 'running')",
+          )
+          .run(taskId);
+        prepDb.prepare("DELETE FROM usage").run();
+      } finally {
+        prepDb.close();
+      }
+
+      const host2 = await startTestHost(dataDir, homeDir);
+      const client2 = connectRealWire(host2.wsUrl);
+      clients.push(client2);
+      await client2.greeted;
+
+      // 1. `tasks.enableSwarm` persisted across real Blood server cold restart!
+      const afterRestart = await wireCallRecord(client2, "swarms", "get", {
+        swarmId,
+      });
+      const restartSwarm = isRecord(afterRestart.swarm)
+        ? afterRestart.swarm
+        : {};
+      expect(restartSwarm.id).toBe(swarmId);
+      expect(restartSwarm.taskId).toBe(taskId);
+      expect(restartSwarm.coordinatorConversationId).toBe(coordConvId);
+      expect(restartSwarm.usage).toBeNull();
+      const etagBefore = asStr(afterRestart.etag);
+      expect(etagBefore).not.toBe("");
+
+      // 2. Spawn two workers (`alpha`, `beta`) and kill `beta` to prove killed workers still roll up.
+      const addAlpha = await wireCallRecord(client2, "swarms", "add", {
+        swarmId,
+        name: "alpha",
+        agentId,
+        workdir: workerDir,
+      });
+      const addBeta = await wireCallRecord(client2, "swarms", "add", {
+        swarmId,
+        name: "beta",
+        agentId,
+        workdir: workerDir,
+      });
+      const alphaConv = Array.isArray(addAlpha.conversationIds)
+        ? asStr(addAlpha.conversationIds[0])
+        : "";
+      const alphaSess = Array.isArray(addAlpha.sessionIds)
+        ? asStr(addAlpha.sessionIds[0])
+        : "";
+      const betaConv = Array.isArray(addBeta.conversationIds)
+        ? asStr(addBeta.conversationIds[0])
+        : "";
+      const betaSess = Array.isArray(addBeta.sessionIds)
+        ? asStr(addBeta.sessionIds[0])
+        : "";
+      expect(alphaConv).not.toBe("");
+      expect(alphaSess).not.toBe("");
+      expect(betaConv).not.toBe("");
+      expect(betaSess).not.toBe("");
+
+      await wireCallRecord(client2, "swarms", "kill", {
+        swarmId,
+        name: "beta",
+      });
+
+      // Seed deterministic usage rows exercising PM 200 cost precedence, unpriced rows,
+      // session-only worker attribution, killed worker retention, and zero double-counting.
+      const db = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        const now = Date.now();
+        const insertUsage = db.prepare(
+          `INSERT INTO usage (
+            at, session_id, agent_id, conversation_id, task_id, task_run_id,
+            provider, model, input, output, cache_read, cache_write, cache_write_1h,
+            reasoning, total, cache_reported, cost, price_known, provider_cost,
+            status, usage_source
+          ) VALUES (?, ?, ?, ?, ?, NULL, 'openai', 'gpt-5', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', 'native')`,
+        );
+        // Coordinator row (priced via catalog price_known=1, cost=0.12)
+        insertUsage.run(
+          now,
+          null,
+          agentId,
+          coordConvId,
+          taskId,
+          1000,
+          500,
+          200,
+          100,
+          50,
+          120,
+          1800,
+          1,
+          0.12,
+          1,
+          null,
+        );
+        // Worker `alpha` row 1 (PM 200: explicit provider_cost=0.0 beats cost=9.99)
+        insertUsage.run(
+          now + 10,
+          alphaSess,
+          agentId,
+          alphaConv,
+          null,
+          400,
+          200,
+          0,
+          0,
+          0,
+          null,
+          600,
+          0,
+          9.99,
+          1,
+          0,
+        );
+        // Worker `alpha` row 2 (session-only worker attribution + unpriced)
+        insertUsage.run(
+          now + 20,
+          alphaSess,
+          agentId,
+          null,
+          null,
+          300,
+          100,
+          50,
+          0,
+          0,
+          null,
+          450,
+          1,
+          0.05,
+          0,
+          null,
+        );
+        // Killed worker `beta` row (PM 200: provider_cost=0.25 beats cost=0.01)
+        insertUsage.run(
+          now + 30,
+          betaSess,
+          agentId,
+          betaConv,
+          null,
+          500,
+          250,
+          0,
+          0,
+          0,
+          30,
+          750,
+          0,
+          0.01,
+          1,
+          0.25,
+        );
+      } finally {
+        db.close();
+      }
+
+      // 3. `swarms.get` invalidates stale ETag and rolls up `swarm.usage` + per-member `members[i].usage`!
+      const snapWithUsage = await wireCallRecord(client2, "swarms", "get", {
+        swarmId,
+        etag: etagBefore,
+      });
+      expect(snapWithUsage.unchanged).not.toBe(true);
+      const etagAfter = asStr(snapWithUsage.etag);
+      expect(etagAfter).not.toBe("");
+      expect(etagAfter).not.toBe(etagBefore);
+
+      const swarmObj = isRecord(snapWithUsage.swarm) ? snapWithUsage.swarm : {};
+      const swarmUsage = isRecord(swarmObj.usage) ? swarmObj.usage : {};
+      expect(swarmUsage.input).toBe(2200);
+      expect(swarmUsage.output).toBe(1050);
+      expect(swarmUsage.cacheRead).toBe(250);
+      expect(swarmUsage.cacheWrite).toBe(100);
+      expect(swarmUsage.cacheWrite1h).toBe(50);
+      expect(swarmUsage.reasoning).toBe(150);
+      expect(swarmUsage.total).toBe(3600);
+      expect(swarmUsage.requests).toBe(4);
+      expect(swarmUsage.unpriced).toBe(1);
+      expect(asNum(swarmUsage.cost)).toBeCloseTo(0.37, 6);
+
+      const membersArr = Array.isArray(snapWithUsage.members)
+        ? snapWithUsage.members
+        : [];
+      const memberUsageByName = new Map<string, Record<string, unknown>>();
+      for (const m of membersArr) {
+        if (isRecord(m) && isRecord(m.usage)) {
+          memberUsageByName.set(asStr(m.name), m.usage);
+        }
+      }
+      const coordUsage = memberUsageByName.get("coordinator") ?? {};
+      expect(coordUsage.requests).toBe(1);
+      expect(coordUsage.total).toBe(1800);
+      expect(coordUsage.reasoning).toBe(120);
+      expect(coordUsage.unpriced).toBe(0);
+      expect(asNum(coordUsage.cost)).toBeCloseTo(0.12, 6);
+
+      const alphaUsage = memberUsageByName.get("alpha") ?? {};
+      expect(alphaUsage.requests).toBe(2);
+      expect(alphaUsage.total).toBe(1050);
+      expect(alphaUsage.reasoning).toBeNull();
+      expect(alphaUsage.unpriced).toBe(1);
+      expect(asNum(alphaUsage.cost)).toBeCloseTo(0, 6);
+
+      const betaUsage = memberUsageByName.get("beta") ?? {};
+      expect(betaUsage.requests).toBe(1);
+      expect(betaUsage.total).toBe(750);
+      expect(betaUsage.reasoning).toBe(30);
+      expect(betaUsage.unpriced).toBe(0);
+      expect(asNum(betaUsage.cost)).toBeCloseTo(0.25, 6);
+
+      // Re-fetching with the updated ETag returns `{ unchanged: true }`.
+      const unchangedRes = await wireCallRecord(client2, "swarms", "get", {
+        swarmId,
+        etag: etagAfter,
+      });
+      expect(unchangedRes.unchanged).toBe(true);
+      expect(unchangedRes.etag).toBe(etagAfter);
+
+      // 4. `swarms.list` reflects the same rolled-up usage totals.
+      const listedAfter = await wireCallRecord(client2, "swarms", "list", {});
+      const listArrAfter = Array.isArray(listedAfter.swarms)
+        ? listedAfter.swarms
+        : [];
+      const listedEntry: unknown = listArrAfter.find(
+        (entry) => isRecord(entry) && entry.id === swarmId,
+      );
+      expect(isRecord(listedEntry)).toBe(true);
+      const listUsage =
+        isRecord(listedEntry) && isRecord(listedEntry.usage)
+          ? listedEntry.usage
+          : {};
+      expect(listUsage.total).toBe(3600);
+      expect(listUsage.requests).toBe(4);
+      expect(asNum(listUsage.cost)).toBeCloseTo(0.37, 6);
+
+      // 5. `tasks.usage` rolls up coordinator + worker usage with ZERO double-counting!
+      const taskUsageRes = await wireCallRecord(client2, "tasks", "usage", {
+        taskId,
+      });
+      const taskUsageObj = isRecord(taskUsageRes.usage)
+        ? taskUsageRes.usage
+        : {};
+      expect(taskUsageObj.taskId).toBe(taskId);
+      const taskTotals = isRecord(taskUsageObj.totals)
+        ? taskUsageObj.totals
+        : {};
+      const taskTokens = isRecord(taskTotals.tokens) ? taskTotals.tokens : {};
+      expect(taskTokens.input).toBe(2200);
+      expect(taskTokens.output).toBe(1050);
+      expect(taskTokens.cacheRead).toBe(250);
+      expect(taskTokens.cacheWrite).toBe(100);
+      expect(taskTokens.reasoning).toBe(150);
+      expect(taskTokens.total).toBe(3600);
+      expect(taskTokens.requests).toBe(4);
+      expect(taskTokens.unpriced).toBe(1);
+      expect(asNum(taskTokens.cost)).toBeCloseTo(0.37, 6);
+    }, 45_000);
   },
 );

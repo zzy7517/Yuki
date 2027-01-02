@@ -1103,7 +1103,7 @@ priv fn domain_conv_handle_send(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     if cid.is_empty() {
         return .Err { message: "conversations.send requires conversationId", problem_code: .Some("invalid_args") }
@@ -1726,6 +1726,11 @@ priv fn domain_conv_handle_send(
         if task_sched_opt is .Some(ts) {
             evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: result_json.clone(), at_ms: now_ms })
             evs.push(HostWireOutboundEvent { target: "tasks.${ts.task_id}", name: "task:updated", data_json: result_json.clone(), at_ms: now_ms })
+        }
+        if domain_swarms_on_user_chat_message(db, mut rt, cid, now_ms) {
+            if ds_find_active_index_by_conv(rt.subs.swarms, cid) is .Some(sidx) {
+                evs.push(domain_swarms_changed_event(rt.subs.swarms.swarms[sidx], now_ms))
+            }
         }
         (result_json, move evs)
     } {

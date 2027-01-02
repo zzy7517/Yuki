@@ -590,7 +590,7 @@ pub fn domain_swarms_execute_mcp_tool(
         ) {
             .Ok(res) => {
                 let etag = match ds_find_active_index_by_id(rt.subs.swarms, sid) {
-                    .Some(i) => ds_compute_etag(rt.subs.swarms.swarms[i]),
+                    .Some(i) => ds_compute_etag_for_db(db, rt.subs.swarms.swarms[i]),
                     .None => "",
                 }
                 let w = std.json.Writer.with_capacity(256)
@@ -1030,7 +1030,23 @@ pub fn domain_swarms_read(
     .Ok((b.into_str_lossy(), last))
 }
 
-pub fn domain_swarms_wait(
+/// Result of evaluating `swarm_wait` without blocking the host event loop.
+pub enum SwarmWaitOutcome {
+    Immediate { text: str, last: i64 }
+    Pending {
+        swarm_id: str
+        member_name: str
+        since: i64
+        mentions_only: bool
+        deadline_ms: i64
+        board_tail: i64
+    }
+}
+
+/// Evaluates `swarm_wait` immediately: returns `.Immediate` when matching posts already exist
+/// after `since`, or `.Pending` with a clamped deadline (`SWARM_WAIT_MIN_SEC..=SWARM_WAIT_MAX_SEC`)
+/// so live async MCP transports can register a non-blocking `SwarmWaiter`.
+pub fn domain_swarms_wait_try_immediate(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     conv_id: str,
@@ -1038,24 +1054,27 @@ pub fn domain_swarms_wait(
     all_flag: bool,
     timeout_sec_opt: Option<i64>,
     now_ms: i64,
-) -> Result<(str, i64, bool), (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+) -> Result<SwarmWaitOutcome, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
     domain_swarms_restore_from_db(db, mut rt)
     let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
     let state = rt.subs.swarms.swarms[sidx].clone()
     let member = state.members[midx].clone()
     let since = since_opt ?? member.last_read_seq
     let mentions_only = !all_flag
-    let _clamped_sec = match timeout_sec_opt {
-        .Some(t) if t > 0 => if t < SWARM_WAIT_MIN_SEC { SWARM_WAIT_MIN_SEC } else if t > SWARM_WAIT_MAX_SEC { SWARM_WAIT_MAX_SEC } else { t },
-        _ => SWARM_WAIT_DEFAULT_SEC,
+    let clamped_sec = match timeout_sec_opt {
+        .Some(t) => if t < SWARM_WAIT_MIN_SEC { SWARM_WAIT_MIN_SEC } else if t > SWARM_WAIT_MAX_SEC { SWARM_WAIT_MAX_SEC } else { t },
+        .None => SWARM_WAIT_DEFAULT_SEC,
     }
+    let deadline_ms = now_ms + clamped_sec * 1000i64
     let hits: Vec<SwarmPost> = []
     for i in 0..state.posts.len() {
         if swarm_matches_wait(member, state.posts[i], since, mentions_only) { hits.push(state.posts[i].clone()) }
     }
     if !hits.is_empty() {
         let last = hits[hits.len() - 1].seq
-        if last > state.members[midx].last_read_seq {
+        let old_read = state.members[midx].last_read_seq
+        let read_floor = if state.stop_board_tail > old_read { state.stop_board_tail } else { old_read }
+        if !swarm_has_unread_mention_between(state, member.name, read_floor, since + 1i64) && last > old_read {
             state.members[midx].last_read_seq = last
             state.updated_at = now_ms
             state.revision += 1
@@ -1067,9 +1086,173 @@ pub fn domain_swarms_wait(
             if i > 0u64 { b.push_str("\n\n") }
             b.push_str(swarm_post_line(hits[i], SWARM_READ_POST_LINE_MAX))
         }
-        return .Ok((b.into_str_lossy(), last, false))
+        return .Ok(.Immediate { text: b.into_str_lossy(), last })
     }
-    .Ok(("", state.next_seq - 1, true))
+    let board_tail = if state.next_seq > 1 { state.next_seq - 1 } else { 0 }
+    .Ok(.Pending {
+        swarm_id: state.id.clone(),
+        member_name: member.name.clone(),
+        since,
+        mentions_only,
+        deadline_ms,
+        board_tail,
+    })
+}
+
+/// Registers a pending non-blocking `swarm_wait` waiter on `rt.subs.swarms.waiters`.
+/// Deduplicates by `waiter_id` or non-empty `(session_id, bridge_id, rpc_id_raw)`.
+pub fn domain_swarms_register_waiter(
+    mut rt: HostRuntimeState,
+    waiter: SwarmWaiter,
+) {
+    let existing = std.mem.replace(mut rt.subs.swarms.waiters, [])
+    let has_rpc_key = !waiter.session_id.is_empty() && !waiter.rpc_id_raw.is_empty()
+    for w in move existing {
+        let same_id = !waiter.waiter_id.is_empty() && w.waiter_id == waiter.waiter_id
+        let same_rpc = has_rpc_key
+            && w.session_id == waiter.session_id
+            && w.bridge_id == waiter.bridge_id
+            && w.rpc_id_raw == waiter.rpc_id_raw
+        if !same_id && !same_rpc {
+            rt.subs.swarms.waiters.push(move w)
+        }
+    }
+    rt.subs.swarms.waiters.push(waiter.clone())
+}
+
+/// Wakes any pending `swarm_wait` waiters in `swarm_id` that match `post` (honoring `since`,
+/// `mentions_only`, self-post exclusion, and channel visibility), advancing each woken member's
+/// `last_read_seq` (without swallowing earlier unread mentions) and pushing settled resolutions
+/// onto `rt.subs.swarms.resolved_waiters`.
+pub fn domain_swarms_wake_waiters_for_post(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    swarm_id: str,
+    post: SwarmPost,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } {
+    if rt.subs.swarms.waiters.is_empty() { return 0u64 }
+    let sidx_opt: Option<u64> = for i in 0..rt.subs.swarms.swarms.len() {
+        if rt.subs.swarms.swarms[i].id == swarm_id { break .Some(i) }
+    } else { .None }
+    let .Some(sidx) = sidx_opt else { return 0u64 }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    let existing = std.mem.replace(mut rt.subs.swarms.waiters, [])
+    let woken: u64 = 0u64
+    let dirty = false
+    for w in move existing {
+        if w.swarm_id != swarm_id {
+            rt.subs.swarms.waiters.push(move w)
+            continue
+        }
+        let midx_opt: Option<u64> = for mi in 0..state.members.len() {
+            if !state.members[mi].killed && state.members[mi].name == w.member_name { break .Some(mi) }
+        } else { .None }
+        let .Some(midx) = midx_opt else {
+            let tail = if state.next_seq > 1 { state.next_seq - 1 } else { post.seq }
+            rt.subs.swarms.resolved_waiters.push(SwarmWaiterResolution {
+                waiter: move w, text: "", last: tail, timed_out: false, cancelled: true,
+            })
+            continue
+        }
+        let m = state.members[midx].clone()
+        if swarm_matches_wait(m, post, w.since, w.mentions_only) {
+            let line = swarm_post_line(post, SWARM_READ_POST_LINE_MAX)
+            let old_read = m.last_read_seq
+            let read_floor = if state.stop_board_tail > old_read { state.stop_board_tail } else { old_read }
+            if !swarm_has_unread_mention_between(state, m.name, read_floor, post.seq) && post.seq > old_read {
+                state.members[midx].last_read_seq = post.seq
+                dirty = true
+            }
+            rt.subs.swarms.resolved_waiters.push(SwarmWaiterResolution {
+                waiter: move w, text: line, last: post.seq, timed_out: false, cancelled: false,
+            })
+            woken += 1u64
+        } else {
+            rt.subs.swarms.waiters.push(move w)
+        }
+    }
+    if dirty {
+        state.updated_at = now_ms
+        state.revision += 1
+        if (try swarm_persist_state_tx(db, state, now_ms)) is .Ok(_) {
+            rt.subs.swarms.register(state)
+        }
+    }
+    woken
+}
+
+/// Cancels pending `swarm_wait` waiters for `swarm_id` (optionally scoped to one `member_name`),
+/// pushing `cancelled: true` resolutions onto `rt.subs.swarms.resolved_waiters`.
+pub fn domain_swarms_cancel_waiters(
+    mut rt: HostRuntimeState,
+    swarm_id: str,
+    member_name_opt: Option<str>,
+    board_tail: i64,
+) -> u64 {
+    if rt.subs.swarms.waiters.is_empty() { return 0u64 }
+    let existing = std.mem.replace(mut rt.subs.swarms.waiters, [])
+    let cancelled: u64 = 0u64
+    for w in move existing {
+        let match_member = match member_name_opt {
+            .Some(mn) => w.member_name == mn,
+            .None => true,
+        }
+        if w.swarm_id == swarm_id && match_member {
+            rt.subs.swarms.resolved_waiters.push(SwarmWaiterResolution {
+                waiter: move w, text: "", last: board_tail, timed_out: false, cancelled: true,
+            })
+            cancelled += 1u64
+        } else {
+            rt.subs.swarms.waiters.push(move w)
+        }
+    }
+    cancelled
+}
+
+/// Sweeps pending `swarm_wait` waiters whose `deadline_ms <= now_ms`, moving them onto
+/// `rt.subs.swarms.resolved_waiters` with `timed_out: true`. O(1) no-op when empty.
+pub fn domain_swarms_sweep_expired_waiters(
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> u64 {
+    if rt.subs.swarms.waiters.is_empty() { return 0u64 }
+    let existing = std.mem.replace(mut rt.subs.swarms.waiters, [])
+    let expired: u64 = 0u64
+    for w in move existing {
+        if now_ms >= w.deadline_ms {
+            let tail = for i in 0..rt.subs.swarms.swarms.len() {
+                if rt.subs.swarms.swarms[i].id == w.swarm_id {
+                    let ns = rt.subs.swarms.swarms[i].next_seq
+                    let t = if ns > 1 { ns - 1 } else { 0 }
+                    break t
+                }
+            } else { w.since }
+            rt.subs.swarms.resolved_waiters.push(SwarmWaiterResolution {
+                waiter: move w, text: "", last: tail, timed_out: true, cancelled: false,
+            })
+            expired += 1u64
+        } else {
+            rt.subs.swarms.waiters.push(move w)
+        }
+    }
+    expired
+}
+
+pub fn domain_swarms_wait(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    since_opt: Option<i64>,
+    all_flag: bool,
+    timeout_sec_opt: Option<i64>,
+    now_ms: i64,
+) -> Result<(str, i64, bool), (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    match domain_swarms_wait_try_immediate(db, mut rt, conv_id, since_opt, all_flag, timeout_sec_opt, now_ms) {
+        .Ok(.Immediate { text, last }) => .Ok((text, last, false)),
+        .Ok(.Pending { board_tail, .. }) => .Ok(("", board_tail, true)),
+        .Err(e) => .Err(e),
+    }
 }
 
 pub fn domain_swarms_status_text(
@@ -1330,7 +1513,11 @@ pub fn domain_swarms_kill_by_conv(
         killed_names.push(state.members[ti].name.clone())
     }
     let _ = swarm_append_post_full(mut state, from, "Killed ${names_b.into_str_lossy()}.", [], false, .None, "system", now_ms)
+    let kill_tail = if state.next_seq > 1 { state.next_seq - 1 } else { 0 }
     rt.subs.swarms.register(state)
+    for k in 0..killed_names.len() {
+        let _ = domain_swarms_cancel_waiters(mut rt, state.id, .Some(killed_names[k].clone()), kill_tail)
+    }
     if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
 
     for k in 0..targets.len() {
@@ -1345,7 +1532,7 @@ pub fn domain_swarms_kill_by_conv(
             let _ = domain_swarms_cleanup_working_copy(db, rt, state.machine_id, state.task_cwd, wd, m.branch, m.dir_identity)
         }
     }
-    .Ok((killed_names, ds_compute_etag(state)))
+    .Ok((killed_names, ds_compute_etag_for_db(db, state)))
 }
 
 pub fn domain_swarms_switch_model_by_conv(

@@ -39,6 +39,7 @@ import {
   type TaskCardData,
   type TaskDraftData,
   type TaskExecutionMode,
+  type TaskTokenTotals,
 } from "../src/index";
 
 function describeGetResult(result: SwarmGetResult): string {
@@ -315,6 +316,134 @@ describe("swarm wire catalog and contract shapes", () => {
     ]) {
       const encoded = JSON.stringify(payload);
       expect(JSON.parse(encoded)).toEqual(payload);
+    }
+  });
+
+  it("supports optional usage populated, null, and omitted on SwarmSummaryView, SwarmInfoView, and SwarmMemberView", () => {
+    const counts: SwarmCountsView = {
+      members: 2,
+      working: 1,
+      waiting: 1,
+      blocked: 0,
+      starting: 0,
+      stopped: 0,
+      done: 0,
+      workers: 1,
+    };
+    const populatedUsage: TaskTokenTotals = {
+      input: 1200,
+      output: 800,
+      cacheRead: 15_000,
+      cacheWrite: 3000,
+      cacheWrite1h: 500,
+      reasoning: 250,
+      total: 20_000,
+      requests: 4,
+      cost: 0.145,
+      unpriced: 1,
+      providerCost: 0.1,
+      cacheReportedRead: 15_000,
+      cacheReportedPrompt: 19_200,
+    };
+    const zeroCostUsage: TaskTokenTotals = {
+      input: 400,
+      output: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: null,
+      total: 500,
+      requests: 1,
+      cost: 0,
+      unpriced: 0,
+    };
+    const unpricedUsage: TaskTokenTotals = {
+      input: 300,
+      output: 200,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: null,
+      total: 500,
+      requests: 1,
+      cost: null,
+      unpriced: 1,
+    };
+
+    const baseSummary: SwarmSummaryView = {
+      id: "sw_0123456789",
+      title: "Ship Swarm",
+      taskId: "task-42",
+      coordinatorConversationId: "c-coord",
+      conversationIds: ["c-coord", "c-api"],
+      members: [],
+      done: null,
+      counts,
+      asks: [],
+      stalls: 0,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_500_000,
+    };
+    const baseInfo: SwarmInfoView = {
+      id: baseSummary.id,
+      title: baseSummary.title,
+      taskId: baseSummary.taskId,
+      coordinatorConversationId: baseSummary.coordinatorConversationId,
+      createdAt: baseSummary.createdAt,
+      updatedAt: baseSummary.updatedAt,
+      done: null,
+      counts,
+      stalls: 0,
+      asks: [],
+    };
+    const baseMember: SwarmMemberView = {
+      name: "api",
+      role: "worker",
+      conversationId: "c-api",
+      agentId: "agent-1",
+      runtime: "claude",
+      model: "sonnet",
+      parent: "coordinator",
+      group: null,
+      state: "working",
+      done: false,
+      posts: 2,
+      lastPostAt: 1_700_000_400_000,
+      activity: "Running tests",
+      unread: 0,
+      brief: "Implement API routes",
+      channels: ["main"],
+      workdir: null,
+      branch: null,
+      joinedAt: 1_700_000_100_000,
+    };
+
+    // Omitted usage (older hosts)
+    expect(baseSummary.usage).toBeUndefined();
+    expect(baseInfo.usage).toBeUndefined();
+    expect(baseMember.usage).toBeUndefined();
+    expect("usage" in baseSummary).toBe(false);
+    expect("usage" in baseInfo).toBe(false);
+    expect("usage" in baseMember).toBe(false);
+
+    // Explicit null usage (no usage rows recorded yet)
+    const summaryNull: SwarmSummaryView = { ...baseSummary, usage: null };
+    const infoNull: SwarmInfoView = { ...baseInfo, usage: null };
+    const memberNull: SwarmMemberView = { ...baseMember, usage: null };
+    for (const view of [summaryNull, infoNull, memberNull]) {
+      expect(view.usage).toBeNull();
+      const encoded = JSON.stringify(view);
+      expect(JSON.parse(encoded)).toEqual(view);
+    }
+
+    // Populated usage (priced, explicit free cost: 0, and unpriced cost: null)
+    for (const usage of [populatedUsage, zeroCostUsage, unpricedUsage]) {
+      const summaryWithUsage: SwarmSummaryView = { ...baseSummary, usage };
+      const infoWithUsage: SwarmInfoView = { ...baseInfo, usage };
+      const memberWithUsage: SwarmMemberView = { ...baseMember, usage };
+      for (const view of [summaryWithUsage, infoWithUsage, memberWithUsage]) {
+        expect(view.usage).toEqual(usage);
+        const encoded = JSON.stringify(view);
+        expect(JSON.parse(encoded)).toEqual(view);
+      }
     }
   });
 
