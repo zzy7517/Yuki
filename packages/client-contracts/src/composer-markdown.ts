@@ -784,6 +784,52 @@ function expandStandText(text: string, stands: readonly Stand[]): string {
   });
 }
 
+function cloneUnknown(value: unknown): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneUnknown(item));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    out[key] = cloneUnknown(entry);
+  }
+  return out;
+}
+
+function cloneRecord(record: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    out[key] =
+      value !== null && typeof value === "object" ? cloneUnknown(value) : value;
+  }
+  return out;
+}
+
+function cloneMark(mark: Mark): Mark {
+  return mark.attrs === undefined
+    ? { type: mark.type }
+    : { type: mark.type, attrs: cloneRecord(mark.attrs) };
+}
+
+function cloneDocNode(node: MarkedNode): MarkedNode {
+  const out: MarkedNode = { type: node.type };
+  if (node.text !== undefined) {
+    out.text = node.text;
+  }
+  if (node.attrs !== undefined) {
+    out.attrs = cloneRecord(node.attrs);
+  }
+  if (node.marks !== undefined) {
+    out.marks = node.marks.map((mark) => cloneMark(mark));
+  }
+  if (node.content !== undefined) {
+    out.content = node.content.map((child) => cloneDocNode(child));
+  }
+  return out;
+}
+
 function splitTokens(text: string, stands: readonly Stand[]): DocNode[] {
   if (text.length === 0) {
     return [];
@@ -815,7 +861,7 @@ function splitTokens(text: string, stands: readonly Stand[]): DocNode[] {
       out.push({ type: DOC_NODES.text, text: run });
       run = "";
     }
-    out.push(structuredClone(node));
+    out.push(cloneDocNode(node));
     match = scanRe.exec(text);
   }
   if (cursor < text.length) {

@@ -436,4 +436,55 @@ describe("markdownSource / restoreDoc / docToMarkdown fast-path parity", () => {
     expect(serialized.text).toBe("icon \uE0A0 p1\np2 end");
     expect(serialized.blocks).toEqual([[7, 12]]);
   });
+
+  it("deep-clones stand nodes so mutating restored attrs, marks, and content does not mutate stands", () => {
+    interface MarkedStand extends DocNode {
+      marks?: { type: string; attrs?: Record<string, unknown> }[];
+    }
+    const nestedMeta = { tags: ["a", "b"] };
+    const standNode: MarkedStand = {
+      type: "mention",
+      attrs: { id: "m1", label: "Ada", meta: nestedMeta },
+      marks: [{ type: "link", attrs: { href: "https://example.com" } }],
+      content: [{ type: "text", text: "child", attrs: { k: "v" } }],
+    };
+    const stands: DocNode[] = [standNode];
+    const inputDoc = doc(p(text("\uE000")));
+    const restored = restoreDoc(inputDoc, stands);
+    const restoredPara = expectPresent(restored.content?.[0]);
+    const restoredNode: MarkedStand = expectPresent(restoredPara.content?.[0]);
+    expect(restoredNode).not.toBe(standNode);
+    expect(restoredNode.attrs).not.toBe(standNode.attrs);
+    expect(restoredNode.attrs?.meta).not.toBe(nestedMeta);
+    expect(restoredNode.marks).not.toBe(standNode.marks);
+    expect(restoredNode.marks?.[0]).not.toBe(standNode.marks?.[0]);
+    expect(restoredNode.content).not.toBe(standNode.content);
+    expect(restoredNode.content?.[0]).not.toBe(standNode.content?.[0]);
+
+    if (restoredNode.attrs !== undefined) {
+      restoredNode.attrs.label = "Changed";
+    }
+    const clonedMeta = restoredNode.attrs?.meta;
+    if (
+      typeof clonedMeta === "object" &&
+      clonedMeta !== null &&
+      "tags" in clonedMeta &&
+      Array.isArray(clonedMeta.tags)
+    ) {
+      clonedMeta.tags.push("mutated");
+    }
+    const clonedMark = restoredNode.marks?.[0];
+    if (clonedMark?.attrs !== undefined) {
+      clonedMark.attrs.href = "https://mutated.invalid";
+    }
+    const clonedChild = restoredNode.content?.[0];
+    if (clonedChild !== undefined) {
+      clonedChild.text = "mutated-child";
+    }
+
+    expect(standNode.attrs?.label).toBe("Ada");
+    expect(nestedMeta.tags).toEqual(["a", "b"]);
+    expect(standNode.marks?.[0]?.attrs?.href).toBe("https://example.com");
+    expect(standNode.content?.[0]?.text).toBe("child");
+  });
 });
