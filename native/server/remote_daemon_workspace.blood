@@ -9,8 +9,8 @@ namespace yuki_server
 // - `remote_w3b1a_patch_hello` (advertises all 32 M-031/M-032/M-036 RPCs in `hello.capabilities`)
 // - `remote_w3b1a_try_dispatch` / `remote_w3b1a_dispatch_sync` / `remote_ws_poll_places`
 //   / `remote_ws_on_client_disconnect` / `remote_ws_shutdown_all`
-// - `places.serve` (`capabilities`, `resolve`, `list`, `search`, `mkdir`, `repos`,
-//   async `clone` with streaming `places.event`, `files`, `workspace`) & `places.cancel`
+// - `places.serve` (`capabilities`, `resolve`, `statDir`, `removeSwarmWorkdir`, `list`, `search`,
+//   `mkdir`, `repos`, async `clone` with streaming `places.event`, `files`, `workspace`) & `places.cancel`
 // - `project.workspace`, `repos.scan`, `repos.root`, `git.run`
 // - `artifact.pullChunk` (`expectedStat` TOCTOU & symlink confinement) &
 //   `artifact.writeWorkspace` (atomic hardlink no-overwrite & symlink confinement)
@@ -438,10 +438,27 @@ priv fn rws_handle_project_workspace(
     .Ok(w.finish())
 }
 
+priv fn rws_find_git_in_path(path_env: str) -> Option<str> needs { std.sys.Fs } {
+    if path_env.is_empty() { return .Some("git") }
+    let pos: u64 = 0u64
+    while pos < path_env.len() {
+        let end = pos
+        while end < path_env.len() && path_env.byte(end) != ':' { end += 1u64 }
+        if end > pos {
+            let cand = std.path.join(host_str_slice(path_env, pos, end), "git")
+            if mcli_is_user_executable(cand) {
+                return .Some(cand)
+            }
+        }
+        pos = end + 1u64
+    }
+    .None
+}
+
 priv fn rws_handle_git_run(
     remote: RemoteDaemonExt,
     params: std.json.Cursor,
-) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let args = match host_json_opt_str_array(params, "args") {
         .Ok(.Some(a)) if !a.is_empty() => a,
         _ => return .Err("git arguments must be a non-empty array of strings"),
@@ -461,7 +478,26 @@ priv fn rws_handle_git_run(
     let _ = env.remove("GIT_OBJECT_DIRECTORY")
     env.insert("GIT_TERMINAL_PROMPT", "0")
 
-    let cmd = std.sys.command("git")
+    let git_bin: Option<str> = match env.get_view("PATH") {
+        .Some(pv) => rws_find_git_in_path(pv),
+        .None => .Some("git"),
+    }
+    let .Some(git_cmd) = git_bin else {
+        let ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_null("code")
+        w.field_str("stdout", "")
+        w.field_str("stderr", "")
+        w.field_bool("timedOut", false)
+        w.field_bool("tooMuch", false)
+        w.field_bool("missing", true)
+        w.field_u64("ms", ms)
+        w.end_object()
+        return .Ok(w.finish())
+    }
+
+    let cmd = std.sys.command(git_cmd)
     for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
     std.sys.in_dir(mut cmd, cwd)
     cmd.env = .Some(remote_rust_map_to_env_pairs(env))
@@ -990,6 +1026,51 @@ priv fn rws_emit_place_event(
     }
 }
 
+/// Parses an optional JSON field as `u64`, accepting either a JSON integer or a decimal string.
+pub fn rws_json_opt_u64_flex(doc: std.json.Cursor, key: str) -> Result<Option<u64>, str> {
+    let .Some(val) = acp_json_opt_field(doc, key) else { return .Ok(.None) }
+    let kind = acp_json_kind_or_null(val)
+    if kind == .Null { return .Ok(.None) }
+    if kind == .Str {
+        let .Some(s) = acp_json_as_str_opt(val) else { return .Err("'$key' must be a non-negative integer") }
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        return match parsed {
+            .Some(v) => .Ok(.Some(v)),
+            .None => .Err("'$key' must be a non-negative integer"),
+        }
+    }
+    match try val.as_u64() {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(_) => .Err("'$key' must be a non-negative integer"),
+    }
+}
+
+priv fn rws_is_safe_swarm_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.byte(0) == '.' { return false }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn rws_raw_path_has_dot_segments(raw: str) -> bool {
+    if host_str_has_nul(raw) { return true }
+    for i in 0..raw.len() {
+        if raw.byte(i) == '\\' { return true }
+    }
+    let parts = std.text.split(raw, "/")
+    for i in 0..parts.len() {
+        if parts[i] == "." || parts[i] == ".." { return true }
+    }
+    false
+}
+
 priv fn rws_serve_places_sync(
     state: BrokerState,
     remote: RemoteDaemonExt,
@@ -1064,6 +1145,193 @@ priv fn rws_serve_places_sync(
         if real_path is .Some(rp) { w.field_str("realPath", rp) }
         w.end_object()
         return .Ok(rws_place_ok(w.finish()))
+    }
+
+    if op_name == "statDir" {
+        let raw_path = acp_json_opt_str(op_cur, "path") ?? ""
+        let norm = match places_resolve_posix_path(raw_path, home) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return .Ok(rws_place_fail(code, .Some(msg))),
+        }
+        let exists = false
+        let is_dir = false
+        let is_symlink = false
+        let dev_opt: Option<u64> = .None
+        let ino_opt: Option<u64> = .None
+        let real_path_opt: Option<str> = .None
+        match try std.sys.Fs.lstat(norm) {
+            .Ok(lst) => {
+                exists = true
+                if lst.kind == .Symlink {
+                    is_symlink = true
+                    real_path_opt = match try std.sys.Fs.resolve(norm) { .Ok(r) => .Some(r), .Err(_) => .None }
+                } else {
+                    match try std.sys.Fs.stat(norm) {
+                        .Ok(st) => {
+                            is_dir = st.kind == .Dir
+                            dev_opt = .Some(st.dev)
+                            ino_opt = .Some(st.inode)
+                            if is_dir {
+                                real_path_opt = match try std.sys.Fs.resolve(norm) { .Ok(r) => .Some(r), .Err(_) => .None }
+                            }
+                        },
+                        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+                            exists = false
+                        },
+                        .Err(std.sys.IoError { kind: .Denied, .. }) | .Err(std.sys.IoError { kind: .NotPermitted, .. }) => {
+                            return .Ok(rws_place_fail("denied", .None))
+                        },
+                        .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => (),
+            .Err(std.sys.IoError { kind: .Denied, .. }) | .Err(std.sys.IoError { kind: .NotPermitted, .. }) => {
+                return .Ok(rws_place_fail("denied", .None))
+            },
+            .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+        }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("exists", exists)
+        w.field_bool("isDir", is_dir)
+        w.field_bool("isSymlink", is_symlink)
+        match dev_opt { .Some(d) => w.field_u64("dev", d), .None => w.field_null("dev") }
+        match ino_opt { .Some(i) => w.field_u64("ino", i), .None => w.field_null("ino") }
+        host_json_write_opt_str(mut w, "realPath", real_path_opt)
+        w.end_object()
+        return .Ok(rws_place_ok(w.finish()))
+    }
+
+    if op_name == "removeSwarmWorkdir" {
+        let raw_path = (acp_json_opt_str(op_cur, "path") ?? "").trim()
+        if raw_path.is_empty() || rws_raw_path_has_dot_segments(raw_path) {
+            return .Ok(rws_place_fail("bad_path", .Some("Invalid swarm workdir path")))
+        }
+        let exp_dev = match rws_json_opt_u64_flex(op_cur, "expectedDev") {
+            .Ok(v) => v,
+            .Err(msg) => return .Ok(rws_place_fail("invalid", .Some(msg))),
+        }
+        let exp_ino = match rws_json_opt_u64_flex(op_cur, "expectedIno") {
+            .Ok(v) => v,
+            .Err(msg) => return .Ok(rws_place_fail("invalid", .Some(msg))),
+        }
+        if exp_dev.is_some() != exp_ino.is_some() {
+            return .Ok(rws_place_fail("invalid", .Some("expectedDev and expectedIno must both be provided")))
+        }
+
+        let home_clean = host_trim_trailing_slash(home)
+        let expanded = if host_starts_with(raw_path, "~/") {
+            let tail = host_str_slice(raw_path, 2u64, raw_path.len())
+            if home_clean == "/" { "/$tail" } else { "$home_clean/$tail" }
+        } else {
+            raw_path.clone()
+        }
+        if !expanded.starts_with("/") {
+            return .Ok(rws_place_fail("bad_path", .Some("Swarm workdir path must be absolute")))
+        }
+        let clean = host_trim_trailing_slash(expanded)
+        let yuki_remote = if home_clean == "/" { "/.yuki-remote" } else { "$home_clean/.yuki-remote" }
+        let resolved_yuki_remote = match try std.sys.Fs.resolve(yuki_remote) {
+            .Ok(r) => host_trim_trailing_slash(r),
+            .Err(_) => yuki_remote.clone(),
+        }
+        let logical_swarms_prefix = "$yuki_remote/swarms/"
+        let resolved_swarms_prefix = "$resolved_yuki_remote/swarms/"
+        let rel = if host_starts_with(clean, logical_swarms_prefix) {
+            host_str_slice(clean, logical_swarms_prefix.len(), clean.len())
+        } else if resolved_swarms_prefix != logical_swarms_prefix && host_starts_with(clean, resolved_swarms_prefix) {
+            host_str_slice(clean, resolved_swarms_prefix.len(), clean.len())
+        } else {
+            return .Ok(rws_place_fail("bad_path", .Some("Path must be confined to <home>/.yuki-remote/swarms/<swarmId>/work/<member>")))
+        }
+
+        let segs = std.text.split(rel, "/")
+        if segs.len() != 3u64 || segs[1] != "work" || !rws_is_safe_swarm_segment(segs[0]) || !rws_is_safe_swarm_segment(segs[2]) {
+            return .Ok(rws_place_fail("bad_path", .Some("Path must match <home>/.yuki-remote/swarms/<swarmId>/work/<member>")))
+        }
+        let swarm_id = segs[0]
+        let member_name = segs[2]
+
+        let walk_segs: Vec<str> = ["swarms", swarm_id.clone(), "work", member_name.clone()]
+        let cursor = resolved_yuki_remote.clone()
+        let target_dev: u64 = 0u64
+        let target_ino: u64 = 0u64
+        for wi in 0..walk_segs.len() {
+            cursor = std.path.join(cursor, walk_segs[wi])
+            match try std.sys.Fs.lstat(cursor) {
+                .Ok(st) => {
+                    if st.kind == .Symlink {
+                        return .Ok(rws_place_fail("bad_path", .Some("Symbolic links are not allowed in swarm workdir paths")))
+                    }
+                    if st.kind != .Dir {
+                        return .Ok(rws_place_fail("bad_path", .Some("Swarm workdir path segment is not a directory")))
+                    }
+                    if wi + 1u64 == walk_segs.len() {
+                        target_dev = st.dev
+                        target_ino = st.inode
+                    }
+                },
+                .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+                    let w = std.json.Writer.with_capacity(64)
+                    w.begin_object()
+                    w.field_bool("removed", false)
+                    w.field_str("status", "not_found")
+                    w.end_object()
+                    return .Ok(rws_place_ok(w.finish()))
+                },
+                .Err(std.sys.IoError { kind: .Denied, .. }) | .Err(std.sys.IoError { kind: .NotPermitted, .. }) => {
+                    return .Ok(rws_place_fail("denied", .None))
+                },
+                .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+            }
+        }
+
+        let swarms_real = match try std.sys.Fs.resolve(std.path.join(resolved_yuki_remote, "swarms")) {
+            .Ok(r) => host_trim_trailing_slash(r),
+            .Err(_) => return .Ok(rws_place_fail("bad_path", .Some("Could not resolve swarms directory"))),
+        }
+        let target_real = match try std.sys.Fs.resolve(cursor) {
+            .Ok(r) => host_trim_trailing_slash(r),
+            .Err(_) => return .Ok(rws_place_fail("bad_path", .Some("Could not resolve swarm workdir"))),
+        }
+        if !host_starts_with(target_real, "$swarms_real/") {
+            return .Ok(rws_place_fail("bad_path", .Some("Swarm workdir escapes swarms root")))
+        }
+
+        if exp_dev is .Some(ed) && exp_ino is .Some(ei) {
+            if target_dev != ed || target_ino != ei {
+                let w = std.json.Writer.with_capacity(80)
+                w.begin_object()
+                w.field_bool("removed", false)
+                w.field_str("status", "identity_mismatch")
+                w.end_object()
+                return .Ok(rws_place_ok(w.finish()))
+            }
+        }
+
+        match try std.sys.Fs.remove_tree(cursor) {
+            .Ok(_) => {
+                let w = std.json.Writer.with_capacity(64)
+                w.begin_object()
+                w.field_bool("removed", true)
+                w.field_str("status", "removed")
+                w.end_object()
+                return .Ok(rws_place_ok(w.finish()))
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                let w = std.json.Writer.with_capacity(64)
+                w.begin_object()
+                w.field_bool("removed", false)
+                w.field_str("status", "not_found")
+                w.end_object()
+                return .Ok(rws_place_ok(w.finish()))
+            },
+            .Err(std.sys.IoError { kind: .Denied, .. }) | .Err(std.sys.IoError { kind: .NotPermitted, .. }) => {
+                return .Ok(rws_place_fail("denied", .None))
+            },
+            .Err(err) => return .Ok(rws_place_fail("other", .Some(err.kind.message()))),
+        }
     }
 
     if op_name == "list" {

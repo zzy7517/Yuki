@@ -60,8 +60,429 @@ priv fn ds_member_state(m: SwarmMember, paused: bool) -> str {
     "waiting"
 }
 
-priv fn ds_compute_etag(state: SwarmState) -> str {
-    let b = std.bytes.Bytes.with_capacity(256)
+priv fn ds_usage_num_or_zero(raw: Option<str>) -> str {
+    let .Some(s) = raw else { return "0" }
+    let t = s.trim()
+    if t.is_empty() { return "0" }
+    t.clone()
+}
+
+priv fn ds_encode_usage_totals(
+    t_in: i64,
+    t_out: i64,
+    t_cr: i64,
+    t_cw: i64,
+    t_cw1h: i64,
+    t_reas: Option<i64>,
+    t_tot: i64,
+    t_reqs: i64,
+    t_priced: i64,
+    t_unpriced: i64,
+    cost_raw: Option<str>,
+    cost_f64: f64,
+    t_cache_rep_read: i64,
+    t_cache_rep_prompt: i64,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_i64("input", t_in)
+    w.field_i64("output", t_out)
+    w.field_i64("cacheRead", t_cr)
+    w.field_i64("cacheWrite", t_cw)
+    w.field_i64("cacheWrite1h", t_cw1h)
+    host_json_write_opt_i64(mut w, "reasoning", t_reas)
+    w.field_i64("total", t_tot)
+    w.field_i64("requests", t_reqs)
+    if t_priced > 0 {
+        let safe_f64 = if cost_f64.is_finite() && cost_f64 >= 0.0 { cost_f64 } else { 0.0 }
+        match cost_raw {
+            .Some(raw) if !raw.is_empty() => w.field_raw("cost", raw) ?? w.field_f64("cost", safe_f64),
+            _ => w.field_f64("cost", safe_f64),
+        }
+    } else {
+        w.field_null("cost")
+    }
+    w.field_i64("unpriced", t_unpriced)
+    w.field_i64("cacheReportedRead", t_cache_rep_read)
+    w.field_i64("cacheReportedPrompt", t_cache_rep_prompt)
+    w.end_object()
+    w.finish()
+}
+
+priv const DS_USAGE_TOT_EXPR: str = "CASE WHEN usage.total IS NOT NULL AND usage.total > 0 THEN usage.total ELSE COALESCE(usage.input, 0) + COALESCE(usage.output, 0) + COALESCE(usage.cache_read, 0) + COALESCE(usage.cache_write, 0) END"
+priv const DS_USAGE_PRICED_COND: str = "(usage.provider_cost IS NOT NULL AND typeof(usage.provider_cost) IN ('integer','real') AND usage.provider_cost >= 0 AND usage.provider_cost < 1e308) OR (usage.price_known = 1 AND usage.cost IS NOT NULL AND typeof(usage.cost) IN ('integer','real') AND usage.cost >= 0 AND usage.cost < 1e308)"
+priv const DS_USAGE_COST_EXPR: str = "CASE WHEN usage.provider_cost IS NOT NULL AND typeof(usage.provider_cost) IN ('integer','real') AND usage.provider_cost >= 0 AND usage.provider_cost < 1e308 THEN usage.provider_cost WHEN usage.price_known = 1 AND usage.cost IS NOT NULL AND typeof(usage.cost) IN ('integer','real') AND usage.cost >= 0 AND usage.cost < 1e308 THEN usage.cost ELSE 0.0 END"
+
+priv fn ds_swarm_usage_coord_conv(state: SwarmState) -> str {
+    for i in 0..state.members.len() {
+        if state.members[i].role is .Coordinator && !state.members[i].conversation_id.is_empty() {
+            return state.members[i].conversation_id.clone()
+        }
+    }
+    ""
+}
+
+priv fn ds_swarm_usage_bind(
+    stmt: SqliteStmt,
+    swarm_id: str,
+    task_id: str,
+    coord_conv: str,
+) needs { SqliteFfi } fails { ServerError } {
+    stmt.bind_text(1, swarm_id)?
+    let next_idx: i32 = 2
+    if !coord_conv.is_empty() {
+        stmt.bind_text(next_idx, coord_conv)?
+        next_idx += 1
+    }
+    if !task_id.is_empty() {
+        stmt.bind_text(next_idx, task_id)?
+    }
+}
+
+/// Builds the indexed CTE prefix (`worker_convs`, `all_convs`, `cand_usage`) and outer `WHERE`
+/// predicate for Swarm usage queries.
+/// Every access to `usage` uses a covering index lookup (`usage_conversation`, `usage_session`,
+/// `usage_task_run`, `usage_task`) followed by `INTEGER PRIMARY KEY (rowid=?)` — NEVER a full-table
+/// `SCAN usage`, even under skewed NULL `sqlite_stat1` distributions after `ANALYZE`.
+/// Bind params: `?1 = swarm_id`, optional `?2 = coord_conv`, optional `?(2|3) = task_id`.
+priv fn ds_build_swarm_usage_cte_and_where(
+    db: SqliteDb,
+    has_task: bool,
+    has_coord: bool,
+) -> (str, str, bool) needs { SqliteFfi } {
+    let has_sess = host_sql_has_table(db, "session")
+    let has_sm = host_sql_has_table(db, "swarm_member")
+    let has_tr = host_sql_has_table(db, "task_run")
+    let coord_p = "?2"
+    let task_p = if has_coord { "?3" } else { "?2" }
+
+    let worker_convs_sql = if has_sm {
+        "SELECT c.id, COALESCE(
+            (SELECT sm.name FROM swarm_member sm WHERE sm.swarm_id = ?1 AND sm.conversation_id = c.id LIMIT 1),
+            c.name
+        )
+        FROM conversation c
+        WHERE c.swarm_id = ?1
+        UNION
+        SELECT sm.conversation_id, sm.name
+        FROM swarm_member sm
+        WHERE sm.swarm_id = ?1 AND sm.role = 'worker' AND sm.conversation_id <> ''
+          AND NOT EXISTS (SELECT 1 FROM conversation c WHERE c.id = sm.conversation_id AND c.swarm_id = ?1)"
+    } else {
+        "SELECT c.id, c.name FROM conversation c WHERE c.swarm_id = ?1"
+    }
+
+    let all_convs_sql = if has_coord {
+        "SELECT conv_id FROM worker_convs UNION SELECT $coord_p"
+    } else {
+        "SELECT conv_id FROM worker_convs"
+    }
+
+    let ctes = std.bytes.Bytes.with_capacity(768)
+    ctes.push_str("WITH worker_convs(conv_id, member_name) AS (")
+    ctes.push_str(worker_convs_sql)
+    ctes.push_str("), all_convs(conv_id) AS (")
+    ctes.push_str(all_convs_sql)
+    ctes.push_str(")")
+
+    let cand = std.bytes.Bytes.with_capacity(512)
+    let pred = std.bytes.Bytes.with_capacity(512)
+    cand.push_str("SELECT usage.id FROM usage WHERE usage.conversation_id IN (SELECT conv_id FROM all_convs)")
+    pred.push_str("WHERE usage.conversation_id IN (SELECT conv_id FROM all_convs)")
+
+    if has_sess {
+        ctes.push_str(", conv_sessions(session_id) AS (SELECT s.id FROM session s WHERE s.conversation_id IN (SELECT conv_id FROM all_convs))")
+        cand.push_str(" UNION SELECT usage.id FROM usage WHERE usage.session_id IN (SELECT session_id FROM conv_sessions)")
+        pred.push_str(" OR (IFNULL(usage.conversation_id, '') = '' AND usage.session_id IN (SELECT session_id FROM conv_sessions))")
+    }
+    if has_task {
+        if has_tr {
+            ctes.push_str(", exec_runs(run_id, session_id) AS (SELECT r.id, r.session_id FROM task_run r WHERE r.task_id = ")
+            ctes.push_str(task_p)
+            ctes.push_str(" AND COALESCE(r.role, 'executor') <> 'bug_review')")
+            cand.push_str(" UNION SELECT usage.id FROM usage WHERE usage.task_run_id IN (SELECT run_id FROM exec_runs)")
+            cand.push_str(" UNION SELECT usage.id FROM usage WHERE usage.task_id = ")
+            cand.push_str(task_p)
+            cand.push_str(" UNION SELECT usage.id FROM usage WHERE usage.session_id IN (SELECT session_id FROM exec_runs WHERE session_id IS NOT NULL)")
+            pred.push_str(" OR usage.task_run_id IN (SELECT run_id FROM exec_runs)")
+            pred.push_str(" OR (IFNULL(usage.task_run_id, '') = '' AND usage.task_id = ")
+            pred.push_str(task_p)
+            pred.push_str(")")
+            pred.push_str(" OR (IFNULL(usage.task_run_id, '') = '' AND IFNULL(usage.task_id, '') = '' AND usage.session_id IN (SELECT session_id FROM exec_runs WHERE session_id IS NOT NULL))")
+        } else {
+            cand.push_str(" UNION SELECT usage.id FROM usage WHERE usage.task_id = ")
+            cand.push_str(task_p)
+            pred.push_str(" OR usage.task_id = ")
+            pred.push_str(task_p)
+        }
+    }
+    ctes.push_str(", cand_usage(usage_id) AS (")
+    ctes.push_str(cand.into_str_lossy())
+    ctes.push_str(")")
+    (ctes.into_str_lossy(), pred.into_str_lossy(), has_sess)
+}
+
+priv fn ds_swarm_usage_agg_cols() -> str {
+    "COUNT(*),
+        COALESCE(SUM(COALESCE(usage.input, 0)), 0),
+        COALESCE(SUM(COALESCE(usage.output, 0)), 0),
+        COALESCE(SUM(COALESCE(usage.cache_read, 0)), 0),
+        COALESCE(SUM(COALESCE(usage.cache_write, 0)), 0),
+        COALESCE(SUM(COALESCE(usage.cache_write_1h, 0)), 0),
+        SUM(usage.reasoning),
+        COALESCE(SUM($DS_USAGE_TOT_EXPR), 0),
+        SUM(CASE WHEN $DS_USAGE_PRICED_COND THEN 1 ELSE 0 END),
+        SUM(CASE WHEN $DS_USAGE_PRICED_COND THEN 0 ELSE 1 END),
+        CAST(COALESCE(SUM($DS_USAGE_COST_EXPR), 0.0) AS TEXT),
+        COALESCE(SUM(CASE WHEN usage.cache_reported = 1 THEN COALESCE(usage.cache_read, 0) ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN usage.cache_reported = 1 THEN COALESCE(usage.input, 0) + COALESCE(usage.cache_read, 0) + COALESCE(usage.cache_write, 0) ELSE 0 END), 0)"
+}
+
+/// Builds the single-pass indexed `GROUP BY bucket` Swarm usage SQL (used by `ds_query_swarm_usage`).
+priv fn ds_swarm_usage_grouped_sql(
+    db: SqliteDb,
+    has_task: bool,
+    has_coord: bool,
+) -> str needs { SqliteFfi } {
+    let (cte, where_clause, has_sess) = ds_build_swarm_usage_cte_and_where(db, has_task, has_coord)
+    let sess_join = if has_sess { "LEFT JOIN session s ON s.id = usage.session_id" } else { "" }
+    let eff_conv = if has_sess { "COALESCE(NULLIF(usage.conversation_id, ''), s.conversation_id)" } else { "usage.conversation_id" }
+    let agg_cols = ds_swarm_usage_agg_cols()
+    "$cte SELECT
+        COALESCE((SELECT wc.member_name FROM worker_convs wc WHERE wc.conv_id = $eff_conv LIMIT 1), 'coordinator') AS bucket,
+        $agg_cols,
+        COALESCE(MAX(usage.id), 0)
+     FROM cand_usage cu
+     JOIN usage ON usage.id = cu.usage_id
+     $sess_join
+     $where_clause
+     GROUP BY bucket
+     ORDER BY bucket ASC;"
+}
+
+/// Builds the indexed totals-only Swarm usage SQL (used by `swarms.list` — no `GROUP BY` or per-member JSON).
+priv fn ds_swarm_usage_total_sql(
+    db: SqliteDb,
+    has_task: bool,
+    has_coord: bool,
+) -> str needs { SqliteFfi } {
+    let (cte, where_clause, _) = ds_build_swarm_usage_cte_and_where(db, has_task, has_coord)
+    let agg_cols = ds_swarm_usage_agg_cols()
+    "$cte SELECT $agg_cols FROM cand_usage cu JOIN usage ON usage.id = cu.usage_id $where_clause;"
+}
+
+/// Builds the lightweight indexed usage watermark SQL (`COUNT(*)`, `SUM(tot)`, `MAX(id)`, `unpriced`)
+/// for ETag computation on mutations and unchanged `swarms.get` polls.
+priv fn ds_swarm_usage_watermark_sql(
+    db: SqliteDb,
+    has_task: bool,
+    has_coord: bool,
+) -> str needs { SqliteFfi } {
+    let (cte, where_clause, _) = ds_build_swarm_usage_cte_and_where(db, has_task, has_coord)
+    "$cte SELECT
+        COUNT(*),
+        COALESCE(SUM($DS_USAGE_TOT_EXPR), 0),
+        COALESCE(MAX(usage.id), 0),
+        COALESCE(SUM(CASE WHEN $DS_USAGE_PRICED_COND THEN 0 ELSE 1 END), 0)
+     FROM cand_usage cu
+     JOIN usage ON usage.id = cu.usage_id
+     $where_clause;"
+}
+
+priv fn ds_format_usage_watermark(reqs: i64, tot: i64, max_id: i64, unpriced: i64) -> str {
+    if reqs <= 0 { return "" }
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_i64(reqs)
+    b.push_byte(':')
+    b.push_i64(tot)
+    b.push_byte(':')
+    b.push_i64(max_id)
+    b.push_byte(':')
+    b.push_i64(unpriced)
+    b.into_str_lossy()
+}
+
+/// Lightweight indexed usage watermark query for ETag computation (no `GROUP BY`, no JSON formatting).
+priv fn ds_query_swarm_usage_watermark(
+    db: SqliteDb,
+    state: SwarmState,
+) -> str needs { SqliteFfi } {
+    if !host_sql_has_table(db, "usage") || !host_sql_has_table(db, "conversation") {
+        return ""
+    }
+    let coord_conv = ds_swarm_usage_coord_conv(state)
+    let sql = ds_swarm_usage_watermark_sql(db, !state.task_id.is_empty(), !coord_conv.is_empty())
+    let res: Result<str, ServerError> = try {
+        let stmt = db.prepare(sql)?
+        defer stmt.finalize_quiet()
+        ds_swarm_usage_bind(stmt, state.id, state.task_id, coord_conv)?
+        if stmt.step()? is .Row {
+            let reqs = stmt.column_i64(0)
+            let tot = stmt.column_i64(1)
+            let max_id = stmt.column_i64(2)
+            let unpriced = stmt.column_i64(3)
+            ds_format_usage_watermark(reqs, tot, max_id, unpriced)
+        } else {
+            ""
+        }
+    }
+    match res {
+        .Ok(sig) => sig,
+        .Err(_) => "",
+    }
+}
+
+/// Indexed totals-only query for `swarms.list` / `ds_encode_summary_view` (never formats per-member JSON).
+priv fn ds_query_swarm_usage_total_json(
+    db: SqliteDb,
+    state: SwarmState,
+) -> Option<str> needs { SqliteFfi } {
+    if !host_sql_has_table(db, "usage") || !host_sql_has_table(db, "conversation") {
+        return .None
+    }
+    let coord_conv = ds_swarm_usage_coord_conv(state)
+    let sql = ds_swarm_usage_total_sql(db, !state.task_id.is_empty(), !coord_conv.is_empty())
+    let res: Result<Option<str>, ServerError> = try {
+        let stmt = db.prepare(sql)?
+        defer stmt.finalize_quiet()
+        ds_swarm_usage_bind(stmt, state.id, state.task_id, coord_conv)?
+        if stmt.step()? is .Row {
+            let reqs = stmt.column_i64(0)
+            if reqs <= 0 {
+                .None
+            } else {
+                let t_in = stmt.column_i64(1)
+                let t_out = stmt.column_i64(2)
+                let t_cr = stmt.column_i64(3)
+                let t_cw = stmt.column_i64(4)
+                let t_cw1h = stmt.column_i64(5)
+                let t_reas = stmt.column_i64_opt(6)?
+                let t_tot = stmt.column_i64(7)
+                let t_priced = stmt.column_i64(8)
+                let t_unpriced = stmt.column_i64(9)
+                let cost_text = ds_usage_num_or_zero(stmt.column_text_opt(10)?)
+                let t_crep_r = stmt.column_i64(11)
+                let t_crep_p = stmt.column_i64(12)
+                .Some(ds_encode_usage_totals(
+                    t_in, t_out, t_cr, t_cw, t_cw1h, t_reas, t_tot, reqs,
+                    t_priced, t_unpriced, .Some(cost_text), 0.0, t_crep_r, t_crep_p,
+                ))
+            }
+        } else {
+            .None
+        }
+    }
+    match res {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+/// Queries Swarm total + per-member `TaskTokenTotals` in ONE single indexed `GROUP BY bucket`
+/// SQLite query (PM 200 priority: finite `provider_cost >= 0` including explicit `0.0` beats
+/// `price_known = 1 AND cost >= 0`; zero double-counting via `UNION` of indexed `usage.id` sets).
+/// Covers coordinator runs/chat AND all worker conversations (active, killed, and revived via
+/// `conversation.swarm_id = ?1`). Returns `(swarm_total_json, per_member_map, usage_etag_sig)`.
+priv fn ds_query_swarm_usage(
+    db: SqliteDb,
+    state: SwarmState,
+) -> (Option<str>, Map<str, str>, str) needs { SqliteFfi } {
+    if !host_sql_has_table(db, "usage") || !host_sql_has_table(db, "conversation") {
+        return (.None, Map.new(), "")
+    }
+    let coord_conv = ds_swarm_usage_coord_conv(state)
+    let sql = ds_swarm_usage_grouped_sql(db, !state.task_id.is_empty(), !coord_conv.is_empty())
+
+    let per_member: Map<str, str> = Map.new()
+    let sum_reqs: i64 = 0
+    let sum_in: i64 = 0
+    let sum_out: i64 = 0
+    let sum_cr: i64 = 0
+    let sum_cw: i64 = 0
+    let sum_cw1h: i64 = 0
+    let sum_reas: Option<i64> = .None
+    let sum_tot: i64 = 0
+    let sum_priced: i64 = 0
+    let sum_unpriced: i64 = 0
+    let sum_cost: f64 = 0.0
+    let single_priced_cost_text: Option<str> = .None
+    let priced_buckets: i64 = 0
+    let sum_crep_r: i64 = 0
+    let sum_crep_p: i64 = 0
+    let max_uid: i64 = 0
+
+    let q_res: Result<(), ServerError> = try {
+        let stmt = db.prepare(sql)?
+        defer stmt.finalize_quiet()
+        ds_swarm_usage_bind(stmt, state.id, state.task_id, coord_conv)?
+        while stmt.step()? is .Row {
+            let mname = stmt.column_text(0)?
+            let m_reqs = stmt.column_i64(1)
+            if m_reqs <= 0 { continue }
+            let m_in = stmt.column_i64(2)
+            let m_out = stmt.column_i64(3)
+            let m_cr = stmt.column_i64(4)
+            let m_cw = stmt.column_i64(5)
+            let m_cw1h = stmt.column_i64(6)
+            let m_reas = stmt.column_i64_opt(7)?
+            let m_tot = stmt.column_i64(8)
+            let m_priced = stmt.column_i64(9)
+            let m_unpriced = stmt.column_i64(10)
+            let m_cost = ds_usage_num_or_zero(stmt.column_text_opt(11)?)
+            let m_crep_r = stmt.column_i64(12)
+            let m_crep_p = stmt.column_i64(13)
+            let m_max_id = stmt.column_i64(14)
+
+            sum_reqs += m_reqs
+            sum_in += m_in
+            sum_out += m_out
+            sum_cr += m_cr
+            sum_cw += m_cw
+            sum_cw1h += m_cw1h
+            if m_reas is .Some(rv) {
+                sum_reas = .Some((sum_reas ?? 0i64) + rv)
+            }
+            sum_tot += m_tot
+            sum_priced += m_priced
+            sum_unpriced += m_unpriced
+            if m_priced > 0 {
+                priced_buckets += 1
+                if priced_buckets == 1 {
+                    single_priced_cost_text = .Some(m_cost.clone())
+                } else {
+                    single_priced_cost_text = .None
+                }
+                if (try std.num.parse_f64(m_cost.trim())) is .Ok(v) && v.is_finite() && v >= 0.0 {
+                    sum_cost += v
+                }
+            }
+            sum_crep_r += m_crep_r
+            sum_crep_p += m_crep_p
+            if m_max_id > max_uid { max_uid = m_max_id }
+
+            if !mname.is_empty() {
+                let mj = ds_encode_usage_totals(
+                    m_in, m_out, m_cr, m_cw, m_cw1h, m_reas, m_tot, m_reqs,
+                    m_priced, m_unpriced, .Some(m_cost), 0.0, m_crep_r, m_crep_p,
+                )
+                per_member.insert(mname.clone(), mj)
+            }
+        }
+        ()
+    }
+    if q_res is .Err(_) || sum_reqs <= 0 {
+        return (.None, Map.new(), "")
+    }
+    let total_json = ds_encode_usage_totals(
+        sum_in, sum_out, sum_cr, sum_cw, sum_cw1h, sum_reas, sum_tot, sum_reqs,
+        sum_priced, sum_unpriced, single_priced_cost_text, sum_cost, sum_crep_r, sum_crep_p,
+    )
+    let usage_sig = ds_format_usage_watermark(sum_reqs, sum_tot, max_uid, sum_unpriced)
+    (.Some(total_json), per_member, usage_sig)
+}
+
+priv fn ds_compute_etag_with_usage(state: SwarmState, usage_sig: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(256 + usage_sig.len())
     b.push_str(state.id)
     b.push_byte('|')
     b.push_str(state.title)
@@ -90,7 +511,21 @@ priv fn ds_compute_etag(state: SwarmState) -> str {
         b.push_byte(':')
         b.push_i64(m.last_read_seq)
     }
+    if !usage_sig.is_empty() {
+        b.push_str("|u:")
+        b.push_str(usage_sig)
+    }
     wire_section_rev(b.into_str_lossy())
+}
+
+priv fn ds_compute_etag(state: SwarmState) -> str {
+    ds_compute_etag_with_usage(state, "")
+}
+
+priv fn ds_compute_etag_for_db(db: SqliteDb, state: SwarmState) -> str needs { SqliteFfi } {
+    let usage_sig = ds_query_swarm_usage_watermark(db, state)
+    if usage_sig.is_empty() { return ds_compute_etag(state) }
+    ds_compute_etag_with_usage(state, usage_sig)
 }
 
 priv fn ds_is_current_active(reg: SwarmRegistry, state: SwarmState) -> bool {
@@ -291,6 +726,7 @@ priv fn ds_encode_summary_view(db: SqliteDb, rt: HostRuntimeState, state: SwarmS
     let asks = swarm_open_asks(state, raw_states)
     let counts_json = ds_encode_counts_from_map(state, snap_states)
     let done_json = ds_encode_done_view(state, now_ms)
+    let usage_total_opt = ds_query_swarm_usage_total_json(db, state)
     let created = if state.created_at > 0 { state.created_at } else { now_ms }
     let updated = if state.updated_at > 0 { state.updated_at } else { created }
 
@@ -343,6 +779,8 @@ priv fn ds_encode_summary_view(db: SqliteDb, rt: HostRuntimeState, state: SwarmS
     out.push_i64(created)
     out.push_str(",\"updatedAt\":")
     out.push_i64(updated)
+    out.push_str(",\"usage\":")
+    match usage_total_opt { .Some(uj) => out.push_str(uj), .None => out.push_str("null") }
     out.push_byte('}')
     out.into_str_lossy()
 }
@@ -490,7 +928,7 @@ priv fn ds_handle_get(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     domain_swarms_restore_from_db(db, mut rt)
 
     let swarm_id: Option<str> = match host_json_opt_nullable_str(doc, "swarmId") {
@@ -568,10 +1006,14 @@ priv fn ds_handle_get(
     }
     rt.subs.swarms.register(state)
 
-    let etag = ds_compute_etag(state)
-    if req_etag is .Some(et) && !et.is_empty() && et == etag {
-        return .Ok { result_json: "{\"unchanged\":true,\"etag\":${std.json.encode<str>(etag)}}", events: [] }
+    if req_etag is .Some(et) && !et.is_empty() {
+        let fast_etag = ds_compute_etag_for_db(db, state)
+        if et == fast_etag {
+            return .Ok { result_json: "{\"unchanged\":true,\"etag\":${std.json.encode<str>(fast_etag)}}", events: [] }
+        }
     }
+    let (usage_total_opt, member_usage_map, usage_sig) = ds_query_swarm_usage(db, state)
+    let etag = ds_compute_etag_with_usage(state, usage_sig)
 
     let coord_conv = ""
     let me: Option<str> = .None
@@ -642,7 +1084,9 @@ priv fn ds_handle_get(
         if i > 0 { out.push_byte(',') }
         out.push_i64(asks[i])
     }
-    out.push_str("]},\"members\":[")
+    out.push_str("],\"usage\":")
+    match usage_total_opt { .Some(uj) => out.push_str(uj), .None => out.push_str("null") }
+    out.push_str("},\"members\":[")
     for mi in 0..state.members.len() {
         if mi > 0 { out.push_byte(',') }
         let m = state.members[mi]
@@ -687,6 +1131,12 @@ priv fn ds_handle_get(
         host_json_write_opt_str(mut mw, "workdir", m.workdir)
         host_json_write_opt_str(mut mw, "branch", m.branch)
         mw.field_i64("joinedAt", joined)
+        let mu = member_usage_map.get(m.name) ?? ""
+        if !mu.is_empty() {
+            mw.field_raw("usage", mu) ?? mw.field_null("usage")
+        } else {
+            mw.field_null("usage")
+        }
         mw.end_object()
         out.push_str(mw.finish())
     }
@@ -724,7 +1174,7 @@ priv fn ds_handle_post(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     domain_swarms_restore_from_db(db, mut rt)
 
     let swarm_id = match host_json_opt_nullable_str(doc, "swarmId") {
@@ -774,11 +1224,13 @@ priv fn ds_handle_post(
     let body = swarm_truncate16(raw_text, SWARM_POST_TEXT_MAX)
     let resolved = swarm_resolve_mentions(state, "you", body)
     let (seq, reopened) = swarm_append_post_full(mut state, "you", body, resolved.to, resolved.all, channel_opt, "", now_ms)
+    let post = SwarmPost { seq, agent: "you", text: body, to: resolved.to, kind: "", time_ms: now_ms, all_flag: resolved.all, channel: channel_opt }
     if reopened { ds_reopen_task_on_swarm_reopened(db, state.task_id, now_ms) }
     rt.subs.swarms.register(state)
     if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    let _ = domain_swarms_wake_waiters_for_post(db, mut rt, state.id, post.clone(), now_ms)
     if (try domain_swarms_dispatch_pending_wakes(db, mut rt, state.id, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
@@ -786,12 +1238,9 @@ priv fn ds_handle_post(
         .Some(li) => rt.subs.swarms.swarms[li].clone(),
         .None => state,
     }
-    let post = SwarmPost { seq, agent: "you", text: body, to: resolved.to, kind: "", time_ms: now_ms, all_flag: resolved.all, channel: channel_opt }
     let post_json = ds_encode_post_view(post, now_ms)
-    let etag = ds_compute_etag(latest)
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(latest), at_ms: now_ms },
-    ]
+    let etag = ds_compute_etag_for_db(db, latest)
+    let evs: Vec<HostWireOutboundEvent> = [domain_swarms_changed_event(latest, now_ms)]
     .Ok { result_json: "{\"post\":$post_json,\"etag\":${std.json.encode<str>(etag)}}", events: move evs }
 }
 
@@ -860,7 +1309,11 @@ priv fn ds_handle_kill(
         }
     }
     let _ = swarm_append_post_full(mut state, "you", "Killed ${names_joined.into_str_lossy()}.", [], false, .None, "system", now_ms)
+    let kill_tail = if state.next_seq > 1 { state.next_seq - 1 } else { 0 }
     rt.subs.swarms.register(state)
+    for k in 0..killed_names.len() {
+        let _ = domain_swarms_cancel_waiters(mut rt, state.id, .Some(killed_names[k].clone()), kill_tail)
+    }
     if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
@@ -875,15 +1328,13 @@ priv fn ds_handle_kill(
         let _ = domain_swarms_cleanup_working_copy(db, rt, state.machine_id, state.task_cwd, wd, br, did)
     }
 
-    let etag = ds_compute_etag(state)
+    let etag = ds_compute_etag_for_db(db, state)
     let w = std.json.Writer.with_capacity(160)
     w.begin_object()
     host_json_write_str_array(mut w, "killed", killed_names)
     w.field_str("etag", etag)
     w.end_object()
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(state), at_ms: now_ms },
-    ]
+    let evs: Vec<HostWireOutboundEvent> = [domain_swarms_changed_event(state, now_ms)]
     .Ok { result_json: w.finish(), events: move evs }
 }
 
@@ -986,6 +1437,7 @@ priv fn ds_handle_end(
         if state.stop_board_tail > state.members[i].last_read_seq { state.members[i].last_read_seq = state.stop_board_tail }
     }
     rt.subs.swarms.register(state)
+    let _ = domain_swarms_cancel_waiters(mut rt, state.id, .None, done_seq)
     if (try ds_persist_board_tail_cursors(db, state, done_seq, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
@@ -993,7 +1445,7 @@ priv fn ds_handle_end(
         return .Err { message: m, problem_code: .Some(c) }
     }
 
-    let etag = ds_compute_etag(state)
+    let etag = ds_compute_etag_for_db(db, state)
     let w = std.json.Writer.with_capacity(224)
     w.begin_object()
     w.key("done")
@@ -1004,9 +1456,7 @@ priv fn ds_handle_end(
     w.end_object()
     w.field_str("etag", etag)
     w.end_object()
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(state), at_ms: now_ms },
-    ]
+    let evs: Vec<HostWireOutboundEvent> = [domain_swarms_changed_event(state, now_ms)]
     .Ok { result_json: w.finish(), events: move evs }
 }
 
@@ -1020,7 +1470,7 @@ priv fn ds_handle_bind_coordinator(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let task_id = match host_json_opt_nullable_str(doc, "taskId") {
         .Ok(.Some(.Some(v))) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "bindCoordinator requires taskId", problem_code: .Some("invalid_args") },
@@ -1050,9 +1500,7 @@ priv fn ds_handle_bind_coordinator(
             w.field_str("coordinatorSessionId", coord_sid)
             w.field_str("taskCwd", st.task_cwd)
             w.end_object()
-            let evs: Vec<HostWireOutboundEvent> = [
-                HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(st), at_ms: now_ms },
-            ]
+            let evs: Vec<HostWireOutboundEvent> = [domain_swarms_changed_event(st, now_ms)]
             .Ok { result_json: w.finish(), events: move evs }
         },
         .Err((code, message)) => .Err { message, problem_code: .Some(code) },
@@ -1125,7 +1573,7 @@ priv fn ds_handle_add(
             let base = w.finish()
             let body = "${host_str_slice(base, 0, base.len() - 1)},\"wake\":$wake_json}"
             let evs: Vec<HostWireOutboundEvent> = match ds_find_active_index_by_id(rt.subs.swarms, res.swarm_id) {
-                .Some(si) => [HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(rt.subs.swarms.swarms[si]), at_ms: now_ms }],
+                .Some(si) => [domain_swarms_changed_event(rt.subs.swarms.swarms[si], now_ms)],
                 .None => [],
             }
             .Ok { result_json: body, events: move evs }
@@ -1139,7 +1587,7 @@ priv fn ds_handle_member_post(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let swarm_id = match host_json_opt_nullable_str(doc, "swarmId") {
         .Ok(.Some(.Some(v))) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "memberPost requires swarmId", problem_code: .Some("invalid_args") },
@@ -1176,7 +1624,7 @@ priv fn ds_handle_member_post(
             let base = w.finish()
             let body = "${host_str_slice(base, 0, base.len() - 1)},\"wake\":$wake_json}"
             let evs: Vec<HostWireOutboundEvent> = match ds_find_active_index_by_id(rt.subs.swarms, swarm_id) {
-                .Some(si) => [HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(rt.subs.swarms.swarms[si]), at_ms: now_ms }],
+                .Some(si) => [domain_swarms_changed_event(rt.subs.swarms.swarms[si], now_ms)],
                 .None => [],
             }
             .Ok { result_json: body, events: move evs }
@@ -1190,7 +1638,7 @@ priv fn ds_handle_status(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     domain_swarms_restore_from_db(db, mut rt)
     let swarm_id = match host_json_opt_nullable_str(doc, "swarmId") {
         .Ok(.Some(.Some(v))) if !v.trim().is_empty() => v.trim(),
@@ -1283,7 +1731,7 @@ priv fn ds_handle_stop_all(
             host_json_write_str_array(mut w, "stoppedWorkerConversationIds", plan.active_worker_conv_ids)
             w.end_object()
             let evs: Vec<HostWireOutboundEvent> = match ds_find_active_index_by_id(rt.subs.swarms, swarm_id) {
-                .Some(si) => [HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(rt.subs.swarms.swarms[si]), at_ms: now_ms }],
+                .Some(si) => [domain_swarms_changed_event(rt.subs.swarms.swarms[si], now_ms)],
                 .None => [],
             }
             .Ok { result_json: w.finish(), events: move evs }
@@ -1339,7 +1787,7 @@ priv fn ds_handle_owner_lifecycle(
     if action == "enableForTask" {
         let tid = acp_json_opt_str(doc, "taskId") ?? ""
         return match domain_swarms_enable_for_task(db, mut rt, tid, now_ms) {
-            .Ok(st) => .Ok { result_json: "{\"swarmId\":${std.json.encode<str>(st.id)}}", events: [HostWireOutboundEvent { target: "swarms", name: "swarm_changed", data_json: ds_encode_changed_event(st), at_ms: now_ms }] },
+            .Ok(st) => .Ok { result_json: "{\"swarmId\":${std.json.encode<str>(st.id)}}", events: [domain_swarms_changed_event(st, now_ms)] },
             .Err((c, m)) => .Err { message: m, problem_code: .Some(c) },
         }
     }
@@ -1465,37 +1913,105 @@ pub fn domain_swarms_dispatch(
     .Some(ds_handle_owner_lifecycle(db, mut rt, action, doc, now_ms))
 }
 
-/// Enables Swarm mode on a task (persisting `SwarmState` durably to SQLite; rejects Bug Review/plan/archived).
+/// Enables Swarm mode on a task, unifying eligibility checks with `isTaskSwarmSwitchable`:
+/// rejects Bug Review tasks, any regular child task (including archived/cancelled, excluding
+/// only the task's own bug-review subtask), archived/done/cancelled tasks, missing/archived
+/// projects, and missing/system-role executors. Idempotent on active tasks already in `'swarm'`.
 pub fn domain_swarms_enable_for_task(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     task_id: str,
     now_ms: i64,
-) -> Result<SwarmState, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+) -> Result<SwarmState, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let tid = task_id.trim()
     if tid.is_empty() { return .Err(("invalid_args", "taskId is required")) }
-    if host_sql_has_table(db, "task_bug_review") {
+    let q = match try db.prepare(
+        "SELECT status, archived_at, execution_mode, assignee_agent, created_by_agent, project_id
+         FROM task WHERE id = ?1 LIMIT 1;",
+    ) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    defer q.finalize_quiet()
+    if (try q.bind_text(1, tid)) is .Err(err) { return .Err(("db_error", err.format())) }
+    match try q.step() {
+        .Ok(.Row) => (),
+        .Ok(.Done) => return .Err(("not_found", "Task '$tid' not found.")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let status = match try q.column_text(0) { .Ok(v) => v, .Err(_) => "" }
+    let archived_at: Option<i64> = match try q.column_i64_opt(1) { .Ok(v) => v, .Err(_) => .None }
+    let exec_mode = match try q.column_text(2) { .Ok(v) => v, .Err(_) => "single" }
+    let assignee: Option<str> = match try q.column_text_opt(3) { .Ok(v) => v, .Err(_) => .None }
+    let creator: Option<str> = match try q.column_text_opt(4) { .Ok(v) => v, .Err(_) => .None }
+    let proj_id: Option<str> = match try q.column_text_opt(5) { .Ok(v) => v, .Err(_) => .None }
+
+    if archived_at.is_some() || status == "done" || status == "cancelled" {
+        return .Err(("swarm_not_eligible", "Task is archived, done, or cancelled."))
+    }
+    let has_br_table = host_sql_has_table(db, "task_bug_review")
+    if has_br_table {
         let is_br = match try host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_bug_review WHERE review_task_id = ?1;", tid) {
             .Ok(.Some(n)) => n > 0, _ => false,
         }
         if is_br { return .Err(("swarm_not_eligible", "Bug Review tasks cannot switch to Swarm mode.")) }
     }
-    let child_cnt = match try host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task WHERE parent_id = ?1 AND archived_at IS NULL;", tid) {
-        .Ok(.Some(n)) => n, _ => 0,
-    }
-    if child_cnt > 0 { return .Err(("swarm_not_eligible", "Plan tasks with subtasks cannot switch to Swarm mode.")) }
-    let up_res = try {
-        let up = db.prepare("UPDATE task SET execution_mode = 'swarm', updated_at = ?2 WHERE id = ?1 AND archived_at IS NULL AND status NOT IN ('done', 'cancelled');")?
-        defer up.finalize_quiet()
-        up.bind_text(1, tid)?
-        up.bind_i64(2, now_ms)?
-        let _ = up.step()?
-        db.query_i64("SELECT changes();")?
-    }
-    match up_res {
-        .Ok(0i64) => return .Err(("swarm_not_eligible", "Task is missing, archived, done, or cancelled.")),
-        .Err(err) => return .Err(("db_error", err.format())),
-        .Ok(_) => (),
+    if exec_mode != "swarm" {
+        let regular_child_sql = if has_br_table {
+            "SELECT COUNT(*) FROM task c
+             WHERE c.parent_id = ?1
+               AND c.id NOT IN (SELECT review_task_id FROM task_bug_review WHERE task_id = ?1 AND review_task_id IS NOT NULL);"
+        } else {
+            "SELECT COUNT(*) FROM task c WHERE c.parent_id = ?1;"
+        }
+        let child_cnt = match try host_sql_query_opt_i64_1(db, regular_child_sql, tid) {
+            .Ok(.Some(n)) => n, _ => 0,
+        }
+        if child_cnt > 0 { return .Err(("swarm_not_eligible", "Plan tasks with subtasks cannot switch to Swarm mode.")) }
+
+        let executor = match assignee { .Some(a) if !a.trim().is_empty() => a.trim(), _ => (creator ?? "").trim() }
+        if executor.is_empty() {
+            return .Err(("swarm_not_eligible", "Task must have an executor to switch to Swarm mode."))
+        }
+        if host_sql_has_table(db, "agent") {
+            let ag_ok = match try host_sql_exists_1(
+                db,
+                "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL AND system_role IS NULL LIMIT 1;",
+                executor,
+            ) {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+            if !ag_ok {
+                return .Err(("swarm_not_eligible", "Task executor is missing, deleted, or not an ordinary agent."))
+            }
+        }
+        let .Some(pid) = proj_id else {
+            return .Err(("swarm_not_eligible", "Task must belong to an active project to switch to Swarm mode."))
+        }
+        if pid.trim().is_empty() {
+            return .Err(("swarm_not_eligible", "Task must belong to an active project to switch to Swarm mode."))
+        }
+        if host_sql_has_table(db, "project") {
+            match try host_db_get_project(db, pid.trim()) {
+                .Ok(.Some(pr)) if !pr.archived => (),
+                .Ok(_) => return .Err(("swarm_not_eligible", "Task project is missing or archived.")),
+                .Err(err) => return .Err(("db_error", err.format())),
+            }
+        }
+        let up_res = try {
+            let up = db.prepare("UPDATE task SET execution_mode = 'swarm', updated_at = ?2 WHERE id = ?1 AND archived_at IS NULL AND status NOT IN ('done', 'cancelled');")?
+            defer up.finalize_quiet()
+            up.bind_text(1, tid)?
+            up.bind_i64(2, now_ms)?
+            let _ = up.step()?
+            db.query_i64("SELECT changes();")?
+        }
+        match up_res {
+            .Ok(0i64) => return .Err(("swarm_not_eligible", "Task is missing, archived, done, or cancelled.")),
+            .Err(err) => return .Err(("db_error", err.format())),
+            .Ok(_) => (),
+        }
     }
     domain_swarms_bind_task_coordinator(db, mut rt, tid, .None, now_ms)
 }
@@ -1553,6 +2069,7 @@ pub fn domain_swarms_retire_by_task(
             .Err(err) => return .Err(("db_error", err.format())),
         }
         rt.subs.swarms.register(state)
+        let _ = domain_swarms_cancel_waiters(mut rt, state.id, .None, plan.board_tail)
         for id in plan.cancelled_replies {
             host_tx_vec_remove(mut rt.pending_replies, id)
             let _ = rt.cancelled_turns.insert(id.clone())

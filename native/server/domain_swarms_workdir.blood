@@ -140,6 +140,19 @@ pub fn domain_swarms_is_path_within(candidate: str, root: str) -> bool {
     c.len() > r.len() && host_starts_with(c, r) && c.byte(r.len()) == '/'
 }
 
+/// Returns `true` when `machine_id` is empty, `"primary"`, or resolves to the local primary machine row.
+pub fn dsw_is_primary_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> bool needs { SqliteFfi } {
+    let mid = machine_id.trim()
+    if mid.is_empty() || mid == "primary" { return true }
+    match try host_sql_is_primary_machine(db, mid) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
 // ============================================================================
 // LayerFS Task Directory & Execution CWD Resolution (`task-policy.ts`)
 // ============================================================================
@@ -362,10 +375,7 @@ pub fn domain_swarms_resolve_allowed_cwd(
             }
         }
     }
-    let is_primary = machine_id.is_empty() || match try host_sql_is_primary_machine(db, machine_id) {
-        .Ok(v) => v,
-        .Err(_) => machine_id == "primary",
-    }
+    let is_primary = dsw_is_primary_machine(db, machine_id)
     if is_primary {
         return domain_swarms_validate_local_cwd(raw_cwd, rt.subs.data_dir, allowed, trusted, anchor_cwd)
     }
@@ -400,11 +410,10 @@ pub fn domain_swarms_resolve_allowed_cwd(
     if real_cand.is_empty() {
         return .Err(("bad_cwd", "working directory must be an existing directory"))
     }
-    let remote_data_dir = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
-        .Ok((client, spec)) => {
-            let home = if !client.hello.home.is_empty() { client.hello.home.clone() } else { spec.remote_home ?? "" }
-            client.close()
-            if home.is_empty() { "" } else { "${dsw_strip_trailing_slashes(home)}/.yuki-remote" }
+    let remote_data_dir = match dsw_remote_home(db, rt, machine_id) {
+        .Ok(home) => {
+            let hc = dsw_strip_trailing_slashes(home)
+            if hc == "/" { "/.yuki-remote" } else { "$hc/.yuki-remote" }
         },
         .Err(_) => "",
     }
@@ -422,22 +431,69 @@ priv struct DswGitOut {
     stderr: str
 }
 
-priv fn dsw_run_git_local(args: Vec<str>, cwd: str, timeout_ms: u64) -> DswGitOut needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
-    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
-    std.sys.in_dir(mut cmd, cwd)
-    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
-    let out = match try std.sys.Process.run_status(cmd) {
+priv fn dsw_run_git_local(
+    args: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+) -> DswGitOut needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out = match try ws_git_run(cwd, args, timeout_ms) {
         .Ok(o) => o,
-        .Err(err) => return DswGitOut { ok: false, refused: false, stdout: "", stderr: err.kind.message() },
+        .Err(err) => return DswGitOut { ok: false, refused: false, stdout: "", stderr: err.format() },
     }
     if out.timed_out {
         return DswGitOut { ok: false, refused: false, stdout: "", stderr: "git timed out" }
     }
-    match out.status {
-        .Code { code: 0u8 } => DswGitOut { ok: true, refused: false, stdout: out.stdout, stderr: out.stderr.trim() },
-        .Code { code } => DswGitOut { ok: false, refused: code == 128u8, stdout: out.stdout, stderr: out.stderr.trim() },
-        _ => DswGitOut { ok: false, refused: false, stdout: out.stdout, stderr: out.stderr.trim() },
+    DswGitOut {
+        ok: out.ok,
+        refused: out.exit_code == 128i32,
+        stdout: out.stdout.into_str_lossy(),
+        stderr: out.stderr_retained.trim(),
+    }
+}
+
+priv fn dsw_encode_git_remote_params(args: Vec<str>, cwd: str, timeout_ms: u64) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    host_json_write_str_array(mut w, "args", args)
+    w.field_str("cwd", cwd)
+    w.field_u64("limitMs", timeout_ms)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dsw_parse_git_remote_reply(raw: str) -> DswGitOut {
+    match host_json_with_object(raw, { doc =>
+        let has_canonical = acp_json_opt_field(doc, "code").is_some()
+            || acp_json_opt_field(doc, "timedOut").is_some()
+            || acp_json_opt_field(doc, "tooMuch").is_some()
+            || acp_json_opt_field(doc, "missing").is_some()
+        if !has_canonical {
+            DswGitOut { ok: false, refused: false, stdout: "", stderr: "malformed remote git response" }
+        } else {
+            let code_opt = acp_json_opt_i64(doc, "code")
+            let timed_out = acp_json_bool_or(doc, "timedOut", false)
+            let too_much = acp_json_bool_or(doc, "tooMuch", false)
+            let missing = acp_json_bool_or(doc, "missing", false)
+            let stdout = acp_json_opt_str(doc, "stdout") ?? ""
+            let raw_err = (acp_json_opt_str(doc, "stderr") ?? "").trim()
+            let ok = code_opt == .Some(0i64) && !timed_out && !too_much && !missing
+            let refused = !timed_out && !too_much && !missing && code_opt == .Some(128i64)
+            let stderr = if !raw_err.is_empty() {
+                raw_err
+            } else if timed_out {
+                "git timed out"
+            } else if too_much {
+                "git output exceeded limit"
+            } else if missing {
+                "git is not installed on the remote machine"
+            } else {
+                ""
+            }
+            DswGitOut { ok, refused, stdout, stderr }
+        }
+    }) {
+        .Ok(res) => res,
+        .Err(_) => DswGitOut { ok: false, refused: false, stdout: "", stderr: "malformed remote git response" },
     }
 }
 
@@ -449,26 +505,230 @@ priv fn dsw_run_git_remote(
     cwd: str,
     timeout_ms: u64,
 ) -> DswGitOut needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let w = std.json.Writer.with_capacity(256)
+    let params = dsw_encode_git_remote_params(args, cwd, timeout_ms)
+    match ssh_remote_machine_rpc(db, rt, machine_id, "git.run", params, timeout_ms, .None) {
+        .Ok((raw, _)) => dsw_parse_git_remote_reply(raw),
+        .Err((_, msg)) => DswGitOut { ok: false, refused: false, stdout: "", stderr: msg },
+    }
+}
+
+priv fn dsw_is_unknown_places_op(code: str, msg: str) -> bool {
+    let low = host_ascii_lower(msg)
+    code == "unsupported"
+        || low.contains("unknown places op")
+        || low.contains("unknown op")
+}
+
+priv struct DswRemoteStatDir {
+    exists: bool
+    is_dir: bool
+    is_symlink: bool
+    identity: Option<SwarmDirIdentity>
+    real_path: Option<str>
+}
+
+priv fn dsw_parse_stat_dir_value(val_json: str) -> Option<DswRemoteStatDir> {
+    let parsed: Result<Option<DswRemoteStatDir>, str> = host_json_with_object(val_json, { doc =>
+        if acp_json_opt_field(doc, "exists").is_none() {
+            let none_res: Option<DswRemoteStatDir> = .None
+            none_res
+        } else {
+            let exists = acp_json_bool_or(doc, "exists", false)
+            let is_dir = acp_json_bool_or(doc, "isDir", false)
+            let is_symlink = acp_json_bool_or(doc, "isSymlink", false)
+            let identity: Option<SwarmDirIdentity> = match (rws_json_opt_u64_flex(doc, "dev"), rws_json_opt_u64_flex(doc, "ino")) {
+                (.Ok(.Some(d)), .Ok(.Some(i))) if i != 0u64 => .Some(SwarmDirIdentity { dev: d, ino: i }),
+                _ => .None,
+            }
+            let real_path = acp_json_opt_str(doc, "realPath")
+            let ok_res: Option<DswRemoteStatDir> = .Some(DswRemoteStatDir { exists, is_dir, is_symlink, identity, real_path })
+            ok_res
+        }
+    })
+    match parsed { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn dsw_remote_stat_dir(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    path: str,
+) -> Result<DswRemoteStatDir, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(path.len() + 48)
     w.begin_object()
-    host_json_write_str_array(mut w, "args", args)
-    w.field_str("cwd", cwd)
-    w.field_u64("timeoutMs", timeout_ms)
+    w.field_str("op", "statDir")
+    w.field_str("path", path)
     w.end_object()
-    match ssh_remote_machine_rpc(db, rt, machine_id, "git.run", w.finish(), timeout_ms, .None) {
-        .Ok((raw, _)) => {
-            match host_json_with_object(raw, { doc =>
-                let ok = acp_json_bool_or(doc, "ok", false)
-                let why = acp_json_opt_str(doc, "why") ?? ""
-                let stdout = acp_json_opt_str(doc, "stdout") ?? ""
-                let said = acp_json_opt_str(doc, "said") ?? acp_json_opt_str(doc, "stderr") ?? ""
-                DswGitOut { ok, refused: why == "refused", stdout, stderr: said }
-            }) {
-                .Ok(res) => res,
-                .Err(_) => DswGitOut { ok: false, refused: false, stdout: "", stderr: "malformed remote git response" },
+    match dpl_remote_places_serve_raw(db, rt, machine_id, w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS) {
+        .Ok(val_json) => match dsw_parse_stat_dir_value(val_json) {
+            .Some(st) => .Ok(st),
+            .None => .Err(("other", "malformed remote statDir response")),
+        },
+        .Err((code, msg)) => {
+            if !dsw_is_unknown_places_op(code, msg) {
+                return .Err((code, msg))
+            }
+            // Fallback to `places.serve` `resolve` on older remote daemons without `statDir`.
+            let rw = std.json.Writer.with_capacity(path.len() + 48)
+            rw.begin_object()
+            rw.field_str("op", "resolve")
+            rw.field_str("path", path)
+            rw.end_object()
+            match dpl_remote_places_serve_raw(db, rt, machine_id, rw.finish(), SWARM_GIT_PROBE_TIMEOUT_MS) {
+                .Ok(rjson) => {
+                    let parsed: Result<DswRemoteStatDir, str> = host_json_with_object(rjson, { doc =>
+                        let exists = acp_json_bool_or(doc, "exists", false)
+                        let is_dir = acp_json_bool_or(doc, "directory", false)
+                        let real_path = acp_json_opt_str(doc, "realPath")
+                        DswRemoteStatDir { exists, is_dir, is_symlink: false, identity: .None, real_path }
+                    })
+                    match parsed {
+                        .Ok(st) => .Ok(st),
+                        .Err(_) => .Err(("other", "malformed remote resolve response")),
+                    }
+                },
+                .Err(e) => .Err(e),
             }
         },
-        .Err((_, msg)) => DswGitOut { ok: false, refused: false, stdout: "", stderr: msg },
+    }
+}
+
+priv fn dsw_remote_home(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok((client, spec)) => {
+            let home = if !client.hello.home.is_empty() { client.hello.home.clone() } else { spec.remote_home ?? "" }
+            client.close()
+            if home.trim().is_empty() {
+                .Err(("git_failed", "remote machine home directory is unavailable"))
+            } else {
+                .Ok(home)
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn dsw_encode_remove_swarm_workdir_op(
+    path: str,
+    expected_id_opt: Option<SwarmDirIdentity>,
+) -> str {
+    let w = std.json.Writer.with_capacity(path.len() + 96)
+    w.begin_object()
+    w.field_str("op", "removeSwarmWorkdir")
+    w.field_str("path", path)
+    if expected_id_opt is .Some(exp) && exp.ino != 0u64 {
+        w.field_u64("expectedDev", exp.dev)
+        w.field_u64("expectedIno", exp.ino)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dsw_remote_remove_swarm_workdir(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    path: str,
+    expected_id_opt: Option<SwarmDirIdentity>,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let op_json = dsw_encode_remove_swarm_workdir_op(path, expected_id_opt)
+    match dpl_remote_places_serve_raw(db, rt, machine_id, op_json, SWARM_GIT_PROBE_TIMEOUT_MS) {
+        .Ok(val_json) => {
+            match host_json_with_object(val_json, { doc =>
+                acp_json_bool_or(doc, "removed", false)
+            }) {
+                .Ok(removed) => removed,
+                .Err(_) => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Reads `(dev, ino)` directory identity on either the local primary machine or a remote SSH machine.
+/// - Primary: returns `.Ok(.Some(id))` on a valid non-symlink directory, or `.Err(("bad_cwd", ...))` if missing/unreadable/symlink.
+/// - Remote: uses `places.serve` `statDir` (falling back to `resolve` on older daemons, which returns `.Ok(.None)` when `exists && isDir`),
+///   returning `.Err(("bad_cwd", ...))` if missing/not-dir/symlink or propagating RPC errors.
+pub fn domain_swarms_read_dir_identity_for_machine(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    path: str,
+) -> Result<Option<SwarmDirIdentity>, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if dsw_is_primary_machine(db, machine_id) {
+        return match swarm_read_dir_identity(path) {
+            .Some(id) => .Ok(.Some(id)),
+            .None => .Err(("bad_cwd", "working directory '$path' is missing, unreadable, or a symlink")),
+        }
+    }
+    let .Some(norm) = swarm_normalize_dir_path(path) else {
+        return .Err(("bad_cwd", "working directory '$path' is missing, unreadable, or a symlink"))
+    }
+    let st = match dsw_remote_stat_dir(db, rt, machine_id, norm) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if st.is_symlink {
+        return .Err(("bad_cwd", "working directory '$path' is a symlink"))
+    }
+    if !st.exists || !st.is_dir {
+        return .Err(("bad_cwd", "working directory '$path' is missing or not a directory"))
+    }
+    .Ok(st.identity)
+}
+
+/// Checks a swarm member's working directory health on either primary (local `std.sys.Fs`) or
+/// remote SSH (`places.serve` `statDir` with `resolve` fallback, never touching local `std.sys.Fs`).
+pub fn domain_swarms_check_member_dir_health_for_machine(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    state: SwarmState,
+    member_name: str,
+) -> SwarmDirHealth needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if dsw_is_primary_machine(db, state.machine_id) {
+        return swarm_check_member_dir_health(state, member_name)
+    }
+    let m_idx: Option<u64> = .None
+    for i in 0..state.members.len() {
+        if state.members[i].name == member_name { m_idx = .Some(i); break }
+    }
+    let .Some(idx) = m_idx else { return .MissingPath }
+    let m = state.members[idx]
+    let eff_cwd = match m.workdir {
+        .Some(wd) if !wd.is_empty() => wd.clone(),
+        _ => if !m.cwd.is_empty() { m.cwd.clone() } else { state.task_cwd.clone() },
+    }
+    let .Some(norm) = swarm_normalize_dir_path(eff_cwd) else { return .MissingPath }
+    let st = match dsw_remote_stat_dir(db, rt, state.machine_id, norm) {
+        .Ok(s) => s,
+        .Err(_) => return .MissingOrUnreadable { path: eff_cwd },
+    }
+    if st.is_symlink {
+        return .SymlinkReplaced { path: eff_cwd }
+    }
+    if !st.exists || !st.is_dir {
+        return .MissingOrUnreadable { path: eff_cwd }
+    }
+    match st.identity {
+        .Some(live_id) => {
+            if m.dir_identity is .Some(expected) && expected.ino != 0u64 {
+                if live_id.dev != expected.dev || live_id.ino != expected.ino {
+                    return .IdentityChanged { path: eff_cwd, expected, actual: live_id }
+                }
+            }
+            .Valid { path: eff_cwd, identity: live_id }
+        },
+        .None => {
+            let preserved = match m.dir_identity {
+                .Some(prev) => prev,
+                .None => SwarmDirIdentity { dev: 0u64, ino: 0u64 },
+            }
+            .Valid { path: eff_cwd, identity: preserved }
+        },
     }
 }
 
@@ -513,7 +773,7 @@ priv fn dsw_canonical_compare(raw: str, is_primary: bool) -> str needs { std.sys
     dsw_strip_trailing_slashes(resolved)
 }
 
-priv fn dsw_remote_mkdir_segments(
+priv fn dsw_remote_mkdir_parent_segments(
     db: SqliteDb,
     rt: HostRuntimeState,
     machine_id: str,
@@ -529,16 +789,61 @@ priv fn dsw_remote_mkdir_segments(
         w.field_str("parent", cur)
         w.field_str("name", seg)
         w.end_object()
-        let _ = dpl_remote_places_serve_raw(db, rt, machine_id, w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS)
-        cur = "$cur/$seg"
+        match dpl_remote_places_serve_raw(db, rt, machine_id, w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS) {
+            .Ok(_) => (),
+            .Err((code, _)) if code == "exists" => (),
+            .Err((_, msg)) => return .Err(("git_failed", "failed to create remote working copy parent $cur/$seg: $msg")),
+        }
+        cur = if cur == "/" { "/$seg" } else { "$cur/$seg" }
     }
     .Ok(cur)
+}
+
+priv fn dsw_remote_reserve_dir(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    parent: str,
+    name: str,
+) -> Result<Option<SwarmDirIdentity>, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(parent.len() + name.len() + 64)
+    w.begin_object()
+    w.field_str("op", "mkdir")
+    w.field_str("parent", parent)
+    w.field_str("name", name)
+    w.end_object()
+    let dest = if parent == "/" { "/$name" } else { "$parent/$name" }
+    if dpl_remote_places_serve_raw(db, rt, machine_id, w.finish(), SWARM_GIT_PROBE_TIMEOUT_MS) is .Err((_, msg)) {
+        return .Err(("git_failed", "failed to reserve working copy directory $dest: $msg"))
+    }
+    match domain_swarms_read_dir_identity_for_machine(db, rt, machine_id, dest) {
+        .Ok(id_opt) => .Ok(id_opt),
+        .Err((_, msg)) => .Err(("git_failed", "Cannot verify remote working copy directory $dest: $msg")),
+    }
 }
 
 priv fn dsw_rollback_reserved_dir(dest: str, rid: SwarmDirIdentity) -> bool needs { std.sys.Fs } {
     match try swarm_safe_rollback_dir(dest, rid) {
         .Ok(_) => true,
         .Err(_) => false,
+    }
+}
+
+priv fn dsw_rollback_reserved_dir_for_machine(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    is_primary: bool,
+    machine_id: str,
+    dest: str,
+    reserved_id: Option<SwarmDirIdentity>,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_primary {
+        match reserved_id {
+            .Some(rid) => dsw_rollback_reserved_dir(dest, rid),
+            .None => false,
+        }
+    } else {
+        dsw_remote_remove_swarm_workdir(db, rt, machine_id, dest, reserved_id)
     }
 }
 
@@ -551,7 +856,10 @@ pub fn domain_swarms_prepare_working_copy(
     req: SwarmWorkingCopyReq,
 ) -> Result<SwarmWorkingCopyRes, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if req.workspace == .Inherit {
-        let id = swarm_read_dir_identity(req.base_cwd)
+        let id: Option<SwarmDirIdentity> = match domain_swarms_read_dir_identity_for_machine(db, rt, req.machine_id, req.base_cwd) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
         return .Ok(SwarmWorkingCopyRes { cwd: req.base_cwd.clone(), dir_identity: id })
     }
     let base_cwd = req.base_cwd.trim()
@@ -561,10 +869,7 @@ pub fn domain_swarms_prepare_working_copy(
     if !dsw_is_safe_segment(req.swarm_id) || !dsw_is_safe_segment(req.member_name) {
         return .Err(("git_failed", "swarmId and memberName must be valid single directory names"))
     }
-    let is_primary = req.machine_id.is_empty() || match try host_sql_is_primary_machine(db, req.machine_id) {
-        .Ok(v) => v,
-        .Err(_) => req.machine_id == "primary",
-    }
+    let is_primary = dsw_is_primary_machine(db, req.machine_id)
 
     let top_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["rev-parse", "--show-toplevel"], base_cwd, SWARM_GIT_PROBE_TIMEOUT_MS)
     if !top_reply.ok {
@@ -595,17 +900,12 @@ pub fn domain_swarms_prepare_working_copy(
         work_parent = std.path.join(std.path.join(std.path.join(base_data, "swarms"), req.swarm_id), "work")
         dest = std.path.join(work_parent, req.member_name)
     } else {
-        match ssh_remote_open_for_machine(db, rt, req.machine_id, false) {
-            .Ok((client, spec)) => {
-                remote_home = if !client.hello.home.is_empty() { client.hello.home.clone() } else { spec.remote_home ?? "" }
-                client.close()
-            },
+        remote_home = match dsw_remote_home(db, rt, req.machine_id) {
+            .Ok(h) => h,
             .Err(e) => return .Err(e),
         }
-        if remote_home.trim().is_empty() {
-            return .Err(("git_failed", "remote machine home directory is unavailable"))
-        }
-        work_parent = "${dsw_strip_trailing_slashes(dsw_normalize_posix(remote_home))}/.yuki-remote/swarms/${req.swarm_id}/work"
+        let rh_clean = dsw_strip_trailing_slashes(dsw_normalize_posix(remote_home))
+        work_parent = if rh_clean == "/" { "/.yuki-remote/swarms/${req.swarm_id}/work" } else { "$rh_clean/.yuki-remote/swarms/${req.swarm_id}/work" }
         dest = "$work_parent/${req.member_name}"
     }
 
@@ -623,7 +923,10 @@ pub fn domain_swarms_prepare_working_copy(
                 let ex_br = dsw_run_git(db, rt, is_primary, req.machine_id, ["symbolic-ref", "--short", "HEAD"], dest, SWARM_GIT_PROBE_TIMEOUT_MS)
                 let actual_branch = if ex_br.ok { ex_br.stdout.trim() } else { "" }
                 let pb = swarm_prompt_branch(actual_branch, req.swarm_id, req.member_name)
-                let dir_id: Option<SwarmDirIdentity> = if is_primary { swarm_read_dir_identity(effective_cwd) } else { .None }
+                let dir_id: Option<SwarmDirIdentity> = match domain_swarms_read_dir_identity_for_machine(db, rt, req.machine_id, effective_cwd) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
                 return .Ok(SwarmWorkingCopyRes {
                     cwd: effective_cwd.clone(),
                     workdir: .Some(effective_cwd),
@@ -663,20 +966,25 @@ pub fn domain_swarms_prepare_working_copy(
         }
         reserved_id = .Some(rid)
     } else {
-        if dsw_remote_mkdir_segments(db, rt, req.machine_id, remote_home, [".yuki-remote", "swarms", req.swarm_id.clone(), "work", req.member_name.clone()]) is .Err(e) {
+        if dsw_remote_mkdir_parent_segments(db, rt, req.machine_id, remote_home, [".yuki-remote", "swarms", req.swarm_id.clone(), "work"]) is .Err(e) {
             return .Err(e)
+        }
+        match dsw_remote_reserve_dir(db, rt, req.machine_id, work_parent, req.member_name) {
+            .Ok(rid_opt) => { reserved_id = rid_opt },
+            .Err(e) => return .Err(e),
         }
     }
 
     if req.workspace == .Share {
         let add_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["worktree", "add", "-b", branch.clone(), "--", dest.clone(), "HEAD"], repo_root, SWARM_GIT_CREATE_TIMEOUT_MS)
         if !add_reply.ok {
-            if is_primary {
-                if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
-            }
+            let _ = dsw_rollback_reserved_dir_for_machine(db, rt, is_primary, req.machine_id, dest, reserved_id)
             return .Err(("git_failed", if !add_reply.stderr.is_empty() { add_reply.stderr } else { "failed to create git worktree" }))
         }
-        let eff_id: Option<SwarmDirIdentity> = if is_primary { swarm_read_dir_identity(effective_cwd) } else { .None }
+        let eff_id: Option<SwarmDirIdentity> = match domain_swarms_read_dir_identity_for_machine(db, rt, req.machine_id, effective_cwd) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
         return .Ok(SwarmWorkingCopyRes {
             cwd: effective_cwd.clone(),
             workdir: .Some(effective_cwd),
@@ -692,30 +1000,27 @@ pub fn domain_swarms_prepare_working_copy(
     // `workspace == .Branch`: independent local clone (`--no-hardlinks`) + branch pinned to exact HEAD sha.
     let head_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["rev-parse", "--verify", "HEAD"], repo_root, SWARM_GIT_PROBE_TIMEOUT_MS)
     if !head_reply.ok || head_reply.stdout.trim().is_empty() {
-        if is_primary {
-            if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
-        }
+        let _ = dsw_rollback_reserved_dir_for_machine(db, rt, is_primary, req.machine_id, dest, reserved_id)
         return .Err(("git_failed", if !head_reply.stderr.is_empty() { head_reply.stderr } else { "failed to resolve HEAD commit for working copy" }))
     }
     let head_sha = head_reply.stdout.trim()
 
     let clone_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["clone", "--local", "--no-hardlinks", "--", repo_root.clone(), dest.clone()], work_parent, SWARM_GIT_CREATE_TIMEOUT_MS)
     if !clone_reply.ok {
-        if is_primary {
-            if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
-        }
+        let _ = dsw_rollback_reserved_dir_for_machine(db, rt, is_primary, req.machine_id, dest, reserved_id)
         return .Err(("git_failed", if !clone_reply.stderr.is_empty() { clone_reply.stderr } else { "failed to clone repository" }))
     }
 
     let co_reply = dsw_run_git(db, rt, is_primary, req.machine_id, ["checkout", "-b", branch.clone(), head_sha], dest, SWARM_GIT_CREATE_TIMEOUT_MS)
     if !co_reply.ok {
-        if is_primary {
-            if reserved_id is .Some(rid) { let _ = dsw_rollback_reserved_dir(dest, rid) }
-        }
+        let _ = dsw_rollback_reserved_dir_for_machine(db, rt, is_primary, req.machine_id, dest, reserved_id)
         return .Err(("git_failed", if !co_reply.stderr.is_empty() { co_reply.stderr } else { "failed to create branch \"$branch\"" }))
     }
 
-    let eff_id: Option<SwarmDirIdentity> = if is_primary { swarm_read_dir_identity(effective_cwd) } else { .None }
+    let eff_id: Option<SwarmDirIdentity> = match domain_swarms_read_dir_identity_for_machine(db, rt, req.machine_id, effective_cwd) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
     .Ok(SwarmWorkingCopyRes {
         cwd: effective_cwd.clone(),
         workdir: .Some(effective_cwd),
@@ -729,7 +1034,7 @@ pub fn domain_swarms_prepare_working_copy(
 }
 
 /// Cleans up a swarm worker's `share` git worktree or `branch` clone when killed or rolled back.
-/// Verifies `(dev, ino)` identity before removing local directories so unrelated files are never deleted.
+/// Verifies `(dev, ino)` identity before removing directories so unrelated files are never deleted.
 pub fn domain_swarms_cleanup_working_copy(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -741,13 +1046,10 @@ pub fn domain_swarms_cleanup_working_copy(
 ) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let wd = workdir.trim()
     if wd.is_empty() { return false }
-    let is_primary = machine_id.is_empty() || match try host_sql_is_primary_machine(db, machine_id) {
-        .Ok(v) => v,
-        .Err(_) => machine_id == "primary",
-    }
+    let is_primary = dsw_is_primary_machine(db, machine_id)
     if is_primary {
         // Resolve the worktree/clone root (`rev-parse --show-toplevel`) in case `workdir` is a subdir.
-        if expected_id_opt is .Some(exp) {
+        if expected_id_opt is .Some(exp) && exp.ino != 0u64 {
             match swarm_read_dir_identity(wd) {
                 .Some(live) if live.dev == exp.dev && live.ino == exp.ino => (),
                 _ => return false,
@@ -777,16 +1079,63 @@ pub fn domain_swarms_cleanup_working_copy(
             _ => false,
         }
     } else {
-        if !repo_root.is_empty() {
-            let rm_wt = dsw_run_git_remote(db, rt, machine_id, ["worktree", "remove", "--force", "--", wd], repo_root, SWARM_GIT_CREATE_TIMEOUT_MS)
-            if rm_wt.ok {
-                if branch_opt is .Some(br) && !br.is_empty() {
-                    let _ = dsw_run_git_remote(db, rt, machine_id, ["branch", "-D", "--", br.clone()], repo_root, SWARM_GIT_CREATE_TIMEOUT_MS)
-                }
-                return true
+        // Verify `(dev, ino)` identity of `wd` before any remote destructive op (PM 132).
+        if expected_id_opt is .Some(exp) && exp.ino != 0u64 {
+            match domain_swarms_read_dir_identity_for_machine(db, rt, machine_id, wd) {
+                .Ok(.Some(live)) if live.dev == exp.dev && live.ino == exp.ino => (),
+                _ => return false,
             }
         }
-        false
+        // Resolve the worktree/clone root (`rev-parse --show-toplevel`) in case `workdir` is a subdir.
+        let top_out = dsw_run_git_remote(db, rt, machine_id, ["rev-parse", "--show-toplevel"], wd, SWARM_GIT_PROBE_TIMEOUT_MS)
+        let target_root = if top_out.ok && !top_out.stdout.trim().is_empty() { top_out.stdout.trim() } else { wd.clone() }
+        // Confine strictly inside `<remote_home>/.yuki-remote/swarms/` (also handling symlinked `~/.yuki-remote`, PM 246).
+        let remote_home = match dsw_remote_home(db, rt, machine_id) {
+            .Ok(h) => dsw_strip_trailing_slashes(dsw_normalize_posix(h)),
+            .Err(_) => return false,
+        }
+        let swarms_base = if remote_home == "/" { "/.yuki-remote/swarms" } else { "$remote_home/.yuki-remote/swarms" }
+        let target_norm = dsw_strip_trailing_slashes(dsw_normalize_posix(target_root))
+        let confined = if target_norm != swarms_base && domain_swarms_is_path_within(target_norm, swarms_base) {
+            true
+        } else {
+            match dsw_remote_stat_dir(db, rt, machine_id, swarms_base) {
+                .Ok(st) if st.exists && st.is_dir => match st.real_path {
+                    .Some(rb) if !rb.is_empty() => {
+                        let rb_norm = dsw_strip_trailing_slashes(dsw_normalize_posix(rb))
+                        target_norm != rb_norm && domain_swarms_is_path_within(target_norm, rb_norm)
+                    },
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        if !confined {
+            return false
+        }
+        // Try `git worktree remove --force` + `git branch -D` first (for `share` worktrees).
+        let eff_repo = if !repo_root.is_empty() { repo_root.clone() } else { target_root.clone() }
+        let rm_wt = dsw_run_git_remote(db, rt, machine_id, ["worktree", "remove", "--force", "--", target_root.clone()], eff_repo, SWARM_GIT_CREATE_TIMEOUT_MS)
+        if rm_wt.ok {
+            if branch_opt is .Some(br) && !br.is_empty() {
+                let _ = dsw_run_git_remote(db, rt, machine_id, ["branch", "-D", "--", br.clone()], eff_repo, SWARM_GIT_PROBE_TIMEOUT_MS)
+            }
+            return true
+        }
+        // Fallback to `places.serve` `removeSwarmWorkdir` with verified `(dev, ino)` (for `branch` clones).
+        let wd_norm = dsw_strip_trailing_slashes(dsw_normalize_posix(wd))
+        let target_expected: Option<SwarmDirIdentity> = if target_norm == wd_norm
+            && expected_id_opt is .Some(exp)
+            && exp.ino != 0u64
+        {
+            .Some(exp)
+        } else {
+            match domain_swarms_read_dir_identity_for_machine(db, rt, machine_id, target_root) {
+                .Ok(id_opt) => id_opt,
+                .Err(_) => return false,
+            }
+        }
+        dsw_remote_remove_swarm_workdir(db, rt, machine_id, target_root, target_expected)
     }
 }
 

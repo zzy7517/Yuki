@@ -1303,7 +1303,7 @@ priv fn dt_stop_task_swarm_post_commit(
     reason: str,
     now_ms: i64,
     mut evs: Vec<HostWireOutboundEvent>,
-) -> Result<Vec<str>, ServerError> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<Vec<str>, ServerError> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     domain_swarms_restore_from_db(db, mut rt)
     let stopped_workers: Vec<str> = []
     let .Some(sid) = rt.subs.swarms.current_swarm_for_task(tid) else {
@@ -1326,15 +1326,23 @@ priv fn dt_stop_task_swarm_post_commit(
             stopped_workers.push(m.name.clone())
         }
     }
-    if domain_swarms_full_stop_swarm(db, mut rt, sid, reason, retire, now_ms) is .Err((_, detail)) {
-        return .Err(ServerError.InvalidArg { detail })
+    if retire {
+        if domain_swarms_retire_by_task(db, mut rt, tid, reason, now_ms) is .Err((_, detail)) {
+            return .Err(ServerError.InvalidArg { detail })
+        }
+    } else {
+        if domain_swarms_full_stop_swarm(db, mut rt, sid, reason, false, now_ms) is .Err((_, detail)) {
+            return .Err(ServerError.InvalidArg { detail })
+        }
     }
-    evs.push(HostWireOutboundEvent {
-        target: "swarms",
-        name: "swarm_changed",
-        data_json: ds_encode_changed_event(rt.subs.swarms.swarms[idx]),
-        at_ms: now_ms,
-    })
+    let final_state = state
+    for i in 0..rt.subs.swarms.swarms.len() {
+        if rt.subs.swarms.swarms[i].id == sid {
+            final_state = rt.subs.swarms.swarms[i].clone()
+            break
+        }
+    }
+    evs.push(domain_swarms_changed_event(final_state, now_ms))
     .Ok(move stopped_workers)
 }
 
@@ -1615,7 +1623,7 @@ pub fn domain_tasks_dispatch(
     if action == "list" { return .Some(dt_handle_list(db, doc)) }
     if action == "create" { return .Some(dt_handle_create(db, doc, args_raw, caller, now_ms)) }
     if action == "createSubtask" { return .Some(dt_handle_create_subtask(db, doc, args_raw, caller, now_ms)) }
-    if action == "confirmDraft" { return .Some(dt_handle_confirm_draft(db, doc, now_ms)) }
+    if action == "confirmDraft" { return .Some(dt_handle_confirm_draft(db, mut rt, doc, now_ms)) }
     if action == "discardDraft" { return .Some(dt_handle_discard_draft(db, doc, now_ms)) }
     if action == "update" { return .Some(dt_handle_update(db, mut rt, doc, now_ms)) }
     if action == "delete" { return .Some(dt_handle_delete(db, mut rt, doc, now_ms)) }
@@ -1627,7 +1635,7 @@ pub fn domain_tasks_dispatch(
     if action == "removeDependency" { return .Some(dt_handle_remove_dependency(db, doc, now_ms)) }
     if action == "setParent" { return .Some(dt_handle_set_parent(db, doc, now_ms)) }
     if action == "archive" { return .Some(dt_handle_archive(db, mut rt, doc, now_ms)) }
-    if action == "unarchive" { return .Some(dt_handle_unarchive(db, doc, now_ms)) }
+    if action == "unarchive" { return .Some(dt_handle_unarchive(db, mut rt, doc, now_ms)) }
     if action == "setSettings" { return .Some(dt_handle_set_settings(db, doc, now_ms)) }
     if action == "attach" { return .Some(dt_handle_attach(db, rt, doc, now_ms)) }
     if action == "unattach" { return .Some(dt_handle_unattach(db, rt, doc)) }

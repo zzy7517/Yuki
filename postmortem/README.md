@@ -304,3 +304,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 254  | 2027-01-01 | [手机配对显示 ws://null，开启后拿不到二维码](254-local-relay-start.md)                                                                 | 用户反馈          |
 | 255  | 2027-01-01 | [远端机器和代理网络下的 MCP 与技能搜索失败](255-library-search.md)                                                                     | 用户反馈          |
 | 256  | 2027-01-01 | [SSH 探测期间删除智能体提示连不上主机](256-settings-heartbeat.md)                                                                      | 用户反馈          |
+| 257  | 2027-01-01 | [独立 Blood 主机蜂群 P0 链路存在 MCP 占位、状态失配与生命周期断联](257-blood-swarm-p0-wiring.md)                                       | 本地排查          |

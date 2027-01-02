@@ -243,6 +243,30 @@ pub struct SwarmAggregationView {
     pub reports: Vec<SwarmSubtaskReport>
 }
 
+/// An in-host non-blocking `swarm_wait` registration awaiting a matching board post,
+/// cancellation, or deadline expiry.
+pub struct SwarmWaiter {
+    pub waiter_id: str
+    pub swarm_id: str
+    pub conversation_id: str
+    pub member_name: str
+    pub session_id: str
+    pub bridge_id: str
+    pub rpc_id_raw: str
+    pub since: i64
+    pub mentions_only: bool
+    pub deadline_ms: i64
+}
+
+/// A settled `swarm_wait` waiter ready to be flushed as a JSON-RPC 2.0 MCP tool reply.
+pub struct SwarmWaiterResolution {
+    pub waiter: SwarmWaiter
+    pub text: str
+    pub last: i64
+    pub timed_out: bool
+    pub cancelled: bool
+}
+
 priv struct SwarmTaskBinding {
     task_id: str
     swarm_id: str
@@ -251,10 +275,12 @@ priv struct SwarmTaskBinding {
 pub struct SwarmRegistry {
     pub swarms: Vec<SwarmState>
     priv current_by_task: Vec<SwarmTaskBinding>
+    pub waiters: Vec<SwarmWaiter> = []
+    pub resolved_waiters: Vec<SwarmWaiterResolution> = []
 }
 
 pub fn SwarmRegistry.new() -> SwarmRegistry {
-    SwarmRegistry { swarms: [], current_by_task: [] }
+    SwarmRegistry { swarms: [], current_by_task: [], waiters: [], resolved_waiters: [] }
 }
 
 pub fn SwarmRegistry.register(mut reg: SwarmRegistry, state: SwarmState) {
@@ -1208,6 +1234,25 @@ pub fn swarm_load_persisted_swarms(db: SqliteDb) -> Vec<SwarmState> needs { Sqli
     out
 }
 
+/// Returns `true` when `state.posts` contains an inbound mention of `member_name` strictly
+/// between `after_seq` and `before_seq` (`after_seq < p.seq < before_seq`), guarding §4.3
+/// cursor advances against swallowing unread mentions.
+pub fn swarm_has_unread_mention_between(
+    state: SwarmState,
+    member_name: str,
+    after_seq: i64,
+    before_seq: i64,
+) -> bool {
+    if before_seq <= after_seq { return false }
+    for pi in 0..state.posts.len() {
+        let p = state.posts[pi]
+        if p.seq > after_seq && p.seq < before_seq && p.agent != member_name && host_vec_contains_str(p.to, member_name) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn swarm_apply_delivery_mem(mut member: SwarmMember, woke_at: i64, nudged_at: i64) {
     if woke_at > member.last_read_seq { member.last_read_seq = woke_at }
     if woke_at > member.woke_at { member.woke_at = woke_at }
@@ -1264,7 +1309,13 @@ pub fn swarm_append_post_full(
     let is_coord_done = false
     for i in 0..state.members.len() {
         if state.members[i].name == agent {
-            if seq > state.members[i].last_read_seq { state.members[i].last_read_seq = seq }
+            // §4.3 self-post cursor swallow fix: do NOT advance `last_read_seq` past
+            // unread inbound posts mentioning this member in `(read_floor, seq)`.
+            let old_read = state.members[i].last_read_seq
+            let read_floor = if state.stop_board_tail > old_read { state.stop_board_tail } else { old_read }
+            if !swarm_has_unread_mention_between(state, agent, read_floor, seq) && seq > old_read {
+                state.members[i].last_read_seq = seq
+            }
             if done_info is .Some((has_leading_mention, summary)) {
                 match state.members[i].role {
                     .Worker => {

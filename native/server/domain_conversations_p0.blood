@@ -248,7 +248,7 @@ priv fn domain_conv_handle_answer_ask(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let mid = acp_json_opt_str(doc, "messageId") ?? ""
     let req_id = acp_json_opt_str(doc, "requestId") ?? ""
@@ -383,9 +383,17 @@ priv fn domain_conv_handle_answer_ask(
     if !answered {
         return .Ok { result_json: "{\"answered\":false}", events: [] }
     }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations.$cid", name: "ask:answered", data_json: "{\"messageId\":${std.json.encode<str>(mid)},\"requestId\":${std.json.encode<str>(req_id)}}", at_ms: now_ms },
+    ]
+    if domain_swarms_on_native_ask_answered(db, mut rt, cid, now_ms) {
+        if ds_find_active_index_by_conv(rt.subs.swarms, cid) is .Some(sidx) {
+            evs.push(domain_swarms_changed_event(rt.subs.swarms.swarms[sidx], now_ms))
+        }
+    }
     .Ok {
         result_json: "{\"answered\":true}",
-        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "ask:answered", data_json: "{\"messageId\":${std.json.encode<str>(mid)},\"requestId\":${std.json.encode<str>(req_id)}}", at_ms: now_ms }],
+        events: move evs,
     }
 }
 
@@ -1694,7 +1702,7 @@ priv fn domain_conv_handle_set_model_override(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let aid = acp_json_opt_str(doc, "agentId") ?? ""
     if cid.is_empty() || aid.is_empty() {
@@ -1770,7 +1778,8 @@ priv fn domain_conv_handle_set_model_override(
     }) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    let _ = rt
+    let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "model_override")
+    let sw_synced = domain_swarms_sync_member_model(db, mut rt, cid, agent.runtime, model_opt, now_ms)
     let updated = match try domain_conv_load_persisted(db, cid) {
         .Ok(.Some(u)) => u,
         _ => conv,
@@ -1779,9 +1788,15 @@ priv fn domain_conv_handle_set_model_override(
         .Ok(s) => s,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:updated", data_json: summary.clone(), at_ms: now_ms },
+    ]
+    if sw_synced is .Some(st) {
+        evs.push(domain_swarms_changed_event(st, now_ms))
+    }
     .Ok {
         result_json: "{\"conversation\":$summary}",
-        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:updated", data_json: summary, at_ms: now_ms }],
+        events: move evs,
     }
 }
 

@@ -1,10 +1,11 @@
 import type {
   SwarmMemberView,
   SwarmSummaryMemberView,
+  TaskTokenTotals,
 } from "@yuki/client-contracts";
 import { type JSX, View } from "nsh";
 import { SwarmMemberDot } from "../../../components/swarm-dot";
-import { uiText } from "../../../i18n";
+import { formatLocale, uiText } from "../../../i18n";
 import {
   type ConversationSwarmController,
   formatRuntimeModel,
@@ -23,6 +24,115 @@ import {
   space,
   weight,
 } from "../../../ui";
+import { HintBox } from "../../../ui/hint-box";
+import {
+  exactTokens,
+  formatCost,
+  formatHitRateValue,
+  hitRateValue,
+  tokens,
+} from "../../../usage";
+import { breakdown } from "../../tasks/usage";
+import { tabularStyle } from "./swarm-shared";
+
+function hasSwarmUsage(
+  usage: TaskTokenTotals | null | undefined,
+): usage is TaskTokenTotals {
+  return (
+    usage !== null &&
+    usage !== undefined &&
+    Number.isFinite(usage.total) &&
+    usage.total > 0
+  );
+}
+
+/** Compact single-line tokens and optional priced USD total (empty when usage has no tokens). */
+export function formatSwarmUsageCompact(
+  usage: TaskTokenTotals | null | undefined,
+): string {
+  if (!hasSwarmUsage(usage)) {
+    return "";
+  }
+  const parts: string[] = [uiText("usageTok", { count: tokens(usage.total) })];
+  const cost = usage.cost;
+  if (
+    cost !== null &&
+    cost !== undefined &&
+    Number.isFinite(cost) &&
+    cost > 0
+  ) {
+    parts.push(formatCost(cost, usage.unpriced ?? 0, formatLocale()));
+  }
+  return parts.join(" · ");
+}
+
+function swarmUsageHintLines(usage: TaskTokenTotals): string[] {
+  const locale = formatLocale();
+  const headline: string[] = [
+    uiText("usageExact", { count: exactTokens(usage.total, locale) }),
+  ];
+  if (
+    usage.requests !== undefined &&
+    Number.isFinite(usage.requests) &&
+    usage.requests > 0
+  ) {
+    headline.push(uiText("usageRequests", { count: String(usage.requests) }));
+  }
+  const meta: string[] = [];
+  const cost = usage.cost;
+  const unpriced = usage.unpriced ?? 0;
+  if (
+    cost !== null &&
+    cost !== undefined &&
+    Number.isFinite(cost) &&
+    cost > 0
+  ) {
+    meta.push(formatCost(cost, unpriced, locale));
+  } else if (unpriced > 0) {
+    meta.push(uiText("usageUnpricedCount", { count: String(unpriced) }));
+  }
+  const hit = hitRateValue(usage.cacheReportedRead, usage.cacheReportedPrompt);
+  if (hit !== null) {
+    meta.push(uiText("usageCacheHitShort", { rate: formatHitRateValue(hit) }));
+  }
+  return [
+    headline.join(" · "),
+    ...(meta.length > 0 ? [meta.join(" · ")] : []),
+    breakdown(usage, true),
+  ];
+}
+
+export interface SwarmUsageBadgeProps {
+  usage: TaskTokenTotals | null | undefined;
+  tone?: "muted" | "mutedInk";
+  testID?: string;
+}
+
+/** Monochrome tabular tokens/cost badge with exact breakdown hover tooltip. */
+export function SwarmUsageBadge(props: SwarmUsageBadgeProps): JSX.Element {
+  const usage = (): TaskTokenTotals | undefined =>
+    hasSwarmUsage(props.usage) ? props.usage : undefined;
+  return (
+    <If when={usage()}>
+      {(current) => (
+        <View
+          testID={props.testID}
+          tooltip={<HintBox lines={swarmUsageHintLines(current())} />}
+          style={{ flexShrink: 0 }}
+        >
+          <Label
+            variant="caption"
+            tone={props.tone ?? "muted"}
+            lines={1}
+            style={tabularStyle}
+          >
+            {formatSwarmUsageCompact(current())}
+          </Label>
+        </View>
+      )}
+    </If>
+  );
+}
 
 export interface SwarmWorkerBarProps {
   conversationId: string;
@@ -145,6 +255,12 @@ export function SwarmWorkerBar(props: SwarmWorkerBarProps): JSX.Element {
       </If>
       <If when={props.phone || workdir() === ""}>
         <View style={{ flex: 1, minWidth: 0 }} />
+      </If>
+      <If when={!props.phone}>
+        <SwarmUsageBadge
+          testID="swarm-worker-usage"
+          usage={liveWorker()?.usage}
+        />
       </If>
       <If when={memberState() === "killed"}>
         <Badge

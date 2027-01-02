@@ -1546,6 +1546,7 @@ priv fn domain_conv_handle_switch_task_agent(
         _ => .None,
     }
 
+    let sw_synced: Option<SwarmState> = .None
     if prev_aid != next_aid || has_model_field {
         if (try {
             db.exec("BEGIN IMMEDIATE")?
@@ -1588,20 +1589,14 @@ priv fn domain_conv_handle_switch_task_agent(
                 uc.bind_text(3, cid)?
                 let _ = uc.step()?
             } else if has_model_field {
-                // Sync conversation.model_override for this task chat and any active Swarm member chats.
+                // Sync conversation.model_override ONLY for this task coordinator chat (never clobber worker chats!).
                 let us = db.prepare(
-                    "UPDATE conversation SET model_override = ?1, updated_at = ?2
-                     WHERE id = ?3 OR id IN (
-                       SELECT sm.conversation_id FROM swarm_member sm
-                       JOIN swarm sw ON sw.id = sm.swarm_id
-                       WHERE sw.task_id = ?4 AND sw.retired = 0 AND sm.conversation_id <> ''
-                     );",
+                    "UPDATE conversation SET model_override = ?1, updated_at = ?2 WHERE id = ?3;",
                 )?
                 defer us.finalize_quiet()
                 us.bind_opt_text(1, model_opt)?
                 us.bind_i64(2, now_ms)?
                 us.bind_text(3, cid)?
-                us.bind_text(4, tid)?
                 let _ = us.step()?
             }
             db.exec("COMMIT")?
@@ -1611,16 +1606,24 @@ priv fn domain_conv_handle_switch_task_agent(
         }
         if prev_aid != next_aid {
             domain_conv_finalize_runtime_switch_live(mut rt, cid, next_agent.runtime, now_ms)
+        } else if has_model_field {
+            let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "model_override")
         }
+        let eff_sync_model: Option<str> = if has_model_field { model_opt } else { .None }
+        sw_synced = domain_swarms_sync_member_model(db, mut rt, cid, next_agent.runtime, eff_sync_model, now_ms)
     }
     let json = "{\"taskId\":${std.json.encode<str>(tid)}}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "tasks", name: "task:agent_switched", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "tasks.$tid", name: "task:agent_switched", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "conversations.$cid", name: "task:agent_switched", data_json: json.clone(), at_ms: now_ms },
+    ]
+    if sw_synced is .Some(st) {
+        evs.push(domain_swarms_changed_event(st, now_ms))
+    }
     .Ok {
         result_json: json.clone(),
-        events: [
-            HostWireOutboundEvent { target: "tasks", name: "task:agent_switched", data_json: json.clone(), at_ms: now_ms },
-            HostWireOutboundEvent { target: "tasks.$tid", name: "task:agent_switched", data_json: json.clone(), at_ms: now_ms },
-            HostWireOutboundEvent { target: "conversations.$cid", name: "task:agent_switched", data_json: json, at_ms: now_ms },
-        ],
+        events: move evs,
     }
 }
 

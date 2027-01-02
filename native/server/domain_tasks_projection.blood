@@ -1452,6 +1452,17 @@ pub fn domain_tasks_compute_usage_json(
         "WITH tree(id) AS (SELECT ?1)"
     }
 
+    let swarm_worker_cond = if host_sql_has_table(db, "swarm") && host_sql_has_table(db, "conversation") {
+        let sess_part = if host_sql_has_table(db, "session") {
+            " OR (u.conversation_id IS NULL AND u.session_id IN (SELECT s.id FROM session s JOIN conversation c ON c.id = s.conversation_id JOIN swarm sw ON sw.id = c.swarm_id WHERE sw.task_id IN (SELECT id FROM tree)))"
+        } else {
+            ""
+        }
+        " OR u.conversation_id IN (SELECT c.id FROM conversation c JOIN swarm sw ON sw.id = c.swarm_id WHERE sw.task_id IN (SELECT id FROM tree))$sess_part"
+    } else {
+        ""
+    }
+
     let total_reqs: i64 = 0
     let total_in: i64 = 0
     let total_out: i64 = 0
@@ -1485,7 +1496,10 @@ pub fn domain_tasks_compute_usage_json(
              WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
                 OR (u.task_run_id IS NULL AND (
                     u.task_id IN (SELECT id FROM tree)
-                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
+                    OR (u.task_id IS NULL AND (
+                        u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                        $swarm_worker_cond
+                    ))
                 ));",
         )?
         defer tot_s.finalize_quiet()
@@ -1533,7 +1547,10 @@ pub fn domain_tasks_compute_usage_json(
              WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
                 OR (u.task_run_id IS NULL AND (
                     u.task_id IN (SELECT id FROM tree)
-                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
+                    OR (u.task_id IS NULL AND (
+                        u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                        $swarm_worker_cond
+                    ))
                 ))
              GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
              ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",

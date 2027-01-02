@@ -531,6 +531,8 @@ pub fn host_api_poll_live_sessions(
     let _ = host_broker_drain_tick(mut rt.local_broker, now_ms)
     host_api_poll_away_replies(db, mut rt, now_ms, mut out)
     if !rt.sessions.is_empty() {
+        let mcp_writes: Vec<(str, str, str)> = []
+        let mcp_closes: Vec<str> = []
         let active = std.mem.replace(mut rt.sessions, [])
         for sess in move active {
             // M-075: enforce 30m local schedule timeout & active cancel+reap on interactive AppRequest.
@@ -550,11 +552,19 @@ pub fn host_api_poll_live_sessions(
                 },
                 .Broker { conn, gen_fp, native_id, capabilities } => {
                     let got = host_broker_poll_events(mut conn, sess.session_id)
+                    let mw = std.mem.replace(mut conn.pending_mcp_writes, [])
+                    for mi in 0..mw.len() { mcp_writes.push((sess.session_id.clone(), mw[mi].0.clone(), mw[mi].1.clone())) }
+                    let mc = std.mem.replace(mut conn.pending_mcp_closes, [])
+                    for bid in move mc { mcp_closes.push(bid) }
                     api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
                     move got
                 },
                 .Remote { bridge } => {
                     let got = api_remote_poll_events(mut bridge, sess.session_id, 1u64)
+                    let mw = std.mem.replace(mut bridge.pending_mcp_writes, [])
+                    for mi in 0..mw.len() { mcp_writes.push((sess.session_id.clone(), mw[mi].0.clone(), mw[mi].1.clone())) }
+                    let mc = std.mem.replace(mut bridge.pending_mcp_closes, [])
+                    for bid in move mc { mcp_closes.push(bid) }
                     api_restore_backend(mut sess, .Remote { bridge: move bridge })
                     move got
                 },
@@ -650,7 +660,14 @@ pub fn host_api_poll_live_sessions(
                 }
             }
         }
+        // Drain incoming broker/remote `mcp.close` & `mcp.write` notifications through live session MCP servers.
+        if !mcp_closes.is_empty() || !mcp_writes.is_empty() {
+            host_api_drain_session_mcp_events(db, mut rt, move mcp_closes, move mcp_writes, now_ms)
+        }
     }
+    let _ = host_api_flush_swarm_waiters(mut rt)
+    let more_evs = std.mem.replace(mut rt.recovered_events, [])
+    for ev in move more_evs { out.push(move ev) }
     out
 }
 
@@ -1687,7 +1704,7 @@ priv fn api_run_task_with_mem(
     }
     let carries_on = prior_sid.is_some()
     let sid = prior_sid ?? "sess-$run"
-    let (prompt, images, _, _) = host_build_task_briefing(
+    let (prompt, images, _, _, injected_swarm_skill) = host_build_task_briefing(
         db, mut rt, tid, agent_row, cwd, branch_opt,
         HostTaskBriefingOpts {
             is_review, carries_on,
@@ -1742,7 +1759,11 @@ priv fn api_run_task_with_mem(
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
         row
     }?
-    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Task, .Some(run.clone()), .None, .None, HostTurnLaunchExtras {}, at)?
+    let dispatch_res = api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Task, .Some(run.clone()), .None, .None, HostTurnLaunchExtras {}, at)?
+    if swarm && injected_swarm_skill && dispatch_res is .Ok { .. } {
+        let _ = domain_swarms_mark_coordinator_skill_injected(db, mut rt, tid, true, at)
+    }
+    dispatch_res
 }
 
 priv fn api_start_error(move result: Result<HostApiCallResult, ServerError>) -> Option<str> {
