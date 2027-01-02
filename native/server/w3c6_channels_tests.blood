@@ -2178,3 +2178,54 @@ test "regression: Commit 11 SQL batching parity and channel poll rowid watermark
         assert lib_dom_skill_encode_view_cached(sk_cache, tmp.path(), sk_rows[0]) == lib_dom_skill_encode_view(db, tmp.path(), sk_rows[0])?
     }
 }
+
+test "regression: #50.1 channel poll does not advance or reset rowid watermark on transient SQL error" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-r50-wm")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+
+        db.exec("INSERT INTO channel (id, platform, name, conversation_id, allowed_senders, enabled, token, mirror, status, created_at, updated_at) VALUES ('ch-e', 'telegram', 'E', 'c1', '[\"42\"]', 1, 'tok', 1, 'error', 1000, 1000);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at) VALUES ('u1', 'c1', 1, 'message', 'user', 'hi', 'done', '{\"channel\":{\"channelId\":\"ch-e\",\"platform\":\"telegram\",\"senderId\":\"42\",\"replyTo\":\"42\"}}', 1000, 1000);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, root_message_id, data, created_at, updated_at) VALUES ('r1', 'c1', 2, 'message', 'agent', 'old', 'done', 'u1', '{}', 1000, 1000);")?
+
+        let ch_rt = ChannelRuntimeState.new(ChannelEndpoints.for_loopback("http://127.0.0.1:1"))
+        defer domain_channels_stop_all(move ch_rt)
+        ch_rt.loops.push(ChannelLoopEntry {
+            channel_id: "ch-e", platform: "telegram", token: "tok", app_key: .None,
+            conversation_id: "c1", agent_id: .None, connecting_updated_at: 1000i64,
+            phase: .Backoff, delay_ms: 60_000i64, next_action_ms: 9_999_999_999_999i64,
+            ws: .None, http: .None, http_kind: .Idle, discord_seq: .None,
+            expected_account: "", slack_team_id: "", account_verified: false,
+        })
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        let rids: Vec<str> = []
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1100i64, mut evs, mut dirty, mut rids)
+        let wm_before = ch_rt.done_scan_max_rowid
+        assert wm_before > 0i64
+
+        // Insert a new done reply, then simulate a failure in 4c.2 (`channel_outbound_dedup` unavailable).
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, root_message_id, data, created_at, updated_at) VALUES ('r2', 'c1', 3, 'message', 'agent', 'new-reply', 'done', 'u1', '{}', 1150, 1150);")?
+        db.exec("DROP TABLE channel_outbound_dedup;")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1200i64, mut evs, mut dirty, mut rids)
+        // MUST NOT advance `done_scan_max_rowid` when 4c.2 failed!
+        assert ch_rt.done_scan_max_rowid == wm_before
+        assert !ch_rt.terminal_deliveries.contains("r2")
+
+        // Once the transient error clears, the next poll MUST pick up and deliver `r2`!
+        db.exec("CREATE TABLE channel_outbound_dedup (channel_id TEXT NOT NULL, reply_message_id TEXT NOT NULL, conversation_id TEXT NOT NULL, delivery_key TEXT NOT NULL UNIQUE, delivered_at INTEGER NOT NULL, PRIMARY KEY (channel_id, reply_message_id));")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1300i64, mut evs, mut dirty, mut rids)
+        assert ch_rt.done_scan_max_rowid > wm_before
+        assert ch_rt.terminal_deliveries.contains("r2")
+
+        // Also: if `MAX(rowid)` itself fails (transient error on `message`), MUST NOT reset watermark to 0!
+        let wm_after = ch_rt.done_scan_max_rowid
+        db.exec("ALTER TABLE message RENAME TO message_hidden;")?
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1400i64, mut evs, mut dirty, mut rids)
+        assert ch_rt.done_scan_max_rowid == wm_after
+    }
+}

@@ -1233,7 +1233,8 @@ priv fn remote_poll_ptys(
     let scratch = std.bytes.Bytes.with_capacity(8192)
     let notifications: Vec<(u64, str, str)> = []
     let old = std.mem.replace(mut remote.ptys, [])
-    let exited_kept: u64 = 0u64
+    let survivors: Vec<RemotePtyEntry> = []
+    let exited_order: Vec<(i64, u64)> = []
     for entry in move old {
         if !entry.exited {
             for _ in 0..16 {
@@ -1314,14 +1315,41 @@ priv fn remote_poll_ptys(
             ew.end_object()
             notifications.push((entry.owner_conn_gen, "pty.exit", ew.finish()))
         }
-        // Evict exited PTYs after 30s (or >32 exited retained) so FDs & chunk rings never leak.
-        let expired_exited = entry.exited && entry.exit_notified
-            && ((entry.exited_at_ms > 0i64 && now_ms - entry.exited_at_ms >= 30_000i64) || exited_kept >= 32u64)
-        if expired_exited {
+        // Evict exited PTYs older than 30s immediately; if >32 exited remain, evict oldest-first below.
+        let expired_ttl = entry.exited && entry.exit_notified
+            && entry.exited_at_ms > 0i64 && now_ms - entry.exited_at_ms >= 30_000i64
+        if expired_ttl {
             let RemotePtyEntry { pty, .. } = move entry
             let _ = pty.cancel_and_close()
         } else {
-            if entry.exited { exited_kept += 1u64 }
+            if entry.exited && entry.exit_notified {
+                exited_order.push((entry.exited_at_ms, survivors.len()))
+            }
+            survivors.push(move entry)
+        }
+    }
+    if exited_order.len() > 32u64 {
+        exited_order.sort_by { a, b =>
+            let c = a.0.cmp(b.0)
+            if c == .Equal { a.1.cmp(b.1) } else { c }
+        }
+        let to_evict = exited_order.len() - 32u64
+        let evict_idx: Set<u64> = Set.new()
+        for ei in 0..to_evict {
+            evict_idx.insert(exited_order[ei].1)
+        }
+        let s_idx: u64 = 0u64
+        for entry in move survivors {
+            if evict_idx.contains(s_idx) {
+                let RemotePtyEntry { pty, .. } = move entry
+                let _ = pty.cancel_and_close()
+            } else {
+                remote.ptys.push(move entry)
+            }
+            s_idx += 1u64
+        }
+    } else {
+        for entry in move survivors {
             remote.ptys.push(move entry)
         }
     }

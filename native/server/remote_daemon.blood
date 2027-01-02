@@ -690,8 +690,16 @@ priv fn remote_flush_client(
                     }
                 }
             }
-            if client.peer_eof && client.outbox.len() == 0 && !keep_for_pending {
-                return false
+            if client.peer_eof {
+                // Never re-arm `.Readable` on an EOF/half-closed socket (would busy-spin on EPOLLIN/HUP).
+                if client.outbox.len() > 0 {
+                    return remote_watch(mut poll, fd, fd.to_u64() + 1, std.sys.Interest.of(.Writable))
+                }
+                if !keep_for_pending {
+                    return false
+                }
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                return true
             }
             remote_watch_client(mut poll, fd, client.outbox.len() > 0)
         },
@@ -1276,15 +1284,18 @@ priv fn remote_run_server(
                             }
                         }
                     }
+                    if ev.hangup {
+                        cli.peer_eof = true
+                    }
                     let keep_pending = remote_client_has_pending_rpc(remote, cli.id)
                         || remote_ws_client_has_pending(ws_state, cli.id)
                         || remote_sched_client_has_pending(sched_ext, cli.id)
                         || remote_rt_client_has_pending(rt_ext, cli.id)
                     if keep_open && (ev.writable || cli.outbox.len() > 0) {
                         keep_open = remote_flush_client(mut poll, mut state, mut cli, keep_pending)
-                    } else if keep_open && (((cli.peer_eof || ev.hangup) && !keep_pending) || ev.error) {
+                    } else if keep_open && ((cli.peer_eof && !keep_pending) || ev.error) {
                         keep_open = false
-                    } else if keep_open && (cli.peer_eof || ev.hangup) && keep_pending {
+                    } else if keep_open && cli.peer_eof && keep_pending {
                         // Peer half-closed stdin while awaiting async RPC reply: disarm Readable so epoll
                         // does not busy-spin on EOF; remote_flush_all_clients will re-arm Writable when ready.
                         std.sys.Poll.deregister(mut poll, cfd) ?? ()

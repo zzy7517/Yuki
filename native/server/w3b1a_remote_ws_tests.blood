@@ -1481,3 +1481,77 @@ test "regression: Commit 10 remote daemon framing, multi-frame attach patch, ato
         assert noisy_err.len() <= 16_384u64 && !noisy_err.is_empty()
     }
 }
+
+test "regression: #50.2 half-closed EOF remote_flush_client does not re-arm Readable & #50.3 PTY eviction drops oldest first" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-r50-rem")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let (state, drivers, remote, _cli0) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        // #50.2: Half-closed EOF socket with `keep_for_pending = true` MUST NOT re-arm `.Readable` in `remote_flush_client`!
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let listener_fd = std.os.into_raw(move listener)
+        defer host_fd_close(listener_fd)
+        let l_borrow = std.os.from_raw(listener_fd)
+        let port_res = try std.sys.Net.local_port(l_borrow)
+        let _ = std.os.into_raw(move l_borrow)
+        let .Ok(port) = port_res else { assert false; return }
+        let peer_sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+        let peer_fd = std.os.into_raw(move peer_sock)
+        let l_acc = std.os.from_raw(listener_fd)
+        let acc_res = try std.sys.Net.accept_nonblocking(l_acc)
+        let _ = std.os.into_raw(move l_acc)
+        let .Ok(srv_sock) = move acc_res else { host_fd_close(peer_fd); assert false; return }
+        let srv_fd = std.os.into_raw(move srv_sock)
+        defer host_fd_close(srv_fd)
+        let s_nb = std.os.from_raw(srv_fd)
+        std.sys.Net.set_nonblocking(s_nb, true) ?? ()
+        let _ = std.os.into_raw(move s_nb)
+        // Close peer so `srv_fd` is immediately readable with EOF/HUP
+        host_fd_close(peer_fd)
+
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        assert remote_watch_client(mut poll, srv_fd, false)
+
+        let eof_cli = BrokerClient.new(99u64, srv_fd, 1i64)
+        eof_cli.peer_eof = true
+        // Flush with empty outbox & `keep_for_pending = true`: MUST stay open AND disarm `.Readable`!
+        assert remote_flush_client(mut poll, mut state, mut eof_cli, true)
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let _ = std.sys.Poll.wait(mut poll, mut evs, .Some(10_000_000u64))?
+        assert evs.is_empty()
+
+        // #50.3: When >32 exited PTYs exist, `remote_poll_ptys` MUST evict the OLDEST exited entries and keep the 32 NEWEST!
+        let now_ms = host_now_ms()
+        for i in 0u64..34u64 {
+            let pty = PtySession.spawn("/bin/true", [], root, 80u16, 24u16)?
+            remote.ptys.push(RemotePtyEntry {
+                pty_id: "pty-$i",
+                pty: move pty,
+                owner_conn_gen: 1u64,
+                cols: 80u16,
+                rows: 24u16,
+                next_seq: 1i64,
+                chunks: [],
+                retained_bytes: 0u64,
+                exited: true,
+                exit_code: .Some(0i32),
+                exit_notified: true,
+                exited_at_ms: now_ms - (34u64 - i).to_i64() * 100i64,
+            })
+        }
+        remote_poll_ptys(mut state, mut remote)
+        assert remote.ptys.len() == 32u64
+        let kept_ids: Set<str> = Set.new()
+        for i in 0..remote.ptys.len() { kept_ids.insert(remote.ptys[i].pty_id.clone()) }
+        assert !kept_ids.contains("pty-0")
+        assert !kept_ids.contains("pty-1")
+        assert kept_ids.contains("pty-32")
+        assert kept_ids.contains("pty-33")
+    }
+}

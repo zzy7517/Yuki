@@ -2127,16 +2127,16 @@ pub fn domain_channels_poll(
         return
     }
 
-    let cur_max_rowid: i64 = match try db.query_i64("SELECT COALESCE(MAX(rowid), 0) FROM message;") {
-        .Ok(v) => v,
-        .Err(_) => 0i64,
+    let (max_rid_ok, cur_max_rowid): (bool, i64) = match try db.query_i64("SELECT COALESCE(MAX(rowid), 0) FROM message;") {
+        .Ok(v) => (true, v),
+        .Err(_) => (false, 0i64),
     }
-    if cur_max_rowid < state.done_scan_max_rowid {
+    if max_rid_ok && cur_max_rowid < state.done_scan_max_rowid {
         state.done_scan_max_rowid = 0i64
     }
 
     // 4c.1 Active non-terminal turns via `message_active` partial index (0 rows when idle).
-    let active_rows: Vec<(str, str)> = match try {
+    let (active_ok, active_rows): (bool, Vec<(str, str)>) = match try {
         let stmt = db.prepare(
             "SELECT r.id, r.status
              FROM message r
@@ -2153,8 +2153,8 @@ pub fn domain_channels_poll(
         }
         out
     } {
-        .Ok(v) => v,
-        .Err(_) => [],
+        .Ok(v) => (true, v),
+        .Err(_) => (false, []),
     }
     let live_active_set: Set<str> = Set.new()
     for i in 0..active_rows.len() {
@@ -2172,8 +2172,8 @@ pub fn domain_channels_poll(
     let terminal_rows: Vec<(i64, str, str, i64, str)> = []
     let seen_term: Set<str> = Set.new()
 
-    if has_mirrored && cur_max_rowid > state.done_scan_max_rowid {
-        let new_done: Vec<(i64, str, str, i64, str)> = match try {
+    if has_mirrored && max_rid_ok && cur_max_rowid > state.done_scan_max_rowid {
+        let (new_done_ok, new_done): (bool, Vec<(i64, str, str, i64, str)>) = match try {
             let out: Vec<(i64, str, str, i64, str)> = []
             if state.done_scan_max_rowid == 0i64 {
                 let s = db.prepare(
@@ -2241,17 +2241,21 @@ pub fn domain_channels_poll(
             }
             out
         } {
-            .Ok(v) => v,
-            .Err(_) => [],
+            .Ok(v) => (true, v),
+            .Err(_) => (false, []),
         }
-        state.done_scan_max_rowid = cur_max_rowid
+        // Only advance the watermark when MAX(rowid), active scan, AND done scan all succeeded;
+        // otherwise a transient SQLite error (e.g. SQLITE_BUSY) would permanently skip rows.
+        if max_rid_ok && active_ok && new_done_ok {
+            state.done_scan_max_rowid = cur_max_rowid
+        }
         for item in move new_done {
             if !seen_term.contains(item.1) {
                 seen_term.insert(item.1.clone())
                 terminal_rows.push(move item)
             }
         }
-    } else if !has_mirrored {
+    } else if !has_mirrored && max_rid_ok && active_ok {
         state.done_scan_max_rowid = cur_max_rowid
     }
 
