@@ -97,3 +97,51 @@ it("keeps an exactly full wire reply and clips one extra byte after UTF-16 trunc
   expect(over?.plus).toBe(1000);
   expect(over?.hunks[0]?.lines[0]?.text.at(-1)).toBe("\uD83C");
 });
+
+it("decodes Git UTF-8 octal escapes and mixed-quote binary/mode-only headers", () => {
+  // Git emits octal-escaped UTF-8 bytes by default (core.quotePath=true):
+  // é = \303\251, 中 = \344\270\255, 🌳 = \360\237\214\263
+  const utf8Section = [
+    String.raw`diff --git "a/\303\251.txt" "b/\344\270\255/\360\237\214\263.txt"`,
+    String.raw`rename from "\303\251.txt"`,
+    String.raw`rename to "\344\270\255/\360\237\214\263.txt"`,
+    String.raw`--- "a/\303\251.txt"`,
+    String.raw`+++ "b/\344\270\255/\360\237\214\263.txt"`,
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "",
+  ].join("\n");
+  const quotedToPlain =
+    'diff --git "a/\\303\\251 \\"old\\".png" b/new.png\nBinary files differ\n';
+  const plainToQuoted =
+    'diff --git a/old.png "b/\\344\\270\\255 \\"new\\".png"\nold mode 100644\nnew mode 100755\n';
+  const bothQuotedWithSpaceAndQuote =
+    'diff --git "a/dir \\"b/x\\"" "b/dir \\"b/x\\""\nBinary files differ\n';
+  const badOctalSection =
+    'diff --git a/ok.txt "b/\\344\\270x\\400.txt"\nold mode 100644\nnew mode 100755\n';
+
+  const sections = splitMultiDiff(
+    [
+      utf8Section,
+      quotedToPlain,
+      plainToQuoted,
+      bothQuotedWithSpaceAndQuote,
+      badOctalSection,
+    ].join(""),
+  );
+  expect([...sections]).toEqual([
+    ["中/🌳.txt", utf8Section],
+    ["new.png", quotedToPlain],
+    ['中 "new".png', plainToQuoted],
+    ['dir "b/x"', bothQuotedWithSpaceAndQuote],
+    ["\uFFFDx\\400.txt", badOctalSection],
+  ]);
+
+  expect(readDiffOutput("中/🌳.txt", utf8Section)).toMatchObject({
+    from: "é.txt",
+    change: "renamed",
+    plus: 1,
+    minus: 1,
+  });
+});

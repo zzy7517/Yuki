@@ -16,6 +16,17 @@ priv fn escaped(c: u16) -> u16 {
 
 priv fn octal(c: u16) -> bool { c >= 48 && c <= 55 }
 
+// Read one Git C-quoted octal byte (`\000`..`\377`) at `s[pos..pos+4]` inside
+// the closing quote at `end - 1`. Returns 0..255 on match or 256 otherwise.
+priv fn octal_byte_at(s: [u16], pos: u64, end: u64) -> u32 {
+    if pos + 4 >= end || s[pos] != 92 { return 256 }
+    let d0 = s[pos + 1]
+    let d1 = s[pos + 2]
+    let d2 = s[pos + 3]
+    if d0 < 48 || d0 > 51 || !octal(d1) || !octal(d2) { return 256 }
+    (d0 - 48).to_u32() * 64 + (d1 - 48).to_u32() * 8 + (d2 - 48).to_u32()
+}
+
 priv fn git_path(mut s: [u16], start: u64, stop: u64) -> u64 {
     let end = stop
     if end > start && s[end-1] == 9 { end -= 1 }
@@ -24,39 +35,148 @@ priv fn git_path(mut s: [u16], start: u64, stop: u64) -> u64 {
     let out = start
     while i+1 < end {
         let c = s[i]
-        i += 1
-        if c == 92 && i+1 < end {
-            let code = escaped(s[i])
+        if c == 92 && i+2 < end {
+            let code = escaped(s[i+1])
             if code != 0 {
-                c = code
-                i += 1
-            } else if i+3 < end && octal(s[i]) && octal(s[i+1]) && octal(s[i+2]) {
-                c = (s[i]-48)*64 + (s[i+1]-48)*8 + s[i+2]-48
-                i += 3
+                s[out] = code
+                out += 1
+                i += 2
+                continue
+            }
+            let b0 = octal_byte_at(s, i, end)
+            if b0 < 256 {
+                i += 4
+                if b0 < 0x80 {
+                    s[out] = b0.to_u16()
+                    out += 1
+                } else if b0 >= 0xC2 && b0 <= 0xDF {
+                    let b1 = octal_byte_at(s, i, end)
+                    if b1 >= 0x80 && b1 <= 0xBF {
+                        let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+                        s[out] = cp.to_u16()
+                        out += 1
+                        i += 4
+                    } else {
+                        s[out] = 0xFFFD
+                        out += 1
+                    }
+                } else if b0 >= 0xE0 && b0 <= 0xEF {
+                    let b1 = octal_byte_at(s, i, end)
+                    let valid_b1 = b1 >= 0x80 && b1 <= 0xBF &&
+                        !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 > 0x9F)
+                    if valid_b1 {
+                        let b2 = octal_byte_at(s, i + 4, end)
+                        if b2 >= 0x80 && b2 <= 0xBF {
+                            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+                            s[out] = cp.to_u16()
+                            out += 1
+                            i += 8
+                        } else {
+                            s[out] = 0xFFFD
+                            out += 1
+                            i += 4
+                        }
+                    } else {
+                        s[out] = 0xFFFD
+                        out += 1
+                    }
+                } else if b0 >= 0xF0 && b0 <= 0xF4 {
+                    let b1 = octal_byte_at(s, i, end)
+                    let valid_b1 = b1 >= 0x80 && b1 <= 0xBF &&
+                        !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 > 0x8F)
+                    if valid_b1 {
+                        let b2 = octal_byte_at(s, i + 4, end)
+                        if b2 >= 0x80 && b2 <= 0xBF {
+                            let b3 = octal_byte_at(s, i + 8, end)
+                            if b3 >= 0x80 && b3 <= 0xBF {
+                                let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                                let v = cp - 0x10000
+                                s[out] = (0xD800 + (v >> 10)).to_u16()
+                                s[out + 1] = (0xDC00 + (v & 0x3FF)).to_u16()
+                                out += 2
+                                i += 12
+                            } else {
+                                s[out] = 0xFFFD
+                                out += 1
+                                i += 8
+                            }
+                        } else {
+                            s[out] = 0xFFFD
+                            out += 1
+                            i += 4
+                        }
+                    } else {
+                        s[out] = 0xFFFD
+                        out += 1
+                    }
+                } else {
+                    s[out] = 0xFFFD
+                    out += 1
+                }
+                continue
             }
         }
         s[out] = c
         out += 1
+        i += 1
     }
     out
 }
 
+// Find the index just past the closing `"` of a Git C-quoted string starting at `open`.
+// Returns 0 if no properly terminated quote exists before `end`.
+priv fn quoted_end(s: [u16], open: u64, end: u64) -> u64 {
+    if open >= end || s[open] != 34 { return 0 }
+    let i = open + 1
+    while i < end {
+        let c = s[i]
+        if c == 92 {
+            i += 2
+            continue
+        }
+        if c == 34 { return i + 1 }
+        i += 1
+    }
+    0
+}
+
 // A binary or mode-only section may only have the diff --git line.
-// Space-delimited paths are ambiguous unless both halves name the same file.
+// Space-delimited unquoted paths are ambiguous unless both halves name the same file;
+// quoted sides are unambiguous in any combination ("a" "b", "a" b, a "b").
 priv fn header_key(mut s: [u16], i: u64, end: u64, mut r: [u32]) -> bool {
-    if ascii_at(s,i,b"diff --git \"a/") {
-        let j = end
-        while j > i+11 {
-            j -= 1
-            if ascii_at(s,j,b" \"b/") {
-                let last = git_path(mut s,j+1,end)
-                r[3] = (j+3).to_u32()
+    if ascii_at(s, i, b"diff --git \"a/") {
+        let after_a = quoted_end(s, i + 11, end)
+        if after_a > 0 && after_a < end && s[after_a] == 32 {
+            let b_start = after_a + 1
+            if ascii_at(s, b_start, b"\"b/") && quoted_end(s, b_start, end) == end {
+                let last = git_path(mut s, b_start, end)
+                if last >= b_start + 2 && ascii_at(s, b_start, b"b/") {
+                    r[3] = (b_start + 2).to_u32()
+                    r[4] = last.to_u32()
+                    return true
+                }
+            } else if ascii_at(s, b_start, b"b/") {
+                r[3] = (b_start + 2).to_u32()
+                r[4] = end.to_u32()
+                return true
+            }
+        }
+        return false
+    }
+    if !ascii_at(s, i, b"diff --git a/") { return false }
+    if end > i + 16 && s[end - 1] == 34 {
+        let j = i + 13
+        while j < end && s[j] != 34 { j += 1 }
+        if j > i + 13 && s[j - 1] == 32 && ascii_at(s, j, b"\"b/") && quoted_end(s, j, end) == end {
+            let last = git_path(mut s, j, end)
+            if last >= j + 2 && ascii_at(s, j, b"b/") {
+                r[3] = (j + 2).to_u32()
                 r[4] = last.to_u32()
                 return true
             }
         }
     }
-    if end < i+16 || !ascii_at(s,i,b"diff --git a/") { return false }
+    if end < i+16 { return false }
     let n = end-i-16
     if n%2 != 0 { return false }
     let a = i+13
@@ -325,4 +445,42 @@ test "the first escaped key and each separator count" {
     assert fits_diff(items,1792*1024-19) == 0
     assert clip(mut items.slice_mut(0,6),1792*1024-52,mut counts.slice_mut(0,2)) == 2
     assert items[0] == 0 && items[1] == 1 && counts[0] == 1 && counts[1] == 0
+}
+
+priv fn diff_u16(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..text.len() { out.push(text.byte(i).to_u16()) }
+    out
+}
+
+test "git_path decodes multi-byte UTF-8 octal escapes and rejects invalid octal" {
+    // "\303\251" (U+00E9), "\344\270\255" (U+4E2D), "\360\237\214\263" (U+1F333 -> D83C DF33)
+    let buf = diff_u16("\"\\303\\251\\344\\270\\255\\360\\237\\214\\263\"")
+    let buf_len = buf.len()
+    let n = git_path(mut buf.slice_mut(0, buf_len), 0, buf_len)
+    assert n == 4
+    assert buf[0] == 0x00E9
+    assert buf[1] == 0x4E2D
+    assert buf[2] == 0xD83C
+    assert buf[3] == 0xDF33
+
+    // Truncated 3-byte prefix (\344\270) before 'x' emits one U+FFFD + 'x'; \400 is literal
+    let bad = diff_u16("\"\\344\\270x\\400\"")
+    let bad_len = bad.len()
+    let m = git_path(mut bad.slice_mut(0, bad_len), 0, bad_len)
+    assert m == 6
+    assert bad[0] == 0xFFFD && bad[1] == 120 && bad[2] == 92 && bad[3] == 52 && bad[4] == 48 && bad[5] == 48
+}
+
+test "header_key handles all quote combinations for binary and mode-only diffs" {
+    let a = diff_u16("diff --git \"a/\\303\\251\" b/plain.png")
+    let a_len = a.len()
+    let r: Vec<u32> = [0, 0, 0, 0, 0]
+    assert header_key(mut a.slice_mut(0, a_len), 0, a_len, mut r.slice_mut(0, 5))
+    assert r[4] - r[3] == 9 && a[r[3].to_u64()] == 112
+
+    let b = diff_u16("diff --git a/plain.png \"b/\\303\\251.png\"")
+    let b_len = b.len()
+    assert header_key(mut b.slice_mut(0, b_len), 0, b_len, mut r.slice_mut(0, 5))
+    assert r[4] - r[3] == 5 && b[r[3].to_u64()] == 0x00E9
 }
