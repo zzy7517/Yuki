@@ -513,8 +513,7 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
         if mtype == "assistant" {
             if !ext_str(msg, "parent_tool_use_id").is_empty() { return }
             let .Some(message) = acp_json_opt_field(msg, "message") else { return }
-            let model = ext_str(message, "model")
-            if !model.is_empty() && model != "<synthetic>" && model != peer.last_model {
+            if session_clean_model_id("", ext_str(message, "model")) is .Some(model) && model != peer.last_model {
                 peer.last_model = model.clone()
                 leader_emit_model(peer.session, model)
             }
@@ -574,8 +573,7 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
                 let found_count: u64 = 0u64
                 loop {
                     let .Some(mf) = (mit.next_field() ?? .None) else { break }
-                    let mk = (mf.key_str() ?? "").trim()
-                    if !mk.is_empty() && mk != "<synthetic>" {
+                    if session_clean_model_id("", mf.key_str() ?? "") is .Some(mk) {
                         found_model = mk
                         found_count += 1u64
                     }

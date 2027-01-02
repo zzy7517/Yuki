@@ -171,14 +171,32 @@ pub fn host_attachments_tell(
         let ct_label = if f.content_type.is_empty() { "a file" } else { f.content_type.clone() }
         let what = "${f.name} ($ct_label, ${host_format_file_size(f.size)})"
         let local_path = std.path.join(std.path.join(attach_root, owner_dir), "${f.id}-$stored")
+        let is_img = domain_attachments_is_picture_type(f.content_type)
+
+        // Non-vision runtimes never receive image bytes or remote image paths — check local
+        // presence only (preserving `deleted` errors) and skip reading / SSH-uploading bytes.
+        if is_img && !target.takes_images {
+            match try std.sys.Fs.stat(local_path) {
+                .Ok(_) => lines.push("- $what: this runtime takes no images"),
+                .Err(err) => {
+                    let gone = err.kind == .NotFound || err.kind.message().contains("No such file")
+                    lines.push("- $what: ${if gone { "deleted" } else { "on disk but could not be read" }}")
+                },
+            }
+            continue
+        }
 
         let placed_path: Option<str> = .None
         let fail_why: Option<str> = .None
         let cached_bytes: Option<std.bytes.Bytes> = .None
+        let local_raw_len: Option<u64> = .None
 
         if target.on_this_machine {
             match try std.sys.Fs.stat(local_path) {
-                .Ok(_) => placed_path = .Some(local_path.clone()),
+                .Ok(st) => {
+                    placed_path = .Some(local_path.clone())
+                    local_raw_len = .Some(st.len)
+                },
                 .Err(err) => {
                     let gone = err.kind == .NotFound || err.kind.message().contains("No such file")
                     fail_why = .Some(if gone { "deleted" } else { "on disk but could not be read" })
@@ -194,7 +212,10 @@ pub fn host_attachments_tell(
                             match ssh_put_bytes_env(spec, ssh_env, rel, buf.view_of(), 120_000u64) {
                                 .Ok(rpath) if !rpath.is_empty() => {
                                     placed_path = .Some(rpath)
-                                    cached_bytes = .Some(move buf)
+                                    local_raw_len = .Some(buf.len())
+                                    if is_img && target.include_image_blocks && buf.len() <= HOST_PROMPT_INLINE_IMAGE_RAW_CAP {
+                                        cached_bytes = .Some(move buf)
+                                    }
                                 },
                                 _ => fail_why = .Some("not available in this session"),
                             }
@@ -217,13 +238,8 @@ pub fn host_attachments_tell(
             lines.push("- $what: not available in this session")
             continue
         }
-        let is_img = domain_attachments_is_picture_type(f.content_type)
         if !is_img {
             lines.push("- $what: open it at $final_path")
-            continue
-        }
-        if !target.takes_images {
-            lines.push("- $what: this runtime takes no images")
             continue
         }
         if !target.include_image_blocks {
@@ -232,6 +248,17 @@ pub fn host_attachments_tell(
         }
         if images.len() >= HOST_ATTACH_MAX_IMAGES {
             lines.push("- $what: only the first $HOST_ATTACH_MAX_IMAGES images were sent")
+            continue
+        }
+        // Large images (> 1.875 MiB raw -> > 2.5 MiB Base64) travel by placed path over broker/remote
+        // wire and materialize lazily on direct local ACP, avoiding throwaway multi-MiB Base64 work.
+        if local_raw_len is .Some(rlen) && rlen > HOST_PROMPT_INLINE_IMAGE_RAW_CAP {
+            lines.push("- $what: open it at $final_path")
+            images.push(AcpImageBlock {
+                mime_type: domain_attachments_mime_essence(f.content_type),
+                data: "",
+                path: .Some(final_path.clone()),
+            })
             continue
         }
         let img_bytes_opt: Option<std.bytes.Bytes> = match move cached_bytes {
@@ -1130,6 +1157,33 @@ priv fn host_api_live_memory_note(
     )
 }
 
+/// Retires a non-task conversation session and clears participant cursor when `cwd` changed.
+pub fn host_retire_on_cwd_change(
+    db: SqliteDb,
+    conv_id: str,
+    conv_scope: str,
+    agent_id: str,
+    part_session_id: Option<str>,
+    cwd: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if conv_scope == "task" {
+        return false
+    }
+    if part_session_id is .Some(psid) && !psid.is_empty() {
+        if host_db_get_session(db, psid)? is .Some(srow) && !srow.cwd.is_empty() && srow.cwd != cwd {
+            host_db_retire_session(db, psid, now_ms)?
+            let clr = db.prepare("UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ?1 AND agent_id = ?2;")?
+            defer clr.finalize_quiet()
+            clr.bind_text(1, conv_id)?
+            clr.bind_text(2, agent_id)?
+            let _ = clr.step()?
+            return true
+        }
+    }
+    false
+}
+
 /// Full live chat turn prompt assembler (`compose-reply.ts` + `reply-turn.ts` + `M-104` + `M-094`).
 pub fn host_compose_chat_turn_prompt(
     db: SqliteDb,
@@ -1143,6 +1197,7 @@ pub fn host_compose_chat_turn_prompt(
     target: HostAttachmentTarget,
     memory_note_override: Option<str>,
     now_ms: i64,
+    rust_res_opt: Option<RustProjectResolution> = .None,
 ) -> HostComposedTurnPrompt needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ServerError } {
     let .Some(conv) = host_db_get_conversation(db, conv_id)? else {
         fail ServerError.InvalidArg { detail: "conversation '$conv_id' not found" }
@@ -1168,21 +1223,7 @@ pub fn host_compose_chat_turn_prompt(
         fail ServerError.InvalidArg { detail: "trigger message '$trigger_id' not found" }
     }
 
-    // Check `cwd`-change clear (`reply-turn.ts`): non-task session whose cwd changed must be cleared.
-    let cwd_changed = false
-    if conv.scope != "task" {
-        if part_session_id is .Some(psid) && !psid.is_empty() {
-            if host_db_get_session(db, psid)? is .Some(srow) && !srow.cwd.is_empty() && srow.cwd != cwd {
-                host_db_retire_session(db, psid, now_ms)?
-                let clr = db.prepare("UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ?1 AND agent_id = ?2;")?
-                defer clr.finalize_quiet()
-                clr.bind_text(1, conv_id)?
-                clr.bind_text(2, agent.id)?
-                let _ = clr.step()?
-                cwd_changed = true
-            }
-        }
-    }
+    let cwd_changed = host_retire_on_cwd_change(db, conv_id, conv.scope, agent.id, part_session_id, cwd, now_ms)?
 
     let eff_last_seq = if cwd_changed { 0i64 } else { part_last_seq }
     let fresh = cwd_changed || part_session_id.is_none() || eff_last_seq == 0i64
@@ -1266,7 +1307,10 @@ pub fn host_compose_chat_turn_prompt(
     }
 
     // Env overlays: Rust acceleration (`domain_rust_resolve_for_project`) + LayerFS (`layerfs_session_env`).
-    let rust_res = domain_rust_resolve_for_project(db, rt, conv.project_id, target.machine_id)
+    let rust_res = match rust_res_opt {
+        .Some(rr) => rr.clone(),
+        .None => domain_rust_resolve_for_project(db, rt, conv.project_id, target.machine_id),
+    }
     let extra_env: Vec<(str, str)> = rust_res.env_pairs.clone()
     let env_map: Map<str, str> = Map.new()
     for ei in 0..extra_env.len() { env_map.insert(extra_env[ei].0.clone(), extra_env[ei].1.clone()) }
@@ -1549,6 +1593,7 @@ pub fn host_build_task_briefing(
     extra_words: Option<str>,
     memory_note_override: Option<str>,
     now_ms: i64,
+    rust_res_opt: Option<RustProjectResolution> = .None,
 ) -> (str, Vec<AcpImageBlock>, Vec<(str, str)>, str, bool) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ServerError } {
     let is_review = opts.is_review
     let carries_on = opts.carries_on
@@ -1660,9 +1705,12 @@ pub fn host_build_task_briefing(
         sections.push("LayerFS workspaces: $cwd. Do not run pnpm install or delete node_modules there. If dependencies change, test a copy of your changes in a temporary checkout on a regular filesystem.")
     }
 
-    let rust_res = match pid_opt {
-        .Some(pid) if !pid.is_empty() => domain_rust_resolve_for_project(db, rt, pid, opts.target.machine_id),
-        _ => RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None },
+    let rust_res = match rust_res_opt {
+        .Some(rr) => rr.clone(),
+        .None => match pid_opt {
+            .Some(pid) if !pid.is_empty() => domain_rust_resolve_for_project(db, rt, pid, opts.target.machine_id),
+            _ => RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None },
+        },
     }
     let extra_env: Vec<(str, str)> = rust_res.env_pairs.clone()
     let env_map: Map<str, str> = Map.new()

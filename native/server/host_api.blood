@@ -1129,7 +1129,7 @@ priv fn api_open_live_session(
         row.model.clone()
     }
     let launch_model: Option<str> = match session_model_for_launch(pref_model, agent_model_opt) {
-        .Some(m) => .Some(ab_strip_model_prefix(row.runtime, m)),
+        .Some(m) => session_clean_model_id(row.runtime, m),
         .None => .None,
     }
     // Consume `_conv_fork_meta` once on fresh open (`M-055`/`M-052`).
@@ -1334,8 +1334,7 @@ priv fn api_open_live_session(
                     .Ok((bnid, bcaps)) => {
                         for ev in move b_side {
                             if ev.payload is .ModelChanged { model } {
-                                let clean = ab_strip_model_prefix(active_row.runtime, model.trim())
-                                if !clean.is_empty() && clean != "<synthetic>" {
+                                if session_clean_model_id(active_row.runtime, model) is .Some(clean) {
                                     broker_open_model = .Some(clean)
                                 }
                             }
@@ -1453,9 +1452,31 @@ priv fn api_open_live_session(
         restriction: if is_bug_review { .Some("bug_review") } else if is_restricted_role { .Some("leader") } else { .None },
         observed_at: now_ms,
     })
+    let model_name = match launch_model {
+        .Some(m) => session_clean_model_id(active_row.runtime, m) ?? "acp-default",
+        .None => match active_row.model {
+            .Some(m) => session_clean_model_id(active_row.runtime, m) ?? "acp-default",
+            .None => "acp-default",
+        },
+    }
+    if broker_open_model is .Some(bm) {
+        model_name = bm
+    }
+    for ie in local_init_events {
+        if ie.payload is .ModelChanged { model } {
+            if session_clean_model_id(active_row.runtime, model) is .Some(clean) {
+                model_name = clean
+            }
+        }
+    }
+    let persisted_model: Option<str> = if model_name != "acp-default" {
+        .Some(model_name.clone())
+    } else {
+        launch_model.clone()
+    }
     let launch_ctx_wrapper = "{\"launch\":$launch_obj_json}"
     if (try host_db_save_launch(
-        db, active_row.id, native_id, .None, .Some(launch_ctx_wrapper), launch_model, .None, now_ms,
+        db, active_row.id, native_id, .None, .Some(launch_ctx_wrapper), persisted_model, .None, now_ms,
     )) is .Err(err) {
         match move backend {
             .Local { client } => { let _ = client.cancel_and_reap(mut rt.driver_registry, "db_error", 100u64) },
@@ -1483,22 +1504,6 @@ priv fn api_open_live_session(
         }
     } else { .None }
     let baseline = session_parse_charged_baseline(active_row.charged_usage)
-
-    let model_name = match launch_model {
-        .Some(m) if !m.is_empty() => ab_strip_model_prefix(active_row.runtime, m),
-        _ => match active_row.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(active_row.runtime, m), _ => "acp-default" },
-    }
-    if broker_open_model is .Some(bm) {
-        model_name = bm
-    }
-    for ie in local_init_events {
-        if ie.payload is .ModelChanged { model } {
-            let clean = ab_strip_model_prefix(active_row.runtime, model.trim())
-            if !clean.is_empty() && clean != "<synthetic>" {
-                model_name = clean
-            }
-        }
-    }
     let caps = SessionCapabilities {
         steer: driver_caps.steer,
         queue: true,
@@ -1754,7 +1759,10 @@ pub fn host_api_reattach_remote_dispatches(
         }
         let purpose: SessionPurpose = if task_run_id.is_some() { .Task } else { .Chat }
         rt.next_id += 1
-        let model_name = match srow.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(srow.runtime, m), _ => "acp-default" }
+        let model_name = match srow.model {
+            .Some(m) => session_clean_model_id(srow.runtime, m) ?? "acp-default",
+            .None => "acp-default",
+        }
         let eng = SessionEngine.new(SessionEngineConfig {
             identity: SessionIdentity {
                 session_id: srow.id.clone(),

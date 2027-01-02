@@ -478,6 +478,25 @@ pub fn ab_strip_model_prefix(runtime: str, model: str) -> str {
     model.clone()
 }
 
+/// Normalizes a runtime/ACP model identifier: trims whitespace, strips a leading `<runtime>:`
+/// prefix when `runtime` is non-empty, and rejects empty or `"<synthetic>"` placeholders.
+pub fn session_clean_model_id(runtime: str, raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "<synthetic>" {
+        return .None
+    }
+    let clean = if runtime.is_empty() {
+        trimmed
+    } else {
+        ab_strip_model_prefix(runtime, trimmed).trim()
+    }
+    if clean.is_empty() || clean == "<synthetic>" {
+        .None
+    } else {
+        .Some(clean)
+    }
+}
+
 priv fn ab_validate_tools_no_credentials(tools: Vec<AdapterMcpToolSpec>) -> Result<(), AdapterError> {
     for i in 0..tools.len() {
         if tools[i].name.trim().is_empty() || host_str_has_nul(tools[i].name) {

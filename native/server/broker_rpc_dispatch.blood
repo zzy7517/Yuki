@@ -7,21 +7,57 @@ namespace yuki_server
 // M-037 Helpers: ACP Prompt Images, Goal/StopTask Mapping & UserQuestionAnswer
 // ============================================================================
 
-priv fn broker_prompt_image_path_valid(p: str) -> bool {
-    if p.is_empty() || host_str_has_nul(p) || !p.starts_with("/") {
+pub fn broker_prompt_image_path_valid_for(p: str, windows: bool) -> bool {
+    if p.is_empty() || host_str_has_nul(p) {
         return false
     }
-    let segs = p.split("/")
-    for i in 0..segs.len() {
-        let seg = segs[i]
-        if seg == ".." || host_str_contains_byte(seg, '\\') {
+    if !windows {
+        if !p.starts_with("/") || host_str_contains_byte(p, '\\') {
             return false
         }
+        let segs = p.split("/")
+        for i in 0..segs.len() {
+            if segs[i] == ".." {
+                return false
+            }
+        }
+        return true
     }
-    true
+    // Windows absolute path: drive-letter (`C:\...` / `C:/...`) or UNC (`\\server\share\...`).
+    let rest = if p.len() >= 3u64
+        && ((p.byte(0u64) >= 'A' && p.byte(0u64) <= 'Z') || (p.byte(0u64) >= 'a' && p.byte(0u64) <= 'z'))
+        && p.byte(1u64) == ':'
+        && (p.byte(2u64) == '\\' || p.byte(2u64) == '/')
+    {
+        host_str_slice(p, 3u64, p.len())
+    } else if p.len() >= 5u64 && p.byte(0u64) == '\\' && p.byte(1u64) == '\\' {
+        let after = host_str_slice(p, 2u64, p.len())
+        let parts = after.split("\\")
+        if parts.len() < 3u64 || parts[0].is_empty() || parts[1].is_empty() {
+            return false
+        }
+        after
+    } else {
+        return false
+    }
+    let start: u64 = 0u64
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '\\' {
+            if host_str_slice(rest, start, i) == ".." {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    host_str_slice(rest, start, rest.len()) != ".."
 }
 
-priv fn broker_read_prompt_image_file(mime_type: str, p: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn broker_prompt_image_path_valid(p: str) -> bool {
+    broker_prompt_image_path_valid_for(p, std.os.windows())
+}
+
+pub fn broker_read_prompt_image_file(mime_type: str, p: str) -> Result<str, str> needs { std.sys.Fs } {
     if !broker_prompt_image_path_valid(p) {
         return .Err("prompt image path must be an absolute path without '..' segments")
     }

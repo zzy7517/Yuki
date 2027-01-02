@@ -2071,5 +2071,66 @@ done
         let _ = std.sys.Process.run(ln_cmd)?
         let link_json = "{\"images\":[{\"mimeType\":\"image/png\",\"path\":${std.json.encode<str>(link_png)}}]}"
         assert broker_parse_prompt_images(.Some(std.json.Cursor.new(link_json))) is .Err(_)
+
+        // (e) Cross-platform path validation (POSIX vs Windows drive/UNC, rejecting `..` on both).
+        assert broker_prompt_image_path_valid_for("/var/tmp/attachments/a.png", false)
+        assert !broker_prompt_image_path_valid_for("/var/tmp/../a.png", false)
+        assert !broker_prompt_image_path_valid_for("C:\\Users\\dev\\a.png", false)
+        assert broker_prompt_image_path_valid_for("C:\\Users\\dev\\attachments\\a.png", true)
+        assert broker_prompt_image_path_valid_for("C:/Users/dev/attachments/a.png", true)
+        assert broker_prompt_image_path_valid_for("\\\\filesrv\\share\\attachments\\a.png", true)
+        assert !broker_prompt_image_path_valid_for("C:\\Users\\dev\\..\\secret.png", true)
+        assert !broker_prompt_image_path_valid_for("\\\\filesrv\\onlyshare", true)
+        assert !broker_prompt_image_path_valid_for("relative\\pic.png", true)
+
+        // ====================================================================
+        // 5. Non-vision remote runtime MUST skip SSH upload completely (0 ssh invocations),
+        //    and large local image (> HOST_PROMPT_INLINE_IMAGE_RAW_CAP) defers Base64 (`data == ""`).
+        // ====================================================================
+        let ssh_sentinel = std.path.join(tmp.path(), "ssh-was-invoked")
+        let sentinel_ssh = std.path.join(bin_dir, "ssh-sentinel")
+        w3d2_write_file_bytes(
+            sentinel_ssh,
+            "#!/bin/sh\necho invoked > '${ssh_sentinel}'\nexit 1\n",
+        )?
+        let chmod_s = std.sys.command("chmod")
+        std.sys.arg(mut chmod_s, "+x")
+        std.sys.arg(mut chmod_s, sentinel_ssh)
+        let _ = std.sys.Process.run(chmod_s)?
+        db.exec(
+            "UPDATE ssh_host_runtime SET remote_meta_json = '{\"remoteRoot\":\"${rem_home}/.yuki-remote\",\"sshBin\":\"${sentinel_ssh}\"}' WHERE host_id = 'ssh-img';",
+        )?
+        let novis_rem_told = host_attachments_tell(
+            db, rt_plain, HostAttachmentOwner.Conversation { id: "c-rem-img" },
+            [HostAttachmentRef { id: "r1", name: "graviton.png", content_type: "image/png", size: 19 }],
+            HostAttachmentTarget { on_this_machine: false, machine_id: .Some("m-ssh-img"), takes_images: false },
+        )
+        assert novis_rem_told.images.is_empty()
+        assert novis_rem_told.lines.len() == 1u64 && novis_rem_told.lines[0].contains("this runtime takes no images")
+        assert (try std.sys.Fs.stat(ssh_sentinel)) is .Err(_)
+
+        let huge_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "c-huge-img")
+        let huge_file = std.path.join(huge_dir, "h1-huge.png")
+        std.sys.Fs.make_dir_all(huge_dir)?
+        let huge_buf = std.bytes.Bytes.with_capacity(HOST_PROMPT_INLINE_IMAGE_RAW_CAP + 64u64)
+        huge_buf.push_bytes(real_png_bytes.view_of())
+        while huge_buf.len() <= HOST_PROMPT_INLINE_IMAGE_RAW_CAP {
+            huge_buf.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        }
+        std.sys.Fs.write_atomic(huge_file, huge_buf.view_of())?
+        let huge_told = host_attachments_tell(
+            db, rt_plain, HostAttachmentOwner.Conversation { id: "c-huge-img" },
+            [HostAttachmentRef { id: "h1", name: "huge.png", content_type: "image/png", size: huge_buf.len().to_i64() }],
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+        )
+        assert huge_told.images.len() == 1u64
+        assert huge_told.images[0].data.is_empty()
+        assert huge_told.images[0].path == .Some(huge_file.clone())
+        let deferred_wire = host_broker_encode_prompt_args(HostBrokerPromptArgs {
+            turn_id: "t-huge", input: "see huge", dispatch_key: "dk-huge", run_token: "rt-huge",
+        }, huge_told.images)
+        assert deferred_wire.contains("\"path\"") && !deferred_wire.contains("\"data\"")
+        let local_mat = api_materialize_local_images(huge_told.images)?
+        assert local_mat.len() == 1u64 && !local_mat[0].data.is_empty()
     }
 }

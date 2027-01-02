@@ -1050,7 +1050,7 @@ priv fn host_boot_server_inner(
     runtime.is_devbox = config.devbox
     runtime.is_loopback = meta.is_loopback
     runtime.subs.browser.auto_companion = true
-    dusage_warm_catalog_cache(mut runtime.subs)
+    dusage_ensure_catalog_cached(mut runtime.subs)
     if runtime.subs.pricing_catalog is .Some(boot_cat) {
         if (try domain_usage_reprice_rows_with_catalog(db, boot_cat)) is .Err(_) { () }
     }

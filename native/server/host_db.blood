@@ -1558,72 +1558,45 @@ pub fn host_db_reconcile_codex_usage(
     let inserted: u64 = 0u64
     db.with_transaction() {
         let customs = dusage_load_custom_prices(db)?
+        let fallback = dusage_fallback_catalog_if_needed(pricing)
         for d in requests {
             let before = db.query_i64("SELECT COUNT(*) FROM usage;")?
-            let d_at = if d.at_ms > 0 { d.at_ms } else { at }
             let d_model = if d.model.is_empty() {
-                ab_strip_model_prefix("codex", row.model.clone() ?? "codex")
+                row.model.clone() ?? "codex"
             } else {
                 d.model.clone()
             }
-            let (d_cost, d_known) = dusage_price_for_insert(
-                DusageRawRow {
-                    at: d_at,
-                    agent_id: .Some(row.agent_id.clone()),
+            host_db_insert_usage_row_tx(
+                db,
+                HostUsageInsertSpec {
+                    at: if d.at_ms > 0 { d.at_ms } else { at },
+                    session_id: row.id.clone(),
+                    agent_id: row.agent_id.clone(),
+                    conversation_id: row.conversation_id.clone(),
+                    task_id: row.task_id.clone(),
+                    task_run_id: task_run_id.clone(),
                     provider: "codex",
-                    model: d_model.clone(),
+                    model: d_model,
                     input: d.usage.input,
                     output: d.usage.output,
                     cache_read: d.usage.cache_read,
                     cache_write: d.usage.cache_write,
-                    cache_write_1h: d.cache_write_1h ?? 0i64,
-                    reasoning: d.usage.reasoning ?? 0i64,
+                    cache_write_1h: d.cache_write_1h,
+                    reasoning: d.usage.reasoning,
                     total: d.usage.total_tokens,
                     cache_reported: d.cache_reported,
                     provider_cost: d.provider_cost,
-                    failed: false,
-                    request_boundary: true,
+                    native_root: .Some(native_root.clone()),
+                    thread_id: if d.thread.is_empty() { native_root.clone() } else { d.thread.clone() },
+                    parent_thread_id: d.parent.clone(),
+                    turn_id: d.span_id.clone(),
+                    request_key: d.idempotency_key.clone(),
+                    usage_source: "native",
                 },
                 customs,
                 pricing,
-            )
-            let u_stmt = db.prepare(
-                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
-                   input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
-                   price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
-                   request_key, usage_source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'codex', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, CAST(?22 AS REAL), ?23, CAST(?16 AS REAL), 'ok', NULL,
-                   ?17, ?18, ?19, ?20, ?21, 'native')
-                 ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+                fallback,
             )?
-            defer u_stmt.finalize_quiet()
-            u_stmt.bind_i64(1, d_at)?
-            u_stmt.bind_text(2, row.id)?
-            u_stmt.bind_text(3, row.agent_id)?
-            u_stmt.bind_opt_text(4, host_db_nonempty_opt(row.conversation_id))?
-            u_stmt.bind_opt_text(5, host_db_nonempty_opt(row.task_id))?
-            u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
-            u_stmt.bind_text(7, d_model)?
-            u_stmt.bind_i64(8, d.usage.input)?
-            u_stmt.bind_i64(9, d.usage.output)?
-            u_stmt.bind_i64(10, d.usage.cache_read)?
-            u_stmt.bind_i64(11, d.usage.cache_write)?
-            u_stmt.bind_opt_i64(12, d.cache_write_1h)?
-            u_stmt.bind_opt_i64(13, d.usage.reasoning)?
-            u_stmt.bind_i64(14, d.usage.total_tokens)?
-            u_stmt.bind_bool(15, d.cache_reported)?
-            match d.provider_cost {
-                .Some(pc) => u_stmt.bind_text(16, "$pc")?,
-                .None => u_stmt.bind_null(16)?,
-            }
-            u_stmt.bind_text(17, native_root)?
-            u_stmt.bind_text(18, if d.thread.is_empty() { native_root.clone() } else { d.thread })?
-            u_stmt.bind_opt_text(19, host_db_nonempty_opt(d.parent))?
-            u_stmt.bind_opt_text(20, host_db_nonempty_opt(d.span_id))?
-            u_stmt.bind_text(21, d.idempotency_key)?
-            u_stmt.bind_text(22, "$d_cost")?
-            u_stmt.bind_i64(23, d_known)?
-            let _ = u_stmt.step()?
             if db.query_i64("SELECT COUNT(*) FROM usage;")? > before {
                 inserted += 1u64
             }

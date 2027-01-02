@@ -1395,7 +1395,10 @@ pub fn host_session_reconcile_codex_totals(
         turn_id: wm_key,
         seq: 0i64,
         index: 0u64,
-        model: ab_strip_model_prefix("codex", srow.model.clone() ?? "codex"),
+        model: match srow.model {
+            .Some(m) => session_clean_model_id("codex", m) ?? "codex",
+            .None => "codex",
+        },
         provider_cost: .None,
         usage: SessionUsageCounts {
             input: d_in,

@@ -357,9 +357,9 @@ priv fn acp_extract_open_model(raw: str) -> Option<str> {
     let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
     if acp_json_kind_or_null(doc) != .Object { return .None }
     if acp_json_opt_field(doc, "models") is .Some(mf) && acp_json_kind_or_null(mf) == .Object {
-        let cm = (acp_json_opt_str(mf, "currentModelId") ?? acp_json_opt_str(mf, "currentModel") ?? "").trim()
-        if !cm.is_empty() && cm != "<synthetic>" {
-            return .Some(cm)
+        let cm = acp_json_opt_str(mf, "currentModelId") ?? acp_json_opt_str(mf, "currentModel") ?? ""
+        if session_clean_model_id("", cm) is .Some(clean) {
+            return .Some(clean)
         }
     }
     if acp_json_opt_field(doc, "configOptions") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
@@ -370,9 +370,9 @@ priv fn acp_extract_open_model(raw: str) -> Option<str> {
             let id = acp_json_opt_str(el, "id") ?? ""
             let cat = acp_json_opt_str(el, "category") ?? ""
             if id == "model" || cat == "model" {
-                let cv = (acp_json_opt_str(el, "currentValue") ?? "").trim()
-                if !cv.is_empty() && cv != "<synthetic>" {
-                    return .Some(cv)
+                let cv = acp_json_opt_str(el, "currentValue") ?? ""
+                if session_clean_model_id("", cv) is .Some(clean) {
+                    return .Some(clean)
                 }
             }
         }

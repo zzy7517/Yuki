@@ -761,7 +761,7 @@ priv fn api_remote_build_prompt_params(
     let extra: u64 = 0u64
     for img in req.images {
         extra += img.mime_type.len() + 48u64
-        if img.data.len() <= HOST_PROMPT_INLINE_IMAGE_WIRE_CAP {
+        if !img.data.is_empty() && img.data.len() <= HOST_PROMPT_INLINE_IMAGE_WIRE_CAP {
             extra += img.data.len()
         } else if img.path is .Some(p) {
             extra += p.len()
@@ -1281,7 +1281,7 @@ priv fn api_open_remote_session(
         row.model.clone()
     }
     let launch_model: Option<str> = match session_model_for_launch(pref_model, agent_model_opt) {
-        .Some(m) => .Some(ab_strip_model_prefix(row.runtime, m)),
+        .Some(m) => session_clean_model_id(row.runtime, m),
         .None => .None,
     }
     let fork_dirs: Vec<str> = []
@@ -1743,16 +1743,21 @@ priv fn api_open_remote_session(
     let _ = domain_sess_save_context_sources(db, row.id, .Some(launch_obj_json), .None)
 
     let model_name = match launch_model {
-        .Some(m) if !m.is_empty() => ab_strip_model_prefix(row.runtime, m),
-        _ => match row.model { .Some(m) if !m.is_empty() => ab_strip_model_prefix(row.runtime, m), _ => "acp-default" },
+        .Some(m) => session_clean_model_id(row.runtime, m) ?? "acp-default",
+        .None => match row.model {
+            .Some(m) => session_clean_model_id(row.runtime, m) ?? "acp-default",
+            .None => "acp-default",
+        },
     }
     for ie in init_events {
         if ie.payload is .ModelChanged { model } {
-            let clean = ab_strip_model_prefix(row.runtime, model.trim())
-            if !clean.is_empty() && clean != "<synthetic>" {
+            if session_clean_model_id(row.runtime, model) is .Some(clean) {
                 model_name = clean
             }
         }
+    }
+    if model_name != "acp-default" && row.model != .Some(model_name.clone()) {
+        if (try host_db_save_session_model(db, row.id, .Some(model_name.clone()))) is .Err(_) { () }
     }
     let caps = SessionCapabilities {
         steer: bridge.capabilities.steer,
