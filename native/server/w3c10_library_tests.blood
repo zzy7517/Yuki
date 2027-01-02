@@ -1615,3 +1615,30 @@ server.listen(0, '127.0.0.1', () => process.stdout.write(`READY ${server.address
         assert stripped.len() == 1u64 && stripped[0] == "PATH=/usr/bin"
     }
 }
+
+test "regression: skill git address parser handles multi-byte UTF-8 paths and URLs without slicing mid-codepoint" {
+    // 1. Multi-byte UTF-8 before `/tree/` and `/blob/` (previously trapped on `address[i..(i + 6)]`!)
+    let r1 = lib_dom_skill_parse_git_address(
+        "https://github.com/用户/技能仓库/tree/main/skills/中文技能",
+        .None,
+        .None,
+    )
+    let .Ok(a1) = r1 else { assert false; return }
+    assert a1.url == "https://github.com/用户/技能仓库"
+    assert a1.ref_name == .Some("main")
+    assert a1.sub_path == .Some("skills/中文技能")
+
+    let r2 = lib_dom_skill_parse_git_address(
+        "https://github.com/用户/技能仓库/blob/v2/README.md",
+        .None,
+        .None,
+    )
+    let .Ok(a2) = r2 else { assert false; return }
+    assert a2.url == "https://github.com/用户/技能仓库"
+    assert a2.ref_name == .Some("v2")
+
+    // 2. Multi-byte UTF-8 without `://` (previously trapped on `url[i..(i + 3)]`!)
+    let r3 = lib_dom_skill_parse_git_address("/tmp/中文路径/技能", .None, .None)
+    let .Ok(a3) = r3 else { assert false; return }
+    assert a3.url == "/tmp/中文路径/技能"
+}

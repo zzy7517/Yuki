@@ -1348,3 +1348,15 @@ test "LayerFS v2 #27 #8, #10, #17: installChat fallback without agent_home, WsTa
         }
     }
 }
+
+test "regression: layerfs capacity check handles multi-byte UTF-8 without trapping" {
+    // 10 bytes from opening quote (`"` + `a` + `无`(3) + `法`(3) + 2 bytes of `挂`) lands mid-codepoint.
+    assert !layerfs_is_capacity_detail("prefix {\"error\": \"a无法挂载工作区目录\"}")
+    assert layerfs_is_capacity_detail("中文前缀 {\"error\": \"Capacity\", \"message\": \"槽位已满\"}")
+}
+
+test "regression: layerfs project mark handles multi-byte UTF-8 without trapping" {
+    // Non-ASCII project IDs must not slice mid-codepoint at byte offset 8.
+    let mark = layerfs_project_mark("项目-标识-123456")
+    assert mark.len() <= 8u64 && !mark.is_empty()
+}

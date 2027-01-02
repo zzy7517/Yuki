@@ -628,7 +628,7 @@ pub fn layerfs_is_capacity_detail(detail: str) -> bool {
         if j < n && detail.byte(j) == ':' {
             j += 1u64
             while j < n && (detail.byte(j) == ' ' || detail.byte(j) == '\t' || detail.byte(j) == '\r' || detail.byte(j) == '\n') { j += 1u64 }
-            if j + 10u64 <= n && detail[j..(j + 10u64)] == "\"Capacity\"" { return true }
+            if host_str_eq_at(detail, j, "\"Capacity\"") { return true }
         }
         pos = found + 7u64
     }

@@ -224,9 +224,7 @@ pub fn domain_artifacts_preview_handle_http(
     let tmp_b = std.bytes.Bytes.with_capacity(req_bytes.len)
     tmp_b.push_bytes(req_bytes)
     let raw = tmp_b.into_str_lossy()
-    let header_end: Option<u64> = for i in 0..raw.len() {
-        if i + 4 <= raw.len() && raw[i..(i + 4)] == "\r\n\r\n" { break .Some(i) }
-    } else { .None }
+    let header_end: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { NotFound => .None }
     let .Some(head_end) = header_end else {
         if req_bytes.len >= 16_384u64 {
             return art_dom_http_reject(431u16, "Request Header Fields Too Large")
@@ -235,9 +233,7 @@ pub fn domain_artifacts_preview_handle_http(
     }
     let head_str = raw[0..head_end].clone()
 
-    let line_end = for i in 0..head_str.len() {
-        if i + 2 <= head_str.len() && head_str[i..(i + 2)] == "\r\n" { break i }
-    } else { head_str.len() }
+    let line_end: u64 = try { head_str.find("\r\n")? } catch { NotFound => head_str.len() }
     let req_line = head_str[0..line_end].clone()
     for i in 0..req_line.len() {
         let rc = req_line.byte(i)
@@ -269,9 +265,7 @@ pub fn domain_artifacts_preview_handle_http(
     let origin_ok = true
     let pos = if line_end + 2 <= head_str.len() { line_end + 2 } else { head_str.len() }
     while pos < head_str.len() {
-        let next_rn = for i in pos..head_str.len() {
-            if i + 2 <= head_str.len() && head_str[i..(i + 2)] == "\r\n" { break i }
-        } else { head_str.len() }
+        let next_rn: u64 = try { head_str.find_from("\r\n", pos)? } catch { NotFound => head_str.len() }
         let hline = head_str[pos..next_rn].clone()
         pos = if next_rn + 2 <= head_str.len() { next_rn + 2 } else { head_str.len() }
         if hline.is_empty() { continue }
@@ -970,5 +964,28 @@ test "domain_artifacts_p1: 29 total ops, KV CRUD/bounds/PM008, createFromTemplat
         let cok_list = std.json.Value.parse(cok_json)?.get("comments")?
         assert cok_list.len() == 1
         assert (cok_list.at(0)?.get("body")?.as_str() ?? "") == "Looks clean!"
+    }
+}
+
+test "regression: preview HTTP header parser handles multi-byte UTF-8 bytes without slicing mid-codepoint" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-art-utf8-hdr")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let srv = ArtPreviewListener {
+            listener_fd: -1,
+            host: "127.0.0.1",
+            port: 41234u16,
+            token: "0123456789abcdef0123456789abcdef0123456789abcdef",
+            artifact_id: "art-utf8",
+            version: 1i64,
+            data_dir: tmp.path().clone(),
+            is_lan: false,
+        }
+        let req = host_str_bytes("GET /p/0123456789abcdef0123456789abcdef0123456789abcdef/ HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nX-Note: 中文头信息\r\n\r\n")
+        let resp = domain_artifacts_preview_handle_http(db, srv, req.view_of(), 0x7F00_0001u32).into_str_lossy()
+        assert resp.starts_with("HTTP/1.1 404")
     }
 }

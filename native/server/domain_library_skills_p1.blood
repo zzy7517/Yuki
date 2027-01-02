@@ -115,14 +115,14 @@ priv fn lib_dom_skill_parse_git_address(
     let sub_opt: Option<str> = .None
 
     // Check `.../tree/<ref>/<subPath>` or `.../blob/<ref>/<subPath>`
-    let marker_pos: Option<(u64, u64)> = for i in 0..address.len() {
-        if i + 6 <= address.len() && address[i..(i + 6)] == "/tree/" {
-            break .Some((i, 6u64))
-        }
-        if i + 6 <= address.len() && address[i..(i + 6)] == "/blob/" {
-            break .Some((i, 6u64))
-        }
-    } else { .None }
+    let tree_pos: Option<u64> = try { .Some(address.find("/tree/")?) } catch { NotFound => .None }
+    let blob_pos: Option<u64> = try { .Some(address.find("/blob/")?) } catch { NotFound => .None }
+    let marker_pos: Option<(u64, u64)> = match (tree_pos, blob_pos) {
+        (.Some(tp), .Some(bp)) => if tp <= bp { .Some((tp, 6u64)) } else { .Some((bp, 6u64)) },
+        (.Some(tp), .None) => .Some((tp, 6u64)),
+        (.None, .Some(bp)) => .Some((bp, 6u64)),
+        (.None, .None) => .None,
+    }
     if marker_pos is .Some((mp, mlen)) && mp > 0 {
         let base_part = address[0..mp].clone()
         url = if base_part.ends_with("/-") && base_part.len() > 2 {
@@ -186,11 +186,7 @@ priv fn lib_dom_skill_parse_git_address(
 
     // Check scheme:// URL for embedded credentials (reject passwords, multi-`@` smuggling,
     // leading-`-` SSH hosts, and strip http(s) usernames).
-    let scheme_sep: Option<u64> = for i in 0..url.len() {
-        if i + 3 <= url.len() && url[i..(i + 3)] == "://" {
-            break .Some(i)
-        }
-    } else { .None }
+    let scheme_sep: Option<u64> = try { .Some(url.find("://")?) } catch { NotFound => .None }
     if scheme_sep is .Some(ss) {
         let scheme = host_ascii_lower(url[0..ss].clone())
         let auth_start = ss + 3
