@@ -5,6 +5,7 @@ export const HEADER = 13;
 export const MAX_FRAME = 4 * 1024 * 1024;
 export const MAX_RETAINED = MAX_FRAME + HEADER + 1024 * 1024;
 export const FrameType = { Regular: 1, Handshake: 2, KeepAlive: 9 };
+const EMPTY_BUFFER = Buffer.alloc(0);
 
 export function encodeFrame(type, id, ack, payload) {
   const body = typeof payload === "string" ? Buffer.from(payload) : payload;
@@ -18,7 +19,7 @@ export function encodeFrame(type, id, ack, payload) {
 // Only the header crosses into Wasm. Grow geometrically on fragmented
 // reads, and copy a payload once so the receiver can retain it independently.
 export class FrameDecoder {
-  #storage = Buffer.alloc(0);
+  #storage = EMPTY_BUFFER;
   #start = 0;
   #end = 0;
   #fields = new Uint32Array(4);
@@ -34,7 +35,7 @@ export class FrameDecoder {
     return this.#end - this.#start;
   }
   reset() {
-    this.#storage = Buffer.alloc(0);
+    this.#storage = EMPTY_BUFFER;
     this.#start = 0;
     this.#end = 0;
     this.#paused = false;
@@ -95,11 +96,16 @@ export class FrameDecoder {
       if (size === 0) {
         break;
       }
-      const [type, id, ack] = this.#fields;
+      const type = this.#fields[0];
+      const id = this.#fields[1];
+      const ack = this.#fields[2];
       const end = this.#start + size;
-      const payload = Buffer.from(
-        this.#storage.subarray(this.#start + HEADER, end),
-      );
+      const payloadLen = size - HEADER;
+      const payload =
+        payloadLen === 0 ? EMPTY_BUFFER : Buffer.allocUnsafe(payloadLen);
+      if (payloadLen > 0) {
+        this.#storage.copy(payload, 0, this.#start + HEADER, end);
+      }
       this.#start = end;
       frames.push({ type, id, ack, payload });
       if (frames.length >= this.maxFramesPerTurn) {
@@ -111,7 +117,7 @@ export class FrameDecoder {
       }
     }
     if (this.buffered === 0) {
-      this.#storage = Buffer.alloc(0);
+      this.#storage = EMPTY_BUFFER;
       this.#start = 0;
       this.#end = 0;
     }

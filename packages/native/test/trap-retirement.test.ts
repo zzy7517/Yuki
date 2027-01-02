@@ -324,6 +324,27 @@ it("retires and recreates frame singleton and scratch buffers after a wasm trap"
   const size = runtime.frameSize(encodedAfter, 0, encodedAfter.length, fields);
   expect(size).toBe(encodedAfter.length);
   expect([...fields]).toEqual([1, 9, 4, payload.length]);
+
+  // Reject out-of-bounds offset/available or u32 overflow so stale header bytes can never leak.
+  expect(() => runtime.frameSize(Buffer.from([1, 0]), 0, 18, fields)).toThrow(
+    RangeError,
+  );
+  expect(() =>
+    runtime.frameSize(encodedAfter, -1, encodedAfter.length, fields),
+  ).toThrow(RangeError);
+  expect(() =>
+    runtime.frameSize(encodedAfter, encodedAfter.length + 1, 0, fields),
+  ).toThrow(RangeError);
+  expect(() =>
+    runtime.frameSize(encodedAfter, 0, 4_294_967_296, fields),
+  ).toThrow(RangeError);
+  expect(() =>
+    runtime.frameSize(encodedAfter, 0, encodedAfter.length, new Uint32Array(2)),
+  ).toThrow(RangeError);
+  // Short valid slice (< 13 bytes) returns 0 without leaking prior decoded fields.
+  const shortFields = new Uint32Array([99, 99, 99, 99]);
+  expect(runtime.frameSize(encodedAfter, 0, 5, shortFields)).toBe(0);
+  expect([...shortFields]).toEqual([0, 0, 0, 0]);
 });
 
 it("retires and recreates transport singleton after a wasm trap", () => {

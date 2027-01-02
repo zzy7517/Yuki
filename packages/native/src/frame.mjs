@@ -60,30 +60,56 @@ export function createFrameRuntime(createInstance) {
     if (!ok) {
       return;
     }
-    const current = ensureState();
-    return Buffer.concat([current.header, body]);
+    const hdr = ensureState().header;
+    const out = Buffer.allocUnsafe(13 + body.length);
+    for (let i = 0; i < 13; i += 1) {
+      out[i] = hdr[i];
+    }
+    if (body.length > 0) {
+      body.copy(out, 13);
+    }
+    return out;
   }
 
   function frameSize(bytes, offset, available, fields) {
+    if (
+      !Number.isInteger(offset) ||
+      !Number.isInteger(available) ||
+      offset < 0 ||
+      available < 0 ||
+      offset > bytes.length ||
+      available > bytes.length - offset ||
+      available > 4_294_967_295 ||
+      fields.length < 4
+    ) {
+      throw new RangeError("Invalid frame slice bounds");
+    }
+    if (available < 13) {
+      fields[0] = 0;
+      fields[1] = 0;
+      fields[2] = 0;
+      fields[3] = 0;
+      return 0;
+    }
     const s = ensureState();
-    bytes.copy(s.header, 0, offset, offset + s.header.length);
+    const hdr = s.header;
+    for (let i = 0; i < 13; i += 1) {
+      hdr[i] = bytes[offset + i];
+    }
     let size = 0;
     try {
-      size = s.api.yuki_frame_read(
-        s.ptr,
-        s.header.length,
-        available,
-        s.ptr + 16,
-        s.words.length,
-      );
+      size = s.api.yuki_frame_read(s.ptr, 13, available, s.ptr + 16, 4);
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError) {
         state = null;
       }
       throw error;
     }
-    const current = ensureState();
-    fields.set(current.words);
+    const words = ensureState().words;
+    fields[0] = words[0];
+    fields[1] = words[1];
+    fields[2] = words[2];
+    fields[3] = words[3];
     return size;
   }
 
