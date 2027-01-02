@@ -1244,42 +1244,67 @@ export class BloodPluginHost {
     });
     this.#child = child;
 
-    let stdoutRemainder = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
+    const pendingChunks: Buffer[] = [];
+    let pendingBytes = 0;
+    const abortOversized = (): void => {
+      pendingChunks.length = 0;
+      pendingBytes = 0;
+      this.#onWarn("plugin host stdout exceeded frame cap; terminating worker");
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
       if (this.#child !== child) {
         return;
       }
-      stdoutRemainder += chunk;
-      let nl = stdoutRemainder.indexOf("\n");
-      while (nl !== -1) {
-        const line = stdoutRemainder.slice(0, nl).replace(/\r$/u, "");
-        stdoutRemainder = stdoutRemainder.slice(nl + 1);
-        if (Buffer.byteLength(line, "utf8") > PLUGIN_HOST_MAX_LINE_BYTES) {
-          this.#onWarn(
-            "plugin host stdout exceeded frame cap; terminating worker",
-          );
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
+      let start = 0;
+      while (start < chunk.length) {
+        const nl = chunk.indexOf(10, start);
+        if (nl === -1) {
+          const tail = start === 0 ? chunk : chunk.subarray(start);
+          pendingBytes += tail.length;
+          // Allow 1 extra byte if the tail ends in '\r' awaiting '\n' in the next chunk.
+          const effectiveBytes =
+            tail.at(-1) === 13 ? pendingBytes - 1 : pendingBytes;
+          if (effectiveBytes > PLUGIN_HOST_MAX_LINE_BYTES) {
+            abortOversized();
+            return;
           }
+          pendingChunks.push(tail);
           return;
         }
-        this.#handleWorkerLine(child, line);
-        nl = stdoutRemainder.indexOf("\n");
-      }
-      if (
-        Buffer.byteLength(stdoutRemainder, "utf8") > PLUGIN_HOST_MAX_LINE_BYTES
-      ) {
-        this.#onWarn(
-          "plugin host stdout exceeded frame cap; terminating worker",
-        );
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
+        const segLen = nl - start;
+        const totalBytes = pendingBytes + segLen;
+        let line = "";
+        if (pendingChunks.length === 0) {
+          const end = segLen > 0 && chunk[nl - 1] === 13 ? nl - 1 : nl;
+          if (end - start > PLUGIN_HOST_MAX_LINE_BYTES) {
+            abortOversized();
+            return;
+          }
+          line = chunk.toString("utf8", start, end);
+        } else {
+          if (segLen > 0) {
+            pendingChunks.push(chunk.subarray(start, nl));
+          }
+          const full = Buffer.concat(pendingChunks, totalBytes);
+          pendingChunks.length = 0;
+          pendingBytes = 0;
+          const end = full.at(-1) === 13 ? full.length - 1 : full.length;
+          if (end > PLUGIN_HOST_MAX_LINE_BYTES) {
+            abortOversized();
+            return;
+          }
+          line = full.toString("utf8", 0, end);
         }
+        this.#handleWorkerLine(child, line);
+        if (this.#child !== child) {
+          return;
+        }
+        start = nl + 1;
       }
     });
 
@@ -1493,6 +1518,18 @@ export class BloodPluginHost {
 
     try {
       const outcome = await Promise.resolve(this.#onHostCall(method, params));
+      if (!this.verifyToken({ pluginId, generation })) {
+        reply({
+          jsonrpc: "2.0",
+          id: replyId,
+          error: {
+            code: PLUGIN_STALE_GENERATION_CODE,
+            message: "plugin_disabled: stale generation token on host callback",
+            data: { code: "stale_generation", pluginId, generation },
+          },
+        });
+        return;
+      }
       if (outcome.ok) {
         reply({ jsonrpc: "2.0", id: replyId, result: outcome.result });
       } else {
@@ -1509,6 +1546,18 @@ export class BloodPluginHost {
         });
       }
     } catch (error) {
+      if (!this.verifyToken({ pluginId, generation })) {
+        reply({
+          jsonrpc: "2.0",
+          id: replyId,
+          error: {
+            code: PLUGIN_STALE_GENERATION_CODE,
+            message: "plugin_disabled: stale generation token on host callback",
+            data: { code: "stale_generation", pluginId, generation },
+          },
+        });
+        return;
+      }
       reply({
         jsonrpc: "2.0",
         id: replyId,

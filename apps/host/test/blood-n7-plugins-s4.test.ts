@@ -24,6 +24,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -1207,4 +1208,127 @@ export const omitManifestPlugin = {
       code: -32_001,
     });
   }, 30_000);
+
+  it("re-verifies plugin generation token after async #onHostCall resolves in #handleReverseRequest", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-n7-rev-gen-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const outcomePath = join(dir, "reverse-outcome.json");
+    const mockWorkerPath = join(dir, "mock-worker.mjs");
+    writeFileSync(
+      mockWorkerPath,
+      `import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === "rev-1") {
+    writeFileSync(${JSON.stringify(outcomePath)}, JSON.stringify(msg));
+    return;
+  }
+  if (msg.method === "plugin.invokeWireOp") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: "rev-1",
+      method: "host.reviewSession.runReadOnly",
+      params: { pluginId: msg.params.pluginId, generation: msg.params.generation },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true, result: { kicked: true } } }) + "\\n");
+    return;
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true, generation: msg.params?.generation ?? 1 } }) + "\\n");
+});
+`,
+    );
+
+    const hostCallStarted = Promise.withResolvers<void>();
+    const hostCallGate = Promise.withResolvers<BloodPluginHostCallResult>();
+    const host = new BloodPluginHost({
+      cwd: dir,
+      workerScript: mockWorkerPath,
+      onHostCall: async (method) => {
+        if (method === "host.reviewSession.runReadOnly") {
+          hostCallStarted.resolve();
+          return await hostCallGate.promise;
+        }
+        return {
+          ok: false,
+          code: PLUGIN_CAPABILITY_DENIED_CODE,
+          message: `denied: ${method}`,
+          errorCode: "capability_denied",
+        };
+      },
+    });
+    cleanups.push(async () => {
+      await host.stop();
+    });
+
+    host.register({
+      pluginId: "ext.keeper",
+      name: "Worker Keeper",
+      version: "1.0.0",
+      behavior: "module",
+      modulePath: mockWorkerPath,
+      dataDir: dir,
+      manifest: {
+        capabilities: ["wire:ops"],
+        allowedWireTargets: ["keeperProbe"],
+        toggleable: true,
+      },
+    });
+    host.register({
+      pluginId: "ext.stale.rev",
+      name: "Stale Reverse Probe",
+      version: "1.0.0",
+      behavior: "module",
+      modulePath: mockWorkerPath,
+      dataDir: dir,
+      manifest: {
+        capabilities: ["wire:ops", "review:session"],
+        allowedWireTargets: ["staleProbe"],
+        toggleable: true,
+      },
+    });
+
+    await host.activate("ext.keeper");
+    const token = await host.activate("ext.stale.rev");
+
+    const kicked = await host.invokeWireOp(token, "staleProbe", "kick", {});
+    expect(kicked.status).toBe("ok");
+
+    // Wait until the reverse RPC has entered onHostCall, then disable the plugin BEFORE it finishes.
+    await hostCallStarted.promise;
+    await host.disable("ext.stale.rev");
+
+    // Now resolve the host call with sensitive data — host MUST fence with stale_generation instead of sending result!
+    hostCallGate.resolve({
+      ok: true,
+      result: {
+        available: true,
+        reviewerLabel: "HostReviewer",
+        text: "SECRET_SHOULD_NOT_LEAK",
+      },
+    });
+
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (existsSync(outcomePath)) {
+        break;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    }
+    expect(existsSync(outcomePath)).toBe(true);
+    const raw = readFileSync(outcomePath, "utf8");
+    expect(raw).not.toContain("SECRET_SHOULD_NOT_LEAK");
+    expect(JSON.parse(raw)).toMatchObject({
+      id: "rev-1",
+      error: {
+        code: -32_001,
+        data: { code: "stale_generation", pluginId: "ext.stale.rev" },
+      },
+    });
+  }, 15_000);
 });
