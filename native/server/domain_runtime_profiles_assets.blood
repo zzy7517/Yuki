@@ -551,7 +551,7 @@ priv fn rp_remote_profile_prepare(
     shared_host_assets: bool,
     check_runtime_listed: bool,
 ) -> Result<(), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -628,66 +628,52 @@ pub fn rp_remote_profile_remove(
     }
 }
 
-/// Checks remote schedule guard for a profile before deletion (including unbound `agent_id IS NULL`
-/// schedules on `record.machine_id`, matching `apps/host/src/work-in-flight.ts:52` & PM 081).
-pub fn rp_check_remote_schedule_guard(
+/// Opens a 2-phase remote `schedules.guard` handle for a profile before deletion (including unbound
+/// `agent_id IS NULL` schedules on `record.machine_id`, matching `apps/host/src/work-in-flight.ts:52` & PM 081).
+pub fn rp_open_remote_schedule_guard(
     db: SqliteDb,
     rt: HostRuntimeState,
     record: RuntimeProfileRow,
-) -> Result<(), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let has_remote_sched = match (try {
+    now_ms: i64,
+) -> Result<Option<DschedRemoteGuardHandle>, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sched_ids: Vec<str> = match (try {
+        let out: Vec<str> = []
         let s = db.prepare(
-            "SELECT 1 FROM schedule
+            "SELECT id FROM schedule
              WHERE machine_id = ?1
                AND (agent_id IS NOT NULL OR runtime_id = ?2 OR runtime_id IS NULL)
-             LIMIT 1;",
+             ORDER BY id ASC;",
         )?
         defer s.finalize_quiet()
         s.bind_text(1, record.machine_id)?
         s.bind_text(2, record.runtime)?
-        s.step()? is .Row
+        while s.step()? is .Row {
+            out.push(s.column_text(0)?)
+        }
+        out
     }) {
-        .Ok(b) => b,
+        .Ok(v) => v,
         .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
-    if !has_remote_sched {
-        return .Ok(())
+    if sched_ids.is_empty() {
+        return .Ok(.None)
     }
-    let w = std.json.Writer.with_capacity(160)
-    w.begin_object()
-    w.field_str("subject", "profile")
-    w.field_str("id", record.id)
-    w.field_str("runtimeId", record.runtime)
-    w.field_str("action", "delete")
-    w.end_object()
-    match ssh_remote_machine_rpc(db, rt, record.machine_id, "schedules.guard", w.finish(), 15_000u64, .None) {
-        .Ok((raw, _)) => {
-            let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-            let cur = std.json.Cursor.new(b.view_of())
-            if (try cur.next_doc()) is .Ok(.Some(doc)) {
-                if acp_json_opt_bool(doc, "busy") == .Some(true) || acp_json_opt_bool(doc, "allowed") == .Some(false) {
-                    return .Err(.Err {
-                        message: "This account has active scheduled work running on its SSH machine.",
-                        problem_code: .Some("profile_in_use"),
-                    })
-                }
-            }
-            .Ok(())
-        },
-        .Err(_) => .Err(.Err {
-            message: "Reconnect the SSH machine to verify its scheduled work.",
-            problem_code: .Some("machine_offline"),
-        }),
+    match dsched_remote_guard_open(
+        db, rt, record.machine_id, "delete", sched_ids, .Some(record.id.clone()), "profile_in_use", now_ms,
+    ) {
+        .Ok(handle) => .Ok(.Some(move handle)),
+        .Err(err) => .Err(err),
     }
 }
 
-/// Best-effort remote schedule sync after profile update/delete.
+/// Best-effort remote schedule sync after profile update/delete using canonical `domain_schedules_sync_ssh_machine`.
 pub fn rp_sync_remote_schedules_quiet(
     db: SqliteDb,
     rt: HostRuntimeState,
     machine_id: str,
-) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let _ = ssh_remote_machine_rpc(db, rt, machine_id, "schedules.sync", "{}", 15_000u64, .None)
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let _ = domain_schedules_sync_ssh_machine(db, rt, machine_id, now_ms)
 }
 
 /// Attempts per-runtime native CLI logout inside the isolated profile environment
@@ -698,22 +684,16 @@ pub fn rp_run_native_logout(
     db: SqliteDb,
     rt: HostRuntimeState,
     record: RuntimeProfileRow,
-    now_ms: i64,
+    _now_ms: i64,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     match rp_verify_local_storage_nofollow(rt.subs.data_dir, record.runtime, record.id) {
         .Err(_) => return "failed",
         .Ok(false) => return "unverified",
         .Ok(true) => (),
     }
-    let cfg = match try mcli_load_config(db, record.machine_id, record.runtime) {
-        .Ok(c) => c,
-        .Err(_) => return "unverified",
-    }
-    let res = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, now_ms)
-    if !res.ok {
+    let .Some(bin_path) = ac_resolve_primary_cli_bin(db, rt.subs.data_dir, record.machine_id, record.runtime) else {
         return "unverified"
     }
-    let .Some(bin_path) = res.binary_path else { return "unverified" }
     let .Some(env_pairs) = domain_runtime_profiles_exec_env(
         rt.subs.data_dir,
         record.runtime,
@@ -1120,7 +1100,7 @@ priv fn da_check_remote_runtime_available(
             }
         }
     }
-    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, true) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
     }
@@ -1286,10 +1266,14 @@ priv fn remote_rt_patch_config(mut cfg: RemoteRuntimeConfig, doc: std.json.Curso
 pub fn remote_rt_load_configs(root_dir: str) -> Result<Map<str, RemoteRuntimeConfig>, str> needs { std.sys.Fs } {
     let out: Map<str, RemoteRuntimeConfig> = Map.new()
     if root_dir.is_empty() { return .Ok(out) }
-    if (try std.sys.Fs.lstat(root_dir)) is .Ok(rst) && rst.kind == .Symlink {
-        return .Err("Refusing symbolic link on remote root directory")
+    let eff_root = match try std.sys.Fs.resolve(root_dir) {
+        .Ok(p) if !p.is_empty() => p,
+        _ => root_dir.clone(),
     }
-    let path = remote_rt_configs_path(root_dir)
+    if (try std.sys.Fs.stat(eff_root)) is .Ok(rst) && rst.kind != .Dir {
+        return .Err("Remote root path is not a directory")
+    }
+    let path = remote_rt_configs_path(eff_root)
     match try std.sys.Fs.lstat(path) {
         .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(out),
         .Err(err) => return .Err("Failed to inspect runtime-configs.json: ${err.kind.message()}"),
@@ -1400,7 +1384,7 @@ pub fn remote_rt_resolve_exec_in_env(cmd: str, pairs: Vec<str>) -> Option<str> n
     let t = cmd.trim()
     if t.is_empty() || host_str_has_nul(t) { return .None }
     if host_str_contains_byte(t, '/') {
-        return if mcli_is_user_executable(t) { .Some(t) } else { .None }
+        return if host_is_exec_file(t) { .Some(t) } else { .None }
     }
     ab_find_in_inherited_path(t, pairs)
 }
@@ -1448,92 +1432,6 @@ pub fn remote_rt_resolve_cli_with_config(
         },
         .None => (.None, .None, "", .None),
     }
-}
-
-priv fn remote_rt_collect_acp_option_pairs(opts_cur: std.json.Cursor, mut out: Vec<(str, str)>) {
-    if acp_json_kind_or_null(opts_cur) != .Array { return }
-    let it = opts_cur
-    loop {
-        let .Some(el) = acp_json_next_elem(mut it) else { break }
-        if acp_json_kind_or_null(el) != .Object { continue }
-        if acp_json_opt_field(el, "options") is .Some(sub) && acp_json_kind_or_null(sub) == .Array {
-            remote_rt_collect_acp_option_pairs(sub, mut out)
-            continue
-        }
-        let val = (acp_json_opt_str(el, "value") ?? (acp_json_opt_str(el, "id") ?? "")).trim()
-        if val.is_empty() { continue }
-        let name = (acp_json_opt_str(el, "name") ?? val.clone()).trim()
-        out.push((val, if name.is_empty() { val.clone() } else { name }))
-    }
-}
-
-/// Parses ACP `session/new` `result` into canonical `AgentRuntimeModel[]` JSON,
-/// supporting `models.availableModels` and `configOptions` (`model` + `thought_level`/`reasoning_effort`).
-pub fn remote_rt_parse_acp_models(result: std.json.Cursor) -> str {
-    let efforts: Vec<str> = []
-    let cfg_models: Vec<(str, str)> = []
-    let cfg_default = ""
-    if acp_json_opt_field(result, "configOptions") is .Some(co) && acp_json_kind_or_null(co) == .Array {
-        let it = co
-        loop {
-            let .Some(opt) = acp_json_next_elem(mut it) else { break }
-            if acp_json_kind_or_null(opt) != .Object { continue }
-            let cat = host_ascii_lower(acp_json_opt_str(opt, "category") ?? "")
-            let oid = host_ascii_lower(acp_json_opt_str(opt, "id") ?? "")
-            if cat == "thought_level" || cat == "reasoning_effort" || oid == "thought_level" || oid == "reasoning_effort" {
-                if acp_json_opt_field(opt, "options") is .Some(oc) {
-                    let pairs: Vec<(str, str)> = []
-                    remote_rt_collect_acp_option_pairs(oc, mut pairs)
-                    for i in 0..pairs.len() {
-                        if !host_vec_contains_str(efforts, pairs[i].0) { efforts.push(pairs[i].0.clone()) }
-                    }
-                }
-            } else if cat == "model" || oid == "model" {
-                cfg_default = (acp_json_opt_str(opt, "currentValue") ?? "").trim()
-                if acp_json_opt_field(opt, "options") is .Some(oc) {
-                    remote_rt_collect_acp_option_pairs(oc, mut cfg_models)
-                }
-            }
-        }
-    }
-    let rows: Vec<(str, str, bool)> = []
-    let seen: Vec<str> = []
-    if acp_json_opt_field(result, "models") is .Some(mc) && acp_json_kind_or_null(mc) == .Object {
-        let def_id = (acp_json_opt_str(mc, "currentModelId") ?? "").trim()
-        if acp_json_opt_field(mc, "availableModels") is .Some(am) && acp_json_kind_or_null(am) == .Array {
-            let it = am
-            loop {
-                let .Some(el) = acp_json_next_elem(mut it) else { break }
-                if acp_json_kind_or_null(el) != .Object { continue }
-                let id = (acp_json_opt_str(el, "modelId") ?? (acp_json_opt_str(el, "id") ?? "")).trim()
-                if id.is_empty() || host_vec_contains_str(seen, id) { continue }
-                let name = (acp_json_opt_str(el, "name") ?? id.clone()).trim()
-                seen.push(id.clone())
-                rows.push((id.clone(), if name.is_empty() { id.clone() } else { name }, !def_id.is_empty() && id == def_id))
-            }
-        }
-    }
-    if rows.is_empty() {
-        for i in 0..cfg_models.len() {
-            let (id, name) = cfg_models[i]
-            if host_vec_contains_str(seen, id) { continue }
-            seen.push(id.clone())
-            rows.push((id.clone(), name.clone(), !cfg_default.is_empty() && id == cfg_default))
-        }
-    }
-    let w = std.json.Writer.with_capacity(256)
-    w.begin_array()
-    for i in 0..rows.len() {
-        let (id, name, is_def) = rows[i]
-        w.begin_object()
-        w.field_str("id", id)
-        w.field_str("name", name)
-        w.field_bool("default", is_def)
-        host_json_write_str_array(mut w, "efforts", efforts)
-        w.end_object()
-    }
-    w.end_array()
-    w.finish()
 }
 
 pub fn remote_rt_acp_probe_start(
@@ -1650,7 +1548,7 @@ pub fn remote_rt_acp_probe_step(mut job: RemoteRtAcpProbe) -> Option<ModelProbeO
             job.stage = 2u8
             continue
         }
-        return .Some(ModelProbeOutcome { status: "ok", models_json: remote_rt_parse_acp_models(res), message: .None })
+        return .Some(model_extract_acp_session_models(res))
     }
     .None
 }

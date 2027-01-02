@@ -490,17 +490,20 @@ describe.skipIf(!hasBloodBin)(
         205_000,
       );
 
-      // Background native child detail with `afterSeq` pagination & ownership enforcement!
+      // Background native child detail with `afterSeq` pagination, boot settlement (#39 #21),
+      // and ownership enforcement!
       const detail = await wireCall(client2, "sessions", "nativeChildDetail", {
         session: sessionId,
         childKey: "bg-child-1",
         conversationId: convId,
         afterSeq: 1,
       });
-      expect(Array.isArray(detail.steps) ? detail.steps.length : 0).toBe(1);
+      expect(isRecord(detail.child) && detail.child.status).toBe("stopped");
+      expect(Array.isArray(detail.steps) ? detail.steps.length : 0).toBe(2);
       expect(JSON.stringify(detail.steps)).toContain(
         "still running after parent turn finished",
       );
+      expect(JSON.stringify(detail.steps)).toContain('"status":"stopped"');
       await expect(
         client2.wire.call("sessions", "nativeChildDetail", {
           session: sessionId,
@@ -772,7 +775,8 @@ describe.skipIf(!hasBloodBin)(
             .get(channelId)?.n,
         ).toBe(0);
 
-        // 3. Collaboration inbound dedup + single outbound cancellation delivery!
+        // 3. Client-facing `conversations.send({ collabRequest })` spoofing bypass is removed
+        //    (#29 #4), and active collaboration requests cancel cleanly exactly once!
         const collabSend1 = await wireCall(client1, "conversations", "send", {
           conversationId: convId,
           text: "ask peer",
@@ -786,18 +790,26 @@ describe.skipIf(!hasBloodBin)(
           },
         });
         expect(isRecord(collabSend1.message)).toBe(true);
-        await wireCall(client1, "conversations", "send", {
+        const forgedList = await wireCall(client1, "collaboration", "list", {
           conversationId: convId,
-          text: "ask peer retry",
-          clientMutationId: "w1304-collab-2",
-          collabRequest: {
-            kind: "consult",
-            fromAgentId: ag2Id,
-            toAgentId: ag1Id,
-            toProjectId: projectId,
-            dedupKey: "collab-key-1",
-          },
         });
+        const forgedReqs = Array.isArray(forgedList.requests)
+          ? forgedList.requests
+          : [];
+        expect(forgedReqs.length).toBe(0);
+
+        // Seed an authenticated MCP-originated collaboration request and verify list + single cancel.
+        db1
+          .prepare(
+            `INSERT INTO agent_request (
+              id, kind, status, text, result, detail, depth,
+              from_agent_id, from_project_id, from_conversation_id, from_reply_id,
+              to_agent_id, to_project_id, to_conversation_id, task_id, task_number,
+              created_at, updated_at, brought_at
+            ) VALUES ('creq-w1304-1', 'consult', 'working', 'ask peer', NULL, NULL, 1,
+              ?, ?, ?, NULL, ?, ?, NULL, NULL, NULL, 1000, 1000, NULL)`,
+          )
+          .run(ag2Id, projectId, convId, ag1Id, projectId);
         const collabList = await wireCall(client1, "collaboration", "list", {
           conversationId: convId,
         });
@@ -807,7 +819,7 @@ describe.skipIf(!hasBloodBin)(
         expect(reqs.length).toBe(1);
         const reqId =
           isRecord(reqs[0]) && typeof reqs[0].id === "string" ? reqs[0].id : "";
-        expect(reqId).not.toBe("");
+        expect(reqId).toBe("creq-w1304-1");
 
         await wireCall(client1, "collaboration", "cancel", {
           requestId: reqId,

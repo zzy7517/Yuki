@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-export const PLUGIN_HOST_MAX_LINE_BYTES = 1_048_576;
+export const PLUGIN_HOST_MAX_LINE_BYTES = 8_388_608;
 export const PLUGIN_HOST_STDERR_CAP_BYTES = 8192;
 export const PLUGIN_STALE_GENERATION_CODE = -32_001;
 export const PLUGIN_NOT_FOUND_CODE = -32_002;
@@ -33,6 +33,43 @@ export const PLUGIN_CAPABILITY_DENIED_CODE = -32_003;
 export const PLUGIN_MODULE_INVALID_CODE = -32_004;
 const DEFAULT_CALL_TIMEOUT_MS = 10_000;
 const REVERSE_CALL_TIMEOUT_MS = 15_000;
+const WORKSPACE_READ_TIMEOUT_MS = 60_000;
+const REVIEW_SESSION_TIMEOUT_MS = 120_000;
+const REVIEW_SESSION_TIMEOUT_MARGIN_MS = 30_000;
+
+export function buildWorkerSpawnEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  let hasProxy = false;
+  let hasNodeEnvProxy = false;
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (
+      value === undefined ||
+      key === "YUKI_SUPERVISOR" ||
+      key === "YUKI_SUPERVISOR_TOKEN" ||
+      key.startsWith("YUKI_SUPERVISOR_")
+    ) {
+      continue;
+    }
+    env[key] = value;
+    if (key === "NODE_USE_ENV_PROXY") {
+      hasNodeEnvProxy = true;
+    } else if (
+      value.trim() !== "" &&
+      (key === "HTTP_PROXY" ||
+        key === "HTTPS_PROXY" ||
+        key === "http_proxy" ||
+        key === "https_proxy")
+    ) {
+      hasProxy = true;
+    }
+  }
+  if (hasProxy && !hasNodeEnvProxy) {
+    env.NODE_USE_ENV_PROXY = "1";
+  }
+  return env;
+}
 
 export type BloodPluginBehavior = "echo" | "throw" | "slow" | "module";
 
@@ -1202,6 +1239,7 @@ export class BloodPluginHost {
     args.push(this.#workerScript, "--worker");
     const child = spawn(this.#nodePath, args, {
       cwd: this.#cwd,
+      env: buildWorkerSpawnEnv(process.env),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.#child = child;
@@ -1308,15 +1346,21 @@ export class BloodPluginHost {
     }
     const id = parsed.id;
     const validId = typeof id === "number" || typeof id === "string";
-    if (!validId) {
-      return;
-    }
 
-    // Reverse JSON-RPC request from isolated worker -> Host supervisor.
+    // Reverse JSON-RPC request or fire-and-forget notification from isolated worker -> Host supervisor.
     if (typeof parsed.method === "string") {
       const method = parsed.method;
       const params = isRecord(parsed.params) ? parsed.params : {};
-      void this.#handleReverseRequest(child, id, method, params);
+      void this.#handleReverseRequest(
+        child,
+        validId ? id : null,
+        method,
+        params,
+      );
+      return;
+    }
+
+    if (!validId) {
       return;
     }
 
@@ -1348,23 +1392,28 @@ export class BloodPluginHost {
 
   async #handleReverseRequest(
     child: ChildProcessWithoutNullStreams,
-    id: JsonRpcId,
+    id: JsonRpcId | null,
     method: string,
     params: Record<string, unknown>,
   ): Promise<void> {
     const reply = (frame: JsonRpcResponse): void => {
-      if (this.#child !== child || !this.#isWorkerWritable(child)) {
+      if (
+        id === null ||
+        this.#child !== child ||
+        !this.#isWorkerWritable(child)
+      ) {
         return;
       }
       child.stdin.write(`${JSON.stringify(frame)}\n`, "utf8");
     };
+    const replyId: JsonRpcId = id ?? 0;
 
     const pluginId = strParam(params, "pluginId");
     const generation = numParam(params, "generation");
     if (pluginId === "" || !this.verifyToken({ pluginId, generation })) {
       reply({
         jsonrpc: "2.0",
-        id,
+        id: replyId,
         error: {
           code: PLUGIN_STALE_GENERATION_CODE,
           message: "plugin_disabled: stale generation token on host callback",
@@ -1382,7 +1431,7 @@ export class BloodPluginHost {
     if (requiredCap === null) {
       reply({
         jsonrpc: "2.0",
-        id,
+        id: replyId,
         error: {
           code: -32_601,
           message: `unknown host callback method: ${method}`,
@@ -1394,7 +1443,7 @@ export class BloodPluginHost {
     if (!manifestCaps.has(requiredCap)) {
       reply({
         jsonrpc: "2.0",
-        id,
+        id: replyId,
         error: {
           code: PLUGIN_CAPABILITY_DENIED_CODE,
           message: `capability_denied: plugin ${pluginId} lacks ${requiredCap}`,
@@ -1418,7 +1467,7 @@ export class BloodPluginHost {
       ) {
         reply({
           jsonrpc: "2.0",
-          id,
+          id: replyId,
           error: {
             code: PLUGIN_CAPABILITY_DENIED_CODE,
             message: `capability_denied: plugin ${pluginId} cannot emit events for target ${target}`,
@@ -1432,7 +1481,7 @@ export class BloodPluginHost {
     if (!this.#onHostCall) {
       reply({
         jsonrpc: "2.0",
-        id,
+        id: replyId,
         error: {
           code: PLUGIN_CAPABILITY_DENIED_CODE,
           message: `capability_denied: host callback handler not attached for ${method}`,
@@ -1445,11 +1494,11 @@ export class BloodPluginHost {
     try {
       const outcome = await Promise.resolve(this.#onHostCall(method, params));
       if (outcome.ok) {
-        reply({ jsonrpc: "2.0", id, result: outcome.result });
+        reply({ jsonrpc: "2.0", id: replyId, result: outcome.result });
       } else {
         reply({
           jsonrpc: "2.0",
-          id,
+          id: replyId,
           error: {
             code: outcome.code,
             message: outcome.message,
@@ -1462,7 +1511,7 @@ export class BloodPluginHost {
     } catch (error) {
       reply({
         jsonrpc: "2.0",
-        id,
+        id: replyId,
         error: {
           code: -32_000,
           message: errorText(error),
@@ -1803,7 +1852,14 @@ interface WorkerActiveHostPlugin {
   readonly actions: Map<string, WorkerActionEntry>;
   readonly slashToAction: Map<string, string>;
   readonly tools: Map<string, WorkerToolEntry>;
+  readonly toolProviders: Map<
+    string,
+    (context: Record<string, unknown>) => readonly unknown[]
+  >;
   readonly toolInstructions: string[];
+  readonly promptNoteProviders: Set<
+    (scope: Record<string, unknown>, query: string) => unknown
+  >;
   readonly eventListeners: Set<(event: Record<string, unknown>) => void>;
   readonly peerDropListeners: Map<number, Set<() => void>>;
 }
@@ -2004,6 +2060,15 @@ function sendWorkerFrame(frame: JsonRpcResponse | JsonRpcRequest): void {
   process.stdout.write(`${JSON.stringify(frame)}\n`);
 }
 
+function sendWorkerNotification(
+  method: string,
+  params: Record<string, unknown>,
+): void {
+  process.stdout.write(
+    `${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`,
+  );
+}
+
 function sendWorkerOk(id: JsonRpcId, result: Record<string, unknown>): void {
   sendWorkerFrame({ jsonrpc: "2.0", id, result });
 }
@@ -2040,7 +2105,9 @@ async function closeActiveHostPlugin(
   active.actions.clear();
   active.slashToAction.clear();
   active.tools.clear();
+  active.toolProviders.clear();
   active.toolInstructions.length = 0;
+  active.promptNoteProviders.clear();
   active.eventListeners.clear();
   active.peerDropListeners.clear();
   try {
@@ -2086,6 +2153,82 @@ async function invokeModulePlugin(
   }
   const res = await Promise.resolve(actEntry.run(contextObj));
   return JSON.stringify(res);
+}
+
+function isWorkerLifecycleMethod(method: string): boolean {
+  return (
+    method === "plugin.register" ||
+    method === "plugin.activate" ||
+    method === "plugin.subscribe" ||
+    method === "plugin.disable" ||
+    method === "plugin.uninstall" ||
+    method === "host.shutdown"
+  );
+}
+
+function resolveFreshToolHandler(
+  provider:
+    | ((context: Record<string, unknown>) => readonly unknown[])
+    | undefined,
+  toolName: string,
+  sessionCtx: Record<string, unknown>,
+  fallback: (
+    input: Record<string, unknown>,
+    context: Record<string, unknown>,
+  ) => unknown,
+): (
+  input: Record<string, unknown>,
+  context: Record<string, unknown>,
+) => unknown {
+  if (provider === undefined) {
+    return fallback;
+  }
+  const freshTools = provider(sessionCtx);
+  if (!Array.isArray(freshTools)) {
+    return fallback;
+  }
+  for (const candidate of freshTools) {
+    if (
+      isRecord(candidate) &&
+      strParam(candidate, "name") === toolName &&
+      typeof candidate.handler === "function"
+    ) {
+      const fn = candidate.handler;
+      return (
+        input: Record<string, unknown>,
+        ctx: Record<string, unknown>,
+      ): unknown => Reflect.apply(fn, candidate, [input, ctx]);
+    }
+  }
+  return fallback;
+}
+
+async function collectPluginPromptNotes(
+  pluginId: string,
+  active: WorkerActiveHostPlugin | null,
+  scope: Record<string, unknown>,
+  query: string,
+): Promise<string[]> {
+  const notes: string[] = [];
+  if (!active) {
+    return notes;
+  }
+  for (const provider of active.promptNoteProviders) {
+    if (active.controller.signal.aborted) {
+      break;
+    }
+    try {
+      const rawNote = await Promise.resolve(provider(scope, query));
+      if (typeof rawNote === "string" && rawNote.trim() !== "") {
+        notes.push(rawNote.trim());
+      }
+    } catch (error) {
+      process.stderr.write(
+        `[plugin:${pluginId}] prompt note provider failed: ${errorText(error)}\n`,
+      );
+    }
+  }
+  return notes;
 }
 
 function runIsolatedPluginWorker(): void {
@@ -2173,14 +2316,15 @@ function runIsolatedPluginWorker(): void {
         "host.workspace.read",
         { pluginId, generation, method, params },
         signal,
+        WORKSPACE_READ_TIMEOUT_MS,
       );
       return response;
     };
 
     return {
-      async resolveTaskId(
+      resolveTaskId(
         input: Record<string, unknown>,
-      ): Promise<string | undefined> {
+      ): string | undefined | Promise<string | undefined> {
         const tid = strParam(input, "taskId").trim();
         if (tid !== "") {
           return tid;
@@ -2189,9 +2333,12 @@ function runIsolatedPluginWorker(): void {
         if (cid === "") {
           return undefined;
         }
-        const res = await hostRead("resolveTaskId", { conversationId: cid });
-        const resolved = strParam(res, "taskId").trim();
-        return resolved !== "" ? resolved : undefined;
+        return hostRead("resolveTaskId", { conversationId: cid }).then(
+          (res) => {
+            const resolved = strParam(res, "taskId").trim();
+            return resolved !== "" ? resolved : undefined;
+          },
+        );
       },
       async listTasks(): Promise<readonly unknown[]> {
         const res = await hostRead("listTasks", {});
@@ -2300,12 +2447,41 @@ function runIsolatedPluginWorker(): void {
             payload[k] = v;
           }
         }
-        const res = await callHostReverse(
-          "host.reviewSession.runReadOnly",
-          { pluginId, generation, input: payload },
-          signal,
+        const requestedTimeout =
+          typeof payload.timeoutMs === "number" &&
+          Number.isFinite(payload.timeoutMs) &&
+          payload.timeoutMs > 0
+            ? Math.trunc(payload.timeoutMs)
+            : REVIEW_SESSION_TIMEOUT_MS;
+        const reverseTimeoutMs = Math.max(
+          REVIEW_SESSION_TIMEOUT_MS + REVIEW_SESSION_TIMEOUT_MARGIN_MS,
+          requestedTimeout + REVIEW_SESSION_TIMEOUT_MARGIN_MS,
         );
-        return isRecord(res.review) ? res.review : res;
+        try {
+          const res = await callHostReverse(
+            "host.reviewSession.runReadOnly",
+            { pluginId, generation, input: payload },
+            signal,
+            reverseTimeoutMs,
+          );
+          return isRecord(res.review) ? res.review : res;
+        } catch (error) {
+          if (
+            signal.aborted ||
+            (isHostCallbackError(error) &&
+              (error.errorCode === "stale_generation" ||
+                error.errorCode === "capability_denied"))
+          ) {
+            throw error;
+          }
+          // Match legacy `services.ts`: return unavailable review so callers fall back to static analysis.
+          return {
+            available: false,
+            reviewerLabel: "Static analyzer",
+            reviewerModel: null,
+            reason: errorText(error),
+          };
+        }
       },
     };
   }
@@ -2321,7 +2497,14 @@ function runIsolatedPluginWorker(): void {
     const actions = new Map<string, WorkerActionEntry>();
     const slashToAction = new Map<string, string>();
     const tools = new Map<string, WorkerToolEntry>();
+    const toolProviders = new Map<
+      string,
+      (context: Record<string, unknown>) => readonly unknown[]
+    >();
     const toolInstructions: string[] = [];
+    const promptNoteProviders = new Set<
+      (scope: Record<string, unknown>, query: string) => unknown
+    >();
     const eventListeners = new Set<(event: Record<string, unknown>) => void>();
     const peerDropListeners = new Map<number, Set<() => void>>();
 
@@ -2433,6 +2616,7 @@ function runIsolatedPluginWorker(): void {
                 return Reflect.apply(rawHandler, item, [input, callContext]);
               };
               tools.set(name, { summary, handler });
+              toolProviders.set(name, provider);
               addedNames.push(name);
             }
           }
@@ -2449,6 +2633,7 @@ function runIsolatedPluginWorker(): void {
         return track(() => {
           for (const name of addedNames) {
             tools.delete(name);
+            toolProviders.delete(name);
           }
           if (instruction !== undefined) {
             const idx = toolInstructions.indexOf(instruction);
@@ -2458,9 +2643,17 @@ function runIsolatedPluginWorker(): void {
           }
         });
       },
-      registerPromptNote: (): (() => void) => {
+      registerPromptNote: (
+        provider?: (scope: Record<string, unknown>, query: string) => unknown,
+      ): (() => void) => {
         requireCapability("prompt:note");
-        return track(() => {});
+        if (typeof provider !== "function") {
+          return track(() => {});
+        }
+        promptNoteProviders.add(provider);
+        return track(() => {
+          promptNoteProviders.delete(provider);
+        });
       },
       registerWireOp: (
         target: string,
@@ -2564,7 +2757,9 @@ function runIsolatedPluginWorker(): void {
       actions,
       slashToAction,
       tools,
+      toolProviders,
       toolInstructions,
+      promptNoteProviders,
       eventListeners,
       peerDropListeners,
     };
@@ -2594,24 +2789,14 @@ function runIsolatedPluginWorker(): void {
         if (active.controller.signal.aborted) {
           return;
         }
-        void (async (): Promise<void> => {
-          try {
-            await callHostReverse(
-              "host.peer.sendEvent",
-              {
-                pluginId: pl.pluginId,
-                generation,
-                connId,
-                target,
-                name,
-                data,
-              },
-              active.controller.signal,
-            );
-          } catch {
-            // Peer event delivery errors are isolated from worker liveness.
-          }
-        })();
+        sendWorkerNotification("host.peer.sendEvent", {
+          pluginId: pl.pluginId,
+          generation,
+          connId,
+          target,
+          name,
+          data,
+        });
       },
       onDrop(listener: () => void): () => void {
         if (active.controller.signal.aborted) {
@@ -3291,8 +3476,26 @@ function runIsolatedPluginWorker(): void {
         argsObj = p.args;
       }
       const callContext = isRecord(p.context) ? p.context : {};
+      const sessionCtx: Record<string, unknown> = {
+        ...callContext,
+        agentId:
+          typeof callContext.agentId === "string" && callContext.agentId !== ""
+            ? callContext.agentId
+            : "session",
+        conversationId:
+          typeof callContext.conversationId === "string" &&
+          callContext.conversationId !== ""
+            ? callContext.conversationId
+            : null,
+      };
       try {
-        const raw = await Promise.resolve(entry.handler(argsObj, callContext));
+        const handlerToRun = resolveFreshToolHandler(
+          active.toolProviders.get(toolName),
+          toolName,
+          sessionCtx,
+          entry.handler,
+        );
+        const raw = await Promise.resolve(handlerToRun(argsObj, sessionCtx));
         const current = plugins.get(pluginId);
         if (
           !current ||
@@ -3329,6 +3532,35 @@ function runIsolatedPluginWorker(): void {
           generation: gen,
         });
       }
+      return;
+    }
+
+    if (req.method === "plugin.getPromptNotes") {
+      const pl = plugins.get(pluginId);
+      const gen = numParam(p, "generation");
+      if (!pl || !pl.enabled || pl.generation !== gen) {
+        sendWorkerErr(
+          req.id,
+          PLUGIN_STALE_GENERATION_CODE,
+          "plugin_disabled: stale generation token",
+          { code: "stale_generation", pluginId, generation: gen },
+        );
+        return;
+      }
+      const active = pl.activeHostPlugin;
+      const scope = isRecord(p.scope) ? p.scope : {};
+      const query = strParam(p, "query");
+      const notes = await collectPluginPromptNotes(
+        pluginId,
+        active,
+        scope,
+        query,
+      );
+      sendWorkerOk(req.id, {
+        ok: true,
+        generation: gen,
+        result: { notes },
+      });
       return;
     }
 
@@ -3372,6 +3604,28 @@ function runIsolatedPluginWorker(): void {
 
     sendWorkerErr(req.id, -32_601, `method not found: ${req.method}`);
   }
+
+  const lifecycleChains = new Map<string, Promise<void>>();
+
+  const enqueueSerialized = (key: string, work: () => Promise<void>): void => {
+    const prev = lifecycleChains.get(key) ?? Promise.resolve();
+    const run = async (): Promise<void> => {
+      await prev;
+      try {
+        await work();
+      } catch {
+        // Individual request handler errors are already reported on JSON-RPC.
+      }
+    };
+    const settled = run();
+    lifecycleChains.set(key, settled);
+    void (async (): Promise<void> => {
+      await settled;
+      if (lifecycleChains.get(key) === settled) {
+        lifecycleChains.delete(key);
+      }
+    })();
+  };
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", (line) => {
@@ -3426,6 +3680,24 @@ function runIsolatedPluginWorker(): void {
       method: parsed.method,
       params: isRecord(parsed.params) ? parsed.params : {},
     };
+    if (isWorkerLifecycleMethod(req.method)) {
+      const key =
+        req.method === "host.shutdown"
+          ? "__shutdown__"
+          : strParam(req.params, "pluginId") || "__global__";
+      if (req.method === "host.shutdown") {
+        const allPending = [...lifecycleChains.values()];
+        enqueueSerialized(key, async () => {
+          await Promise.allSettled(allPending);
+          await handleRequest(req);
+        });
+      } else {
+        enqueueSerialized(key, async () => {
+          await handleRequest(req);
+        });
+      }
+      return;
+    }
     void handleRequest(req);
   });
 }

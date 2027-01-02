@@ -30,41 +30,41 @@ pub const DUSAGE_RETENTION_DAYS: i64 = 90
 pub const DUSAGE_RETENTION_MS: i64 = DUSAGE_RETENTION_DAYS * 86_400_000 // 90 days
 priv const DUSAGE_SETTING_PRICING_UPDATED_AT: str = "usage.pricing.updatedAt"
 
-priv struct DusageCustomPrice {
-    provider: str
-    model: str
-    input: f64
-    output: f64
-    cache_read: f64
-    cache_write: f64
-    cache_write_1h: f64
-    updated_at: i64
+pub struct DusageCustomPrice {
+    pub provider: str
+    pub model: str
+    pub input: f64
+    pub output: f64
+    pub cache_read: f64
+    pub cache_write: f64
+    pub cache_write_1h: f64
+    pub updated_at: i64
 }
 
-priv struct DusageRawRow {
-    at: i64
-    agent_id: Option<str>
-    provider: str
-    model: str
-    input: i64
-    output: i64
-    cache_read: i64
-    cache_write: i64
-    cache_write_1h: i64
-    reasoning: i64
-    total: i64
-    cache_reported: bool
-    provider_cost: Option<f64>
-    failed: bool
-    request_boundary: bool
+pub struct DusageRawRow {
+    pub at: i64
+    pub agent_id: Option<str>
+    pub provider: str
+    pub model: str
+    pub input: i64
+    pub output: i64
+    pub cache_read: i64
+    pub cache_write: i64
+    pub cache_write_1h: i64
+    pub reasoning: i64
+    pub total: i64
+    pub cache_reported: bool
+    pub provider_cost: Option<f64>
+    pub failed: bool
+    pub request_boundary: bool
 }
 
 @derive(Copy)
-priv struct DusageEval {
-    cost: f64
-    provider_cost: f64
-    price_known: bool
-    cache_savings: f64
+pub struct DusageEval {
+    pub cost: f64
+    pub provider_cost: f64
+    pub price_known: bool
+    pub cache_savings: f64
 }
 
 priv struct DusageAcc {
@@ -198,10 +198,10 @@ pub fn domain_usage_dispatch(
         return .Some(dusage_handle_refresh_pricing(db, rt, now_ms))
     }
     if action == "setCustomPrice" {
-        return .Some(dusage_handle_set_custom_price(db, doc, now_ms))
+        return .Some(dusage_handle_set_custom_price(db, rt, doc, now_ms))
     }
     if action == "deleteCustomPrice" {
-        return .Some(dusage_handle_delete_custom_price(db, doc, now_ms))
+        return .Some(dusage_handle_delete_custom_price(db, rt, doc, now_ms))
     }
     .None
 }
@@ -371,7 +371,7 @@ priv fn dusage_quote_rates(
 /// 2. User custom price override (`usage_custom_price`, with `withOneHourFor`).
 /// 3. Bundled / refreshed `models.dev` catalog match (with context-length tiers on request boundaries).
 /// 4. Unpriced (`cost = 0.0, price_known = false`) — NEVER falls back to stale `stored_cost`.
-priv fn dusage_evaluate_row(
+pub fn dusage_evaluate_row(
     row: DusageRawRow,
     customs: Vec<DusageCustomPrice>,
     catalog: DusageCatalog,
@@ -1027,6 +1027,102 @@ priv fn dusage_build_state_snapshot(
 // 3 Canonical P0 Operation Handlers
 // ============================================================================
 
+/// Loads custom price overrides from `usage_custom_price` and the effective pricing catalog
+/// (bundled + `<dataDir>/pricing-cache.json`) for repricing and usage projections.
+priv fn domain_usage_load_pricing_for(
+    db: SqliteDb,
+    data_dir: str,
+    checkout_dir: str,
+) -> (Vec<DusageCustomPrice>, DusageCatalog) needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let customs = dusage_load_custom_prices(db)?
+    let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
+    (customs, catalog)
+}
+
+/// Re-evaluates stored `usage.cost` and `usage.price_known` columns against current
+/// `usage_custom_price` overrides + effective `models.dev` catalog (preserving PM 200
+/// `provider_cost` priority) so SQL projections in conversations, tasks, and swarms
+/// reflect live pricing immediately after `setCustomPrice`, `deleteCustomPrice`, or
+/// `refreshPricing`. Returns the number of rows updated.
+pub fn domain_usage_reprice_rows(
+    db: SqliteDb,
+    data_dir: str,
+    checkout_dir: str,
+) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let (customs, catalog) = domain_usage_load_pricing_for(db, data_dir, checkout_dir)?
+    let updates: Vec<(i64, f64, i64)> = []
+    {
+        let stmt = db.prepare(
+            "SELECT rowid, provider, model,
+                    COALESCE(input, 0), COALESCE(output, 0),
+                    COALESCE(cache_read, 0), COALESCE(cache_write, 0),
+                    COALESCE(cache_write_1h, 0), COALESCE(reasoning, 0),
+                    COALESCE(total, 0), COALESCE(cache_reported, 0),
+                    CAST(provider_cost AS TEXT), status,
+                    COALESCE(usage_source, 'legacy'),
+                    CAST(cost AS TEXT), COALESCE(price_known, 0)
+             FROM usage;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let rid = stmt.column_i64(0)
+            let input = stmt.column_i64(3)
+            let output = stmt.column_i64(4)
+            let cache_read = stmt.column_i64(5)
+            let cache_write = stmt.column_i64(6)
+            let raw_total = stmt.column_i64(9)
+            let total = if raw_total > 0 { raw_total } else { input + output + cache_read + cache_write }
+            let pcost: Option<f64> = match dusage_parse_opt_f64_text(stmt.column_text_opt(11)?) {
+                .Some(v) if dusage_is_finite_nonneg(v) => .Some(v),
+                _ => .None,
+            }
+            let st_str = stmt.column_text(12)?
+            let src_str = stmt.column_text(13)?
+            let stored_cost = dusage_parse_opt_f64_text(stmt.column_text_opt(14)?) ?? 0.0
+            let stored_known = stmt.column_i64(15) != 0i64
+            let row = DusageRawRow {
+                at: 0i64,
+                agent_id: .None,
+                provider: stmt.column_text(1)?,
+                model: stmt.column_text(2)?,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cache_write_1h: stmt.column_i64(7),
+                reasoning: stmt.column_i64(8),
+                total,
+                cache_reported: stmt.column_i64(10) != 0i64,
+                provider_cost: pcost,
+                failed: st_str == "error",
+                request_boundary: src_str != "legacy" && src_str != "delta",
+            }
+            let ev = dusage_evaluate_row(row, customs, catalog)
+            let diff = ev.cost - stored_cost
+            let abs_diff = if diff < 0.0 { 0.0 - diff } else { diff }
+            if ev.price_known != stored_known || abs_diff > 1e-12 {
+                updates.push((rid, ev.cost, if ev.price_known { 1i64 } else { 0i64 }))
+            }
+        }
+    }
+    if updates.is_empty() {
+        return 0u64
+    }
+    db.with_transaction({ =>
+        let up = db.prepare("UPDATE usage SET cost = CAST(?1 AS REAL), price_known = ?2 WHERE rowid = ?3;")?
+        defer up.finalize_quiet()
+        for i in 0..updates.len() {
+            let (rid, cost, known) = updates[i]
+            up.reset()?
+            up.bind_text(1, "$cost")?
+            up.bind_i64(2, known)?
+            up.bind_i64(3, rid)?
+            let _ = up.step()?
+        }
+    })?
+    updates.len()
+}
+
 priv fn dusage_handle_refresh_pricing(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1037,6 +1133,9 @@ priv fn dusage_handle_refresh_pricing(
         .Ok(_) | .Err(_) => (),
     }
     let res = dusage_refresh_live_catalog(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms)
+    match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
+        .Ok(_) | .Err(_) => (),
+    }
     let w = std.json.Writer.with_capacity(160)
     w.begin_object()
     w.field_bool("ok", res.ok)
@@ -1063,9 +1162,10 @@ priv fn dusage_handle_refresh_pricing(
 
 priv fn dusage_handle_set_custom_price(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let model = match host_json_opt_str_checked(doc, "model") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "model must not be empty", problem_code: .Some("invalid_model") },
@@ -1126,6 +1226,9 @@ priv fn dusage_handle_set_custom_price(
     if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
+        .Ok(_) | .Err(_) => (),
+    }
 
     let saved = DusageCustomPrice {
         provider,
@@ -1152,9 +1255,10 @@ priv fn dusage_handle_set_custom_price(
 
 priv fn dusage_handle_delete_custom_price(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let model = match host_json_opt_str_checked(doc, "model") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "model must not be empty", problem_code: .Some("invalid_model") },
@@ -1178,6 +1282,11 @@ priv fn dusage_handle_delete_custom_price(
     let removed = match del_res {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if removed {
+        match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
+            .Ok(_) | .Err(_) => (),
+        }
     }
     let res_json = "{\"removed\":${if removed { "true" } else { "false" }}}"
     .Ok {

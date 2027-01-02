@@ -846,10 +846,15 @@ priv fn dpl_handle_clone(
             let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
             return .Err { message: "there is already something at that path", problem_code: .Some("exists") }
         }
+        let remote_clone_url = dpl_expand_clone_url(url, protocol_opt)
+        if !dpl_is_cloneable_url(remote_clone_url) {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+            return .Err { message: "$url is not a repository git can clone", problem_code: .Some("invalid") }
+        }
         let op_w = std.json.Writer.with_capacity(256)
         op_w.begin_object()
         op_w.field_str("op", "clone")
-        op_w.field_str("url", url)
+        op_w.field_str("url", remote_clone_url)
         op_w.field_str("target", target_path)
         if protocol_opt is .Some(proto) { op_w.field_str("protocol", proto) }
         if branch is .Some(br) { op_w.field_str("branch", br) }
@@ -948,7 +953,28 @@ priv fn dpl_handle_clone(
         },
     }
 
-    let clone_url = dpl_expand_clone_url(url, protocol_opt)
+    let is_shorthand = dpl_parse_github_shorthand(url).is_some()
+    let eff_protocol = protocol_opt
+    let use_gh_cred = false
+    if is_shorthand {
+        let (gh_bin_opt, gh_state) = dpl_probe_local_gh_state(rt.subs.data_dir, now_ms)
+        if gh_bin_opt is .Some(gh_bin) && gh_state == "ready" {
+            if eff_protocol.is_none() {
+                eff_protocol = match dpl_run_gh_captured(
+                    gh_bin,
+                    ["config", "get", "git_protocol", "-h", "github.com"],
+                    10_000u64,
+                ) {
+                    .Ok((0i32, out, _, false)) if out.trim() == "ssh" => .Some("ssh"),
+                    _ => .Some("https"),
+                }
+            }
+            if eff_protocol != .Some("ssh") {
+                use_gh_cred = true
+            }
+        }
+    }
+    let clone_url = dpl_expand_clone_url(url, eff_protocol)
     let err_log = std.path.join(clone_dir, "stderr.log")
     let exit_tmp = std.path.join(clone_dir, "exit.tmp")
     let exit_file = std.path.join(clone_dir, "exit")
@@ -963,6 +989,12 @@ priv fn dpl_handle_clone(
     std.sys.arg(mut cmd, exit_tmp)
     std.sys.arg(mut cmd, exit_file)
     std.sys.arg(mut cmd, git_bin)
+    if use_gh_cred {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "credential.helper=")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "credential.helper=!gh auth git-credential")
+    }
     std.sys.arg(mut cmd, "clone")
     std.sys.arg(mut cmd, "--progress")
     if shallow {
@@ -978,19 +1010,48 @@ priv fn dpl_handle_clone(
     std.sys.arg(mut cmd, clone_url)
     std.sys.arg(mut cmd, target_path)
 
-    let env_vars: Vec<str> = [
-        "GIT_TERMINAL_PROMPT=0",
-        "GIT_ASKPASS=",
-        "SSH_ASKPASS=",
-        "SSH_ASKPASS_REQUIRE=never",
-        "GCM_INTERACTIVE=never",
-        "LC_ALL=C",
-        "LANG=C",
-        "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15",
-    ]
-    if std.sys.Env.var("PATH") is .Some(pv) { env_vars.push("PATH=$pv") }
-    if std.sys.Env.var("HOME") is .Some(hv) { env_vars.push("HOME=$hv") }
-    cmd.env = .Some(env_vars)
+    // Inherit safe host env (preserving `GH_TOKEN`/`GITHUB_TOKEN`/`GH_CONFIG_DIR`/`SSH_AUTH_SOCK`/
+    // proxies) while stripping guarded git/supervisor env keys and forcing non-interactive prompts.
+    let env_map = login_env_current_map()
+    let env_vars: Vec<str> = Vec.with_capacity(env_map.len() + 10)
+    env_map.for_each { k, v =>
+        let lk = host_ascii_lower(k)
+        let guarded = lk == "git_dir"
+            || lk == "git_work_tree"
+            || lk == "git_index_file"
+            || lk == "git_object_directory"
+            || lk == "git_alternate_object_directories"
+            || lk == "git_common_dir"
+            || lk == "git_prefix"
+            || lk == "git_config"
+            || lk == "git_config_global"
+            || lk == "git_config_system"
+            || lk == "git_config_parameters"
+            || lk == "git_config_count"
+            || lk == "git_editor"
+            || lk == "git_pager"
+            || lk == "git_ssh"
+            || lk == "git_ssh_command"
+            || lk == "git_askpass"
+            || lk == "ssh_askpass"
+            || lk == "ssh_askpass_require"
+            || lk == "git_terminal_prompt"
+            || lk == "gcm_interactive"
+            || lk == "lc_all"
+            || lk == "lang"
+        if !guarded {
+            env_vars.push("$k=$v")
+        }
+    }
+    env_vars.push("GIT_TERMINAL_PROMPT=0")
+    env_vars.push("GIT_ASKPASS=")
+    env_vars.push("SSH_ASKPASS=")
+    env_vars.push("SSH_ASKPASS_REQUIRE=never")
+    env_vars.push("GCM_INTERACTIVE=never")
+    env_vars.push("LC_ALL=C")
+    env_vars.push("LANG=C")
+    env_vars.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15")
+    cmd.env = .Some(move env_vars)
 
     let child = match try std.sys.spawn_io(
         cmd,

@@ -55,3 +55,18 @@ test("Workspace falls back gracefully when the currently open conversation disap
   expect(app.texts()).toContain("local-chat");
   expect(app.texts()).not.toContain("This conversation can't be opened");
 });
+
+test("hides Remove machine in Machines and MachineDetail when host does not advertise machines.removePreview/remove", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "yuki://fixture/settings-no-remove",
+  });
+  await app.waitFor("text:gpu-box");
+  expect(app.texts()).not.toContain("Remove machine");
+  await app.press("label:gpu-box");
+  await app.waitFor("text:Nothing is running on this machine");
+  expect(app.texts()).not.toContain("Remove machine");
+  expect(app.texts()).not.toContain("Remove");
+});

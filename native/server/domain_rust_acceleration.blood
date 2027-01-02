@@ -529,6 +529,43 @@ priv fn ra_fetch_latest_version() -> Result<str, (str, str)> needs { std.sys.Env
     .Ok(ver)
 }
 
+priv fn ra_probe_local_path_shadowing(
+    active_binary_path: str,
+    platform: str,
+) -> (bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if platform == "win32" { return (false, .None) }
+    let env = login_env_current_map()
+    let shell = login_env_profile_shell(env)
+    let bin_dir = dws_dirname(active_binary_path)
+    let cur_path = std.sys.Env.var("PATH") ?? ""
+    let marker = "__YUKI_RUST_CARGO_PROBE__"
+    let base = places_basename(shell)
+    let cmd_str = if base == "fish" {
+        "printf '%s' '$marker'; command -s cargo 2>/dev/null; printf '%s' '$marker'"
+    } else {
+        "printf '%s' '$marker'; command -v cargo 2>/dev/null || true; printf '%s' '$marker'"
+    }
+    let extra_env: Vec<(str, str)> = [
+        ("PATH", domain_rust_prepend_path(bin_dir, cur_path)),
+        ("YUKI_SHELL_PROBE", "1"),
+        ("ORCA_SHELL_PATH_PROBE", "1"),
+    ]
+    let out = match try ws_cmd_run(shell, .None, ["-lc", cmd_str], extra_env, 5_000u64, 65_536u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return (false, .None),
+    }
+    let .Some(first) = dws_find_substr(out, marker, 0u64) else { return (false, .None) }
+    let body_start = first + marker.len()
+    let .Some(second) = dws_find_substr(out, marker, body_start) else { return (false, .None) }
+    let resolved = host_str_slice(out, body_start, second).trim()
+    if resolved.is_empty() { return (false, .None) }
+    let same = match (try std.sys.Fs.resolve(resolved), try std.sys.Fs.resolve(active_binary_path)) {
+        (.Ok(a), .Ok(b)) => a == b,
+        _ => resolved == active_binary_path,
+    }
+    (!same, .Some(resolved))
+}
+
 priv fn ra_detect_local(
     tool_root: str,
     check_latest: bool,
@@ -583,6 +620,11 @@ priv fn ra_detect_local(
         _ => false,
     }
 
+    let (path_shadowed, login_shell_cargo_path): (bool, Option<str>) = match active_bin {
+        .Some(bp) => ra_probe_local_path_shadowing(bp, platform),
+        .None => (false, .None),
+    }
+
     RaLocalProbe {
         supported,
         unsupported_reason,
@@ -613,8 +655,8 @@ priv fn ra_detect_local(
         cache_shared_deps_bytes: cshared,
         cache_projects_bytes: cproj,
         cache_project_count: ccnt,
-        path_shadowed: false,
-        login_shell_cargo_path: .None,
+        path_shadowed,
+        login_shell_cargo_path,
     }
 }
 
@@ -821,8 +863,17 @@ priv fn ra_install_local(
 
     let staged_bin = std.path.join(unpack_dir, "cargo")
     match try std.sys.Fs.lstat(staged_bin) {
-        .Ok(st) if st.kind == .File && st.nlink == 1u64 && (st.mode & 0x0049u16) != 0u16 => (),
+        .Ok(st) if st.kind == .File && st.nlink == 1u64 => (),
         _ => return .Err(("invalid_binary", "Cargo binary missing, non-regular, or hardlinked in archive")),
+    }
+    if platform != "win32" {
+        if (try ws_cmd_run("chmod", .None, ["+x", staged_bin.clone()], [], 10_000u64, 4096u64)) is .Err(_) {
+            // Subsequent lstat mode check fails closed if binary is still non-executable.
+        }
+    }
+    match try std.sys.Fs.lstat(staged_bin) {
+        .Ok(st) if st.kind == .File && st.nlink == 1u64 && (st.mode & 0x0049u16) != 0u16 => (),
+        _ => return .Err(("invalid_binary", "Cargo binary is not executable after chmod +x")),
     }
     let cv_opt = ra_read_version_line(.Some(staged_bin.clone()))
     let .Some(cv) = cv_opt else {
@@ -868,18 +919,82 @@ priv fn ra_install_local(
     .Ok(ra_detect_local(tool_root, false, now_ms))
 }
 
+priv fn ra_update_local(
+    tool_root: str,
+    version_opt: Option<str>,
+    now_ms: i64,
+) -> Result<(RaLocalProbe, bool), (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let before = ra_read_state(tool_root)
+    let target = match version_opt {
+        .Some(v) => {
+            let trimmed = v.trim()
+            let clean = if host_starts_with(trimmed, "v") { host_str_slice(trimmed, 1, trimmed.len()) } else { trimmed }
+            if clean.is_empty() || clean == "latest" {
+                ra_fetch_latest_version()?
+            } else {
+                if !domain_rust_valid_version(clean) {
+                    return .Err(("invalid_version", "Invalid huacnlee/cargo version: $v"))
+                }
+                clean
+            }
+        },
+        .None => ra_fetch_latest_version()?,
+    }
+    if before.active_version == .Some(target.clone()) && ra_is_executable(ra_version_binary(tool_root, target)) {
+        let probe = ra_detect_local(tool_root, false, now_ms)
+        probe.latest_version = .Some(target)
+        probe.update_available = false
+        probe.checked_at = .Some(now_ms)
+        return .Ok((probe, false))
+    }
+    let probe = ra_install_local(tool_root, .Some(target.clone()), now_ms)?
+    probe.latest_version = .Some(target)
+    probe.update_available = false
+    probe.checked_at = .Some(now_ms)
+    .Ok((probe, true))
+}
+
 priv fn ra_rollback_local(
     tool_root: str,
     version_opt: Option<str>,
     now_ms: i64,
 ) -> Result<RaLocalProbe, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let st = ra_read_state(tool_root)
-    let target = match version_opt {
-        .Some(v) if !v.trim().is_empty() => v.trim().clone(),
-        _ => match st.previous_version {
-            .Some(pv) => pv.clone(),
-            .None => return .Err(("rollback_unavailable", "No previous huacnlee/cargo version is available for rollback.")),
+    let target_opt: Option<str> = match version_opt {
+        .Some(v) if !v.trim().is_empty() => {
+            let vt = v.trim()
+            let clean = if host_starts_with(vt, "v") { host_str_slice(vt, 1, vt.len()) } else { vt }
+            if !domain_rust_valid_version(clean) {
+                return .Err(("invalid_version", "Invalid huacnlee/cargo version: $v"))
+            }
+            .Some(clean)
         },
+        _ => match st.previous_version {
+            .Some(pv) if domain_rust_valid_version(pv) => .Some(pv.clone()),
+            _ => {
+                let fb: Option<str> = .None
+                for i in 0..st.installed_versions.len() {
+                    let iv = st.installed_versions[i].version
+                    if domain_rust_valid_version(iv) && Option.Some(iv.clone()) != st.active_version {
+                        fb = .Some(iv.clone())
+                        break
+                    }
+                }
+                fb
+            },
+        },
+    }
+    let .Some(target) = target_opt else {
+        return .Err(("rollback_unavailable", "No previous huacnlee/cargo version is available for rollback."))
+    }
+    if Option.Some(target.clone()) == st.active_version {
+        return .Err(("rollback_unavailable", "Version $target is already active."))
+    }
+    let is_installed = for i in 0..st.installed_versions.len() {
+        if st.installed_versions[i].version == target { break true }
+    } else { false }
+    if !is_installed {
+        return .Err(("rollback_unavailable", "Version $target is not installed."))
     }
     let bin = ra_version_binary(tool_root, target)
     if !ra_is_executable(bin) {
@@ -1054,19 +1169,32 @@ pub fn domain_rust_resolve_for_project(
     }
     let .Ok(.Some((pkind, pmode, pmachine, prust))) = proj_row else { return off }
     if pkind != "project" { return off }
-    let machine_id = match target_machine_id_opt {
+    let raw_machine_id = match target_machine_id_opt {
         .Some(m) if !m.is_empty() => m,
         _ => match pmachine {
             .Some(m) if !m.is_empty() => m,
             _ => return off,
         },
     }
+    // Normalize `"primary"` alias -> canonical primary machine UUID BEFORE all DB/setting/cache lookups (`#29` #13).
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
+    let is_primary = raw_machine_id == "primary" || raw_machine_id == primary_id
+    let machine_id = if is_primary { primary_id.clone() } else { raw_machine_id }
     let machine_mode: Option<str> = if pmode == "git" {
         match try {
-            let ms = db.prepare("SELECT rust_acceleration FROM project_machine_config WHERE project_id = ?1 AND machine_id = ?2 LIMIT 1;")?
+            let ms = db.prepare(
+                "SELECT rust_acceleration FROM project_machine_config
+                 WHERE project_id = ?1 AND (machine_id = ?2 OR (?3 = 1 AND machine_id = 'primary'))
+                 ORDER BY CASE WHEN machine_id = ?2 THEN 0 ELSE 1 END
+                 LIMIT 1;",
+            )?
             defer ms.finalize_quiet()
             ms.bind_text(1, project_id)?
             ms.bind_text(2, machine_id)?
+            ms.bind_bool(3, is_primary)?
             match ms.step()? {
                 .Row => ms.column_text_opt(0)?,
                 .Done => Option<str>.None,
@@ -1087,7 +1215,7 @@ pub fn domain_rust_resolve_for_project(
     } else if eff_mode == "disabled" {
         false
     } else {
-        ra_is_enabled(db, machine_id)
+        ra_is_enabled(db, machine_id) || (is_primary && machine_id != "primary" && ra_is_enabled(db, "primary"))
     }
     if !desired { return off }
 
@@ -1095,8 +1223,7 @@ pub fn domain_rust_resolve_for_project(
         .Ok(.Some(g)) => g,
         _ => 0i64,
     }
-    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
-    if machine_id == primary_id || machine_id == "primary" {
+    if is_primary {
         let tool_root = ra_local_tool_root(rt.subs.data_dir)
         let st = ra_read_state(tool_root)
         if st.active_version is .Some(ver) {
@@ -1320,10 +1447,8 @@ pub fn domain_rust_acceleration_dispatch(
         let ver_opt = acp_json_opt_str(doc, "version")
         if local {
             let tool_root = ra_local_tool_root(rt.subs.data_dir)
-            let before_ver = ra_read_state(tool_root).active_version
-            return .Some(match ra_install_local(tool_root, ver_opt, now_ms) {
-                .Ok(probe) => {
-                    let changed = before_ver != probe.active_version
+            return .Some(match ra_update_local(tool_root, ver_opt, now_ms) {
+                .Ok((probe, changed)) => {
                     let vjson = ra_encode_host_view(mid, mname, true, ra_is_enabled(db, mid), .Some(ra_encode_probe(probe)), probe.supported, probe.installed, .None)
                     ra_cache_host_view(db, mid, vjson, probe.active_version, changed)
                     let ch_s = if changed { "true" } else { "false" }

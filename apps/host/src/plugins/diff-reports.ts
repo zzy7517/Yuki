@@ -105,10 +105,18 @@ export function diffTarget(args: Args): DiffTarget {
 }
 
 export function diffAction(
-  workspace: PluginWorkspaceService,
+  workspace: {
+    resolveTaskId(context: {
+      taskId?: string;
+      conversationId?: string;
+    }): string | undefined;
+  },
   context: PluginActionContext,
   command: "/review",
-) {
+): {
+  target: DiffTarget & { force: boolean };
+  path: string | undefined;
+} {
   const taskId = workspace.resolveTaskId(context);
   if (taskId === undefined || taskId === "") {
     throw new Refusal(

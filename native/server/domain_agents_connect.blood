@@ -89,6 +89,8 @@ pub fn ac_augmented_path_env() -> str needs { std.sys.Env } {
     }
     ac_append_path_dir_unique(mut dirs, "/opt/homebrew/bin")
     ac_append_path_dir_unique(mut dirs, "/usr/local/bin")
+    ac_append_path_dir_unique(mut dirs, "/usr/bin")
+    ac_append_path_dir_unique(mut dirs, "/bin")
     std.text.join(dirs, ":")
 }
 
@@ -105,7 +107,7 @@ pub fn ac_find_in_augmented_path(
     }
     for i in 0..cmd.len() {
         if cmd.byte(i) == '/' {
-            return if mcli_is_user_executable(cmd) { .Some(cmd.clone()) } else { .None }
+            return if host_is_exec_file(cmd) { .Some(cmd.clone()) } else { .None }
         }
     }
     let norm_managed = match exclude_managed_data_dir {
@@ -123,7 +125,7 @@ pub fn ac_find_in_augmented_path(
             }
         }
         let cand = std.path.join(dir, cmd)
-        if mcli_is_user_executable(cand) {
+        if host_is_exec_file(cand) {
             return .Some(cand)
         }
     }
@@ -1133,7 +1135,7 @@ pub fn da_handle_configure_runtime(
         .Ok(_) => return .Err { message: "agents.configureRuntime requires runtime", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    if !domain_agents_is_valid_runtime(runtime) {
+    if !domain_agents_is_valid_runtime(runtime) || da_is_unsupported_runtime(runtime) {
         return .Err { message: "unknown runtime '$runtime'", problem_code: .Some("unknown_runtime") }
     }
     let raw_mid: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {

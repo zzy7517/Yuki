@@ -444,6 +444,17 @@ pub struct ArtShareGrant {
     pub writes: Vec<i64>
 }
 
+pub struct ArtPrevConn {
+    pub fd: i32
+    pub peer_bits: u32
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub tx_off: u64
+    pub expected_total: Option<u64>
+    pub phase: u8
+    pub deadline_ns: u64
+}
+
 pub struct ArtSharingViewer {
     pub listener_fd: i32
     pub host: str
@@ -452,6 +463,7 @@ pub struct ArtSharingViewer {
     pub is_lan: bool
     pub grants: Vec<ArtShareGrant>
     pub script_cache: ArtScriptCache
+    pub pending_conns: Vec<ArtPrevConn> = []
 }
 
 pub fn ArtSharingViewer.origin(v: ArtSharingViewer) -> str {
@@ -508,11 +520,19 @@ priv fn art_prev_bind_viewer(
         is_lan,
         grants: [],
         script_cache: ArtScriptCache.new(),
+        pending_conns: [],
     })
 }
 
-/// Cleanly closes a live `ArtSharingViewer` TCP listener.
+/// Cleanly closes a live `ArtSharingViewer` TCP listener and any in-flight connections.
 pub fn art_prev_viewer_close(mut viewer: ArtSharingViewer) needs { std.sys.Net } {
+    let conns = std.mem.replace(mut viewer.pending_conns, [])
+    for conn in move conns {
+        if conn.fd >= 0 {
+            let cfd = std.os.from_raw(conn.fd)
+            std.sys.Net.close_quiet(move cfd)
+        }
+    }
     if viewer.listener_fd >= 0 {
         let fd = std.os.from_raw(viewer.listener_fd)
         std.sys.Net.close_quiet(move fd)
@@ -621,23 +641,67 @@ priv fn art_prev_write_safe_json(path: str, content: str, max_bytes: u64) -> Res
     .Ok(())
 }
 
-pub fn art_prev_save_browser_json(viewer: ArtSharingViewer) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
-    let arts_root = std.path.join(viewer.data_dir, "artifacts")
+priv fn art_prev_write_browser_json_entries(
+    data_dir: str,
+    port: u64,
+    links: Vec<(str, str)>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let bpath = art_prev_browser_json_path(data_dir)
+    if links.is_empty() {
+        match try std.sys.Fs.remove(bpath) { .Ok(_) | .Err(_) => () }
+        return .Ok(())
+    }
+    let arts_root = std.path.join(data_dir, "artifacts")
     if art_dom_ensure_real_dir(arts_root) is .Err(_) { return .Err("invalid artifacts dir") }
-    let w = std.json.Writer.with_capacity(128 + viewer.grants.len() * 96)
+    let w = std.json.Writer.with_capacity(128 + links.len() * 96)
     w.begin_object()
-    w.field_u64("port", viewer.port.to_u64())
+    w.field_u64("port", port)
     w.key("links")
     w.begin_array()
-    for i in 0..viewer.grants.len() {
+    for i in 0..links.len() {
+        let (id, sh) = links[i]
         w.begin_object()
-        w.field_str("id", viewer.grants[i].id)
-        w.field_str("shell", viewer.grants[i].shell)
+        w.field_str("id", id)
+        w.field_str("shell", sh)
         w.end_object()
     }
     w.end_array()
     w.end_object()
-    art_prev_write_safe_json(art_prev_browser_json_path(viewer.data_dir), w.finish(), ART_PREV_BROWSER_JSON_MAX)
+    art_prev_write_safe_json(bpath, w.finish(), ART_PREV_BROWSER_JSON_MAX)
+}
+
+pub fn art_prev_save_browser_json(viewer: ArtSharingViewer) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let links: Vec<(str, str)> = Vec.with_capacity(viewer.grants.len())
+    for i in 0..viewer.grants.len() {
+        links.push((viewer.grants[i].id.clone(), viewer.grants[i].shell.clone()))
+    }
+    art_prev_write_browser_json_entries(viewer.data_dir, viewer.port.to_u64(), links)
+}
+
+priv fn art_prev_revoke_browser_json(data_dir: str, artifact_id: str) needs { std.sys.Fs, std.sys.Random } {
+    let raw_opt = match art_prev_read_safe_json(art_prev_browser_json_path(data_dir), ART_PREV_BROWSER_JSON_MAX) {
+        .Ok(o) => o,
+        .Err(_) => return,
+    }
+    let .Some(raw) = raw_opt else { return }
+    let rb = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) { .Ok(d) => d, .Err(_) => return }
+    let port = acp_json_opt_i64(doc, "port") ?? 0i64
+    let .Some(lc) = acp_json_opt_field(doc, "links") else { return }
+    if acp_json_kind_or_null(lc) != .Array { return }
+    let kept: Vec<(str, str)> = []
+    let changed = false
+    let larr = lc
+    loop {
+        let .Some(el) = acp_json_next_elem(mut larr) else { break }
+        let id = acp_json_opt_str(el, "id") ?? ""
+        let shell = acp_json_opt_str(el, "shell") ?? ""
+        if id == artifact_id { changed = true } else if !id.is_empty() && !shell.is_empty() { kept.push((id, shell)) }
+    }
+    if changed {
+        let _ = art_prev_write_browser_json_entries(data_dir, if port > 0i64 { port.to_u64() } else { 0u64 }, kept)
+    }
 }
 
 /// Resumes `.browser.json` into a live loopback `ArtSharingViewer`, rotating every shell token
@@ -691,16 +755,8 @@ pub fn art_prev_resume_local(
     let bound_res = art_prev_bind_viewer(ART_PREV_LOOPBACK, saved_port.to_u16(), data_dir, false)
     match move bound_res {
         .Ok(v) => {
-            let owned = ArtSharingViewer {
-                listener_fd: v.listener_fd,
-                host: v.host.clone(),
-                port: v.port,
-                data_dir: v.data_dir.clone(),
-                is_lan: v.is_lan,
-                grants,
-                script_cache: ArtScriptCache.new(),
-            }
-            .Ok(.Some(move owned))
+            v.grants = grants
+            .Ok(.Some(move v))
         },
         .Err((_, "addr_in_use")) => {
             // Different process owns old port -> NEVER reuse old shell tokens!
@@ -736,17 +792,6 @@ priv struct ArtGuestCommentRow {
     version: i64
     body: str
     created_at: i64
-}
-
-priv fn art_prev_utf16_len(s: str) -> u64 {
-    let units: u64 = 0
-    let i: u64 = 0
-    while i < s.len() {
-        let dec = std.text.decode_char(s, i)
-        units += if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
-        i += if dec.len > 0u64 { dec.len } else { 1u64 }
-    }
-    units
 }
 
 priv fn art_prev_handle_guest_comments(
@@ -790,7 +835,7 @@ priv fn art_prev_handle_guest_comments(
         let pver = acp_json_opt_i64(pdoc, "version") ?? -1i64
         let pbody_raw = acp_json_opt_str(pdoc, "body") ?? ""
         let pbody = pbody_raw.trim().clone()
-        if pver != version || pbody.is_empty() || art_prev_utf16_len(pbody_raw) > ART_PREV_MAX_COMMENT_CHARS {
+        if pver != version || pbody.is_empty() || host_utf16_len(pbody_raw) > ART_PREV_MAX_COMMENT_CHARS {
             return .None
         }
         // Sliding-window 30 writes / 60s & 1000 rows max
@@ -907,16 +952,7 @@ priv fn art_prev_resolve_resource_bytes(
         _ => return .None,
     }
     let comps = art_dom_parse_companions(v.files_json)
-    let ct_opt: Option<str> = if path == v.filename {
-        .Some(v.content_type.clone())
-    } else {
-        let found: Option<str> = .None
-        for i in 0..comps.len() {
-            if comps[i].path == path { found = .Some(comps[i].content_type.clone()); break }
-        }
-        found
-    }
-    let .Some(ct) = ct_opt else { return .None }
+    let .Some(ct) = art_dom_resolve_manifest_file(v, path) else { return .None }
     let rel = "artifacts/$artifact_id/v${v.version}/$path"
     let raw_bytes = match art_dom_read_safe_file(viewer.data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
         .Ok(b) => move b,
@@ -943,6 +979,19 @@ priv fn art_prev_resolve_resource_bytes(
     .Some((move raw_bytes, ct))
 }
 
+priv fn art_prev_parse_nonneg_i64(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
 priv fn art_prev_parse_query_v(query: str) -> Option<i64> {
     if query.is_empty() { return .None }
     let start: u64 = 0
@@ -952,14 +1001,10 @@ priv fn art_prev_parse_query_v(query: str) -> Option<i64> {
             start = i + 1
             if host_starts_with(pair, "v=") {
                 let val_s = host_str_slice(pair, 2u64, pair.len())
-                if val_s.is_empty() { return .Some(-1i64) }
-                let num: i64 = 0
-                for j in 0..val_s.len() {
-                    let c = val_s.byte(j)
-                    if c < '0' || c > '9' { return .Some(-1i64) }
-                    num = num * 10i64 + (c - '0').to_i64()
+                return match art_prev_parse_nonneg_i64(val_s) {
+                    .Some(num) => .Some(num),
+                    .None => .Some(-1i64),
                 }
-                return .Some(num)
             }
         }
     }
@@ -1115,12 +1160,7 @@ pub fn art_prev_handle_http(
         let .Some(sl) = host_str_find_byte(rest, '/', 0u64) else { return art_prev_http_404() }
         if sl == 0u64 { return art_prev_http_404() }
         let v_s = host_str_slice(rest, 0u64, sl)
-        let v_num: i64 = 0
-        for i in 0..v_s.len() {
-            let c = v_s.byte(i)
-            if c < '0' || c > '9' { return art_prev_http_404() }
-            v_num = v_num * 10i64 + (c - '0').to_i64()
-        }
+        let .Some(v_num) = art_prev_parse_nonneg_i64(v_s) else { return art_prev_http_404() }
         page_ver_opt = .Some(v_num)
         page_file = host_str_slice(rest, sl + 1, rest.len())
     }
@@ -1238,160 +1278,179 @@ pub fn art_prev_handle_http(
     art_prev_http_404()
 }
 
-priv fn art_prev_hex_nibble(c: u8) -> Option<u32> {
-    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
-    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10u32) }
-    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10u32) }
-    .None
+/// Reads the real kernel TCP peer IPv4 address for an accepted socket fd via portable
+/// `std.os.peer_addr` (Linux/macOS/Windows `getpeername`). Fails closed (`0u32`) on error.
+priv fn art_prev_kernel_peer_ipv4(fd: std.os.Fd) -> u32 needs { std.os.Libc } {
+    match try std.os.peer_addr(fd) {
+        .Ok(bits) => bits,
+        .Err(_) => 0u32,
+    }
 }
 
-priv fn art_prev_parse_proc_ipv4_hex(hex8: str) -> Option<u32> {
-    if hex8.len() != 8u64 { return .None }
-    let b0 = (art_prev_hex_nibble(hex8.byte(0))? << 4u32) | art_prev_hex_nibble(hex8.byte(1))?
-    let b1 = (art_prev_hex_nibble(hex8.byte(2))? << 4u32) | art_prev_hex_nibble(hex8.byte(3))?
-    let b2 = (art_prev_hex_nibble(hex8.byte(4))? << 4u32) | art_prev_hex_nibble(hex8.byte(5))?
-    let b3 = (art_prev_hex_nibble(hex8.byte(6))? << 4u32) | art_prev_hex_nibble(hex8.byte(7))?
-    // `/proc/net/tcp` prints `in_addr.s_addr` as host-order u32 hex (little-endian: b3.b2.b1.b0).
-    .Some((b3 << 24u32) | (b2 << 16u32) | (b1 << 8u32) | b0)
-}
-
-priv fn art_prev_proc_tcp_peer_for_inode(proc_path: str, inode: str, is_v6: bool) -> Option<u32> needs { std.sys.Fs } {
-    let txt_opt: Option<str> = try std.sys.Fs.read_text(proc_path)
-    let .Some(txt) = txt_opt else { return .None }
-    let n = txt.len()
-    let ls: u64 = 0
-    while ls < n {
-        let le = host_str_find_byte(txt, '\n', ls) ?? n
-        let line = host_str_slice(txt, ls, le)
-        ls = if le < n { le + 1u64 } else { n }
-        // Split whitespace tokens: col[2] is rem_address, col[9] is inode.
-        let tok_idx: u64 = 0
-        let rem_tok = ""
-        let ino_tok = ""
-        let i: u64 = 0
-        while i < line.len() && tok_idx <= 9u64 {
-            while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
-            let ts = i
-            while i < line.len() && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
-            if i > ts {
-                if tok_idx == 2u64 { rem_tok = host_str_slice(line, ts, i) }
-                else if tok_idx == 9u64 { ino_tok = host_str_slice(line, ts, i) }
-                tok_idx += 1
-            }
+priv fn art_prev_compute_expected_total(rx: [u8]) -> Option<u64> {
+    let hend: Option<u64> = for i in 0..rx.len {
+        if i + 4u64 <= rx.len && rx[i] == 13u8 && rx[i + 1] == 10u8 && rx[i + 2] == 13u8 && rx[i + 3] == 10u8 {
+            break .Some(i)
         }
-        if ino_tok == inode {
-            let .Some(colon) = host_str_find_byte(rem_tok, ':', 0u64) else { return .None }
-            let ip_hex = host_str_slice(rem_tok, 0u64, colon)
-            if !is_v6 {
-                return art_prev_parse_proc_ipv4_hex(ip_hex)
-            }
-            // IPv4-mapped IPv6 in `/proc/net/tcp6`: `0000000000000000FFFF0000<8hex>`
-            if ip_hex.len() == 32u64 && host_ascii_lower(host_str_slice(ip_hex, 0u64, 24u64)) == "0000000000000000ffff0000" {
-                return art_prev_parse_proc_ipv4_hex(host_str_slice(ip_hex, 24u64, 32u64))
-            }
-            return .None
-        }
+    } else { .None }
+    let .Some(he) = hend else { return .None }
+    let hb = std.bytes.Bytes.with_capacity(he)
+    for k in 0..he { hb.push_byte(rx[k]) }
+    let hs = host_ascii_lower(hb.into_str_lossy())
+    let cl: u64 = if art_svg_find_substr(hs, "\r\ncontent-length:", 0u64) is .Some(ci) {
+        let s = ci + 17u64
+        let e = art_svg_find_substr(hs, "\r\n", s) ?? hs.len()
+        let val = host_str_slice(hs, s, e).trim()
+        try { std.num.parse_u64(val)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    } else {
+        0u64
     }
-    .None
+    if cl > ART_PREV_MAX_COMMENT_BODY_BYTES {
+        return .Some(he + 4u64 + ART_PREV_MAX_COMMENT_BODY_BYTES + 1u64)
+    }
+    .Some(he + 4u64 + cl)
 }
 
-/// Reads the real kernel TCP peer IPv4 address for an accepted socket fd via Linux procfs
-/// (`/proc/self/fd/<fd>` -> socket inode -> `/proc/net/tcp{,6}`). Fails closed (`0u32`) on error.
-priv fn art_prev_kernel_peer_ipv4(raw_fd: i32) -> u32 needs { std.sys.Fs } {
-    if raw_fd < 0 { return 0u32 }
-    let link = match try std.sys.Fs.read_link("/proc/self/fd/$raw_fd") {
-        .Ok(s) => s,
-        .Err(_) => return 0u32,
-    }
-    if !host_starts_with(link, "socket:[") || !host_ends_with(link, "]") {
-        return 0u32
-    }
-    let inode = host_str_slice(link, 8u64, link.len() - 1u64)
-    if inode.is_empty() { return 0u32 }
-    if art_prev_proc_tcp_peer_for_inode("/proc/net/tcp", inode, false) is .Some(bits) {
-        return bits
-    }
-    art_prev_proc_tcp_peer_for_inode("/proc/net/tcp6", inode, true) ?? 0u32
-}
+priv const ART_PREV_MAX_PENDING_CONNS: u64 = 32
+priv const ART_PREV_CONN_TIMEOUT_NS: u64 = 2_000_000_000u64
 
-/// Accepts and serves one HTTP/1.1 request on a live `ArtSharingViewer` TCP socket.
-pub fn art_prev_serve_one(
+/// Non-blocking single tick for one `ArtSharingViewer`: accepts queued TCP peers, reads HTTP
+/// requests without sleeping, dispatches `art_prev_handle_http`, and flushes responses.
+pub fn art_prev_viewer_poll(
     db: SqliteDb,
     mut viewer: ArtSharingViewer,
-    timeout_ms: u64,
+    now_ns: u64,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
-    if viewer.listener_fd < 0 { return false }
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    let client_fd: i32 = -1
-    loop {
-        let lfd = std.os.from_raw(viewer.listener_fd)
-        let acc_res = try std.sys.Net.accept_nonblocking(lfd)
-        let _ = std.os.into_raw(move lfd)
-        match move acc_res {
-            .Ok(c) => {
-                client_fd = std.os.into_raw(move c)
-                break
-            },
-            .Err(_) => (),
-        }
-        if std.sys.Clock.now() >= deadline { break }
-        std.sys.Clock.sleep(std.time.millis(5))
-    }
-    if client_fd < 0 { return false }
-    // Read kernel peer IPv4 immediately while socket is open & established (fails closed to 0u32).
-    let peer_bits = art_prev_kernel_peer_ipv4(client_fd)
-    let client = std.os.from_raw(client_fd)
-    defer std.sys.Net.close_quiet(move client)
-
-    let rx = std.bytes.Bytes.with_capacity(2048)
-    let read_dl = std.sys.Clock.now() + 2_000_000_000u64
-    let expected_total: Option<u64> = .None
-    let max_read = ART_PREV_MAX_HEADER_BYTES + ART_PREV_MAX_COMMENT_BODY_BYTES + 64u64
-    loop {
-        if rx.len() >= max_read { break }
-        if expected_total is .Some(et) && rx.len() >= et { break }
-        let n = match try std.sys.Net.recv_upto(client, mut rx, max_read - rx.len()) {
-            .Ok(c) => c,
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if std.sys.Clock.now() >= read_dl { break }
-                std.sys.Clock.sleep(std.time.millis(5))
-                continue
-            },
-            .Err(_) => break,
-        }
-        if n == 0u64 { break }
-        if expected_total.is_none() {
-            let v = rx.view_of()
-            let hend: Option<u64> = for i in 0..v.len {
-                if i + 4u64 <= v.len && v[i] == 13u8 && v[i + 1] == 10u8 && v[i + 2] == 13u8 && v[i + 3] == 10u8 {
-                    break .Some(i)
-                }
-            } else { .None }
-            if hend is .Some(he) {
-                let hb = std.bytes.Bytes.with_capacity(he)
-                for k in 0..he { hb.push_byte(v[k]) }
-                let hs = host_ascii_lower(hb.into_str_lossy())
-                let cl: u64 = if art_svg_find_substr(hs, "\r\ncontent-length:", 0u64) is .Some(ci) {
-                    let s = ci + 17u64
-                    let e = art_svg_find_substr(hs, "\r\n", s) ?? hs.len()
-                    let val = host_str_slice(hs, s, e).trim()
-                    try { std.num.parse_u64(val)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-                } else {
-                    0u64
-                }
-                if cl > ART_PREV_MAX_COMMENT_BODY_BYTES {
-                    expected_total = .Some(he + 4u64 + ART_PREV_MAX_COMMENT_BODY_BYTES + 1u64)
-                    break
-                }
-                expected_total = .Some(he + 4u64 + cl)
+) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc } {
+    let work: u64 = 0u64
+    if viewer.listener_fd >= 0 {
+        for _ in 0u64..16u64 {
+            if viewer.pending_conns.len() >= ART_PREV_MAX_PENDING_CONNS { break }
+            let lfd = std.os.from_raw(viewer.listener_fd)
+            let acc_res = try std.sys.Net.accept_nonblocking(lfd)
+            let _ = std.os.into_raw(move lfd)
+            match move acc_res {
+                .Ok(c) => {
+                    if (try std.sys.Net.set_nonblocking(c, true)) is .Err(_) {
+                        std.sys.Net.close_quiet(move c)
+                        continue
+                    }
+                    let peer_bits = art_prev_kernel_peer_ipv4(c)
+                    let raw_c = std.os.into_raw(move c)
+                    viewer.pending_conns.push(ArtPrevConn {
+                        fd: raw_c,
+                        peer_bits,
+                        rx: std.bytes.Bytes.with_capacity(2048),
+                        tx: std.bytes.Bytes.new(),
+                        tx_off: 0u64,
+                        expected_total: .None,
+                        phase: 0u8,
+                        deadline_ns: now_ns + ART_PREV_CONN_TIMEOUT_NS,
+                    })
+                    work += 1u64
+                },
+                .Err(_) => break,
             }
         }
     }
-
-    let resp = art_prev_handle_http(db, mut viewer, rx.view_of(), peer_bits, now_ms)
-    match try std.sys.Net.send(client, resp.view_of()) { .Ok(_) | .Err(_) => () }
-    true
+    if viewer.pending_conns.is_empty() { return work }
+    let max_read = ART_PREV_MAX_HEADER_BYTES + ART_PREV_MAX_COMMENT_BODY_BYTES + 64u64
+    let active = std.mem.replace(mut viewer.pending_conns, [])
+    for conn in move active {
+        if conn.fd < 0 || now_ns >= conn.deadline_ns {
+            if conn.fd >= 0 {
+                let cfd = std.os.from_raw(conn.fd)
+                std.sys.Net.close_quiet(move cfd)
+            }
+            continue
+        }
+        let close_conn = false
+        if conn.phase == 0u8 {
+            let ready_to_handle = false
+            for _ in 0u64..16u64 {
+                if conn.rx.len() >= max_read {
+                    ready_to_handle = true
+                    break
+                }
+                if conn.expected_total is .Some(et) && conn.rx.len() >= et {
+                    ready_to_handle = true
+                    break
+                }
+                let cfd = std.os.from_raw(conn.fd)
+                let rres = try std.sys.Net.recv_upto(cfd, mut conn.rx, max_read - conn.rx.len())
+                let _ = std.os.into_raw(move cfd)
+                match rres {
+                    .Ok(0u64) => {
+                        ready_to_handle = true
+                        break
+                    },
+                    .Ok(_) => {
+                        work += 1u64
+                        if conn.expected_total.is_none() {
+                            conn.expected_total = art_prev_compute_expected_total(conn.rx.view_of())
+                        }
+                        if conn.rx.len() >= max_read {
+                            ready_to_handle = true
+                            break
+                        }
+                        if conn.expected_total is .Some(et) && conn.rx.len() >= et {
+                            ready_to_handle = true
+                            break
+                        }
+                    },
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                    .Err(_) => {
+                        close_conn = true
+                        break
+                    },
+                }
+            }
+            if !close_conn && ready_to_handle {
+                conn.tx = art_prev_handle_http(db, mut viewer, conn.rx.view_of(), conn.peer_bits, now_ms)
+                conn.rx.clear()
+                conn.tx_off = 0u64
+                conn.phase = 1u8
+                work += 1u64
+            }
+        }
+        if !close_conn && conn.phase == 1u8 {
+            for _ in 0u64..16u64 {
+                if conn.tx_off >= conn.tx.len() {
+                    close_conn = true
+                    break
+                }
+                let cfd = std.os.from_raw(conn.fd)
+                let wres = try std.sys.Net.send_from(cfd, conn.tx, conn.tx_off)
+                let _ = std.os.into_raw(move cfd)
+                match wres {
+                    .Ok(0u64) => {
+                        close_conn = true
+                        break
+                    },
+                    .Ok(sent) => {
+                        conn.tx_off += sent
+                        work += 1u64
+                        if conn.tx_off >= conn.tx.len() {
+                            close_conn = true
+                            break
+                        }
+                    },
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                    .Err(_) => {
+                        close_conn = true
+                        break
+                    },
+                }
+            }
+        }
+        if close_conn {
+            let cfd = std.os.from_raw(conn.fd)
+            std.sys.Net.close_quiet(move cfd)
+        } else {
+            viewer.pending_conns.push(move conn)
+        }
+    }
+    work
 }
 
 /// High-level manager owning both the isolated loopback viewer and the LAN viewer (`ArtifactSharing`).
@@ -1565,6 +1624,121 @@ pub fn art_sharing_lan(
     let url = "${lv.origin()}/s/$shell/"
     mgr.lan = .Some(move lv)
     .Ok(.Some(url))
+}
+
+pub fn art_sharing_resume_boot(
+    db: SqliteDb,
+    mut mgr: ArtSharingManager,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if mgr.local.is_some() { return }
+    match art_prev_resume_local(db, mgr.data_dir) {
+        .Ok(.Some(v)) => { mgr.local = .Some(move v) },
+        .Ok(.None) | .Err(_) => (),
+    }
+}
+
+pub fn art_sharing_has_listeners(mgr: ArtSharingManager) -> bool {
+    let has_local = match mgr.local {
+        .Some(v) => v.listener_fd >= 0,
+        .None => false,
+    }
+    if has_local { return true }
+    match mgr.lan {
+        .Some(v) => v.listener_fd >= 0,
+        .None => false,
+    }
+}
+
+pub fn art_sharing_has_active_work(mgr: ArtSharingManager) -> bool {
+    let loc_work = match mgr.local {
+        .Some(v) => !v.pending_conns.is_empty(),
+        .None => false,
+    }
+    if loc_work { return true }
+    match mgr.lan {
+        .Some(v) => !v.pending_conns.is_empty(),
+        .None => false,
+    }
+}
+
+/// Non-blocking poll of both persistent local and LAN preview viewers on the host event loop.
+pub fn art_sharing_poll(
+    db: SqliteDb,
+    mut mgr: ArtSharingManager,
+    now_ns: u64,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc } {
+    let total: u64 = 0u64
+    match move mgr.local {
+        .Some(lv) => {
+            total += art_prev_viewer_poll(db, mut lv, now_ns, now_ms)
+            mgr.local = .Some(move lv)
+        },
+        .None => { mgr.local = .None },
+    }
+    match move mgr.lan {
+        .Some(nv) => {
+            total += art_prev_viewer_poll(db, mut nv, now_ns, now_ms)
+            mgr.lan = .Some(move nv)
+        },
+        .None => { mgr.lan = .None },
+    }
+    total
+}
+
+/// Revokes all active local and LAN preview grants for `artifact_id` (e.g. on `artifacts.delete`),
+/// persists `.browser.json`, and tears down any viewer whose last grant was revoked.
+pub fn art_sharing_revoke(
+    mut mgr: ArtSharingManager,
+    artifact_id: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let had_local = false
+    match move mgr.local {
+        .Some(lv) => {
+            had_local = true
+            let next: Vec<ArtShareGrant> = []
+            let removed = false
+            for g in move lv.grants {
+                if g.id == artifact_id {
+                    removed = true
+                } else {
+                    next.push(move g)
+                }
+            }
+            lv.grants = next
+            if removed {
+                let _ = art_prev_save_browser_json(lv)
+            }
+            if lv.grants.is_empty() {
+                art_prev_viewer_close(mut lv)
+                mgr.local = .None
+            } else {
+                mgr.local = .Some(move lv)
+            }
+        },
+        .None => { mgr.local = .None },
+    }
+    if !had_local {
+        art_prev_revoke_browser_json(mgr.data_dir, artifact_id)
+    }
+    match move mgr.lan {
+        .Some(nv) => {
+            let next: Vec<ArtShareGrant> = []
+            for g in move nv.grants {
+                if g.id != artifact_id {
+                    next.push(move g)
+                }
+            }
+            nv.grants = next
+            if nv.grants.is_empty() {
+                art_prev_viewer_close(mut nv)
+                mgr.lan = .None
+            } else {
+                mgr.lan = .Some(move nv)
+            }
+        },
+        .None => { mgr.lan = .None },
+    }
 }
 
 pub fn art_sharing_close(mut mgr: ArtSharingManager) needs { std.sys.Net } {

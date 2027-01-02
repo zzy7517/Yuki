@@ -45,6 +45,9 @@ priv fn w3b4_mock_acp_script(dir: str, name: str, mode: str) -> str needs { std.
     script.push("    *'\"method\":\"session/new\"'*|*'\"method\":\"session/load\"'*)\n")
     script.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"nat-mock-1\"}}\\n' \"$$id\"\n")
     script.push("      ;;\n")
+    script.push("    *'\"method\":\"_lody/session/goal\"'*)\n")
+    script.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"ok\":true}}\\n' \"$$id\"\n")
+    script.push("      ;;\n")
     script.push("    *'\"method\":\"session/prompt\"'*)\n")
     script.push(prompt_reply)
     script.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$$id\"\n")
@@ -113,6 +116,8 @@ priv fn w3b4_spawn_live_session(
     let (client, _) = AcpClient.spawn(mut rt.driver_registry, req, script, [], 5_000u64)?
     client.machine.capabilities.context_breakdown = true
     client.machine.capabilities.goal = true
+    client.machine.capabilities.features.insert("controlActions.set", "true")
+    client.machine.capabilities.features.insert("controlActions.clear", "true")
     client.machine.capabilities.compact = true
     client.machine.capabilities.withdraw = true
     client.machine.capabilities.steer = true
@@ -216,6 +221,15 @@ test "W3B-4 M-011 live sessions.<id> (streaming/rate/tasks/ledger/liveFacts) & l
         rt.sessions[idx].engine.goal_status = .Some("active")
         rt.sessions[idx].engine.goal_token_budget = .Some(10_000i64)
 
+        // Feed a real plan update (`sessions.<id>.tasks`) distinct from native children (`sessions.<id>.nativeChildren`)!
+        let _ = rt.sessions[idx].engine.on_driver_event(DriverEvent {
+            session_id: "sess-live-1", native_id: "nat-mock-1", seq: 4u64, received_at_ms: 1080u64,
+            payload: .Signal {
+                name: "plan",
+                data: "[{\"id\":\"plan-1\",\"content\":\"Audit session projections\",\"status\":\"in_progress\"}]",
+            },
+        }, 1080i64)
+
         // Feed a live native child with 1 completed step + 1 running tool step so committed/tail splits!
         let _ = rt.sessions[idx].engine.children.observe_event(SessionEvent {
             session_id: "nat-mock-1", agent_path: [], span_id: .Some("turn-1"), seq: 10i64, received_at_ms: 1100i64,
@@ -257,7 +271,8 @@ test "W3B-4 M-011 live sessions.<id> (streaming/rate/tasks/ledger/liveFacts) & l
         assert rate_j.contains("\"basis\":\"estimate\"")
         assert rate_j.contains("\"tokensPerSec\":")
         assert tasks_j.contains("\"status\":\"in_progress\"")
-        assert tasks_j.contains("Explore codebase")
+        assert tasks_j.contains("Audit session projections")
+        assert !tasks_j.contains("Explore codebase")
         assert nc_j.contains("Explore codebase")
         assert goal_j.contains("\"objective\":\"Ship M-011\"")
         assert ledger_j.contains("\"canWithdraw\":true")
@@ -458,10 +473,13 @@ test "W3B-4 M-049 sessions.history, sessions.subagent, sessions.resources (+look
         ) else { assert false; return }
         assert sh_evs.len() == 2u64
         assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id='conv-1' AND text LIKE '%subagent-answer%';")? == 1i64
-        // `share` MUST atomically update `conversation.last_seq`, write `message.mentions`, and set `root_message_id = id`!
-        assert db.query_i64("SELECT last_seq FROM conversation WHERE id='conv-1';")? == 1i64
+        // `share` MUST atomically update `conversation.last_seq` (1 = user report, 2 = queued agent reply),
+        // write `message.mentions`, set `root_message_id = id`, and enqueue the agent reply!
+        assert db.query_i64("SELECT last_seq FROM conversation WHERE id='conv-1';")? == 2i64
         assert db.query_text("SELECT mentions FROM message WHERE conversation_id='conv-1' AND seq=1;")? == "[\"ag-1\"]"
         assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id='conv-1' AND seq=1 AND root_message_id = id;")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id='conv-1' AND seq=2 AND author='agent' AND agent_id='ag-1' AND status='queued';")? == 1i64
+        assert !rt.pending_replies.is_empty()
         // Sharing the same turn twice MUST fail with `stale_report`!
         let dup_share = domain_sessions_dispatch(
             db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"share\",\"id\":\"$sub1\",\"turn\":2}", caller, 2048i64,
@@ -642,9 +660,9 @@ test "W3B-4 M-051 real structuredOutput (Claude native vs no-fallback, Codex fal
         // Strictly in-process internal caller (`conn_id == 0`, `device_id == .None`, `LocalLoopback`) can invoke live controls:
         let internal_caller = CallerContext.local(0u64, 1120i64)
 
-        // Live compact
-        assert domain_sessions_dispatch(db, mut rt, "sessions", "_compact", "{\"session\":\"sess-m51\"}", internal_caller, 1120i64) is .Some(.Ok { result_json: "{\"compacted\":true}", .. })
-        assert db.query_i64("SELECT COALESCE(context_compacted_at, 0) FROM session WHERE id='sess-m51';")? == 1120i64
+        // Live compact on `.Local` ACP returns honest `{"compacted":false}` (no fake no-op compaction, #28 #17).
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_compact", "{\"session\":\"sess-m51\"}", internal_caller, 1120i64) is .Some(.Ok { result_json: "{\"compacted\":false}", .. })
+        assert db.query_i64("SELECT COALESCE(context_compacted_at, 0) FROM session WHERE id='sess-m51';")? == 0i64
 
         // Live holds: enqueue -> withdraw -> enqueue -> sendHeld (prompts idle session) -> enqueue -> sendHeld (steers running session)
         assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h1\",\"text\":\"first\"}", internal_caller, 1130i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
@@ -839,5 +857,18 @@ test "W3B-4 M-052 image raw index, full breakdown+live includeRuntime, fork meta
         assert forced_text.contains("\"type\":\"state\"")
         assert forced_text.contains("\"version\":2")
         assert forced_text.contains("\"snapshot\":{\"sections\":")
+
+        // 7. Wave 2 `#154` #1: `sessions.breakdown` baseline sources read `reply.adhdMode` (not `reply.style`).
+        db.exec("UPDATE session SET context_sources_json = NULL WHERE id = 'sess-m52'; UPDATE agent SET instructions = 'Be concise.' WHERE id = 'ag-1';")?
+        host_db_set_setting(db, CONV_SETTING_ADHD_MODE, "true", 1310i64)?
+        let .Some(.Ok { result_json: bd_adhd, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown", "{\"session\":\"sess-m52\"}", caller, 1310i64,
+        ) else { assert false; return }
+        assert bd_adhd.contains("Reply style (ADHD)")
+        host_db_set_setting(db, CONV_SETTING_ADHD_MODE, "false", 1311i64)?
+        let .Some(.Ok { result_json: bd_no_adhd, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown", "{\"session\":\"sess-m52\"}", caller, 1311i64,
+        ) else { assert false; return }
+        assert !bd_no_adhd.contains("Reply style (ADHD)")
     }
 }

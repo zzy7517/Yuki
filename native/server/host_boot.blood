@@ -8,6 +8,110 @@ namespace yuki_server
 
 priv const HOST_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_820
 priv const HOST_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_821
+priv const HOST_TOKEN_ART_LOCAL: u64 = 9_223_372_036_854_775_822
+priv const HOST_TOKEN_ART_LAN: u64 = 9_223_372_036_854_775_823
+priv const HOST_TOKEN_OAUTH_BASE: u64 = 9_223_372_036_854_775_824
+
+/// Computes the next wake delay (in ns) for pending `artifacts.watchDb` waiters:
+/// - `.Some(0)` when already-notified `.settled` entries are ready to flush.
+/// - `.Some(min_rem_ns)` clamped to the earliest waiter `deadline_ms` (zero idle 10ms polling).
+/// - `.None` when no waiters or settled replies exist.
+pub fn host_boot_art_watch_wait_ns(watches: ArtDbWatchRegistry, now_ms: i64) -> Option<u64> {
+    if !watches.settled.is_empty() {
+        return .Some(0u64)
+    }
+    if watches.waiters.is_empty() {
+        return .None
+    }
+    let min_rem_ms: i64 = watches.waiters[0].deadline_ms - now_ms
+    for i in 1..watches.waiters.len() {
+        let rem = watches.waiters[i].deadline_ms - now_ms
+        if rem < min_rem_ms { min_rem_ms = rem }
+    }
+    if min_rem_ms <= 0i64 {
+        .Some(0u64)
+    } else {
+        .Some(min_rem_ms.to_u64() * 1_000_000u64)
+    }
+}
+
+priv fn host_boot_sync_watched_listener(
+    mut poll: std.sys.Poller,
+    mut watched: (i32, u16),
+    desired: (i32, u16),
+    token: u64,
+) needs { std.sys.Poll } {
+    if watched.0 == desired.0 && watched.1 == desired.1 {
+        return
+    }
+    if watched.0 >= 0i32 && watched.0 != desired.0 {
+        std.sys.Poll.deregister(mut poll, watched.0) ?? ()
+    }
+    watched = (-1i32, 0u16)
+    if desired.0 >= 0i32 && host_watch_token(mut poll, desired.0, token, std.sys.Interest.of(.Readable)) {
+        watched = desired
+    }
+}
+
+priv fn host_boot_sync_aux_listeners(
+    mut poll: std.sys.Poller,
+    runtime: HostRuntimeState,
+    mut watched_art_local: (i32, u16),
+    mut watched_art_lan: (i32, u16),
+    mut watched_oauth: Vec<(i32, u16)>,
+) needs { std.sys.Poll } {
+    if watched_art_local.0 >= 0i32
+        || watched_art_lan.0 >= 0i32
+        || art_sharing_has_listeners(runtime.subs.artifact_sharing)
+    {
+        let want_local: (i32, u16) = match runtime.subs.artifact_sharing.local {
+            .Some(v) => (v.listener_fd, v.port),
+            .None => (-1i32, 0u16),
+        }
+        let want_lan: (i32, u16) = match runtime.subs.artifact_sharing.lan {
+            .Some(v) => (v.listener_fd, v.port),
+            .None => (-1i32, 0u16),
+        }
+        host_boot_sync_watched_listener(mut poll, mut watched_art_local, want_local, HOST_TOKEN_ART_LOCAL)
+        host_boot_sync_watched_listener(mut poll, mut watched_art_lan, want_lan, HOST_TOKEN_ART_LAN)
+    }
+
+    let oauth_n = runtime.subs.oauth_listeners.len()
+    if watched_oauth.is_empty() && oauth_n == 0u64 {
+        return
+    }
+    for i in 0..watched_oauth.len() {
+        let (ofd, _) = watched_oauth[i]
+        let still_fd = for j in 0..oauth_n {
+            if runtime.subs.oauth_listeners[j].raw_fd == ofd { break true }
+        } else { false }
+        if !still_fd && ofd >= 0i32 {
+            std.sys.Poll.deregister(mut poll, ofd) ?? ()
+        }
+    }
+    let next_oauth: Vec<(i32, u16)> = Vec.with_capacity(oauth_n)
+    for i in 0..oauth_n {
+        let fd = runtime.subs.oauth_listeners[i].raw_fd
+        let port = runtime.subs.oauth_listeners[i].port
+        if fd < 0i32 { continue }
+        let already = for j in 0..watched_oauth.len() {
+            if watched_oauth[j].0 == fd && watched_oauth[j].1 == port { break true }
+        } else { false }
+        if already || host_watch_token(mut poll, fd, HOST_TOKEN_OAUTH_BASE + fd.to_u64(), std.sys.Interest.of(.Readable)) {
+            next_oauth.push((fd, port))
+        }
+    }
+    watched_oauth = move next_oauth
+}
+
+pub shareable extern service HostEnvFfi {
+    fn unset_env(name: [u8]) -> i32 = "yuki_tls_unset_env"
+}
+
+priv fn host_boot_unset_process_env(name: str) needs { HostEnvFfi } {
+    let b = host_str_bytes(name)
+    let _ = HostEnvFfi.unset_env(b.view_of())
+}
 
 /// Configuration for the standalone N7 Blood Host (`yuki-server host`).
 pub struct HostBootConfig {
@@ -113,6 +217,484 @@ pub fn host_boot_server(
     SqliteFfi,
     PtyFfi,
     TlsFfi,
+    HostEnvFfi,
+    std.os.Libc,
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { ServerError } {
+    // Capture supervisor env ONCE at startup, then immediately unset `YUKI_SUPERVISOR` &
+    // `YUKI_SUPERVISOR_TOKEN` from process `environ` so NO child process ever inherits them (`#40` Sec 1 P0).
+    // Login-shell env capture runs asynchronously AFTER `--ready-file` (`#156` #3) to keep warm boot < 30ms.
+    let supervisor_cfg = domain_upgrade_capture_supervisor_env()
+    host_boot_unset_process_env("YUKI_SUPERVISOR")
+    host_boot_unset_process_env("YUKI_SUPERVISOR_TOKEN")
+    host_boot_server_inner(config, supervisor_cfg)?
+}
+
+priv struct HostBootLoopCtx {
+    listener_raw: i32
+    boot_now_ms: i64
+    http_timeout_ns: u64
+    ws_timeout_ns: u64
+    ws_handshake_timeout_ns: u64
+    next_schedule_poll: u64
+    schedules_starting: bool
+    conns: Map<i32, HostHttpConn>
+    devbox_tunnels: Vec<HostDevboxTunnel>
+    next_conn_id: u64
+    ready: Vec<std.sys.PollEvent>
+    stopping: bool
+    has_pending_ordered: bool
+    watched_art_local: (i32, u16)
+    watched_art_lan: (i32, u16)
+    watched_oauth: Vec<(i32, u16)>
+}
+
+/// Runs the standalone host event loop until either `ctx.stopping` is set OR (when `watch_login`
+/// is true) the background login-shell env capture signals completion via `login_done`.
+priv fn host_boot_run_loop(
+    db: SqliteDb,
+    meta: HostHttpMeta,
+    mut poll: std.sys.Poller,
+    mut runtime: HostRuntimeState,
+    mut timers: HostBootTimers,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    relay_snap: std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>,
+    login_done: std.sync.Shared<std.sync.Atomic<bool>>,
+    watch_login: bool,
+    mut ctx: HostBootLoopCtx,
+) needs {
+    SqliteFfi,
+    PtyFfi,
+    TlsFfi,
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    loop {
+        if ctx.stopping {
+            return
+        }
+        if watch_login && login_done.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+            return
+        }
+        host_boot_sync_aux_listeners(
+            mut poll,
+            runtime,
+            mut ctx.watched_art_local,
+            mut ctx.watched_art_lan,
+            mut ctx.watched_oauth,
+        )
+        let poll_now_ns = std.sys.Clock.now()
+        let poll_wait_ns: u64 = if ctx.has_pending_ordered
+            || !ctx.devbox_tunnels.is_empty()
+            || runtime.has_streaming_work()
+            || !runtime.subs.ssh_connects.is_empty()
+            || !runtime.subs.model_probes.is_empty()
+            || !runtime.subs.quota_probes.is_empty()
+            || !runtime.subs.magpie_probes.is_empty()
+            || runtime.subs.browser.has_active_io()
+            || domain_plugins_has_pending_rpcs(runtime)
+            || art_sharing_has_active_work(runtime.subs.artifact_sharing)
+        {
+            10_000_000u64
+        } else {
+            let mut_wait = host_boot_timers_next_wait_ns(timers, runtime, poll_now_ns)
+            if ctx.next_schedule_poll > poll_now_ns {
+                let sched_rem = ctx.next_schedule_poll - poll_now_ns
+                if sched_rem < mut_wait { mut_wait = sched_rem }
+            } else {
+                mut_wait = 0u64
+            }
+            // Warm idle ACP sessions (no active turn): check at most every 500ms for unexpected exit (`#156` #2).
+            if runtime.has_active_sessions() && mut_wait > 500_000_000u64 {
+                mut_wait = 500_000_000u64
+            }
+            // While one-shot async login-env probe is still in flight (~0.5s after boot), wake promptly to install patch.
+            if watch_login && mut_wait > 100_000_000u64 {
+                mut_wait = 100_000_000u64
+            }
+            mut_wait
+        }
+        if runtime.wire.next_paced_wait_ns(poll_now_ns) is .Some(pw) {
+            if pw < poll_wait_ns { poll_wait_ns = pw }
+        }
+        if host_boot_art_watch_wait_ns(runtime.subs.art_watches, host_now_ms()) is .Some(aw_ns) {
+            if aw_ns < poll_wait_ns { poll_wait_ns = aw_ns }
+        }
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ctx.ready, .Some(poll_wait_ns))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            ctx.stopping = true
+            return
+        }
+        let now_ns = std.sys.Clock.now()
+        let tick_wall_ms = host_now_ms()
+        let pending_events: Vec<HostWireOutboundEvent> = []
+        let pending_dirty: Vec<str> = []
+
+        let live_copy = relay_snap.with_mutex({ s => RelayLiveSnapshot.clone_snap(s) })
+        let next_relay_live: Option<RelayLiveSnapshot> = if live_copy.status == "disabled"
+            && live_copy.relay_url.is_empty()
+            && live_copy.error.is_none()
+        {
+            .None
+        } else {
+            .Some(live_copy.clone())
+        }
+        let changed = match (runtime.relay_live, next_relay_live) {
+            (.Some(prev), .Some(cur)) => prev.connected != cur.connected
+                || prev.relay_url != cur.relay_url
+                || prev.active_legs != cur.active_legs
+                || prev.relay_epoch != cur.relay_epoch
+                || prev.status != cur.status
+                || prev.error != cur.error
+                || prev.managed_local != cur.managed_local,
+            (.None, .None) => false,
+            _ => true,
+        }
+        if changed { pending_dirty.push("relay") }
+        runtime.relay_live = next_relay_live
+
+        let art_sharing_ready = false
+        let oauth_ready = false
+        for i in 0..ctx.ready.len() {
+            let ev = ctx.ready[i]
+            if ev.token.raw == HOST_TOKEN_SIGNAL {
+                if sig_watcher_opt is .Some(sw) {
+                    loop {
+                        let got = try {
+                            std.sys.Signals.try_recv(sw)?
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match got {
+                            .None => break,
+                            .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
+                                ctx.stopping = true
+                                break
+                            },
+                            .Some(_) => continue,
+                        }
+                    }
+                }
+            } else if ev.token.raw == HOST_TOKEN_ART_LOCAL || ev.token.raw == HOST_TOKEN_ART_LAN {
+                art_sharing_ready = true
+            } else if ev.token.raw >= HOST_TOKEN_OAUTH_BASE {
+                oauth_ready = true
+            } else if ev.token.raw == HOST_TOKEN_LISTENER {
+                loop {
+                    if ctx.stopping {
+                        break
+                    }
+                    let l = std.os.from_raw(ctx.listener_raw)
+                    let accepted: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept_nonblocking(l)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move l)
+                    match accepted {
+                        .None => break,
+                        .Some(client_fd) => {
+                            if ctx.conns.len() >= HOST_HTTP_MAX_CONNS {
+                                std.sys.Net.close_quiet(move client_fd)
+                                continue
+                            }
+                            let nb_ok = try {
+                                std.sys.Net.set_nonblocking(client_fd, true)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            let cfd = std.os.into_raw(move client_fd)
+                            if nb_ok && host_watch_client(mut poll, cfd, false, true) {
+                                let cid = ctx.next_conn_id
+                                ctx.next_conn_id += 1
+                                ctx.conns.insert(cfd, host_http_conn_new(cid, now_ns))
+                            } else {
+                                host_fd_close(cfd)
+                            }
+                            continue
+                        },
+                    }
+                }
+            } else {
+                let cfd = (ev.token.raw - 1).to_i32()
+                if host_devbox_tunnels_has_fd(ctx.devbox_tunnels, cfd) {
+                    host_devbox_tunnel_on_event(mut poll, mut ctx.devbox_tunnels, cfd, ev, now_ns)
+                } else if ctx.conns.remove(cfd) is .Some(conn) {
+                    let keep = !ev.error || ev.readable
+                    let adopted_devbox = false
+                    let can_read = if conn.mode == .Http { !conn.handled } else { !conn.ws_closing }
+                    if keep && can_read && (ev.readable || (ev.hangup && !conn.peer_eof)) {
+                        loop {
+                            match host_fd_read(cfd, mut conn.inbox) {
+                                .Done { n } => {
+                                    if n > 0 {
+                                        conn.last_activity_ns = now_ns
+                                    }
+                                    match host_try_handle_http(db, mut runtime, meta, cfd, now_ns, mut poll, mut ctx.devbox_tunnels, mut conn, mut pending_events, mut pending_dirty) {
+                                        .Keep => (),
+                                        .Close => {
+                                            keep = false
+                                            break
+                                        },
+                                        .AdoptedDevbox => {
+                                            adopted_devbox = true
+                                            break
+                                        },
+                                    }
+                                    if conn.mode == .Http && conn.handled {
+                                        break
+                                    }
+                                    if conn.mode == .WebSocket && conn.ws_closing {
+                                        break
+                                    }
+                                    continue
+                                },
+                                .WouldBlock => break,
+                                .Eof => {
+                                    conn.peer_eof = true
+                                    break
+                                },
+                                .Err { .. } => {
+                                    keep = false
+                                    break
+                                },
+                            }
+                        }
+                    }
+                    if adopted_devbox {
+                        continue
+                    }
+                    if keep && conn.outbox.len() > 0 {
+                        let before_out = conn.outbox.len()
+                        keep = host_flush_conn(db, mut runtime, now_ns, tick_wall_ms, meta.ws_max_outbox_bytes, mut poll, cfd, mut conn)
+                        if conn.outbox.len() < before_out {
+                            conn.last_activity_ns = now_ns
+                        }
+                    } else if keep && (conn.peer_eof || ev.hangup || ev.error) {
+                        keep = false
+                    } else if keep {
+                        let also_read = if conn.mode == .WebSocket { !conn.ws_closing } else { true }
+                        keep = host_watch_client(mut poll, cfd, false, also_read)
+                    }
+                    if keep {
+                        ctx.conns.insert(cfd, move conn)
+                    } else {
+                        host_close_conn(db, mut poll, mut runtime, cfd, conn.conn_id, tick_wall_ms, mut pending_events)
+                    }
+                }
+            }
+        }
+
+        // Immediately evict any live WebSocket connections whose device was just revoked,
+        // BEFORE fanning out Wire events or state updates!
+        if !ctx.stopping {
+            host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut ctx.conns, now_ns, tick_wall_ms, mut pending_events)
+        }
+
+        let tick_jobs = now_ns >= ctx.next_schedule_poll
+        if !ctx.stopping && tick_jobs {
+            let at = if ctx.schedules_starting { ctx.boot_now_ms } else { tick_wall_ms }
+            if (try host_api_tick_schedules(db, mut runtime, at, ctx.schedules_starting)) is .Err(err) {
+                std.sys.Stdio.eprintln("schedule tick: ${err.format()}")
+            }
+            ctx.schedules_starting = false
+            ctx.next_schedule_poll = now_ns + 1_000_000_000u64
+        }
+
+        let scan_tasks = tick_jobs || (for ev in pending_events {
+            if ev.target == "tasks" { break true }
+        } else { false })
+        let pre_ops_changed = runtime.pending_ops_broadcast
+        runtime.pending_ops_broadcast = false
+        if !ctx.stopping && (pending_events.len() > 0 || pending_dirty.len() > 0 || pre_ops_changed) {
+            if !pending_events.is_empty() {
+                let _ = domain_plugins_forward_wire_events(db, mut runtime, pending_events, tick_wall_ms)
+            }
+            let pre_evs = std.mem.take(mut pending_events)
+            let pre_dirty = std.mem.take(mut pending_dirty)
+            host_fanout_events(db, mut poll, mut runtime, mut ctx.conns, pre_evs, pre_dirty, pre_ops_changed, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
+        }
+        if !ctx.stopping && runtime.subs.browser.has_active_io() {
+            let b_settled: Vec<DomainBrowserSettledReply> = []
+            domain_browser_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut b_settled)
+            if !b_settled.is_empty() {
+                host_boot_deliver_browser_settled(db, mut poll, mut runtime, mut ctx.conns, b_settled, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
+            }
+        }
+        if !ctx.stopping && (art_sharing_ready || art_sharing_has_active_work(runtime.subs.artifact_sharing)) {
+            let _ = art_sharing_poll(db, mut runtime.subs.artifact_sharing, now_ns, tick_wall_ms)
+        }
+        if !ctx.stopping && oauth_ready && !runtime.subs.oauth_listeners.is_empty() {
+            let _ = lib_mcp_oauth_poll_all(db, mut runtime.subs.oauth_listeners, tick_wall_ms, mut pending_events, mut pending_dirty)
+        }
+        if !ctx.stopping && runtime.subs.art_watches.has_waiters() {
+            let aw_settled = art_watch_poll_settled(runtime.subs.data_dir, mut runtime.subs.art_watches, tick_wall_ms)
+            if !aw_settled.is_empty() {
+                let aw_pairs: Vec<(u64, str)> = Vec.with_capacity(aw_settled.len())
+                for s in move aw_settled {
+                    let reply = host_wire_encode_reply_ok(s.request_id, "{\"revision\":${s.revision}}")
+                    aw_pairs.push((s.conn_id, reply))
+                }
+                host_boot_deliver_settled_frames(db, mut poll, mut runtime, mut ctx.conns, aw_pairs, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
+            }
+        }
+        if !ctx.stopping && (scan_tasks || !runtime.pending_schedules.is_empty() || !runtime.pending_replies.is_empty() || !runtime.cancelled_turns.is_empty()) {
+            if (try host_api_dispatch_ready(db, mut runtime, tick_wall_ms, scan_tasks)) is .Err(err) {
+                std.sys.Stdio.eprintln("dispatch: ${err.format()}")
+            }
+        }
+        // Poll all live in-process Blood ACP sessions and canonical PTY terminals.
+        if !ctx.stopping && runtime.has_active_sessions() {
+            let acp_evs = host_api_poll_live_sessions(db, mut runtime)
+            for ev in move acp_evs {
+                pending_events.push(move ev)
+            }
+            if runtime.subs.has_active_ptys() {
+                let term_evs = domain_terminal_poll(db, mut runtime, tick_wall_ms)
+                for ev in move term_evs {
+                    if ev.name == "exit" && !host_vec_contains_str(pending_dirty, ev.target) {
+                        pending_dirty.push(ev.target.clone())
+                    }
+                    pending_events.push(move ev)
+                }
+            }
+        }
+
+        if !ctx.stopping && (!runtime.subs.quota_probes.is_empty() || !runtime.subs.magpie_probes.is_empty()) {
+            dsub_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut pending_dirty)
+        }
+        if !ctx.stopping && !runtime.subs.ssh_connects.is_empty() {
+            domain_ssh_poll(db, mut runtime.subs, tick_wall_ms, mut pending_events, mut pending_dirty)
+        }
+
+        let models_ready = !ctx.stopping && !runtime.subs.model_probes.is_empty() && model_poll(mut runtime.subs)
+        let ops_changed = false
+        if !ctx.stopping {
+            let tick_rep = host_boot_timers_tick(
+                db,
+                mut runtime,
+                mut timers,
+                now_ns,
+                tick_wall_ms,
+                mut pending_events,
+                mut pending_dirty,
+            )
+            host_boot_timers_tick_memory(db, runtime, mut timers, now_ns, tick_wall_ms, mut pending_dirty)
+            ops_changed = tick_rep.ops_changed || runtime.pending_ops_broadcast
+            runtime.pending_ops_broadcast = false
+            if !tick_rep.browser_settled.is_empty() {
+                host_boot_deliver_browser_settled(
+                    db,
+                    mut poll,
+                    mut runtime,
+                    mut ctx.conns,
+                    tick_rep.browser_settled,
+                    meta.ws_max_outbox_bytes,
+                    now_ns,
+                    tick_wall_ms,
+                )
+            }
+            if !tick_rep.plugin_settled.is_empty() {
+                let p_pairs: Vec<(u64, str)> = Vec.with_capacity(tick_rep.plugin_settled.len())
+                for ps in move tick_rep.plugin_settled {
+                    p_pairs.push((ps.conn_id, ps.frame_json))
+                }
+                host_boot_deliver_settled_frames(
+                    db,
+                    mut poll,
+                    mut runtime,
+                    mut ctx.conns,
+                    p_pairs,
+                    meta.ws_max_outbox_bytes,
+                    now_ns,
+                    tick_wall_ms,
+                )
+            }
+            if tick_rep.exit_for_upgrade {
+                ctx.stopping = true
+            }
+        }
+
+        // Pump active `/devbox/*` SSH tunnels and queued ordered WS frames.
+        if !ctx.stopping && !ctx.devbox_tunnels.is_empty() {
+            host_devbox_tunnels_pump(mut poll, mut ctx.devbox_tunnels, now_ns)
+        }
+        if !ctx.stopping && ctx.conns.len() > 0 {
+            ctx.has_pending_ordered = host_pump_ordered_ws(db, mut poll, mut runtime, meta, mut ctx.conns, now_ns, tick_wall_ms, mut pending_events, mut pending_dirty)
+            if runtime.pending_ops_broadcast {
+                ops_changed = true
+                runtime.pending_ops_broadcast = false
+            }
+        } else {
+            ctx.has_pending_ordered = false
+        }
+        if !ctx.stopping && runtime.subs.browser.has_active_io() {
+            let b_settled2: Vec<DomainBrowserSettledReply> = []
+            domain_browser_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut b_settled2)
+            if !b_settled2.is_empty() {
+                host_boot_deliver_browser_settled(db, mut poll, mut runtime, mut ctx.conns, b_settled2, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
+            }
+        }
+
+        // Fan out all outbound Wire events and reactive state updates to subscribed WebSocket connections.
+        if !ctx.stopping && (models_ready || ops_changed || pending_events.len() > 0 || pending_dirty.len() > 0) {
+            if ops_changed {
+                host_api_refresh_live_sessions_mcp(db, mut runtime)
+            }
+            if !pending_events.is_empty() {
+                let _ = domain_plugins_forward_wire_events(db, mut runtime, pending_events, tick_wall_ms)
+            }
+            let fanout_wall_ms = host_now_ms()
+            host_fanout_events(db, mut poll, mut runtime, mut ctx.conns, pending_events, pending_dirty, ops_changed, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
+        }
+
+        // Flush any `FramePacer`-deferred targets whose quiet window expired (`M-011`).
+        if !ctx.stopping && ctx.conns.len() > 0 {
+            host_flush_due_paced_targets(db, mut poll, mut runtime, mut ctx.conns, meta.ws_max_outbox_bytes, std.sys.Clock.now(), tick_wall_ms)
+        }
+
+        // Evict unnegotiated WS connections past 15s (`1002 protocol_mismatch`) and idle/slowloris connections.
+        if !ctx.stopping && ctx.conns.len() > 0 {
+            let sweep_now = std.sys.Clock.now()
+            host_sweep_conns(db, mut poll, mut runtime, mut ctx.conns, ctx.http_timeout_ns, ctx.ws_timeout_ns, ctx.ws_handshake_timeout_ns, meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
+        }
+    }
+}
+
+priv fn host_boot_server_inner(
+    config: HostBootConfig,
+    supervisor_cfg: Option<UpgradeSupervisorConfig>,
+) -> u8 needs {
+    SqliteFfi,
+    PtyFfi,
+    TlsFfi,
+    std.os.Libc,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Unix,
@@ -178,9 +760,7 @@ pub fn host_boot_server(
         .None => std.path.join(config.data_dir, "worktrees"),
     }
 
-    // Capture supervisor env ONCE at startup and build sanitized child env (stripping
-    // `YUKI_SUPERVISOR` & `YUKI_SUPERVISOR_TOKEN` so child ACP/git/plugin procs never inherit them).
-    let supervisor_cfg = domain_upgrade_capture_supervisor_env()
+    // Build sanitized child env (stripping `YUKI_SUPERVISOR` & `YUKI_SUPERVISOR_TOKEN` after boot capture).
     let child_env_sanitized: Vec<str> = if supervisor_cfg.is_some() {
         domain_upgrade_strip_supervisor_env(domain_upgrade_sanitized_child_env())
     } else {
@@ -465,6 +1045,12 @@ pub fn host_boot_server(
     runtime.worktrees_dir = meta.worktrees_dir.clone()
     runtime.child_env = child_env_sanitized
     runtime.pending_replies = queued_replies
+    runtime.listen_port = meta.port
+    runtime.bind_host = meta.bind_host.clone()
+    runtime.is_devbox = config.devbox
+    runtime.is_loopback = meta.is_loopback
+    runtime.subs.browser.auto_companion = true
+    if (try domain_relay_clear_devbox_tickets(db)) is .Err(_) { () }
     host_subsystems_capture_ssh_config(mut runtime.subs)
     if (try host_api_reattach_remote_dispatches(db, mut runtime, boot_now_ms)) is .Err(err) {
         std.sys.Stdio.eprintln("remote dispatch reattach: ${err.format()}")
@@ -472,6 +1058,7 @@ pub fn host_boot_server(
     let boot_hook_events: Vec<HostWireOutboundEvent> = []
     let boot_hook_dirty: Vec<str> = []
     let _ = host_boot_run_startup_hooks(db, mut runtime, boot_now_ms, mut boot_hook_events, mut boot_hook_dirty)
+    art_sharing_resume_boot(db, mut runtime.subs.artifact_sharing)
     for bev in move boot_hook_events {
         let _ = runtime.wire.event_ring.push(bev.target, bev.name, bev.data_json, bev.at_ms, true)
     }
@@ -487,25 +1074,27 @@ pub fn host_boot_server(
     // Optional in-process Relay & Devbox worker synchronization primitives.
     let relay_enabled = eff_relay_url.is_some()
     let relay_stop = std.sync.Shared.new_atomic<bool>(false)
-    let relay_snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(eff_relay_url ?? ""))
+    let relay_snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(""))
     let devbox_stop = std.sync.Shared.new_atomic<bool>(false)
 
-    // Pre-initialize relay-keypair.json ONCE before forking in-process relay & devbox workers
-    // so neither worker races on keypair creation (and any corrupt keypair fails closed at boot).
-    if (try host_relay_load_or_create_identity(config.data_dir)) is .Err(err) {
-        std.sync.Shared.release_atomic(move relay_stop)
-        std.sync.Shared.release_mutex(move relay_snap)
-        std.sync.Shared.release_atomic(move devbox_stop)
-        match move sig_watcher_opt {
-            .Some(sw) => std.sys.Signals.close(move sw) ?? (),
-            .None => (),
+    // Lazy relay identity init (`#41` #1 / `#48` #3): only fail-closed at boot when relay or devbox is
+    // actually enabled; clean macOS hosts without OpenSSL 3 boot cleanly when neither is active.
+    if relay_enabled || config.devbox {
+        if (try host_relay_load_or_create_identity(config.data_dir)) is .Err(err) {
+            std.sync.Shared.release_atomic(move relay_stop)
+            std.sync.Shared.release_mutex(move relay_snap)
+            std.sync.Shared.release_atomic(move devbox_stop)
+            match move sig_watcher_opt {
+                .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                .None => (),
+            }
+            std.sys.Poll.close(mut poll) ?? ()
+            host_fd_close(listener_raw)
+            let _ = host_api_shutdown_all(db, move runtime)
+            db.close_quiet()
+            lock.release()
+            fail err
         }
-        std.sys.Poll.close(mut poll) ?? ()
-        host_fd_close(listener_raw)
-        let _ = host_api_shutdown_all(db, move runtime)
-        db.close_quiet()
-        lock.release()
-        fail err
     }
 
     let (wr, ww) = try {
@@ -541,12 +1130,36 @@ pub fn host_boot_server(
     let devbox_wake_r: i32 = -1
     let devbox_wake_w: i32 = -1
     let devbox_cfg_opt: Option<HostDevboxConfig> = .None
+    let devbox_prebound_opt: Option<HostDevboxPrebound> = .None
 
     if config.devbox {
+        // Synchronously pre-bind private `<data_dir>/host.sock` BEFORE forking or publishing
+        // `--ready-file` so bind/permission/stale-file errors fail host boot immediately (`#41` #3 / `#48` #14).
+        let prebound = match try host_devbox_prebind(config.data_dir, .None) {
+            .Ok(pb) => move pb,
+            .Err(err) => {
+                host_fd_close(relay_wake_r)
+                host_fd_close(relay_wake_w)
+                std.sync.Shared.release_atomic(move relay_stop)
+                std.sync.Shared.release_mutex(move relay_snap)
+                std.sync.Shared.release_atomic(move devbox_stop)
+                match move sig_watcher_opt {
+                    .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                    .None => (),
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+                host_fd_close(listener_raw)
+                let _ = host_api_shutdown_all(db, move runtime)
+                db.close_quiet()
+                lock.release()
+                fail err
+            },
+        }
         let (dr, dw) = try {
             std.sys.Unix.pair_nonblocking()?
         } catch {
             err => {
+                host_devbox_release_prebound(move prebound)
                 host_fd_close(relay_wake_r)
                 host_fd_close(relay_wake_w)
                 std.sync.Shared.release_atomic(move relay_stop)
@@ -566,6 +1179,7 @@ pub fn host_boot_server(
         }
         devbox_wake_r = std.os.into_raw(move dr)
         devbox_wake_w = std.os.into_raw(move dw)
+        devbox_prebound_opt = .Some(move prebound)
         devbox_cfg_opt = .Some(HostDevboxConfig {
             data_dir: config.data_dir.clone(),
             host_ws_url: local_ws_url.clone(),
@@ -577,23 +1191,33 @@ pub fn host_boot_server(
                 .Some(t) => .Some(t.clone()),
                 .None => .None,
             },
+            host_name: host_relay_os_hostname(),
         })
     }
 
-    let next_schedule_poll = 0u64
-    let schedules_starting = true
-    let conns: Map<i32, HostHttpConn> = Map.new()
-    let devbox_tunnels: Vec<HostDevboxTunnel> = []
-    let next_conn_id: u64 = 1
-    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
-    let stopping = false
-    let http_timeout_ns = config.http_timeout_ms * 1_000_000u64
-    let ws_timeout_ns = config.ws_idle_timeout_ms * 1_000_000u64
-    let ws_handshake_timeout_ns = config.ws_handshake_timeout_ms * 1_000_000u64
-    let has_pending_ordered = false
+    let loop_ctx = HostBootLoopCtx {
+        listener_raw,
+        boot_now_ms,
+        http_timeout_ns: config.http_timeout_ms * 1_000_000u64,
+        ws_timeout_ns: config.ws_idle_timeout_ms * 1_000_000u64,
+        ws_handshake_timeout_ns: config.ws_handshake_timeout_ms * 1_000_000u64,
+        next_schedule_poll: 0u64,
+        schedules_starting: true,
+        conns: Map.new(),
+        devbox_tunnels: [],
+        next_conn_id: 1u64,
+        ready: Vec.with_capacity(std.sys.POLL_BATCH),
+        stopping: false,
+        has_pending_ordered: false,
+        watched_art_local: (-1i32, 0u16),
+        watched_art_lan: (-1i32, 0u16),
+        watched_oauth: [],
+    }
     let timers = HostBootTimers.new(std.sys.Clock.now())
     domain_plugins_restore(db, mut runtime, boot_now_ms)
     let rf_boot_err: Option<ServerError> = .None
+    let login_stop = std.sync.Shared.new_atomic<bool>(false)
+    let login_done = std.sync.Shared.new_atomic<bool>(false)
 
     scope {
         let relay_wr_fd = relay_wake_r
@@ -615,7 +1239,7 @@ pub fn host_boot_server(
         let devbox_dr_fd = devbox_wake_r
         let devbox_task = fork {
             if devbox_cfg_opt is .Some(dcfg) {
-                match try host_devbox_serve(dcfg, move .Some(devbox_stop.share()), .Some(devbox_dr_fd)) {
+                match try host_devbox_serve(dcfg, move .Some(devbox_stop.share()), .Some(devbox_dr_fd), devbox_prebound_opt) {
                     .Ok(code) => code,
                     .Err(err) => {
                         std.sys.Stdio.eprintln("yuki-server host devbox worker: ${err.format()}")
@@ -627,22 +1251,6 @@ pub fn host_boot_server(
             }
         }
 
-        // Wait briefly for in-process devbox socket creation before publishing `--ready-file`.
-        if config.devbox {
-            let sock_path = std.path.join(config.data_dir, "host.sock")
-            let sock_deadline = std.sys.Clock.now() + 2_000_000_000u64
-            while std.sys.Clock.now() < sock_deadline {
-                let exists = match try std.sys.Fs.lstat(sock_path) {
-                    .Ok(_) => true,
-                    .Err(_) => false,
-                }
-                if exists {
-                    break
-                }
-                std.tasks.sleep(std.time.millis(10)) ?? ()
-            }
-        }
-
         if config.ready_file is .Some(rf) {
             rf_boot_err = try {
                 host_write_ready_file(rf, meta, config.data_dir)?
@@ -651,11 +1259,11 @@ pub fn host_boot_server(
                 err => .Some(err),
             }
             if rf_boot_err.is_some() {
-                stopping = true
+                loop_ctx.stopping = true
             }
         }
 
-        if !stopping {
+        if !loop_ctx.stopping {
             if supervisor_cfg is .Some(sup) {
                 let _ = domain_upgrade_supervisor_ready(sup, running_commit, meta.port)
             }
@@ -670,314 +1278,62 @@ pub fn host_boot_server(
             }
         }
 
-
-        loop {
-            if stopping {
-                break
+        // Capture user login-shell env asynchronously AFTER `--ready-file` (`#156` #3):
+        // zero boot stall, cancellable in <15ms on early SIGTERM, and installed ONCE via
+        // `provide { std.sys.Env.Overlay(move patch) }` with zero unsafe `setenv` calls.
+        let skip_login_env = match std.sys.Env.var("YUKI_SKIP_LOGIN_ENV") {
+            .Some(v) => {
+                let t = v.trim()
+                t == "1" || t == "true"
+            },
+            .None => false,
+        }
+        if !loop_ctx.stopping && !skip_login_env {
+            let login_cur_env = login_env_current_map()
+            let login_task = fork {
+                let ls = login_stop.share()
+                let ld = login_done.share()
+                let patch = login_env_primary_patch_cancellable(login_cur_env, 2_500u64, move ls)
+                ld.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                std.sync.Shared.release_atomic(move ld)
+                patch
             }
-            let poll_wait_ns: u64 = if has_pending_ordered
-                || !devbox_tunnels.is_empty()
-                || runtime.has_active_sessions()
-                || !runtime.subs.ssh_connects.is_empty()
-            {
-                10_000_000u64
-            } else {
-                100_000_000u64
-            }
-            if runtime.wire.next_paced_wait_ns(std.sys.Clock.now()) is .Some(pw) {
-                if pw < poll_wait_ns { poll_wait_ns = pw }
-            }
-            let waited = try {
-                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
-                true
-            } catch {
-                err => err.is_interrupted(),
-            }
-            if !waited {
-                break
-            }
-            let now_ns = std.sys.Clock.now()
-            let tick_wall_ms = host_now_ms()
-            let pending_events: Vec<HostWireOutboundEvent> = []
-            let pending_dirty: Vec<str> = []
-
-            let live_copy = relay_snap.with_mutex({ s =>
-                RelayLiveSnapshot {
-                    connected: s.connected,
-                    relay_url: s.relay_url.clone(),
-                    relay_host_id: s.relay_host_id.clone(),
-                    host_x25519_pub_b64: s.host_x25519_pub_b64.clone(),
-                    host_ed25519_pub_b64: s.host_ed25519_pub_b64.clone(),
-                    relay_epoch: s.relay_epoch,
-                    generation: s.generation,
-                    reconnect_count: s.reconnect_count,
-                    active_legs: s.active_legs,
-                    active_devices: s.active_devices,
-                    connected_since_ms: s.connected_since_ms,
-                    last_close_code: s.last_close_code,
-                    updated_at_ms: s.updated_at_ms,
-                }
-            })
-            let changed = match runtime.relay_live {
-                .Some(prev) => prev.connected != live_copy.connected
-                    || prev.relay_url != live_copy.relay_url
-                    || prev.active_legs != live_copy.active_legs
-                    || prev.relay_epoch != live_copy.relay_epoch,
-                .None => !live_copy.relay_url.is_empty(),
-            }
-            if changed { pending_dirty.push("relay") }
-            runtime.relay_live = if live_copy.relay_url.is_empty() { .None } else { .Some(live_copy) }
-
-            for i in 0..ready.len() {
-                let ev = ready[i]
-                if ev.token.raw == HOST_TOKEN_SIGNAL {
-                    if sig_watcher_opt is .Some(sw) {
-                        loop {
-                            let got = try {
-                                std.sys.Signals.try_recv(sw)?
-                            } catch {
-                                std.sys.IoError { .. } => .None,
-                            }
-                            match got {
-                                .None => break,
-                                .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
-                                    stopping = true
-                                    break
-                                },
-                                .Some(_) => continue,
-                            }
-                        }
-                    }
-                } else if ev.token.raw == HOST_TOKEN_LISTENER {
-                    loop {
-                        if stopping {
-                            break
-                        }
-                        let l = std.os.from_raw(listener_raw)
-                        let accepted: Option<std.os.Fd> = try {
-                            .Some(std.sys.Net.accept_nonblocking(l)?)
-                        } catch {
-                            std.sys.IoError { .. } => .None,
-                        }
-                        let _ = std.os.into_raw(move l)
-                        match accepted {
-                            .None => break,
-                            .Some(client_fd) => {
-                                if conns.len() >= HOST_HTTP_MAX_CONNS {
-                                    std.sys.Net.close_quiet(move client_fd)
-                                    continue
-                                }
-                                let nb_ok = try {
-                                    std.sys.Net.set_nonblocking(client_fd, true)?
-                                    true
-                                } catch {
-                                    std.sys.IoError { .. } => false,
-                                }
-                                let cfd = std.os.into_raw(move client_fd)
-                                if nb_ok && host_watch_client(mut poll, cfd, false, true) {
-                                    let cid = next_conn_id
-                                    next_conn_id += 1
-                                    conns.insert(cfd, host_http_conn_new(cid, now_ns))
-                                } else {
-                                    host_fd_close(cfd)
-                                }
-                                continue
-                            },
-                        }
+            host_boot_run_loop(
+                db, meta, mut poll, mut runtime, mut timers, sig_watcher_opt, relay_snap, login_done, true, mut loop_ctx,
+            )
+            login_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+            let patch = std.tasks.Task.join_ok(move login_task)
+            if !loop_ctx.stopping {
+                if !patch.is_empty() {
+                    provide { std.sys.Env.Overlay(move patch) } {
+                        runtime.child_env = host_sanitized_child_env()
+                        host_boot_run_loop(
+                            db, meta, mut poll, mut runtime, mut timers, sig_watcher_opt, relay_snap, login_done, false, mut loop_ctx,
+                        )
                     }
                 } else {
-                    let cfd = (ev.token.raw - 1).to_i32()
-                    if host_devbox_tunnels_has_fd(devbox_tunnels, cfd) {
-                        host_devbox_tunnel_on_event(mut poll, mut devbox_tunnels, cfd, ev, now_ns)
-                    } else if conns.remove(cfd) is .Some(conn) {
-                        let keep = !ev.error || ev.readable
-                        let adopted_devbox = false
-                        let can_read = if conn.mode == .Http { !conn.handled } else { !conn.ws_closing }
-                        if keep && can_read && (ev.readable || (ev.hangup && !conn.peer_eof)) {
-                            loop {
-                                match host_fd_read(cfd, mut conn.inbox) {
-                                    .Done { n } => {
-                                        if n > 0 {
-                                            conn.last_activity_ns = now_ns
-                                        }
-                                        match host_try_handle_http(db, mut runtime, meta, cfd, now_ns, mut poll, mut devbox_tunnels, mut conn, mut pending_events, mut pending_dirty) {
-                                            .Keep => (),
-                                            .Close => {
-                                                keep = false
-                                                break
-                                            },
-                                            .AdoptedDevbox => {
-                                                adopted_devbox = true
-                                                break
-                                            },
-                                        }
-                                        if conn.mode == .Http && conn.handled {
-                                            break
-                                        }
-                                        if conn.mode == .WebSocket && conn.ws_closing {
-                                            break
-                                        }
-                                        continue
-                                    },
-                                    .WouldBlock => break,
-                                    .Eof => {
-                                        conn.peer_eof = true
-                                        break
-                                    },
-                                    .Err { .. } => {
-                                        keep = false
-                                        break
-                                    },
-                                }
-                            }
-                        }
-                        if adopted_devbox {
-                            continue
-                        }
-                        if keep && conn.outbox.len() > 0 {
-                            let before_out = conn.outbox.len()
-                            keep = host_flush_conn(db, mut runtime, now_ns, tick_wall_ms, meta.ws_max_outbox_bytes, mut poll, cfd, mut conn)
-                            if conn.outbox.len() < before_out {
-                                conn.last_activity_ns = now_ns
-                            }
-                        } else if keep && (conn.peer_eof || ev.hangup || ev.error) {
-                            keep = false
-                        } else if keep {
-                            let also_read = if conn.mode == .WebSocket { !conn.ws_closing } else { true }
-                            keep = host_watch_client(mut poll, cfd, false, also_read)
-                        }
-                        if keep {
-                            conns.insert(cfd, move conn)
-                        } else {
-                            host_close_conn(db, mut poll, mut runtime, cfd, conn.conn_id, tick_wall_ms, mut pending_events)
-                        }
-                    }
-                }
-            }
-
-            // Immediately evict any live WebSocket connections whose device was just revoked,
-            // BEFORE fanning out Wire events or state updates!
-            if !stopping {
-                host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns, tick_wall_ms, mut pending_events)
-            }
-
-            let tick_jobs = now_ns >= next_schedule_poll
-            if !stopping && tick_jobs {
-                let at = if schedules_starting { boot_now_ms } else { tick_wall_ms }
-                if (try host_api_tick_schedules(db, mut runtime, at, schedules_starting)) is .Err(err) {
-                    std.sys.Stdio.eprintln("schedule tick: ${err.format()}")
-                }
-                schedules_starting = false
-                next_schedule_poll = now_ns + 1_000_000_000u64
-            }
-
-            let scan_tasks = tick_jobs || (for ev in pending_events {
-                if ev.target == "tasks" { break true }
-            } else { false })
-            if !stopping && (pending_events.len() > 0 || pending_dirty.len() > 0) {
-                let pre_evs = std.mem.take(mut pending_events)
-                let pre_dirty = std.mem.take(mut pending_dirty)
-                host_fanout_events(db, mut poll, mut runtime, mut conns, pre_evs, pre_dirty, false, meta.ws_max_outbox_bytes, now_ns, tick_wall_ms)
-            }
-            if !stopping && (scan_tasks || !runtime.pending_schedules.is_empty() || !runtime.pending_replies.is_empty() || !runtime.cancelled_turns.is_empty()) {
-                if (try host_api_dispatch_ready(db, mut runtime, tick_wall_ms, scan_tasks)) is .Err(err) {
-                    std.sys.Stdio.eprintln("dispatch: ${err.format()}")
-                }
-            }
-            // Poll all live in-process Blood ACP sessions and canonical PTY terminals.
-            if !stopping && runtime.has_active_sessions() {
-                let acp_evs = host_api_poll_live_sessions(db, mut runtime)
-                for ev in move acp_evs {
-                    pending_events.push(move ev)
-                }
-                if runtime.subs.has_active_ptys() {
-                    let term_evs = domain_terminal_poll(db, mut runtime, tick_wall_ms)
-                    for ev in move term_evs {
-                        if ev.name == "exit" && !host_vec_contains_str(pending_dirty, ev.target) {
-                            pending_dirty.push(ev.target.clone())
-                        }
-                        pending_events.push(move ev)
-                    }
-                }
-            }
-
-            if !stopping && (!runtime.subs.quota_probes.is_empty() || !runtime.subs.magpie_probes.is_empty()) {
-                dsub_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut pending_dirty)
-            }
-            if !stopping && !runtime.subs.ssh_connects.is_empty() {
-                domain_ssh_poll(db, mut runtime.subs, tick_wall_ms, mut pending_events, mut pending_dirty)
-            }
-
-            let models_ready = !stopping && !runtime.subs.model_probes.is_empty() && model_poll(mut runtime.subs)
-            let ops_changed = false
-            if !stopping {
-                let tick_rep = host_boot_timers_tick(
-                    db,
-                    mut runtime,
-                    mut timers,
-                    now_ns,
-                    tick_wall_ms,
-                    mut pending_events,
-                    mut pending_dirty,
-                )
-                ops_changed = tick_rep.ops_changed
-                if !tick_rep.browser_settled.is_empty() {
-                    host_boot_deliver_browser_settled(
-                        db,
-                        mut poll,
-                        mut runtime,
-                        mut conns,
-                        tick_rep.browser_settled,
-                        meta.ws_max_outbox_bytes,
-                        now_ns,
-                        tick_wall_ms,
+                    host_boot_run_loop(
+                        db, meta, mut poll, mut runtime, mut timers, sig_watcher_opt, relay_snap, login_done, false, mut loop_ctx,
                     )
                 }
-                if tick_rep.exit_for_upgrade {
-                    stopping = true
-                }
             }
-
-            // Pump active `/devbox/*` SSH tunnels and queued ordered WS frames.
-            if !stopping && !devbox_tunnels.is_empty() {
-                host_devbox_tunnels_pump(mut poll, mut devbox_tunnels, now_ns)
-            }
-            if !stopping && conns.len() > 0 {
-                has_pending_ordered = host_pump_ordered_ws(db, mut poll, mut runtime, meta, mut conns, now_ns, tick_wall_ms, mut pending_events, mut pending_dirty)
-            } else {
-                has_pending_ordered = false
-            }
-
-            // Fan out all outbound Wire events and reactive state updates to subscribed WebSocket connections.
-            if !stopping && (models_ready || pending_events.len() > 0 || pending_dirty.len() > 0) {
-                let fanout_wall_ms = host_now_ms()
-                host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, pending_dirty, ops_changed, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
-            }
-
-            // Flush any `FramePacer`-deferred targets whose quiet window expired (`M-011`).
-            if !stopping && conns.len() > 0 {
-                host_flush_due_paced_targets(db, mut poll, mut runtime, mut conns, meta.ws_max_outbox_bytes, std.sys.Clock.now(), tick_wall_ms)
-            }
-
-            // Evict unnegotiated WS connections past 15s (`1002 protocol_mismatch`) and idle/slowloris connections.
-            if !stopping && conns.len() > 0 {
-                let sweep_now = std.sys.Clock.now()
-                host_sweep_conns(db, mut poll, mut runtime, mut conns, http_timeout_ns, ws_timeout_ns, ws_handshake_timeout_ns, meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
-            }
-            continue
+        } else {
+            host_boot_run_loop(
+                db, meta, mut poll, mut runtime, mut timers, sig_watcher_opt, relay_snap, login_done, false, mut loop_ctx,
+            )
         }
 
-        // Signal and join in-process Relay & Devbox worker tasks cleanly before closing DB/lock!
-        host_devbox_tunnels_shutdown(mut poll, move devbox_tunnels)
+        // Signal and join background Relay & Devbox worker tasks cleanly before closing DB/lock!
+        host_devbox_tunnels_shutdown(mut poll, move loop_ctx.devbox_tunnels)
         relay_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
         host_signal_wake_fd(relay_wake_w)
         devbox_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
         host_signal_wake_fd(devbox_wake_w)
 
-        let fds = conns.keys()
+        let fds = loop_ctx.conns.keys()
         for i in 0..fds.len() {
             let fd = fds[i]
-            if conns.remove(fd) is .Some(c) {
+            if loop_ctx.conns.remove(fd) is .Some(c) {
                 if c.mode == .WebSocket && !c.ws_closing {
                     host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
                     let _ = host_fd_write(fd, c.outbox, 0u64)
@@ -990,6 +1346,9 @@ pub fn host_boot_server(
         let _ = std.tasks.Task.join_ok(move relay_task)
         let _ = std.tasks.Task.join_ok(move devbox_task)
     }
+
+    std.sync.Shared.release_atomic(move login_stop)
+    std.sync.Shared.release_atomic(move login_done)
 
     host_fd_close(relay_wake_r)
     host_fd_close(relay_wake_w)
@@ -1052,6 +1411,8 @@ pub fn host_run_cli(
     SqliteFfi,
     PtyFfi,
     TlsFfi,
+    HostEnvFfi,
+    std.os.Libc,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Unix,

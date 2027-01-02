@@ -8,6 +8,19 @@ priv fn dbrow_is_valid_mode(m: str) -> bool {
     m == "managed" || m == "attach"
 }
 
+/// Resolves the effective WS `requestId` for Scenario B deferred correlation:
+/// prefers the outer WS frame id staged by `host_boot_ws.blood` in
+/// `rt.subs.browser.current_request_id`, falling back to `args.requestId` for unit tests.
+priv fn dbrow_effective_request_id(rt: HostRuntimeState, doc: std.json.Cursor) -> Option<str> {
+    match rt.subs.browser.current_request_id {
+        .Some(rid) if !rid.is_empty() => .Some(rid.clone()),
+        _ => match acp_json_opt_str(doc, "requestId") {
+            .Some(rid) if !rid.is_empty() => .Some(rid),
+            _ => .None,
+        },
+    }
+}
+
 priv fn dbrow_handle_host_register(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -353,11 +366,14 @@ priv fn dbrow_handle_host_reply(
                 .Err(_) => return .Err { message: "invalid error payload", problem_code: .Some("bad_request") },
             }
         }
-        let (accepted, corr_evs, _) = match domain_browser_correlate_client_result(
+        let (accepted, corr_evs, settled_opt) = match domain_browser_correlate_client_result(
             db, mut rt, node_id, cmd_id, ok_flag, payload_raw, now_ms,
         ) {
             .Ok(triple) => move triple,
             .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        if move settled_opt is .Some(sr) {
+            rt.subs.browser.settled_replies.push(move sr)
         }
         let res_j = if accepted { "{\"accepted\":true}" } else { "{\"accepted\":false}" }
         return .Ok { result_json: res_j, events: move corr_evs }
@@ -372,8 +388,12 @@ priv fn dbrow_handle_host_reply(
         .Ok(r) => r,
         .Err(_) => return .Err { message: "invalid event payload", problem_code: .Some("bad_request") },
     }
-    if ev_kind == "popup" {
-        let child_bid = (acp_json_opt_str(ev_field, "browserId") ?? "").trim()
+    if ev_kind == "popup" || ev_kind == "opened" {
+        let st_opt = acp_json_opt_field(ev_field, "state")
+        let child_bid = (acp_json_opt_str(ev_field, "browserId") ?? match st_opt {
+            .Some(sf) => acp_json_opt_str(sf, "browserId") ?? "",
+            .None => "",
+        }).trim()
         if child_bid.is_empty() {
             return .Err { message: "popup event requires non-empty browserId", problem_code: .Some("bad_request") }
         }
@@ -382,7 +402,6 @@ priv fn dbrow_handle_host_reply(
         let .Some(parent) = dbrow_find_parent_tab_for_popup(db, node_id, parent_bid, scope_opt) else {
             return .Ok { result_json: "{\"accepted\":false}", events: [] }
         }
-        let st_opt = acp_json_opt_field(ev_field, "state")
         let url = match st_opt {
             .Some(sf) => acp_json_opt_str(sf, "url") ?? (acp_json_opt_str(ev_field, "url") ?? "about:blank"),
             .None => acp_json_opt_str(ev_field, "url") ?? "about:blank",
@@ -421,19 +440,30 @@ priv fn dbrow_handle_host_reply(
         return match dbrow_register_popup_tab(db, node, parent, spec, now_ms) {
             .Ok((_, evs)) => .Ok { result_json: "{\"accepted\":true}", events: move evs },
             .Err((code, msg)) => {
-                // Quota or duplicate refusal: push fire-and-forget unicast `close` frame to client WS
-                // without leaving a zombie `pending` row in `_domain_browser_pending_cmds`!
+                // Quota or duplicate refusal: queue a contract-valid `BrowserHostCommandEvent`
+                // (`{ nodeId, commandId, command: { kind: "close", ... }, issuedAt }`) onto
+                // `rt.subs.browser.pending_events` without leaving a zombie pending cmd row!
                 if node.owner_conn_id is .Some(cid) {
                     let seq = dbrow_next_seq(db, "cmd")
-                    let cw = std.json.Writer.with_capacity(160)
+                    let cw = std.json.Writer.with_capacity(224)
                     cw.begin_object()
+                    cw.field_str("nodeId", node_id)
                     cw.field_str("commandId", "cmd_$now_ms-$seq")
+                    cw.key("command")
+                    cw.begin_object()
                     cw.field_str("kind", "close")
                     cw.field_str("browserId", child_bid)
                     cw.field_str("reason", "evicted_lru")
                     cw.end_object()
-                    let frame = host_wire_encode_event(dbrow_cmd_target(node_id), "command", cw.finish(), now_ms)
-                    let _ = rt.wire.enqueue_text(cid, frame)
+                    cw.field_i64("issuedAt", now_ms)
+                    cw.end_object()
+                    rt.subs.browser.pending_events.push(HostWireOutboundEvent {
+                        conn_id: .Some(cid),
+                        target: dbrow_cmd_target(node_id),
+                        name: "command",
+                        data_json: cw.finish(),
+                        at_ms: now_ms,
+                    })
                 }
                 .Err { message: msg, problem_code: .Some(code) }
             },
@@ -711,7 +741,7 @@ priv fn dbrow_require_owned_tab(
 
 priv fn dbrow_handle_nodes(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     mut comps: Vec<DomainBrowserCompanion>,
     doc: std.json.Cursor,
     now_ms: i64,
@@ -732,7 +762,7 @@ priv fn dbrow_handle_nodes(
             let _ = domain_browser_companion_probe(mut tmp_comp, db, local_node_id, 10_000u64, now_ms)
             domain_browser_companion_close(move tmp_comp, 500u64)
         }
-        let ssh_evs = dbrow_ssh_probe_all_nodes(db, rt, now_ms)
+        let ssh_evs = dbrow_ssh_probe_all_nodes(db, mut rt, now_ms)
         for ev in move ssh_evs { events.push(move ev) }
     }
     let nodes = dbrow_list_nodes(db)
@@ -942,7 +972,7 @@ priv fn dbrow_handle_open(
     }
     if node.kind == "ssh" {
         let (tab, ssh_evs) = match dbrow_ssh_open_tab(
-            db, rt, where, node, url, mode, attach_port_opt, profile_kind, profile_name, vp, now_ms,
+            db, mut rt, where, node, url, mode, attach_port_opt, profile_kind, profile_name, vp, now_ms,
         ) {
             .Ok(pair) => move pair,
             .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
@@ -994,9 +1024,16 @@ priv fn dbrow_handle_open(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
 
-    // If targeting Scenario B desktop reverse node, emit unicast reverse `open` command
+    // If targeting Scenario B desktop reverse node, emit unicast reverse `open` command.
+    // When correlated with a WS `requestId`, defer the WS reply and suppress any premature
+    // provisional `br-*` state event until `browserHost.reply` rebinds the real `browserId`!
+    let is_deferred_client_open = false
     if node.kind == "client" {
-        let req_id = acp_json_opt_str(doc, "requestId")
+        let req_id = dbrow_effective_request_id(rt, doc)
+        if req_id.is_some() {
+            rt.subs.browser.deferred_reply = true
+            is_deferred_client_open = true
+        }
         let cw = std.json.Writer.with_capacity(256)
         cw.begin_object()
         cw.field_str("kind", "open")
@@ -1027,7 +1064,9 @@ priv fn dbrow_handle_open(
     let .Some(tab) = dbrow_get_tab(db, bid) else {
         return .Err { message: "failed to load created browser tab", problem_code: .Some("internal_error") }
     }
-    events.push(dbrow_make_state_event(tab, now_ms))
+    if !is_deferred_client_open {
+        events.push(dbrow_make_state_event(tab, now_ms))
+    }
     let info_json = dbrow_encode_tab_info(db, tab)
     let w = std.json.Writer.with_capacity(info_json.len() + 32)
     w.begin_object()
@@ -1066,15 +1105,16 @@ priv fn dbrow_handle_close(
             pw.field_str("browserId", tab.browser_id)
             pw.field_str("reason", "user_closed")
             pw.end_object()
-            if domain_browser_ssh_rpc(db, rt, mid, "browser.close", pw.finish(), DOMAIN_BROWSER_SSH_STREAM_TIMEOUT_MS, "browser.close", now_ms) is .Ok((_, sevs)) {
+            if domain_browser_ssh_rpc(db, mut rt, mid, "browser.close", pw.finish(), DOMAIN_BROWSER_SSH_STREAM_TIMEOUT_MS, "browser.close", now_ms) is .Ok((_, sevs)) {
                 for ev in move sevs { extra_evs.push(move ev) }
             }
         }
     }
-    let req_id = acp_json_opt_str(doc, "requestId")
+    let req_id = dbrow_effective_request_id(rt, doc)
     let emit_rev = tab.node_kind == "client" && req_id.is_none()
     let events = dbrow_close_tab_internal(db, tab, "user_closed", .None, now_ms, emit_rev)
     if tab.node_kind == "client" && req_id.is_some() && dbrow_get_node(db, tab.node_id).is_some() {
+        rt.subs.browser.deferred_reply = true
         let cw = std.json.Writer.with_capacity(128)
         cw.begin_object()
         cw.field_str("kind", "close")
@@ -1088,7 +1128,6 @@ priv fn dbrow_handle_close(
         events.push(move ev)
     }
     for ev in move extra_evs { events.push(move ev) }
-    let _ = rt
     .Ok { result_json: "{\"closed\":true}", events: move events }
 }
 
@@ -1188,12 +1227,14 @@ priv fn dbrow_handle_attach(
     if quality_opt is .Some(q) { cw.field_i64("quality", q) }
     cw.field_u64("maxFrameBytes", max_frame)
     cw.end_object()
-    let req_id = acp_json_opt_str(doc, "requestId")
-    let events = match dbrow_forward_stream_op(db, rt, mut comps, tab, "streamAttach", cw.finish(), req_id, caller, now_ms) {
+    let req_id = dbrow_effective_request_id(rt, doc)
+    if tab.node_kind == "client" && req_id.is_some() && dbrow_get_node(db, tab.node_id).is_some() {
+        rt.subs.browser.deferred_reply = true
+    }
+    let events = match dbrow_forward_stream_op(db, mut rt, mut comps, tab, "streamAttach", cw.finish(), req_id, caller, now_ms) {
         .Ok(evs) => evs,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let _ = rt
 
     let updated = dbrow_get_tab(db, tab.browser_id) ?? tab
     events.push(dbrow_make_state_event(updated, now_ms))
@@ -1259,11 +1300,10 @@ priv fn dbrow_handle_detach(
     cw.field_str("browserId", tab.browser_id)
     cw.field_str("viewerId", viewer_id)
     cw.end_object()
-    let events = match dbrow_forward_stream_op(db, rt, mut comps, tab, "streamDetach", cw.finish(), .None, caller, now_ms) {
+    let events = match dbrow_forward_stream_op(db, mut rt, mut comps, tab, "streamDetach", cw.finish(), .None, caller, now_ms) {
         .Ok(evs) => evs,
         .Err(_) => [],
     }
-    let _ = rt
     if dbrow_get_tab(db, tab.browser_id) is .Some(updated) {
         events.push(dbrow_make_state_event(updated, now_ms))
     }
@@ -1314,11 +1354,10 @@ priv fn dbrow_handle_frame_ack(
     cw.field_str("viewerId", viewer_id)
     cw.field_u64("seq", seq)
     cw.end_object()
-    let events = match dbrow_forward_stream_op(db, rt, mut comps, tab, "streamAck", cw.finish(), .None, caller, now_ms) {
+    let events = match dbrow_forward_stream_op(db, mut rt, mut comps, tab, "streamAck", cw.finish(), .None, caller, now_ms) {
         .Ok(evs) => evs,
         .Err(_) => [],
     }
-    let _ = rt
     .Ok { result_json: "{\"ok\":true}", events: move events }
 }
 
@@ -1402,12 +1441,15 @@ priv fn dbrow_handle_navigate(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
 
-    let req_id = acp_json_opt_str(doc, "requestId")
-    let (_, events) = match dbrow_forward_human_command(db, rt, mut comps, tab, inner_cmd_json, "navigate", req_id, caller, now_ms) {
+    let req_id = dbrow_effective_request_id(rt, doc)
+    if tab.node_kind == "client" && req_id.is_some() && dbrow_get_node(db, tab.node_id).is_some() {
+        rt.subs.browser.deferred_reply = true
+    }
+    let fresh_tab = dbrow_get_tab(db, tab.browser_id) ?? tab
+    let (_, events) = match dbrow_forward_human_command(db, mut rt, mut comps, fresh_tab, inner_cmd_json, "navigate", req_id, caller, now_ms) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let _ = rt
 
     let updated = dbrow_get_tab(db, tab.browser_id) ?? tab
     events.push(dbrow_make_state_event(updated, now_ms))
@@ -1548,12 +1590,15 @@ priv fn dbrow_handle_input(
     inner_w.key("event")
     inner_w.raw(ev_raw) ?? ()
     inner_w.end_object()
-    let req_id = acp_json_opt_str(doc, "requestId")
-    let (fwd_res_opt, fwd_evs) = match dbrow_forward_human_command(db, rt, mut comps, tab, inner_w.finish(), "input", req_id, caller, now_ms) {
+    let req_id = dbrow_effective_request_id(rt, doc)
+    if tab.node_kind == "client" && req_id.is_some() && dbrow_get_node(db, tab.node_id).is_some() {
+        rt.subs.browser.deferred_reply = true
+    }
+    let fresh_tab = dbrow_get_tab(db, tab.browser_id) ?? tab
+    let (fwd_res_opt, fwd_evs) = match dbrow_forward_human_command(db, mut rt, mut comps, fresh_tab, inner_w.finish(), "input", req_id, caller, now_ms) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let _ = rt
     for ev in move fwd_evs { events.push(move ev) }
     let clip_opt: Option<str> = match fwd_res_opt {
         .Some(rj) => {
@@ -1658,12 +1703,15 @@ priv fn dbrow_handle_control(
     inner_w.key("action")
     inner_w.raw(action_raw) ?? ()
     inner_w.end_object()
-    let req_id = acp_json_opt_str(doc, "requestId")
-    let (_, events) = match dbrow_forward_human_command(db, rt, mut comps, tab, inner_w.finish(), "control", req_id, caller, now_ms) {
+    let req_id = dbrow_effective_request_id(rt, doc)
+    if tab.node_kind == "client" && req_id.is_some() && dbrow_get_node(db, tab.node_id).is_some() {
+        rt.subs.browser.deferred_reply = true
+    }
+    let fresh_tab = dbrow_get_tab(db, tab.browser_id) ?? tab
+    let (_, events) = match dbrow_forward_human_command(db, mut rt, mut comps, fresh_tab, inner_w.finish(), "control", req_id, caller, now_ms) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let _ = rt
 
     let updated = dbrow_get_tab(db, tab.browser_id) ?? tab
     events.push(dbrow_make_state_event(updated, now_ms))
@@ -1674,6 +1722,44 @@ priv fn dbrow_handle_control(
     w.raw(st_json) ?? ()
     w.end_object()
     .Ok { result_json: w.finish(), events: move events }
+}
+
+priv fn dbrow_encode_console_errors_json(
+    db: SqliteDb,
+    browser_id: str,
+) -> Result<str, str> needs { SqliteFfi } {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    if (try {
+        let s = db.prepare(
+            "SELECT level, text, ts, url, line_number
+             FROM _domain_browser_console
+             WHERE browser_id = ?1 AND level = 'error'
+             ORDER BY id DESC LIMIT 20;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, browser_id)?
+        while s.step()? is .Row {
+            w.begin_object()
+            w.field_str("level", s.column_text(0)?)
+            w.field_str("text", s.column_text(1)?)
+            w.field_i64("timestamp", s.column_i64(2))
+            if s.column_text_opt(3)? is .Some(u) && !u.is_empty() {
+                w.field_str("url", u)
+            }
+            if s.column_i64_opt(4)? is .Some(ln) {
+                w.field_i64("lineNumber", ln)
+            }
+            w.end_object()
+        }
+    }) is .Err(err) {
+        return .Err(err.format())
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
 }
 
 priv fn dbrow_handle_console(
@@ -1693,45 +1779,19 @@ priv fn dbrow_handle_console(
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
     // Forward `browserConsole` to backing node (`M-095`) and sync real console ring entries (`M-097`)!
-    let req_id = acp_json_opt_str(doc, "requestId")
+    let req_id = dbrow_effective_request_id(rt, doc)
+    if tab.node_kind == "client" && req_id.is_some() && dbrow_get_node(db, tab.node_id).is_some() {
+        rt.subs.browser.deferred_reply = true
+    }
     let (_, fwd_evs) = match dbrow_forward_human_command(
-        db, rt, mut comps, tab, "{\"kind\":\"console\",\"level\":\"error\",\"limit\":20}", "console", req_id, caller, now_ms,
+        db, mut rt, mut comps, tab, "{\"kind\":\"console\",\"level\":\"error\",\"limit\":20}", "console", req_id, caller, now_ms,
     ) {
         .Ok(pair) => move pair,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let _ = rt
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.key("entries")
-    w.begin_array()
-    if (try {
-        let s = db.prepare(
-            "SELECT level, text, ts, url, line_number
-             FROM _domain_browser_console
-             WHERE browser_id = ?1 AND level = 'error'
-             ORDER BY id DESC LIMIT 20;",
-        )?
-        defer s.finalize_quiet()
-        s.bind_text(1, tab.browser_id)?
-        while s.step()? is .Row {
-            w.begin_object()
-            w.field_str("level", s.column_text(0)?)
-            w.field_str("text", s.column_text(1)?)
-            w.field_i64("timestamp", s.column_i64(2))
-            if s.column_text_opt(3)? is .Some(u) && !u.is_empty() {
-                w.field_str("url", u)
-            }
-            if s.column_i64_opt(4)? is .Some(ln) {
-                w.field_i64("lineNumber", ln)
-            }
-            w.end_object()
-        }
-    }) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    match dbrow_encode_console_errors_json(db, tab.browser_id) {
+        .Ok(res_j) => .Ok { result_json: res_j, events: move fwd_evs },
+        .Err(m) => .Err { message: m, problem_code: .Some("db_error") },
     }
-    w.end_array()
-    w.end_object()
-    .Ok { result_json: w.finish(), events: move fwd_evs }
 }
 

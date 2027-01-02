@@ -213,22 +213,30 @@ pub fn domain_channels_admit_inbound_tx(
     .Admit { client_id, fingerprint: fp }
 }
 
-/// Verifies ALL outbound authorization & connection guards before sending to a platform (`M-100`):
-/// `enabled`, `mirror`, `allowedSenders` contains `sender_id`, conversation binding +
-/// `steward_id == agent_id` (when agent-bound), and `status == "connected"`.
-pub fn domain_channels_verify_outbound_send(
+/// Detailed outbound send authorization verdict separating disconnected enabled mirrored
+/// channels from unauthorized / disabled / unmirrored channels (`service.ts:873-879`).
+pub enum ChannelOutboundVerify {
+    Connected { channel: ChannelDbRow }
+    Disconnected { channel: ChannelDbRow }
+    NotAllowed
+}
+
+/// Checks outbound authorization & binding guards (`enabled`, `mirror`, `allowedSenders`,
+/// conversation binding + `steward_id == agent_id`), returning `.Disconnected` if all
+/// authorization checks pass except `status == "connected"`.
+pub fn domain_channels_check_outbound_send(
     db: SqliteDb,
     channel_id: str,
     conversation_id: str,
     sender_id: str,
-) -> Option<ChannelDbRow> needs { SqliteFfi } fails { ServerError } {
+) -> ChannelOutboundVerify needs { SqliteFfi } fails { ServerError } {
     if channel_id.is_empty() || conversation_id.is_empty() || sender_id.is_empty() {
-        return .None
+        return .NotAllowed
     }
-    let .Some(ch) = ch_db_get(db, channel_id)? else { return .None }
-    if !ch.enabled || !ch.mirror || ch.status != "connected" { return .None }
+    let .Some(ch) = ch_db_get(db, channel_id)? else { return .NotAllowed }
+    if !ch.enabled || !ch.mirror { return .NotAllowed }
     let senders = ch_parse_senders_json(ch.allowed_senders_json)
-    if !host_vec_contains_str(senders, sender_id) { return .None }
+    if !host_vec_contains_str(senders, sender_id) { return .NotAllowed }
     if ch.agent_id is .Some(aid) {
         let s = db.prepare(
             "SELECT 1 FROM channel_chat cc
@@ -242,11 +250,29 @@ pub fn domain_channels_verify_outbound_send(
         s.bind_text(2, sender_id)?
         s.bind_text(3, conversation_id)?
         s.bind_text(4, aid)?
-        if !(s.step()? is .Row) { return .None }
+        if !(s.step()? is .Row) { return .NotAllowed }
     } else if ch.conversation_id != conversation_id {
-        return .None
+        return .NotAllowed
     }
-    .Some(ch)
+    if ch.status != "connected" {
+        return .Disconnected { channel: ch }
+    }
+    .Connected { channel: ch }
+}
+
+/// Verifies ALL outbound authorization & connection guards before sending to a platform (`M-100`):
+/// `enabled`, `mirror`, `allowedSenders` contains `sender_id`, conversation binding +
+/// `steward_id == agent_id` (when agent-bound), and `status == "connected"`.
+pub fn domain_channels_verify_outbound_send(
+    db: SqliteDb,
+    channel_id: str,
+    conversation_id: str,
+    sender_id: str,
+) -> Option<ChannelDbRow> needs { SqliteFfi } fails { ServerError } {
+    match domain_channels_check_outbound_send(db, channel_id, conversation_id, sender_id)? {
+        .Connected { channel } => .Some(channel),
+        _ => .None,
+    }
 }
 
 /// Atomically records one verified outbound mirrored reply delivery for `(channel_id, reply_message_id)`.
@@ -388,8 +414,51 @@ priv fn ch_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerEr
             code TEXT NOT NULL,
             expires_at INTEGER NOT NULL,
             sender_id TEXT
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _yuki_channel_mirror_since (
+            channel_id TEXT PRIMARY KEY,
+            enabled_at INTEGER NOT NULL
          );",
     )?
+}
+
+pub fn ch_set_mirror_since(
+    db: SqliteDb,
+    channel_id: str,
+    enabled_at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    ch_ensure_temp_tables(db)?
+    let stmt = db.prepare(
+        "INSERT INTO _yuki_channel_mirror_since (channel_id, enabled_at)
+         VALUES (?1, ?2)
+         ON CONFLICT(channel_id) DO UPDATE SET enabled_at = excluded.enabled_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    stmt.bind_i64(2, enabled_at)?
+    let _ = stmt.step()?
+}
+
+pub fn ch_get_mirror_since(
+    db: SqliteDb,
+    channel_id: str,
+) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    ch_ensure_temp_tables(db)?
+    let stmt = db.prepare("SELECT enabled_at FROM _yuki_channel_mirror_since WHERE channel_id = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_i64(0)),
+        .Done => .None,
+    }
+}
+
+priv fn ch_delete_mirror_since(db: SqliteDb, channel_id: str) needs { SqliteFfi } fails { ServerError } {
+    ch_ensure_temp_tables(db)?
+    let stmt = db.prepare("DELETE FROM _yuki_channel_mirror_since WHERE channel_id = ?1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    let _ = stmt.step()?
 }
 
 priv fn ch_is_valid_platform(p: str) -> bool {
@@ -957,6 +1026,7 @@ priv fn ch_handle_update_inner(
     senders_opt: Option<Vec<str>>,
     mirror_opt: Option<bool>,
     enabled_opt: Option<bool>,
+    force_reconnect: bool,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
     let current = match try ch_db_get(db, channel_id) {
@@ -1028,8 +1098,30 @@ priv fn ch_handle_update_inner(
     }
     let next_conv = conv_id_opt ?? current.conversation_id.clone()
     let next_mirror = mirror_opt ?? current.mirror
-    let next_status = if next_enabled { "connecting" } else { "disabled" }
-    let next_last_error: Option<str> = if token_replaced { .None } else { current.last_error.clone() }
+
+    let creds_changed = token_replaced || (next_app_key != current.app_key)
+    let binding_changed = (next_conv != current.conversation_id) || agent_id_opt.is_some()
+    let newly_enabled = !current.enabled && next_enabled
+    let already_connected = current.enabled && current.status == "connected"
+    let preserve_connected = next_enabled
+        && already_connected
+        && !force_reconnect
+        && !creds_changed
+        && !binding_changed
+        && !newly_enabled
+
+    let next_status = if !next_enabled {
+        "disabled"
+    } else if preserve_connected {
+        "connected"
+    } else {
+        "connecting"
+    }
+    let next_last_error: Option<str> = if next_status == "connecting" || token_replaced {
+        .None
+    } else {
+        current.last_error.clone()
+    }
     let next_cursor: Option<str> = if token_replaced { .None } else { current.cursor.clone() }
     let next_senders_json = host_json_encode_str_array(next_senders)
 
@@ -1053,6 +1145,9 @@ priv fn ch_handle_update_inner(
                         let _ = del_c.step()?
                     }
                 }
+            }
+            if !current.mirror && next_mirror {
+                ch_set_mirror_since(db, current.id, now_ms)?
             }
             ch_delete_pairing(db, current.id)?
             let upd = db.prepare(
@@ -1116,7 +1211,7 @@ priv fn ch_handle_update(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> Hos
         acp_json_opt_str(doc, "name"), acp_json_opt_str(doc, "conversationId"),
         acp_json_opt_str(doc, "agentId"), acp_json_opt_str(doc, "token"),
         app_key_present, acp_json_opt_str(doc, "appKey"),
-        senders_opt, acp_json_opt_bool(doc, "mirror"), acp_json_opt_bool(doc, "enabled"), now_ms,
+        senders_opt, acp_json_opt_bool(doc, "mirror"), acp_json_opt_bool(doc, "enabled"), false, now_ms,
     )
 }
 
@@ -1128,7 +1223,7 @@ priv fn ch_handle_set_enabled(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -
     let .Some(enabled) = acp_json_opt_bool(doc, "enabled") else {
         return .Err { message: "channels.setEnabled needs enabled", problem_code: .Some("bad_args") }
     }
-    ch_handle_update_inner(db, channel_id, .None, .None, .None, .None, false, .None, .None, .None, .Some(enabled), now_ms)
+    ch_handle_update_inner(db, channel_id, .None, .None, .None, .None, false, .None, .None, .None, .Some(enabled), enabled, now_ms)
 }
 
 priv fn ch_handle_remove(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> HostApiCallResult needs { SqliteFfi } {
@@ -1141,6 +1236,7 @@ priv fn ch_handle_remove(db: SqliteDb, doc: std.json.Cursor, now_ms: i64) -> Hos
         let inner: Result<bool, ServerError> = try {
             if ch_db_get(db, channel_id)?.is_none() { .Ok(false) } else {
                 ch_delete_pairing(db, channel_id)?
+                ch_delete_mirror_since(db, channel_id)?
                 host_sql_exec_1_text(db, "DELETE FROM channel_outbound_dedup WHERE channel_id = ?1;", channel_id)?
                 host_sql_exec_1_text(db, "DELETE FROM channel WHERE id = ?1;", channel_id)?
                 .Ok(true)
@@ -1314,16 +1410,16 @@ priv fn ch_maybe_sync_runtime(
     now_ms: i64,
     mut events: Vec<HostWireOutboundEvent>,
 ) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let loopback_opt = std.sys.Env.var("YUKI_CHANNELS_SYNC_BASE_URL")
-    let sync_flag = std.sys.Env.var("YUKI_CHANNELS_SYNC_ON_OP")
-    let ep_opt: Option<ChannelEndpoints> = match loopback_opt {
-        .Some(base) if !base.is_empty() => .Some(ChannelEndpoints.for_loopback(base)),
-        _ => match sync_flag {
-            .Some(v) if v == "1" => .Some(ChannelEndpoints.production()),
-            _ => .None,
-        },
+    let has_loopback = match std.sys.Env.var("YUKI_CHANNELS_SYNC_BASE_URL") {
+        .Some(base) if !base.trim().is_empty() => true,
+        _ => false,
     }
-    let .Some(ep) = move ep_opt else { return }
+    let has_flag = match std.sys.Env.var("YUKI_CHANNELS_SYNC_ON_OP") {
+        .Some(v) if v == "1" => true,
+        _ => false,
+    }
+    if !has_loopback && !has_flag { return }
+    let ep = domain_channels_endpoints_from_env()
     let rt_state = ChannelRuntimeState.new(move ep)
     let dirty: Vec<str> = []
     let reply_ids: Vec<str> = []

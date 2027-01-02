@@ -170,7 +170,7 @@ priv fn broker_approval_reply(host_id: str, op: str, args: std.json.Cursor) -> O
         } else { return .None }
     }
     if request_id.is_empty() || turn_id.is_empty() { return .None }
-    if decision != "allow_once" && decision != "reject_once" && decision != "cancel" { return .None }
+    if decision.is_empty() || host_str_has_nul(decision) { return .None }
     .Some(DriverApprovalReply { session_id: host_id.clone(), turn_id, request_id, decision })
 }
 
@@ -578,6 +578,8 @@ priv fn broker_handle_session_start(
     let task_mcp: Option<str> = .None
     let effort_opt: Option<str> = .None
     let resume_native_id: Option<str> = .None
+    let append_system_prompt: Option<str> = .None
+    let raw_open_options: Option<str> = .None
     let purpose_str: Option<str> = .None
     let persisted_remote_seq: Option<i64> = .None
     let driver_timeout_ms: u64 = 15_000
@@ -639,6 +641,8 @@ priv fn broker_handle_session_start(
                 model_opt = opts.opt_str("model")?
                 effort_opt = opts.opt_str("effort")?
                 resume_native_id = opts.opt_str("resumeNativeId")?
+                append_system_prompt = opts.opt_str("appendSystemPrompt")?
+                raw_open_options = opts.opt_str("openOptions")?
                 purpose_str = opts.opt_str("purpose")?
                 persisted_remote_seq = opts.opt_i64("persistedRemoteSeq")?
                 driver_timeout_ms = opts.u64_or("timeoutMs", 15_000)?
@@ -659,6 +663,12 @@ priv fn broker_handle_session_start(
                 }
                 if bopts.opt_str("resumeNativeId")? is .Some(v) {
                     resume_native_id = .Some(v)
+                }
+                if bopts.opt_str("appendSystemPrompt")? is .Some(v) && !v.is_empty() {
+                    append_system_prompt = .Some(v)
+                }
+                if bopts.opt_str("openOptions")? is .Some(v) && !v.is_empty() {
+                    raw_open_options = .Some(v)
                 }
                 if bopts.opt_str("purpose")? is .Some(v) {
                     purpose_str = .Some(v)
@@ -956,8 +966,21 @@ priv fn broker_handle_session_start(
             shim.push(path.clone())
             link = .Some(path)
         }
-        let base_open_opts = match acp_json_opt_field(params,"options") {
-            .Some(opts) => acp_open_options(opts, shim), .None => acp_open_options(std.json.Cursor.new("{}"),shim),
+        let base_open_opts = if raw_open_options is .Some(oo) && !oo.trim().is_empty() {
+            let ob = host_str_bytes(oo.trim())
+            let ocur = std.json.Cursor.new(ob.view_of())
+            match try ocur.next_doc() {
+                .Ok(.Some(odoc)) if acp_json_kind_or_null(odoc) == .Object => acp_open_options(odoc, shim),
+                _ => match acp_json_opt_field(params, "options") {
+                    .Some(opts) => acp_open_options(opts, shim),
+                    .None => acp_open_options(std.json.Cursor.new("{}"), shim),
+                },
+            }
+        } else {
+            match acp_json_opt_field(params, "options") {
+                .Some(opts) => acp_open_options(opts, shim),
+                .None => acp_open_options(std.json.Cursor.new("{}"), shim),
+            }
         }
         let eff_open_opts = if task_mcp.is_none() && !final_mcp_specs.is_empty() {
             broker_merge_open_options_mcp(base_open_opts, broker_encode_acp_mcp_servers_json(final_mcp_specs))
@@ -973,7 +996,7 @@ priv fn broker_handle_session_start(
             effort: effort_opt.clone(),
             open_options: eff_open_opts,
             resume_native_id: resume_native_id.clone(),
-            append_system_prompt: .None,
+            append_system_prompt: append_system_prompt.clone(),
             user_questions: true,
             goals: false,
             end_turn_processes_on_abort: true,
@@ -1335,7 +1358,7 @@ pub fn broker_complete_pending_acp_open(
     // Bind the owning connection generation onto both approval and form gates.
     acp_cli.machine.bind_conn_gen(client.conn_gen)
     let acp_goal = acp_cli.machine.capabilities.goal
-    let acp_compact = acp_cli.machine.capabilities.compact || acp_cli.machine.capabilities.features.contains("compaction")
+    let acp_compact = acp_cli.machine.capabilities.compact
     let acp_images: Option<bool> = match acp_cli.machine.capabilities.images {
         .Supported => .Some(true),
         .Unsupported => .Some(false),

@@ -772,9 +772,56 @@ priv fn collab_mcp_exec_request_agent(
             ), [])
         }
 
-        // Busy refusal: do not queue behind another collaboration request for the same (project, agent).
-        if domain_collab_answering_in_project(db, .Some(to_proj.id.clone()), target.id)? {
-            let detail = "${target.name} is answering another request"
+        // Busy refusal: do not queue behind another collaboration request OR an active chat turn
+        // for `(to_proj.id, target.id)` (`busy.anywhere` in legacy `collab/tools.ts:368-375`, `#29` #3).
+        let busy_chat_name: Option<str> = {
+            let found_name: Option<str> = .None
+            // 1. Check active agent messages in any non-deleted conversation in `to_proj`.
+            let ms = db.prepare(
+                "SELECT c.name FROM message m
+                 JOIN conversation c ON c.id = m.conversation_id
+                 WHERE c.project_id = ?1 AND c.deleted_at IS NULL
+                   AND m.author = 'agent' AND m.agent_id = ?2
+                   AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+                 ORDER BY m.created_at DESC LIMIT 1;",
+            )?
+            defer ms.finalize_quiet()
+            ms.bind_text(1, to_proj.id)?
+            ms.bind_text(2, target.id)?
+            if ms.step()? is .Row {
+                let cn = ms.column_text(0)?.trim()
+                found_name = .Some(if cn.is_empty() { to_proj.name.clone() } else { cn })
+            }
+            // 2. Also check live in-memory `rt.sessions` for `(to_proj.id, target.id)`.
+            if found_name.is_none() {
+                for si in 0..rt.sessions.len() {
+                    let s = rt.sessions[si]
+                    if s.agent_id == target.id && s.active_turn_id.is_some() {
+                        if s.conversation_id is .Some(scid) && !scid.is_empty() {
+                            let cs = db.prepare("SELECT project_id, name FROM conversation WHERE id = ?1 LIMIT 1;")?
+                            defer cs.finalize_quiet()
+                            cs.bind_text(1, scid)?
+                            if cs.step()? is .Row {
+                                if cs.column_text_opt(0)? == .Some(to_proj.id.clone()) {
+                                    let cname = cs.column_text(1)?.trim()
+                                    found_name = .Some(if cname.is_empty() { to_proj.name.clone() } else { cname })
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            found_name
+        }
+        let busy_answering = domain_collab_answering_in_project(db, .Some(to_proj.id.clone()), target.id)?
+        if busy_answering || busy_chat_name.is_some() {
+            let detail = if busy_answering {
+                "${target.name} is answering another request"
+            } else {
+                let chat_lbl = busy_chat_name ?? to_proj.name.clone()
+                "${target.name} is working in \"$chat_lbl\""
+            }
             let refused = db.with_transaction() {
                 domain_collab_refuse_tx(db, submit_in, "$detail; nothing was queued", now_ms)?
             }?

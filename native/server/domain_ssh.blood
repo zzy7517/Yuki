@@ -230,17 +230,6 @@ priv fn dssh_has_ws(s: str) -> bool {
     false
 }
 
-priv fn dssh_truncate_utf8(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes {
-        return s.clone()
-    }
-    let end = max_bytes
-    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
-        end -= 1u64
-    }
-    host_str_slice(s, 0u64, end)
-}
-
 priv fn dssh_norm_alias(alias: str) -> str {
     host_ascii_lower(alias.trim())
 }
@@ -1622,7 +1611,7 @@ priv fn dssh_dispatch_with_config_dir(
     }
 
     if action == "add" { return .Some(dssh_handle_add(db, rt, doc, config_dir, now_ms)) }
-    if action == "submit" { return .Some(dssh_handle_submit_db(db, doc, now_ms)) }
+    if action == "submit" { return .Some(dssh_handle_submit_db(db, doc, now_ms).0) }
     if action == "details" { return .Some(dssh_handle_details(db, doc)) }
     if action == "sessions" { return .Some(dssh_handle_sessions(db, rt, doc, now_ms)) }
     if action == "test" { return .Some(dssh_handle_test(db, rt, doc, config_dir, now_ms)) }

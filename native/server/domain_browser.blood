@@ -1011,6 +1011,8 @@ pub fn domain_browser_dispatch_with_companion(
         }
         // `action == "sweep"`: sweep 30s deferred client timeouts + 45m tab idle + 10m companion idle
         let (settled, timeout_evs) = domain_browser_sweep_pending_cmds(db, mut rt, now_ms)
+        let timed_out_count = settled.len()
+        for s in move settled { rt.subs.browser.settled_replies.push(move s) }
         let events: Vec<HostWireOutboundEvent> = []
         for ev in move timeout_evs { events.push(move ev) }
         let reaped_count: u64 = 0u64
@@ -1027,7 +1029,7 @@ pub fn domain_browser_dispatch_with_companion(
         }
         let w = std.json.Writer.with_capacity(96)
         w.begin_object()
-        w.field_u64("timedOutCommands", settled.len())
+        w.field_u64("timedOutCommands", timed_out_count)
         w.field_u64("reapedTabs", reaped_count)
         w.field_bool("companionReaped", comp_reaped)
         w.end_object()
@@ -1047,7 +1049,7 @@ pub fn domain_browser_dispatch_with_companion(
     }
 
     if action == "browserNodes" {
-        return .Some(dbrow_handle_nodes(db, rt, mut comps, doc, now_ms))
+        return .Some(dbrow_handle_nodes(db, mut rt, mut comps, doc, now_ms))
     }
     if action == "browserList" {
         return .Some(dbrow_handle_list(db, rt, doc, now_ms))
@@ -1082,7 +1084,8 @@ pub fn domain_browser_dispatch_with_companion(
     .None
 }
 
-/// Dispatches all 14 `D17 Browser` canonical P1 ops (`browserHost.*` [3] + `taskWorkspace.browser*` [11]).
+/// Dispatches all 14 `D17 Browser` canonical P1 ops (`browserHost.*` [3] + `taskWorkspace.browser*` [11]),
+/// reusing the persistent `DomainBrowserCompanion` and persistent SSH channels on `rt.subs.browser`.
 pub fn domain_browser_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1099,11 +1102,30 @@ pub fn domain_browser_dispatch(
     std.sys.Clock,
     std.sys.Random,
 } {
-    let comps: Vec<DomainBrowserCompanion> = []
-    let res = domain_browser_dispatch_with_companion(db, mut rt, mut comps, target, action, args_raw, caller, now_ms)
-    for c in move comps {
-        domain_browser_companion_close(move c, 500u64)
+    let is_browser_op = (target == "browserHost"
+            && (action == "register"
+                || action == "unregister"
+                || action == "reply"
+                || (caller.device_id.is_none() && (action == "mcpRoute" || action == "sweep"))))
+        || (target == "taskWorkspace"
+            && (action == "browserNodes"
+                || action == "browserList"
+                || action == "browserOpen"
+                || action == "browserClose"
+                || action == "browserAttach"
+                || action == "browserDetach"
+                || action == "browserFrameAck"
+                || action == "browserNavigate"
+                || action == "browserInput"
+                || action == "browserControl"
+                || action == "browserConsole"))
+    if !is_browser_op {
+        return .None
     }
+    let need_comp = target == "taskWorkspace" || action == "mcpRoute" || action == "sweep"
+    let comps = dbrow_take_persistent_companion(mut rt, need_comp)
+    let res = domain_browser_dispatch_with_companion(db, mut rt, mut comps, target, action, args_raw, caller, now_ms)
+    dbrow_restore_persistent_companion(mut rt, move comps)
     res
 }
 
@@ -1244,6 +1266,13 @@ pub fn domain_browser_on_socket_drop(
                 cw.field_str("viewerId", vid)
                 cw.end_object()
                 events.push(dbrow_record_reverse_cmd(db, tab.node_id, .Some(bid.clone()), "streamDetach", cw.finish(), now_ms))
+            } else if tab.node_kind == "host" || tab.node_kind == "ssh" {
+                rt.subs.browser.pending_detaches.push((
+                    tab.node_kind.clone(),
+                    bid.clone(),
+                    vid.clone(),
+                    dbrow_clone_opt_str(tab.machine_id),
+                ))
             }
             let already = for j in 0..updated_bids.len() { if updated_bids[j] == bid { break true } } else { false }
             if !already {
@@ -1271,14 +1300,64 @@ pub fn domain_browser_on_socket_drop(
     events
 }
 
-/// Cleanly closes all active browser tabs, unregisters all desktop reverse nodes, and clears
-/// dynamic wire targets during host shutdown.
+/// Closes all open browser tabs belonging to one task or conversation scope across all
+/// directories and execution nodes (`host` companion, `ssh` remote daemon, and `client` nodes),
+/// clearing dynamic wire targets and returning all `closed` / reverse `close` events (`#24` #18).
+pub fn domain_browser_close_scope(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    owner_kind: str,
+    owner_id: str,
+    reason: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let events: Vec<HostWireOutboundEvent> = []
+    if !dbrow_has_tables(db) || owner_kind.trim().is_empty() || owner_id.trim().is_empty() {
+        return events
+    }
+    let eff_reason = if reason.trim().is_empty() { "workspace_closed" } else { reason.trim() }
+    let tabs = dbrow_list_open_tabs(db)
+    let comps = std.mem.replace(mut rt.subs.browser.companion, [])
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        if t.owner_kind != owner_kind || t.owner_id != owner_id {
+            continue
+        }
+        dbrow_close_tab_on_backing_node(db, mut rt, mut comps, t, eff_reason, true, now_ms, mut events)
+    }
+    dbrow_restore_persistent_companion(mut rt, move comps)
+    events
+}
+
+/// Cleanly closes all active browser tabs, shuts down the persistent local companion and all
+/// persistent SSH browser clients, unregisters desktop reverse nodes, and clears dynamic wire targets.
 pub fn domain_browser_shutdown(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     now_ms: i64,
-) -> Vec<HostWireOutboundEvent> needs { SqliteFfi } {
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let events: Vec<HostWireOutboundEvent> = []
+    let comps = std.mem.replace(mut rt.subs.browser.companion, [])
+    for c in move comps {
+        domain_browser_companion_close(move c, 1_000u64)
+    }
+    let ssh_chs = std.mem.replace(mut rt.subs.browser.ssh_clients, [])
+    for ch in move ssh_chs {
+        let DbrowSshChannel { client: cli, .. } = move ch
+        cli.close()
+    }
+    let _ = std.mem.replace(mut rt.subs.browser.settled_replies, [])
+    let _ = std.mem.replace(mut rt.subs.browser.pending_events, [])
+    let _ = std.mem.replace(mut rt.subs.browser.pending_detaches, [])
+    rt.subs.browser.current_request_id = .None
+    rt.subs.browser.deferred_reply = false
+
     if !dbrow_has_tables(db) {
         return events
     }
@@ -1503,7 +1582,6 @@ pub fn domain_browser_correlate_client_result(
                                 }
                                 if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
                                     let frame = host_wire_encode_reply_err(rid, msg, .Some(code))
-                                    let _ = rt.wire.enqueue_text(cid, frame)
                                     settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
                                 }
                                 return .Ok((true, move events, settled))
@@ -1513,12 +1591,17 @@ pub fn domain_browser_correlate_client_result(
                 }
                 if eff_bid is .Some(bid) {
                     if dbrow_get_tab(db, bid) is .Some(tab) {
+                        let emitted_state = false
                         if acp_json_opt_field(d, "state") is .Some(sf) {
                             if dbrow_merge_tab_state_cursor(db, tab, sf, now_ms) is .Ok(.Some(upd)) {
                                 events.push(dbrow_make_state_event(upd, now_ms))
+                                emitted_state = true
                             }
                         }
                         let fresh = dbrow_get_tab(db, bid) ?? tab
+                        if !emitted_state {
+                            events.push(dbrow_make_state_event(fresh, now_ms))
+                        }
                         let info_json = dbrow_encode_tab_info(db, fresh)
                         let w = std.json.Writer.with_capacity(info_json.len() + 32)
                         w.begin_object()
@@ -1559,6 +1642,11 @@ pub fn domain_browser_correlate_client_result(
                             }
                             w.end_object()
                             deferred_result_json = .Some(w.finish())
+                        } else if pending.sub_kind == .Some("console") {
+                            deferred_result_json = match dbrow_encode_console_errors_json(db, bid) {
+                                .Ok(cj) => .Some(cj),
+                                .Err(_) => .Some("{\"entries\":[]}"),
+                            }
                         } else {
                             deferred_result_json = .Some(payload_raw.clone())
                         }
@@ -1594,7 +1682,6 @@ pub fn domain_browser_correlate_client_result(
         if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
             let res_j = deferred_result_json ?? payload_raw.clone()
             let frame = host_wire_encode_reply_ok(rid, res_j)
-            let _ = rt.wire.enqueue_text(cid, frame)
             settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
         }
     } else {
@@ -1618,7 +1705,6 @@ pub fn domain_browser_correlate_client_result(
         }
         if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
             let frame = host_wire_encode_reply_err(rid, err_msg, .Some(err_code))
-            let _ = rt.wire.enqueue_text(cid, frame)
             settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
         }
     }
@@ -1698,10 +1784,10 @@ pub fn domain_browser_sweep_pending_cmds(
         if cmd.request_id is .Some(rid) && cmd.caller_conn_id is .Some(cid) {
             let msg = "Client browser node '${cmd.node_id}' timed out executing '${cmd.kind}'"
             let frame = host_wire_encode_reply_err(rid, msg, .Some("browser_timeout"))
-            let _ = rt.wire.enqueue_text(cid, frame)
             settled.push(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd.command_id.clone(), frame_json: frame })
         }
     }
+    let _ = rt
     (settled, move events)
 }
 

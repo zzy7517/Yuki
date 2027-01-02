@@ -595,6 +595,9 @@ pub fn local_proxy_serve_stdio_conn(
     max_line_bytes: u64,
 ) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let merged = login_env_current_map()
+    let sup_keys: Vec<str> = []
+    merged.for_each { k, _ => if host_is_supervisor_env_key(k) { sup_keys.push(k.clone()) } }
+    for i in 0..sup_keys.len() { let _ = merged.remove(sup_keys[i]) }
     cfg.env.for_each { k, v => merged.insert(k.clone(), v.clone()) }
     let cmd = std.sys.command(cfg.command)
     for i in 0..cfg.args.len() { std.sys.arg(mut cmd, cfg.args[i]) }
@@ -699,7 +702,7 @@ pub fn local_proxy_forward_http_line(
     cfg: LocalProxyConfig,
     line: str,
     mut mcp_session_id: Option<str>,
-) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let hdrs: Vec<(str, str)> = []
     for i in 0..cfg.headers.len() {
         hdrs.push((cfg.headers[i].0.clone(), cfg.headers[i].1.clone()))
@@ -751,7 +754,7 @@ priv fn local_proxy_serve_http_conn(
     parent_pid: u32,
     alive_file: str,
     max_line_bytes: u64,
-) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let inbox = std.bytes.Bytes.with_capacity(4096)
     let mcp_session_id: Option<str> = .None
     let peer_eof = false

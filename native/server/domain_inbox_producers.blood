@@ -1447,6 +1447,76 @@ pub struct DiReviewEntry {
     pub at: i64
 }
 
+pub struct DiReviewActRow {
+    pub id: str
+    pub kind: str
+    pub actor: str
+    pub body: Option<str>
+    pub is_report: bool
+    pub at: i64
+}
+
+/// Pure review identity/summary derivation shared between single-task `inbox.review`
+/// and flat-batch `inbox.reviews` projection.
+pub fn domain_inbox_compute_review_from_acts(
+    task_id: str,
+    title: str,
+    acts: Vec<DiReviewActRow>,
+) -> Option<DiReviewEntry> {
+    let move_idx: Option<u64> = .None
+    for i in 0..acts.len() {
+        let kind = acts[i].kind
+        if kind == "status" || kind == "created" {
+            move_idx = .Some(i)
+        }
+    }
+    let .Some(mi) = move_idx else { return .None }
+    let move_id = acts[mi].id
+    let move_at = acts[mi].at
+    let move_body: Option<str> = match acts[mi].body { .Some(v) => .Some(v.clone()), .None => .None }
+
+    let rep_id = ""
+    let rep_at: i64 = 0
+    let rep_body: Option<str> = .None
+    let idx = acts.len()
+    while idx > 0 {
+        idx -= 1
+        if acts[idx].is_report {
+            rep_id = acts[idx].id.clone()
+            rep_at = acts[idx].at
+            rep_body = match acts[idx].body { .Some(v) => .Some(v.clone()), .None => .None }
+            break
+        }
+        let is_run_start = acts[idx].actor == "system"
+            && (acts[idx].kind == "run_queued" || acts[idx].kind == "run_started")
+        if is_run_start {
+            if idx > mi {
+                return .None
+            }
+            break
+        }
+        if acts[idx].kind == "status" && idx != mi {
+            break
+        }
+    }
+
+    let raw_sum = match rep_body {
+        .Some(b) if !b.trim().is_empty() => b.trim().clone(),
+        _ => match move_body {
+            .Some(b) if !b.trim().is_empty() => b.trim().clone(),
+            _ => "",
+        },
+    }
+    let summary = if raw_sum.is_empty() { title.clone() } else { raw_sum }
+    let eff_at = if rep_at > move_at { rep_at } else { move_at }
+    .Some(DiReviewEntry {
+        id: "review:$move_id:$rep_id",
+        task_id: task_id.clone(),
+        summary,
+        at: eff_at,
+    })
+}
+
 /// Computes the deterministic `InboxReview` delivery identity (`review:<moveId>:<reportId>`)
 /// for one task, matching `reviewFromTask` + `TaskInbox.syncTask` in `inbox-rules.ts` / `inbox.ts`.
 /// Excludes companion bug-review subtasks (`bugReviewTargetId != null`) and `role = 'bug_review'` runs.
@@ -1491,16 +1561,8 @@ pub fn domain_inbox_compute_task_review(db: SqliteDb, task_id: str) -> Option<Di
     defer act_s.finalize_quiet()
     act_s.bind_text(1, task_id)?
 
-    let ids: Vec<str> = []
-    let kinds: Vec<str> = []
-    let actors: Vec<str> = []
-    let bodies: Vec<Option<str>> = []
-    let is_reports: Vec<bool> = []
-    let ats: Vec<i64> = []
-    let move_idx: Option<u64> = .None
-
+    let acts: Vec<DiReviewActRow> = []
     while act_s.step()? is .Row {
-        let idx = ids.len()
         let aid = act_s.column_text(0)?
         let kind = act_s.column_text(1)?
         let actor = act_s.column_text(2)?
@@ -1509,67 +1571,14 @@ pub fn domain_inbox_compute_task_review(db: SqliteDb, task_id: str) -> Option<Di
         let at = act_s.column_i64(5)
         let mdata = act_s.column_text_opt(6)?
         let mtext = act_s.column_text_opt(7)?
-
         let eff_body: Option<str> = match abody {
             .Some(b) if !b.trim().is_empty() => .Some(b),
             _ => mtext,
         }
-        let rep = kind == "comment" && domain_inbox_classify_comment_kind(mdata ?? adata) == "report"
-        if kind == "status" || kind == "created" {
-            move_idx = .Some(idx)
-        }
-        ids.push(aid)
-        kinds.push(kind)
-        actors.push(actor)
-        bodies.push(eff_body)
-        is_reports.push(rep)
-        ats.push(at)
+        let is_report = kind == "comment" && domain_inbox_classify_comment_kind(mdata ?? adata) == "report"
+        acts.push(DiReviewActRow { id: aid, kind, actor, body: eff_body, is_report, at })
     }
-
-    let .Some(mi) = move_idx else { return .None }
-    let move_id = ids[mi]
-    let move_at = ats[mi]
-    let move_body: Option<str> = match bodies[mi] { .Some(v) => .Some(v.clone()), .None => .None }
-
-    let rep_id = ""
-    let rep_at: i64 = 0
-    let rep_body: Option<str> = .None
-    let idx = ids.len()
-    while idx > 0 {
-        idx -= 1
-        if is_reports[idx] {
-            rep_id = ids[idx].clone()
-            rep_at = ats[idx]
-            rep_body = match bodies[idx] { .Some(v) => .Some(v.clone()), .None => .None }
-            break
-        }
-        let is_run_start = actors[idx] == "system" && (kinds[idx] == "run_queued" || kinds[idx] == "run_started")
-        if is_run_start {
-            if idx > mi {
-                return .None
-            }
-            break
-        }
-        if kinds[idx] == "status" && idx != mi {
-            break
-        }
-    }
-
-    let raw_sum = match rep_body {
-        .Some(b) if !b.trim().is_empty() => b.trim().clone(),
-        _ => match move_body {
-            .Some(b) if !b.trim().is_empty() => b.trim().clone(),
-            _ => "",
-        },
-    }
-    let summary = if raw_sum.is_empty() { title } else { raw_sum }
-    let eff_at = if rep_at > move_at { rep_at } else { move_at }
-    .Some(DiReviewEntry {
-        id: "review:$move_id:$rep_id",
-        task_id: task_id.clone(),
-        summary,
-        at: eff_at,
-    })
+    domain_inbox_compute_review_from_acts(task_id, title, acts)
 }
 
 pub fn domain_inbox_execution_chat_id(db: SqliteDb, task_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {

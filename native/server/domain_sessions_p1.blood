@@ -169,7 +169,7 @@ priv fn domain_sess_probe_native_actions(
         _ => match try host_db_primary_machine_id(db) { .Ok(pm) => pm, .Err(_) => "primary" },
     }
     if (try mcli_load_config(db, machine_id, rec.runtime)) is .Ok(cfg) {
-        if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() && !mcli_is_user_executable(exp.trim()) {
+        if cfg.explicit_cli_path is .Some(exp) && !exp.trim().is_empty() && !host_is_exec_file(exp.trim()) {
             return (false, false)
         }
     }
@@ -290,7 +290,7 @@ priv fn domain_sess_resolve_task_workspace_cwd(
 ) -> str needs { SqliteFfi } {
     if dir_id_opt is .Some(did) && !did.is_empty() {
         let p_res: Result<Option<str>, ServerError> = try {
-            let s = db.prepare("SELECT path FROM task_worktree WHERE task_id = ?1 AND directory_id = ?2 AND removed_at IS NULL LIMIT 1;")?
+            let s = db.prepare("SELECT path FROM task_workspace WHERE task_id = ?1 AND directory_id = ?2 AND path IS NOT NULL AND path != '' LIMIT 1;")?
             defer s.finalize_quiet()
             s.bind_text(1, task_id)?
             s.bind_text(2, did)?
@@ -299,7 +299,7 @@ priv fn domain_sess_resolve_task_workspace_cwd(
         } catch { err => .Err(err) }
         if p_res is .Ok(.Some(p)) && !p.is_empty() { return p }
     }
-    if (try host_sql_query_opt_text_1(db, "SELECT path FROM task_worktree WHERE task_id = ?1 AND removed_at IS NULL ORDER BY rowid ASC LIMIT 1;", task_id)) is .Ok(.Some(p)) && !p.is_empty() {
+    if (try host_sql_query_opt_text_1(db, "SELECT path FROM task_workspace WHERE task_id = ?1 AND path IS NOT NULL AND path != '' ORDER BY rowid ASC LIMIT 1;", task_id)) is .Ok(.Some(p)) && !p.is_empty() {
         return p
     }
     if (try host_sql_query_opt_text_1(db, "SELECT workspace FROM task_run WHERE task_id = ?1 AND workspace != '' ORDER BY started_at DESC LIMIT 1;", task_id)) is .Ok(.Some(p)) && !p.is_empty() {
@@ -812,44 +812,48 @@ priv struct DomainSessOneshotReq {
     cwd: str
     prompt: str
     schema_raw: Option<str>
-    timeout_ms: u64
+    pub restricted: bool = false
+    pub timeout_ms: u64
 }
 
-priv fn domain_sess_build_remote_oneshot_prompt(
+priv fn domain_sess_build_remote_naming_prompt(
     bridge: HostRemoteBridge,
-    req: DomainSessOneshotReq,
     sid: str,
+    turn_id: str,
+    prompt: str,
+    schema_raw: Option<str>,
 ) -> str {
-    let pw = std.json.Writer.with_capacity(256 + req.prompt.len())
+    let pw = std.json.Writer.with_capacity(256 + prompt.len())
     pw.begin_object()
     pw.field_str("sessionId", bridge.remote_native_id)
     pw.field_str("op", "prompt")
-    pw.field_str("dispatchKey", "oneshot:$sid")
-    pw.field_str("runToken", "tok-oneshot-$sid")
+    pw.field_str("dispatchKey", "naming:$turn_id")
+    pw.field_str("runToken", "tok-naming-$turn_id")
     pw.field_str("hostOwner", bridge.owner_host_id)
     pw.key("args")
     pw.begin_object()
     pw.field_u64("connGen", bridge.remote_conn_gen)
-    pw.field_str("input", req.prompt)
+    pw.field_str("input", prompt)
     pw.key("options")
     pw.begin_object()
-    pw.field_str("turnId", "oneshot-$sid")
-    if req.schema_raw is .Some(sr) && !sr.is_empty() { pw.field_raw("outputSchema", sr) ?? () }
+    pw.field_str("turnId", turn_id)
+    if schema_raw is .Some(sr) && !sr.is_empty() { pw.field_raw("outputSchema", sr) ?? () }
     pw.end_object()
     pw.end_object()
     pw.end_object()
     pw.finish()
 }
 
-/// Executes a real `oneshot` `.Naming` turn across `.Local`, `.Broker`, AND `.Remote` SSH backends,
-/// honoring explicit `runtime_id`/`model` and optional `outputSchema` (`wire.ts:289-325`, `children.ts`).
-priv fn domain_sess_run_oneshot(
+/// Resolves the execution target for `req.agent_id` and opens a `.Naming` live session across
+/// `.Local`, `.Broker`, or `.Remote` SSH backends. Returns `(session, eff_runtime)`.
+priv fn domain_sess_open_naming_session(
     db: SqliteDb,
     mut rt: HostRuntimeState,
+    sid: str,
     req: DomainSessOneshotReq,
     now_ms: i64,
-) -> (Option<str>, str, str, bool) needs {
-    std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock,
+) -> (HostLiveSession, str) needs {
+    std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock,
 } fails { ServerError } {
     let .Some(agent) = host_db_get_agent(db, req.agent_id)? else {
         fail ServerError.InvalidArg { detail: "unknown agent '${req.agent_id}'" }
@@ -882,27 +886,37 @@ priv fn domain_sess_run_oneshot(
         }
     }
 
-    let sid = api_next_id(mut rt, "sess-oneshot", now_ms)
+    let conv_opt: Option<str> = if req.conversation_id.is_empty() { .None } else { .Some(req.conversation_id.clone()) }
     let row = host_db_ensure_session(db, HostEnsureSessionInput {
-        session_id: sid.clone(), agent_id: .Some(agent.id.clone()), conversation_id: .Some(req.conversation_id.clone()),
+        session_id: sid.clone(), agent_id: .Some(agent.id.clone()), conversation_id: conv_opt,
         project_id: .None, task_id: .None, runtime: eff_runtime.clone(), cwd: req.cwd.clone(),
         model: eff_model, purpose: "naming", at: now_ms,
     })?
-    defer { if (try host_db_retire_session(db, sid, host_now_ms())) is .Err(_) { () } }
-
-    let turn_id = "oneshot-$sid"
-    let dkey = "oneshot:$sid"
-    let rtok = "tok-oneshot-$sid"
+    let dkey = "naming:$sid"
+    let rtok = "tok-naming-$sid"
     let sess = match remote_target {
         .Some(rtgt) => {
-            let (s, _) = api_open_remote_session(db, mut rt, row, rtgt, dkey, rtok, .Naming, .None, .None, .None, now_ms)?
+            let (s, _) = api_open_remote_session(db, mut rt, row, rtgt, dkey, rtok, .Naming, .None, .None, .None, now_ms, req.restricted)?
             move s
         },
-        .None => api_open_live_session(db, mut rt, row, .Naming, .None, .None, .None, now_ms)?,
+        .None => api_open_live_session(db, mut rt, row, .Naming, .None, .None, .None, now_ms, req.restricted)?,
     }
-    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(req.prompt.clone()), now_ms)
+    (move sess, eff_runtime)
+}
+
+/// Starts one prompt turn on an open `.Naming` session across `.Local`, `.Broker`, or `.Remote` SSH.
+priv fn domain_sess_start_naming_prompt(
+    mut sess: HostLiveSession,
+    turn_id: str,
+    prompt: str,
+    schema_raw: Option<str>,
+    eff_runtime: str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt.clone()), now_ms)
     sess.active_turn_id = .Some(turn_id.clone())
-    let prompt_opts = match req.schema_raw {
+    let prompt_opts = match schema_raw {
         .Some(sr) if !sr.is_empty() => {
             let meta_w = std.json.Writer.with_capacity(64 + sr.len())
             meta_w.begin_object()
@@ -912,47 +926,41 @@ priv fn domain_sess_run_oneshot(
         },
         _ => "{}",
     }
-
+    let sid = sess.session_id.clone()
     let b = std.mem.replace(mut sess.backend, .Closed)
-    let init_evs: Vec<DriverEvent> = match move b {
+    match move b {
         .Local { client } => {
-            let r = try client.start_prompt_with_images(turn_id, req.prompt, [], std.json.Cursor.new(prompt_opts))
+            let r = try client.start_prompt_with_images(turn_id, prompt, [], std.json.Cursor.new(prompt_opts))
             api_restore_backend(mut sess, .Local { client: move client })
             match r {
                 .Ok(evs) => move evs,
-                .Err(err) => {
-                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
-                    fail err
-                },
+                .Err(err) => fail err,
             }
         },
         .Broker { conn, gen_fp, native_id, capabilities } => {
-            let pw = std.json.Writer.with_capacity(128 + req.prompt.len())
+            let pw = std.json.Writer.with_capacity(128 + prompt.len())
             pw.begin_object()
             pw.field_str("turnId", turn_id)
-            pw.field_str("input", req.prompt)
-            if req.schema_raw is .Some(sr) && !sr.is_empty() { pw.field_raw("outputSchema", sr) ?? () }
+            pw.field_str("input", prompt)
+            if schema_raw is .Some(sr) && !sr.is_empty() { pw.field_raw("outputSchema", sr) ?? () }
             pw.end_object()
             let side: Vec<DriverEvent> = []
             let cr = host_broker_session_control(mut conn, HostBrokerControlReq {
                 native_id: native_id.clone(), host_id: sid.clone(), op: "prompt", args_json: pw.finish(),
-            }, req.timeout_ms, mut side)
+            }, timeout_ms, mut side)
             api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
-            if cr is .Err(msg) {
-                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
-                fail ServerError.Process { detail: msg }
-            }
+            if cr is .Err(msg) { fail ServerError.Process { detail: msg } }
             move side
         },
         .Remote { bridge } => {
             let side: Vec<DriverEvent> = []
-            let p1 = domain_sess_build_remote_oneshot_prompt(bridge, req, sid)
-            let cr: Result<str, (i64, str, Option<str>)> = match api_remote_rpc_call(mut bridge, "session.control", p1, sid, req.timeout_ms, mut side) {
+            let p1 = domain_sess_build_remote_naming_prompt(bridge, sid, turn_id, prompt, schema_raw)
+            let cr: Result<str, (i64, str, Option<str>)> = match api_remote_rpc_call(mut bridge, "session.control", p1, sid, timeout_ms, mut side) {
                 .Ok(res) if api_remote_is_stale_owner(res) => {
                     match api_remote_refresh_conn_gen(mut bridge, sid, eff_runtime, true, mut side) {
                         .Ok(_) => {
-                            let p2 = domain_sess_build_remote_oneshot_prompt(bridge, req, sid)
-                            api_remote_rpc_call(mut bridge, "session.control", p2, sid, req.timeout_ms, mut side)
+                            let p2 = domain_sess_build_remote_naming_prompt(bridge, sid, turn_id, prompt, schema_raw)
+                            api_remote_rpc_call(mut bridge, "session.control", p2, sid, timeout_ms, mut side)
                         },
                         .Err(msg) => .Err((-1i64, msg, .None)),
                     }
@@ -961,28 +969,85 @@ priv fn domain_sess_run_oneshot(
             }
             api_restore_backend(mut sess, .Remote { bridge: move bridge })
             match cr {
-                .Ok(res) if api_remote_is_rejected(res) => {
-                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
-                    fail ServerError.Process { detail: "remote prompt rejected: $res" }
-                },
+                .Ok(res) if api_remote_is_rejected(res) => fail ServerError.Process { detail: "remote prompt rejected: $res" },
                 .Ok(_) => move side,
-                .Err((_, msg, _)) => {
-                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
-                    fail ServerError.Process { detail: msg }
-                },
+                .Err((_, msg, _)) => fail ServerError.Process { detail: msg },
             }
         },
-        .Closed => {
-            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
-            fail ServerError.Process { detail: "session backend closed" }
+        .Closed => fail ServerError.Process { detail: "session backend closed" },
+    }
+}
+
+/// Polls one `.Naming` session across `.Local`, `.Broker`, or `.Remote` SSH.
+/// Returns `(events, backend_eof)`. Passing `wait_ms == 0` performs a strictly non-blocking poll.
+priv fn domain_sess_poll_naming_once(
+    mut sess: HostLiveSession,
+    wait_ms: u64,
+) -> (Vec<DriverEvent>, bool) needs { std.sys.Process, std.sys.Clock } {
+    let sid = sess.session_id.clone()
+    let bp = std.mem.replace(mut sess.backend, .Closed)
+    match move bp {
+        .Local { client } => {
+            let got = client.poll_events(wait_ms)
+            let eof = client.exited && got.is_empty()
+            api_restore_backend(mut sess, .Local { client: move client })
+            (move got, eof)
+        },
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let got = host_broker_poll_events(mut conn, sid)
+            let closed = conn.closed
+            api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+            if closed && got.is_empty() {
+                ([], true)
+            } else {
+                if got.is_empty() && wait_ms > 0u64 {
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                }
+                (move got, false)
+            }
+        },
+        .Remote { bridge } => {
+            let got = api_remote_poll_events(mut bridge, sid, wait_ms)
+            let eof = bridge.exited && got.is_empty()
+            api_restore_backend(mut sess, .Remote { bridge: move bridge })
+            (move got, eof)
+        },
+        .Closed => ([], true),
+    }
+}
+
+priv struct NamingSyncRunOpts {
+    turn_id: str
+    prompt: str
+    schema_raw: Option<str>
+    eff_runtime: str
+    timeout_ms: u64
+    now_ms: i64
+    keep_open: bool
+    reap_reason: str
+}
+
+/// Shared synchronous `.Naming` turn driver used by BOTH `domain_sess_run_oneshot` (ephemeral)
+/// and `domain_sess_run_subagent_turn` (persistent across follow-up `send`s, `.Local`/`.Broker`/`.Remote`).
+priv fn domain_sess_run_naming_turn_sync(
+    mut rt: HostRuntimeState,
+    move sess: HostLiveSession,
+    opts: NamingSyncRunOpts,
+) -> (Option<str>, str, str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let init_evs = match try domain_sess_start_naming_prompt(
+        mut sess, opts.turn_id, opts.prompt, opts.schema_raw, opts.eff_runtime, opts.timeout_ms, opts.now_ms,
+    ) {
+        .Ok(evs) => move evs,
+        .Err(err) => {
+            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "${opts.reap_reason}_error", 100u64)
+            fail err
         },
     }
-
     let acc = std.bytes.Bytes.with_capacity(256)
     let native_structured: Option<str> = .None
     let done = false
     let status = "completed"
-    let deadline = std.sys.Clock.now() + req.timeout_ms * 1_000_000u64
+    let deadline = std.sys.Clock.now() + opts.timeout_ms * 1_000_000u64
     let cur_evs: Vec<DriverEvent> = move init_evs
     loop {
         for ev in move cur_evs {
@@ -998,29 +1063,47 @@ priv fn domain_sess_run_oneshot(
             }
         }
         if done || std.sys.Clock.now() >= deadline { break }
-        let bp = std.mem.replace(mut sess.backend, .Closed)
-        cur_evs = match move bp {
-            .Local { client } => {
-                let got = client.poll_events(10u64)
-                api_restore_backend(mut sess, .Local { client: move client })
-                move got
-            },
-            .Broker { conn, gen_fp, native_id, capabilities } => {
-                let got = host_broker_poll_events(mut conn, sid)
-                api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
-                move got
-            },
-            .Remote { bridge } => {
-                let got = api_remote_poll_events(mut bridge, sid, 10u64)
-                api_restore_backend(mut sess, .Remote { bridge: move bridge })
-                move got
-            },
-            .Closed => { done = true; [] },
+        let (got, eof) = domain_sess_poll_naming_once(mut sess, 10u64)
+        if eof {
+            status = "failed"
+            done = true
+            break
         }
+        cur_evs = move got
     }
     let timed_out = !done
-    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_done", 150u64)
+    sess.active_turn_id = .None
+    if !opts.keep_open || timed_out || api_backend_is_exited(sess.backend) {
+        let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, opts.reap_reason, 150u64)
+    } else {
+        rt_put_session(mut rt, move sess)
+    }
     if timed_out { (.None, "", "aborted", true) } else { (native_structured, acc.into_str_lossy().trim(), status, false) }
+}
+
+/// Executes a real `oneshot` `.Naming` turn across `.Local`, `.Broker`, AND `.Remote` SSH backends,
+/// honoring explicit `runtime_id`/`model`, `restricted`, and optional `outputSchema` (`wire.ts:289-325`, `children.ts`).
+pub fn domain_sess_run_oneshot(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    req: DomainSessOneshotReq,
+    now_ms: i64,
+) -> (Option<str>, str, str, bool) needs {
+    std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock,
+} fails { ServerError } {
+    let sid = api_next_id(mut rt, "sess-oneshot", now_ms)
+    let (sess, eff_runtime) = domain_sess_open_naming_session(db, mut rt, sid, req, now_ms)?
+    defer { if (try host_db_retire_session(db, sid, host_now_ms())) is .Err(_) { () } }
+    domain_sess_run_naming_turn_sync(mut rt, move sess, NamingSyncRunOpts {
+        turn_id: "oneshot-$sid",
+        prompt: req.prompt.clone(),
+        schema_raw: req.schema_raw.clone(),
+        eff_runtime,
+        timeout_ms: req.timeout_ms,
+        now_ms,
+        keep_open: false,
+        reap_reason: "oneshot_done",
+    })?
 }
 
 priv fn domain_sess_handle_structured_output(
@@ -1029,7 +1112,7 @@ priv fn domain_sess_handle_structured_output(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs {
-    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     let ctx = match domain_sess_resolve_active_chat(db, sid) { .Ok(c) => c, .Err(e) => return e }
@@ -1135,7 +1218,7 @@ priv fn domain_sess_load_manual_child(db: SqliteDb, session_id: str, child_id: s
 
 priv fn domain_sess_encode_subagent_report(turn: i64, text: str, outcome: str, shared: bool) -> str {
     let clipped = if text.len() > DOMAIN_SESS_MAX_SUBAGENT_REPORT_CHARS {
-        let p = host_str_slice(text, 0u64, DOMAIN_SESS_MAX_SUBAGENT_REPORT_CHARS)
+        let p = host_utf8_prefix(text, DOMAIN_SESS_MAX_SUBAGENT_REPORT_CHARS)
         "$p..."
     } else { text.clone() }
     let w = std.json.Writer.with_capacity(96 + clipped.len())
@@ -1166,7 +1249,7 @@ priv fn domain_sess_handle_subagent(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs {
-    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     let ctx = match domain_sess_resolve_active_chat(db, sid) { .Ok(c) => c, .Err(e) => return e }
@@ -1179,54 +1262,188 @@ priv fn domain_sess_handle_subagent(
     }
 
     if action == "spawn" {
-        let task = (acp_json_opt_str(doc, "text") ?? "").trim()
-        if task.is_empty() { return .Err { message: "sessions.subagent spawn requires text", problem_code: .Some("invalid_args") } }
-        if task.len() > DOMAIN_SESS_MAX_SUBAGENT_TEXT_CHARS { return .Err { message: "Task too long", problem_code: .Some("task_too_long") } }
-        let runtime_id = acp_json_opt_str(doc, "runtime") ?? ctx.rec.runtime.clone()
-        if adapter_catalog_lookup(runtime_id).is_none() { return .Err { message: "Unknown runtime", problem_code: .Some("unknown_runtime") } }
-        let cur_count: i64 = match try host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM session_manual_child WHERE session_id = ?1;", ctx.rec.id) {
-            .Ok(.Some(n)) => n, _ => 0i64,
+        return domain_sess_handle_subagent_spawn(db, mut rt, ctx, doc, now_ms)
+    }
+    domain_sess_handle_subagent_after_spawn(db, mut rt, ctx, live_idx, action, doc, now_ms)
+}
+
+priv struct SubagentTurnReq {
+    sub_sid: str
+    agent_id: str
+    runtime_id: str
+    model: str
+    conversation_id: str
+    cwd: str
+    prompt: str
+    timeout_ms: u64
+    now_ms: i64
+}
+
+priv fn domain_sess_run_subagent_turn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    req: SubagentTurnReq,
+) -> (str, str, bool) needs {
+    std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, PtyFfi, std.sys.Process, std.sys.Clock,
+} fails { ServerError } {
+    let sess_opt = rt_take_session(mut rt, req.sub_sid)
+    let live_opt: Option<HostLiveSession> = match move sess_opt {
+        .Some(existing) => {
+            if api_backend_is_exited(existing.backend) {
+                let _ = api_reap_session(move existing, mut rt.driver_registry, rt.subs.data_dir, "subagent_reopen", 100u64)
+                .None
+            } else {
+                .Some(move existing)
+            }
+        },
+        .None => .None,
+    }
+    let (sess, eff_runtime) = match move live_opt {
+        .Some(existing) => {
+            let rt_name = existing.provider.clone()
+            (move existing, rt_name)
+        },
+        .None => domain_sess_open_naming_session(db, mut rt, req.sub_sid, DomainSessOneshotReq {
+            agent_id: req.agent_id.clone(),
+            runtime_id: req.runtime_id.clone(),
+            model: req.model.clone(),
+            conversation_id: req.conversation_id.clone(),
+            cwd: req.cwd.clone(),
+            prompt: req.prompt.clone(),
+            schema_raw: .None,
+            restricted: false,
+            timeout_ms: req.timeout_ms,
+        }, req.now_ms)?,
+    }
+    let turn_id = api_next_id(mut rt, "sub-turn", req.now_ms)
+    let (_, text, status, timed_out) = domain_sess_run_naming_turn_sync(mut rt, move sess, NamingSyncRunOpts {
+        turn_id,
+        prompt: req.prompt.clone(),
+        schema_raw: .None,
+        eff_runtime,
+        timeout_ms: req.timeout_ms,
+        now_ms: req.now_ms,
+        keep_open: true,
+        reap_reason: "subagent_done",
+    })?
+    (text, status, timed_out)
+}
+
+priv fn domain_sess_handle_subagent_spawn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DomainSessChatCtx,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let task = (acp_json_opt_str(doc, "text") ?? acp_json_opt_str(doc, "task") ?? "").trim()
+    if task.is_empty() {
+        return .Err { message: "sessions.subagent spawn requires text", problem_code: .Some("invalid_args") }
+    }
+    if task.len() > DOMAIN_SESS_MAX_SUBAGENT_TEXT_CHARS {
+        return .Err { message: "Task too long", problem_code: .Some("task_too_long") }
+    }
+    let runtime_id = acp_json_opt_str(doc, "runtime") ?? ctx.rec.runtime.clone()
+    if adapter_catalog_lookup(runtime_id).is_none() { return .Err { message: "Unknown runtime", problem_code: .Some("unknown_runtime") } }
+    let cur_count: i64 = match try host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM session_manual_child WHERE session_id = ?1;", ctx.rec.id) {
+        .Ok(.Some(n)) => n, _ => 0i64,
+    }
+    if cur_count >= DOMAIN_SESS_MAX_MANUAL_SUBAGENTS {
+        return .Err { message: "Close one of the 2 subagents first", problem_code: .Some("child_limit") }
+    }
+    let child_id = match try host_random_id("sub", now_ms.to_u64()) {
+        .Ok(v) => v,
+        .Err(_) => api_next_id(mut rt, "sub", now_ms),
+    }
+    let sub_sid = "sub-${ctx.rec.id}-$child_id"
+    let child_model = if runtime_id == ctx.rec.runtime { ctx.rec.model.clone() ?? "" } else { "" }
+    let (reply_text, status, timed_out) = match try domain_sess_run_subagent_turn(
+        db, mut rt, SubagentTurnReq {
+            sub_sid, agent_id: ctx.rec.agent_id.clone(), runtime_id: runtime_id.clone(), model: child_model,
+            conversation_id: ctx.conv_id.clone(), cwd: ctx.rec.cwd.clone(), prompt: task.clone(),
+            timeout_ms: 30_000u64, now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
+    }
+    let outcome = if timed_out { "aborted" } else if status == "completed" { "completed" } else { "failed" }
+    let init_state = "idle"
+    let init_report: Option<str> = .Some(domain_sess_encode_subagent_report(1i64, reply_text, outcome, false))
+    let ins_res: Result<(), ServerError> = try {
+        let s = db.prepare("INSERT INTO session_manual_child (id, session_id, runtime, task, state, report_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);")?
+        defer s.finalize_quiet()
+        s.bind_text(1, child_id)?; s.bind_text(2, ctx.rec.id)?; s.bind_text(3, runtime_id)?
+        s.bind_text(4, task)?; s.bind_text(5, init_state)?; s.bind_opt_text(6, init_report)?; s.bind_i64(7, now_ms)?
+        let _ = s.step()?; .Ok(())
+    } catch { err => .Err(err) }
+    if ins_res is .Err(err) { return .Err { message: err.format(), problem_code: .Some("db_error") } }
+    if domain_sess_find_live(rt, ctx.rec.id) is .Some(lidx) {
+        rt.sessions[lidx].engine.subagent_calls.insert(child_id.clone(), runtime_id.clone())
+    }
+    domain_sess_subagent_ok(ctx.rec.id, child_id, now_ms)
+}
+
+priv fn domain_sess_handle_subagent_close_or_stop(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DomainSessChatCtx,
+    live_idx: u64,
+    child_id: str,
+    is_close: bool,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sub_sid = "sub-${ctx.rec.id}-$child_id"
+    if is_close {
+        if rt_take_session(mut rt, sub_sid) is .Some(sub_sess) {
+            let _ = api_reap_session(move sub_sess, mut rt.driver_registry, rt.subs.data_dir, "subagent_closed", 150u64)
         }
-        if cur_count >= DOMAIN_SESS_MAX_MANUAL_SUBAGENTS {
-            return .Err { message: "Close one of the 2 subagents first", problem_code: .Some("child_limit") }
-        }
-        let child_id = match try host_random_id("sub", now_ms.to_u64()) {
-            .Ok(v) => v,
-            .Err(_) => api_next_id(mut rt, "sub", now_ms),
-        }
-        let child_model = if runtime_id == ctx.rec.runtime { ctx.rec.model.clone() ?? "" } else { "" }
-        let (_, reply_text, status, timed_out) = match try domain_sess_run_oneshot(
-            db, mut rt, DomainSessOneshotReq {
-                agent_id: ctx.rec.agent_id,
-                runtime_id: runtime_id.clone(),
-                model: child_model,
-                conversation_id: ctx.conv_id,
-                cwd: ctx.rec.cwd,
-                prompt: task.clone(),
-                schema_raw: .None,
-                timeout_ms: 30_000u64,
-            }, now_ms,
-        ) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
-        }
-        let outcome = if timed_out { "aborted" } else if status == "completed" { "completed" } else { "failed" }
-        let init_state = "idle"
-        let init_report: Option<str> = .Some(domain_sess_encode_subagent_report(1i64, reply_text, outcome, false))
-        let ins_res: Result<(), ServerError> = try {
-            let s = db.prepare("INSERT INTO session_manual_child (id, session_id, runtime, task, state, report_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);")?
+        if (try host_db_retire_session(db, sub_sid, now_ms)) is .Err(_) { () }
+        if (try {
+            let s = db.prepare("DELETE FROM session_manual_child WHERE session_id = ?1 AND id = ?2;")?
             defer s.finalize_quiet()
-            s.bind_text(1, child_id)?; s.bind_text(2, ctx.rec.id)?; s.bind_text(3, runtime_id)?
-            s.bind_text(4, task)?; s.bind_text(5, init_state)?; s.bind_opt_text(6, init_report)?; s.bind_i64(7, now_ms)?
-            let _ = s.step()?; .Ok(())
-        } catch { err => .Err(err) }
-        if ins_res is .Err(err) { return .Err { message: err.format(), problem_code: .Some("db_error") } }
-        if domain_sess_find_live(rt, ctx.rec.id) is .Some(lidx) {
-            rt.sessions[lidx].engine.subagent_calls.insert(child_id.clone(), runtime_id.clone())
-        }
+            s.bind_text(1, ctx.rec.id)?; s.bind_text(2, child_id)?; let _ = s.step()?
+        }) is .Err(err) { return .Err { message: err.format(), problem_code: .Some("db_error") } }
+        let _ = rt.sessions[live_idx].engine.subagent_calls.remove(child_id)
         return domain_sess_subagent_ok(ctx.rec.id, child_id, now_ms)
     }
+    // `stop`: interrupt active child turn if running (reaping if needed) and mark DB `idle`.
+    if domain_sess_find_live(rt, sub_sid) is .Some(sidx) {
+        if rt.sessions[sidx].active_turn_id.is_some() {
+            let _ = domain_sess_send_broker_or_remote_control(mut rt, sidx, sub_sid, "abort", "{}", 2_000u64)
+            let b = std.mem.replace(mut rt.sessions[sidx].backend, .Closed)
+            match move b {
+                .Local { client } => {
+                    let (_, evs) = client.send_graceful_cancel()
+                    for ev in move evs { rt.sessions[sidx].local_pending_events.push(move ev) }
+                    api_restore_backend(mut rt.sessions[sidx], .Local { client: move client })
+                },
+                other => api_restore_backend(mut rt.sessions[sidx], move other),
+            }
+            rt.sessions[sidx].active_turn_id = .None
+        }
+    }
+    if (try {
+        let s = db.prepare("UPDATE session_manual_child SET state = 'idle', updated_at = ?1 WHERE session_id = ?2 AND id = ?3;")?
+        defer s.finalize_quiet()
+        s.bind_i64(1, now_ms)?; s.bind_text(2, ctx.rec.id)?; s.bind_text(3, child_id)?; let _ = s.step()?
+    }) is .Err(err) { return .Err { message: err.format(), problem_code: .Some("db_error") } }
+    domain_sess_subagent_ok(ctx.rec.id, child_id, now_ms)
+}
 
+priv fn domain_sess_handle_subagent_after_spawn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DomainSessChatCtx,
+    live_idx: u64,
+    action: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs {
+    SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
     let child_id = acp_json_opt_str(doc, "id") ?? ""
     if child_id.is_empty() { return .Err { message: "sessions.subagent $action requires id", problem_code: .Some("invalid_args") } }
     let child_opt = match try domain_sess_load_manual_child(db, ctx.rec.id, child_id) {
@@ -1235,13 +1452,7 @@ priv fn domain_sess_handle_subagent(
     let .Some(child) = child_opt else { return .Err { message: "Unknown subagent", problem_code: .Some("unknown_child") } }
 
     if action == "close" {
-        if (try {
-            let s = db.prepare("DELETE FROM session_manual_child WHERE session_id = ?1 AND id = ?2;")?
-            defer s.finalize_quiet()
-            s.bind_text(1, ctx.rec.id)?; s.bind_text(2, child_id)?; let _ = s.step()?
-        }) is .Err(err) { return .Err { message: err.format(), problem_code: .Some("db_error") } }
-        let _ = rt.sessions[live_idx].engine.subagent_calls.remove(child_id)
-        return domain_sess_subagent_ok(ctx.rec.id, child_id, now_ms)
+        return domain_sess_handle_subagent_close_or_stop(db, mut rt, ctx, live_idx, child_id, true, now_ms)
     }
     if action == "send" {
         let follow_up = (acp_json_opt_str(doc, "text") ?? "").trim()
@@ -1259,18 +1470,14 @@ priv fn domain_sess_handle_subagent(
             },
             _ => 0i64,
         }
+        let sub_sid = "sub-${ctx.rec.id}-$child_id"
         let child_model = if child.runtime == ctx.rec.runtime { ctx.rec.model.clone() ?? "" } else { "" }
-        let (_, reply_text, status, timed_out) = match try domain_sess_run_oneshot(
-            db, mut rt, DomainSessOneshotReq {
-                agent_id: ctx.rec.agent_id,
-                runtime_id: child.runtime.clone(),
-                model: child_model,
-                conversation_id: ctx.conv_id,
-                cwd: ctx.rec.cwd,
-                prompt: follow_up,
-                schema_raw: .None,
-                timeout_ms: 30_000u64,
-            }, now_ms,
+        let (reply_text, status, timed_out) = match try domain_sess_run_subagent_turn(
+            db, mut rt, SubagentTurnReq {
+                sub_sid, agent_id: ctx.rec.agent_id.clone(), runtime_id: child.runtime.clone(), model: child_model,
+                conversation_id: ctx.conv_id.clone(), cwd: ctx.rec.cwd.clone(), prompt: follow_up.clone(),
+                timeout_ms: 30_000u64, now_ms,
+            },
         ) {
             .Ok(r) => r,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
@@ -1287,12 +1494,7 @@ priv fn domain_sess_handle_subagent(
         return domain_sess_subagent_ok(ctx.rec.id, child_id, now_ms)
     }
     if action == "stop" {
-        if (try {
-            let s = db.prepare("UPDATE session_manual_child SET state = 'idle', updated_at = ?1 WHERE session_id = ?2 AND id = ?3;")?
-            defer s.finalize_quiet()
-            s.bind_i64(1, now_ms)?; s.bind_text(2, ctx.rec.id)?; s.bind_text(3, child_id)?; let _ = s.step()?
-        }) is .Err(err) { return .Err { message: err.format(), problem_code: .Some("db_error") } }
-        return domain_sess_subagent_ok(ctx.rec.id, child_id, now_ms)
+        return domain_sess_handle_subagent_close_or_stop(db, mut rt, ctx, live_idx, child_id, false, now_ms)
     }
     if action == "share" {
         let want_turn = acp_json_opt_i64(doc, "turn")
@@ -1316,6 +1518,10 @@ priv fn domain_sess_handle_subagent(
         let msg_id = match try host_random_id("msg-sub", now_ms.to_u64()) {
             .Ok(v) => v,
             .Err(_) => api_next_id(mut rt, "msg-sub", now_ms),
+        }
+        let reply_id = match try host_random_id("rep-sub", now_ms.to_u64()) {
+            .Ok(v) => v,
+            .Err(_) => api_next_id(mut rt, "rep-sub", now_ms),
         }
         let share_res: Result<(), ServerError> = try {
             db.exec("BEGIN IMMEDIATE;")?
@@ -1342,9 +1548,19 @@ priv fn domain_sess_handle_subagent(
                 m.bind_text(1, msg_id)?; m.bind_text(2, ctx.conv_id)?; m.bind_i64(3, next_seq)?
                 m.bind_text(4, formatted)?; m.bind_text(5, mentions_json)?; m.bind_text(6, dw.finish())?; m.bind_i64(7, now_ms)?
                 let _ = m.step()?
+                // Enqueue an agent reply row so the mentioned agent wakes up to process the shared report.
+                let reply_seq = next_seq + 1i64
+                let r = db.prepare(
+                    "INSERT INTO message (id, conversation_id, seq, author, agent_id, kind, text, status, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'agent', ?4, 'message', '', 'queued', '[]', ?5, ?5, '{}', ?6, ?6);",
+                )?
+                defer r.finalize_quiet()
+                r.bind_text(1, reply_id)?; r.bind_text(2, ctx.conv_id)?; r.bind_i64(3, reply_seq)?
+                r.bind_text(4, ctx.rec.agent_id)?; r.bind_text(5, msg_id)?; r.bind_i64(6, now_ms)?
+                let _ = r.step()?
                 let cu = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
                 defer cu.finalize_quiet()
-                cu.bind_i64(1, next_seq)?; cu.bind_i64(2, now_ms)?; cu.bind_text(3, ctx.conv_id)?
+                cu.bind_i64(1, reply_seq)?; cu.bind_i64(2, now_ms)?; cu.bind_text(3, ctx.conv_id)?
                 let _ = cu.step()?; .Ok(())
             } catch { err => .Err(err) }
             match move inner {
@@ -1353,6 +1569,7 @@ priv fn domain_sess_handle_subagent(
             }
         } catch { err => .Err(err) }
         if share_res is .Err(err) { return .Err { message: err.format(), problem_code: .Some("db_error") } }
+        rt.pending_replies.push(reply_id)
         let w = std.json.Writer.with_capacity(64 + child_id.len())
         w.begin_object(); w.field_str("id", child_id); w.end_object()
         let res_json = w.finish()
@@ -1385,14 +1602,8 @@ pub fn domain_sess_live_compact(
             true
         } else { false },
         .Some(.Err(_)) => false,
-        .None => {
-            let ok = rt.sessions[idx].engine.supports_compact || match domain_sess_backend_caps(rt.sessions[idx].backend) {
-                .Some(c) => c.compact,
-                .None => false,
-            }
-            if ok { let _ = rt.sessions[idx].engine.context.compact_now(now_ms) }
-            ok
-        },
+        // Local ACP has no active compact RPC transport; never fake-compact locally.
+        .None => false,
     }
     if compacted {
         if (try {

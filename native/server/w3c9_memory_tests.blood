@@ -1085,3 +1085,548 @@ test "W3C9 M-106: memory-log.db auto-migration, project-<id> compat, 4-table syn
         }
     }
 }
+
+// ============================================================================
+// TEST 7: Revert-Fails Regressions for Audit #38 & #26 (#1, #2, #3, #5, #14)
+// ============================================================================
+
+test "W3C9 regressions: #38 ssh_host JOIN, #26 #1 configure+0600+projection, #2/#3 scopes, #5/#14 EverOS queue & project-id wire" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SqliteFfi, TlsFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-reg-scopes")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        // 1. #26 #1: `domain_memory_configure` + `domain_memory_project_settings_json`
+        let _ = host_db_set_setting(host_db, "memory.apiKey", "legacy-leaked-plaintext", now)?
+        let cfg1 = match domain_memory_configure(
+            host_db, data_dir,
+            MemSetConfigInput {
+                enabled: .Some(true),
+                provider: .Some("everos"),
+                agent_id_present: false,
+                agent_id: .None,
+                api_key_present: true,
+                api_key: .Some("ev_cfg_key_12345"),
+                log_index_enabled: .Some(true),
+            },
+            now + 10,
+        ) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; "" },
+        }
+        assert cfg1.contains("\"enabled\":true")
+        assert cfg1.contains("\"provider\":\"everos\"")
+        assert cfg1.contains("\"hasKey\":true")
+        assert cfg1.contains("\"revision\":1")
+        assert cfg1.contains("\"logIndex\":{\"enabled\":true")
+        assert host_db_get_setting(host_db, "memory.apiKey")? is .None
+        assert !std.sys.Fs.exists("$data_dir/everos.key.next")?
+        assert std.sys.Fs.exists("$data_dir/everos.key")?
+
+        // Unreadable key target (replace file with directory) -> `hasKey: true`, `status: "error"`
+        std.sys.Fs.remove("$data_dir/everos.key")?
+        std.sys.Fs.make_dir_all("$data_dir/everos.key")?
+        let proj_unr = domain_memory_project_settings_json(host_db, data_dir)?
+        assert proj_unr.contains("\"hasKey\":true")
+        assert proj_unr.contains("\"status\":\"error\"")
+        std.sys.Fs.remove_tree("$data_dir/everos.key")?
+
+        // Re-save valid key so slot is clean & readable
+        assert domain_memory_configure(
+            host_db, data_dir,
+            MemSetConfigInput {
+                enabled: .Some(true),
+                provider: .Some("everos"),
+                agent_id_present: false,
+                agent_id: .None,
+                api_key_present: true,
+                api_key: .Some("ev_cfg_key_67890"),
+                log_index_enabled: .None,
+            },
+            now + 20,
+        ) is .Ok(_)
+
+        // 2. #38: `domain_memory_test_provider("mastra")` uses `ssh_connection JOIN ssh_host`
+        host_db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES
+               ('m-prim',       'primary', 'Local',   'online',  $now),
+               ('m-remote-ok',  'ssh',     'ConnBox', 'online',  $now),
+               ('m-remote-off', 'ssh',     'DiscBox', 'offline', $now);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at) VALUES
+               ('sh-conn', 'm-remote-ok',  'ConnBox', '10.0.0.1', 22, 'dev', 'manual', $now, $now),
+               ('sh-disc', 'm-remote-off', 'DiscBox', '10.0.0.2', 22, 'dev', 'manual', $now, $now);
+             INSERT INTO ssh_connection (host_id, status, at) VALUES
+               ('sh-conn', 'connected',    $now),
+               ('sh-disc', 'disconnected', $now);
+             INSERT INTO agent (id, name, runtime, system_role, machine_id, deleted_at, created_at, updated_at) VALUES
+               ('ag-rem-ok',  'RemOk',  'claude', NULL, 'm-remote-ok',  NULL, $now, $now),
+               ('ag-rem-off', 'RemOff', 'claude', NULL, 'm-remote-off', NULL, $now, $now);",
+        )?
+        assert domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-rem-ok"), .None, .None, now + 30)
+        assert !domain_memory_test_provider(host_db, data_dir, "mastra", .Some("ag-rem-off"), .None, .None, now + 30)
+
+        // 3. #26 #2 & #3: Shared prompt + MCP scope resolvers (Global Leader, swarm/free/ws/archived exclusions)
+        let _ = host_db_create_project(host_db, "p-act", "ActiveProj", std.path.join(data_dir, "pa"), now)?
+        let _ = host_db_create_project(host_db, "p-arch", "ArchProj", std.path.join(data_dir, "parch"), now)?
+        let _ = host_db_ensure_default_agent(host_db, "ag-ldr", "Leader", "claude", now)?
+        host_db.exec(
+            "UPDATE project SET archived = 1 WHERE id = 'p-arch';
+             INSERT INTO project (id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at) VALUES
+               ('p-home', 'local', 'm-prim', 'Home', 'agent_home', 'ag-ldr', 0, '', $now, $now);
+             INSERT INTO task (id, project_id, title, description, archived_at, created_at, updated_at) VALUES
+               ('t-act', 'p-act', 'ActiveTask', 'Task body', NULL, $now, $now),
+               ('t-arch', 'p-act', 'ArchTask', 'Old task', $now, $now, $now);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, main, swarm_id, workspace_task_id, task_id, archived, created_at, updated_at) VALUES
+               ('c-leader', 'p-home', 'group', 'Global',    'ag-ldr', 'free',    0, NULL,   NULL,    NULL, 0, $now, $now),
+               ('c-proj',   'p-act',  'group', 'ProjChat',  NULL,     'project', 0, NULL,   NULL,    NULL, 0, $now, $now),
+               ('c-main',   'p-act',  'group', 'MainChat',  NULL,     'project', 1, NULL,   NULL,    NULL, 0, $now, $now),
+               ('c-free',   'p-act',  'group', 'FreeChat',  NULL,     'free',    0, NULL,   NULL,    NULL, 0, $now, $now),
+               ('c-swarm',  'p-act',  'group', 'SwarmChat', NULL,     'project', 0, 'sw-1', NULL,    NULL, 0, $now, $now),
+               ('c-ws',     'p-act',  'group', 'WsChat',    NULL,     'project', 0, NULL,   't-act', NULL, 0, $now, $now),
+               ('c-archp',  'p-arch', 'group', 'ArchChat',  NULL,     'project', 0, NULL,   NULL,    NULL, 0, $now, $now);",
+        )?
+        let _ = host_db_set_setting(host_db, "leader.globalChat", "\"c-leader\"", now)?
+
+        let s_ldr = mem_resolve_prompt_scopes_for_reply(host_db, "c-leader", "ag-ldr", "{}")?
+        assert s_ldr.sqlite_scopes.contains("personal")
+        assert s_ldr.sqlite_scopes.contains("project:p-act")
+        assert !s_ldr.sqlite_scopes.contains("project:p-arch")
+        assert !s_ldr.sqlite_scopes.contains("project:p-home")
+        assert s_ldr.long_term_scopes.len() == 1u64 && s_ldr.long_term_scopes[0] == "personal"
+        assert s_ldr.allow_precheck
+
+        // Channel, free, swarm, task-workspace, and archived project chats MUST get empty scopes!
+        assert mem_resolve_prompt_scopes_for_reply(host_db, "c-proj", "ag-ldr", "{\"channel\":\"slack\"}")?.sqlite_scopes.is_empty()
+        assert mem_resolve_prompt_scopes_for_reply(host_db, "c-free", "ag-ldr", "{}")?.sqlite_scopes.is_empty()
+        assert mem_resolve_prompt_scopes_for_reply(host_db, "c-swarm", "ag-ldr", "{}")?.sqlite_scopes.is_empty()
+        assert mem_resolve_prompt_scopes_for_reply(host_db, "c-ws", "ag-ldr", "{}")?.sqlite_scopes.is_empty()
+        assert mem_resolve_prompt_scopes_for_reply(host_db, "c-archp", "ag-ldr", "{}")?.sqlite_scopes.is_empty()
+
+        // Task prompt scopes: active allowed (no precheck, fixed cloud query); review/continuation/archived blocked!
+        let s_task = mem_resolve_prompt_scopes_for_task(host_db, "t-act", .Fresh)?
+        assert s_task.sqlite_scopes.len() == 1u64 && s_task.sqlite_scopes[0] == "project:p-act"
+        assert !s_task.allow_precheck && s_task.long_term_query.is_some()
+        assert mem_resolve_prompt_scopes_for_task(host_db, "t-act", .Review)?.sqlite_scopes.is_empty()
+        assert mem_resolve_prompt_scopes_for_task(host_db, "t-act", .Continuation)?.sqlite_scopes.is_empty()
+        assert mem_resolve_prompt_scopes_for_task(host_db, "t-arch", .Fresh)?.sqlite_scopes.is_empty()
+
+        // MCP scopes: Global Leader gets `["personal", "project:p-act"]` + `conv:c-leader`; free/swarm/archived blocked!
+        let m_ldr = mem_resolve_mcp_scopes(host_db, .GlobalLeader, .Some("c-leader"), .None, "ag-ldr")?
+        assert m_ldr is .Some(MemMcpContext { write_scope: "personal", current_session_id: .Some("conv:c-leader"), .. })
+        if m_ldr is .Some(ml) {
+            assert ml.authorized_scopes.contains("personal")
+            assert ml.authorized_scopes.contains("project:p-act")
+            assert !ml.authorized_scopes.contains("project:p-arch")
+        }
+        assert mem_resolve_mcp_scopes(host_db, .ProjectChat, .Some("c-free"), .None, "ag-ldr")? is .None
+        assert mem_resolve_mcp_scopes(host_db, .ProjectChat, .Some("c-archp"), .None, "ag-ldr")? is .None
+        assert mem_resolve_mcp_scopes(host_db, .SwarmWorker, .Some("c-proj"), .None, "ag-ldr")? is .None
+        assert domain_memory_is_mcp_tool("memory_overview")
+        assert domain_memory_is_mcp_tool("memory_query")
+        assert domain_memory_is_mcp_tool("memory_sql_query")
+        assert !domain_memory_is_mcp_tool("tasks_list")
+
+        // 4. #26 #5 & #14: EverOS wire scope `project-<id>` + enqueue/flush tick over loopback mock
+        assert mem_everos_wire_scope("project:p-act") == "project-p-act"
+        assert mem_everos_wire_scope("personal") == "personal"
+
+        host_db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at, updated_at) VALUES
+               ('msg-ev-1', 'c-main', 1, 'message', 'user', 'I always prefer explicit Blood error types.', '{}', 'done', $now + 50, $now + 50),
+               ('msg-ev-free', 'c-free', 1, 'message', 'user', 'I prefer hidden free preference.', '{}', 'done', $now + 51, $now + 51);",
+        )?
+        assert domain_memory_maybe_enqueue_user_message(
+            host_db, data_dir,
+            MemEnqueueUserMsgInput {
+                conversation_id: "c-free",
+                message_id: "msg-ev-free",
+                text: "I prefer hidden free preference.",
+                data_json: "{}",
+                now_ms: now + 52,
+            },
+        )? == 0u64
+        assert domain_memory_maybe_enqueue_user_message(
+            host_db, data_dir,
+            MemEnqueueUserMsgInput {
+                conversation_id: "c-main",
+                message_id: "msg-ev-1",
+                text: "I always prefer explicit Blood error types.",
+                data_json: "{}",
+                now_ms: now + 53,
+            },
+        )? == 1u64
+
+        let l_ev = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l_ev)
+        let p_ev = std.sys.Net.local_port(l_ev)?
+        let ev_reqs: Vec<str> = []
+        let n_flushed: u64 = 0u64
+        scope {
+            let srv = fork { w3c9_mock_everos_serve_n(l_ev, "ev_cfg_key_67890", 2u64, "ok") }
+            n_flushed = match try domain_memory_flush_longterm_tick(
+                host_db, data_dir, .Some("http://127.0.0.1:$p_ev"), now + 60,
+            ) {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            ev_reqs = srv.join_ok()
+        }
+        assert n_flushed == 1u64
+        assert ev_reqs.len() == 2u64
+        assert ev_reqs[0].starts_with("POST /add") && ev_reqs[0].contains("\"project_id\":\"project-p-act\"")
+        assert ev_reqs[1].starts_with("POST /flush") && ev_reqs[1].contains("\"project_id\":\"project-p-act\"")
+
+        // 5. `domain_memory_dispatch_full` handles `memory.readScope` (respecting `enabled` flag + Mastra pagination)
+        let rt_full = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(host_db, move rt_full) }
+        assert domain_memory_configure(
+            host_db, data_dir,
+            MemSetConfigInput {
+                enabled: .Some(true),
+                provider: .Some("mastra"),
+                agent_id_present: true,
+                agent_id: .Some("ag-ldr"),
+                api_key_present: false,
+                api_key: .None,
+                log_index_enabled: .None,
+            },
+            now + 65,
+        ) is .Ok(_)
+        let _ = mem_mastra_write(
+            data_dir, "project:p-act",
+            [MemLongTermEntry { id: "m-full-1", at: now + 66, text: "I prefer full_dispatch_mastra_fact." }],
+            now + 66,
+        )?
+        let rs_full = domain_memory_dispatch_full(
+            host_db, mut rt_full, "memory", "readScope",
+            "{\"scope\":\"project:p-act\",\"includeLongTerm\":true}",
+            w3c9_caller(now + 67), now + 67,
+        )
+        assert rs_full is .Some(.Ok { .. })
+        if rs_full is .Some(.Ok { result_json: rj, .. }) {
+            assert rj.contains("\"longTerm\"") && rj.contains("full_dispatch_mastra_fact")
+        }
+    }
+}
+
+// ============================================================================
+// TEST 8: Revert-Fails Regressions for Audit #26 (#6, #7, #8, #9, #10, #11, #12, #13)
+// ============================================================================
+
+test "W3C9 regressions: #26 #6-#13 (FTS5/Node migration, multi-block decode+sort, exclude_source_id, SQL JOINs, paused task:*, 9 MCP tools, >256 repair, key redaction)" {
+    provide { std.sys.Host, SqliteFfi, TlsFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yuki-w3c9-reg-engine")?
+        defer tmp.close_quiet()
+        let data_dir = tmp.path()
+        let now: i64 = 1_760_000_000_000
+        let host_db = w3c9_make_host_db(data_dir)?
+        defer host_db.close_quiet()
+
+        // 1. #26 #6: Node legacy DB migration (`event_texts`, `meta`, `COALESCE`) + `memory.sqlite` removed after merge
+        {
+            let leg = SqliteDb.open("$data_dir/memory.sqlite", 5000)?
+            defer leg.close_quiet()
+            leg.exec(
+                "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY, scope TEXT NOT NULL, project_id TEXT, project_name TEXT,
+                   conversation_id TEXT, task_id TEXT, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'conversation',
+                   started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                   event_count INTEGER NOT NULL DEFAULT 1, archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE events (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+                   seq INTEGER NOT NULL, ts INTEGER NOT NULL, role TEXT NOT NULL,
+                   kind TEXT NOT NULL, tool_name TEXT, file_path TEXT, is_error INTEGER NOT NULL DEFAULT 0,
+                   content TEXT NOT NULL, source_table TEXT, source_id TEXT, source_revision INTEGER DEFAULT 0,
+                   redacted INTEGER NOT NULL DEFAULT 0, has_full_text INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE event_texts (event_id INTEGER PRIMARY KEY, content TEXT NOT NULL);
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO sessions VALUES ('conv:node-et', 'project-p1', 'p1', 'Proj1', 'node-et', NULL, 'NodeET', 'conversation', $now, $now, 1, 0, 0);
+                 INSERT INTO events (id, session_id, seq, ts, role, kind, content, has_full_text)
+                 VALUES (7, 'conv:node-et', 1, $now, 'user', 'text', 'Short preview', 1);
+                 INSERT INTO event_texts (event_id, content) VALUES (7, 'Full_Uncompressed_Legacy_Payload_999');
+                 INSERT INTO meta (key, value) VALUES ('sync_cursor:message_rowid', '42');",
+            )?
+        }
+        let mdb = mem_dom_open_db(data_dir)?
+        defer mdb.close_quiet()
+        assert !std.sys.Fs.exists("$data_dir/memory.sqlite")?
+        let ev_id = mdb.query_i64("SELECT id FROM memory_events WHERE session_id = 'conv:node-et' LIMIT 1;")?
+        let ev_txt = mem_read_event_text(mdb, ["project:p1"], ev_id)? ?? ""
+        assert ev_txt.contains("Full_Uncompressed_Legacy_Payload_999")
+        assert mem_read_cursor(mdb, "message")?.last_rowid == 42i64
+
+        // 2. #26 #7 & #8: Multi-block `session_entry` structural decode (skipping thinking & dup text),
+        //    chronological merge-sort with `message`, and bare `message.id` `exclude_source_id` self-exclusion!
+        let _ = host_db_create_project(host_db, "p1", "Proj1", std.path.join(data_dir, "p1"), now)?
+        let _ = host_db_ensure_default_agent(host_db, "ag-1", "Ag1", "claude", now)?
+        host_db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, archived, history_revision, created_at, updated_at) VALUES
+               ('c-mb', 'p1', 'group', 'MultiBlock', 'project', 0, 1, $now, $now);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, created_at, updated_at) VALUES
+               ('s-mb', 'ag-1', 'c-mb', 'claude', '/tmp/p1', 'chat', $now, $now);
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at, updated_at) VALUES
+               ('m-self-1', 'c-mb', 1, 'message', 'user', 'Check unique_self_excl_omega architecture please', '{}', 'done', $now + 100, $now + 100),
+               ('m-reply-2', 'c-mb', 2, 'message', 'agent', 'Final assistant reply after tool run', '{}', 'done', $now + 300, $now + 300);
+             INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+               ('s-mb', 1, 'se-mb-1', '{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"PRIVATE_THOUGHT_MUST_SKIP\"},{\"type\":\"text\",\"text\":\"DUP_ASSISTANT_TEXT_MUST_SKIP\"},{\"type\":\"tool_use\",\"name\":\"edit_file\",\"input\":{\"path\":\"src/a_b.blood\"}},{\"type\":\"tool_use\",\"name\":\"edit_file\",\"input\":{\"path\":\"src/axb.blood\"}},{\"type\":\"tool_use\",\"name\":\"run_cmd\",\"input\":{\"command\":\"blood check\"}}]}', $now + 200);",
+        )?
+        // Reset message cursor to 0 so our new test messages (rowid < 42) sync cleanly
+        mdb.exec("UPDATE memory_cursor SET last_rowid = 0 WHERE source_name = 'message';")?
+        let _ = mem_sync_from_host(host_db, mdb, .None)?
+
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%PRIVATE_THOUGHT_MUST_SKIP%';")? == 0
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%DUP_ASSISTANT_TEXT_MUST_SKIP%';")? == 0
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE session_id = 'conv:c-mb' AND kind = 'tool_call';")? == 3
+        // Chronological order: m-self-1 (ts+100) < tool_calls (ts+200) < m-reply-2 (ts+300)
+        let seq_u = mdb.query_i64("SELECT seq FROM memory_events WHERE session_id = 'conv:c-mb' AND source_session_id = 'm-self-1';")?
+        let seq_t = mdb.query_i64("SELECT MIN(seq) FROM memory_events WHERE session_id = 'conv:c-mb' AND kind = 'tool_call';")?
+        let seq_a = mdb.query_i64("SELECT seq FROM memory_events WHERE session_id = 'conv:c-mb' AND source_session_id = 'm-reply-2';")?
+        assert seq_u < seq_t && seq_t < seq_a
+
+        // Bare `message.id` self-exclusion in `mem_precheck`
+        let pc_with = mem_precheck(mdb, MemPrecheckOptions {
+            authorized_scopes: ["project:p1"],
+            query: "unique_self_excl_omega",
+            current_session_id: .None,
+            exclude_source_id: .None,
+            exclude_recent: 0u32,
+            max_clues: 3u32,
+            max_tokens: 300u32,
+        })?
+        assert pc_with.clues.len() == 1u64
+        let pc_excl = mem_precheck(mdb, MemPrecheckOptions {
+            authorized_scopes: ["project:p1"],
+            query: "unique_self_excl_omega",
+            current_session_id: .None,
+            exclude_source_id: .Some("m-self-1"),
+            exclude_recent: 0u32,
+            max_clues: 3u32,
+            max_tokens: 300u32,
+        })?
+        assert pc_excl.clues.is_empty()
+
+        // 3. #26 #9, #11, #13: Key redaction + `memory_hot_cache_ext` + SQL JOIN duplicate cols + ALL 9 canonical MCP tools + `isCurrentSession` + legacy `project-p1` note update
+        mem_set_hot_cache(mdb, MemHotCacheInput {
+            scope: "project-p1",
+            id: "hc-key-redact",
+            key: "secret ghp_1234567890abcdef1234567890abcdef1234",
+            value: "safe value",
+            source_event_ids: "[]",
+            now_ms: now + 400,
+        })?
+        let saved_key = host_sql_query_opt_text_1(mdb, "SELECT cache_key FROM memory_hot_cache WHERE id = ?1;", "hc-key-redact")? ?? ""
+        assert !saved_key.contains("ghp_1234567890")
+        assert mdb.query_i64("SELECT created_at FROM memory_hot_cache WHERE id = 'hc-key-redact';")? == now + 400
+
+        // Insert a raw legacy `project-p1` hot_cache row to verify `removeNote` & `restoreNote` match via `IN (...)` & `changes() > 0`
+        mdb.exec(
+            "INSERT INTO memory_hot_cache (id, scope, cache_key, value, source_event_ids, hit_count, status, created_at, updated_at)
+             VALUES ('hc-dash-1', 'project-p1', 'dash_k', 'dash_v', '[]', 0, 'active', $now, $now);",
+        )?
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(host_db, move rt) }
+        let caller = w3c9_caller(now + 410)
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "removeNote",
+            "{\"scope\":\"project:p1\",\"id\":\"hc-dash-1\"}", caller, now + 411,
+        ) is .Some(.Ok { .. })
+        assert (host_sql_query_opt_text_1(mdb, "SELECT status FROM memory_hot_cache WHERE id = ?1;", "hc-dash-1")? ?? "") == "invalidated"
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "restoreNote",
+            "{\"scope\":\"project:p1\",\"id\":\"hc-dash-1\"}", caller, now + 412,
+        ) is .Some(.Ok { .. })
+        assert (host_sql_query_opt_text_1(mdb, "SELECT status FROM memory_hot_cache WHERE id = ?1;", "hc-dash-1")? ?? "") == "active"
+
+        // SQL JOIN with duplicate `id` columns, `s.id, e.*`, implicit alias `COUNT(*) cnt`, and `v_hot_cache` (`memory_hot_cache_ext`)
+        let mdb_path = mem_dom_db_path(data_dir)
+        let join_res = mem_sql_query_readonly(
+            mdb_path, ["project:p1"],
+            "SELECT s.id, e.id, COUNT(*) cnt FROM v_sessions s JOIN v_events e ON e.session_id = s.id GROUP BY s.id, e.id LIMIT 2",
+            .Some(10i64),
+        )
+        assert join_res is .Ok(_)
+        if join_res is .Ok(jr) {
+            assert jr.contains("\"id\"") && jr.contains("\"id_2\"") && jr.contains("\"cnt\"")
+        }
+        let star_res = mem_sql_query_readonly(
+            mdb_path, ["project:p1"],
+            "SELECT s.id, e.* FROM v_sessions s JOIN v_events e ON e.session_id = s.id LIMIT 1",
+            .Some(5i64),
+        )
+        assert star_res is .Ok(_)
+        let hc_sql = mem_sql_query_readonly(
+            mdb_path, ["project:p1"],
+            "SELECT id, cache_key, created_at FROM v_hot_cache WHERE id = 'hc-dash-1'",
+            .Some(5i64),
+        )
+        assert hc_sql is .Ok(_)
+        if hc_sql is .Ok(hr) { assert hr.contains("\"cache_key\":\"dash_k\"") }
+
+        // #124 #1: `GROUP BY <alias> HAVING <alias> ORDER BY <alias> DESC` MUST preserve user aliases!
+        let grp_sql = mem_sql_query_readonly(
+            mdb_path, ["project:p1"],
+            "SELECT kind AS k, COUNT(*) AS cnt FROM v_events GROUP BY k HAVING cnt >= 1 ORDER BY cnt DESC",
+            .Some(10i64),
+        )
+        assert grp_sql is .Ok(_)
+        if grp_sql is .Ok(gr) {
+            assert gr.contains("\"k\":\"tool_call\"") && gr.contains("\"cnt\":3")
+        }
+
+        // ALL 9 canonical legacy MCP tools registered + callable + `isCurrentSession: true`
+        let mcp_srv = HostMcpServer.new("memory", .Memory, .Some("Memory log tools"), "tok-w3c9-reg")?
+        domain_memory_register_mcp_tools(mut mcp_srv)?
+        let mcp_ctx = MemMcpContext {
+            authorized_scopes: ["project:p1"],
+            write_scope: "project:p1",
+            current_session_id: .Some("conv:c-mb"),
+        }
+        let no_db_reg: Option<SqliteDb> = .None
+        defer { if move no_db_reg is .Some(d) { d.close_quiet() } }
+        let tlist_out = mcp_srv.route_jsonrpc_with(
+            no_db_reg, "br-reg", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+            now + 430,
+            { name, args => domain_memory_handle_mcp_tool(host_db, data_dir, mcp_ctx, name, args, now + 430) },
+        )
+        assert tlist_out.status_code == 200u16
+        let tlist = tlist_out.body
+        for tname in [
+            "memory_overview", "memory_sessions_list", "memory_search", "memory_read",
+            "memory_file_history", "memory_failures", "memory_query", "memory_cache_set", "memory_cache_invalidate",
+        ] {
+            assert tlist.contains(tname)
+        }
+        let ov_r = domain_memory_handle_mcp_tool(host_db, data_dir, mcp_ctx, "memory_overview", "{}", now + 431)
+        assert ov_r is .Some(HostMcpToolCallResult { is_error: false, .. })
+        let sl_r = domain_memory_handle_mcp_tool(host_db, data_dir, mcp_ctx, "memory_sessions_list", "{}", now + 432)
+        assert sl_r is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if sl_r is .Some(s) { assert s.content_json.contains("\\\"isCurrentSession\\\":true") }
+        // #124 #4: `memory_file_history` MUST escape `_`/`%`/`\` wildcards in LIKE suffix match!
+        let fh_r = domain_memory_handle_mcp_tool(host_db, data_dir, mcp_ctx, "memory_file_history", "{\"file_path\":\"a_b.blood\"}", now + 433)
+        assert fh_r is .Some(HostMcpToolCallResult { is_error: false, .. })
+        if fh_r is .Some(f) {
+            assert f.content_json.contains("src/a_b.blood")
+            assert !f.content_json.contains("src/axb.blood")
+        }
+        let fl_r = domain_memory_handle_mcp_tool(host_db, data_dir, mcp_ctx, "memory_failures", "{}", now + 434)
+        assert fl_r is .Some(HostMcpToolCallResult { is_error: false, .. })
+        let cs_r = domain_memory_handle_mcp_tool(host_db, data_dir, mcp_ctx, "memory_cache_set", "{\"key\":\"canon_k\",\"value\":\"canon_v\"}", now + 435)
+        assert cs_r is .Some(HostMcpToolCallResult { is_error: false, .. })
+        let canon_id = host_sql_query_opt_text_1(mdb, "SELECT id FROM memory_hot_cache WHERE cache_key = ?1 LIMIT 1;", "canon_k")? ?? ""
+        assert !canon_id.is_empty()
+        let ci_r = domain_memory_handle_mcp_tool(host_db, data_dir, mcp_ctx, "memory_cache_invalidate", "{\"id\":${std.json.encode<str>(canon_id)}}", now + 436)
+        assert ci_r is .Some(HostMcpToolCallResult { is_error: false, .. })
+        assert (host_sql_query_opt_text_1(mdb, "SELECT status FROM memory_hot_cache WHERE id = ?1;", canon_id)? ?? "") == "invalidated"
+
+        // 4. #26 #12: `task_activity` PM 025 tail-reuse repair > 256 rows paginates cleanly in ASC seq order
+        host_db.exec(
+            "INSERT INTO task (id, project_id, title, description, archived_at, created_at, updated_at)
+             VALUES ('t-rep', 'p1', 'BigTask', 'Big task desc', NULL, $now, $now);",
+        )?
+        host_db.with_transaction() {
+            for ai in 1..=265 {
+                let id_s = "ta-big-$ai"
+                let ts_i = now + 500 + ai.to_i64()
+                host_db.exec(
+                    "INSERT INTO task_activity (id, task_id, kind, actor, body, created_at)
+                     VALUES ('$id_s', 't-rep', 'comment', 'user', 'Initial big activity $ai', $ts_i);",
+                )?
+            }
+        }?
+        let _ = mem_sync_from_host(host_db, mdb, .None)?
+        // Delete & reuse rowid 1 AND last rowid (265) to trigger multi-page repair (>256 rows)!
+        let max_ta_rid = host_db.query_i64("SELECT MAX(rowid) FROM task_activity;")?
+        let min_ta_rid = host_db.query_i64("SELECT MIN(rowid) FROM task_activity;")?
+        host_db.exec(
+            "DELETE FROM task_activity WHERE rowid IN ($min_ta_rid, $max_ta_rid);
+             INSERT INTO task_activity (rowid, id, task_id, kind, actor, body, created_at) VALUES
+               ($min_ta_rid, 'ta-rep-head', 't-rep', 'comment', 'user', 'Head_Page2_Repaired_Marker', $now + 900),
+               ($max_ta_rid, 'ta-rep-tail', 't-rep', 'comment', 'user', 'Tail_Page1_Repaired_Marker', $now + 901);",
+        )?
+        // Page 1 (256 rows from tail) captures tail and advances `repair_through`; Page 2 captures head!
+        let _ = mem_sync_from_host(host_db, mdb, .None)?
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%Tail_Page1_Repaired_Marker%';")? == 1
+        assert mem_read_cursor(mdb, "task_activity")?.repair_through > 0i64
+        let _ = mem_sync_from_host(host_db, mdb, .None)?
+        assert mdb.query_i64("SELECT COUNT(*) FROM memory_events WHERE content LIKE '%Head_Page2_Repaired_Marker%';")? == 1
+        assert mem_read_cursor(mdb, "task_activity")?.repair_through == 0i64
+
+        // 5. #26 #10 & #124 #2: `leader.memory` precedence over stale `memory.logIndexEnabled`,
+        //    AND paused log index STILL hides archived `task:*`!
+        let _ = host_db_set_setting(host_db, "memory.logIndexEnabled", "true", now + 948)?
+        let _ = host_db_set_setting(host_db, "leader.memory", "{\"enabled\":false,\"provider\":\"mastra\",\"logIndexEnabled\":false,\"revision\":1}", now + 949)?
+        assert !mem_log_index_is_enabled(host_db)?
+        assert mem_resolve_mcp_scopes(host_db, .ProjectChat, .Some("c-mb"), .None, "ag-1")? is .None
+
+        let _ = host_db_set_setting(host_db, "leader.memory", "{\"enabled\":false,\"provider\":\"sqlite\",\"revision\":2}", now + 949)?
+        assert !mem_log_index_is_enabled(host_db)?
+
+        let _ = host_db_set_setting(host_db, "memory.logIndexEnabled", "false", now + 950)?
+        let _ = host_db_set_setting(host_db, "leader.memory", "{\"enabled\":false,\"provider\":\"mastra\",\"logIndexEnabled\":true,\"revision\":3}", now + 950)?
+        assert mem_log_index_is_enabled(host_db)?
+        assert mem_resolve_mcp_scopes(host_db, .ProjectChat, .Some("c-mb"), .None, "ag-1")?.is_some()
+
+        let _ = host_db_set_setting(host_db, "leader.memory", "{\"enabled\":false,\"provider\":\"mastra\",\"logIndexEnabled\":false,\"revision\":4}", now + 950)?
+        host_db.exec("UPDATE task SET archived_at = ${now + 951} WHERE id = 't-rep';")?
+        let _ = domain_memory_dispatch(
+            host_db, mut rt, "memory", "overview", "{}", caller, now + 952,
+        )
+        assert mdb.query_i64("SELECT archived FROM memory_sessions WHERE id = 'task:t-rep';")? == 1i64
+    }
+}
+
+// ============================================================================
+// TEST 9: Wave 2 P0 DoS (`redact_url_creds` O(N) on 200 KiB) & Chunked Overflow
+// ============================================================================
+
+test "W3C9 Wave 2: O(N) redact_url_creds on 200 KiB contiguous blob & overflow-safe chunked HTTP" {
+    provide { std.sys.Host } {
+        // 1. 200 KiB contiguous base64/alphanumeric blob MUST complete in linear time (was 14,350 ms O(N²))!
+        let blob_b = std.bytes.Bytes.with_capacity(204_800u64)
+        let chunk64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
+        for _ in 0..3200 {
+            blob_b.push_str(chunk64)
+        }
+        let clean_blob = blob_b.into_str_lossy()
+        assert clean_blob.len() == 204_800u64
+
+        let t0 = std.sys.Clock.now()
+        let clean_res = mem_redact_secrets(clean_blob)
+        let elapsed_clean_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert !clean_res.redacted
+        assert clean_res.text.len() == clean_blob.len()
+        assert elapsed_clean_ms < 500u64
+
+        // 2. Embedded URL creds (including digit-prefixed `123postgres://...`) inside a 200 KiB blob are redacted fast!
+        let mixed_b = std.bytes.Bytes.with_capacity(210_000u64)
+        mixed_b.push_str(clean_blob)
+        mixed_b.push_str(" https://alice:s3cr3t_pw@api.example.com/v1 ")
+        mixed_b.push_str("123postgres://dbuser:top_secret_99@10.0.0.1/app ")
+        mixed_b.push_str("https://public.example.com/no-creds")
+        let mixed = mixed_b.into_str_lossy()
+
+        let t1 = std.sys.Clock.now()
+        let mixed_res = mem_redact_secrets(mixed)
+        let elapsed_mixed_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+        assert mixed_res.redacted
+        assert elapsed_mixed_ms < 500u64
+        assert mixed_res.text.contains("https://alice:[REDACTED]@api.example.com/v1")
+        assert !mixed_res.text.contains("s3cr3t_pw")
+        assert mixed_res.text.contains("123postgres://dbuser:[REDACTED]@10.0.0.1/app")
+        assert !mixed_res.text.contains("top_secret_99")
+        assert mixed_res.text.contains("https://public.example.com/no-creds")
+
+        // 3. Overflow-safe RFC 9112 chunked response decoding in `mem_parse_http_response` (`#154` #3)
+        let bad_chunked = host_str_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhello\r\n0\r\n\r\n")
+        assert mem_parse_http_response(bad_chunked) is .Err(_)
+        let ok_chunked = host_str_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        let parsed = mem_parse_http_response(ok_chunked)
+        assert parsed is .Ok((200u16, "hello"))
+    }
+}

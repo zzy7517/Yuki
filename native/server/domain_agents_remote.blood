@@ -31,6 +31,11 @@ priv fn da_filter_valid_agent_runtimes(raw_ids: Vec<str>) -> Vec<str> {
 }
 
 priv fn da_inventory_inst_detail(inst: std.json.Cursor) -> Option<str> {
+    let kind = acp_json_opt_str(inst, "kind") ?? ""
+    if kind != "available" {
+        if acp_json_opt_str(inst, "detail") is .Some(v) && !v.is_empty() { return .Some(v) }
+        if acp_json_opt_str(inst, "reason") is .Some(v) && !v.is_empty() { return .Some(v) }
+    }
     if acp_json_opt_str(inst, "command") is .Some(v) && !v.is_empty() { return .Some(v) }
     if acp_json_opt_str(inst, "detail") is .Some(v) && !v.is_empty() { return .Some(v) }
     if acp_json_opt_str(inst, "reason") is .Some(v) && !v.is_empty() { return .Some(v) }
@@ -73,9 +78,9 @@ priv fn da_remote_fetch_models_json(
     inst_raw_opt: Option<str>,
     fresh: bool,
     timeout_ms: u64,
-) -> (str, Option<str>) needs { std.sys.Clock } {
+) -> (str, Option<str>, Option<str>, Option<str>) needs { std.sys.Clock } {
     if timeout_ms == 0u64 || client.is_ended() || !client.has_capability("runtime.models") {
-        return ("[]", .None)
+        return ("[]", .None, .None, .None)
     }
     let pw = std.json.Writer.with_capacity(192)
     pw.begin_object()
@@ -89,23 +94,51 @@ priv fn da_remote_fetch_models_json(
     pw.end_object()
     let mraw = match client.rpc_call("runtime.models", pw.finish(), timeout_ms) {
         .Ok(r) => r,
-        .Err(_) => return ("[]", .None),
+        .Err(err) => {
+            let lower = host_ascii_lower(err.message)
+            if lower.contains("timeout") || lower.contains("timed out") {
+                return ("[]", .Some("error"), .Some(err.message), .Some("probe_timeout"))
+            }
+            return ("[]", .None, .None, .None)
+        },
     }
     let trimmed = mraw.trim()
     if trimmed.is_empty() || trimmed.byte(0) != '{' {
-        return ("[]", .None)
+        return ("[]", .None, .None, .None)
     }
     let cur = std.json.Cursor.new(trimmed)
-    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return ("[]", .None) }
-    if acp_json_opt_str(doc, "status") == .Some("unauthenticated") { return ("[]", .Some("unauthenticated")) }
-    if acp_json_opt_str(doc, "status") == .Some("unavailable") { return ("[]", .Some("error")) }
-    let .Some(models_cur) = acp_json_opt_field(doc, "models") else { return ("[]", .None) }
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return ("[]", .None, .None, .None) }
+    let msg_opt: Option<str> = match acp_json_opt_str(doc, "message") {
+        .Some(m) if !m.trim().is_empty() => .Some(m.trim()),
+        _ => match acp_json_opt_str(doc, "detail") {
+            .Some(d) if !d.trim().is_empty() => .Some(d.trim()),
+            _ => .None,
+        },
+    }
+    let ec_opt: Option<str> = match acp_json_opt_str(doc, "errorCode") {
+        .Some(ec) if !ec.trim().is_empty() => .Some(ec.trim()),
+        _ => .None,
+    }
+    if acp_json_opt_str(doc, "status") == .Some("unauthenticated") {
+        return ("[]", .Some("unauthenticated"), msg_opt, ec_opt)
+    }
+    if acp_json_opt_str(doc, "status") == .Some("unavailable") {
+        let inferred_ec: Option<str> = match ec_opt {
+            .Some(ec) => .Some(ec),
+            .None => {
+                let low = host_ascii_lower(msg_opt ?? "")
+                .Some(if low.contains("timeout") || low.contains("timed out") { "probe_timeout" } else { "probe_failed" })
+            },
+        }
+        return ("[]", .Some("error"), msg_opt, inferred_ec)
+    }
+    let .Some(models_cur) = acp_json_opt_field(doc, "models") else { return ("[]", .None, .None, .None) }
     if acp_json_kind_or_null(models_cur) != .Array {
-        return ("[]", .None)
+        return ("[]", .None, .None, .None)
     }
     match try acp_cursor_raw_str(models_cur) {
-        .Ok(arr_json) if !arr_json.is_empty() => (arr_json, .None),
-        _ => ("[]", .None),
+        .Ok(arr_json) if !arr_json.is_empty() => (arr_json, .None, .None, .None),
+        _ => ("[]", .None, .None, .None),
     }
 }
 
@@ -129,15 +162,19 @@ priv fn da_write_enriched_remote_meta(
     doc: std.json.Cursor,
     runtime_id: str,
     inst_cur_opt: Option<std.json.Cursor>,
+    override_error_code: Option<str> = .None,
 ) {
-    let err_code: Option<str> = match acp_json_opt_str(doc, "errorCode") {
+    let err_code: Option<str> = match override_error_code {
         .Some(ec) if !ec.trim().is_empty() => .Some(ec.trim()),
-        _ => match inst_cur_opt {
-            .Some(ic) => match acp_json_opt_str(ic, "errorCode") {
-                .Some(ec) if !ec.trim().is_empty() => .Some(ec.trim()),
-                _ => .None,
+        _ => match acp_json_opt_str(doc, "errorCode") {
+            .Some(ec) if !ec.trim().is_empty() => .Some(ec.trim()),
+            _ => match inst_cur_opt {
+                .Some(ic) => match acp_json_opt_str(ic, "errorCode") {
+                    .Some(ec) if !ec.trim().is_empty() => .Some(ec.trim()),
+                    _ => .None,
+                },
+                .None => .None,
             },
-            .None => .None,
         },
     }
     if err_code is .Some(ec) { w.field_str("errorCode", ec) }
@@ -212,12 +249,19 @@ priv fn da_normalize_remote_runtime_info(
         let pending = acp_json_bool_or(doc, "modelsPending", false)
         let join = pending && !fallback_id.is_empty() && models_timeout_ms > 0u64
         let models_json = inline_models_opt ?? "[]"
+        let model_err_code: Option<str> = .None
         if status == "available" && has_list_models && (join || !has_inline || (fresh && !inline_fresh && !pending)) {
-            let (models, failure) = da_remote_fetch_models_json(mut client, id, inst_raw_opt, fresh && !join, models_timeout_ms)
+            let (models, failure, fail_detail, fail_ec) = da_remote_fetch_models_json(mut client, id, inst_raw_opt, fresh && !join, models_timeout_ms)
             if models != "[]" || models_json == "[]" { models_json = models }
             if failure is .Some(st) && (st == "unauthenticated" || models_json == "[]") {
                 status = st
                 models_json = "[]"
+                if fail_detail is .Some(fd) && !fd.is_empty() {
+                    detail = .Some(fd)
+                }
+                if fail_ec is .Some(fec) && !fec.is_empty() {
+                    model_err_code = .Some(fec)
+                }
             }
         }
 
@@ -230,7 +274,7 @@ priv fn da_normalize_remote_runtime_info(
         if detail is .Some(d) && !d.is_empty() { w.field_str("detail", d) }
         if status == "available" { w.field_bool("canLead", domain_agents_can_lead(id)) }
         if pending && !join { w.field_bool("modelsPending", true) }
-        da_write_enriched_remote_meta(mut w, doc, id, .Some(inst_cur))
+        da_write_enriched_remote_meta(mut w, doc, id, .Some(inst_cur), model_err_code)
         w.key("models")
         w.raw(models_json) ?? { w.begin_array(); w.end_array() }
         w.end_object()
@@ -504,7 +548,7 @@ pub fn da_forward_remote_configure_runtime(
         return .Err { message: "invalid configureRuntime arguments", problem_code: .Some("bad_request") }
     }
     let runtime_id = (acp_json_opt_str(doc, "runtime") ?? (acp_json_opt_str(doc, "runtimeId") ?? "")).trim()
-    if runtime_id.is_empty() || !domain_agents_is_valid_runtime(runtime_id) {
+    if runtime_id.is_empty() || !domain_agents_is_valid_runtime(runtime_id) || da_is_unsupported_runtime(runtime_id) {
         return .Err { message: "unknown runtime '$runtime_id'", problem_code: .Some("unknown_runtime") }
     }
     let test_only = match host_json_opt_bool_checked(doc, "testOnly") {

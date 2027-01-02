@@ -1209,3 +1209,138 @@ test "ACP terminal usage reconciles cache and reasoning according to the reporti
         r#"{"usage":{"inputTokens":1,"outputTokens":2,"totalTokens":3,"cachedReadTokens":-1}}"#,
     ] { assert acp_prompt_usage(.Standard, std.json.Cursor.new(raw)).is_none() }
 }
+
+test "Swarm regressions: outputSchema metadata, ext_goal status/budget, agent_image chunk, and plan signal" {
+    let caps = acp_parse_initialize_result("{\"protocolVersion\":1,\"agentCapabilities\":{}}")?
+    caps.goal = true
+    caps.features.insert("controlActions.set", "true")
+    let m = AcpSessionMachine.new("h-acp-reg", caps.clone())
+    m.native_id = "nat-acp-reg"
+
+    // 1. `acp_prompt_metadata` forwards `outputSchema` (top-level or nested under `options`) and rejects non-object (#28 #3).
+    let meta1 = acp_prompt_metadata(caps, std.json.Cursor.new(r#"{"outputSchema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}"#))?
+    assert meta1.contains("\"outputSchema\":{\"type\":\"object\"")
+    let meta2 = acp_prompt_metadata(caps, std.json.Cursor.new(r#"{"options":{"outputSchema":{"type":"object"}}}"#))?
+    assert meta2.contains("\"outputSchema\":{\"type\":\"object\"}")
+    assert (try acp_prompt_metadata(caps, std.json.Cursor.new(r#"{"outputSchema":"bad"}"#))).is_err()
+
+    // 2. `plan_control(..., "goal", ...)` preserves `status` and `tokenBudget` (#28 #17).
+    let (goal_rpc, _) = m.plan_control(7u64, "goal", std.json.Cursor.new(r#"{"action":"set","objective":"Ship it","status":"paused","tokenBudget":12345}"#))?
+    assert goal_rpc.contains("\"method\":\"_lody/session/goal\"")
+    assert goal_rpc.contains("\"objective\":\"Ship it\"")
+    assert goal_rpc.contains("\"status\":\"paused\"")
+    assert goal_rpc.contains("\"tokenBudget\":12345")
+
+    // 3. `handle_update_params` emits `agent_image` signal for `type: "image"` content chunks (#39 #30)
+    //    and `plan` signal for `sessionUpdate: "plan"` (#28 #15).
+    let img_evs = m.handle_update_params(
+        r#"{"sessionId":"nat-acp-reg","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}}}"#,
+        1000u64,
+    )?
+    assert img_evs.len() == 1u64
+    assert img_evs[0].payload is .Signal { name: "agent_image", data } && data.contains("iVBORw0KGgo=")
+
+    let plan_evs = m.handle_update_params(
+        r#"{"sessionId":"nat-acp-reg","update":{"sessionUpdate":"plan","entries":[{"content":"Run tests","status":"in_progress"}]}}"#,
+        1001u64,
+    )?
+    assert plan_evs.len() == 1u64
+    assert plan_evs[0].payload is .Signal { name: "plan", data } && data.contains("Run tests")
+}
+
+test "Wave 2 regression: AcpClient.poll_events drains >256 KiB multi-chunk stdout line in one tick (#156 #2)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-bigline")?
+        defer tmp.close_quiet()
+        let big_file = std.path.join(tmp.path(), "big-chunk.jsonl")
+        let payload = std.bytes.Bytes.with_capacity(270_000)
+        payload.push_str(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"big-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":""#)
+        for _ in 0..262_144 {
+            payload.push_byte('x')
+        }
+        payload.push_str(r#""}}}}"#)
+        payload.push_byte('\n')
+        payload.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+        std.sys.Fs.write(big_file, payload.view_of().to_vec())?
+
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"big-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      cat "$YUKI_BIG_FILE"
+      ;;
+  esac
+done
+"#
+        let reg = DriverRegistry.new()
+        let req = acp_test_base_req("host-bigline", tmp.path())
+        req.env_pairs = ["YUKI_BIG_FILE=$big_file"]
+        let (cli, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 5000)?
+        let p_res = try cli.start_prompt("t-big", "go")
+        if p_res is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 150)
+            fail err
+        }
+        // Wait briefly for `cat` to fill pipe buffer, then drain in at most 4 ticks (vs 33+ ticks at 8 KiB/tick!).
+        let total_text: u64 = 0u64
+        let saw_done = false
+        let ticks: u64 = 0u64
+        let deadline = std.sys.Clock.now() + 4_000_000_000u64
+        while !saw_done && std.sys.Clock.now() < deadline {
+            let evs = cli.poll_events(50)
+            if !evs.is_empty() {
+                ticks += 1u64
+            }
+            for i in 0..evs.len() {
+                if evs[i].payload is .TextDelta { text } {
+                    total_text += text.len()
+                }
+                if evs[i].payload is .TurnEnded { status: "completed", .. } {
+                    saw_done = true
+                }
+            }
+        }
+        let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "disposed", 150)
+        assert saw_done
+        assert total_text == 262_144u64
+        assert ticks <= 4u64
+    }
+}
+
+test "Wave 2 perf: acp_decode_line_from cursor drains burst + partial tail + framing cap without per-line memmove (#202)" {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..500 {
+        buf.push_str("{\"n\":$i}\r\n")
+    }
+    buf.push_str("{\"partial\":1")
+    let off: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        let .Ready { line, consumed } = acp_decode_line_from(buf, off, ACP_MAX_LINE_BYTES)? else { break }
+        assert line == "{\"n\":$count}"
+        off += consumed
+        count += 1u64
+    }
+    assert count == 500u64
+    assert off < buf.len()
+    buf.consume(off)
+    assert buf.len() == 12u64
+    buf.push_str("}\n")
+    let .Ready { line: tail_line, consumed: tail_c } = acp_decode_line_from(buf, 0u64, ACP_MAX_LINE_BYTES)? else {
+        assert false; return
+    }
+    assert tail_line == "{\"partial\":1}"
+    assert tail_c == buf.len()
+    // Enforces line-length cap relative to `from` offset (not buffer start).
+    let cap_buf = std.bytes.Bytes.new()
+    cap_buf.push_str("ok\n123456789\n")
+    let .Ready { line: l0, consumed: c0 } = acp_decode_line_from(cap_buf, 0u64, 5u64)? else { assert false; return }
+    assert l0 == "ok"
+    assert (try acp_decode_line_from(cap_buf, c0, 5u64)).is_err()
+}

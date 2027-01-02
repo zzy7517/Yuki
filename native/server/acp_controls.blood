@@ -29,7 +29,12 @@ priv fn ext_goal(caps: DriverCapabilities, args: std.json.Cursor, prompt: bool) 
     w.begin_object()
     if prompt { w.field_u64("version",1) }
     w.field_str("action",action)
-    if action == "set" { w.field_str("objective",ext_required(args,"objective")?) }
+    if action == "set" {
+        w.field_str("objective",ext_required(args,"objective")?)
+        let st = ext_str(args,"status")
+        if !st.is_empty() { w.field_str("status",st) }
+        if acp_json_opt_i64(args,"tokenBudget") is .Some(bg) { w.field_i64("tokenBudget",bg) }
+    }
     w.end_object()
     w.finish()
 }
@@ -46,12 +51,33 @@ pub fn acp_prompt_params(native: str, text: str, metadata: str) -> str {
 }
 
 pub fn acp_prompt_metadata(caps: DriverCapabilities, args: std.json.Cursor) -> str fails { ServerError } {
-    let meta = ""
-    if acp_json_opt_field(args,"goal") is .Some(goal) {
-        let action = ext_goal(caps,goal,true)?
-        meta = "{\"goalControl\":$action}"
+    let goal_json: Option<str> = if acp_json_opt_field(args, "goal") is .Some(goal) {
+        .Some(ext_goal(caps, goal, true)?)
+    } else {
+        .None
     }
-    meta
+    let schema_cur: Option<std.json.Cursor> = match acp_json_opt_field(args, "outputSchema") {
+        .Some(s) => .Some(s),
+        .None => match acp_json_opt_field(args, "options") {
+            .Some(opts) => acp_json_opt_field(opts, "outputSchema"),
+            .None => .None,
+        },
+    }
+    let schema_json: Option<str> = match schema_cur {
+        .Some(s) if acp_json_kind_or_null(s) == .Object => .Some(ext_raw(s)),
+        .Some(s) if acp_json_kind_or_null(s) == .Null => .None,
+        .Some(_) => fail ServerError.InvalidArg { detail: "outputSchema must be a JSON object" },
+        .None => .None,
+    }
+    if goal_json.is_none() && schema_json.is_none() {
+        return ""
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    if goal_json is .Some(g) { w.field_raw("goalControl", g) ?? () }
+    if schema_json is .Some(s) { w.field_raw("outputSchema", s) ?? () }
+    w.end_object()
+    w.finish()
 }
 
 pub fn AcpSessionMachine.plan_control(
@@ -238,8 +264,10 @@ pub fn AcpSessionMachine.control_response(
 pub fn acp_open_options(c: std.json.Cursor, task_shim: Vec<str>) -> str {
     let w = std.json.Writer.with_capacity(128)
     w.begin_object()
-    for key in ["originProjectPath","forkNativeId","forkTurnId","configOptionValues","enableStandardExperimental"] {
-        if acp_json_opt_field(c,key) is .Some(value) { w.field_raw(key,ext_raw(value)) ?? () }
+    for key in ["originProjectPath","forkNativeId","forkTurnId","configOptionValues","enableStandardExperimental","outputSchema"] {
+        if acp_json_opt_field(c,key) is .Some(value) && acp_json_kind_or_null(value) != .Null {
+            w.field_raw(key,ext_raw(value)) ?? ()
+        }
     }
     if !task_shim.is_empty() {
         w.key("mcpServers")

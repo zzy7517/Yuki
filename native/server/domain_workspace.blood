@@ -97,62 +97,6 @@ pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
 // String / JSON / Path Helpers
 // ============================================================================
 
-priv fn dws_utf8_char_width(lead: u8) -> u64 {
-    if lead < 0x80u8 { return 1 }
-    if (lead & 0xE0u8) == 0xC0u8 { return 2 }
-    if (lead & 0xF0u8) == 0xE0u8 { return 3 }
-    if (lead & 0xF8u8) == 0xF0u8 { return 4 }
-    1
-}
-
-/// Floors `max_len` to a valid UTF-8 character boundary within `bytes` so truncation
-/// never splits a multi-byte UTF-8 sequence or emits U+FFFD.
-priv fn dws_utf8_floor_bytes(bytes: [u8], max_len: u64) -> u64 {
-    let n = bytes.len()
-    let end = if max_len > n { n } else { max_len }
-    if end == 0 || end == n {
-        return end
-    }
-    // Walk back past any trailing continuation bytes (10xxxxxx) to the leading byte.
-    let lead_pos = end
-    while lead_pos > 0 && (bytes[lead_pos - 1] & 0xC0u8) == 0x80u8 {
-        lead_pos -= 1
-    }
-    if lead_pos == 0 {
-        return 0
-    }
-    let start = lead_pos - 1
-    let w = dws_utf8_char_width(bytes[start])
-    if start + w > end {
-        start
-    } else {
-        end
-    }
-}
-
-/// Floors `max_end` (relative to `start`) to a valid UTF-8 character boundary within `s`.
-priv fn dws_utf8_floor_str(s: str, start: u64, max_end: u64) -> u64 {
-    let n = s.len()
-    let end = if max_end > n { n } else { max_end }
-    if end <= start || end == n {
-        return end
-    }
-    let lead_pos = end
-    while lead_pos > start && (s.byte(lead_pos - 1) & 0xC0u8) == 0x80u8 {
-        lead_pos -= 1
-    }
-    if lead_pos <= start {
-        return start
-    }
-    let cstart = lead_pos - 1
-    let w = dws_utf8_char_width(s.byte(cstart))
-    if cstart + w > end {
-        cstart
-    } else {
-        end
-    }
-}
-
 priv fn dws_basename(path: str) -> str {
     let end = path.len()
     while end > 1 && path.byte(end - 1) == '/' {
@@ -437,8 +381,13 @@ priv fn dws_has_git_marker(root: str) -> bool needs { std.sys.Fs } {
     if cur.is_empty() { return false }
     for _step in 0..64u64 {
         let marker = std.path.join(cur, ".git")
-        if (try std.sys.Fs.lstat(marker)) is .Ok(st) && (st.kind == .Dir || st.kind == .File) {
-            return true
+        if (try std.sys.Fs.lstat(marker)) is .Ok(st) {
+            if st.kind == .File {
+                return true
+            }
+            if st.kind == .Dir && (try std.sys.Fs.lstat(std.path.join(marker, "HEAD"))) is .Ok(_) {
+                return true
+            }
         }
         let parent = dws_dirname(cur)
         if parent.is_empty() || parent == cur {
@@ -1384,7 +1333,7 @@ pub fn domain_workspace_dispatch(
             return .Some(dws_handle_workspaces_scan(db, rt, now_ms))
         }
         if action == "setSettings" {
-            return .Some(dws_handle_workspaces_set_settings(db, doc, now_ms))
+            return .Some(dws_handle_workspaces_set_settings(db, mut rt, doc, now_ms))
         }
         if action == "runNow" {
             return .Some(dws_handle_workspaces_run_now(db, mut rt, now_ms))

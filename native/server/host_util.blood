@@ -230,3 +230,228 @@ pub fn host_fd_write(
 pub fn host_stdio_write_line(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("$line\n") ?? ()
 }
+
+// ============================================================================
+// Canonical UTF-8 / UTF-16 & Zero-Alloc Byte-Range Helpers (`#154` #6, `#156` #6)
+// ============================================================================
+
+/// Returns the longest valid UTF-8 prefix of `s` with byte length `<= max_bytes`.
+pub fn host_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+/// Returns the longest valid UTF-8 suffix of `s` with byte length `<= max_bytes`
+/// (advances past UTF-8 continuation bytes so slicing never splits a codepoint).
+pub fn host_utf8_suffix(s: str, max_bytes: u64) -> str {
+    let n = s.len()
+    if n <= max_bytes {
+        return s.clone()
+    }
+    let start = n - max_bytes
+    while start < n && (s.byte(start) & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
+    if start >= n {
+        return ""
+    }
+    s[start..n].clone()
+}
+
+/// Returns the byte length of the longest prefix of `data` ending on a complete UTF-8
+/// codepoint boundary (carrying 0..=3 trailing incomplete lead/continuation bytes).
+pub fn host_utf8_complete_prefix_len(data: [u8]) -> u64 {
+    let n = data.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let scan_lo = if n > 4u64 { n - 4u64 } else { 0u64 }
+    let i = n
+    while i > scan_lo {
+        i -= 1u64
+        let b = data[i]
+        if b < 0x80u8 {
+            return n
+        }
+        if (b & 0xC0u8) != 0x80u8 {
+            let need: u64 = if (b & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (b & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                return n
+            }
+            let have = n - i
+            return if have < need { i } else { n }
+        }
+    }
+    n
+}
+
+/// Returns the UTF-16 code unit length of UTF-8 string `s` (matching JS `string.length`).
+pub fn host_utf16_len(s: str) -> u64 {
+    let units: u64 = 0u64
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80u8 {
+            units += 1u64
+            i += 1u64
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            units += 1u64
+            i += 2u64
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            units += 1u64
+            i += 3u64
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            units += 2u64
+            i += 4u64
+        } else {
+            units += 1u64
+            i += 1u64
+        }
+    }
+    units
+}
+
+/// Zero-allocation check: returns `true` iff `s[pos..pos + lit.len()] == lit`.
+pub fn host_str_eq_at(s: str, pos: u64, lit: str) -> bool {
+    let m = lit.len()
+    if pos > s.len() || m > s.len() - pos {
+        return false
+    }
+    for i in 0..m {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-allocation copy of `s[start..min(end, s.len())]` into `out`.
+pub fn host_push_str_range(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    let n = s.len()
+    if end <= start || start >= n {
+        return
+    }
+    let capped = if end > n { n } else { end }
+    for i in start..capped {
+        out.push_byte(s.byte(i))
+    }
+}
+
+// ============================================================================
+// Canonical Symlink-Aware Executable Resolution (`#154` #2 · PM 249 Root Fix)
+// ============================================================================
+
+/// Returns `true` iff `path` exists (following leaf symlinks via `lstat` + `resolve`),
+/// is a regular file, and has any execute bit (`0o111`) set.
+pub fn host_is_exec_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || host_str_has_nul(path) {
+        return false
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind == .Symlink {
+            std.sys.Fs.lstat(std.sys.Fs.resolve(path)?)?
+        } else {
+            st
+        }
+    }
+    st_res is .Ok(st) && st.kind == .File && (st.mode & 73u16) != 0u16
+}
+
+priv fn host_find_in_path_str(name: str, path_list: str) -> Option<str> needs { std.sys.Fs } {
+    let n = path_list.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && path_list.byte(end) != ':' {
+            end += 1u64
+        }
+        if end > pos {
+            let dir = host_str_slice(path_list, pos, end)
+            let cand = std.path.join(dir, name)
+            if host_is_exec_file(cand) {
+                return .Some(cand)
+            }
+        }
+        pos = end + 1u64
+    }
+    .None
+}
+
+/// Resolves executable `name` via `extra_path` (if provided) then `PATH`, following symlinks.
+/// If `name` contains `/`, validates `name` directly via `host_is_exec_file`.
+pub fn host_find_in_path(
+    name: str,
+    extra_path: Option<str> = .None,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if name.is_empty() || host_str_has_nul(name) {
+        return .None
+    }
+    if host_str_contains_byte(name, '/') {
+        return if host_is_exec_file(name) { .Some(name.clone()) } else { .None }
+    }
+    if extra_path is .Some(ep) && !ep.is_empty() {
+        if host_find_in_path_str(name, ep) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) && !path_env.is_empty() {
+        return host_find_in_path_str(name, path_env)
+    }
+    .None
+}
+
+// ============================================================================
+// Canonical Child-Process Environment Sanitization (`#154` #7)
+// ============================================================================
+
+/// Returns `true` iff `key` is a Yuki supervisor secret variable (`YUKI_SUPERVISOR` or `YUKI_SUPERVISOR_*`).
+pub fn host_is_supervisor_env_key(key: str) -> bool {
+    key == "YUKI_SUPERVISOR"
+        || key == "YUKI_SUPERVISOR_TOKEN"
+        || key.starts_with("YUKI_SUPERVISOR_")
+}
+
+/// Returns current process environment as `KEY=VALUE` pairs with all `YUKI_SUPERVISOR*` secrets stripped.
+pub fn host_sanitized_child_env() -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let kb = std.bytes.Bytes.with_capacity(entries[i].key.len())
+        kb.push_bytes(entries[i].key.view_of())
+        let k = kb.into_str_lossy()
+        if host_is_supervisor_env_key(k) {
+            continue
+        }
+        let vb = std.bytes.Bytes.with_capacity(entries[i].value.len())
+        vb.push_bytes(entries[i].value.view_of())
+        let v = vb.into_str_lossy()
+        out.push("$k=$v")
+    }
+    out
+}
+
+/// Upserts a `"KEY=VALUE"` entry into `env`, replacing any existing entry with the same key.
+pub fn host_env_upsert_pair(mut env: Vec<str>, pair: str) {
+    let .Some(eq) = host_str_find_byte(pair, '=', 0u64) else {
+        env.push(pair.clone())
+        return
+    }
+    let key_prefix = host_str_slice(pair, 0u64, eq + 1u64)
+    for i in 0..env.len() {
+        if host_starts_with(env[i], key_prefix) {
+            env[i] = pair.clone()
+            return
+        }
+    }
+    env.push(pair.clone())
+}

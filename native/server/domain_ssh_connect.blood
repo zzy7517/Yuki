@@ -802,7 +802,10 @@ priv fn dssh_finalize_connect(
         mw.field_str("socketPath", m.socket_path)
         mw.field_str("remoteRoot", m.remote_root)
         mw.field_str("binaryPath", m.remote_bin_path)
-        if !rh.sha256.is_empty() { mw.field_str("sha256", rh.sha256) }
+        if !rh.sha256.is_empty() {
+            mw.field_str("expectedSha256", rh.sha256)
+            mw.field_str("sha256", rh.sha256)
+        }
         mw.field_str("sshBin", m.ssh_bin)
         let ep = dssh_extract_env_var(m.ssh_env, "PATH")
         let eh = dssh_extract_env_var(m.ssh_env, "HOME")
@@ -1508,6 +1511,10 @@ priv fn dssh_advance_job(
                     dssh_handle_attempt_failure(db, move m, .Other, df, [], rollback_msg, now_ms, mut out_events, mut out_dirty)
                     return .None
                 }
+                if !dep.binary_path.is_empty() {
+                    m.remote_bin_path = dep.binary_path.clone()
+                }
+                m.expected_deploy_sha = ""
                 dssh_append_log_best_effort(db, m.host_id, rollback_msg, now_ms)
             } else if !dep.binary_path.is_empty() {
                 m.remote_bin_path = dep.binary_path
@@ -1528,7 +1535,9 @@ priv fn dssh_advance_job(
             }
             if dssh_spawn_start_daemon(m.ssh_bin, m.ssh_env, m.base_args, DsshStartDaemonSpec {
                 remote_root: m.remote_root.clone(), socket_path: m.socket_path.clone(),
-                binary_path: m.remote_bin_path.clone(), fingerprint_sha: m.expected_deploy_sha.clone(), force_restart: false,
+                binary_path: m.remote_bin_path.clone(),
+                fingerprint_sha: if dep.ok { m.expected_deploy_sha.clone() } else { "" },
+                force_restart: false,
             }) is .Ok(proc) {
                 return .Some(DsshConnectJob { meta: move m, phase: .StartDaemon, proc: move proc })
             }

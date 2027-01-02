@@ -110,6 +110,7 @@ pub struct MemPrecheckOptions {
 pub struct MemPromptNoteOptions {
     pub authorized_scopes: Vec<str>
     pub exclude_session_id: Option<str>
+    pub exclude_source_id: Option<str> = .None
     pub max_chars: u64
     pub precheck_query: Option<str>
     pub precheck_max_clues: u32
@@ -236,7 +237,6 @@ priv fn is_struct_punct(c: u16) -> bool { c == 95 || c == 47 || c == 58 || c == 
 priv fn is_sentence_end(c: u16) -> bool {
     c == 46 || c == 33 || c == 63 || c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 10
 }
-priv fn is_json_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
 
 /// Decodes a UTF-8 `str` into UTF-16 code units (matching JS/Wasm UTF-16 indexing).
 pub fn mem_utf8_to_utf16(s: str) -> Vec<u16> {
@@ -1284,65 +1284,90 @@ priv fn match_pem_header_end(s: str, pos: u64, marker: [u8]) -> u64 {
 
 priv fn redact_pem_keys(s: str) -> str {
     let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        let hend = match_pem_header_end(s, i, b"-----BEGIN ")
-        if hend > 0 {
+    let scan: u64 = 0u64
+    let copy_from: u64 = 0u64
+    let matched = false
+    let out = std.bytes.Bytes.new()
+    while scan < n {
+        let .Ok(pos) = (try s.find_from("-----BEGIN ", scan)) else { break }
+        let hend = match_pem_header_end(s, pos, b"-----BEGIN ")
+        if hend > 0u64 {
             let p = hend
             let end_pos = n
             while p < n {
-                let fend = match_pem_header_end(s, p, b"-----END ")
-                if fend > 0 { end_pos = fend; break }
-                p += 1
+                let .Ok(epos) = (try s.find_from("-----END ", p)) else { break }
+                let fend = match_pem_header_end(s, epos, b"-----END ")
+                if fend > 0u64 { end_pos = fend; break }
+                p = epos + 9u64
             }
+            if !matched {
+                out = std.bytes.Bytes.with_capacity(n)
+                matched = true
+            }
+            host_push_str_range(mut out, s, copy_from, pos)
             out.push_str("[REDACTED_PRIVATE_KEY]")
-            i = end_pos
+            copy_from = end_pos
+            scan = end_pos
         } else {
-            out.push_byte(s.byte(i))
-            i += 1
+            scan = pos + 11u64
         }
     }
+    if !matched { return s.clone() }
+    host_push_str_range(mut out, s, copy_from, n)
     out.into_str_lossy()
 }
 
+/// Strictly O(N) URL credential redactor (`#156` #1): jumps directly to `"://"` via `find_from`
+/// so contiguous alphanumeric/base64/JWT blobs scan in linear time without quadratic rescanning.
 priv fn redact_url_creds(s: str) -> str {
     let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        let b = s.byte(i)
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
-            let p = i + 1
-            while p < n && is_ascii_scheme_byte(s.byte(p)) { p += 1 }
-            if starts_bytes_exact(s, p, b"://") {
-                let user_start = p + 3
-                let u = user_start
-                while u < n {
-                    let ub = s.byte(u)
-                    if ub == ':' || ub == '@' || ub == '/' || secret_ws_width(s, u) > 0 { break }
-                    u += 1
+    let scan: u64 = 0u64
+    let copy_from: u64 = 0u64
+    let matched = false
+    let out = std.bytes.Bytes.new()
+    while scan < n {
+        let .Ok(p) = (try s.find_from("://", scan)) else { break }
+        let start = p
+        while start > copy_from && is_ascii_scheme_byte(s.byte(start - 1u64)) {
+            start -= 1u64
+        }
+        while start < p {
+            let sb = s.byte(start)
+            if (sb >= 'a' && sb <= 'z') || (sb >= 'A' && sb <= 'Z') { break }
+            start += 1u64
+        }
+        if start < p {
+            let u = p + 3u64
+            while u < n {
+                let ub = s.byte(u)
+                if ub == ':' || ub == '@' || ub == '/' || secret_ws_width(s, u) > 0u64 { break }
+                u += 1u64
+            }
+            if u < n && s.byte(u) == ':' {
+                let pass_start = u + 1u64
+                let q = pass_start
+                while q < n {
+                    let qb = s.byte(q)
+                    if qb == '@' || qb == '/' || secret_ws_width(s, q) > 0u64 { break }
+                    q += 1u64
                 }
-                if u < n && s.byte(u) == ':' {
-                    let pass_start = u + 1
-                    let q = pass_start
-                    while q < n {
-                        let qb = s.byte(q)
-                        if qb == '@' || qb == '/' || secret_ws_width(s, q) > 0 { break }
-                        q += 1
+                if q > pass_start && q < n && s.byte(q) == '@' {
+                    if !matched {
+                        out = std.bytes.Bytes.with_capacity(n)
+                        matched = true
                     }
-                    if q > pass_start && q < n && s.byte(q) == '@' {
-                        for k in i..(u + 1) { out.push_byte(s.byte(k)) }
-                        out.push_str("[REDACTED]@")
-                        i = q + 1
-                        continue
-                    }
+                    host_push_str_range(mut out, s, copy_from, u + 1u64)
+                    out.push_str("[REDACTED]@")
+                    copy_from = q + 1u64
+                    scan = q + 1u64
+                    continue
                 }
             }
         }
-        out.push_byte(b)
-        i += 1
+        scan = p + 3u64
     }
+    if !matched { return s.clone() }
+    host_push_str_range(mut out, s, copy_from, n)
     out.into_str_lossy()
 }
 
@@ -1518,16 +1543,20 @@ priv fn redact_inline_kv(s: str) -> str {
 /// Redacts inline secrets (PEM private keys, URL credentials, AWS/Slack/API/GitHub/Bearer tokens,
 /// quoted & inline secret key-value pairs) and normalizes CRLF -> LF per ADR-0010.
 pub fn mem_redact_secrets(raw: str) -> MemRedactedText {
-    let norm_b = std.bytes.Bytes.with_capacity(raw.len())
-    let i: u64 = 0
-    while i < raw.len() {
-        if raw.byte(i) == '\r' && i + 1 < raw.len() && raw.byte(i + 1) == '\n' {
-            norm_b.push_byte('\n'); i += 2
-        } else {
-            norm_b.push_byte(raw.byte(i)); i += 1
+    let normalized = if (try raw.find("\r\n")) is .Err(_) {
+        raw.clone()
+    } else {
+        let norm_b = std.bytes.Bytes.with_capacity(raw.len())
+        let i: u64 = 0
+        while i < raw.len() {
+            if raw.byte(i) == '\r' && i + 1 < raw.len() && raw.byte(i + 1) == '\n' {
+                norm_b.push_byte('\n'); i += 2
+            } else {
+                norm_b.push_byte(raw.byte(i)); i += 1
+            }
         }
+        norm_b.into_str_lossy()
     }
-    let normalized = norm_b.into_str_lossy()
     let s1 = redact_pem_keys(normalized)
     let s2 = redact_url_creds(s1)
     let s3 = redact_prefixed_tokens(s2)

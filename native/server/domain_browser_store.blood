@@ -1206,28 +1206,34 @@ priv fn dbrow_merge_tab_state_cursor(
     sf: std.json.Cursor,
     now_ms: i64,
 ) -> Result<Option<DbrowTab>, str> needs { SqliteFfi } {
-    let next_url = acp_json_opt_str(sf, "url") ?? tab.url
-    let next_title = acp_json_opt_str(sf, "title") ?? tab.title
-    let next_loading = acp_json_opt_bool(sf, "loading") ?? tab.loading
-    let next_back = acp_json_opt_bool(sf, "canGoBack") ?? tab.can_go_back
-    let next_fwd = acp_json_opt_bool(sf, "canGoForward") ?? tab.can_go_forward
-    let next_errs = acp_json_opt_i64(sf, "consoleErrorCount") ?? tab.console_error_count
-    let incoming_st = acp_json_opt_bool(sf, "secretTaint") ?? tab.secret_taint
-    let incoming_ctrl = acp_json_opt_str(sf, "control") ?? tab.control
+    // Always read the current authoritative DB row so stale caller snapshots cannot
+    // override explicit human `browserControl` transitions, and inbound node `state`
+    // events can NEVER clear `secret_taint` or downgrade `human` control.
+    let cur_tab = dbrow_get_tab(db, tab.browser_id) ?? tab
+    let next_url = acp_json_opt_str(sf, "url") ?? cur_tab.url
+    let next_title = acp_json_opt_str(sf, "title") ?? cur_tab.title
+    let next_loading = acp_json_opt_bool(sf, "loading") ?? cur_tab.loading
+    let next_back = acp_json_opt_bool(sf, "canGoBack") ?? cur_tab.can_go_back
+    let next_fwd = acp_json_opt_bool(sf, "canGoForward") ?? cur_tab.can_go_forward
+    let next_errs = acp_json_opt_i64(sf, "consoleErrorCount") ?? cur_tab.console_error_count
+    let incoming_st = acp_json_opt_bool(sf, "secretTaint") ?? false
+    let incoming_ctrl = acp_json_opt_str(sf, "control") ?? ""
     let incoming_lbl = acp_json_opt_str(sf, "activeAgentLabel")
-    let (merged_ctrl, merged_st) = if incoming_st || incoming_ctrl == "secretTaint" {
+    let (merged_ctrl, merged_st) = if cur_tab.secret_taint || cur_tab.control == "secretTaint" || incoming_st || incoming_ctrl == "secretTaint" {
         ("secretTaint", true)
-    } else if incoming_ctrl == "human" {
+    } else if cur_tab.control == "human" || incoming_ctrl == "human" {
         ("human", false)
-    } else if incoming_ctrl == "agent" || tab.active_agent_ops > 0i64 {
+    } else if cur_tab.active_agent_ops > 0i64 || incoming_ctrl == "agent" {
         ("agent", false)
-    } else {
+    } else if incoming_ctrl == "idle" {
         ("idle", false)
+    } else {
+        (cur_tab.control.clone(), false)
     }
     let next_lbl: Option<str> = if merged_ctrl == "agent" {
         match incoming_lbl {
             .Some(l) if !l.is_empty() => .Some(l),
-            _ => dbrow_clone_opt_str(tab.active_agent_label),
+            _ => dbrow_clone_opt_str(cur_tab.active_agent_label),
         }
     } else {
         .None
@@ -1235,9 +1241,9 @@ priv fn dbrow_merge_tab_state_cursor(
     let (vp_w, vp_h, vp_d) = match acp_json_opt_field(sf, "viewport") {
         .Some(vf) => match dbrow_parse_viewport_obj(vf) {
             .Ok(vp) => (vp.width, vp.height, vp.dpr_x10000),
-            .Err(_) => (tab.vp_width, tab.vp_height, tab.vp_dpr_x10000),
+            .Err(_) => (cur_tab.vp_width, cur_tab.vp_height, cur_tab.vp_dpr_x10000),
         },
-        .None => (tab.vp_width, tab.vp_height, tab.vp_dpr_x10000),
+        .None => (cur_tab.vp_width, cur_tab.vp_height, cur_tab.vp_dpr_x10000),
     }
     if (try {
         let u = db.prepare(
@@ -1262,12 +1268,12 @@ priv fn dbrow_merge_tab_state_cursor(
         u.bind_i64(11, vp_h.to_i64())?
         u.bind_i64(12, vp_d.to_i64())?
         u.bind_i64(13, now_ms)?
-        u.bind_text(14, tab.browser_id)?
+        u.bind_text(14, cur_tab.browser_id)?
         let _ = u.step()?
     }) is .Err(err) {
         return .Err(err.format())
     }
-    .Ok(dbrow_get_tab(db, tab.browser_id))
+    .Ok(dbrow_get_tab(db, cur_tab.browser_id))
 }
 
 priv struct DbrowPopupTabSpec {

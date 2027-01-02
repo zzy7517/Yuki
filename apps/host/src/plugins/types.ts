@@ -9,7 +9,6 @@ import type {
   PluginActionResult,
   PluginActionScope,
   PluginActionSlotId,
-  PluginActionView,
   WorkspaceChangeView,
   WorkspaceDiffView,
   WorkspaceStatusView,
@@ -19,7 +18,10 @@ import type { OpMeta } from "@yuki/host-core/pipe/types";
 import type { Args } from "@yuki/host-core/wire";
 import type { WorkspacePullRequestDiffReply } from "@yuki/reposcan/workspace-ops";
 
-export type { HostPluginCapability };
+export type {
+  HostPluginCapability,
+  PluginActionView,
+} from "@yuki/client-contracts";
 
 /** Static identity and declared permissions of a Yuki host plugin. */
 export interface HostPluginManifest {
@@ -168,10 +170,14 @@ export interface PluginWorkspaceService {
   resolveTaskId(input: {
     taskId?: string;
     conversationId?: string;
-  }): string | undefined;
-  listTasks(): readonly BoardTaskView[];
-  getTask(taskId: string): BoardTaskDetail | undefined;
-  listWorkspaces(): readonly WorkspaceView[];
+  }): Promise<string | undefined> | string | undefined;
+  listTasks(): Promise<readonly BoardTaskView[]> | readonly BoardTaskView[];
+  getTask(
+    taskId: string,
+  ): Promise<BoardTaskDetail | undefined> | BoardTaskDetail | undefined;
+  listWorkspaces():
+    | Promise<readonly WorkspaceView[]>
+    | readonly WorkspaceView[];
 }
 
 export interface PluginReviewSessionResult {
@@ -206,7 +212,7 @@ export interface PluginWirePeer {
 export type PluginWireOpHandler = (
   args: Args,
   peer: PluginWirePeer | undefined,
-) => unknown | Promise<unknown>;
+) => unknown;
 
 /** Scoped API surface handed to a plugin during `activate(ctx)`. */
 export interface HostPluginContext {
@@ -250,4 +256,3 @@ export interface HostPlugin {
 
 /** Runtime status of a registered host plugin. */
 export type HostPluginStatus = HostPluginView;
-export type { PluginActionView };

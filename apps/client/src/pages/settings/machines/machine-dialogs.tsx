@@ -19,6 +19,18 @@ import { problemText } from "../../../services/problem-text";
 /** Maximum height of the scrollable preview summary inside the remove-machine confirmation modal. */
 const previewMaxHeight = 240;
 
+/** Machine removal is only available for non-primary machines when the host exports both ops. */
+export function canRemoveMachine(
+  host: { can(op: string): boolean },
+  item: MachineView,
+): boolean {
+  return (
+    item.kind !== "primary" &&
+    host.can("machines.removePreview") &&
+    host.can("machines.remove")
+  );
+}
+
 /** Permanently removing a machine previews every affected agent, project, chat, and active run first. */
 export function RemoveMachine(props: {
   item: MachineView;
@@ -29,8 +41,11 @@ export function RemoveMachine(props: {
   const host = useHost();
   const c = colors();
   const busy = signal(false);
-  const loading = signal(true);
-  const error = signal<string | undefined>();
+  const supported = (): boolean => canRemoveMachine(host, props.item);
+  const loading = signal(supported());
+  const error = signal<string | undefined>(
+    supported() ? undefined : problemText("unknown op: machines.removePreview"),
+  );
   const preview = signal<MachineResults["removePreview"] | undefined>();
 
   let alive = true;
@@ -38,26 +53,30 @@ export function RemoveMachine(props: {
     alive = false;
   });
 
-  void host
-    .call<MachineResults["removePreview"]>("machines", "removePreview", {
-      machineId: props.item.id,
-    })
-    .then(
-      (result) => {
-        if (!alive) {
-          return;
-        }
-        preview.set(result);
-        loading.set(false);
-      },
-      (failure: unknown) => {
-        if (!alive) {
-          return;
-        }
-        error.set(problemText(failure));
-        loading.set(false);
-      },
-    );
+  const loadPreview = async (): Promise<void> => {
+    try {
+      const result = await host.call<MachineResults["removePreview"]>(
+        "machines",
+        "removePreview",
+        { machineId: props.item.id },
+      );
+      if (!alive) {
+        return;
+      }
+      preview.set(result);
+      loading.set(false);
+    } catch (caughtError: unknown) {
+      if (!alive) {
+        return;
+      }
+      error.set(problemText(caughtError));
+      loading.set(false);
+    }
+  };
+
+  if (supported()) {
+    void loadPreview();
+  }
 
   const hasDependents = (): boolean => {
     const p = preview();
@@ -74,13 +93,16 @@ export function RemoveMachine(props: {
   };
 
   async function remove(): Promise<void> {
-    if (busy() || loading() || (error() ?? "") !== "") {
+    if (!supported() || busy() || loading() || (error() ?? "") !== "") {
       return;
     }
     busy.set(true);
-    const result = await host.action(() =>
-      host.call("machines", "remove", { machineId: props.item.id }),
-    );
+    const result = await host.action(async () => {
+      const reply = await host.call("machines", "remove", {
+        machineId: props.item.id,
+      });
+      return reply;
+    });
     busy.set(false);
     if (result !== undefined) {
       props.onClose();

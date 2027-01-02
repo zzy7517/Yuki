@@ -675,3 +675,44 @@ test "Replaying InputQueued cannot re-arm the Claude prompt filter" {
     }))
     assert eng.phase == .Idle
 }
+
+test "Wave 2 regressions: session_is_gone_error matches remote bridge closed and Fold accumulates 4k deltas O(N)" {
+    // 1. `#155` A#6: remote Claude Turn-2 resume relies on `session_is_gone_error` recognizing remote bridge EOF.
+    assert session_is_gone_error("remote bridge closed during RPC")
+    assert session_is_gone_error("Remote Bridge Closed unexpectedly")
+    assert !session_is_gone_error("permission denied")
+
+    // 2. `#156` #5: `FoldOpenTail` accumulates streaming text/thinking in place without O(N^2) cloning,
+    //    flushes cleanly on `streaming()`, redacted thinking, images, and `close_open`.
+    let fold = Fold.new("t-fast", "claude", "claude:sonnet", .None, false, .None)
+    let seq: i64 = 1i64
+    for _ in 0..4000 {
+        let _ = fold.see(test_event("root", seq, 1000 + seq, .TextDelta { text: "word1234567890abcd ", message_id: .Some("m1") }))
+        seq += 1i64
+    }
+    let .Some(snap_mid) = fold.streaming() else { assert false; return }
+    assert snap_mid.content.len() == 1u64
+    assert snap_mid.content[0] is .Text { text } && text.len() == 4000u64 * 19u64
+
+    let _ = fold.see(test_event("root", seq, 1000 + seq, .Reasoning { text: "a", redacted: false, empty: false, message_id: .Some("m1") }))
+    seq += 1i64
+    let _ = fold.see(test_event("root", seq, 1000 + seq, .Reasoning { text: "b", redacted: false, empty: false, message_id: .Some("m1") }))
+    seq += 1i64
+    let _ = fold.see(test_event("root", seq, 1000 + seq, .Reasoning { text: "sec", redacted: true, empty: false, message_id: .Some("m1") }))
+    seq += 1i64
+    let _ = fold.see(test_event("root", seq, 1000 + seq, .Reasoning { text: "c", redacted: false, empty: false, message_id: .Some("m1") }))
+    seq += 1i64
+    fold.push_assistant_image("image/png", "iVBORw0KGgo=", 1000 + seq)
+    fold.end(SessionRunEnd.completed(), 1000 + seq)
+    let .Some(batch) = fold.peek_commit_batch(1u64, "s-fast", "root", SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) }) else {
+        assert false; return
+    }
+    assert batch.rows.len() == 1u64
+    let c = batch.rows[0].content
+    assert c.len() == 5u64
+    assert c[0] is .Text { text } && text.len() == 4000u64 * 19u64
+    assert c[1] is .Thinking { thinking: "ab", redacted: false }
+    assert c[2] is .Thinking { thinking: "", redacted: true }
+    assert c[3] is .Thinking { thinking: "c", redacted: false }
+    assert c[4] is .Image { mime_type: "image/png", data: "iVBORw0KGgo=" }
+}

@@ -463,6 +463,13 @@ priv fn da_encode_deleted_agent(d: DaDeletedAgentRow) -> str {
 
 // `da_ensure_primary_machine_tx` & `da_ensure_agent_home_tx` live in `domain_runtime_profiles_assets.blood`.
 
+pub fn da_is_unsupported_runtime(runtime: str) -> bool {
+    match adapter_catalog_lookup(runtime) {
+        .Some(e) => e.transport == .Unsupported,
+        .None => false,
+    }
+}
+
 priv fn da_handle_create(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -477,7 +484,7 @@ priv fn da_handle_create(
     if name_raw.is_empty() {
         return .Err { message: "an agent needs a name", problem_code: .Some("name_required") }
     }
-    if name_raw.len() > DA_MAX_NAME_LEN {
+    if host_utf16_len(name_raw) > DA_MAX_NAME_LEN {
         return .Err { message: "agent name must be at most 80 characters", problem_code: .Some("name_long") }
     }
     let instructions = match host_json_opt_str_checked(doc, "instructions") {
@@ -522,10 +529,10 @@ priv fn da_handle_create(
         return e
     }
     if is_primary {
-        if !domain_agents_is_valid_runtime(runtime) || !da_runtime_is_installed_primary(db, rt, machine_id, runtime) {
+        if !domain_agents_is_valid_runtime(runtime) || da_is_unsupported_runtime(runtime) || !da_runtime_is_installed_primary(db, rt, machine_id, runtime) {
             return .Err { message: "this machine has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
         }
-    } else if !domain_agents_is_valid_runtime(runtime) {
+    } else if !domain_agents_is_valid_runtime(runtime) || da_is_unsupported_runtime(runtime) {
         return .Err { message: "that SSH host has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
     }
     let model: Option<str> = match host_json_opt_nullable_str(doc, "model") {
@@ -706,7 +713,7 @@ priv fn da_handle_update(
             if trimmed.is_empty() {
                 return .Err { message: "an agent needs a name", problem_code: .Some("name_required") }
             }
-            if trimmed.len() > DA_MAX_NAME_LEN {
+            if host_utf16_len(trimmed) > DA_MAX_NAME_LEN {
                 return .Err { message: "agent name must be at most 80 characters", problem_code: .Some("name_long") }
             }
             let taken = match try host_db_agent_name_taken(db, trimmed, agent_id) {
@@ -724,7 +731,7 @@ priv fn da_handle_update(
     let next_runtime = match runtime_opt {
         .Some(raw) => {
             let trimmed = raw.trim()
-            if !domain_agents_is_valid_runtime(trimmed) {
+            if !domain_agents_is_valid_runtime(trimmed) || da_is_unsupported_runtime(trimmed) {
                 return .Err { message: "unknown runtime '$trimmed'", problem_code: .Some("unknown_runtime") }
             }
             if trimmed != existing.runtime {
@@ -1052,61 +1059,64 @@ priv fn da_cleanup_agent_skills_tx(
     }
 }
 
-priv fn da_verify_ssh_schedule_guard_for_agent(
+priv fn da_release_ssh_guards(
+    move guards: Vec<DschedRemoteGuardHandle>,
+) needs { std.sys.Process, std.sys.Clock } {
+    guards.drain_with { move h => dsched_remote_guard_release_and_close(move h) }
+}
+
+priv fn da_collect_ssh_schedule_groups_for_agent(
     db: SqliteDb,
-    rt: HostRuntimeState,
     agent_id: str,
-) -> Result<bool, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let ssh_mids: Vec<str> = match (try {
-        let out: Vec<str> = []
+) -> Result<Vec<(str, Vec<str>)>, HostApiCallResult> needs { SqliteFfi } {
+    match (try {
+        let out: Vec<(str, Vec<str>)> = []
         let s = db.prepare(
-            "SELECT DISTINCT s.machine_id FROM schedule s
+            "SELECT s.machine_id, s.id FROM schedule s
              JOIN machine m ON m.id = s.machine_id
-             WHERE s.agent_id = ?1 AND m.kind = 'ssh';",
+             WHERE s.agent_id = ?1 AND m.kind = 'ssh'
+             ORDER BY s.machine_id ASC, s.id ASC;",
         )?
         defer s.finalize_quiet()
         s.bind_text(1, agent_id)?
         while s.step()? is .Row {
-            out.push(s.column_text(0)?)
+            let mid = s.column_text(0)?
+            let sid = s.column_text(1)?
+            let placed = for i in 0..out.len() {
+                if out[i].0 == mid {
+                    out[i].1.push(sid.clone())
+                    break true
+                }
+            } else { false }
+            if !placed {
+                out.push((mid, [sid]))
+            }
         }
         out
     }) {
-        .Ok(v) => v,
-        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        .Ok(v) => .Ok(v),
+        .Err(err) => .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
-    if ssh_mids.is_empty() {
-        return .Ok(false)
-    }
-    for i in 0..ssh_mids.len() {
-        let mid = ssh_mids[i]
-        let pw = std.json.Writer.with_capacity(128)
-        pw.begin_object()
-        pw.field_str("subject", "agent")
-        pw.field_str("id", agent_id)
-        pw.field_str("action", "delete")
-        pw.end_object()
-        match ssh_remote_machine_rpc(db, rt, mid, "schedules.guard", pw.finish(), 15_000u64, .None) {
-            .Ok((raw, _)) => {
-                let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-                let c = std.json.Cursor.new(b.view_of())
-                if (try c.next_doc()) is .Ok(.Some(gdoc)) {
-                    if acp_json_opt_bool(gdoc, "busy") == .Some(true) || acp_json_opt_bool(gdoc, "allowed") == .Some(false) {
-                        return .Err(.Err {
-                            message: "agent is currently executing a running remote schedule",
-                            problem_code: .Some("agent_in_use"),
-                        })
-                    }
-                }
-            },
-            .Err(_) => {
-                return .Err(.Err {
-                    message: "Verify the associated SSH schedules before changing this record.",
-                    problem_code: .Some("machine_offline"),
-                })
+}
+
+priv fn da_open_ssh_schedule_guards(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    groups: Vec<(str, Vec<str>)>,
+    now_ms: i64,
+) -> Result<Vec<DschedRemoteGuardHandle>, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let handles: Vec<DschedRemoteGuardHandle> = Vec.new_linear<DschedRemoteGuardHandle>()
+    for i in 0..groups.len() {
+        let (mid, sids) = groups[i]
+        match dsched_remote_guard_open(db, rt, mid, "pause", sids, .None, "agent_in_use", now_ms) {
+            .Ok(h) => handles.push_linear(move h),
+            .Err(err) => {
+                da_release_ssh_guards(move handles)
+                return .Err(err)
             },
         }
     }
-    .Ok(true)
+    .Ok(move handles)
 }
 
 priv fn da_delete_agent_tx(
@@ -1243,26 +1253,47 @@ priv fn da_handle_delete(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let agent_id = match host_json_opt_str_checked(doc, "agentId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "agents.delete requires agentId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let ssh_guard_verified = match da_verify_ssh_schedule_guard_for_agent(db, rt, agent_id) {
-        .Ok(v) => v,
+    let groups = match da_collect_ssh_schedule_groups_for_agent(db, agent_id) {
+        .Ok(g) => g,
         .Err(e) => return e,
     }
+    let guarded_mids: Vec<str> = []
+    for i in 0..groups.len() { guarded_mids.push(groups[i].0.clone()) }
+    let guards = match da_open_ssh_schedule_guards(db, rt, groups, now_ms) {
+        .Ok(v) => move v,
+        .Err(e) => return e,
+    }
+    let ssh_guard_verified = !guarded_mids.is_empty()
     let reply = match (try db.with_transaction() {
         da_delete_agent_tx(db, rt, agent_id, ssh_guard_verified, now_ms)?
     }) {
         .Ok(r) => r,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Err(err) => {
+            da_release_ssh_guards(move guards)
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        },
     }
-    if reply is .Ok { .. } {
-        let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "agent_deleted")
+    match move reply {
+        .Ok { result_json, events } => {
+            let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "agent_deleted")
+            guards.drain_with { move h => let _ = dsched_remote_guard_apply_and_close(move h) }
+            for i in 0..guarded_mids.len() {
+                let sync_evs = domain_schedules_sync_ssh_machine(db, rt, guarded_mids[i], now_ms)
+                for j in 0..sync_evs.len() { events.push(sync_evs[j].clone()) }
+            }
+            .Ok { result_json, events: move events }
+        },
+        .Err { message, problem_code } => {
+            da_release_ssh_guards(move guards)
+            .Err { message, problem_code }
+        },
     }
-    reply
 }
 
 priv fn da_handle_set_default(
@@ -1326,10 +1357,10 @@ priv fn da_handle_resolve_runtime(
         return e
     }
     if is_primary {
-        if !domain_agents_is_valid_runtime(runtime) || !da_runtime_is_installed_primary(db, rt, machine_id, runtime) {
+        if !domain_agents_is_valid_runtime(runtime) || da_is_unsupported_runtime(runtime) || !da_runtime_is_installed_primary(db, rt, machine_id, runtime) {
             return .Err { message: "this machine has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
         }
-    } else if !domain_agents_is_valid_runtime(runtime) {
+    } else if !domain_agents_is_valid_runtime(runtime) || da_is_unsupported_runtime(runtime) {
         return .Err { message: "that SSH host has no runtime '$runtime'", problem_code: .Some("unknown_runtime") }
     }
     let model: Option<str> = match host_json_opt_nullable_str(doc, "model") {
@@ -1378,7 +1409,7 @@ priv fn da_handle_resolve_runtime(
         if (try da_get_full_agent(db, bid)) is .Ok(.Some(rec)) {
             let same_mach = match rec.machine_id {
                 .Some(rec_mid) => rec_mid == machine_id || (is_primary && rec_mid == "primary"),
-                .None => true,
+                .None => is_primary,
             }
             if same_mach
                 && rec.runtime == runtime
@@ -1413,7 +1444,7 @@ priv fn da_handle_resolve_runtime(
         nb.push_str(parts[i])
     }
     let base_raw = nb.into_str_lossy()
-    let base_name = if base_raw.len() > 60 { host_str_slice(base_raw, 0, 60) } else { base_raw }
+    let base_name = host_utf8_prefix(base_raw, 60u64)
 
     let chosen_name = base_name.clone()
     let suffix_n: i64 = 2
@@ -1556,9 +1587,11 @@ priv fn da_handle_runtimes(
 
 priv fn da_handle_library(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let machine_raw = match host_json_opt_str_checked(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => return .Err { message: "agents.library requires machineId", problem_code: .Some("invalid_args") },
@@ -1576,62 +1609,49 @@ priv fn da_handle_library(
     if da_check_machine_online(db, rt, machine_id) is .Err(e) {
         return e
     }
+    let act_opt = match host_json_opt_str_checked(doc, "action") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let inp_opt: Option<str> = match acp_json_opt_field(doc, "input") {
+        .Some(f) => match try acp_cursor_raw_str(f) { .Ok(s) => .Some(s), .Err(_) => .None },
+        .None => .None,
+    }
     if !is_primary {
-        let act_opt = match host_json_opt_str_checked(doc, "action") {
-            .Ok(v) => v,
-            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
-        }
-        let inp_opt: Option<str> = match acp_json_opt_field(doc, "input") {
-            .Some(f) => match try acp_cursor_raw_str(f) { .Ok(s) => .Some(s), .Err(_) => .None },
-            .None => .None,
-        }
         return da_forward_remote_library(db, rt, machine_id, lib_target, act_opt, inp_opt)
     }
-    // Primary machine read-only catalog snapshot from yuki.sqlite (`mcp_server` or `skill`).
-    let list_json = if lib_target == "mcp" {
-        match (try {
-            let stmt = db.prepare("SELECT id, name, transport, enabled FROM mcp_server ORDER BY name ASC;")?
-            defer stmt.finalize_quiet()
-            let w = std.json.Writer.with_capacity(128)
-            w.begin_array()
-            while stmt.step()? is .Row {
-                w.begin_object()
-                w.field_str("id", stmt.column_text(0)?)
-                w.field_str("name", stmt.column_text(1)?)
-                w.field_str("transport", stmt.column_text(2)?)
-                w.field_bool("enabled", stmt.column_i64(3) != 0)
-                w.end_object()
-            }
-            w.end_array()
-            w.finish()
-        }) {
-            .Ok(j) => j,
-            .Err(_) => "[]",
-        }
-    } else {
-        match (try {
-            let stmt = db.prepare("SELECT id, name, description FROM skill ORDER BY name ASC;")?
-            defer stmt.finalize_quiet()
-            let w = std.json.Writer.with_capacity(128)
-            w.begin_array()
-            while stmt.step()? is .Row {
-                w.begin_object()
-                w.field_str("id", stmt.column_text(0)?)
-                w.field_str("name", stmt.column_text(1)?)
-                w.field_str("description", stmt.column_text(2)?)
-                w.end_object()
-            }
-            w.end_array()
-            w.finish()
-        }) {
-            .Ok(j) => j,
-            .Err(_) => "[]",
+    // Primary machine: delegate optional mutation to `domain_library_dispatch` and project full sections
+    // via `domain_library_project_state` (`mcp`: {list, unread}; `skills`: {list, roots, projects}).
+    let action_result: Option<str> = .None
+    let action_events: Vec<HostWireOutboundEvent> = []
+    if act_opt is .Some(raw_act) && !raw_act.trim().is_empty() {
+        let act = raw_act.trim()
+        match domain_library_dispatch(db, mut rt, lib_target, act, inp_opt ?? "{}", caller, now_ms) {
+            .None => return .Err { message: "Unknown library action '$act'", problem_code: .Some("invalid_args") },
+            .Some(.Err { message, problem_code }) => return .Err { message, problem_code },
+            .Some(.Ok { result_json, events }) => {
+                action_result = .Some(result_json)
+                action_events = move events
+            },
         }
     }
-    .Ok {
-        result_json: "{\"sequence\":1,\"sections\":{\"list\":$list_json}}",
-        events: [],
+    rt.next_id += 1u64
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_u64("sequence", rt.next_id)
+    w.key("sections")
+    w.begin_object()
+    if domain_library_project_state(db, rt, lib_target, false, now_ms) is .Some(snap) {
+        for i in 0..snap.sections.len() {
+            w.field_raw(snap.sections[i].name, snap.sections[i].json) ?? ()
+        }
     }
+    w.end_object()
+    if action_result is .Some(rj) && !rj.is_empty() {
+        w.field_raw("result", rj) ?? ()
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move action_events }
 }
 
 /// Standard Wave 11B domain dispatch entrypoint for `agents.*`.
@@ -1641,9 +1661,9 @@ pub fn domain_agents_dispatch(
     target: str,
     action: str,
     args_raw: str,
-    _caller: CallerContext,
+    caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { std.sys.Net, SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { std.sys.Net, std.sys.Poll, SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "agents" {
         return .None
     }
@@ -1660,7 +1680,7 @@ pub fn domain_agents_dispatch(
     if action == "resolveRuntime" { return .Some(da_handle_resolve_runtime(db, rt, doc, now_ms)) }
     if action == "runtimes" { return .Some(da_handle_runtimes(db, mut rt, doc)) }
     if action == "configureRuntime" { return .Some(da_handle_configure_runtime(db, mut rt, doc, now_ms)) }
-    if action == "library" { return .Some(da_handle_library(db, rt, doc)) }
+    if action == "library" { return .Some(da_handle_library(db, mut rt, doc, caller, now_ms)) }
     if action == "runtimeAccount" { return .Some(da_handle_runtime_account_v2(db, mut rt, doc, now_ms)) }
     if action == "runtimeAdmin" { return .Some(da_handle_runtime_admin_v2(db, mut rt, doc, now_ms)) }
     .None

@@ -833,16 +833,13 @@ test "W3B-1A #1044 regressions: pullRequestDiff pagination/drift/integrity & pul
         assert dws_contains_substr(pd_gl, "\"a.txt\"")
         assert dws_contains_substr(pd_gl, "\"truncated\":false")
 
-        // 4. GitHub pullRequestDetails: canonical mergeState="mergeable", checks, comments, delivery mergeReady/ciPassed
-        let det_gh = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"main\",\"delivery\":true}}")?
+        // 4. GitHub pullRequestDetails (delivery: false): canonical --repo, mergeState="mergeable", checks, comments, baseRefOid/reviewDecision
+        let det_gh = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"main\",\"delivery\":false}}")?
         assert dws_contains_substr(det_gh, "\"mergeState\":\"mergeable\"")
         assert dws_contains_substr(det_gh, "\"ci/test\"")
         assert dws_contains_substr(det_gh, "\"passed\"")
         assert dws_contains_substr(det_gh, "\"Ship it\"")
         assert dws_contains_substr(det_gh, "\"LGTM\"")
-        assert dws_contains_substr(det_gh, "\"mergeReady\":true")
-        assert dws_contains_substr(det_gh, "\"ciPassed\":true")
-        assert dws_contains_substr(det_gh, "\"ciFailed\":false")
 
         // 5. GitLab pullRequestDetails: detects GitLab remote -> calls glab, canonical mergeState="blocked", ciFailed=true
         let _ = ws_git_run(repo, ["remote", "set-url", "origin", "https://gitlab.com/acme/demo.git"], 10_000)?
@@ -1126,5 +1123,110 @@ test "Phase 0 Track D: places.serve statDir and removeSwarmWorkdir confinement &
         assert dws_contains_substr(rm_again, "\"ok\":true")
         assert dws_contains_substr(rm_again, "\"removed\":false")
         assert dws_contains_substr(rm_again, "\"status\":\"not_found\"")
+    }
+}
+
+test "W3B-1A regressions (#27 #3/#14/#15, #37 #55, #49 A#10): GraphQL delivery, rename minus/diff, UTF-8 truncate & login PATH places" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1a-reg")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        // 1. #37 #55: UTF-8 boundary-safe truncation in `rws_encode_error` / `host_utf8_prefix` (never slices mid-codepoint!).
+        let cjk = std.bytes.Bytes.with_capacity(400)
+        for _ in 0..120 { cjk.push_str("界") } // 3 bytes each -> 360 bytes; byte 300 is exact, 301 is mid-char!
+        let cjk_s = cjk.into_str_lossy()
+        let t_301 = host_utf8_prefix(cjk_s, 301u64)
+        assert t_301.len() == 300u64 && !t_301.contains("\u{FFFD}")
+        let t_302 = host_utf8_prefix(cjk_s, 302u64)
+        assert t_302.len() == 300u64 && !t_302.contains("\u{FFFD}")
+        let enc_err = rws_encode_error("git_failed", .Some("x$cjk_s")) // "x" + 120*"界" -> byte 300 falls mid-codepoint!
+        assert !enc_err.contains("\u{FFFD}") && dws_contains_substr(enc_err, "\"error\":\"git_failed\"")
+
+        // 2. #27 #14 & #15: Renamed working file reports real `minus` count in `workspace.status` AND `change:"renamed", from:"old.txt"` in `workspace.diff`!
+        let repo = std.path.join(root, "ren-repo")
+        w3b1a_git_init_repo(repo)?
+        std.sys.Fs.write(std.path.join(repo, "old.txt"), std.bytes.of_str("line1\nline2\nline3\n"))?
+        let _ = ws_git_run(repo, ["add", "old.txt"], 10_000)?
+        let _ = ws_git_run(repo, ["commit", "-m", "add old"], 10_000)?
+        let _ = ws_git_run(repo, ["mv", "old.txt", "new.txt"], 10_000)?
+        std.sys.Fs.write(std.path.join(repo, "new.txt"), std.bytes.of_str("line1\nline2\nline3\nline4\n"))?
+
+        let st_ren = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace.status\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\"}}")?
+        assert dws_contains_substr(st_ren, "\"change\":\"renamed\"")
+        assert dws_contains_substr(st_ren, "\"from\":\"old.txt\"")
+        assert dws_contains_substr(st_ren, "\"minus\":3")
+        assert dws_contains_substr(st_ren, "\"plus\":4")
+
+        let diff_ren = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace.diff\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"path\":\"new.txt\",\"from\":\"old.txt\"}}")?
+        assert dws_contains_substr(diff_ren, "\"change\":\"renamed\"")
+        assert dws_contains_substr(diff_ren, "\"from\":\"old.txt\"")
+
+        // Commit rename so repo is clean for GraphQL delivery test!
+        let _ = ws_git_run(repo, ["add", "-A"], 10_000)?
+        let _ = ws_git_run(repo, ["commit", "-m", "rename"], 10_000)?
+        let _ = ws_git_run(repo, ["checkout", "-b", "feat/ship"], 10_000)?
+        let _ = ws_git_run(repo, ["remote", "add", "origin", "https://github.com/acme/demo.git"], 10_000)?
+        let head_sha = dws_read_git_head_sha(repo) ?? ""
+        let base_sha = "1234567890abcdef1234567890abcdef12345678"
+        assert rws_is_hex_oid(head_sha)
+
+        // 3. #27 #3 & #49 A#10: `places.serve` + GraphQL delivery using `gh` ONLY on `remote.login_env.overlay["PATH"]`!
+        let login_bin = std.path.join(root, "login-only-bin")
+        std.sys.Fs.make_dir_all(login_bin)?
+        let review_dec_file = std.path.join(root, "review_dec.txt")
+        let flip_branch_file = std.path.join(root, "flip_branch.flag")
+        let gh_args_log = std.path.join(root, "gh_args.log")
+        std.sys.write_text(review_dec_file, "APPROVED")?
+        w3b1a_write_exec(
+            std.path.join(login_bin, "gh"),
+            "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$gh_args_log'\nif [ \"$$1\" = \"auth\" ] && [ \"$$2\" = \"status\" ]; then exit 0; fi\nif [ \"$$1\" = \"repo\" ] && [ \"$$2\" = \"list\" ]; then echo '[{\"nameWithOwner\":\"acme/demo\",\"description\":\"Demo\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"url\":\"https://github.com/acme/demo\"}]'; exit 0; fi\nif [ \"$$1\" = \"api\" ] && [ \"$$2\" = \"graphql\" ]; then\n  if [ -f '$flip_branch_file' ]; then git -C '$repo' checkout -q main; fi\n  DEC=$$(cat '$review_dec_file')\n  printf '{\"data\":{\"repository\":{\"url\":\"https://github.com/acme/demo\",\"viewerPermission\":\"WRITE\",\"isArchived\":false,\"defaultBranchRef\":{\"name\":\"main\"},\"ref\":{\"prefix\":\"refs/heads/\",\"name\":\"feat/ship\",\"target\":{\"kind\":\"Commit\",\"oid\":\"$head_sha\"}},\"open\":{\"totalCount\":1,\"nodes\":[{\"number\":12,\"url\":\"https://github.com/acme/demo/pull/12\",\"title\":\"Ship feature\",\"state\":\"OPEN\",\"isDraft\":false,\"headRefName\":\"feat/ship\",\"isCrossRepository\":false,\"headRefOid\":\"$head_sha\",\"baseRefName\":\"main\",\"baseRef\":{\"prefix\":\"refs/heads/\",\"name\":\"main\",\"target\":{\"kind\":\"Commit\",\"oid\":\"$base_sha\"}},\"isInMergeQueue\":false,\"isMergeQueueEnabled\":false,\"autoMergeRequest\":null,\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"%s\",\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"$head_sha\",\"statusCheckRollup\":{\"state\":\"SUCCESS\",\"contexts\":{\"totalCount\":1,\"nodes\":[{\"kind\":\"CheckRun\",\"name\":\"ci/build\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\"}]}}}}]}}]},\"past\":{\"nodes\":[]}}}}' \"$$DEC\"\n  exit 0\nfi\nif [ \"$$1\" = \"pr\" ] && [ \"$$2\" = \"view\" ]; then\n  echo '{\"number\":12,\"url\":\"https://github.com/acme/demo/pull/12\",\"state\":\"OPEN\",\"isDraft\":false,\"title\":\"Ship feature\",\"updatedAt\":\"2026-01-02T00:00:00Z\",\"baseRefName\":\"main\",\"baseRefOid\":\"$base_sha\",\"headRefOid\":\"$head_sha\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"CLEAN\",\"reviewDecision\":\"APPROVED\",\"statusCheckRollup\":[],\"comments\":[],\"reviews\":[]}'\n  exit 0\nfi\nexit 1\n",
+        )?
+        // Remove any real `gh` from process PATH by scoping Env.Test PATH to /bin only, putting fake `gh` ONLY in login_env.overlay!
+        let real_git_dir = match places_find_in_path("git") {
+            .Some(gp) => places_parent_path(gp) ?? "/usr/bin",
+            .None => "/usr/bin",
+        }
+        remote.login_env.overlay.insert("PATH", "$login_bin:$real_git_dir:/usr/bin:/bin")
+
+        // #49 A#10: `places.serve` capabilities & repos find `gh` via `remote.login_env.overlay` even when process PATH lacks it!
+        let (cap_res, repos_res) = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/nonexistent-empty-bin")
+            let c = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"places.serve\",\"params\":{\"callId\":\"c1\",\"op\":{\"op\":\"capabilities\"}}}")?
+            let r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"places.serve\",\"params\":{\"callId\":\"c2\",\"op\":{\"op\":\"repos\"}}}")?
+            (c, r)
+        }
+        assert dws_contains_substr(cap_res, "\"git\":true")
+        assert dws_contains_substr(cap_res, "\"gh\":\"ready\"")
+        assert dws_contains_substr(repos_res, "\"available\":true")
+        assert dws_contains_substr(repos_res, "\"acme/demo\"")
+
+        // #27 #3 (a): GraphQL delivery returns real `remoteSha`, `baseSha`, `mergeReady: true` when APPROVED+CLEAN+clean worktree!
+        let del_ok = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"feat/ship\",\"delivery\":true}}")?
+        assert dws_contains_substr(del_ok, "\"remoteSha\":\"$head_sha\"")
+        assert dws_contains_substr(del_ok, "\"baseSha\":\"$base_sha\"")
+        assert dws_contains_substr(del_ok, "\"mergeReady\":true")
+        assert dws_contains_substr(del_ok, "\"ciPassed\":true")
+
+        // #27 #3 (b): Unapproved PR (`REVIEW_REQUIRED`) MUST yield `mergeReady: false` even when CLEAN & CI passed!
+        std.sys.write_text(review_dec_file, "REVIEW_REQUIRED")?
+        let del_unapp = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"feat/ship\",\"delivery\":true}}")?
+        assert dws_contains_substr(del_unapp, "\"mergeReady\":false")
+        assert dws_contains_substr(del_unapp, "\"ciPassed\":true")
+
+        // #27 #3 (c): Non-delivery `gh pr view` passes `--repo acme/demo` and emits `baseSha` + `reviewDecision`.
+        std.sys.write_text(review_dec_file, "APPROVED")?
+        let non_del = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"feat/ship\",\"delivery\":false}}")?
+        assert dws_contains_substr(non_del, "\"baseSha\":\"$base_sha\"")
+        assert dws_contains_substr(non_del, "\"reviewDecision\":\"APPROVED\"")
+        assert dws_contains_substr(std.sys.Fs.read_text(gh_args_log)?, "--repo acme/demo")
+
+        // #27 #3 (d): Mid-CLI branch switch returns `branch_changed` (PM 020 post-CLI HEAD re-check)!
+        std.sys.write_text(flip_branch_file, "1")?
+        let del_flip = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"workspace.pullRequestDetails\",\"params\":{\"root\":${std.json.encode<str>(repo)},\"scope\":\"s1\",\"branch\":\"feat/ship\",\"delivery\":true}}")?
+        assert dws_contains_substr(del_flip, "\"error\":\"branch_changed\"")
     }
 }

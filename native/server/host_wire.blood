@@ -444,16 +444,38 @@ pub fn host_ws_decode_frame(buf: std.bytes.Bytes, max_frame_bytes: u64) -> HostW
     let m3 = buf.byte(mask_off + 3)
 
     let payload = std.bytes.Bytes.with_capacity(payload_len)
-    for i in 0..payload_len {
-        let mask_b = match i & 3u64 {
-            0 => m0,
-            1 => m1,
-            2 => m2,
-            _ => m3,
-        }
-        payload.push_byte(buf.byte(data_off + i) ^ mask_b)
-    }
+    host_ws_push_xor_masked(mut payload, buf.view_range(data_off, total), [m0, m1, m2, m3])
     .Frame { fin, opcode, payload: move payload, consumed: total }
+}
+
+/// Appends `src` XORed with the 4-byte RFC 6455 WebSocket `mask` into `out` using 64-bit word XOR
+/// (8 bytes/iter, zero intermediate copies).
+pub fn host_ws_push_xor_masked(mut out: std.bytes.Bytes, src: [u8], mask: [u8; 4]) {
+    let n = src.len
+    if n == 0u64 { return }
+    out.reserve(n)
+    let m0 = mask[0].to_u64()
+    let m1 = mask[1].to_u64()
+    let m2 = mask[2].to_u64()
+    let m3 = mask[3].to_u64()
+    let mask32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
+    let mask64 = mask32 | (mask32 << 32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let w = std.bytes.load_u64_le(src, i)
+        out.push_u64_le(w ^ mask64)
+        i += 8u64
+    }
+    while i < n {
+        let mb = match i & 3u64 {
+            0 => mask[0],
+            1 => mask[1],
+            2 => mask[2],
+            _ => mask[3],
+        }
+        out.push_byte(src[i] ^ mb)
+        i += 1u64
+    }
 }
 
 /// Reassembles fragmented WebSocket Text messages while permitting interleaved control frames.
@@ -633,7 +655,7 @@ pub fn host_ws_encode_pong(mut out: std.bytes.Bytes, payload: [u8]) {
 
 /// Encodes a server Close frame (`code` big-endian u16 + UTF-8 `reason`) into `out`.
 pub fn host_ws_encode_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
-    let max_reason = if reason.len() > 123u64 { 123u64 } else { reason.len() }
+    let max_reason = if reason.len() > 123u64 { reason.floor_char_boundary(123u64) } else { reason.len() }
     let body = std.bytes.Bytes.with_capacity(2u64 + max_reason)
     body.push_byte(((code >> 8) & 0xFFu16).to_u8())
     body.push_byte((code & 0xFFu16).to_u8())
@@ -1058,4 +1080,199 @@ pub fn host_wire_encode_event(target: str, name: str, data_json: str, at_ms: i64
     out.push_i64(at_ms)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+// ============================================================================
+// Canonical RFC 9112 Overflow-Safe HTTP/1.1 Chunked Transfer-Encoding Decoder
+// ============================================================================
+
+priv fn host_wire_find_crlf(raw: [u8], start: u64) -> Option<u64> {
+    let n = raw.len
+    let cur = start
+    while cur + 1u64 < n {
+        let cr = std.bytes.find_byte(raw, cur, n, '\r')
+        if cr + 1u64 >= n {
+            return .None
+        }
+        if raw[cr + 1u64] == '\n' {
+            return .Some(cr)
+        }
+        cur = cr + 1u64
+    }
+    .None
+}
+
+/// Strict RFC 9112 hex chunk-size parser (overflow-safe; accepts OWS and optional `;chunk-ext`).
+pub fn host_wire_parse_chunk_size_hex(raw: [u8]) -> Option<u64> {
+    let n = raw.len
+    let i: u64 = 0u64
+    while i < n && (raw[i] == ' ' || raw[i] == '\t') {
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            break
+        }
+        if acc > (std.u64.MAX - d) / 16u64 {
+            return .None
+        }
+        acc = acc * 16u64 + d
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    while i < n && (raw[i] == ' ' || raw[i] == '\t') {
+        i += 1u64
+    }
+    if i < n && raw[i] != ';' {
+        return .None
+    }
+    .Some(acc)
+}
+
+/// Incremental RFC 9112 HTTP/1.1 `Transfer-Encoding: chunked` decode outcome.
+pub enum HostWireChunkedStatus {
+    Incomplete
+    Complete { body: std.bytes.Bytes, consumed: u64 }
+    TooLarge
+    Malformed { detail: str }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body from `raw[start..]` with strict
+/// RFC 9112 CRLF framing, trailer consumption, and overflow-safe `max_bytes` enforcement.
+pub fn host_wire_try_decode_chunked(
+    raw: [u8],
+    start: u64,
+    max_bytes: u64,
+) -> HostWireChunkedStatus {
+    let n = raw.len
+    let out = std.bytes.Bytes.with_capacity(if n > start { std.num.min(n - start, max_bytes) } else { 0u64 })
+    let pos = start
+    loop {
+        if pos >= n {
+            return .Incomplete
+        }
+        let .Some(crlf) = host_wire_find_crlf(raw, pos) else {
+            return .Incomplete
+        }
+        let .Some(chunk_len) = host_wire_parse_chunk_size_hex(raw[pos..crlf]) else {
+            return .Malformed { detail: "invalid chunk size" }
+        }
+        let data_start = crlf + 2u64
+        if chunk_len == 0u64 {
+            if data_start + 1u64 >= n {
+                return .Incomplete
+            }
+            if raw[data_start] == '\r' && raw[data_start + 1u64] == '\n' {
+                return .Complete { body: move out, consumed: data_start + 2u64 }
+            }
+            let tpos = data_start
+            loop {
+                let .Some(tcrlf) = host_wire_find_crlf(raw, tpos) else {
+                    return .Incomplete
+                }
+                if tcrlf == tpos {
+                    return .Complete { body: move out, consumed: tcrlf + 2u64 }
+                }
+                tpos = tcrlf + 2u64
+            }
+        }
+        if chunk_len > max_bytes || out.len() > max_bytes - chunk_len {
+            return .TooLarge
+        }
+        if data_start > n || n - data_start < chunk_len || (n - data_start - chunk_len) < 2u64 {
+            return .Incomplete
+        }
+        let data_end = data_start + chunk_len
+        if raw[data_end] != '\r' || raw[data_end + 1u64] != '\n' {
+            return .Malformed { detail: "missing chunk CRLF" }
+        }
+        out.push_bytes(raw[data_start..data_end])
+        pos = data_end + 2u64
+    }
+}
+
+/// One-shot RFC 9112 chunked decoder returning `Result<std.bytes.Bytes, str>`
+/// (rejects truncated, malformed, or overflowing/oversized chunked bodies).
+pub fn host_wire_decode_chunked_bytes(
+    raw: [u8],
+    max_bytes: u64,
+) -> Result<std.bytes.Bytes, str> {
+    match move host_wire_try_decode_chunked(raw, 0u64, max_bytes) {
+        .Complete { body, .. } => .Ok(move body),
+        .TooLarge => .Err("response body exceeds limit"),
+        .Incomplete => .Err("truncated chunked body"),
+        .Malformed { detail } => .Err(detail),
+    }
+}
+
+/// Streaming RFC 9112 chunked step for SSE / incremental readers: decodes every complete chunk
+/// currently buffered in `raw`, appends decoded payload bytes into `mut out`, and returns
+/// `.Ok((consumed_bytes, hit_eof))` (or `.Err(detail)` on malformed/overflowing chunk).
+pub fn host_wire_decode_chunked_stream(
+    raw: [u8],
+    mut out: std.bytes.Bytes,
+    max_chunk_bytes: u64,
+) -> Result<(u64, bool), str> {
+    let n = raw.len
+    let pos: u64 = 0u64
+    let hit_eof = false
+    while pos < n {
+        let nl = std.bytes.find_byte(raw, pos, n, '\n')
+        if nl >= n {
+            break
+        }
+        let line_end = if nl > pos && raw[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let trimmed_start = pos
+        while trimmed_start < line_end && (raw[trimmed_start] == ' ' || raw[trimmed_start] == '\t') {
+            trimmed_start += 1u64
+        }
+        if trimmed_start == line_end {
+            pos = nl + 1u64
+            continue
+        }
+        let .Some(chunk_len) = host_wire_parse_chunk_size_hex(raw[pos..line_end]) else {
+            return .Err("invalid chunk size")
+        }
+        let data_start = nl + 1u64
+        if chunk_len == 0u64 {
+            hit_eof = true
+            pos = if data_start + 1u64 < n && raw[data_start] == '\r' && raw[data_start + 1u64] == '\n' {
+                data_start + 2u64
+            } else if data_start < n && raw[data_start] == '\n' {
+                data_start + 1u64
+            } else {
+                n
+            }
+            break
+        }
+        if chunk_len > max_chunk_bytes {
+            return .Err("chunk exceeds limit")
+        }
+        if data_start > n || n - data_start < chunk_len {
+            break
+        }
+        let data_end = data_start + chunk_len
+        let after = if data_end + 1u64 < n && raw[data_end] == '\r' && raw[data_end + 1u64] == '\n' {
+            data_end + 2u64
+        } else if data_end < n && raw[data_end] == '\n' {
+            data_end + 1u64
+        } else {
+            break
+        }
+        out.push_bytes(raw[data_start..data_end])
+        pos = after
+    }
+    .Ok((pos, hit_eof))
 }

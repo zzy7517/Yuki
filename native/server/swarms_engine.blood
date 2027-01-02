@@ -1597,15 +1597,30 @@ pub fn swarm_commit_delivery_tx(
             let at = host_now_ms()
             let input_id = conv_enqueue_system_tx(db, conv_id, worker, delivery.text, data.finish(), at)?
             if worker.is_none() && !task_id.is_empty() && host_sql_has_table(db, "task_run") {
+                // Preserve coordinator ACP session continuity across board wake runs by linking
+                // `continues_run_id` to the latest executor run whose task session is still non-retired.
+                let prior_run_opt: Option<str> = if host_sql_has_table(db, "session") {
+                    let pr = db.prepare(
+                        "SELECT r.id FROM task_run r
+                         JOIN session s ON s.id = r.session_id
+                         WHERE r.task_id = ?1 AND r.role = 'executor'
+                           AND s.retired = 0 AND s.purpose = 'task'
+                         ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1;",
+                    )?
+                    defer pr.finalize_quiet()
+                    pr.bind_text(1, task_id)?
+                    if pr.step()? is .Row { .Some(pr.column_text(0)?) } else { .None }
+                } else { .None }
                 let run = db.prepare(
-                    "INSERT INTO task_run(id,task_id,machine_id,status,waits_for_deps,role,created_at)
-                     SELECT ?1,id,machine_id,'queued',1,'executor',?3 FROM task
+                    "INSERT INTO task_run(id,task_id,machine_id,status,continues_run_id,waits_for_deps,role,created_at)
+                     SELECT ?1,id,machine_id,'queued',?4,1,'executor',?3 FROM task
                      WHERE id=?2 AND execution_mode='swarm' AND status IN ('todo','in_progress') AND archived_at IS NULL;",
                 )?
                 defer run.finalize_quiet()
                 run.bind_text(1, input_id)?
                 run.bind_text(2, task_id)?
                 run.bind_i64(3, at)?
+                run.bind_opt_text(4, prior_run_opt)?
                 let _ = run.step()?
                 if db.query_i64("SELECT changes();")? != 1 {
                     fail ServerError.Assertion { detail: "swarm task is no longer active" }

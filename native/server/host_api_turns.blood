@@ -13,7 +13,7 @@ priv fn api_flush_commit(
     at: i64,
     retry: bool,
     mut out: Vec<HostWireOutboundEvent>,
-) -> Option<str> needs { SqliteFfi, std.sys.Process } {
+) -> Option<str> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let .Some(c) = sess.pending_commit else { return .None }
     let .Some(dk) = sess.pending_dispatch_key else {
         sess.pending_commit = .None
@@ -76,6 +76,9 @@ priv fn api_flush_commit(
                         host_broker_send_commit_ack(mut conn, sess.session_id, native_id, ack_tid, bseq, ack_rseq, cr.entry_seq)
                         conn.pending_final_batch_seq = .None
                         conn.pending_final_turn_id = .None
+                        if sess.provider == "codex" {
+                            host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, at)
+                        }
                     }
                     api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
                 },
@@ -111,6 +114,9 @@ priv fn api_flush_commit(
                         host_broker_send_commit_ack(mut conn, sess.session_id, native_id, ack_tid, bseq, ack_rseq, cr.entry_seq)
                         conn.pending_final_batch_seq = .None
                         conn.pending_final_turn_id = .None
+                        if sess.provider == "codex" {
+                            host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, at)
+                        }
                     }
                     api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
                 },
@@ -181,7 +187,6 @@ priv fn api_flush_commit(
                 data_json: done_json,
                 at_ms: at,
             })
-            sess.schedule_run_id = .None
         }
     }
     sess.pending_commit = .None
@@ -230,7 +235,7 @@ priv fn api_process_driver_events(
     mut pending: Vec<str>,
     mut observed_commands: SessionCommandCache,
     mut child_flusher: NativeChildFlushTracker,
-) needs { SqliteFfi, std.sys.Process } {
+) needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let turn_fence_ok = match incoming_fence {
         .Some(inc) => host_api_accept_turn_callback(sess.active_fence, sess.conn_gen, inc, current_host_epoch),
         .None => false,
@@ -263,7 +268,7 @@ priv fn api_process_driver_events(
             usage = .Some((input, output))
         }
         if usage.is_some() && sess.backend is .Local { .. } { ev.received_at_ms = at.to_u64() }
-        let (verdict, ch_dirty, ext_title, upd_cmds) = sess.engine.on_driver_event(ev.clone(), at)
+        let (verdict, ch_dirty, ext_title, upd_cmds) = sess.engine.on_driver_event(ev, at)
         if usage is .Some((input, output)) && verdict == .Ok {
             sess.turn_input_tokens += input
             sess.turn_output_tokens += output
@@ -275,7 +280,7 @@ priv fn api_process_driver_events(
             w.end_object()
             api_emit_for_session(sess, "chat:usage", w.finish(), at, mut out)
         }
-        let fold_changed = host_reply_fold_on_event(mut sess.reply_fold, ev.clone())
+        let fold_changed = host_reply_fold_on_event(mut sess.reply_fold, ev)
         if fold_changed {
             let force_save = ev.payload is .ToolCallStarted { .. } || ev.payload is .ToolCallFinished { .. }
             host_api_persist_live_reply_paced(db, mut sess, force_save, at, mut out)
@@ -291,7 +296,11 @@ priv fn api_process_driver_events(
                     entries.push(SessionCommandEntry { name: clean, description: .None, argument_hint: .None, source: .Some("command") })
                 }
             }
-            observed_commands.put("primary", sess.provider, "", SessionCommands { entries, observed_at_ms: at })
+            let cmd_machine = match sess.backend {
+                .Remote { bridge } => bridge.machine_id.clone(),
+                _ => "primary",
+            }
+            observed_commands.put(cmd_machine, sess.provider, sess.open_cwd, SessionCommands { entries, observed_at_ms: at })
         }
         match ev.payload {
             .TurnStarted { turn_id } => {
@@ -303,6 +312,9 @@ priv fn api_process_driver_events(
                 api_emit_for_session(sess, "chat:turn_started", w.finish(), at, mut out)
             },
             .TextDelta { text } => {
+                if sess.turn_first_output_ms.is_none() && !text.is_empty() {
+                    sess.turn_first_output_ms = .Some(at)
+                }
                 sess.active_assistant_text.push_str(text)
                 let w = std.json.Writer.with_capacity(128 + text.len())
                 w.begin_object()
@@ -313,6 +325,9 @@ priv fn api_process_driver_events(
                 api_emit_for_session(sess, "chat:delta", w.finish(), at, mut out)
             },
             .ThinkingDelta { text } => {
+                if sess.turn_first_output_ms.is_none() && !text.is_empty() {
+                    sess.turn_first_output_ms = .Some(at)
+                }
                 let w = std.json.Writer.with_capacity(128 + text.len())
                 w.begin_object()
                 w.field_str("sessionId", sess.session_id)
@@ -376,14 +391,31 @@ priv fn api_process_driver_events(
                         ask_w.field_str("question", title)
                         ask_w.key("options")
                         ask_w.begin_array()
-                        ask_w.begin_object()
-                        ask_w.field_str("label", "allow_once")
-                        ask_w.field_str("description", "Allow once")
-                        ask_w.end_object()
-                        ask_w.begin_object()
-                        ask_w.field_str("label", "reject_once")
-                        ask_w.field_str("description", "Reject once")
-                        ask_w.end_object()
+                        let wrote_opts = 0u64
+                        let pdoc = std.json.Cursor.new(raw_payload)
+                        if acp_json_opt_field(pdoc, "options") is .Some(oarr) && acp_json_kind_or_null(oarr) == .Array {
+                            let oit = oarr
+                            while acp_json_next_elem(mut oit) is .Some(oel) {
+                                let opt_id = acp_json_opt_str(oel, "optionId") ?? acp_json_opt_str(oel, "id") ?? acp_json_opt_str(oel, "label") ?? ""
+                                if opt_id.is_empty() { continue }
+                                let opt_desc = acp_json_opt_str(oel, "name") ?? acp_json_opt_str(oel, "description") ?? opt_id.clone()
+                                ask_w.begin_object()
+                                ask_w.field_str("label", opt_id)
+                                ask_w.field_str("description", opt_desc)
+                                ask_w.end_object()
+                                wrote_opts += 1u64
+                            }
+                        }
+                        if wrote_opts == 0u64 {
+                            ask_w.begin_object()
+                            ask_w.field_str("label", "allow_once")
+                            ask_w.field_str("description", "Allow once")
+                            ask_w.end_object()
+                            ask_w.begin_object()
+                            ask_w.field_str("label", "reject_once")
+                            ask_w.field_str("description", "Reject once")
+                            ask_w.end_object()
+                        }
                         ask_w.end_array()
                         ask_w.field_bool("multiSelect", false)
                         ask_w.field_bool("allowOther", false)
@@ -393,29 +425,19 @@ priv fn api_process_driver_events(
                     ask_w.end_array()
                     ask_w.end_object()
                     let ask_json = ask_w.finish()
-                    if (try {
-                        let upd = db.prepare(
-                            "UPDATE message
-                             SET status = 'waiting_for_input',
-                                 data = json_set(COALESCE(NULLIF(data, ''), '{}'), '$.ask', json(?1)),
-                                 revision = revision + 1,
-                                 updated_at = ?2
-                             WHERE id = ?3 AND conversation_id = ?4 AND status = 'working';",
-                        )?
-                        defer upd.finalize_quiet()
-                        upd.bind_text(1, ask_json)?
-                        upd.bind_i64(2, at)?
-                        upd.bind_text(3, turn_id)?
-                        upd.bind_text(4, cid)?
-                        let _ = upd.step()?
-                        ()
-                    }) is .Err(err) {
-                        let ew = std.json.Writer.with_capacity(160)
-                        ew.begin_object()
-                        ew.field_str("sessionId", sess.session_id)
-                        ew.field_str("detail", "persist approval ask failed: ${err.format()}")
-                        ew.end_object()
-                        api_emit_for_session(sess, "chat:protocol_error", ew.finish(), at, mut out)
+                    match try conv_observe_native_ask(db, cid, turn_id, .Some(ask_json), at) {
+                        .Ok(true) => {
+                            out.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: at })
+                        },
+                        .Ok(false) => (),
+                        .Err(err) => {
+                            let ew = std.json.Writer.with_capacity(160)
+                            ew.begin_object()
+                            ew.field_str("sessionId", sess.session_id)
+                            ew.field_str("detail", "persist approval ask failed: ${err.format()}")
+                            ew.end_object()
+                            api_emit_for_session(sess, "chat:protocol_error", ew.finish(), at, mut out)
+                        },
                     }
                 }
                 let w = std.json.Writer.with_capacity(256)
@@ -432,6 +454,7 @@ priv fn api_process_driver_events(
             .AppRequestCancelled { request_id } => {
                 if sess.conversation_id is .Some(cid) && sess.active_turn_id is .Some(tid) {
                     host_api_clear_cancelled_ask(db, cid, tid, at)
+                    out.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: at })
                 }
                 let w = std.json.Writer.with_capacity(128)
                 w.begin_object()
@@ -476,8 +499,19 @@ priv fn api_process_driver_events(
                 }
                 api_emit_for_session(sess, "chat:steer_receipt", data, at, mut out)
             },
-            .Signal { name, data } if name == "subagent" || name == "subagent_truncated" || name == "subagent_lost" =>
-                api_emit_for_session(sess, "session:subagent", data, at, mut out),
+            .Signal { name, data } if name == "subagent" || name == "subagent_truncated" || name == "subagent_lost" => {
+                let sdoc = std.json.Cursor.new(data)
+                let child_key = acp_json_opt_str(sdoc, "childId") ?? acp_json_opt_str(sdoc, "id") ?? acp_json_opt_str(sdoc, "callId") ?? ""
+                if !child_key.is_empty() {
+                    out.push(HostWireOutboundEvent {
+                        target: domain_sess_native_child_stream_target(sess.session_id, child_key),
+                        name: "session:subagent",
+                        data_json: data.clone(),
+                        at_ms: at,
+                    })
+                }
+                api_emit_for_session(sess, "session:subagent", data, at, mut out)
+            },
             .TurnEnded { turn_id, status, error } => {
                 if !(sess.active_turn_id is .Some(active) && active == turn_id) { continue }
                 let assistant_text = sess.active_assistant_text.into_str_lossy()
@@ -547,8 +581,8 @@ priv fn api_process_driver_events(
                 sess.pending_commit = .Some(move commit)
                 sess.pending_dispatch_key = std.mem.replace(mut sess.active_dispatch_key, .None)
                 sess.pending_fence = std.mem.replace(mut sess.active_fence, .None)
+                sess.turn_finished_ms = .Some(at)
                 sess.active_turn_id = .None
-                sess.task_run_id = .None
                 let _ = api_flush_commit(db, mut sess, current_host_epoch, at, false, mut out)
             },
             .Exited { code, signal, reason } => {
@@ -594,8 +628,15 @@ pub fn host_api_poll_live_sessions(
     if !rt.sessions.is_empty() {
         let mcp_writes: Vec<(str, str, str)> = []
         let mcp_closes: Vec<str> = []
+        let sched_notifs: Vec<(str, str, str)> = []
+        let mach_res_notifs: Vec<(str, str)> = []
         let active = std.mem.replace(mut rt.sessions, [])
         for sess in move active {
+            // Naming refinement sessions are owned and polled by `domain_conv_poll_title_refines`.
+            if sess.mcp_role == .Some(.Naming) {
+                rt.sessions.push(move sess)
+                continue
+            }
             // M-075: enforce 30m local schedule timeout & active cancel+reap on interactive AppRequest.
             if sess.schedule_deadline_ms is .Some(dl) && (dl == 0i64 || (now_ms >= dl && sess.active_turn_id.is_some())) {
                 host_api_reap_expired_schedule(db, mut rt, move sess, dl, now_ms, mut out)
@@ -607,7 +648,7 @@ pub fn host_api_poll_live_sessions(
                 .Closed => [],
                 .Local { client } => {
                     let got = std.mem.replace(mut sess.local_pending_events, [])
-                    for ev in move client.poll_events(1u64) { got.push(move ev) }
+                    for ev in move client.poll_events(0u64) { got.push(move ev) }
                     api_restore_backend(mut sess, .Local { client: move client })
                     move got
                 },
@@ -621,11 +662,15 @@ pub fn host_api_poll_live_sessions(
                     move got
                 },
                 .Remote { bridge } => {
-                    let got = api_remote_poll_events(mut bridge, sess.session_id, 1u64)
+                    let got = api_remote_poll_events(mut bridge, sess.session_id, 0u64)
                     let mw = std.mem.replace(mut bridge.pending_mcp_writes, [])
                     for mi in 0..mw.len() { mcp_writes.push((sess.session_id.clone(), mw[mi].0.clone(), mw[mi].1.clone())) }
                     let mc = std.mem.replace(mut bridge.pending_mcp_closes, [])
                     for bid in move mc { mcp_closes.push(bid) }
+                    let sn = std.mem.replace(mut bridge.pending_schedule_notifs, [])
+                    for si in 0..sn.len() { sched_notifs.push((bridge.machine_id.clone(), sn[si].0.clone(), sn[si].1.clone())) }
+                    let mr = std.mem.replace(mut bridge.pending_machine_resources, [])
+                    for ri in 0..mr.len() { mach_res_notifs.push((bridge.machine_id.clone(), mr[ri].clone())) }
                     api_restore_backend(mut sess, .Remote { bridge: move bridge })
                     move got
                 },
@@ -646,6 +691,32 @@ pub fn host_api_poll_live_sessions(
                 }
                 if pre_turn_id is .Some(ptid) && sess.active_turn_id.is_none() {
                     host_api_finish_settled_session(db, mut rt, mut sess, ptid, now_ms, mut out)
+                }
+            }
+            // Synthesize failed turn settlement when a backend exits mid-turn without emitting `.TurnEnded` (`#39` #8).
+            let stranded_tid_opt = sess.active_turn_id.clone()
+            if api_backend_is_exited(sess.backend) && stranded_tid_opt is .Some(stranded_tid) {
+                let synth_fence: Option<ExecutionFence> = match sess.driver_turn_fence {
+                    .Some(f) => .Some(f.clone_fence()),
+                    .None => .None,
+                }
+                let synth_evs: Vec<DriverEvent> = [DriverEvent {
+                    session_id: sess.session_id.clone(),
+                    native_id: api_backend_native_id(sess.backend),
+                    seq: 0u64,
+                    received_at_ms: now_ms.to_u64(),
+                    payload: .TurnEnded {
+                        turn_id: stranded_tid.clone(),
+                        status: "failed",
+                        error: .Some("agent exited before turn completed"),
+                    },
+                }]
+                api_process_driver_events(
+                    db, mut sess, synth_fence, rt.writer_epoch, move synth_evs, now_ms,
+                    mut out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+                )
+                if sess.active_turn_id.is_none() {
+                    host_api_finish_settled_session(db, mut rt, mut sess, stranded_tid, now_ms, mut out)
                 }
             }
             // A burst may stop inside the pacing window. Flush its tail even on an idle poll.
@@ -725,6 +796,15 @@ pub fn host_api_poll_live_sessions(
         if !mcp_closes.is_empty() || !mcp_writes.is_empty() {
             host_api_drain_session_mcp_events(db, mut rt, move mcp_closes, move mcp_writes, now_ms)
         }
+        // Ingest real-time remote SSH schedule push receipts & machine resource updates (`#30` #2, #11).
+        for si in 0..sched_notifs.len() {
+            let sevs = domain_schedules_handle_ssh_event(db, rt, sched_notifs[si].0, sched_notifs[si].1, sched_notifs[si].2, now_ms)
+            for ev in move sevs { out.push(move ev) }
+        }
+        for ri in 0..mach_res_notifs.len() {
+            dmach_cache_ssh_resources(db, mach_res_notifs[ri].0, mach_res_notifs[ri].1, now_ms)
+            out.push(HostWireOutboundEvent { target: "machines", name: "machine:resources", data_json: "{}", at_ms: now_ms })
+        }
     }
     let _ = host_api_flush_swarm_waiters(mut rt)
     let more_evs = std.mem.replace(mut rt.recovered_events, [])
@@ -741,7 +821,7 @@ priv fn api_prepare_session(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     input: HostEnsureSessionInput,
-) -> Result<HostSessionRow, HostApiCallResult> needs { SqliteFfi, std.sys.Process } {
+) -> Result<HostSessionRow, HostApiCallResult> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let row = match try host_db_ensure_session(db, input) {
         .Ok(s) => s,
         .Err(.InvalidArg { detail }) => return .Err(.Err { message: detail, problem_code: .Some("session_conflict") }),
@@ -799,15 +879,15 @@ priv fn api_start_acp_turn(
             }
             let needs_reopen = session_context_needs_reopen(SessionReopenCheck {
                 open_model_override: existing.open_model_override.clone(),
-                asked_model_override: session_row.model.clone(),
+                asked_model_override: extras.asked_model_override.clone(),
                 open_leader: existing.open_leader,
                 asked_leader,
                 open_profile_id: existing.open_profile_id.clone(),
                 asked_profile_id: asked_profile.clone(),
                 open_dirs: existing.open_dirs.clone(),
-                asked_dirs: existing.open_dirs.clone(),
+                asked_dirs: if extras.asked_dirs.is_empty() { existing.open_dirs.clone() } else { extras.asked_dirs.clone() },
                 open_rust_sig: existing.open_rust_sig.clone(),
-                asked_rust_sig: "off",
+                asked_rust_sig: extras.asked_rust_sig.clone(),
                 open_draining: existing.is_draining_gen,
                 is_idle: existing.active_turn_id.is_none(),
             })
@@ -853,6 +933,8 @@ priv fn api_start_acp_turn(
                         schedule_id,
                         schedule_run_id,
                         now_ms,
+                        false,
+                        extras.effort_override,
                     ) {
                         .Ok((s, side)) => {
                             open_side_evs = move side
@@ -869,7 +951,10 @@ priv fn api_start_acp_turn(
                     }
                 },
                 .None => {
-                    match try api_open_live_session(db, mut rt, session_row, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
+                    match try api_open_live_session(
+                        db, mut rt, session_row, purpose, task_run_id, schedule_id, schedule_run_id,
+                        now_ms, false, extras.effort_override,
+                    ) {
                         .Ok(s) => move s,
                         .Err(err) => {
                             let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
@@ -907,7 +992,12 @@ priv fn api_start_acp_turn(
     }
 
     // `/goal` slash command interception (`commands.ts` `executeGoalCommand`).
-    let effective_prompt = session_with_instructions_inline(sess.inline_instructions.clone(), prompt_text)
+    // Never prepend inline instructions to verbatim runtime slash commands (`#39` #17b).
+    let effective_prompt = if extras.verbatim {
+        prompt_text.clone()
+    } else {
+        session_with_instructions_inline(sess.inline_instructions.clone(), prompt_text)
+    }
     if session_parse_goal_command(prompt_text) is .Some(gact) {
         match gact {
             .Invalid { message } => {
@@ -952,10 +1042,16 @@ priv fn api_start_acp_turn(
     // Attach unified role-scoped `HostMcpServer` (`host_api_mcp_wire.blood`) & reset reply fold.
     let _ = host_api_attach_session_mcp(db, mut rt, mut sess, purpose, task_run_id.clone(), schedule_id.clone())
     sess.reply_fold.reset(sess.reply_fold.fork_session.clone(), sess.reply_fold.fork_anchor.clone())
+    // Non-blocking outbound channel typing indicator (`#38` P2-2 / `#59` #1).
     if sess.conversation_id.is_some() && task_run_id.is_none() && schedule_id.is_none() {
-        let ch_rt = ChannelRuntimeState.new(ChannelEndpoints.production())
-        let _ = domain_channels_working(db, mut ch_rt, turn_id)
-        domain_channels_stop_all(move ch_rt)
+        if host_api_ensure_channels_state(db, mut rt) {
+            if std.mem.replace(mut rt.subs.channels, .None) is .Some(ch_rt) {
+                domain_channels_enqueue_working(mut ch_rt, turn_id)
+                if move std.mem.replace(mut rt.subs.channels, .Some(move ch_rt)) is .Some(old_ch) {
+                    domain_channels_stop_all(move old_ch)
+                }
+            }
+        }
     }
     if sess.conversation_id is .Some(scid) {
         rt.retirement.set_spoke_in(sess.session_id, scid)
@@ -973,11 +1069,18 @@ priv fn api_start_acp_turn(
     sess.active_assistant_text = std.bytes.Bytes.new()
     sess.turn_input_tokens = 0
     sess.turn_output_tokens = 0
+    sess.turn_first_output_ms = .None
+    sess.turn_finished_ms = .None
+    sess.answering_request_id = extras.answering_request_id.clone()
+    sess.leader_round_budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
     sess.briefing_seen_seq = extras.briefing_seen_seq
     sess.pending_facts_snaps = extras.facts_delta_snaps
     sess.pending_reports_cursor = extras.shared_reports_cursor
     sess.schedule_workspace = std.mem.replace(mut ws_guard, .None)
     sess.schedule_deadline_ms = extras.schedule_deadline_ms
+    if extras.last_turn_context_json is .Some(ltj) && !ltj.is_empty() {
+        let _ = domain_sess_save_context_sources(db, sess.session_id, .None, .Some(ltj.clone()))
+    }
 
     let b_start = std.mem.replace(mut sess.backend, .Closed)
     let start_res: Result<Vec<DriverEvent>, ServerError> = match move b_start {
@@ -1024,7 +1127,7 @@ priv fn api_start_acp_turn(
                     dispatch_key: dispatch_key.clone(),
                     run_token: fence.turn.run_token.clone(),
                     turn_id: turn_id.clone(),
-                    prompt_text: prompt_text.clone(),
+                    prompt_text: effective_prompt.clone(),
                 })
                 let call_res: Result<str, (i64, str, Option<str>)> = match api_remote_rpc_call(mut bridge, "session.control", p1, sess.session_id, 15_000u64, mut side) {
                     .Ok(res) if api_remote_is_stale_owner(res) => {
@@ -1037,7 +1140,7 @@ priv fn api_start_acp_turn(
                                     dispatch_key: dispatch_key.clone(),
                                     run_token: fence.turn.run_token.clone(),
                                     turn_id: turn_id.clone(),
-                                    prompt_text: prompt_text.clone(),
+                                    prompt_text: effective_prompt.clone(),
                                 })
                                 api_remote_rpc_call(mut bridge, "session.control", p2, sess.session_id, 15_000u64, mut side)
                             },
@@ -1058,19 +1161,26 @@ priv fn api_start_acp_turn(
             move r
         },
     }
-    // Single `Gone` auto-retry (`turns.ts`): if a reused live session died right before prompt send,
-    // reap it and retry once with a freshly opened local session.
-    if start_res is .Err(ref_err) && reused_existing && remote_target.is_none() && session_is_gone_error(ref_err.format()) {
+    // Single `Gone` auto-retry (`turns.ts`, `#155` A#6): if a reused live local/broker/remote
+    // session died right before prompt send, reap it and retry once with a freshly opened session.
+    if start_res is .Err(ref_err) && reused_existing && session_is_gone_error(ref_err.format()) {
         let retry_extras = HostTurnLaunchExtras {
             briefing_seen_seq: sess.briefing_seen_seq,
             facts_delta_snaps: std.mem.replace(mut sess.pending_facts_snaps, []),
             shared_reports_cursor: std.mem.replace(mut sess.pending_reports_cursor, .None),
             schedule_workspace: std.mem.replace(mut sess.schedule_workspace, .None),
             schedule_deadline_ms: sess.schedule_deadline_ms,
+            asked_rust_sig: extras.asked_rust_sig,
+            asked_dirs: extras.asked_dirs,
+            asked_model_override: extras.asked_model_override,
+            effort_override: extras.effort_override,
+            verbatim: extras.verbatim,
+            answering_request_id: extras.answering_request_id,
+            last_turn_context_json: extras.last_turn_context_json,
         }
         let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "gone_retry", 50u64)
         return api_start_acp_turn(
-            db, mut rt, session_row, .None, dispatch_key, fence, turn_id, prompt_text, images,
+            db, mut rt, session_row, remote_target, dispatch_key, fence, turn_id, prompt_text, images,
             purpose, task_run_id, schedule_id, schedule_run_id, move retry_extras, now_ms,
         )
     }
@@ -1221,24 +1331,27 @@ priv fn api_dispatch_acp_turn(
             fail err
         },
     }
-    // W13-00 §二.3 pre-claim DB re-check: verify agent was not deleted or updated mid-prep,
+    // W13-00 §二.3 pre-claim DB re-check: verify agent was not deleted or updated mid-prep
+    // (skipping when `config_ref.agent_id` is empty for runtime-only schedules, `#30` #3),
     // and verify schedule is still active when `schedule_id` is set.
     let live_config_version = config_ref.config_version
-    match try host_db_get_agent(db, config_ref.agent_id) {
-        .Ok(.Some(live_agent)) => {
-            live_config_version = if live_agent.updated_at > 0i64 { live_agent.updated_at.to_u64() } else { 1u64 }
-        },
-        .Ok(.None) => {
-            stager.abort_scope(db, "agent deleted before dispatch claim")
-            return .Err {
-                message: "agent '${config_ref.agent_id}' no longer exists before dispatch claim",
-                problem_code: .Some("agent_deleted"),
-            }
-        },
-        .Err(err) => {
-            stager.abort_scope(db, err.format())
-            fail err
-        },
+    if !config_ref.agent_id.is_empty() {
+        match try host_db_get_agent(db, config_ref.agent_id) {
+            .Ok(.Some(live_agent)) => {
+                live_config_version = if live_agent.updated_at > 0i64 { live_agent.updated_at.to_u64() } else { 1u64 }
+            },
+            .Ok(.None) => {
+                stager.abort_scope(db, "agent deleted before dispatch claim")
+                return .Err {
+                    message: "agent '${config_ref.agent_id}' no longer exists before dispatch claim",
+                    problem_code: .Some("agent_deleted"),
+                }
+            },
+            .Err(err) => {
+                stager.abort_scope(db, err.format())
+                fail err
+            },
+        }
     }
     if schedule_id is .Some(sch_id) {
         let sched_active = match try api_schedule_can_start(db, sch_id, schedule_run_id) {
@@ -1381,9 +1494,13 @@ priv fn api_run_schedule(
     }
     if host_schedule_project_error(db, row.project_id) is .Some(err) { return err }
     let prepared_ws: Option<DschedPreparedWorkspace> = .None
+    defer { if prepared_ws is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) } }
     let cwd = if !is_remote {
-        if row.directory_id == "dir-default" {
-            rt.default_cwd.clone()
+        if row.directory_id == "dir-default" || row.directory_id.is_empty() {
+            match dsched_resolve_effective_cwd(db, row.project_id, .None, row.machine_id)? {
+                .Some(p) if !p.is_empty() => p,
+                _ => rt.default_cwd.clone(),
+            }
         } else {
             let ws = dsched_prepare_run_workspace(db, rt.subs.data_dir, id, run_id)
             if ws.status != .Ready {
@@ -1396,45 +1513,73 @@ priv fn api_run_schedule(
             ready_cwd
         }
     } else {
-        match api_schedule_directory_for_machine(db, row.project_id, row.directory_id, row.machine_id)? {
+        let dir_opt: Option<str> = if row.directory_id.is_empty() || row.directory_id == "dir-default" {
+            .None
+        } else {
+            .Some(row.directory_id.clone())
+        }
+        match dsched_resolve_effective_cwd(db, row.project_id, dir_opt, row.machine_id)? {
             .Some(path) if !path.is_empty() => path,
-            _ => match host_db_get_machine(db, row.machine_id)? {
-                .Some(m) => match m.home {
-                    .Some(h) if !h.is_empty() => h,
-                    _ => fail ServerError.InvalidArg { detail: "schedule directory not available on remote machine '${row.machine_id}'" },
+            _ => match api_schedule_directory_for_machine(db, row.project_id, row.directory_id, row.machine_id)? {
+                .Some(path) if !path.is_empty() => path,
+                _ => match host_db_get_machine(db, row.machine_id)? {
+                    .Some(m) => match m.home {
+                        .Some(h) if !h.is_empty() => h,
+                        _ => fail ServerError.InvalidArg { detail: "schedule directory not available on remote machine '${row.machine_id}'" },
+                    },
+                    .None => fail ServerError.InvalidArg { detail: "schedule directory not available on remote machine '${row.machine_id}'" },
                 },
-                .None => fail ServerError.InvalidArg { detail: "schedule directory not available on remote machine '${row.machine_id}'" },
             },
         }
     }
-    let agent_id = match row.agent_id { .Some(a) => a.clone(), _ => "agent-blood-default" }
-    let agent = host_db_get_agent(db, agent_id)?
-    if row.agent_id.is_some() && agent.is_none() {
-        if prepared_ws is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) }
-        fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
+    let owner_opt: Option<HostAgentRow> = match row.agent_id {
+        .Some(aid) if !aid.is_empty() => {
+            let .Some(found) = host_db_get_agent(db, aid)? else {
+                fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
+            }
+            .Some(found)
+        },
+        _ => .None,
     }
-    let runtime = row.runtime_id ?? match agent { .Some(a) => a.runtime.clone(), _ => "acp" }
-    let model = row.model ?? "acp-default"
+    let sched_thinking: Option<str> = if host_table_has_col(db, "schedule", "thinking_level")? {
+        host_sql_query_opt_text_1(db, "SELECT thinking_level FROM schedule WHERE id = ?1 LIMIT 1;", id)?
+    } else {
+        .None
+    }
+    let runtime = row.runtime_id ?? match owner_opt { .Some(a) => a.runtime.clone(), .None => "acp" }
+    let model = row.model ?? match owner_opt { .Some(a) => a.model.clone() ?? "acp-default", .None => "acp-default" }
     let sid = "sess-$run_id"
     let run_ref = RunRef { session_id: sid.clone(), source: .Schedule { schedule_run_id: run_id.clone() }, turn_id: run_id.clone() }
     let (session, config_ref) = db.with_transaction() {
         let srow = host_db_ensure_session(db, HostEnsureSessionInput {
-            session_id: sid.clone(), agent_id: .Some(agent_id.clone()), conversation_id: .None,
+            session_id: sid.clone(), agent_id: row.agent_id.clone(), conversation_id: .None,
             project_id: .Some(row.project_id.clone()), task_id: .None, runtime: runtime.clone(), cwd: cwd.clone(),
             model: model.clone(), purpose: "chat", at,
         })?
-        let .Some(owner) = host_db_get_agent(db, agent_id)? else { fail ServerError.InvalidArg { detail: "schedule agent no longer exists" } }
+        let (cfg_aid, cfg_prof, cfg_ver): (str, Option<str>, u64) = match host_db_get_agent(db, srow.agent_id)? {
+            .Some(owner) => (
+                srow.agent_id.clone(),
+                owner.profile_id,
+                if owner.updated_at > 0 { owner.updated_at.to_u64() } else { 1u64 },
+            ),
+            .None => if row.agent_id is .Some(aid) && !aid.is_empty() {
+                fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
+            } else {
+                (srow.agent_id.clone(), .None, 1u64)
+            },
+        }
         let config = RuntimeConfigRef {
-            machine_id: row.machine_id.clone(), agent_id: agent_id.clone(), runtime_id: runtime.clone(),
-            profile_id: owner.profile_id, model: model.clone(), role: "schedule",
-            config_version: if owner.updated_at > 0 { owner.updated_at.to_u64() } else { 1u64 },
+            machine_id: row.machine_id.clone(), agent_id: cfg_aid, runtime_id: runtime.clone(),
+            profile_id: cfg_prof, model: model.clone(), role: "schedule",
+            config_version: cfg_ver,
         }
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config, rt.writer_epoch, at)?
         (srow, config)
     }?
     let sched_extras = HostTurnLaunchExtras {
-        schedule_workspace: prepared_ws,
+        schedule_workspace: std.mem.replace(mut prepared_ws, .None),
         schedule_deadline_ms: .Some(at + HOST_DSCHED_DEFAULT_TIMEOUT_MS),
+        effort_override: sched_thinking,
     }
     api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, row.prompt, [], .Chat, .None, .Some(id.clone()), .Some(run_id.clone()), move sched_extras, at)?
 }
@@ -1457,7 +1602,7 @@ priv fn api_fail_schedule(
 
 pub fn host_api_tick_schedules(
     db: SqliteDb, mut rt: HostRuntimeState, now_ms: i64, startup: bool,
-) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ServerError } {
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     let failed = std.mem.replace(mut rt.failed_runs, [])
     for run in move failed {
         if api_fail_schedule(db, mut rt, run.id, run.reason, run.at) is .Some(err) {
@@ -1530,7 +1675,12 @@ priv fn api_run_reply_with_mem(
                  WHERE e.conversation_id=c.id ORDER BY e.position LIMIT 1),
                 EXISTS(SELECT 1 FROM _conv_queued_edit_leases WHERE message_id=u.id AND expires_at>?2),
                 a.profile_id, a.system_role, a.updated_at, COALESCE(p.last_seq, 0),
-                COALESCE(pr.project_mode,'local'), COALESCE(c.own_context, 0)
+                COALESCE(pr.project_mode,'local'), COALESCE(c.own_context, 0),
+                (SELECT w.path FROM task_workspace w
+                 WHERE w.task_id = c.workspace_task_id
+                   AND (c.workspace_directory_id IS NULL OR w.directory_id = c.workspace_directory_id)
+                   AND w.path IS NOT NULL AND w.path <> ''
+                 ORDER BY w.position ASC LIMIT 1)
          FROM message m JOIN message u ON u.id=m.reply_to_id AND u.conversation_id=m.conversation_id
          JOIN conversation c ON c.id=m.conversation_id
          LEFT JOIN participant p ON p.conversation_id=c.id AND p.agent_id=m.agent_id
@@ -1576,9 +1726,12 @@ priv fn api_run_reply_with_mem(
     }
     let resolved_cwd = match q.column_text_opt(12)? {
         .Some(p) if !p.is_empty() => p,
-        _ => if is_remote {
-            match host_db_get_machine(db, owner_machine)? { .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." }, .None => "." }
-        } else { rt.default_cwd.clone() },
+        _ => match q.column_text_opt(20)? {
+            .Some(wp) if !wp.is_empty() => wp,
+            _ => if is_remote {
+                match host_db_get_machine(db, owner_machine)? { .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." }, .None => "." }
+            } else { rt.default_cwd.clone() },
+        },
     }
     let .Some(agent_row) = host_db_get_agent(db, aid)? else { fail ServerError.InvalidArg { detail: "chat agent no longer exists" } }
     let composed = host_compose_chat_turn_prompt(
@@ -1586,12 +1739,35 @@ priv fn api_run_reply_with_mem(
         HostAttachmentTarget { on_this_machine: !is_remote, machine_id: .Some(owner_machine.clone()), takes_images: !is_remote },
         mem_note, at,
     )?
+    let plugin_notes_chars: i64 = 0i64
+    let final_prompt = composed.prompt.clone()
+    if !composed.verbatim && rt.subs.plugins.is_some() {
+        let sw = std.json.Writer.with_capacity(128)
+        sw.begin_object()
+        sw.field_str("conversationId", cid)
+        sw.field_str("agentId", aid)
+        if q.column_text_opt(4)? is .Some(pid) && !pid.is_empty() { sw.field_str("projectId", pid) }
+        sw.end_object()
+        let pnotes = domain_plugins_collect_prompt_notes(db, mut rt, sw.finish(), composed.trigger_text, at)
+        if !pnotes.is_empty() {
+            let pb = std.bytes.Bytes.with_capacity(256 + final_prompt.len())
+            for pi in 0..pnotes.len() {
+                if !pnotes[pi].trim().is_empty() {
+                    plugin_notes_chars += pnotes[pi].len().to_i64()
+                    pb.push_str(pnotes[pi])
+                    pb.push_str("\n\n")
+                }
+            }
+            pb.push_str(final_prompt)
+            final_prompt = pb.into_str_lossy()
+        }
+    }
     if composed.cwd_changed {
         part_sid = .None
         sid = api_next_id(mut rt, "sess-chat", at)
     }
     let runtime = q.column_text(5)?
-    let model = composed.model_override ?? q.column_text_opt(6)? ?? "acp-default"
+    let model = composed.model_override.clone() ?? q.column_text_opt(6)? ?? "acp-default"
     let profile_id = q.column_text_opt(14)?
     let role = match q.column_text_opt(15)? { .Some(sr) if !sr.is_empty() => sr, _ => "chat" }
     let agent_updated = q.column_i64_opt(16)? ?? 1i64
@@ -1637,12 +1813,27 @@ priv fn api_run_reply_with_mem(
         }
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
     }?
+    let ltw = std.json.Writer.with_capacity(256)
+    ltw.begin_object()
+    ltw.field_i64("observedAt", at)
+    ltw.field_i64("promptChars", final_prompt.len().to_i64())
+    ltw.field_i64("memoryChars", composed.memory_note_chars)
+    ltw.field_i64("factsDeltaChars", composed.facts_delta_chars)
+    ltw.field_i64("sharedReportsChars", composed.shared_reports_chars)
+    ltw.field_i64("rustChars", composed.rust_note_chars)
+    ltw.field_i64("pluginNotesChars", plugin_notes_chars)
+    ltw.field_bool("verbatim", composed.verbatim)
+    ltw.end_object()
     let chat_extras = HostTurnLaunchExtras {
         briefing_seen_seq: .Some(composed.seen_seq),
         facts_delta_snaps: composed.facts_delta_snaps,
         shared_reports_cursor: composed.shared_reports_cursor,
+        asked_rust_sig: composed.rust_sig.clone(),
+        asked_model_override: composed.model_override.clone(),
+        verbatim: composed.verbatim,
+        last_turn_context_json: .Some(ltw.finish()),
     }
-    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, composed.prompt, composed.images, .Chat, .None, .None, .None, move chat_extras, at)?
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, final_prompt, composed.images, .Chat, .None, .None, .None, move chat_extras, at)?
 }
 
 priv fn api_run_task(
@@ -1704,8 +1895,20 @@ priv fn api_run_task_with_mem(
     }
     let swarm = q.column_text(7)? == "swarm"
     let run_role = q.column_text_opt(17)? ?? "executor"
-    let is_review = run_role == "reviewer" || run_role == "bug_review"
-    let (cwd, is_layerfs_opt): (str, Option<bool>) = if q.column_text(6)? == "worktree" {
+    let is_bug_review = run_role == "bug_review"
+    let is_review = run_role == "reviewer" || is_bug_review
+    let bug_review_prep: Option<DtBugReviewPreparedTurn> = .None
+    let (cwd, is_layerfs_opt): (str, Option<bool>) = if is_bug_review {
+        match domain_tasks_prepare_bug_review_turn(db, mut rt, tid, owner_machine, is_remote, at)? {
+            .Ok(prep) => {
+                let pcwd = prep.cwd.clone()
+                let plfs = prep.is_layerfs
+                bug_review_prep = .Some(prep)
+                (pcwd, plfs)
+            },
+            .Err(reason) => fail ServerError.InvalidArg { detail: reason },
+        }
+    } else if q.column_text(6)? == "worktree" {
         let chk = task_checkout_run_with_reclaim(db, mut rt, tid, owner_machine, is_remote, at)?
         (chk.cwd, .Some(chk.layerfs))
     } else if is_remote {
@@ -1714,6 +1917,15 @@ priv fn api_run_task_with_mem(
             _ => match host_db_get_machine(db, owner_machine)? { .Some(m) => match m.home { .Some(h) if !h.is_empty() => h, _ => "." }, .None => "." },
         }, .None)
     } else { (q.column_text_opt(8)? ?? rt.default_cwd.clone(), .None) }
+    let delivery_prompt: Option<str> = if !is_bug_review {
+        match domain_workspace_prepare_delivery_turn(db, rt, tid, run, cwd, at) {
+            .Ok(.Some(dp)) => .Some(dp.prompt),
+            .Ok(.None) => .None,
+            .Err(reason) => fail ServerError.InvalidArg { detail: reason },
+        }
+    } else {
+        .None
+    }
     let extra_words: Option<str> = .None
     if swarm {
         let input = db.prepare(
@@ -1765,22 +1977,29 @@ priv fn api_run_task_with_mem(
     }
     let carries_on = prior_sid.is_some()
     let sid = prior_sid ?? "sess-$run"
-    let (prompt, images, _, _, injected_swarm_skill) = host_build_task_briefing(
-        db, mut rt, tid, agent_row, cwd, branch_opt,
-        HostTaskBriefingOpts {
-            is_review, carries_on,
-            target: HostAttachmentTarget { on_this_machine: !is_remote, machine_id: .Some(owner_machine.clone()), takes_images: !is_remote },
-            is_layerfs: is_layerfs_opt,
-        },
-        extra_words, mem_note, at,
-    )?
+    let (prompt, images, _, task_rust_sig, injected_swarm_skill): (str, Vec<AcpImageBlock>, Vec<(str, str)>, str, bool) =
+        if bug_review_prep is .Some(brp) {
+            (brp.prompt.clone(), [], [], "off", false)
+        } else if delivery_prompt is .Some(dp) {
+            (dp.clone(), [], [], "off", false)
+        } else {
+            host_build_task_briefing(
+                db, mut rt, tid, agent_row, cwd, branch_opt,
+                HostTaskBriefingOpts {
+                    is_review, carries_on,
+                    target: HostAttachmentTarget { on_this_machine: !is_remote, machine_id: .Some(owner_machine.clone()), takes_images: !is_remote },
+                    is_layerfs: is_layerfs_opt,
+                },
+                extra_words, mem_note, at,
+            )?
+        }
     let runtime = q.column_text(3)?
     let model = q.column_text_opt(4)? ?? "acp-default"
     let profile_id = q.column_text_opt(14)?
     let agent_updated = q.column_i64_opt(15)? ?? 1i64
     let config_version = if agent_updated > 0i64 { agent_updated.to_u64() } else { 1u64 }
     let run_ref = RunRef { session_id: sid.clone(), source: .Task { task_run_id: run.clone() }, turn_id: run.clone() }
-    let config_ref = RuntimeConfigRef { machine_id: owner_machine, agent_id: aid.clone(), runtime_id: runtime.clone(), profile_id, model: model.clone(), role: run_role, config_version }
+    let config_ref = RuntimeConfigRef { machine_id: owner_machine, agent_id: aid.clone(), runtime_id: runtime.clone(), profile_id, model: model.clone(), role: run_role.clone(), config_version }
     let session = db.with_transaction() {
         let exec_cid = host_ensure_task_execution_chat(db, tid, proj_id_opt.clone(), task_title, aid, at)?
         let row = host_db_ensure_session(db, HostEnsureSessionInput {
@@ -1820,7 +2039,18 @@ priv fn api_run_task_with_mem(
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
         row
     }?
-    let dispatch_res = api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Task, .Some(run.clone()), .None, .None, HostTurnLaunchExtras {}, at)?
+    let tltw = std.json.Writer.with_capacity(160)
+    tltw.begin_object()
+    tltw.field_i64("observedAt", at)
+    tltw.field_i64("promptChars", prompt.len().to_i64())
+    tltw.field_i64("memoryChars", match mem_note { .Some(mn) => mn.len().to_i64(), .None => 0i64 })
+    tltw.field_str("role", run_role)
+    tltw.end_object()
+    let task_extras = HostTurnLaunchExtras {
+        asked_rust_sig: task_rust_sig,
+        last_turn_context_json: .Some(tltw.finish()),
+    }
+    let dispatch_res = api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Task, .Some(run.clone()), .None, .None, move task_extras, at)?
     if swarm && injected_swarm_skill && dispatch_res is .Ok { .. } {
         let _ = domain_swarms_mark_coordinator_skill_injected(db, mut rt, tid, true, at)
     }
@@ -1857,21 +2087,74 @@ pub fn host_api_dispatch_ready(
             rt.recovered_events.push(HostWireOutboundEvent { target: "schedules", name: "schedule:run_failed", data_json: "{}", at_ms: at })
         }
     }
+    // Drain pending collaboration answering turns (`#37` #13 / `#54` #8).
+    let collab_turns = domain_collab_list_pending_turns(db, rt)?
+    for ct in move collab_turns {
+        let collab_sess_res = api_prepare_session(db, mut rt, HostEnsureSessionInput {
+            session_id: ct.session_id.clone(),
+            agent_id: .Some(ct.agent_id.clone()),
+            conversation_id: ct.conversation_id.clone(),
+            project_id: .Some(ct.project_id.clone()),
+            task_id: .None,
+            runtime: ct.runtime_id.clone(),
+            cwd: ct.cwd.clone(),
+            model: ct.model.clone(),
+            purpose: "chat",
+            at,
+        })
+        let collab_err: Option<str> = match collab_sess_res {
+            .Err(.Err { message, .. }) => .Some(message),
+            .Err(.Ok { .. }) => .None,
+            .Ok(csess) => {
+                let run_ref = RunRef {
+                    session_id: ct.session_id.clone(),
+                    source: .Reply { reply_id: ct.turn_id.clone() },
+                    turn_id: ct.turn_id.clone(),
+                }
+                let config_ref = RuntimeConfigRef {
+                    machine_id: ct.machine_id.clone(),
+                    agent_id: ct.agent_id.clone(),
+                    runtime_id: ct.runtime_id.clone(),
+                    profile_id: ct.profile_id.clone(),
+                    model: ct.model.clone(),
+                    role: "collab",
+                    config_version: ct.config_version,
+                }
+                let cextras = HostTurnLaunchExtras {
+                    answering_request_id: .Some(ct.request_id.clone()),
+                }
+                api_start_error(try api_dispatch_acp_turn(
+                    db, mut rt, csess, run_ref, config_ref, ct.prompt, [], .Chat,
+                    .None, .None, .None, move cextras, at,
+                ))
+            },
+        }
+        if collab_err.is_some() {
+            if (try domain_collab_finish_spoken_turn(db, mut rt, ct.request_id, .Failed, at)) is .Ok(cevs) {
+                for ev in move cevs { rt.recovered_events.push(move ev) }
+            }
+        }
+    }
     if !scan_tasks { return }
-    let ready: Vec<(str, str)> = []
+    let ready: Vec<(str, str, bool, bool)> = []
     {
         let queued = db.prepare(
-            "SELECT r.id,r.task_id FROM task_run r JOIN task t ON r.task_id=t.id
+            "SELECT r.id, r.task_id, r.role, r.continues_run_id FROM task_run r JOIN task t ON r.task_id=t.id
              WHERE r.status='queued' AND r.role IN ('executor','reviewer','bug_review')
                AND NOT EXISTS (SELECT 1 FROM task_run active WHERE active.task_id=t.id AND active.status IN ('running','starting'))
                AND NOT EXISTS (SELECT 1 FROM task_run older WHERE older.task_id=t.id AND older.status='queued' AND older.rowid<r.rowid)
              ORDER BY r.created_at,r.id;",
         )?
         defer queued.finalize_quiet()
-        while queued.step()? is .Row { ready.push((queued.column_text(0)?, queued.column_text(1)?)) }
+        while queued.step()? is .Row {
+            let rrole = queued.column_text(2)?
+            let is_rev = rrole == "reviewer" || rrole == "bug_review"
+            let is_cont = match queued.column_text_opt(3)? { .Some(c) if !c.is_empty() => true, _ => false }
+            ready.push((queued.column_text(0)?, queued.column_text(1)?, is_rev, is_cont))
+        }
     }
-    for (rid, tid) in ready {
-        let res = match api_prefetch_task_memory(db, mut rt, tid, at) {
+    for (rid, tid, is_rev, is_cont) in ready {
+        let res = match api_prefetch_task_memory(db, mut rt, tid, at, is_rev, is_cont) {
             .Some(n) => try api_run_task_with_mem(db, mut rt, rid, tid, .Some(n), at),
             .None => try api_run_task(db, mut rt, rid, tid, at),
         }

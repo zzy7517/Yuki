@@ -498,6 +498,7 @@ test "broker ring disk write failure clears stale segments so first_seq has no s
         broker_ensure_private_dir(jroot)?
 
         let r = BrokerRing.new(400, .Some(jroot.clone()), 8192, 1024)
+        defer r.forget()
         // Push initial records successfully to disk.
         let _ = r.push(0, test_json_record("s-df", 0, "ok-0"))
         let _ = r.push(1, test_json_record("s-df", 1, "ok-1"))
@@ -1038,7 +1039,7 @@ test "broker resources cap at 50 and keep running sessions before idle ones" {
         active.driver_kind = .Oar
         active.running = true
         state.sessions.insert("s-0", move active)
-        let result = broker_resources(mut state.resources, state.sessions, host_now_ms(), std.sys.Clock.now())?
+        let result = broker_resources_with_disk(mut state.resources, state.sessions, "", host_now_ms(), std.sys.Clock.now())?
         let cursor = std.json.Cursor.new(std.bytes.of_str(result))
         assert cursor.bool_or("sessionsTruncated", false)?
         assert cursor.i64_or("totalLiveSessions", 0)? == 51
@@ -1493,5 +1494,120 @@ test "broker session.start rejects legacy driverProtocol oar fail-closed" {
         }
         assert state.sessions.is_empty()
         drivers.shutdown_all(mut state.driver_registry)
+    }
+}
+
+test "Swarm regressions: queryDispatch wire shape, hello probe conn_gen, approval options, and custom optionId" {
+    provide { std.sys.Host, PtyFfi } {
+        if !(std.os.target() is .Linux) { return }
+        let tmp = std.r#test.TempDir.with_prefix("yb-swarm-reg")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-swarm-reg")
+        let state = BrokerState.new(move cfg, move paths, 1234, host_now_ms(), std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        let client = BrokerClient.new(1, 74, host_now_ms())
+        client.kind = "host"
+        state.clients.insert(74, move client)
+
+        // 1. Read-only `hello` probe MUST NOT increment `conn_gen`, while normal `hello` DOES (#39 #31).
+        let gen0 = state.conn_gen
+        test_dispatch_with_drivers(mut state, mut drivers, 74, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"readOnly\":true,\"probe\":true}}")
+        assert state.conn_gen == gen0
+        test_dispatch_with_drivers(mut state, mut drivers, 74, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"hello\",\"params\":{}}")
+        assert state.conn_gen == gen0 + 1u64
+
+        // 2. `session.queryDispatch` emits `dispatchKey`, `runToken`, `verified: true`, and `sealed: true` for NotAccepted (#39 #4).
+        state.dispatches.insert("dk-test-1", BrokerDispatchRecord {
+            dispatch_key: "dk-test-1", run_token: "rt-test-1", session_id: "sess-1", host_id: "h1",
+            runtime_id: "claude", turn_id: "t1", conn_gen: state.conn_gen, instance_id: 1u64,
+            delivered: false, replay_from_seq: 0i64, accepted_result_json: "",
+            finished_status: .None, finished_error: .None, finished_last_seq: .None,
+        })
+        test_dispatch_with_drivers(
+            mut state, mut drivers, 74,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-test-1\",\"runToken\":\"rt-test-1\"}}",
+        )
+        test_dispatch_with_drivers(
+            mut state, mut drivers, 74,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-missing\",\"runToken\":\"rt-missing\"}}",
+        )
+        if state.clients.remove(74) is .Some(c) {
+            let frames = test_drain_outbox_safe(mut c)
+            assert frames.len() == 4u64
+            let qb = std.bytes.Bytes.with_capacity(frames[2].payload.len())
+            qb.push_bytes(frames[2].payload.view_of())
+            let qtxt = qb.to_str() ?? ""
+            assert qtxt.contains("\"status\":\"not_accepted\"")
+            assert qtxt.contains("\"dispatchKey\":\"dk-test-1\"")
+            assert qtxt.contains("\"runToken\":\"rt-test-1\"")
+            assert qtxt.contains("\"verified\":true")
+            assert qtxt.contains("\"sealed\":true")
+            let ub = std.bytes.Bytes.with_capacity(frames[3].payload.len())
+            ub.push_bytes(frames[3].payload.view_of())
+            let utxt = ub.to_str() ?? ""
+            assert utxt.contains("\"status\":\"unknown\"")
+            assert utxt.contains("\"dispatchKey\":\"dk-missing\"")
+            assert utxt.contains("\"verified\":false")
+            state.clients.insert(74, move c)
+        }
+
+        // 3. `approval_request_notify_json` preserves `options` & `broker_approval_reply` accepts `allow_always`/custom IDs (#31 #11).
+        let notif = approval_request_notify_json(ApprovalNotifyPayload {
+            conn_gen: 1u64, host_id: "h1", native_id: "n1", turn_id: "t1",
+            request_id: "req-1", kind: "tool", call_id: "c1", title: "Allow bash?",
+            form: .None, options_json: .Some("[{\"optionId\":\"allow_always\",\"kind\":\"allow_always\",\"name\":\"Always\"}]"),
+        })
+        assert notif.contains("\"options\":[{\"optionId\":\"allow_always\"")
+        let r_always = broker_approval_reply("h1", "answerApproval", std.json.Cursor.new("{\"turnId\":\"t1\",\"requestId\":\"req-1\",\"decision\":\"allow_always\"}"))
+        assert r_always is .Some(DriverApprovalReply { decision: "allow_always", .. })
+        let r_custom = broker_approval_reply("h1", "answerApproval", std.json.Cursor.new("{\"turnId\":\"t1\",\"requestId\":\"req-1\",\"decision\":\"opt_custom_allow\"}"))
+        assert r_custom is .Some(DriverApprovalReply { decision: "opt_custom_allow", .. })
+        assert broker_approval_reply("h1", "answerApproval", std.json.Cursor.new("{\"turnId\":\"t1\",\"requestId\":\"req-1\",\"decision\":\"\"}")).is_none()
+
+        drivers.shutdown_all(mut state.driver_registry)
+    }
+}
+
+test "Wave 2 regression: BrokerRing keeps active WAL FD open across appends/rotations and closes cleanly on forget (#156 #5)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-w2-fd")?
+        defer tmp.close_quiet()
+        let jroot = std.path.join(tmp.path(), "journal")
+        broker_ensure_private_dir(jroot)?
+
+        let r = BrokerRing.new(512, .Some(jroot), 8192, 1024)
+        assert r.active_seg_fd == -1i32
+        let _ = r.push(0, test_json_record("s-fd", 0, "first-record"))
+        let fd0 = r.active_seg_fd
+        let seg0 = r.active_seg_file.clone()
+        assert fd0 >= 0i32
+        assert !seg0.is_empty()
+
+        // Subsequent append in the same segment reuses the exact open FD without reopen.
+        let _ = r.push(1, test_json_record("s-fd", 1, "second-record"))
+        assert r.active_seg_fd == fd0
+        assert r.active_seg_file == seg0
+
+        // Pushing past segment_bytes rotates to a new segment file and keeps the new FD open.
+        let pad = std.bytes.Bytes.with_capacity(280)
+        for _ in 0..280 { pad.push_byte('q') }
+        let chunk = pad.into_str_lossy()
+        for seq in 2..40 {
+            let s = seq.to_i64()
+            let _ = r.push(s, test_json_record("s-fd", s, chunk))
+        }
+        assert r.active_seg_fd >= 0i32
+        assert r.active_seg_file != seg0
+        assert r.segments.len() >= 2u64
+        let all_recs = r.all()
+        assert !all_recs.is_empty()
+        assert all_recs[all_recs.len() - 1].seq == 39i64
+
+        // `forget()` closes the persistent WAL FD cleanly.
+        r.forget()
+        assert r.active_seg_fd == -1i32
+        assert r.active_seg_file.is_empty()
     }
 }

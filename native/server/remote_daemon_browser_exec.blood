@@ -62,17 +62,26 @@ priv fn remote_brw_sanitize_version(raw: Option<str>) -> Option<str> {
 }
 
 priv fn remote_brw_env_attach_port() -> Option<i64> needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var("YUKI_BROWSER_ATTACH_PORT") else { return .None }
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return .None }
-    let val: i64 = 0i64
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b < '0' || b > '9' { return .None }
-        val = val * 10i64 + (b - '0').to_i64()
-        if val > 65_535i64 { return .None }
+    for env_key in ["YUKI_CHROME_ATTACH_PORT", "YUKI_BROWSER_ATTACH_PORT"] {
+        if std.sys.Env.var(env_key) is .Some(raw) {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                let val: i64 = 0i64
+                let ok = for i in 0..trimmed.len() {
+                    let b = trimmed.byte(i)
+                    if b < '0' || b > '9' { break false }
+                    val = val * 10i64 + (b - '0').to_i64()
+                    if val > 65_535i64 { break false }
+                } else {
+                    true
+                }
+                if ok && domain_browser_is_valid_loopback_port(val) {
+                    return .Some(val)
+                }
+            }
+        }
     }
-    if domain_browser_is_valid_loopback_port(val) { .Some(val) } else { .None }
+    .None
 }
 
 priv fn remote_brw_find_http_body_offset(buf: [u8]) -> Option<u64> {
@@ -427,12 +436,23 @@ priv fn remote_brw_map_comp_error(code: str) -> i64 {
 priv fn remote_brw_build_comp_env(attach_port_opt: Option<i64>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let env_map = login_env_current_map()
     if remote_brw_detect_chromium() is .Some(exe) {
+        if !env_map.contains("YUKI_CHROME_PATH") {
+            env_map.insert("YUKI_CHROME_PATH", exe.clone())
+        }
         if !env_map.contains("YUKI_BROWSER_EXECUTABLE") {
             env_map.insert("YUKI_BROWSER_EXECUTABLE", exe)
         }
     }
     if attach_port_opt is .Some(ap) && domain_browser_is_valid_loopback_port(ap) {
+        env_map.insert("YUKI_CHROME_ATTACH_PORT", "$ap")
         env_map.insert("YUKI_BROWSER_ATTACH_PORT", "$ap")
+    } else if remote_brw_env_attach_port() is .Some(ap) {
+        if !env_map.contains("YUKI_CHROME_ATTACH_PORT") {
+            env_map.insert("YUKI_CHROME_ATTACH_PORT", "$ap")
+        }
+        if !env_map.contains("YUKI_BROWSER_ATTACH_PORT") {
+            env_map.insert("YUKI_BROWSER_ATTACH_PORT", "$ap")
+        }
     }
     remote_rt_map_to_pairs(env_map)
 }
@@ -511,6 +531,42 @@ priv fn remote_brw_ensure_companion(
             _ => (),
         }
     }
+}
+
+priv fn remote_brw_comp_send_fire_and_forget(
+    mut brw: RemoteBrwState,
+    command_json: str,
+    now_ms: i64,
+) needs { PtyFfi } {
+    let .Some(comp) = move std.mem.replace(mut brw.companion, .None) else { return }
+    if remote_brw_comp_is_running(comp) {
+        let seq = comp.next_cmd_seq
+        comp.next_cmd_seq += 1u64
+        let command_id = "rcomp_$now_ms-$seq"
+        let frame = "${dbrow_comp_encode_command(command_id, command_json)}\n"
+        let wire = host_str_bytes(frame)
+        let _ = PtyFfi.write(comp.master_fd, wire.view_of())
+        comp.last_activity_ms = now_ms
+    }
+    brw.companion = .Some(comp)
+}
+
+priv fn remote_brw_comp_send_drop_ack(
+    mut brw: RemoteBrwState,
+    browser_id: str,
+    viewer_id: str,
+    seq: i64,
+    now_ms: i64,
+) needs { PtyFfi } {
+    if browser_id.is_empty() || viewer_id.is_empty() || seq <= 0i64 { return }
+    let cw = std.json.Writer.with_capacity(128)
+    cw.begin_object()
+    cw.field_str("kind", "streamAck")
+    cw.field_str("browserId", browser_id)
+    cw.field_str("viewerId", viewer_id)
+    cw.field_i64("seq", seq)
+    cw.end_object()
+    remote_brw_comp_send_fire_and_forget(mut brw, cw.finish(), now_ms)
 }
 
 priv fn remote_brw_comp_roundtrip(
@@ -674,19 +730,25 @@ priv fn remote_brw_apply_comp_tab_state(
 priv fn remote_brw_apply_comp_console(
     mut tab: RemoteBrwTab,
     earr: std.json.Cursor,
+    dropped_opt: Option<u64>,
     now_ms: i64,
 ) {
     if acp_json_kind_or_null(earr) != .Array { return }
     let cur = earr
     tab.console_errors = []
+    if dropped_opt is .Some(dc) {
+        tab.console_dropped = dc
+    }
     loop {
         let .Some(el) = acp_json_next_elem(mut cur) else { break }
         if acp_json_kind_or_null(el) != .Object { continue }
         let lvl = acp_json_opt_str(el, "level") ?? "log"
         let txt = acp_json_opt_str(el, "text") ?? ""
         let ts = acp_json_opt_i64(el, "timestamp") ?? (acp_json_opt_i64(el, "ts") ?? now_ms)
+        let u = acp_json_opt_str(el, "url")
+        let ln = acp_json_opt_i64(el, "lineNumber")
         if tab.console_errors.len() < REMOTE_BRW_CONSOLE_RING_CAP {
-            tab.console_errors.push(RemoteBrwConsoleEntry { level: lvl, text: txt, ts })
+            tab.console_errors.push(RemoteBrwConsoleEntry { level: lvl, text: txt, ts, url: u, line_number: ln })
         }
     }
 }
@@ -696,9 +758,12 @@ priv fn remote_brw_build_comp_command_envelope(
     actor: str,
     kind: str,
     cmd: std.json.Cursor,
+    override_cmd_json: Option<str>,
 ) -> str {
-    let raw_cmd = ext_raw(cmd)
-    let inner_json = if kind == "navigate" {
+    let inner_json = if override_cmd_json is .Some(j) {
+        j
+    } else if kind == "navigate" {
+        let raw_cmd = ext_raw(cmd)
         match acp_json_opt_field(cmd, "action") {
             .Some(ac) if acp_json_kind_or_null(ac) == .Object => {
                 let ak = acp_json_opt_str(ac, "kind") ?? "url"
@@ -709,6 +774,11 @@ priv fn remote_brw_build_comp_command_envelope(
                     nw.field_str("url", acp_json_opt_str(ac, "url") ?? "")
                 } else {
                     nw.field_str("kind", ak)
+                    if ak == "reload" {
+                        if acp_json_opt_bool(ac, "ignoreCache") is .Some(ic) {
+                            nw.field_bool("ignoreCache", ic)
+                        }
+                    }
                 }
                 nw.end_object()
                 nw.finish()
@@ -716,7 +786,7 @@ priv fn remote_brw_build_comp_command_envelope(
             _ => raw_cmd,
         }
     } else {
-        raw_cmd
+        ext_raw(cmd)
     }
     let w = std.json.Writer.with_capacity(inner_json.len() + bid.len() + 96)
     w.begin_object()
@@ -729,73 +799,201 @@ priv fn remote_brw_build_comp_command_envelope(
     w.finish()
 }
 
+/// Real CDP/engine browser commands that MUST fail closed (`-32011`) when no companion is present.
 priv fn remote_brw_is_companion_engine_command(kind: str) -> bool {
     kind == "snapshot"
         || kind == "screenshot"
+        || kind == "network"
         || kind == "click"
+        || kind == "fill"
         || kind == "type"
-        || kind == "evaluate"
+        || kind == "press"
+        || kind == "select"
+        || kind == "scroll"
+        || kind == "upload"
         || kind == "wait"
+        || kind == "evaluate"
         || kind == "readDownload"
         || kind == "discardDownload"
 }
 
+/// All 23 canonical `BrowserCommand` kinds forwarded to a companion-backed tab.
 priv fn remote_brw_is_companion_forwarded_command(kind: str) -> bool {
     remote_brw_is_companion_engine_command(kind)
         || kind == "navigate"
+        || kind == "back"
+        || kind == "forward"
+        || kind == "reload"
+        || kind == "stop"
         || kind == "control"
         || kind == "input"
         || kind == "setViewport"
         || kind == "console"
 }
 
-priv fn remote_brw_deliver_frame_all_viewers(
+priv fn remote_brw_deliver_frame_to_viewer(
     mut state: BrokerState,
     mut brw: RemoteBrwState,
+    tidx: u64,
+    vi: u64,
     browser_id: str,
-    jpeg_b64: str,
-    cursor: Option<str>,
+    move frame: RemoteBrwDeferredFrame,
     now_ms: i64,
-) {
-    let .Some(tidx) = remote_brw_find_tab(brw, browser_id) else { return }
-    let seq = brw.tabs[tidx].next_frame_seq
-    brw.tabs[tidx].next_frame_seq += 1
-    let width = brw.tabs[tidx].viewport.width
-    let height = brw.tabs[tidx].viewport.height
-    for vi in 0..brw.tabs[tidx].viewers.len() {
-        let frame = RemoteBrwDeferredFrame {
-            seq,
-            jpeg_b64: jpeg_b64.clone(),
-            width,
-            height,
-            cursor: cursor.clone(),
-            timestamp: now_ms,
+) needs { PtyFfi } {
+    if !domain_browser_fits_frame_data(frame.jpeg_b64, brw.tabs[tidx].viewers[vi].max_frame_bytes) {
+        if brw.tabs[tidx].companion_backed {
+            let vid = brw.tabs[tidx].viewers[vi].viewer_id.clone()
+            remote_brw_comp_send_drop_ack(mut brw, browser_id, vid, frame.seq, now_ms)
         }
+        return
+    }
+    let _ = remote_brw_try_deliver_frame(mut state, browser_id, mut brw.tabs[tidx].viewers[vi], move frame)
+}
+
+priv fn remote_brw_deliver_frame_to_viewer_active(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    tidx: u64,
+    vi: u64,
+    browser_id: str,
+    move frame: RemoteBrwDeferredFrame,
+    now_ms: i64,
+) needs { PtyFfi } {
+    if !domain_browser_fits_frame_data(frame.jpeg_b64, brw.tabs[tidx].viewers[vi].max_frame_bytes) {
+        if brw.tabs[tidx].companion_backed {
+            let vid = brw.tabs[tidx].viewers[vi].viewer_id.clone()
+            remote_brw_comp_send_drop_ack(mut brw, browser_id, vid, frame.seq, now_ms)
+        }
+        return
+    }
+    if brw.tabs[tidx].viewers[vi].owner_client_id == client.id {
+        if brw.tabs[tidx].viewers[vi].awaiting_ack_seq.is_some()
+            || client.closed
+            || client.outbox.len() >= BROKER_CLIENT_WRITE_HIGH_WATER {
+            brw.tabs[tidx].viewers[vi].deferred_frame = .Some(move frame)
+            return
+        }
+        broker_send_notify(
+            mut state, mut client, "browser.frame",
+            remote_brw_encode_frame_notification(browser_id, brw.tabs[tidx].viewers[vi].viewer_id, frame),
+        )
+        brw.tabs[tidx].viewers[vi].deferred_frame = .None
+        brw.tabs[tidx].viewers[vi].last_sent_seq = frame.seq
+        brw.tabs[tidx].viewers[vi].awaiting_ack_seq = .Some(frame.seq)
+    } else {
         let _ = remote_brw_try_deliver_frame(mut state, browser_id, mut brw.tabs[tidx].viewers[vi], move frame)
     }
 }
 
-priv fn remote_brw_ingest_comp_event(
+/// Resolves target viewer index(es) and preserves companion's exact `(viewerId, seq)` so
+/// `ScreencastController.ackFrame` never deadlocks. Sends a compensating `streamAck` if a
+/// companion frame targets a missing/detached viewer or closed tab.
+priv fn remote_brw_prepare_comp_frame_deliveries(
+    mut brw: RemoteBrwState,
+    ev: std.json.Cursor,
+    now_ms: i64,
+) -> Option<(u64, str, Vec<(u64, RemoteBrwDeferredFrame)>)> needs { PtyFfi } {
+    let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+    let jpeg = acp_json_opt_str(ev, "jpegBase64") ?? ""
+    if bid.is_empty() || jpeg.is_empty() { return .None }
+    let viewer_id_opt: Option<str> = match acp_json_opt_str(ev, "viewerId") {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+        _ => .None,
+    }
+    let seq_opt = acp_json_opt_i64(ev, "seq")
+    let .Some(tidx) = remote_brw_find_tab(brw, bid) else {
+        if viewer_id_opt is .Some(tvid) && seq_opt is .Some(s) && s > 0i64 {
+            remote_brw_comp_send_drop_ack(mut brw, bid, tvid, s, now_ms)
+        }
+        return .None
+    }
+    let width = acp_json_opt_u64(ev, "width") ?? brw.tabs[tidx].viewport.width
+    let height = acp_json_opt_u64(ev, "height") ?? brw.tabs[tidx].viewport.height
+    let cursor = acp_json_opt_str(ev, "cursor")
+    let ts = acp_json_opt_i64(ev, "timestamp") ?? now_ms
+    let out: Vec<(u64, RemoteBrwDeferredFrame)> = []
+
+    if viewer_id_opt is .Some(target_vid) {
+        for vi in 0..brw.tabs[tidx].viewers.len() {
+            if brw.tabs[tidx].viewers[vi].viewer_id == target_vid {
+                let eff_seq = match seq_opt {
+                    .Some(s) if s > 0i64 => s,
+                    _ => {
+                        let s = brw.tabs[tidx].next_frame_seq
+                        brw.tabs[tidx].next_frame_seq += 1i64
+                        s
+                    },
+                }
+                out.push((vi, RemoteBrwDeferredFrame { seq: eff_seq, jpeg_b64: jpeg, width, height, cursor, timestamp: ts }))
+                return .Some((tidx, bid, move out))
+            }
+        }
+        if brw.tabs[tidx].companion_backed && seq_opt is .Some(s) && s > 0i64 {
+            remote_brw_comp_send_drop_ack(mut brw, bid, target_vid, s, now_ms)
+        }
+        return .None
+    }
+
+    // Legacy mock fallback without `viewerId`: deliver to attached viewers.
+    let eff_seq = match seq_opt {
+        .Some(s) if s > 0i64 => s,
+        _ => {
+            let s = brw.tabs[tidx].next_frame_seq
+            brw.tabs[tidx].next_frame_seq += 1i64
+            s
+        },
+    }
+    for vi in 0..brw.tabs[tidx].viewers.len() {
+        out.push((vi, RemoteBrwDeferredFrame {
+            seq: eff_seq,
+            jpeg_b64: jpeg.clone(),
+            width,
+            height,
+            cursor: cursor.clone(),
+            timestamp: ts,
+        }))
+    }
+    .Some((tidx, bid, move out))
+}
+
+priv fn remote_brw_deliver_comp_frame(
     mut state: BrokerState,
     mut brw: RemoteBrwState,
-    ev_raw: str,
+    ev: std.json.Cursor,
     now_ms: i64,
-) {
-    let eb = host_str_bytes(if ev_raw.is_empty() { "{}" } else { ev_raw })
-    let cur = std.json.Cursor.new(eb.view_of())
-    let .Ok(ev) = host_json_parse_object(mut cur) else { return }
+) needs { PtyFfi } {
+    let .Some((tidx, bid, deliveries)) = remote_brw_prepare_comp_frame_deliveries(mut brw, ev, now_ms) else { return }
+    for pair in move deliveries {
+        let (vi, frame) = move pair
+        remote_brw_deliver_frame_to_viewer(mut state, mut brw, tidx, vi, bid, move frame, now_ms)
+    }
+}
+
+priv fn remote_brw_deliver_comp_frame_active(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    ev: std.json.Cursor,
+    now_ms: i64,
+) needs { PtyFfi } {
+    let .Some((tidx, bid, deliveries)) = remote_brw_prepare_comp_frame_deliveries(mut brw, ev, now_ms) else { return }
+    for pair in move deliveries {
+        let (vi, frame) = move pair
+        remote_brw_deliver_frame_to_viewer_active(mut state, mut brw, mut client, tidx, vi, bid, move frame, now_ms)
+    }
+}
+
+/// Builds a `(method, params_json)` broadcast pair for non-frame companion events
+/// (`state`, `console`, `selectPopup`, `dialog`, `download`, `opened`/`popup`, `closed`)
+/// while updating `brw` state in place.
+priv fn remote_brw_ingest_comp_nonframe(
+    mut brw: RemoteBrwState,
+    ev: std.json.Cursor,
+    now_ms: i64,
+) -> Option<(str, str)> {
     let kind = acp_json_opt_str(ev, "kind") ?? ""
 
-    if kind == "frame" || kind == "browsers.frame" {
-        let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
-        let jpeg = acp_json_opt_str(ev, "jpegBase64") ?? ""
-        let cursor = acp_json_opt_str(ev, "cursor")
-        let ts = acp_json_opt_i64(ev, "timestamp") ?? now_ms
-        if !bid.is_empty() && !jpeg.is_empty() {
-            remote_brw_deliver_frame_all_viewers(mut state, mut brw, bid, jpeg, cursor, ts)
-        }
-        return
-    }
     if kind == "state" || kind == "browsers.stateChanged" {
         let sf_opt = acp_json_opt_field(ev, "state")
         let bid = match sf_opt {
@@ -808,9 +1006,9 @@ priv fn remote_brw_ingest_comp_event(
             } else {
                 remote_brw_apply_comp_tab_state(mut brw.tabs[tidx], ev, now_ms)
             }
-            remote_brw_notify_state(mut state, brw.tabs[tidx])
+            return .Some(("browser.state", remote_brw_encode_state_notification(brw.tabs[tidx])))
         }
-        return
+        return .None
     }
     if kind == "console" || kind == "browsers.console" {
         let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
@@ -818,57 +1016,177 @@ priv fn remote_brw_ingest_comp_event(
             let lvl = acp_json_opt_str(ev, "level") ?? "log"
             let txt = acp_json_opt_str(ev, "text") ?? ""
             let ts = acp_json_opt_i64(ev, "timestamp") ?? now_ms
+            let u = acp_json_opt_str(ev, "url")
+            let ln = acp_json_opt_i64(ev, "lineNumber")
             if brw.tabs[tidx].console_errors.len() >= REMOTE_BRW_CONSOLE_RING_CAP {
                 let trimmed: Vec<RemoteBrwConsoleEntry> = []
                 for ci in 1..brw.tabs[tidx].console_errors.len() {
-                    trimmed.push(brw.tabs[tidx].console_errors[ci].clone())
+                    trimmed.push(RemoteBrwConsoleEntry {
+                        level: brw.tabs[tidx].console_errors[ci].level.clone(),
+                        text: brw.tabs[tidx].console_errors[ci].text.clone(),
+                        ts: brw.tabs[tidx].console_errors[ci].ts,
+                        url: dbrow_clone_opt_str(brw.tabs[tidx].console_errors[ci].url),
+                        line_number: brw.tabs[tidx].console_errors[ci].line_number,
+                    })
                 }
                 brw.tabs[tidx].console_errors = move trimmed
+                brw.tabs[tidx].console_dropped += 1u64
             }
-            brw.tabs[tidx].console_errors.push(RemoteBrwConsoleEntry { level: lvl.clone(), text: txt, ts })
+            brw.tabs[tidx].console_errors.push(RemoteBrwConsoleEntry { level: lvl.clone(), text: txt, ts, url: u, line_number: ln })
             if lvl == "error" {
-                remote_brw_notify_state(mut state, brw.tabs[tidx])
+                return .Some(("browser.state", remote_brw_encode_state_notification(brw.tabs[tidx])))
             }
         }
-        return
+        return .None
     }
     if kind == "selectPopup" {
         let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
         let pid = acp_json_opt_str(ev, "popupId") ?? "popup-1"
+        let bounds_raw = match acp_json_opt_field(ev, "bounds") {
+            .Some(bc) if acp_json_kind_or_null(bc) == .Object => ext_raw(bc),
+            _ => "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}",
+        }
         let mult = acp_json_bool_or(ev, "multiple", false)
         let opts = match acp_json_opt_field(ev, "options") { .Some(oc) => ext_raw(oc), .None => "[]" }
         if !bid.is_empty() {
-            let w = std.json.Writer.with_capacity(256)
+            let w = std.json.Writer.with_capacity(320)
             w.begin_object()
             w.field_str("browserId", bid)
             w.field_str("popupId", pid)
+            w.field_raw("bounds", bounds_raw) ?? w.field_raw("bounds", "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}") ?? ()
             w.field_bool("multiple", mult)
             w.field_raw("options", opts) ?? ()
             w.end_object()
-            remote_brw_broadcast_host(mut state, "browser.selectPopup", w.finish())
+            return .Some(("browser.selectPopup", w.finish()))
         }
-        return
+        return .None
+    }
+    if kind == "dialog" {
+        let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
+        let did = (acp_json_opt_str(ev, "dialogId") ?? "").trim()
+        let dtype = acp_json_opt_str(ev, "dialogType") ?? ""
+        let msg = acp_json_opt_str(ev, "message") ?? ""
+        if !bid.is_empty() && !did.is_empty() && !dtype.is_empty() {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("browserId", bid)
+            w.field_str("dialogId", did)
+            w.field_str("dialogType", dtype)
+            w.field_str("message", msg)
+            if acp_json_opt_str(ev, "defaultPrompt") is .Some(dp) { w.field_str("defaultPrompt", dp) }
+            if acp_json_opt_str(ev, "url") is .Some(u) { w.field_str("url", u) }
+            if acp_json_opt_bool(ev, "autoHandled") is .Some(ah) { w.field_bool("autoHandled", ah) }
+            w.end_object()
+            return .Some(("browser.dialog", w.finish()))
+        }
+        return .None
+    }
+    if kind == "opened" || kind == "popup" {
+        let st_opt = acp_json_opt_field(ev, "state")
+        let child_bid = (acp_json_opt_str(ev, "browserId") ?? match st_opt {
+            .Some(sf) => acp_json_opt_str(sf, "browserId") ?? "",
+            .None => "",
+        }).trim()
+        if child_bid.is_empty() || remote_brw_find_tab(brw, child_bid).is_some() {
+            return .None
+        }
+        let scope = (acp_json_opt_str(ev, "scope") ?? "").trim()
+        let inherited_ws: Option<str> = .None
+        if scope.is_empty() {
+            if acp_json_opt_str(ev, "parentBrowserId") is .Some(pbid) {
+                if remote_brw_find_tab(brw, pbid) is .Some(pidx) {
+                    scope = brw.tabs[pidx].scope.clone()
+                    inherited_ws = dbrow_clone_opt_str(brw.tabs[pidx].workspace_root)
+                }
+            }
+        } else {
+            for ti in 0..brw.tabs.len() {
+                if brw.tabs[ti].scope == scope && brw.tabs[ti].workspace_root.is_some() {
+                    inherited_ws = dbrow_clone_opt_str(brw.tabs[ti].workspace_root)
+                    break
+                }
+            }
+        }
+        if scope.is_empty() { return .None }
+        let mode = acp_json_opt_str(ev, "mode") ?? "managed"
+        let (pkind, pname) = match acp_json_opt_field(ev, "profile") {
+            .Some(pf) => {
+                let k = acp_json_opt_str(pf, "kind") ?? "named"
+                let n = if k == "incognito" { "" } else { acp_json_opt_str(pf, "name") ?? "default" }
+                (k, n)
+            },
+            .None => ("named", "default"),
+        }
+        let url = match st_opt {
+            .Some(sf) => acp_json_opt_str(sf, "url") ?? (acp_json_opt_str(ev, "url") ?? "about:blank"),
+            .None => acp_json_opt_str(ev, "url") ?? "about:blank",
+        }
+        let title = match st_opt {
+            .Some(sf) => acp_json_opt_str(sf, "title") ?? (acp_json_opt_str(ev, "title") ?? ""),
+            .None => acp_json_opt_str(ev, "title") ?? "",
+        }
+        let vp = match st_opt {
+            .Some(sf) => match acp_json_opt_field(sf, "viewport") {
+                .Some(vf) => match dbrow_parse_viewport_obj(vf) { .Ok(v) => v, .Err(_) => dbrow_default_viewport() },
+                .None => dbrow_default_viewport(),
+            },
+            .None => dbrow_default_viewport(),
+        }
+        let started = acp_json_opt_i64(ev, "startedAt") ?? now_ms
+        let new_tab = RemoteBrwTab {
+            browser_id: child_bid,
+            scope,
+            mode,
+            profile_kind: pkind,
+            profile_name: pname,
+            workspace_root: inherited_ws,
+            url: url.clone(),
+            title,
+            loading: false,
+            history: [url],
+            history_idx: 0u64,
+            control: "idle",
+            secret_taint: false,
+            active_agent_label: .None,
+            viewport: vp,
+            console_errors: [],
+            console_dropped: 0u64,
+            viewers: [],
+            next_frame_seq: 1i64,
+            started_at: started,
+            updated_at: now_ms,
+            last_activity_at: now_ms,
+            companion_backed: true,
+        }
+        let payload = remote_brw_encode_opened_notification(new_tab)
+        brw.tabs.push(move new_tab)
+        remote_brw_comp_sync_active_tabs(mut brw, now_ms)
+        return .Some(("browser.opened", payload))
     }
     if kind == "download" || kind == "browsers.download" {
         let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
         let dl_id = acp_json_opt_str(ev, "downloadId") ?? ""
         let fname = acp_json_opt_str(ev, "filename") ?? "download.bin"
-        let dl_st = acp_json_opt_str(ev, "state") ?? "in_progress"
+        let dl_url = acp_json_opt_str(ev, "url")
+        let dl_st = remote_brw_normalize_download_state(acp_json_opt_str(ev, "state") ?? "started")
         let recv_b = acp_json_opt_u64(ev, "receivedBytes") ?? 0u64
         let total_b = acp_json_opt_u64(ev, "totalBytes")
+        let dl_msg = acp_json_opt_str(ev, "message")
         if !bid.is_empty() && !dl_id.is_empty() {
-            let w = std.json.Writer.with_capacity(256)
+            let w = std.json.Writer.with_capacity(320)
             w.begin_object()
             w.field_str("browserId", bid)
             w.field_str("downloadId", dl_id)
             w.field_str("filename", fname)
+            if dl_url is .Some(u) && !u.is_empty() { w.field_str("url", u) }
             w.field_str("state", dl_st)
             w.field_u64("receivedBytes", recv_b)
             if total_b is .Some(tb) { w.field_u64("totalBytes", tb) }
+            if dl_msg is .Some(m) && !m.is_empty() { w.field_str("message", m) }
             w.end_object()
-            remote_brw_broadcast_host(mut state, "browser.download", w.finish())
+            return .Some(("browser.download", w.finish()))
         }
-        return
+        return .None
     }
     if kind == "closed" || kind == "browsers.closed" {
         let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
@@ -881,8 +1199,34 @@ priv fn remote_brw_ingest_comp_event(
             }
             brw.tabs = move kept
             remote_brw_comp_sync_active_tabs(mut brw, now_ms)
-            remote_brw_notify_closed(mut state, bid, reason, msg)
+            let w = std.json.Writer.with_capacity(160)
+            w.begin_object()
+            w.field_str("browserId", bid)
+            w.field_str("reason", reason)
+            if msg is .Some(m) { w.field_str("message", m) }
+            w.end_object()
+            return .Some(("browser.closed", w.finish()))
         }
+    }
+    .None
+}
+
+priv fn remote_brw_ingest_comp_event(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    ev_raw: str,
+    now_ms: i64,
+) needs { PtyFfi } {
+    let eb = host_str_bytes(if ev_raw.is_empty() { "{}" } else { ev_raw })
+    let cur = std.json.Cursor.new(eb.view_of())
+    let .Ok(ev) = host_json_parse_object(mut cur) else { return }
+    let kind = acp_json_opt_str(ev, "kind") ?? ""
+    if kind == "frame" || kind == "browsers.frame" {
+        remote_brw_deliver_comp_frame(mut state, mut brw, ev, now_ms)
+        return
+    }
+    if remote_brw_ingest_comp_nonframe(mut brw, ev, now_ms) is .Some((method, params_json)) {
+        remote_brw_broadcast_host(mut state, method, params_json)
     }
 }
 
@@ -911,19 +1255,12 @@ priv fn remote_brw_drain_comp_events_active(
     for i in 0..events.len() {
         let eb = host_str_bytes(if events[i].is_empty() { "{}" } else { events[i] })
         let cur = std.json.Cursor.new(eb.view_of())
-        if host_json_parse_object(mut cur) is .Ok(ev) {
-            let kind = acp_json_opt_str(ev, "kind") ?? ""
-            if kind == "frame" || kind == "browsers.frame" {
-                let bid = (acp_json_opt_str(ev, "browserId") ?? "").trim()
-                let jpeg = acp_json_opt_str(ev, "jpegBase64") ?? ""
-                let cursor = acp_json_opt_str(ev, "cursor")
-                let ts = acp_json_opt_i64(ev, "timestamp") ?? now_ms
-                if !bid.is_empty() && !jpeg.is_empty() {
-                    let _ = remote_brw_emit_frame_active(mut state, mut brw, mut client, bid, jpeg, cursor, ts)
-                }
-                continue
-            }
+        let .Ok(ev) = host_json_parse_object(mut cur) else { continue }
+        let kind = acp_json_opt_str(ev, "kind") ?? ""
+        if kind == "frame" || kind == "browsers.frame" {
+            remote_brw_deliver_comp_frame_active(mut state, mut brw, mut client, ev, now_ms)
+        } else if remote_brw_ingest_comp_nonframe(mut brw, ev, now_ms) is .Some((method, params_json)) {
+            remote_brw_broadcast_host_active(mut state, mut client, method, params_json)
         }
-        remote_brw_ingest_comp_event(mut state, mut brw, events[i], now_ms)
     }
 }

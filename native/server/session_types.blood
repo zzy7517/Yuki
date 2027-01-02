@@ -266,10 +266,19 @@ pub struct SessionMessage {
     pub timestamp_ms: i64
 }
 
+/// A plan/todo task projected into `sessions.<id>.tasks` (decoupled from native subagent children).
+@derive(Eq)
+pub struct SessionPlanTask {
+    pub id: str
+    pub content: str
+    pub status: str
+}
+
 /// Normalized driver event consumed by the Blood session engine.
 @derive(Eq)
 pub enum SessionEventKind {
     TextDelta { text: str, message_id: Option<str> }
+    ImageDelta { mime_type: str, data: str, message_id: Option<str> }
     Reasoning { text: str, redacted: bool, empty: bool, message_id: Option<str> }
     ToolCallStarted { call_id: str, tool: str, input: Option<str> }
     ToolCallInput { call_id: str, input: str }

@@ -254,7 +254,7 @@ test "domain_artifacts: all 14 ops, state targets, PM 153 immutability, NFD & pa
             "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"target\":{\"conversationId\":\"conv-1\"},\"path\":\"docs/out.md\",\"overwrite\":false}",
             caller, 1023i64,
         )
-        assert exp_dup is .Some(.Err { problem_code: .Some("already_exists"), .. })
+        assert exp_dup is .Some(.Err { problem_code: .Some("file_exists"), .. })
 
         // 7. createFromMessage & createFromWidget
         let cfm = domain_artifacts_dispatch(
@@ -545,7 +545,7 @@ test "D09 attachments.readChunk chunked upload, bounded read, HTTP GET, MIME and
         let secret_b = std.bytes.Bytes.new()
         secret_b.push_str("TOP-SECRET")
         host_publish_new(secret_path, secret_b.view_of())?
-        let sym_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "attachments"), ".incoming"), "att-sym-1")
+        let sym_dir = std.path.join(std.path.join(std.path.join(std.path.join(tmp.path(), "attachments"), ".incoming"), "conv-att"), "att-sym-1")
         std.sys.Fs.make_dir_all(sym_dir)?
         std.sys.Fs.symlink(secret_path, std.path.join(sym_dir, "0"))?
         let sym_res = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {

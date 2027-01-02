@@ -256,7 +256,33 @@ pub fn domain_sessions_dispatch(
     .None
 }
 
-/// Projects `sessions.<id>` (13 sections) and `sessions.<id>.nativeChild.<childKey>` (3 sections)
+/// Encodes any `childKey` (which may contain `.`, `[`, `]`, quotes, etc.) into a dot-free,
+/// deterministic `streamId` satisfying `state-targets.ts` (`^sessions\.[^.]+\.nativeChild\.[^.]+$`).
+pub fn domain_sess_encode_child_stream_id(child_key: str) -> str {
+    let b = host_str_bytes(child_key)
+    "h_${std.enc.hex_str(b.view_of())}"
+}
+
+/// Decodes a `streamId` from `sessions.<sid>.nativeChild.<streamId>` back to the raw `childKey`
+/// (preserving plain dot-free keys for backward compatibility).
+pub fn domain_sess_decode_child_stream_id(stream_id: str) -> str {
+    if stream_id.starts_with("h_") && stream_id.len() > 2u64 {
+        let hex_part = host_str_slice(stream_id, 2u64, stream_id.len())
+        if (try std.enc.hex_decode_vec(hex_part)) is .Ok(raw) {
+            if (try std.text.from_utf8(raw)) is .Ok(decoded) {
+                return decoded
+            }
+        }
+    }
+    stream_id.clone()
+}
+
+/// Builds the canonical dot-free `streamTarget` for a native child detail stream.
+pub fn domain_sess_native_child_stream_target(sid: str, child_key: str) -> str {
+    "sessions.$sid.nativeChild.${domain_sess_encode_child_stream_id(child_key)}"
+}
+
+/// Projects `sessions.<id>` (13 sections) and `sessions.<id>.nativeChild.<streamId>` (3 sections)
 /// from live `HostLiveSession` state with clean cold SQLite fallback.
 pub fn domain_sessions_project_state(
     db: SqliteDb,
@@ -272,14 +298,15 @@ pub fn domain_sessions_project_state(
     if rest.is_empty() {
         return .None
     }
-    // Check for `sessions.<id>.nativeChild.<childKey>` first.
+    // Check for `sessions.<id>.nativeChild.<streamId>` first.
     let marker = ".nativeChild."
     if domain_sess_find_substr(rest, marker) is .Some(pos) {
         let sid = host_str_slice(rest, 0u64, pos)
-        let ckey = host_str_slice(rest, pos + marker.len(), rest.len())
-        if sid.is_empty() || ckey.is_empty() || host_str_contains_byte(sid, '.') || host_str_contains_byte(ckey, '.') {
+        let stream_id = host_str_slice(rest, pos + marker.len(), rest.len())
+        if sid.is_empty() || stream_id.is_empty() || host_str_contains_byte(sid, '.') || host_str_contains_byte(stream_id, '.') {
             return .None
         }
+        let ckey = domain_sess_decode_child_stream_id(stream_id)
         return match try domain_sess_project_native_child(db, rt, sid, ckey) {
             .Ok(snap) => snap,
             .Err(_) => .None,
@@ -768,8 +795,9 @@ priv fn domain_sess_project_transcript_json(
     out.push_byte(']')
     if has_older && keep > 0 {
         let oldest_seq = desc[keep - 1].seq
+        let before_count = if oldest_seq > 0i64 { oldest_seq - 1i64 } else { 0i64 }
         out.push_str(",\"messagesBefore\":")
-        out.push_i64(oldest_seq)
+        out.push_i64(before_count)
     }
     out.push_byte('}')
     out.into_str_lossy()
@@ -957,7 +985,7 @@ priv fn domain_sess_project_context_json(
         } else {
             domain_sess_scoped_model_id(rec.runtime, rec.model)
         }
-        let obs_mode = if ctx.active_run_id.is_some() { "live" } else { "last-observed" }
+        let obs_mode = if ctx.live_observation { "live" } else { "last-observed" }
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
         w.field_str("session", rec.id)
@@ -1317,7 +1345,8 @@ priv fn domain_sess_project_rate_json(
     }
     if sess.active_turn_id.is_some() && sess.active_assistant_text.len() > 0u64 {
         let est_tokens = (sess.active_assistant_text.len() + 3u64) / 4u64
-        let elapsed = now_ms - rec.updated_at
+        let start_ms = sess.engine.turn_first_output_ms ?? rec.updated_at
+        let elapsed = now_ms - start_ms
         if est_tokens > 0u64 && elapsed >= DOMAIN_SESSION_FIRST_RATE_AFTER_MS {
             let tps = domain_sess_round_1dp(est_tokens.to_f64() * 1000.0 / elapsed.to_f64())
             let w = std.json.Writer.with_capacity(64)
@@ -1329,14 +1358,18 @@ priv fn domain_sess_project_rate_json(
         }
     }
     if sess.turn_output_tokens > 0i64 {
-        let elapsed = if now_ms > rec.updated_at { now_ms - rec.updated_at } else { 1000i64 }
-        let tps = domain_sess_round_1dp(sess.turn_output_tokens.to_f64() * 1000.0 / elapsed.to_f64())
-        let w = std.json.Writer.with_capacity(64)
-        w.begin_object()
-        w.field_f64("tokensPerSec", tps)
-        w.field_str("basis", "measured")
-        w.end_object()
-        return w.finish()
+        let start_ms = sess.engine.turn_first_output_ms ?? rec.updated_at
+        let end_ms = sess.engine.turn_finished_ms ?? now_ms
+        let elapsed = if end_ms > start_ms { end_ms - start_ms } else { 0i64 }
+        if elapsed >= DOMAIN_SESSION_FIRST_RATE_AFTER_MS {
+            let tps = domain_sess_round_1dp(sess.turn_output_tokens.to_f64() * 1000.0 / elapsed.to_f64())
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_f64("tokensPerSec", tps)
+            w.field_str("basis", "measured")
+            w.end_object()
+            return w.finish()
+        }
     }
     "null"
 }
@@ -1346,27 +1379,18 @@ priv fn domain_sess_project_tasks_json(
     live_idx: Option<u64>,
 ) -> str {
     let .Some(idx) = live_idx else { return "[]" }
-    let views = rt.sessions[idx].engine.children.snapshot_views()
-    if views.is_empty() {
+    let tasks = rt.sessions[idx].engine.plan_tasks
+    if tasks.is_empty() {
         return "[]"
     }
     let w = std.json.Writer.with_capacity(256)
     w.begin_array()
-    for i in 0..views.len() {
-        let v = views[i]
-        let st = match v.status {
-            .Running => "in_progress",
-            .Completed => "completed",
-            .Failed | .Stopped => "cancelled",
-        }
-        let content = match v.summary {
-            .Some(s) if !s.is_empty() => s,
-            _ => v.name,
-        }
+    for i in 0..tasks.len() {
+        let t = tasks[i]
         w.begin_object()
-        w.field_str("id", v.child_key)
-        w.field_str("content", content)
-        w.field_str("status", st)
+        w.field_str("id", t.id)
+        w.field_str("content", t.content)
+        w.field_str("status", t.status)
         w.end_object()
     }
     w.end_array()

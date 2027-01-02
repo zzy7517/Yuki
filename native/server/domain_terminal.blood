@@ -140,7 +140,7 @@ pub fn domain_terminal_ring_append(
     if chunk.is_empty() {
         return (ring_text.clone(), ring_end)
     }
-    let next_end = ring_end + dws_utf16_len(chunk, chunk.len())
+    let next_end = ring_end + host_utf16_len(chunk)
     let combined_len = ring_text.len() + chunk.len()
     if combined_len <= DOMAIN_TERMINAL_RING_MAX_BYTES {
         let b = std.bytes.Bytes.with_capacity(combined_len)
@@ -1303,19 +1303,8 @@ priv fn dterm_resolve_where(
     .Err(("no_workspace", "This workspace is unavailable"))
 }
 
-priv fn dterm_ssh_gen_stale(db: SqliteDb, rec: DtermRecord) -> bool needs { SqliteFfi } {
-    if rec.kind != "ssh" {
-        return false
-    }
-    let .Some(hid) = rec.ssh_host_id else { return false }
-    if rec.ssh_conn_gen == 0u64 {
-        return false
-    }
-    match try domain_ssh_read_conn_gen(db, hid) {
-        .Ok(cur_gen) => cur_gen != rec.ssh_conn_gen,
-        .Err(_) => true,
-    }
-}
+// PM 083: Interactive `ssh -tt` PTYs are independent of the SSH ControlMaster connection generation;
+// terminal input/resize are gated on `rec.open` rather than `ssh_conn_gen`.
 
 priv fn dterm_handle_open(
     db: SqliteDb,
@@ -1559,7 +1548,7 @@ priv fn dterm_handle_input(
     if data.len() > DOMAIN_TERMINAL_MAX_INPUT_BYTES {
         return .Err { message: "terminal input is too large", problem_code: .Some("invalid_args") }
     }
-    if !rec.open || dterm_ssh_gen_stale(db, rec) {
+    if !rec.open {
         return .Ok { result_json: "{\"ok\":false}", events: [] }
     }
     if data.is_empty() {
@@ -1615,7 +1604,7 @@ priv fn dterm_handle_resize(
         .Ok(v) => v,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
     }
-    if !rec.open || dterm_ssh_gen_stale(db, rec) {
+    if !rec.open {
         return .Ok { result_json: "{\"ok\":false}", events: [] }
     }
     if cols.to_i64() == rec.cols && rows.to_i64() == rec.rows {

@@ -156,7 +156,11 @@ export function matchPluginSlash(
   if (!match) {
     return undefined;
   }
-  const name = match[1]!.toLowerCase();
+  const matchedName = match[1];
+  if (matchedName === "") {
+    return undefined;
+  }
+  const name = matchedName.toLowerCase();
   const action = pluginActionsOf(host).find(
     (item) =>
       item.slash?.toLowerCase() === name &&
@@ -245,10 +249,21 @@ export async function invokePluginSlash(
     return undefined;
   }
   try {
-    const result = await host.call("plugins", "runSlash", {
-      command,
-      context,
-    });
+    const slashName = command
+      .trim()
+      .replace(/^\/+/u, "")
+      .split(/\s+/u)[0]
+      ?.toLowerCase();
+    const isReviewSlash = slashName === "review";
+    const result = await host.call(
+      "plugins",
+      "runSlash",
+      {
+        command,
+        context,
+      },
+      isReviewSlash ? { timeoutMs: REVIEW_TIMEOUT_MS } : undefined,
+    );
     cacheResultPayload(host, result);
     activePluginReport.set({
       title: result.title ?? uiText("pluginReportTitle"),

@@ -83,7 +83,11 @@ priv fn ssh_resolve_connected_spec(
             if acp_json_opt_str(mdoc, "remoteRoot") is .Some(v) && !v.is_empty() { remote_root = v }
             if acp_json_opt_str(mdoc, "socketPath") is .Some(v) && !v.is_empty() { socket_path = v }
             if acp_json_opt_str(mdoc, "binaryPath") is .Some(v) && !v.is_empty() { binary_path = v }
-            if acp_json_opt_str(mdoc, "expectedSha256") is .Some(v) && !v.is_empty() { expected_sha = .Some(v) }
+            if acp_json_opt_str(mdoc, "expectedSha256") is .Some(v) && !v.is_empty() {
+                expected_sha = .Some(v)
+            } else if acp_json_opt_str(mdoc, "sha256") is .Some(v) && !v.is_empty() {
+                expected_sha = .Some(v)
+            }
             if acp_json_opt_str(mdoc, "sshBin") is .Some(v) && !v.is_empty() { meta_ssh_bin = .Some(v) }
             if acp_json_opt_str(mdoc, "envAuthSock") is .Some(v) && !v.is_empty() { meta_auth_sock = .Some(v) }
             if acp_json_opt_str(mdoc, "configDir") is .Some(v) && !v.is_empty() { meta_config_dir = .Some(v) }

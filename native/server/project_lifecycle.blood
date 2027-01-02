@@ -400,8 +400,27 @@ priv fn pl_pause_project_schedules_tx(
     project_id: str,
     now_ms: i64,
     mut events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi } fails { ServerError } {
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    // Pause primary schedules via shared host_db helper, then pause any remaining active
+    // remote schedules for this project atomically in the SAME transaction (ADR-0013 / PM 038 / PM 199).
     let paused_ids = host_db_pause_project_schedules_tx(db, project_id, now_ms)?
+    {
+        let stmt = db.prepare(
+            "UPDATE schedule
+             SET status = 'paused', next_run_at = NULL, paused_at = ?1, remote_synced_at = NULL, updated_at = ?1
+             WHERE project_id = ?2 AND status = 'active'
+             RETURNING id;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, now_ms)?
+        stmt.bind_text(2, project_id)?
+        while stmt.step()? is .Row {
+            let sid = stmt.column_text(0)?
+            if !host_vec_contains_str(paused_ids, sid) {
+                paused_ids.push(sid)
+            }
+        }
+    }
     for i in 0..paused_ids.len() {
         let sid = paused_ids[i]
         let .Some(row) = host_db_get_schedule(db, sid)? else {
@@ -422,13 +441,100 @@ priv fn pl_pause_project_schedules_tx(
             at_ms: now_ms,
         })
     }
+    paused_ids
 }
 
-priv fn pl_remote_schedule_refusal() -> HostApiCallResult {
-    .Err {
-        message: "remote schedule requires a verified machine connection (ADR-0013)",
-        problem_code: .Some("remote_offline"),
+/// Collects distinct remote machines with schedules for `project_ids`, grouped as
+/// `(machine_id, Vec<schedule_id>)`, plus a deterministic fingerprint to detect concurrent edits.
+priv fn pl_collect_remote_schedule_groups(
+    db: SqliteDb,
+    project_ids: Vec<str>,
+) -> (Vec<(str, Vec<str>)>, str) needs { SqliteFfi } fails { ServerError } {
+    let primary_id = host_sql_primary_machine_id(db)?
+    let by_machine: Map<str, Vec<str>> = Map.new()
+    let fp = std.bytes.Bytes.with_capacity(128)
+    for i in 0..project_ids.len() {
+        let pid = project_ids[i]
+        if !host_db_project_has_remote_schedule(db, pid)? {
+            continue
+        }
+        let stmt = db.prepare(
+            "SELECT id, machine_id, status, updated_at
+             FROM schedule
+             WHERE project_id = ?1
+             ORDER BY machine_id ASC, id ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, pid)?
+        while stmt.step()? is .Row {
+            let sid = stmt.column_text(0)?
+            let mid = stmt.column_text(1)?
+            if sched_is_primary_machine(mid, primary_id) {
+                continue
+            }
+            let st = stmt.column_text(2)?
+            let upd = stmt.column_i64(3)
+            fp.push_str("$mid|$sid|$st|$upd;")
+            let list = match by_machine.remove(mid) { .Some(v) => move v, .None => [] }
+            if !host_vec_contains_str(list, sid) {
+                list.push(sid)
+            }
+            by_machine.insert(mid, move list)
+        }
     }
+    let keys = by_machine.keys_view().to_vec()
+    keys.sort_by { a, b => a.cmp(b) }
+    let groups: Vec<(str, Vec<str>)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if by_machine.remove(k) is .Some(ids) && !ids.is_empty() {
+            groups.push((k.clone(), move ids))
+        }
+    }
+    (move groups, fp.into_str_lossy())
+}
+
+priv fn pl_release_all_remote_guards(
+    move guards: Vec<DschedRemoteGuardHandle>,
+) needs { std.sys.Process, std.sys.Clock } {
+    guards.drain_with { move h => dsched_remote_guard_release_and_close(move h) }
+}
+
+priv fn pl_apply_all_remote_guards(
+    move guards: Vec<DschedRemoteGuardHandle>,
+) -> Result<(), HostApiCallResult> needs { std.sys.Process, std.sys.Clock } {
+    let first_err: Option<HostApiCallResult> = .None
+    guards.drain_with { move h =>
+        if dsched_remote_guard_apply_and_close(move h) is .Err(err) && first_err.is_none() {
+            first_err = .Some(err)
+        }
+    }
+    match first_err {
+        .Some(e) => .Err(e),
+        .None => .Ok(()),
+    }
+}
+
+priv fn pl_open_remote_schedule_guards(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    groups: Vec<(str, Vec<str>)>,
+    operation: str,
+    busy_code: str,
+    now_ms: i64,
+) -> Result<Vec<DschedRemoteGuardHandle>, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let handles: Vec<DschedRemoteGuardHandle> = Vec.new_linear<DschedRemoteGuardHandle>()
+    for i in 0..groups.len() {
+        let (mid, sids) = groups[i]
+        match dsched_remote_guard_open(db, rt, mid, operation, sids, .None, busy_code, now_ms) {
+            .Ok(h) => handles.push_linear(move h),
+            .Err(err) => {
+                pl_release_all_remote_guards(move handles)
+                return .Err(err)
+            },
+        }
+    }
+    .Ok(move handles)
 }
 
 priv fn pl_update_project_tx(
@@ -436,64 +542,65 @@ priv fn pl_update_project_tx(
     doc: std.json.Cursor,
     project_id: str,
     home: str,
+    expected_remote_fp: Option<str>,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } fails { ServerError } {
+) -> (HostApiCallResult, Vec<str>) needs { SqliteFfi } fails { ServerError } {
     let .Some(existing) = project_lifecycle_get_full(db, project_id)? else {
-        return .Err { message: "project '$project_id' not found", problem_code: .Some("unknown_project") }
+        return (.Err { message: "project '$project_id' not found", problem_code: .Some("unknown_project") }, [])
     }
     let name_opt = match pl_opt_str(doc, "name") {
         .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return (.Err { message: m, problem_code: .Some("invalid_args") }, []),
     }
     let desc_opt = match pl_opt_str(doc, "description") {
         .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return (.Err { message: m, problem_code: .Some("invalid_args") }, []),
     }
     let archived_opt = match pl_opt_bool(doc, "archived") {
         .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return (.Err { message: m, problem_code: .Some("invalid_args") }, []),
     }
     let share_opt = match pl_opt_bool(doc, "shareReports") {
         .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return (.Err { message: m, problem_code: .Some("invalid_args") }, []),
     }
     let rust_opt = match pl_opt_str(doc, "rustAcceleration") {
         .Ok(v) => v,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return (.Err { message: m, problem_code: .Some("invalid_args") }, []),
     }
 
     if existing.kind == "agent_home" && (share_opt.is_some() || rust_opt.is_some()) {
-        return .Err {
+        return (.Err {
             message: "an agent's home directory cannot change report or acceleration settings",
             problem_code: .Some("not_your_home"),
-        }
+        }, [])
     }
     let next_name = match name_opt {
         .Some(raw) => {
             let trimmed = raw.trim()
             if trimmed.is_empty() {
-                return .Err { message: "a project needs a name", problem_code: .Some("name_required") }
+                return (.Err { message: "a project needs a name", problem_code: .Some("name_required") }, [])
             }
             if trimmed.len() > 120 {
-                return .Err { message: "project name must be at most 120 characters", problem_code: .Some("invalid_args") }
+                return (.Err { message: "project name must be at most 120 characters", problem_code: .Some("invalid_args") }, [])
             }
             trimmed
         },
         .None => existing.name.clone(),
     }
     if desc_opt is .Some(d) && d.len() > PROJECT_MAX_DESCRIPTION_LEN {
-        return .Err {
+        return (.Err {
             message: "a project's description is at most 10000 characters",
             problem_code: .Some("description_too_long"),
-        }
+        }, [])
     }
     let next_rust = match rust_opt {
         .Some(r) => {
             if !pl_valid_rust_accel(r) {
-                return .Err {
+                return (.Err {
                     message: "rustAcceleration must be inherit, enabled, or disabled",
                     problem_code: .Some("invalid_rust_acceleration"),
-                }
+                }, [])
             }
             r
         },
@@ -512,12 +619,25 @@ priv fn pl_update_project_tx(
         && next_rust == existing.rust_acceleration
     {
         let view = project_lifecycle_encode_view(db, existing, home)?
-        return .Ok { result_json: "{\"project\":$view}", events: [] }
+        return (.Ok { result_json: "{\"project\":$view}", events: [] }, [])
     }
 
     let archiving = !existing.archived && next_archived
-    if archiving && host_db_project_has_remote_schedule(db, project_id)? {
-        return pl_remote_schedule_refusal()
+    if archiving {
+        if expected_remote_fp is .Some(exp_fp) {
+            let (_, live_fp) = pl_collect_remote_schedule_groups(db, [project_id.clone()])?
+            if live_fp != exp_fp {
+                return (.Err {
+                    message: "The schedule changed during verification. Try again.",
+                    problem_code: .Some("version_conflict"),
+                }, [])
+            }
+        } else if host_db_project_has_remote_schedule(db, project_id)? {
+            return (.Err {
+                message: "The schedule changed during verification. Try again.",
+                problem_code: .Some("version_conflict"),
+            }, [])
+        }
     }
 
     let _ = host_db_update_project_tx(
@@ -535,7 +655,7 @@ priv fn pl_update_project_tx(
     )?
 
     let .Some(updated) = project_lifecycle_get_full(db, project_id)? else {
-        return .Err { message: "project '$project_id' disappeared", problem_code: .Some("db_error") }
+        return (.Err { message: "project '$project_id' disappeared", problem_code: .Some("db_error") }, [])
     }
     let view_json = project_lifecycle_encode_view(db, updated, home)?
     let evs: Vec<HostWireOutboundEvent> = [
@@ -552,8 +672,10 @@ priv fn pl_update_project_tx(
             at_ms: now_ms,
         },
     ]
+    let paused_sids: Vec<str> = []
     if archiving {
-        pl_pause_project_schedules_tx(db, project_id, now_ms, mut evs)?
+        paused_sids = pl_pause_project_schedules_tx(db, project_id, now_ms, mut evs)?
+        let _ = domain_memory_discard_project(db, project_id, now_ms)?
         evs.push(HostWireOutboundEvent {
             target: "memory",
             name: "memory:project_discarded",
@@ -561,27 +683,71 @@ priv fn pl_update_project_tx(
             at_ms: now_ms,
         })
     }
-    .Ok { result_json: "{\"project\":$view_json}", events: move evs }
+    (.Ok { result_json: "{\"project\":$view_json}", events: move evs }, move paused_sids)
 }
 
-/// Implements `projects.update` with atomic PM 199 local-schedule pausing and ADR-0013 remote refusal.
+/// Implements `projects.update` with atomic PM 199 schedule pausing and live ADR-0013 two-phase
+/// remote schedule guards (`operation = "archive"`).
 pub fn project_lifecycle_update(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let project_id = match pl_opt_str(doc, "projectId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "projects.update requires projectId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
     let home = places_primary_home(rt.default_cwd)
-    match (try db.with_transaction() {
-        pl_update_project_tx(db, doc, project_id, home, now_ms)?
-    }) {
-        .Ok(reply) => reply,
-        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    let want_archive = match pl_opt_bool(doc, "archived") {
+        .Ok(.Some(true)) => true,
+        _ => false,
+    }
+    let pre_archiving = if want_archive {
+        match try project_lifecycle_get_full(db, project_id) {
+            .Ok(.Some(existing)) => !existing.archived,
+            _ => false,
+        }
+    } else {
+        false
+    }
+    let (guards, remote_fp): (Vec<DschedRemoteGuardHandle>, Option<str>) = if pre_archiving {
+        let (groups, fp) = match try pl_collect_remote_schedule_groups(db, [project_id.clone()]) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if !groups.is_empty() {
+            match pl_open_remote_schedule_guards(db, rt, groups, "archive", "project_in_use", now_ms) {
+                .Ok(h) => (move h, .Some(fp)),
+                .Err(err) => return err,
+            }
+        } else {
+            (Vec.new_linear<DschedRemoteGuardHandle>(), .None)
+        }
+    } else {
+        (Vec.new_linear<DschedRemoteGuardHandle>(), .None)
+    }
+
+    let tx_out = try db.with_transaction() {
+        pl_update_project_tx(db, doc, project_id, home, remote_fp, now_ms)?
+    }
+    match tx_out {
+        .Ok((reply, paused_sids)) => {
+            if reply is .Ok { .. } {
+                for i in 0..paused_sids.len() {
+                    dsched_purge_pending(mut rt, paused_sids[i])
+                }
+                let _ = pl_apply_all_remote_guards(move guards)
+            } else {
+                pl_release_all_remote_guards(move guards)
+            }
+            reply
+        },
+        .Err(err) => {
+            pl_release_all_remote_guards(move guards)
+            .Err { message: err.format(), problem_code: .Some("db_error") }
+        },
     }
 }
 
@@ -675,28 +841,45 @@ priv fn pl_delete_projects_tx(
     db: SqliteDb,
     rt: HostRuntimeState,
     ids: Vec<str>,
+    expected_remote_fp: Option<str>,
     now_ms: i64,
-) -> (HostApiCallResult, Vec<str>) needs { SqliteFfi } fails { ServerError } {
+) -> (HostApiCallResult, Vec<str>, Vec<str>) needs { SqliteFfi } fails { ServerError } {
     let idle = match host_api_project_sessions(db, rt, ids)? {
         .Ok(list) => list,
-        .Err(err_reply) => return (err_reply, []),
+        .Err(err_reply) => return (err_reply, [], []),
     }
     for i in 0..ids.len() {
         let pid = ids[i]
         let .Some(proj) = project_lifecycle_get_full(db, pid)? else {
-            return (.Err { message: "project '$pid' not found", problem_code: .Some("unknown_project") }, [])
+            return (.Err { message: "project '$pid' not found", problem_code: .Some("unknown_project") }, [], [])
         }
         if proj.kind == "agent_home" {
-            return (.Err { message: "An agent's home directory cannot be deleted.", problem_code: .Some("not_your_home") }, [])
+            return (.Err { message: "An agent's home directory cannot be deleted.", problem_code: .Some("not_your_home") }, [], [])
         }
         if !proj.archived {
-            return (.Err { message: "${proj.name} is not archived. Archive it before deleting.", problem_code: .Some("project_not_archived") }, [])
-        }
-        if host_db_project_has_remote_schedule(db, pid)? {
-            return (pl_remote_schedule_refusal(), [])
+            return (.Err { message: "${proj.name} is not archived. Archive it before deleting.", problem_code: .Some("project_not_archived") }, [], [])
         }
         if host_db_project_has_active_work(db, pid)? || pl_project_has_extra_active_work(db, pid)? {
-            return (.Err { message: "${proj.name} still has active work in flight. Wait for it to finish or stop it before deleting.", problem_code: .Some("project_in_use") }, [])
+            return (.Err { message: "${proj.name} still has active work in flight. Wait for it to finish or stop it before deleting.", problem_code: .Some("project_in_use") }, [], [])
+        }
+    }
+    // Verify no remote schedules changed between guard prepare and commit TX (ADR-0013).
+    if expected_remote_fp is .Some(exp_fp) {
+        let (_, live_fp) = pl_collect_remote_schedule_groups(db, ids)?
+        if live_fp != exp_fp {
+            return (.Err {
+                message: "The schedule changed during verification. Try again.",
+                problem_code: .Some("version_conflict"),
+            }, [], [])
+        }
+    } else {
+        for i in 0..ids.len() {
+            if host_db_project_has_remote_schedule(db, ids[i])? {
+                return (.Err {
+                    message: "The schedule changed during verification. Try again.",
+                    problem_code: .Some("version_conflict"),
+                }, [], [])
+            }
         }
     }
     // M-046 history preservation invariant: deleting a project MUST NOT soft-delete its
@@ -707,9 +890,12 @@ priv fn pl_delete_projects_tx(
     let deleted = host_db_soft_delete_projects_tx(db, ids, now_ms)?
     pl_restore_project_convs(db, preserved_convs)?
     let evs: Vec<HostWireOutboundEvent> = []
+    let paused_sids: Vec<str> = []
     for i in 0..deleted.len() {
         let pid = deleted[i]
-        pl_pause_project_schedules_tx(db, pid, now_ms, mut evs)?
+        let one_paused = pl_pause_project_schedules_tx(db, pid, now_ms, mut evs)?
+        for s in move one_paused { paused_sids.push(s) }
+        let _ = domain_memory_discard_project(db, pid, now_ms)?
         if host_sql_has_table(db, "project_skill") {
             host_sql_exec_1_text(db, "DELETE FROM project_skill WHERE project_id = ?1;", pid)?
         }
@@ -748,16 +934,17 @@ priv fn pl_delete_projects_tx(
     }
     w.end_array()
     w.end_object()
-    (.Ok { result_json: w.finish(), events: move evs }, move idle)
+    (.Ok { result_json: w.finish(), events: move evs }, move idle, move paused_sids)
 }
 
-/// Implements `projects.delete` with PM 199 archived/active-work/session-ownership guards & ADR-0013 refusal.
+/// Implements `projects.delete` with PM 199 archived/active-work/session-ownership guards &
+/// live ADR-0013 two-phase remote schedule guards (`operation = "delete"`).
 pub fn project_lifecycle_delete(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let ids: Vec<str> = []
     match pl_opt_str(doc, "projectId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => ids.push(v.trim()),
@@ -783,15 +970,57 @@ pub fn project_lifecycle_delete(
         }
     }
 
-    let (reply, idle_sessions) = match (try db.with_transaction() {
-        pl_delete_projects_tx(db, rt, ids, now_ms)?
-    }) {
-        .Ok(pair) => pair,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    // Fast pre-check before opening any SSH connections so invalid / unarchived requests fail cleanly.
+    for i in 0..ids.len() {
+        let pid = ids[i]
+        let proj = match try project_lifecycle_get_full(db, pid) {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => return .Err { message: "project '$pid' not found", problem_code: .Some("unknown_project") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if proj.kind == "agent_home" {
+            return .Err { message: "An agent's home directory cannot be deleted.", problem_code: .Some("not_your_home") }
+        }
+        if !proj.archived {
+            return .Err { message: "${proj.name} is not archived. Archive it before deleting.", problem_code: .Some("project_not_archived") }
+        }
     }
 
-    for sid in idle_sessions {
-        let _ = host_api_prepare_delete_session_live(mut rt, sid)
+    let (groups, fp) = match try pl_collect_remote_schedule_groups(db, ids) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let guards: Vec<DschedRemoteGuardHandle> = if !groups.is_empty() {
+        match pl_open_remote_schedule_guards(db, rt, groups, "delete", "project_in_use", now_ms) {
+            .Ok(h) => move h,
+            .Err(err) => return err,
+        }
+    } else {
+        Vec.new_linear<DschedRemoteGuardHandle>()
+    }
+    let remote_fp: Option<str> = if !groups.is_empty() { .Some(fp) } else { .None }
+
+    let tx_out = try db.with_transaction() {
+        pl_delete_projects_tx(db, rt, ids, remote_fp, now_ms)?
+    }
+    let (reply, idle_sessions, paused_sids) = match tx_out {
+        .Ok(triple) => triple,
+        .Err(err) => {
+            pl_release_all_remote_guards(move guards)
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        },
+    }
+
+    if reply is .Ok { .. } {
+        for i in 0..paused_sids.len() {
+            dsched_purge_pending(mut rt, paused_sids[i])
+        }
+        let _ = pl_apply_all_remote_guards(move guards)
+        for sid in idle_sessions {
+            let _ = host_api_prepare_delete_session_live(mut rt, sid)
+        }
+    } else {
+        pl_release_all_remote_guards(move guards)
     }
     reply
 }
@@ -803,9 +1032,9 @@ pub fn project_lifecycle_archive_or_delete(
     action: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if action == "update" {
-        return .Some(project_lifecycle_update(db, rt, doc, now_ms))
+        return .Some(project_lifecycle_update(db, mut rt, doc, now_ms))
     }
     if action == "delete" {
         return .Some(project_lifecycle_delete(db, mut rt, doc, now_ms))
@@ -934,6 +1163,23 @@ priv fn dp_scan_nested_local(root_path: str) -> (bool, Vec<(str, str)>, bool) ne
     (false, move repos, truncated)
 }
 
+/// Best-effort rollback of a path created during remote `projects.createFresh` (PM 108),
+/// verifying SSH host identity via `ssh_place_read` before removing ONLY what this call created.
+priv fn pl_discard_remote_path(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    path: str,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed == "/" || host_str_has_nul(trimmed) || !trimmed.starts_with("/") {
+        return
+    }
+    if ssh_place_host(db, machine_id) is .Ok(host) {
+        let _ = ssh_place_read(db, rt, host, trimmed, "rm -rf -- \"$$p\"")
+    }
+}
+
 /// Remote SSH `projects.createFresh` via remote daemon `places.serve` + `git.run` (`M-043`).
 priv fn dp_handle_create_fresh_remote(
     db: SqliteDb,
@@ -995,6 +1241,7 @@ priv fn dp_handle_create_fresh_remote(
         .Ok(d) => d,
         .Err(_) => return .Err { message: "Invalid remote resolve response", problem_code: .Some("other") },
     }
+    let made_dir = false
     if acp_json_bool_or(tdoc, "exists", false) {
         if !acp_json_bool_or(tdoc, "directory", false) {
             return .Err { message: "$target_path is not a directory", problem_code: .Some("not_directory") }
@@ -1030,7 +1277,10 @@ priv fn dp_handle_create_fresh_remote(
         15_000u64,
     ) is .Err(e) {
         return e
+    } else {
+        made_dir = true
     }
+    let rollback_path = if made_dir { target_path.clone() } else { "$target_path/.git" }
     let (init_code, _, init_err, init_to, init_miss) = match dp_remote_git_run(
         db,
         rt,
@@ -1040,12 +1290,17 @@ priv fn dp_handle_create_fresh_remote(
         20_000u64,
     ) {
         .Ok(r) => r,
-        .Err(e) => return e,
+        .Err(e) => {
+            pl_discard_remote_path(db, rt, machine_id, rollback_path)
+            return e
+        },
     }
     if init_miss {
+        if made_dir { pl_discard_remote_path(db, rt, machine_id, target_path) }
         return .Err { message: "git is not installed on this machine", problem_code: .Some("no_git") }
     }
     if init_to || init_code != 0i32 {
+        pl_discard_remote_path(db, rt, machine_id, rollback_path)
         return .Err { message: "git init failed: ${init_err.trim()}", problem_code: .Some("git_init_failed") }
     }
     let (cm_code, _, cm_err, cm_to, _) = match dp_remote_git_run(
@@ -1057,9 +1312,13 @@ priv fn dp_handle_create_fresh_remote(
         20_000u64,
     ) {
         .Ok(r) => r,
-        .Err(e) => return e,
+        .Err(e) => {
+            pl_discard_remote_path(db, rt, machine_id, rollback_path)
+            return e
+        },
     }
     if cm_to || cm_code != 0i32 {
+        pl_discard_remote_path(db, rt, machine_id, rollback_path)
         let low = host_ascii_lower(cm_err)
         let code = if low.contains("author identity unknown") || low.contains("user.name") || low.contains("user.email") {
             "git_identity_missing"
@@ -1070,7 +1329,10 @@ priv fn dp_handle_create_fresh_remote(
     }
     let (rec, existed) = match try dp_ensure_project_at(db, machine_id, target_path, target_path, .None, .Some(name_raw.clone()), true, true, now_ms) {
         .Ok(r) => r,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Err(err) => {
+            pl_discard_remote_path(db, rt, machine_id, rollback_path)
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        },
     }
     let view = match try project_lifecycle_encode_view(db, rec, home) {
         .Ok(v) => v,

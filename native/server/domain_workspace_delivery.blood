@@ -362,6 +362,79 @@ priv fn dws_encode_grant_json(g: DwsDeliveryGrant, pr_opt: Option<DwsPrView>) ->
     gw.finish()
 }
 
+pub struct DwsPreparedDeliveryTurn {
+    pub prompt: str
+}
+
+priv fn dws_delivery_binding(obs: DwsDeliveryPolicyObs) -> str {
+    host_sha256_str(
+        "${obs.task_id}\x00${obs.directory_id}\x00${obs.machine_id}\x00${obs.path}\x00${obs.executor}\x00${obs.repo}\x00${obs.remote_name}\x00${obs.branch}\x00${obs.base}",
+    )
+}
+
+priv fn dws_delivery_snapshot(obs: DwsDeliveryPolicyObs) -> str {
+    let b = dws_delivery_binding(obs)
+    let pr_u = obs.pr_url ?? ""
+    let pr_s = obs.pr_state ?? ""
+    let pr_b = obs.pr_base_sha ?? ""
+    let rsha = obs.remote_sha ?? ""
+    host_sha256_str("$b\x00$pr_u\x00$pr_s\x00$pr_b\x00${obs.head_sha}\x00$rsha\x00${obs.worktree}")
+}
+
+priv fn dws_delivery_offer_token(obs: DwsDeliveryPolicyObs, grant_opt: Option<DwsDeliveryGrant>) -> str {
+    let snap = dws_delivery_snapshot(obs)
+    let gid_str = match grant_opt { .Some(g) => g.id.clone(), .None => "" }
+    host_str_slice(host_sha256_str("$snap\x00$gid_str"), 0, 16)
+}
+
+/// Checks whether `(task_id, directory_id)` belongs to an active writable worktree task
+/// (`status IN ('in_progress','in_review')`, `archived_at IS NULL`, `workspace_mode == 'worktree'`,
+/// and a non-empty `task_workspace.path`). Returns the task's executor agent id on success.
+priv fn dws_verify_active_delivery_task(
+    db: SqliteDb,
+    task_id: str,
+    directory_id: str,
+) -> Result<str, (str, str)> needs { SqliteFfi } {
+    let row_res: Result<Option<(str, Option<i64>, str, Option<str>, Option<str>)>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT t.status, t.archived_at, t.workspace_mode, t.assignee_agent, tw.path
+             FROM task t
+             JOIN task_workspace tw ON tw.task_id = t.id AND tw.directory_id = ?2
+             WHERE t.id = ?1
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.bind_text(2, directory_id)?
+        match s.step()? {
+            .Row => Option.Some((
+                s.column_text(0)?,
+                s.column_i64_opt(1)?,
+                s.column_text(2)?,
+                s.column_text_opt(3)?,
+                s.column_text_opt(4)?,
+            )),
+            .Done => Option.None,
+        }
+    }
+    let (status, archived_at, ws_mode, assignee_opt, wt_path_opt) = match row_res {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Err(("stale_delivery", "Delivery requires an active worktree task in progress or in review.")),
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if (status != "in_progress" && status != "in_review")
+        || archived_at.is_some()
+        || ws_mode != "worktree"
+    {
+        return .Err(("stale_delivery", "Delivery requires an active worktree task in progress or in review."))
+    }
+    match wt_path_opt {
+        .Some(p) if !p.trim().is_empty() => (),
+        _ => return .Err(("stale_delivery", "Delivery requires an active worktree task in progress or in review.")),
+    }
+    .Ok(assignee_opt ?? "")
+}
+
 priv fn dws_observe_delivery(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -374,7 +447,10 @@ priv fn dws_observe_delivery(
     if !where.is_git {
         return .Err(("not_a_repository", "Workspace is not a Git repository"))
     }
-    let cur_branch = if where.local {
+    let executor = dws_verify_active_delivery_task(db, where.owner_id, where.directory_id)?
+
+    // Pre-CLI branch verification (PM 020)
+    let cur_branch_pre = if where.local {
         dws_read_git_head_branch(where.path) ?? ""
     } else {
         match dws_remote_git_run(db, rt, where, ["branch", "--show-current"]) {
@@ -382,26 +458,8 @@ priv fn dws_observe_delivery(
             _ => "",
         }
     }
-    if cur_branch != branch {
+    if cur_branch_pre != branch {
         return .Err(("stale_delivery", "PR or workspace changed. Refresh before continuing."))
-    }
-
-    let head_sha = if where.local {
-        dws_read_git_head_sha(where.path) ?? ""
-    } else {
-        match dws_remote_git_run(db, rt, where, ["rev-parse", "--verify", "--quiet", "HEAD"]) {
-            .Ok((true, out, _)) => out.trim(),
-            _ => "",
-        }
-    }
-    let (wt_digest, dirty) = if where.local {
-        dws_read_worktree_digest(where.path)
-    } else {
-        match dws_remote_git_run(db, rt, where, ["status", "--porcelain=v1"]) {
-            .Ok((true, out, _)) if out.trim().is_empty() => ("clean", false),
-            .Ok((true, out, _)) => (host_sha256_str(out.trim()), true),
-            _ => ("clean", false),
-        }
     }
 
     let remote_name = match where.remote_name {
@@ -418,19 +476,45 @@ priv fn dws_observe_delivery(
     }
     let repo_short_opt: Option<str> = match remote_url_opt { .Some(u) => dws_extract_repo_from_remote(u), .None => .None }
     let det_opt: Option<DwsPrDetails> = .None
+    let obs_remote_sha: Option<str> = .None
+    let obs_default_branch: Option<str> = .None
+    let obs_repo_override: Option<str> = .None
+    let obs_live_provider = false
+    let remote_head_sha_opt: Option<str> = .None
+    let remote_wt_digest_opt: Option<str> = .None
+
     if where.local {
         if remote_url_opt is .Some(rurl) {
             if domain_workspace_review_repo(rurl) is .Some(hrepo) {
                 let prov = domain_workspace_detect_pr_provider(rurl)
-                if dws_live_cli_lookup_pr(DwsPrLookupTarget {
-                    root: where.path.clone(),
-                    repo_host_path: hrepo.clone(),
-                    provider: prov.clone(),
-                    branch: branch.clone(),
-                    include_closed: true,
-                }) is .Some(live_pr) {
-                    det_opt = dws_live_cli_view_pr_details(where.path, hrepo, prov, live_pr)
+                if prov == "github" {
+                    if dws_live_cli_read_delivery_github(where.path, hrepo, branch) is .Some(gdel) {
+                        obs_remote_sha = gdel.remote_sha
+                        obs_default_branch = .Some(gdel.default_branch)
+                        obs_repo_override = .Some(gdel.repo)
+                        obs_live_provider = true
+                        det_opt = gdel.details
+                    }
+                } else {
+                    if dws_live_cli_lookup_pr(DwsPrLookupTarget {
+                        root: where.path.clone(),
+                        repo_host_path: hrepo.clone(),
+                        provider: prov.clone(),
+                        branch: branch.clone(),
+                        include_closed: true,
+                    }) is .Some(live_pr) {
+                        det_opt = dws_live_cli_view_pr_details(where.path, hrepo, prov, live_pr)
+                        if det_opt.is_some() { obs_live_provider = true }
+                    }
                 }
+            }
+            if obs_remote_sha.is_none() {
+                obs_remote_sha = dws_read_local_file_remote_branch_sha(DwsLocalRemoteRef {
+                    root: where.path.clone(),
+                    remote_name: remote_name.clone(),
+                    remote_url: rurl.clone(),
+                    branch: branch.clone(),
+                })
             }
         }
     } else {
@@ -447,19 +531,33 @@ priv fn dws_observe_delivery(
             let rrb = host_str_bytes(if rraw.is_empty() { "{}" } else { rraw })
             let rrc = std.json.Cursor.new(rrb.view_of())
             if host_json_parse_object(mut rrc) is .Ok(rdoc) {
+                if acp_json_opt_str(rdoc, "error") == .Some("branch_changed") {
+                    return .Err(("stale_delivery", "PR or workspace changed. Refresh before continuing."))
+                }
+                let rdel = acp_json_opt_field(rdoc, "delivery")
+                let rdel_is_obj = match rdel { .Some(dl) => acp_json_kind_or_null(dl) == .Object, .None => false }
+                if rdel_is_obj {
+                    let .Some(dl) = rdel else { return .Err(("stale_delivery", "Malformed delivery response.")) }
+                    obs_remote_sha = acp_json_opt_str(dl, "remoteSha")
+                    obs_default_branch = acp_json_opt_str(dl, "defaultBranch")
+                    if acp_json_opt_str(dl, "repo") is .Some(rr) && !rr.is_empty() { obs_repo_override = .Some(rr) }
+                    if acp_json_opt_str(dl, "headSha") is .Some(rh) && dws_is_oid_hex(rh) { remote_head_sha_opt = .Some(rh) }
+                    if acp_json_opt_str(dl, "worktree") is .Some(rw_d) && !rw_d.is_empty() { remote_wt_digest_opt = .Some(rw_d) }
+                    obs_live_provider = true
+                }
                 if acp_json_opt_field(rdoc, "details") is .Some(df) && acp_json_kind_or_null(df) == .Object {
                     let rnum = acp_json_opt_i64(df, "number") ?? 0i64
                     let rurl = acp_json_opt_str(df, "url") ?? ""
                     let rstate = acp_json_opt_str(df, "state") ?? "open"
-                    let rdel = acp_json_opt_field(rdoc, "delivery")
                     if rnum > 0i64 && dws_is_safe_http_url(rurl) {
+                        obs_live_provider = true
                         det_opt = .Some(DwsPrDetails {
                             view: DwsPrView {
                                 number: rnum,
                                 url: rurl,
                                 state: rstate,
                                 title: acp_json_opt_str(df, "title"),
-                                repo: match rdel { .Some(dl) => acp_json_opt_str(dl, "repo") ?? "", .None => "" },
+                                repo: match rdel { .Some(dl) if rdel_is_obj => acp_json_opt_str(dl, "repo") ?? "", _ => "" },
                             },
                             base_branch: acp_json_opt_str(df, "baseBranch"),
                             base_sha: acp_json_opt_str(df, "baseSha"),
@@ -469,11 +567,11 @@ priv fn dws_observe_delivery(
                             comments: [],
                             checks_truncated: false,
                             comments_truncated: false,
-                            ci_failed: match rdel { .Some(dl) => acp_json_opt_bool(dl, "ciFailed") ?? false, .None => false },
-                            ci_passed: match rdel { .Some(dl) => acp_json_opt_bool(dl, "ciPassed") ?? false, .None => false },
-                            merge_ready: match rdel { .Some(dl) => acp_json_opt_bool(dl, "mergeReady") ?? false, .None => false },
-                            remote_sha: match rdel { .Some(dl) => acp_json_opt_str(dl, "remoteSha"), .None => .None },
-                            default_branch: match rdel { .Some(dl) => acp_json_opt_str(dl, "defaultBranch"), .None => .None },
+                            ci_failed: match rdel { .Some(dl) if rdel_is_obj => acp_json_opt_bool(dl, "ciFailed") ?? false, _ => false },
+                            ci_passed: match rdel { .Some(dl) if rdel_is_obj => acp_json_opt_bool(dl, "ciPassed") ?? false, _ => false },
+                            merge_ready: match rdel { .Some(dl) if rdel_is_obj => acp_json_opt_bool(dl, "mergeReady") ?? false, _ => false },
+                            remote_sha: obs_remote_sha.clone(),
+                            default_branch: obs_default_branch.clone(),
                             live_provider: true,
                         })
                     }
@@ -482,16 +580,55 @@ priv fn dws_observe_delivery(
         }
     }
 
+    // Post-CLI HEAD/branch/worktree re-check (PM 020)!
+    let (head_sha, wt_digest, dirty): (str, str, bool) = if where.local {
+        match dws_read_delivery_worktree(where.path, branch) {
+            .Some((hsha, wtd)) => (hsha, wtd.clone(), wtd != "clean"),
+            .None => return .Err(("stale_delivery", "PR or workspace changed. Refresh before continuing.")),
+        }
+    } else {
+        let cur_branch_post = match dws_remote_git_run(db, rt, where, ["branch", "--show-current"]) {
+            .Ok((true, out, _)) => out.trim(),
+            _ => "",
+        }
+        if cur_branch_post != branch {
+            return .Err(("stale_delivery", "PR or workspace changed. Refresh before continuing."))
+        }
+        let hsha = match remote_head_sha_opt {
+            .Some(h) => h,
+            .None => match dws_remote_git_run(db, rt, where, ["rev-parse", "--verify", "--quiet", "HEAD"]) {
+                .Ok((true, out, _)) => out.trim(),
+                _ => "",
+            },
+        }
+        let (wtd, is_d) = match remote_wt_digest_opt {
+            .Some(d) => (d.clone(), d != "clean"),
+            .None => match dws_remote_git_run(db, rt, where, ["status", "--porcelain=v1"]) {
+                .Ok((true, out, _)) if out.trim().is_empty() => ("clean", false),
+                .Ok((true, out, _)) => (host_sha256_str(out.trim()), true),
+                _ => return .Err(("stale_delivery", "PR or workspace changed. Refresh before continuing.")),
+            },
+        }
+        (hsha, wtd, is_d)
+    }
+
     let pr_view_opt: Option<DwsPrView> = match det_opt {
         .Some(d) => .Some(d.view.clone()),
-        .None => match try dws_lookup_pr_for_workspace(db, where, repo_short_opt) {
-            .Ok(p) => p,
-            .Err(_) => .None,
+        .None => if obs_live_provider {
+            .None
+        } else {
+            match try dws_lookup_pr_for_workspace(db, where, repo_short_opt) {
+                .Ok(p) => p,
+                .Err(_) => .None,
+            }
         },
     }
-    let default_branch = match where.default_branch {
-        .Some(b) if !b.is_empty() => b.clone(),
-        _ => "main",
+    let default_branch = match obs_default_branch {
+        .Some(b) if !b.is_empty() => b,
+        _ => match where.default_branch {
+            .Some(b) if !b.is_empty() => b.clone(),
+            _ => "main",
+        },
     }
     let chosen_base = match det_opt {
         .Some(d) => match d.base_branch {
@@ -522,7 +659,10 @@ priv fn dws_observe_delivery(
         return .Err(("stale_delivery", "PR or workspace changed. Refresh before continuing."))
     }
 
-    let remote_sha: Option<str> = match det_opt { .Some(d) => d.remote_sha.clone(), .None => .None }
+    let remote_sha: Option<str> = match obs_remote_sha {
+        .Some(rs) => .Some(rs),
+        .None => match det_opt { .Some(d) => d.remote_sha.clone(), .None => .None },
+    }
     let can_publish = match remote_sha {
         .None => true,
         .Some(rsha) if rsha == head_sha => true,
@@ -554,15 +694,16 @@ priv fn dws_observe_delivery(
         }
     }
 
-    let repo_str = match pr_view_opt {
-        .Some(p) if !p.repo.is_empty() => p.repo.clone(),
-        _ => repo_short_opt ?? "",
-    }
-    let executor = match try host_db_get_task(db, where.owner_id) {
-        .Ok(.Some(t)) => t.assignee_agent ?? "",
-        _ => "",
+    let repo_str = match obs_repo_override {
+        .Some(r) if !r.is_empty() => r,
+        _ => match pr_view_opt {
+            .Some(p) if !p.repo.is_empty() => p.repo.clone(),
+            _ => repo_short_opt ?? "",
+        },
     }
     let grant_opt = dws_read_grant_from_db(db, where.owner_id, where.directory_id)
+    let raw_merge_ready = match det_opt { .Some(d) => d.merge_ready, .None => false }
+    let eff_merge_ready = raw_merge_ready && wt_digest == "clean" && remote_sha == .Some(head_sha.clone())
     let obs = DwsDeliveryPolicyObs {
         task_id: where.owner_id.clone(),
         directory_id: where.directory_id.clone(),
@@ -585,18 +726,12 @@ priv fn dws_observe_delivery(
         pr_merge_state: match det_opt { .Some(d) => d.merge_state.clone(), .None => "unknown" },
         ci_failed: match det_opt { .Some(d) => d.ci_failed, .None => false },
         ci_passed: match det_opt { .Some(d) => d.ci_passed, .None => false },
-        merge_ready: match det_opt { .Some(d) => d.merge_ready, .None => false },
+        merge_ready: eff_merge_ready,
         can_publish,
         has_changes,
-        live_provider: match det_opt { .Some(d) => d.live_provider, .None => false },
+        live_provider: obs_live_provider,
     }
-    let gid_str = match grant_opt { .Some(g) => g.id.clone(), .None => "" }
-    let pr_url_str = obs.pr_url ?? ""
-    let token = host_str_slice(
-        host_sha256_str("${obs.task_id}:${obs.directory_id}:$branch:$base_clean:$head_sha:$wt_digest:$pr_url_str:$gid_str"),
-        0,
-        16,
-    )
+    let token = dws_delivery_offer_token(obs, grant_opt)
     .Ok((obs, pr_view_opt, grant_opt, token))
 }
 
@@ -658,7 +793,6 @@ priv fn dws_queue_delivery_turn(
     step: str,
     now_ms: i64,
 ) needs { SqliteFfi, std.sys.Random } {
-    let _prompt = domain_workspace_delivery_prompt(grant, obs, step)
     let (notice_text, notice_data) = domain_workspace_delivery_notice(grant, obs, step)
     match try {
         let ins_run = db.prepare(
@@ -685,6 +819,112 @@ priv fn dws_queue_delivery_turn(
     } {
         .Ok(_) | .Err(_) => (),
     }
+}
+
+/// Public dispatch prepare hook (`TaskDelivery.prepare()` parity) for `api_run_task_with_mem`.
+/// Returns `.Ok(.None)` for non-delivery runs, `.Ok(.Some(DwsPreparedDeliveryTurn))` when the
+/// active grant, live observation, snapshot, and step permission all verify, or `.Err(reason)`
+/// when paused, stale, or unauthorized.
+pub fn domain_workspace_prepare_delivery_turn(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    task_id: str,
+    run_id: str,
+    cwd: str,
+    now_ms: i64,
+) -> Result<Option<DwsPreparedDeliveryTurn>, str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = now_ms
+    if !host_starts_with(run_id, DWS_DELIVERY_RUN_PREFIX) {
+        return .Ok(.None)
+    }
+    let dir_id_opt: Option<str> = match try {
+        let s = db.prepare(
+            "SELECT directory_id FROM task_workspace
+             WHERE task_id = ?1
+               AND delivery IS NOT NULL
+               AND json_extract(delivery, '$.phase') = 'checking'
+               AND json_extract(delivery, '$.runId') = ?2
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.bind_text(2, run_id)?
+        match s.step()? {
+            .Row => s.column_text_opt(0)?,
+            .Done => Option<str>.None,
+        }
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err("Failed to load PR delivery grant: ${err.format()}"),
+    }
+    let .Some(dir_id) = dir_id_opt else {
+        return .Err("PR delivery grant is no longer active or was paused.")
+    }
+    let .Some(grant) = dws_read_grant_from_db(db, task_id, dir_id) else {
+        return .Err("PR delivery grant could not be decoded.")
+    }
+    if grant.phase != "checking" || grant.run_id != run_id {
+        return .Err("PR delivery grant is no longer active.")
+    }
+    let .Some(step) = grant.step else {
+        return .Err("PR delivery grant has no authorized step.")
+    }
+    if !dws_is_safe_git_ref_arg(grant.branch) {
+        return .Err("PR delivery grant has an invalid branch.")
+    }
+
+    let aw = std.json.Writer.with_capacity(96)
+    aw.begin_object()
+    aw.field_str("taskId", task_id)
+    aw.field_str("directoryId", dir_id)
+    aw.end_object()
+    let ab = host_str_bytes(aw.finish())
+    let ac = std.json.Cursor.new(ab.view_of())
+    let doc = match host_json_parse_object(mut ac) {
+        .Ok(d) => d,
+        .Err(_) => return .Err("Failed to build workspace target."),
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((_, msg)) => return .Err(msg),
+    }
+    if !cwd.trim().is_empty() && dws_comparable_path(cwd, where.local) != dws_comparable_path(where.path, where.local) {
+        return .Err("PR delivery workspace directory changed.")
+    }
+
+    let (obs, _, _, _) = match dws_observe_delivery(db, rt, where, grant.branch) {
+        .Ok(t) => t,
+        .Err((_, msg)) => return .Err(msg),
+    }
+
+    // Re-read grant AFTER observation so a concurrent pause invalidates the queued turn!
+    let .Some(live_grant) = dws_read_grant_from_db(db, task_id, dir_id) else {
+        return .Err("PR delivery grant was cleared during observation.")
+    }
+    if live_grant.phase != "checking"
+        || live_grant.id != grant.id
+        || live_grant.run_id != run_id
+        || live_grant.step != .Some(step.clone())
+    {
+        return .Err("PR delivery grant changed or was paused during observation.")
+    }
+    if (try host_sql_query_opt_text_1(db, "SELECT machine_id FROM task_run WHERE id = ?1 LIMIT 1;", run_id)) is .Ok(.Some(run_mid)) {
+        let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
+        if !run_mid.is_empty() && !api_same_machine(run_mid, obs.machine_id, primary_id) {
+            return .Err("PR delivery machine changed.")
+        }
+    }
+    let live_binding = dws_delivery_binding(obs)
+    let live_snapshot = dws_delivery_snapshot(obs)
+    if live_grant.binding != live_binding || live_grant.snapshot != .Some(live_snapshot) {
+        return .Err("PR or workspace changed since delivery was requested.")
+    }
+    if !domain_workspace_delivery_permitted(step, live_grant, obs) {
+        return .Err("PR delivery step '$step' is no longer permitted.")
+    }
+    .Ok(.Some(DwsPreparedDeliveryTurn {
+        prompt: domain_workspace_delivery_prompt(live_grant, obs, step),
+    }))
 }
 
 priv fn dws_handle_delivery(
@@ -805,7 +1045,7 @@ priv fn dws_handle_request_delivery(
         task_id: obs.task_id.clone(),
         directory_id: obs.directory_id.clone(),
         branch: branch.clone(),
-        binding: "${obs.repo}:${obs.base}:$branch",
+        binding: dws_delivery_binding(obs),
         base: obs.base.clone(),
         head: obs.head_sha.clone(),
         pr_url: obs.pr_url.clone(),
@@ -818,7 +1058,7 @@ priv fn dws_handle_request_delivery(
         reason: .None,
         run_id: run_id.clone(),
         step: .None,
-        snapshot: .Some(obs_token.clone()),
+        snapshot: .Some(dws_delivery_snapshot(obs)),
     }
 
     let chosen_step: Option<str> = if auto && obs.pr_url.is_some() && obs.live_provider {
@@ -952,14 +1192,41 @@ pub fn domain_workspace_poll_delivery(
         let ac = std.json.Cursor.new(ab.view_of())
         let Ok(doc) = host_json_parse_object(mut ac) else { continue }
         let Ok(where) = domain_workspace_where(db, rt, doc) else { continue }
-        let Ok((obs, pr_opt, _, tok)) = dws_observe_delivery(db, rt, where, grant.branch) else { continue }
+        let (obs, pr_opt, _, tok) = match dws_observe_delivery(db, rt, where, grant.branch) {
+            .Ok(t) => t,
+            .Err((code, _)) if code == "stale_delivery" || code == "bad_args" || code == "not_a_repository" => {
+                match try {
+                    let u = db.prepare(
+                        "UPDATE task_workspace SET delivery = json_set(delivery, '$.phase', 'paused', '$.reason', 'changed', '$.step', NULL)
+                         WHERE task_id = ?1 AND directory_id = ?2;",
+                    )?
+                    defer u.finalize_quiet()
+                    u.bind_text(1, tid)?
+                    u.bind_text(2, did)?
+                    let _ = u.step()?
+                    ()
+                } { .Ok(_) | .Err(_) => () }
+                evs.push(HostWireOutboundEvent {
+                    target: "tasks.$tid",
+                    name: "workspace:delivery",
+                    data_json: "{\"phase\":\"paused\",\"reason\":\"changed\"}",
+                    at_ms: now_ms,
+                })
+                continue
+            },
+            .Err(_) => continue,
+        }
 
         let next_grant = grant.clone()
         next_grant.head = obs.head_sha.clone()
         next_grant.pr_url = obs.pr_url.clone()
         next_grant.reason = .None
         next_grant.step = .None
-        let dec = domain_workspace_delivery_advance(grant, obs)
+        let dec = if grant.binding != dws_delivery_binding(obs) {
+            DwsDeliveryDecision.Status { phase: "paused", reason: .Some("changed") }
+        } else {
+            domain_workspace_delivery_advance(grant, obs)
+        }
         match dec {
             .Status { phase, reason } => {
                 next_grant.phase = phase
@@ -979,7 +1246,7 @@ pub fn domain_workspace_poll_delivery(
             },
             .Step { step } => {
                 next_grant.step = .Some(step.clone())
-                next_grant.snapshot = .Some(tok.clone())
+                next_grant.snapshot = .Some(dws_delivery_snapshot(obs))
                 next_grant.run_id = match try host_random_id(DWS_DELIVERY_RUN_PREFIX, 6u64) {
                     .Ok(id) => id,
                     .Err(_) => "${DWS_DELIVERY_RUN_PREFIX}$now_ms",

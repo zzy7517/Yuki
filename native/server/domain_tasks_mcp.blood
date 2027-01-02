@@ -64,20 +64,6 @@ priv fn dt_mcp_tool(
     }
 }
 
-priv fn dt_json_opt_str_ok(doc: std.json.Cursor, key: str) -> Option<str> {
-    match host_json_opt_str_checked(doc, key) {
-        .Ok(v) => v,
-        .Err(_) => .None,
-    }
-}
-
-priv fn dt_json_opt_bool_ok(doc: std.json.Cursor, key: str) -> bool {
-    match host_json_opt_bool_checked(doc, key) {
-        .Ok(.Some(v)) => v,
-        _ => false,
-    }
-}
-
 priv fn dt_mcp_propose_schema(tiers: Vec<str>, custom_prompt: str, allow_swarm: bool) -> str {
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()
@@ -461,24 +447,35 @@ priv fn dt_mcp_exec_propose(
         .Ok(.None) => "todo",
         .Err(m) => return HostMcpToolCallResult.err_text(m),
     }
-    let allow_dup = dt_json_opt_bool_ok(doc, "allow_duplicate")
-    let branch_slug = dt_json_opt_str_ok(doc, "branch_slug")
+    let allow_dup = acp_json_bool_or(doc, "allow_duplicate", false)
+    let branch_slug = acp_json_opt_str(doc, "branch_slug")
     if branch_slug is .Some(sl) && !sl.trim().is_empty() && !dt_is_valid_branch_slug(sl.trim()) {
         return HostMcpToolCallResult.err_text("invalid branch_slug '$sl'")
     }
-    let base_opt = dt_json_opt_str_ok(doc, "base")
-    let tier_opt = dt_json_opt_str_ok(doc, "tier")
-    let assignee_opt = dt_json_opt_str_ok(doc, "assignee")
-    let runtime_opt = dt_json_opt_str_ok(doc, "runtime")
-    let model_opt = dt_json_opt_str_ok(doc, "model")
-    let project_arg = dt_json_opt_str_ok(doc, "project")
-    let parent_arg = dt_json_opt_str_ok(doc, "parent")
+    let base_opt = acp_json_opt_str(doc, "base")
+    let tier_opt = acp_json_opt_str(doc, "tier")
+    let assignee_opt = acp_json_opt_str(doc, "assignee")
+    let runtime_opt = acp_json_opt_str(doc, "runtime")
+    let model_opt = acp_json_opt_str(doc, "model")
+    let thinking_level_opt = acp_json_opt_str(doc, "thinkingLevel")
+    let machine_opt = acp_json_opt_str(doc, "machine")
+    let project_arg = acp_json_opt_str(doc, "project")
+    let parent_arg = acp_json_opt_str(doc, "parent")
 
-    if tier_opt.is_some() && (assignee_opt.is_some() || runtime_opt.is_some() || model_opt.is_some()) {
+    if tier_opt.is_some() && (assignee_opt.is_some() || runtime_opt.is_some() || model_opt.is_some() || thinking_level_opt.is_some()) {
         return HostMcpToolCallResult.err_text("Choose only one of tier, assignee, or explicit runtime/model/thinkingLevel.")
     }
+    if assignee_opt is .Some(raw_a) && !raw_a.trim().is_empty() && (runtime_opt.is_some() || thinking_level_opt.is_some()) {
+        return HostMcpToolCallResult.err_text("Use either a runtime configuration or an assignee.")
+    }
+    if thinking_level_opt is .Some(tl) {
+        let tlt = tl.trim()
+        if tlt != "off" && tlt != "none" && tlt != "minimal" && tlt != "low" && tlt != "medium" && tlt != "high" && tlt != "xhigh" && tlt != "max" {
+            return HostMcpToolCallResult.err_text("Invalid thinkingLevel '$tl'.")
+        }
+    }
 
-    let tx_res: Result<Result<(str, Option<str>), str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, Option<str>, Option<str>, Option<str>), str>, ServerError> = try db.with_transaction() {
         let parent_tid: Option<str> = if ctx.role == .TaskWorker {
             match ctx.task_id { .Some(s) if !s.trim().is_empty() => .Some(s.trim()), _ => .None }
         } else {
@@ -547,16 +544,69 @@ priv fn dt_mcp_exec_propose(
             }
         }
 
-        // Resolve assignee via tier / explicit assignee / proposer fallback
+        // Resolve target machine (`parent` -> requested `machine` -> git project checkouts/configs -> project machine -> primary)
+        let primary_mid = host_sql_primary_machine_id(db)?
+        let proj_mode = host_sql_query_opt_text_1(db, "SELECT COALESCE(project_mode, 'local') FROM project WHERE id = ?1 LIMIT 1;", pid)? ?? "local"
+        let parent_mid_opt: Option<str> = match parent_tid {
+            .Some(ptid) => host_sql_query_opt_text_1(db, "SELECT machine_id FROM task WHERE id = ?1 LIMIT 1;", ptid)?,
+            .None => .None,
+        }
+        let req_machine_opt: Option<str> = match machine_opt {
+            .Some(m) if !m.trim().is_empty() => {
+                let mt = m.trim()
+                if mt == "primary" {
+                    .Some(primary_mid.clone())
+                } else {
+                    let found_m = host_sql_query_opt_text_1(
+                        db,
+                        "SELECT id FROM machine WHERE id = ?1 OR lower(name) = lower(?1) LIMIT 1;",
+                        mt,
+                    )?
+                    match found_m {
+                        .Some(mid) => .Some(mid),
+                        .None => return .Err("Unknown machine '$mt'."),
+                    }
+                }
+            },
+            _ => .None,
+        }
+        let target_machine_id: str = if parent_mid_opt is .Some(pm) && !pm.is_empty() {
+            pm
+        } else if proj_mode == "git" {
+            match req_machine_opt {
+                .Some(rm) => rm,
+                .None => {
+                    let cfg_mid: Option<str> = if host_sql_has_table(db, "project_machine_config") {
+                        host_sql_query_opt_text_1(db, "SELECT machine_id FROM project_machine_config WHERE project_id = ?1 LIMIT 1;", pid)?
+                    } else { Option<str>.None }
+                    let co_mid: Option<str> = if cfg_mid.is_none() && host_sql_has_table(db, "project_repo_checkout") {
+                        host_sql_query_opt_text_1(db, "SELECT machine_id FROM project_repo_checkout WHERE project_id = ?1 LIMIT 1;", pid)?
+                    } else { Option<str>.None }
+                    cfg_mid ?? (co_mid ?? (dt_project_machine_id(db, pid)? ?? primary_mid.clone()))
+                },
+            }
+        } else {
+            let local_mid = dt_project_machine_id(db, pid)? ?? primary_mid.clone()
+            if req_machine_opt is .Some(rm) && !dt_same_machine(rm, local_mid, primary_mid) {
+                return .Err("Machine '$rm' does not match project \"${proj.name}\"'s machine.")
+            }
+            local_mid
+        }
+
+        // Resolve assignee & dispatch metadata via tier / explicit assignee / explicit runtime+model+thinkingLevel / project default
         let eff_assignee = ctx.agent_id.clone()
+        let eff_model_opt: Option<str> = match model_opt {
+            .Some(m) if !m.trim().is_empty() => .Some(m.trim()),
+            _ => .None,
+        }
         let dispatch_json: Option<str> = .None
         if tier_opt is .Some(tier) && !tier.trim().is_empty() {
-            let eff_mid = dt_project_machine_id(db, proj.id)? ?? host_sql_primary_machine_id(db)?
-            let choice = match dt_orch_draw_tier(db, eff_mid, tier.trim(), .None, .None, ctx.now_ms.to_u64())? {
+            let choice = match dt_orch_draw_tier(db, target_machine_id, tier.trim(), .None, .None, ctx.now_ms.to_u64())? {
                 .Ok(ch) => ch,
                 .Err(e) => return .Err(e),
             }
             if choice.agent_id is .Some(aid) { eff_assignee = aid.clone() }
+            if eff_model_opt.is_none() { eff_model_opt = choice.model.clone() }
             let dw = std.json.Writer.with_capacity(160)
             dw.begin_object()
             dw.field_str("tier", choice.tier)
@@ -569,8 +619,69 @@ priv fn dt_mcp_exec_propose(
             dispatch_json = .Some(dw.finish())
         } else if assignee_opt is .Some(raw_a) && !raw_a.trim().is_empty() {
             match dt_resolve_agent_id_strict(db, raw_a)? {
-                .Ok(aid) => eff_assignee = aid,
+                .Ok(aid) => {
+                    let ag_mid = dt_agent_machine_id(db, aid)? ?? primary_mid
+                    if !dt_same_machine(ag_mid, target_machine_id, primary_mid) {
+                        return .Err("Assignee '${raw_a.trim()}' is on a different machine than project \"${proj.name}\".")
+                    }
+                    eff_assignee = aid
+                },
                 .Err((_, msg)) => return .Err(msg),
+            }
+        } else if (runtime_opt is .Some(rt_raw) && !rt_raw.trim().is_empty()) || thinking_level_opt.is_some() {
+            let want_rt = match runtime_opt {
+                .Some(r) if !r.trim().is_empty() => r.trim(),
+                _ => match host_db_get_agent(db, ctx.agent_id)? {
+                    .Some(a) => a.runtime,
+                    .None => "",
+                },
+            }
+            if want_rt.is_empty() {
+                return .Err("Specify a valid runtime or assignee.")
+            }
+            // Find a matching agent on `target_machine_id` for `want_rt` (preferring matching model if given).
+            let all_agents = host_db_list_agents(db)?
+            let matched_id: Option<str> = .None
+            let matched_name: Option<str> = .None
+            for ai in 0..all_agents.len() {
+                let ag = all_agents[ai]
+                if ag.runtime != want_rt { continue }
+                let ag_mid = dt_agent_machine_id(db, ag.id)? ?? primary_mid
+                if !dt_same_machine(ag_mid, target_machine_id, primary_mid) { continue }
+                if matched_id.is_none() || (eff_model_opt.is_some() && ag.model == eff_model_opt) {
+                    matched_id = .Some(ag.id.clone())
+                    matched_name = .Some(ag.name.clone())
+                }
+            }
+            let .Some(found_aid) = matched_id else {
+                return .Err("No agent with runtime '$want_rt' is available on machine $target_machine_id (call list_host_runtimes or list_agents).")
+            }
+            eff_assignee = found_aid.clone()
+            let dw = std.json.Writer.with_capacity(160)
+            dw.begin_object()
+            dw.field_str("runtime", want_rt)
+            host_json_write_opt_str(mut dw, "model", eff_model_opt)
+            host_json_write_opt_str(mut dw, "thinkingLevel", match thinking_level_opt { .Some(t) => .Some(t.trim()), .None => .None })
+            dw.field_str("agentId", found_aid)
+            if matched_name is .Some(an) { dw.field_str("agentName", an) }
+            dw.end_object()
+            dispatch_json = .Some(dw.finish())
+        } else {
+            // Check per-machine default agent for git projects before falling back to proposer.
+            if proj_mode == "git" && host_sql_has_table(db, "project_machine_config") {
+                let mc = db.prepare("SELECT default_agent_id FROM project_machine_config WHERE project_id = ?1 AND machine_id = ?2 LIMIT 1;")?
+                defer mc.finalize_quiet()
+                mc.bind_text(1, pid)?
+                mc.bind_text(2, target_machine_id)?
+                if mc.step()? is .Row {
+                    if mc.column_text_opt(0)? is .Some(daid) && !daid.is_empty() && host_db_get_agent(db, daid)?.is_some() {
+                        eff_assignee = daid
+                    }
+                }
+            }
+            let eff_mid = dt_agent_machine_id(db, eff_assignee)? ?? primary_mid
+            if !dt_same_machine(eff_mid, target_machine_id, primary_mid) {
+                return .Err("Choose a runtime on the project's machine (call list_host_runtimes) or a named assignee before dispatching.")
             }
         }
 
@@ -588,7 +699,7 @@ priv fn dt_mcp_exec_propose(
             let tid = dt_unique_id(db, "task", ctx.now_ms)?
             let base_num: Option<i64> = match base_opt { .Some(b) => dt_parse_base_task_number(b), .None => .None }
             let base_br: Option<str> = match base_opt { .Some(b) if base_num.is_none() => .Some(b.trim()), _ => .None }
-            let pmid = dt_project_machine_id(db, pid)? ?? host_sql_primary_machine_id(db)?
+            let pmid = target_machine_id.clone()
             let (dir_ids, ws_mode) = dt_resolve_project_dirs_and_mode(db, pid, pmid)?
             let ins = db.prepare(
                 "INSERT INTO task
@@ -605,7 +716,7 @@ priv fn dt_mcp_exec_propose(
             ins.bind_text(4, status)?
             ins.bind_text(5, ctx.agent_id)?
             ins.bind_text(6, eff_assignee)?
-            ins.bind_opt_text(7, model_opt)?
+            ins.bind_opt_text(7, eff_model_opt)?
             ins.bind_text(8, ctx.conversation_id)?
             ins.bind_text(9, pid)?
             ins.bind_text(10, pmid)?
@@ -633,10 +744,17 @@ priv fn dt_mcp_exec_propose(
                 .None, ctx.now_ms,
             )?
             let _ = dt_queue_initial_run_tx(db, tid, ctx.now_ms)?
+            if host_sql_has_table(db, "inbox_item") {
+                let _ = domain_inbox_sync_task(db, tid, ctx.now_ms)?
+                if parent_tid is .Some(ptid) {
+                    let _ = domain_inbox_reconsider_question(db, ptid, false, ctx.now_ms)?
+                    let _ = domain_inbox_sync_task(db, ptid, ctx.now_ms)?
+                }
+            }
             let tnum = match host_db_get_task(db, tid)? { .Some(r) => r.number, .None => 0i64 }
             let tail = match depth_note { .Some(n) => "\n$n", .None => "" }
             let sw_tid: Option<str> = if exec_mode == "swarm" { .Some(tid.clone()) } else { .None }
-            return .Ok(("Created task #$tnum \"$title\" (id=$tid, status=$status).$tail", sw_tid))
+            return .Ok(("Created task #$tnum \"$title\" (id=$tid, status=$status).$tail", sw_tid, .Some(tid), .None))
         }
 
         // Otherwise create a `task_draft` message in `ctx.conversation_id`!
@@ -649,6 +767,7 @@ priv fn dt_mcp_exec_propose(
         dw.field_str("status", status)
         dw.field_str("assignee", eff_assignee)
         dw.field_str("projectId", pid)
+        dw.field_str("machineId", target_machine_id)
         if exec_mode == "swarm" {
             dw.field_str("executionMode", "swarm")
         }
@@ -658,7 +777,8 @@ priv fn dt_mcp_exec_propose(
         }
         if branch_slug is .Some(sl) { dw.field_str("branchSlug", sl) }
         if base_opt is .Some(b) { dw.field_str("base", b) }
-        if model_opt is .Some(m) { dw.field_str("modelOverride", m) }
+        if eff_model_opt is .Some(m) { dw.field_str("modelOverride", m) }
+        if thinking_level_opt is .Some(tl) { dw.field_str("thinkingLevel", tl.trim()) }
         if dispatch_json is .Some(dj) {
             dw.key("dispatch")
             dw.raw(dj) ?? ()
@@ -686,16 +806,43 @@ priv fn dt_mcp_exec_propose(
         uc.bind_i64(2, ctx.now_ms)?
         uc.bind_text(3, ctx.conversation_id)?
         let _ = uc.step()?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_draft(db, InboxDraftInput {
+                message_id: msg_id.clone(),
+                conversation_id: ctx.conversation_id.clone(),
+                title: title.clone(),
+                at: ctx.now_ms,
+                discarded: false,
+            }, ctx.now_ms)?
+        }
 
         let tail = match depth_note { .Some(n) => "\n$n", .None => "" }
-        .Ok(("Drafted task \"$title\" (draftId=$msg_id) for user confirmation.$tail", .None))
+        .Ok(("Drafted task \"$title\" (draftId=$msg_id) for user confirmation.$tail", .None, .None, .Some(msg_id)))
     }
     match tx_res {
-        .Ok(.Ok((text, created_swarm_tid))) => {
+        .Ok(.Ok((text, created_swarm_tid, created_tid_opt, drafted_mid_opt))) => {
             if created_swarm_tid is .Some(sw_tid) {
                 if domain_swarms_bind_task_coordinator(db, mut rt, sw_tid, .None, ctx.now_ms) is .Ok(st) {
                     rt.recovered_events.push(domain_swarms_changed_event(st, ctx.now_ms))
                 }
+            }
+            if created_tid_opt is .Some(ctid) {
+                let det = match try domain_tasks_encode_detail(db, ctid) {
+                    .Ok(.Some(d)) => d,
+                    _ => "{}",
+                }
+                rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:created", data_json: det.clone(), at_ms: ctx.now_ms })
+                rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$ctid", name: "task:created", data_json: det, at_ms: ctx.now_ms })
+                rt.recovered_events.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: ctx.now_ms })
+            }
+            if drafted_mid_opt is .Some(dmid) {
+                rt.recovered_events.push(HostWireOutboundEvent {
+                    target: "conversations.${ctx.conversation_id}",
+                    name: "message:created",
+                    data_json: "{\"messageId\":${std.json.encode<str>(dmid)}}",
+                    at_ms: ctx.now_ms,
+                })
+                rt.recovered_events.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: ctx.now_ms })
             }
             HostMcpToolCallResult.ok_text(text)
         },
@@ -740,7 +887,18 @@ pub fn domain_tasks_mcp_try_call_tool(
             dt_br_submit_verdict_tx(db, target_tid, args_json, ctx.now_ms)?
         }
         return .Some(match res {
-            .Ok(.Ok(msg)) => HostMcpToolCallResult.ok_text(msg),
+            .Ok(.Ok(msg)) => {
+                let parent_tid = match try dt_br_parent_of(db, target_tid) {
+                    .Ok(.Some(p)) => p,
+                    _ => target_tid.clone(),
+                }
+                rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+                rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$parent_tid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+                if target_tid != parent_tid {
+                    rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$target_tid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+                }
+                HostMcpToolCallResult.ok_text(msg)
+            },
             .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
             .Err(err) => HostMcpToolCallResult.err_text(err.format()),
         })
@@ -805,7 +963,7 @@ priv fn dt_mcp_dispatch_non_reviewer(
         })
     }
     if tool_name == "list_host_runtimes" {
-        let host_opt = dt_json_opt_str_ok(doc, "host")
+        let host_opt = acp_json_opt_str(doc, "host")
         return .Some(match try dt_orch_format_host_runtimes(db, host_opt) {
             .Ok(.Ok(s)) => HostMcpToolCallResult.ok_text(s),
             .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
@@ -813,7 +971,7 @@ priv fn dt_mcp_dispatch_non_reviewer(
         })
     }
     if tool_name == "list_agents" {
-        let proj_opt = dt_json_opt_str_ok(doc, "project")
+        let proj_opt = acp_json_opt_str(doc, "project")
         return .Some(match try dt_orch_format_agents_list(db, proj_opt) {
             .Ok(.Ok(s)) => HostMcpToolCallResult.ok_text(s),
             .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
@@ -845,16 +1003,16 @@ priv fn dt_mcp_dispatch_non_reviewer(
         return .Some(dt_mcp_exec_finish_task(db, mut rt, ctx, doc))
     }
     if tool_name == "ask_user" {
-        return .Some(dt_mcp_exec_ask_user(db, ctx, doc))
+        return .Some(dt_mcp_exec_ask_user(db, mut rt, ctx, doc))
     }
     if tool_name == "report_to_leader" || tool_name == "ask_leader" {
-        return .Some(dt_mcp_exec_leader_comm(db, ctx, tool_name, doc))
+        return .Some(dt_mcp_exec_leader_comm(db, mut rt, ctx, tool_name, doc))
     }
     if tool_name == "message_worker" {
-        return .Some(dt_mcp_exec_message_worker(db, mut guard, ctx, doc))
+        return .Some(dt_mcp_exec_message_worker(db, mut rt, mut guard, ctx, doc))
     }
     if tool_name == "comment_task" {
-        return .Some(dt_mcp_exec_comment_task(db, ctx, doc))
+        return .Some(dt_mcp_exec_comment_task(db, mut rt, ctx, doc))
     }
     if tool_name == "update_task" {
         if ctx.role != .GlobalLeader && ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
@@ -890,7 +1048,7 @@ priv fn dt_mcp_dispatch_non_reviewer(
         if ctx.role != .GlobalLeader {
             return .Some(HostMcpToolCallResult.err_text("$tool_name is only available to the Global Leader."))
         }
-        return .Some(dt_mcp_exec_inbox_tool(db, tool_name, doc))
+        return .Some(dt_mcp_exec_inbox_tool(db, mut rt, tool_name, doc, ctx.now_ms))
     }
     .None
 }
@@ -946,8 +1104,8 @@ priv fn dt_mcp_list_tasks_inner(
 }
 
 priv fn dt_mcp_exec_list_tasks(db: SqliteDb, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
-    let proj_opt = dt_json_opt_str_ok(doc, "project")
-    let include_closed = dt_json_opt_bool_ok(doc, "include_closed")
+    let proj_opt = acp_json_opt_str(doc, "project")
+    let include_closed = acp_json_bool_or(doc, "include_closed", false)
     match try dt_mcp_list_tasks_inner(db, proj_opt, include_closed) {
         .Ok(.Ok(txt)) => HostMcpToolCallResult.ok_text(txt),
         .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
@@ -1013,10 +1171,12 @@ priv fn dt_mcp_exec_finish_task(
     }
     let run_id = ctx.run_id ?? ""
 
-    let tx_res: Result<Result<(str, bool), str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, bool, Option<str>, Option<(str, str)>), str>, ServerError> = try db.with_transaction() {
         let is_swarm_task = host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", tid)? == .Some("swarm")
+        let posted_ecid: Option<str> = .None
         // Record formal `taskReport` message in execution chat if present.
         if dt_execution_conversation_id(db, tid)? is .Some(ecid) {
+            posted_ecid = .Some(ecid.clone())
             let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", ecid)? ?? 1i64)
             let mid = dt_unique_id(db, "rep", ctx.now_ms)?
             let dw = std.json.Writer.with_capacity(128)
@@ -1055,8 +1215,9 @@ priv fn dt_mcp_exec_finish_task(
             .Some(req_status.clone()),
             ctx.now_ms,
         )?
+        let react_enqueued: Option<(str, str)> = .None
         if !outcome.bug_review_started {
-            let _ = dt_orch_deliver_report_tx(
+            if dt_orch_deliver_report_tx(
                 db,
                 DtDeliverReportInput {
                     task_id: tid.clone(),
@@ -1065,22 +1226,54 @@ priv fn dt_mcp_exec_finish_task(
                     status: req_status.clone(),
                 },
                 ctx.now_ms,
-            )?
+            )? is .Some((maker_id, react_prompt)) {
+                if dt_task_origin_conversation_id(db, tid)? is .Some(orig_cid) && !orig_cid.is_empty() {
+                    let rdata = "{\"kind\":\"task_reaction\",\"taskId\":${std.json.encode<str>(tid)}}"
+                    let rep_id = dt_orch_enqueue_agent_reply_tx(
+                        db,
+                        DtOrchAgentReplySpec {
+                            conv_id: orig_cid.clone(),
+                            agent_id: maker_id.clone(),
+                            prompt_text: react_prompt,
+                            data_json: rdata,
+                        },
+                        ctx.now_ms + 2i64,
+                    )?
+                    react_enqueued = .Some((orig_cid, rep_id))
+                }
+            }
         }
         let mark_swarm_done = is_swarm_task && req_status == "in_review"
         if outcome.bug_review_started {
-            .Ok(("Report recorded. Attached Bug Review started before moving to in_review.", mark_swarm_done))
+            .Ok(("Report recorded. Attached Bug Review started before moving to in_review.", mark_swarm_done, posted_ecid, react_enqueued))
         } else {
-            .Ok(("Task report recorded. Status is now ${outcome.next_task_status}.", mark_swarm_done))
+            .Ok(("Task report recorded. Status is now ${outcome.next_task_status}.", mark_swarm_done, posted_ecid, react_enqueued))
         }
     }
     match tx_res {
-        .Ok(.Ok((msg, mark_swarm_done))) => {
+        .Ok(.Ok((msg, mark_swarm_done, posted_ecid, react_enqueued))) => {
             if mark_swarm_done {
                 if domain_swarms_mark_done_by_task(db, mut rt, tid, summary, ctx.now_ms) is .Some(st) {
                     rt.recovered_events.push(domain_swarms_changed_event(st, ctx.now_ms))
                 }
             }
+            if react_enqueued is .Some((orig_cid, rep_id)) {
+                if !host_vec_contains_str(rt.pending_replies, rep_id) {
+                    rt.pending_replies.push(rep_id.clone())
+                }
+                rt.recovered_events.push(HostWireOutboundEvent {
+                    target: "conversations.$orig_cid",
+                    name: "message:created",
+                    data_json: "{\"replyId\":${std.json.encode<str>(rep_id)}}",
+                    at_ms: ctx.now_ms,
+                })
+            }
+            if posted_ecid is .Some(ecid) {
+                rt.recovered_events.push(HostWireOutboundEvent { target: "conversations.$ecid", name: "message:created", data_json: "{}", at_ms: ctx.now_ms })
+            }
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            rt.recovered_events.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: ctx.now_ms })
             HostMcpToolCallResult.ok_text(msg)
         },
         .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
@@ -1088,7 +1281,48 @@ priv fn dt_mcp_exec_finish_task(
     }
 }
 
-priv fn dt_mcp_exec_ask_user(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
+priv fn dt_mcp_queue_worker_wake_run_tx(
+    db: SqliteDb,
+    target_tid: str,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    if !host_sql_has_table(db, "task_run") { return .None }
+    // Skip queueing a duplicate queued run if one is already waiting.
+    if host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_run WHERE task_id = ?1 AND role = 'executor' AND status = 'queued' LIMIT 1;",
+        target_tid,
+    )? {
+        return .None
+    }
+    let prior_run_opt = host_sql_query_opt_text_1(
+        db,
+        "SELECT id FROM task_run WHERE task_id = ?1 AND role = 'executor' ORDER BY created_at DESC, rowid DESC LIMIT 1;",
+        target_tid,
+    )?
+    let machine_opt = host_sql_query_opt_text_1(db, "SELECT machine_id FROM task WHERE id = ?1 LIMIT 1;", target_tid)?
+    let run_id = dt_unique_id(db, "run", now_ms + 19i64)?
+    let ins = db.prepare(
+        "INSERT INTO task_run
+           (id, task_id, machine_id, agent_id, status, queue_reason, continues_run_id, waits_for_deps, role, created_at)
+         VALUES (?1, ?2, ?3, NULL, 'queued', NULL, ?4, 0, 'executor', ?5);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, run_id)?
+    ins.bind_text(2, target_tid)?
+    ins.bind_opt_text(3, machine_opt)?
+    ins.bind_opt_text(4, prior_run_opt)?
+    ins.bind_i64(5, now_ms)?
+    let _ = ins.step()?
+    .Some(run_id)
+}
+
+priv fn dt_mcp_exec_ask_user(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DtTaskMcpContext,
+    doc: std.json.Cursor,
+) -> HostMcpToolCallResult needs { SqliteFfi } {
     if ctx.role != .TaskWorker && ctx.role != .TaskSwarmCoordinator {
         return HostMcpToolCallResult.err_text("ask_user is only available to a task Worker.")
     }
@@ -1099,15 +1333,72 @@ priv fn dt_mcp_exec_ask_user(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         _ => return HostMcpToolCallResult.err_text("ask_user requires a non-empty question."),
     }
-    let opts_json = match acp_json_opt_field(doc, "options") {
-        .Some(oc) if acp_json_kind_or_null(oc) == .Array => acp_cursor_raw_str(oc) ?? "[]",
-        _ => "[]",
+    if question.len() > 4000u64 {
+        return HostMcpToolCallResult.err_text("ask_user question is too long (maximum 4000 bytes).")
     }
-    let tx_res: Result<str, ServerError> = try db.with_transaction() {
+    let context_opt: Option<str> = match host_json_opt_str_checked(doc, "context") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => {
+            let ct = v.trim()
+            if ct.len() > 4000u64 {
+                return HostMcpToolCallResult.err_text("ask_user context is too long (maximum 4000 bytes).")
+            }
+            .Some(ct)
+        },
+        .Ok(_) => .None,
+        .Err(m) => return HostMcpToolCallResult.err_text(m),
+    }
+    let multi = acp_json_bool_or(doc, "multi", false)
+    let opt_labels: Vec<str> = []
+    if acp_json_opt_field(doc, "options") is .Some(oc) {
+        let okind = acp_json_kind_or_null(oc)
+        if okind != .Array && okind != .Null {
+            return HostMcpToolCallResult.err_text("ask_user options must be an array of strings.")
+        }
+        if okind == .Array {
+            let oarr = oc
+            loop {
+                let .Some(el) = acp_json_next_elem(mut oarr) else { break }
+                let lbl: str = match try el.as_str() {
+                    .Ok(s) => s.trim(),
+                    .Err(_) => (acp_json_opt_str(el, "label") ?? "").trim(),
+                }
+                if lbl.is_empty() || lbl.len() > 240u64 {
+                    return HostMcpToolCallResult.err_text("Each option must be a non-empty string (<= 240 bytes).")
+                }
+                opt_labels.push(lbl)
+                if opt_labels.len() > 8u64 {
+                    return HostMcpToolCallResult.err_text("ask_user accepts at most 8 options.")
+                }
+                continue
+            }
+        }
+    }
+    let opts_json = host_json_encode_str_array(opt_labels)
+
+    let tx_res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
+        // Reject same-run duplicate pending question; cancel older pending question so UNIQUE index never fails.
+        if ctx.run_id is .Some(rid) && !rid.is_empty() {
+            let dup = db.prepare("SELECT 1 FROM task_question WHERE task_id = ?1 AND run_id = ?2 AND status = 'pending' LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, tid)?
+            dup.bind_text(2, rid)?
+            if dup.step()? is .Row {
+                return .Err("This run already asked a pending question; end your turn and wait for the user's answer.")
+            }
+        }
+        let cancel_prev = db.prepare(
+            "UPDATE task_question SET status = 'canceled', revision = revision + 1, updated_at = ?2
+             WHERE task_id = ?1 AND status = 'pending';",
+        )?
+        defer cancel_prev.finalize_quiet()
+        cancel_prev.bind_text(1, tid)?
+        cancel_prev.bind_i64(2, ctx.now_ms)?
+        let _ = cancel_prev.step()?
+
         let qid = dt_unique_id(db, "tq", ctx.now_ms)?
         let ins = db.prepare(
-            "INSERT INTO task_question (id, task_id, run_id, agent_id, conversation_id, prompt, options, status, revision, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 1, ?8, ?8);",
+            "INSERT INTO task_question (id, task_id, run_id, agent_id, conversation_id, prompt, context, options, multi, status, revision, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', 1, ?10, ?10);",
         )?
         defer ins.finalize_quiet()
         ins.bind_text(1, qid)?
@@ -1116,8 +1407,10 @@ priv fn dt_mcp_exec_ask_user(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.
         ins.bind_text(4, ctx.agent_id)?
         ins.bind_text(5, ctx.conversation_id)?
         ins.bind_text(6, question)?
-        ins.bind_text(7, opts_json)?
-        ins.bind_i64(8, ctx.now_ms)?
+        ins.bind_opt_text(7, context_opt)?
+        ins.bind_text(8, opts_json)?
+        ins.bind_bool(9, multi)?
+        ins.bind_i64(10, ctx.now_ms)?
         let _ = ins.step()?
         if ctx.run_id is .Some(rid) && !rid.is_empty() {
             let ur = db.prepare("UPDATE task_run SET asked = 1, last_event_at = ?1 WHERE id = ?2;")?
@@ -1126,17 +1419,41 @@ priv fn dt_mcp_exec_ask_user(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.
             ur.bind_text(2, rid)?
             let _ = ur.step()?
         }
-        let _ = domain_tasks_log_activity(db, tid, ctx.run_id, "comment", "agent", .Some(ctx.agent_id.clone()), .Some(question.clone()), "{\"code\":\"task_question\",\"questionId\":${std.json.encode<str>(qid)}}", .None, ctx.now_ms)?
-        qid
+        let cur_status = host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1 LIMIT 1;", tid)? ?? "in_progress"
+        if cur_status == "todo" || cur_status == "in_progress" {
+            let ut = db.prepare("UPDATE task SET status = 'blocked', updated_at = ?1 WHERE id = ?2;")?
+            defer ut.finalize_quiet()
+            ut.bind_i64(1, ctx.now_ms)?
+            ut.bind_text(2, tid)?
+            let _ = ut.step()?
+            let sdata = "{\"from\":${std.json.encode<str>(cur_status)},\"to\":\"blocked\",\"reason\":\"question\"}"
+            let _ = domain_tasks_log_activity(db, tid, ctx.run_id, "status", "agent", .Some(ctx.agent_id.clone()), .None, sdata, .None, ctx.now_ms)?
+        }
+        let qdata = "{\"question\":true,\"taskQuestion\":true,\"questionId\":${std.json.encode<str>(qid)}}"
+        let _ = domain_tasks_log_activity(
+            db, tid, ctx.run_id, "comment", "agent", .Some(ctx.agent_id.clone()),
+            .Some("$DI_QUESTION_COMMENT_PREFIX $question"), qdata, .None, ctx.now_ms,
+        )?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_sync_task(db, tid, ctx.now_ms)?
+        }
+        .Ok(qid)
     }
     match tx_res {
-        .Ok(qid) => HostMcpToolCallResult.ok_text("Question recorded ($qid). End your turn and wait for the user's answer."),
+        .Ok(.Ok(qid)) => {
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            rt.recovered_events.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: ctx.now_ms })
+            HostMcpToolCallResult.ok_text("Question recorded ($qid). End your turn and wait for the user's answer.")
+        },
+        .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
         .Err(err) => HostMcpToolCallResult.err_text(err.format()),
     }
 }
 
 priv fn dt_mcp_exec_leader_comm(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     ctx: DtTaskMcpContext,
     tool_name: str,
     doc: std.json.Cursor,
@@ -1153,9 +1470,9 @@ priv fn dt_mcp_exec_leader_comm(
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         _ => return HostMcpToolCallResult.err_text("$tool_name requires non-empty '$field'."),
     }
-    let tx_res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, Option<(str, str)>), str>, ServerError> = try db.with_transaction() {
         let .Some(t) = host_db_get_task(db, tid)? else { return .Err("task not found") }
-        // If child of an open non-plan parent task, queue message to parent Worker.
+        // If child of an open non-plan parent task, queue message + continuation wake run to parent Worker.
         if t.parent_id is .Some(ptid) && !ptid.is_empty() {
             if host_db_get_task(db, ptid)? is .Some(parent) {
                 if parent.archived_at.is_none() && !task_status_finished(parent.status) && dt_task_runs_with_children(db, ptid)? {
@@ -1185,7 +1502,8 @@ priv fn dt_mcp_exec_leader_comm(
                         uc.bind_i64(2, ctx.now_ms)?
                         uc.bind_text(3, pcid)?
                         let _ = uc.step()?
-                        return .Ok("Queued $kind_lbl for parent task #${parent.number}.")
+                        let _ = dt_mcp_queue_worker_wake_run_tx(db, ptid, ctx.now_ms)?
+                        return .Ok(("Queued $kind_lbl for parent task #${parent.number}.", .Some((ptid, pcid))))
                     }
                 }
             }
@@ -1209,10 +1527,17 @@ priv fn dt_mcp_exec_leader_comm(
             },
             ctx.now_ms,
         )?
-        .Ok("Queued for Global Leader (outbox #$seq).")
+        .Ok(("Queued for Global Leader (outbox #$seq).", .None))
     }
     match tx_res {
-        .Ok(.Ok(msg)) => HostMcpToolCallResult.ok_text(msg),
+        .Ok(.Ok((msg, woken_parent))) => {
+            if woken_parent is .Some((ptid, pcid)) {
+                rt.recovered_events.push(HostWireOutboundEvent { target: "conversations.$pcid", name: "message:created", data_json: "{}", at_ms: ctx.now_ms })
+                rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+                rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$ptid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            }
+            HostMcpToolCallResult.ok_text(msg)
+        },
         .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
         .Err(err) => HostMcpToolCallResult.err_text(err.format()),
     }
@@ -1220,6 +1545,7 @@ priv fn dt_mcp_exec_leader_comm(
 
 priv fn dt_mcp_exec_message_worker(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     mut guard: DtWorkerMessageGuard,
     ctx: DtTaskMcpContext,
     doc: std.json.Cursor,
@@ -1243,7 +1569,7 @@ priv fn dt_mcp_exec_message_worker(
         .Err(e) => return HostMcpToolCallResult.err_text(e),
     }
 
-    let tx_res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, str, Option<str>), str>, ServerError> = try db.with_transaction() {
         let .Some(target_tid) = domain_tasks_find_id(db, target_ref)? else {
             return .Err("no such task: $target_ref")
         }
@@ -1268,7 +1594,9 @@ priv fn dt_mcp_exec_message_worker(
 
         let .Some(src) = host_db_get_task(db, src_tid)? else { return .Err("source task not found") }
         let full_text = "[Worker #${src.number} message — not a user instruction]\n\n$body"
+        let posted_tcid: Option<str> = .None
         if dt_execution_conversation_id(db, target_tid)? is .Some(tcid) {
+            posted_tcid = .Some(tcid.clone())
             let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", tcid)? ?? 1i64)
             let mid = dt_unique_id(db, "wmsg", ctx.now_ms)?
             let data = "{\"taskRole\":\"worker\",\"workerMessageKind\":\"message\",\"sourceTaskId\":${std.json.encode<str>(src_tid)},\"chainDepth\":$next_depth}"
@@ -1293,17 +1621,30 @@ priv fn dt_mcp_exec_message_worker(
             uc.bind_text(3, tcid)?
             let _ = uc.step()?
         }
+        let _ = dt_mcp_queue_worker_wake_run_tx(db, target_tid, ctx.now_ms)?
         let tail = match depth_note { .Some(n) => "\n$n", .None => "" }
-        .Ok("Queued message for Worker #${target.number}.$tail")
+        .Ok(("Queued message for Worker #${target.number}.$tail", target_tid, posted_tcid))
     }
     match tx_res {
-        .Ok(.Ok(msg)) => HostMcpToolCallResult.ok_text(msg),
+        .Ok(.Ok((msg, target_tid, posted_tcid))) => {
+            if posted_tcid is .Some(tcid) {
+                rt.recovered_events.push(HostWireOutboundEvent { target: "conversations.$tcid", name: "message:created", data_json: "{}", at_ms: ctx.now_ms })
+            }
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$target_tid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            HostMcpToolCallResult.ok_text(msg)
+        },
         .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
         .Err(err) => HostMcpToolCallResult.err_text(err.format()),
     }
 }
 
-priv fn dt_mcp_exec_comment_task(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
+priv fn dt_mcp_exec_comment_task(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: DtTaskMcpContext,
+    doc: std.json.Cursor,
+) -> HostMcpToolCallResult needs { SqliteFfi } {
     let body = match host_json_opt_str_checked(doc, "body") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         _ => return HostMcpToolCallResult.err_text("comment_task requires non-empty 'body'"),
@@ -1313,13 +1654,21 @@ priv fn dt_mcp_exec_comment_task(db: SqliteDb, ctx: DtTaskMcpContext, doc: std.j
         _ => match ctx.task_id { .Some(tid) => tid.clone(), .None => "" },
     }
     if tref.is_empty() { return HostMcpToolCallResult.err_text("comment_task requires 'task'") }
-    let tx_res: Result<Result<str, str>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, str), str>, ServerError> = try db.with_transaction() {
         let .Some(tid) = domain_tasks_find_id(db, tref)? else { return .Err("no such task: $tref") }
         let _ = domain_tasks_log_activity(db, tid, ctx.run_id, "comment", "agent", .Some(ctx.agent_id.clone()), .Some(body.clone()), "{}", .None, ctx.now_ms)?
-        .Ok("Comment recorded on $tref.")
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_sync_task(db, tid, ctx.now_ms)?
+        }
+        .Ok(("Comment recorded on $tref.", tid))
     }
     match tx_res {
-        .Ok(.Ok(msg)) => HostMcpToolCallResult.ok_text(msg),
+        .Ok(.Ok((msg, tid))) => {
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            rt.recovered_events.push(HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: "{}", at_ms: ctx.now_ms })
+            rt.recovered_events.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: ctx.now_ms })
+            HostMcpToolCallResult.ok_text(msg)
+        },
         .Ok(.Err(e)) => HostMcpToolCallResult.err_text(e),
         .Err(err) => HostMcpToolCallResult.err_text(err.format()),
     }
@@ -1336,7 +1685,7 @@ priv fn dt_mcp_exec_update_task(
         let .Some(own_tid) = ctx.task_id else {
             return HostMcpToolCallResult.err_text("update_task requires an active task context.")
         }
-        if dt_json_opt_str_ok(doc, "task") is .Some(asked) && !asked.trim().is_empty() {
+        if acp_json_opt_str(doc, "task") is .Some(asked) && !asked.trim().is_empty() {
             let resolved = match try domain_tasks_find_id(db, asked.trim()) {
                 .Ok(.Some(id)) => id,
                 _ => "",
@@ -1356,9 +1705,9 @@ priv fn dt_mcp_exec_update_task(
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("taskId", tref)
-    if dt_json_opt_str_ok(doc, "title") is .Some(t) { w.field_str("title", t) }
-    if dt_json_opt_str_ok(doc, "description") is .Some(d) { w.field_str("description", d) }
-    if dt_json_opt_str_ok(doc, "status") is .Some(s) {
+    if acp_json_opt_str(doc, "title") is .Some(t) { w.field_str("title", t) }
+    if acp_json_opt_str(doc, "description") is .Some(d) { w.field_str("description", d) }
+    if acp_json_opt_str(doc, "status") is .Some(s) {
         if is_task_exec {
             if s != "backlog" && s != "todo" && s != "in_progress" && s != "blocked" {
                 return HostMcpToolCallResult.err_text("Task Worker cannot set status to '$s'; use finish_task instead.")
@@ -1391,7 +1740,7 @@ priv fn dt_mcp_exec_link_pr(
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         _ => return HostMcpToolCallResult.err_text("link_pull_request requires 'url'"),
     }
-    let rem = dt_json_opt_bool_ok(doc, "remove")
+    let rem = acp_json_bool_or(doc, "remove", false)
     let w = std.json.Writer.with_capacity(192)
     w.begin_object()
     w.field_str("taskId", tid)
@@ -1400,19 +1749,28 @@ priv fn dt_mcp_exec_link_pr(
     w.end_object()
     let caller = CallerContext.local(0u64, ctx.now_ms)
     match domain_tasks_dispatch(db, mut rt, "tasks", "linkPullRequest", w.finish(), caller, ctx.now_ms) {
-        .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
+        .Some(.Ok { result_json, events }) => {
+            for ev in move events { rt.recovered_events.push(move ev) }
+            HostMcpToolCallResult.ok_text(result_json)
+        },
         .Some(.Err { message, .. }) => HostMcpToolCallResult.err_text(message),
         .None => HostMcpToolCallResult.err_text("linkPullRequest unavailable"),
     }
 }
 
-priv fn dt_mcp_exec_inbox_tool(db: SqliteDb, tool_name: str, doc: std.json.Cursor) -> HostMcpToolCallResult needs { SqliteFfi } {
-    let unread_only = dt_json_opt_bool_ok(doc, "unread_only")
-    let kind_opt: Option<str> = match dt_json_opt_str_ok(doc, "kind") {
+priv fn dt_mcp_exec_inbox_tool(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    tool_name: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostMcpToolCallResult needs { SqliteFfi } {
+    let unread_only = acp_json_bool_or(doc, "unread_only", false)
+    let kind_opt: Option<str> = match acp_json_opt_str(doc, "kind") {
         .Some(k) if !k.trim().is_empty() => .Some(k.trim()),
         _ => .None,
     }
-    let id_opt = dt_json_opt_str_ok(doc, "id")
+    let id_opt = acp_json_opt_str(doc, "id")
     if tool_name == "mark_inbox_read" || tool_name == "archive_inbox" {
         let valid_id = match id_opt {
             .Some(v) if !v.trim().is_empty() => true,
@@ -1460,7 +1818,12 @@ priv fn dt_mcp_exec_inbox_tool(db: SqliteDb, tool_name: str, doc: std.json.Curso
         }
     }
     match res {
-        .Ok(txt) => HostMcpToolCallResult.ok_text(txt),
+        .Ok(txt) => {
+            if tool_name == "mark_inbox_read" || tool_name == "archive_inbox" {
+                rt.recovered_events.push(HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms })
+            }
+            HostMcpToolCallResult.ok_text(txt)
+        },
         .Err(err) => HostMcpToolCallResult.err_text(err.format()),
     }
 }

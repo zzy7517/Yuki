@@ -105,8 +105,7 @@ priv fn rws_encode_error(code: str, detail: Option<str>) -> str {
     w.begin_object()
     w.field_str("error", code)
     if detail is .Some(d) && !d.is_empty() {
-        let capped = if d.len() > 300 { host_str_slice(d, 0u64, 300u64) } else { d }
-        w.field_str("detail", capped)
+        w.field_str("detail", host_utf8_prefix(d, 300u64))
     }
     w.end_object()
     w.finish()
@@ -184,8 +183,8 @@ pub fn remote_ws_serve_workspace_op(
                         }
                         let line = snap.lines[li]
                         if dws_match_line(line, query, mode) is .Some(col_b) {
-                            let col = dws_utf16_len(line, col_b)
-                            let end_col = dws_utf16_len(line, col_b + query.len())
+                            let col = host_utf16_len(host_str_slice(line, 0u64, col_b))
+                            let end_col = col + host_utf16_len(query)
                             w.begin_object()
                             w.field_str("path", rel)
                             w.field_u64("line", li + 1)
@@ -381,16 +380,31 @@ priv fn rws_handle_status(
     let limit = if truncated { DWS_CHANGES_MAX } else { parsed.entries.len() }
     for i in 0..limit {
         let item = parsed.entries[i]
-        let (p, m) = match counted.get_view(item.path) {
-            .Some(pair) => (pair.0, pair.1),
-            .None => if item.change == "untracked" || (head_sha.is_none() && item.change == "added") {
-                match dws_count_file_lines_local(where.path, item.path) {
-                    .Some(pair) => pair,
-                    .None => { complete = false; (0i64, 0i64) },
-                }
-            } else {
-                (0i64, 0i64)
-            },
+        let (p, m) = if item.change == "renamed" && item.from is .Some(old_path) {
+            let new_pair = match counted.get_view(item.path) {
+                .Some(pair) => (pair.0, pair.1),
+                .None => (0i64, 0i64),
+            }
+            let old_minus = match counted.get_view(old_path) {
+                .Some(opair) => opair.1,
+                .None => new_pair.1,
+            }
+            (new_pair.0, old_minus)
+        } else {
+            match counted.get_view(item.path) {
+                .Some(pair) => (pair.0, pair.1),
+                .None => if item.change == "untracked" || (head_sha.is_none() && item.change == "added") {
+                    match dws_count_file_lines_local_checked(where.path, item.path) {
+                        .Some((p, m, capped)) => {
+                            if capped { complete = false }
+                            (p, m)
+                        },
+                        .None => { complete = false; (0i64, 0i64) },
+                    }
+                } else {
+                    (0i64, 0i64)
+                },
+            }
         }
         if p > 0 { total_plus += p }
         if m > 0 { total_minus += m }
@@ -887,7 +901,7 @@ priv fn rws_handle_diff_batch(
                 ew.field_bool("ok", false)
                 ew.field_str("error", code)
                 if detail is .Some(d) && !d.is_empty() {
-                    ew.field_str("detail", if d.len() > 300 { host_str_slice(d, 0u64, 300u64) } else { d })
+                    ew.field_str("detail", host_utf8_prefix(d, 300u64))
                 }
                 ew.end_object()
                 ew.finish()
@@ -1482,7 +1496,7 @@ priv fn rws_parse_pr_checks(doc: std.json.Cursor, is_lab: bool) -> (Vec<RwsPrChe
             let u: Option<str> = match acp_json_opt_str(pipe, "web_url") { .Some(s) if rws_is_safe_http_url(s) => .Some(s), _ => .None }
             let sa: Option<str> = match acp_json_opt_str(pipe, "started_at") { .Some(s) if rws_is_iso_timestamp(s) => .Some(s), _ => .None }
             let ca: Option<str> = match acp_json_opt_str(pipe, "finished_at") { .Some(s) if rws_is_iso_timestamp(s) => .Some(s), _ => .None }
-            out.push(RwsPrCheck { name: host_str_slice(name, 0u64, if name.len() > 512u64 { 512u64 } else { name.len() }), state: st, url: u, started_at: sa, completed_at: ca })
+            out.push(RwsPrCheck { name: host_utf8_prefix(name, 512u64), state: st, url: u, started_at: sa, completed_at: ca })
         } else {
             truncated = true
         }
@@ -1513,7 +1527,7 @@ priv fn rws_parse_pr_checks(doc: std.json.Cursor, is_lab: bool) -> (Vec<RwsPrChe
         let raw_ca = acp_json_opt_str(entry, "completedAt") ?? (acp_json_opt_str(entry, "createdAt") ?? "")
         let ca: Option<str> = if rws_is_iso_timestamp(raw_ca) { .Some(raw_ca) } else { .None }
         out.push(RwsPrCheck {
-            name: host_str_slice(nm, 0u64, if nm.len() > 512u64 { 512u64 } else { nm.len() }),
+            name: host_utf8_prefix(nm, 512u64),
             state: st,
             url: u,
             started_at: sa,
@@ -1544,13 +1558,13 @@ priv fn rws_collect_comments_array(
         let author = match acp_json_opt_field(entry, "author") {
             .Some(a) => {
                 let raw_a = acp_json_opt_str(a, "login") ?? (acp_json_opt_str(a, "username") ?? "")
-                host_str_slice(raw_a, 0u64, if raw_a.len() > 128u64 { 128u64 } else { raw_a.len() })
+                host_utf8_prefix(raw_a, 128u64)
             },
             .None => "",
         }
         let body = if body_t.len() > 2000u64 {
             truncated = true
-            "${host_str_slice(body_t, 0u64, 1999u64)}…"
+            "${host_utf8_prefix(body_t, 1999u64)}…"
         } else {
             body_t.clone()
         }
@@ -1562,6 +1576,84 @@ priv fn rws_collect_comments_array(
         out.push(RwsPrComment { author, body, created_at, url })
     }
     true
+}
+
+priv struct RwsDeliveryTarget {
+    root: str
+    branch: str
+    remote_name: str
+    remote_url: str
+}
+
+priv fn rws_handle_github_delivery_details(
+    remote: RemoteDaemonExt,
+    target: RwsDeliveryTarget,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = target.root
+    let branch = target.branch
+    let remote_name = target.remote_name
+    let .Some(full_repo) = domain_workspace_review_repo(target.remote_url) else {
+        return "{\"details\":null,\"error\":\"unavailable\"}"
+    }
+    let parts = std.text.split(full_repo, "/")
+    if parts.len() != 3u64 || parts[0] != "github.com" || parts[1].is_empty() || parts[2].is_empty() {
+        return "{\"details\":null,\"error\":\"unavailable\"}"
+    }
+    let owner = parts[1]
+    let repo_name = parts[2]
+    let .Some(raw) = rws_run_cli_json(
+        "gh",
+        [
+            "api", "graphql", "--hostname", "github.com",
+            "-f", "query=$DWS_GITHUB_DELIVERY_GRAPHQL",
+            "-f", "owner=$owner",
+            "-f", "name=$repo_name",
+            "-f", "branch=$branch",
+            "-f", "ref=refs/heads/$branch",
+        ],
+        root,
+        remote.login_env,
+        RWS_PR_TIMEOUT_MS,
+        2_097_152,
+    ) else {
+        return "{\"details\":null,\"error\":\"unavailable\"}"
+    }
+    // PM 020: re-verify checked-out HEAD branch & worktree digest AFTER network CLI call completes.
+    let .Some((local_head_sha, wt_digest)) = dws_read_delivery_worktree(root, branch) else {
+        return match dws_read_git_head_branch(root) {
+            .Some(cb) if cb == branch => "{\"details\":null,\"error\":\"unavailable\"}",
+            _ => "{\"details\":null,\"error\":\"branch_changed\"}",
+        }
+    }
+    let .Some(gd) = dws_parse_github_delivery_graphql(raw, branch) else {
+        return "{\"details\":null,\"error\":\"unavailable\"}"
+    }
+    if gd.details is .Some(det) {
+        return dws_encode_pr_details_reply(det, DwsPrDetailsReplyCtx {
+            head_sha: local_head_sha,
+            wt_digest,
+            remote_name: remote_name.clone(),
+            repo_str: gd.repo,
+            default_branch: gd.default_branch,
+        })
+    }
+    let out = std.json.Writer.with_capacity(256)
+    out.begin_object()
+    out.field_null("details")
+    out.key("delivery")
+    out.begin_object()
+    out.field_str("worktree", wt_digest)
+    out.field_str("repo", gd.repo)
+    out.field_str("remoteName", remote_name)
+    out.field_str("headSha", local_head_sha)
+    host_json_write_opt_str(mut out, "remoteSha", gd.remote_sha)
+    out.field_str("defaultBranch", gd.default_branch)
+    out.field_bool("mergeReady", false)
+    out.field_bool("ciFailed", false)
+    out.field_bool("ciPassed", false)
+    out.end_object()
+    out.end_object()
+    out.finish()
 }
 
 priv fn rws_handle_pull_request_details(
@@ -1590,25 +1682,35 @@ priv fn rws_handle_pull_request_details(
         .None => .None,
     }
     let is_lab = dws_contains_substr(host_ascii_lower(remote_url), "gitlab")
+    if want_delivery && !is_lab {
+        return .Ok(rws_handle_github_delivery_details(remote, RwsDeliveryTarget { root, branch, remote_name, remote_url }))
+    }
+
     let raw_opt = if is_lab {
+        let glab_args: Vec<str> = ["mr", "view", branch.clone(), "--output", "json"]
+        if repo_opt is .Some(rp) && !rp.is_empty() {
+            glab_args.push("--repo")
+            glab_args.push(rp.clone())
+        }
         rws_run_cli_json(
             "glab",
-            ["mr", "view", branch.clone(), "--output", "json"],
+            glab_args,
             root,
             remote.login_env,
             RWS_PR_TIMEOUT_MS,
             2_097_152,
         )
     } else {
+        let gh_args: Vec<str> = ["pr", "view", branch.clone()]
+        if repo_opt is .Some(rp) && !rp.is_empty() {
+            gh_args.push("--repo")
+            gh_args.push(rp.clone())
+        }
+        gh_args.push("--json")
+        gh_args.push("number,url,state,isDraft,title,updatedAt,baseRefName,baseRefOid,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews")
         rws_run_cli_json(
             "gh",
-            [
-                "pr",
-                "view",
-                branch.clone(),
-                "--json",
-                "number,url,state,isDraft,title,updatedAt,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews",
-            ],
+            gh_args,
             root,
             remote.login_env,
             RWS_PR_TIMEOUT_MS,
@@ -1617,6 +1719,11 @@ priv fn rws_handle_pull_request_details(
     }
     let .Some(raw) = raw_opt else {
         return .Ok("{\"details\":null,\"error\":\"unavailable\"}")
+    }
+    // PM 020: re-check HEAD branch after CLI returns so branch switches never bind stale PR data.
+    match dws_read_git_head_branch(root) {
+        .Some(cb) if cb == branch => (),
+        _ => return .Ok("{\"details\":null,\"error\":\"branch_changed\"}"),
     }
     let rb = host_str_bytes(raw)
     let rc = std.json.Cursor.new(rb.view_of())
@@ -1639,8 +1746,17 @@ priv fn rws_handle_pull_request_details(
     let title = (acp_json_opt_str(doc, "title") ?? "").trim()
     let updated_at_raw = acp_json_opt_str(doc, if is_lab { "updated_at" } else { "updatedAt" }) ?? ""
     let base_branch = acp_json_opt_str(doc, if is_lab { "target_branch" } else { "baseRefName" }) ?? "main"
+    let base_sha = if is_lab {
+        match acp_json_opt_field(doc, "diff_refs") {
+            .Some(dr) => acp_json_opt_str(dr, "base_sha") ?? "",
+            .None => "",
+        }
+    } else {
+        acp_json_opt_str(doc, "baseRefOid") ?? ""
+    }
     let head_sha = acp_json_opt_str(doc, if is_lab { "sha" } else { "headRefOid" }) ?? (dws_read_git_head_sha(root) ?? "")
     let merge_state = rws_canonical_merge_state(doc, is_lab)
+    let review_decision = acp_json_opt_str(doc, "reviewDecision")
     let (checks, checks_truncated, has_checks) = rws_parse_pr_checks(doc, is_lab)
     let comments: Vec<RwsPrComment> = []
     let comments_truncated = false
@@ -1675,8 +1791,10 @@ priv fn rws_handle_pull_request_details(
     if !title.is_empty() { w.field_str("title", title) }
     if rws_is_iso_timestamp(updated_at_raw) { w.field_str("updatedAt", updated_at_raw) }
     w.field_str("baseBranch", base_branch)
+    if rws_is_hex_oid(base_sha) { w.field_str("baseSha", base_sha) }
     if rws_is_hex_oid(head_sha) { w.field_str("headSha", head_sha) }
     w.field_str("mergeState", merge_state)
+    if review_decision is .Some(rd) && !rd.is_empty() { w.field_str("reviewDecision", rd) }
     if has_checks {
         w.key("checks")
         w.begin_array()
@@ -1719,15 +1837,17 @@ priv fn rws_handle_pull_request_details(
         }
         let ci_passed = all_done && !ci_failed
         let (wt_digest, _) = dws_read_worktree_digest(root)
+        let local_head = dws_read_git_head_sha(root) ?? head_sha.clone()
         w.key("delivery")
         w.begin_object()
         w.field_str("worktree", wt_digest)
-        w.field_str("repo", repo_opt ?? "")
+        w.field_str("repo", domain_workspace_review_repo(remote_url) ?? (repo_opt ?? ""))
         w.field_str("remoteName", remote_name)
-        w.field_str("headSha", head_sha)
-        w.field_null("remoteSha")
+        w.field_str("headSha", local_head)
+        if rws_is_hex_oid(head_sha) { w.field_str("remoteSha", head_sha) } else { w.field_null("remoteSha") }
         w.field_str("defaultBranch", base_branch)
-        w.field_bool("mergeReady", merge_state == "mergeable")
+        // Non-GitHub providers do not expose GitHub merge-queue/approval delivery guarantees.
+        w.field_bool("mergeReady", false)
         w.field_bool("ciFailed", ci_failed)
         w.field_bool("ciPassed", ci_passed)
         w.end_object()

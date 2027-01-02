@@ -479,6 +479,10 @@ priv fn w3c6_run_mock_server(
     for i in 0..rem.len() { host_fd_close(rem[i]) }
 }
 
+priv fn w3c6_pause_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
 priv fn w3c6_poll_until_all_ready(
     db: SqliteDb,
     mut ch_rt: ChannelRuntimeState,
@@ -741,7 +745,7 @@ test "W3C-6 platform markdown renderers, fence-preserving splitMarkdown, mark & 
     let long_cjk = "你好世界测试标题超过四十个字符的长度验证确保截断不会破坏编码边界你好世界测试标题超过四十个字符"
     let dt_title = ch_dingtalk_title(long_cjk)
     assert host_ends_with(dt_title, "…")
-    assert ch_utf16_len(dt_title) == 41u64
+    assert host_utf16_len(dt_title) == 41u64
 
     // Fence-preserving `splitMarkdown`
     let fenced = "```rust\nline_one_aaaaaaaaaa\nline_two_bbbbbbbbbb\nline_three_cccccccc\n```"
@@ -750,7 +754,7 @@ test "W3C-6 platform markdown renderers, fence-preserving splitMarkdown, mark & 
     for i in 0..pieces.len() {
         assert host_starts_with(pieces[i], "```rust\n")
         assert host_ends_with(pieces[i], "\n```")
-        assert ch_utf16_len(ch_render_platform("discord", pieces[i])) <= 48u64
+        assert host_utf16_len(ch_render_platform("discord", pieces[i])) <= 48u64
     }
 
     // ChannelMark format & strip round-trip
@@ -907,7 +911,16 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
 
         // Transition all 4 queued replies to 'working' -> poll -> triggers typing / Slack eyes reaction!
         db.exec("UPDATE message SET status = 'working' WHERE author = 'agent';")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_100i64, mut evs, mut dirty, mut reply_ids)
+        for step in 0..40 {
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 13_100i64 + step.to_i64() * 5i64, mut evs, mut dirty, mut reply_ids)
+            if w3c6_load(counters.tg_typing_count) >= 1u64
+                && w3c6_load(counters.dc_typing_count) >= 1u64
+                && w3c6_load(counters.sl_react_add) >= 1u64
+            {
+                break
+            }
+            w3c6_pause_ms(5i64)
+        }
         assert w3c6_load(counters.tg_typing_count) >= 1u64
         assert w3c6_load(counters.dc_typing_count) >= 1u64
         assert w3c6_load(counters.sl_react_add) >= 1u64
@@ -920,7 +933,14 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
              UPDATE message SET data = '$tg_att_json' WHERE conversation_id = '$tg_cid' AND author = 'agent';
              UPDATE message SET data = '$sl_att_json' WHERE conversation_id = '$sl_cid' AND author = 'agent';",
         )?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_200i64, mut evs, mut dirty, mut reply_ids)
+        for step in 0..60 {
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 13_200i64 + step.to_i64() * 5i64, mut evs, mut dirty, mut reply_ids)
+            let dedup_n = match try db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup;") { .Ok(n) => n, .Err(_) => 0i64 }
+            if dedup_n >= 4i64 && w3c6_load(counters.sl_react_rem) >= 1u64 {
+                break
+            }
+            w3c6_pause_ms(5i64)
+        }
         assert w3c6_load(counters.tg_send_count) >= 1u64
         assert w3c6_load(counters.tg_fallback_count) == 1u64
         assert w3c6_load(counters.tg_upload_count) == 1u64
@@ -934,7 +954,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
         // Second poll MUST NOT duplicate any outbound sends!
         let tg_sends_before = w3c6_load(counters.tg_send_count)
         let dt_sends_before = w3c6_load(counters.dt_webhook_count)
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_300i64, mut evs, mut dirty, mut reply_ids)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_600i64, mut evs, mut dirty, mut reply_ids)
         assert w3c6_load(counters.tg_send_count) == tg_sends_before
         assert w3c6_load(counters.dt_webhook_count) == dt_sends_before
 
@@ -949,7 +969,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             pieces: [],
             files: [ChannelOutboundFile { name: "evil-upload.txt", content_type: "text/plain", bytes: move evil_bytes }],
         }
-        let evil_res = ch_slack_send(ep, "xoxb-ok", evil_out)
+        let evil_res = ch_platform_send(ep, "slack", "xoxb-ok", evil_out)
         assert evil_res == .Err(.Transient { message: "Slack upload URL blocked" })
 
         // Security #1: Private body staging uses `0700` dir + `0600` file, cleans up completely,
@@ -980,7 +1000,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             "{\"platform\":\"telegram\",\"name\":\"TG_DUP\",\"token\":\"tg-dup-tok\",\"allowedSenders\":[],\"agentId\":\"a1\",\"enabled\":true}",
             caller, 14_000i64) is .Some(.Ok { .. })
         let dup_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_DUP' LIMIT 1;")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_050i64, mut evs, mut dirty, mut reply_ids)
+        w3c6_poll_until_status(db, mut ch_rt, tmp.path(), dup_id, "needs_reauth", 14_050i64, mut evs, mut dirty, mut reply_ids)
         assert db.query_text("SELECT status FROM channel WHERE id = '$dup_id';")? == "needs_reauth"
 
         // Test Telegram 401 auth failure -> needs_reauth!
@@ -988,7 +1008,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             "{\"platform\":\"telegram\",\"name\":\"TG_BAD\",\"token\":\"bad-token\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true}",
             caller, 14_100i64) is .Some(.Ok { .. })
         let bad_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_BAD' LIMIT 1;")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_150i64, mut evs, mut dirty, mut reply_ids)
+        w3c6_poll_until_status(db, mut ch_rt, tmp.path(), bad_id, "needs_reauth", 14_150i64, mut evs, mut dirty, mut reply_ids)
         assert db.query_text("SELECT status FROM channel WHERE id = '$bad_id';")? == "needs_reauth"
 
         // Test Discord Gateway close 4004 -> needs_reauth!
@@ -1004,7 +1024,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             "{\"platform\":\"telegram\",\"name\":\"TG_503\",\"token\":\"transient-tok\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true}",
             caller, 14_500i64) is .Some(.Ok { .. })
         let tr_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_503' LIMIT 1;")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_550i64, mut evs, mut dirty, mut reply_ids)
+        w3c6_poll_until_status(db, mut ch_rt, tmp.path(), tr_id, "error", 14_550i64, mut evs, mut dirty, mut reply_ids)
         assert db.query_text("SELECT status FROM channel WHERE id = '$tr_id';")? == "error"
 
         // Test pairing code capture via `domain_channels_accept_inbound` suppresses `dropped_count`!
@@ -1043,5 +1063,1020 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
         assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$adr4_id';")? == 1i64
         assert w3c6_load(counters.tg_send_count) == sends_before_bounce + 1u64
         }
+    }
+}
+
+// ============================================================================
+// Test 5: Bug #1 Regression — curl Chunked Dechunk, Proxy 200 Preamble,
+//         Bodyless POST Content-Length: 0, Truncated Body & Non-Zero Exit
+// ============================================================================
+
+priv fn w3c6_run_http_edge_server(
+    port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 16 }) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => { std.sys.Net.close_quiet(move listener); return },
+    }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let lfd = std.os.into_raw(move listener)
+    defer host_fd_close(lfd)
+    port_slot.with({ a => a.store(port, std.sync.Ordering.SeqCst) })
+
+    while !stop.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+        let lf = std.os.from_raw(lfd)
+        let acc: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move lf)
+        if move acc is .Some(cfd) {
+            std.sys.Net.set_nonblocking(cfd, true) ?? ()
+            let sfd = std.os.into_raw(move cfd)
+            let req = std.bytes.Bytes.with_capacity(1024u64)
+            let dl = std.sys.Clock.now() + 500_000_000u64
+            while std.sys.Clock.now() < dl {
+                match host_fd_read(sfd, mut req) {
+                    .Done { .. } => if relay_find_hdr_end(req).is_some() { break },
+                    .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
+                    .Eof | .Err { .. } => break,
+                }
+            }
+            let htxt = req.into_str_lossy()
+            let resp_bytes = if htxt.contains("GET /chunked ") {
+                host_str_bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n12\r\n{\"ok\":true,\"n\":42}\r\n0\r\n\r\n")
+            } else if htxt.contains("POST /bodyless ") {
+                if host_ascii_lower(htxt).contains("content-length: 0") {
+                    w3c6_http_json(200u16, "OK", "{\"ok\":true,\"cl\":0}")
+                } else {
+                    w3c6_http_json(411u16, "Length Required", "{\"ok\":false,\"err\":\"missing content-length\"}")
+                }
+            } else if htxt.contains("GET /truncated ") {
+                host_str_bytes("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort")
+            } else {
+                w3c6_http_json(404u16, "Not Found", "{\"ok\":false}")
+            }
+            let off: u64 = 0u64
+            while off < resp_bytes.len() {
+                match host_fd_write(sfd, resp_bytes, off) {
+                    .Done { n } if n > 0u64 => off += n,
+                    .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
+                    _ => break,
+                }
+            }
+            host_fd_close(sfd)
+        } else {
+            std.sys.Clock.sleep(std.time.millis(3i64))
+        }
+    }
+}
+
+test "W3C-6 Bug #1 curl chunked response without double-dechunk, proxy 200 preamble, bodyless POST Content-Length: 0, truncated body & non-zero curl exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Unit assertions on parser: dechunk=false vs dechunk=true
+        let curl_chunked_rx = host_str_bytes(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"bot\":\"tg\"}",
+        )
+        let .Ok(parsed_curl) = move ch_http_parse_response_opts(mut curl_chunked_rx, 4096u64, false) else { assert false; return }
+        assert parsed_curl.status == 200u16
+        assert parsed_curl.body.into_str_lossy() == "{\"ok\":true,\"bot\":\"tg\"}"
+
+        let raw_chunked_rx = host_str_bytes(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n",
+        )
+        let .Ok(parsed_raw) = move ch_http_parse_response_opts(mut raw_chunked_rx, 4096u64, true) else { assert false; return }
+        assert parsed_raw.status == 200u16
+        assert parsed_raw.body.into_str_lossy() == "{\"ok\":true}"
+
+        // 2. Proxy `200 Connection established` preamble (+ chained 100 Continue) stripped cleanly!
+        let proxy_rx = host_str_bytes(
+            "HTTP/1.1 200 Connection established\r\nProxy-Agent: test-proxy/1.0\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+        )
+        let .Ok(parsed_proxy) = move ch_http_parse_response_opts(mut proxy_rx, 4096u64, false) else { assert false; return }
+        assert parsed_proxy.status == 200u16
+        assert parsed_proxy.body.into_str_lossy() == "{\"ok\":true}"
+
+        // 3. Truncated Content-Length body MUST fail instead of returning partial bytes!
+        let trunc_rx = host_str_bytes("HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\npartial")
+        assert ch_http_parse_response_opts(mut trunc_rx, 4096u64, false) is .Err(_)
+
+        // 4. `ch_curl_build_config` emits `Content-Length: 0` for bodyless POST (not for GET)!
+        let post_cfg = ch_curl_build_config("https://slack.com/api/apps.connections.open", "POST", [("Authorization", "Bearer xapp-1")], .None, 0u64).into_str_lossy()
+        assert post_cfg.contains("header = \"Content-Length: 0\"")
+        let get_cfg = ch_curl_build_config("https://api.telegram.org/botx/getMe", "GET", [], .None, 0u64).into_str_lossy()
+        assert !get_cfg.contains("Content-Length: 0")
+
+        // 5. Real `curl` (`ch_http_via_curl`) against local loopback server: chunked, bodyless POST, truncated/non-zero exit!
+        let port_slot = std.sync.Shared.new(std.sync.Atomic.new(0u16))
+        let stop_flag = std.sync.Shared.new(std.sync.Atomic.new(false))
+        defer std.sync.Shared.release_atomic(move port_slot)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        scope {
+            let srv = fork {
+                let ps = port_slot.share()
+                let sf = stop_flag.share()
+                defer std.sync.Shared.release_atomic(move ps)
+                defer std.sync.Shared.release_atomic(move sf)
+                w3c6_run_http_edge_server(ps, sf)
+                0u8
+            }
+            defer {
+                stop_flag.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+            let port = w3c6_wait_port(port_slot, 3_000u64)
+            assert port > 0u16
+
+            let empty = std.bytes.Bytes.new()
+            let .Ok(req_chunked) = move ChAsyncHttp.start_curl("http://127.0.0.1:$port/chunked", "GET", [], empty.view_of(), 4096u64, 3_000i64) else {
+                assert false
+                return
+            }
+            let .Ok(c_chunked) = move ch_async_http_run_sync(move req_chunked) else {
+                assert false
+                return
+            }
+            assert c_chunked.status == 200u16
+            assert c_chunked.body.into_str_lossy() == "{\"ok\":true,\"n\":42}"
+
+            let .Ok(req_post) = move ChAsyncHttp.start_curl("http://127.0.0.1:$port/bodyless", "POST", [], empty.view_of(), 4096u64, 3_000i64) else {
+                assert false
+                return
+            }
+            let .Ok(c_post) = move ch_async_http_run_sync(move req_post) else {
+                assert false
+                return
+            }
+            assert c_post.status == 200u16
+            assert c_post.body.into_str_lossy() == "{\"ok\":true,\"cl\":0}"
+
+            // Truncated body causes curl exit 18 (partial file) -> MUST fail!
+            let .Ok(req_trunc) = move ChAsyncHttp.start_curl("http://127.0.0.1:$port/truncated", "GET", [], empty.view_of(), 4096u64, 3_000i64) else {
+                assert false
+                return
+            }
+            assert ch_async_http_run_sync(move req_trunc) is .Err(_)
+            // Unreachable closed port causes curl exit 7 -> MUST fail!
+            let .Ok(req_fail) = move ChAsyncHttp.start_curl("http://127.0.0.1:1/fail", "GET", [], empty.view_of(), 4096u64, 1_500i64) else {
+                assert false
+                return
+            }
+            assert ch_async_http_run_sync(move req_fail) is .Err(_)
+        }
+    }
+}
+
+// ============================================================================
+// Test 6: Bug #2 Regression — Non-Blocking Slow Telegram `getUpdates` & Outbound Delivery
+// ============================================================================
+
+priv fn w3c6_run_slow_telegram_server(
+    port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    release_updates: std.sync.Shared<std.sync.Atomic<bool>>,
+    release_send: std.sync.Shared<std.sync.Atomic<bool>>,
+    send_seen: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 16 }) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => { std.sys.Net.close_quiet(move listener); return },
+    }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let lfd = std.os.into_raw(move listener)
+    defer host_fd_close(lfd)
+    port_slot.with({ a => a.store(port, std.sync.Ordering.SeqCst) })
+
+    // Track held sockets: (fd, kind: 1=updates, 2=send)
+    let held: Vec<(i32, u8)> = []
+    let updates_sent = false
+    while !stop.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+        let lf = std.os.from_raw(lfd)
+        let acc: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move lf)
+        if move acc is .Some(cfd) {
+            std.sys.Net.set_nonblocking(cfd, true) ?? ()
+            let sfd = std.os.into_raw(move cfd)
+            let req = std.bytes.Bytes.with_capacity(1024u64)
+            let dl = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < dl {
+                match host_fd_read(sfd, mut req) {
+                    .Done { .. } => if relay_find_hdr_end(req).is_some() { break },
+                    .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
+                    .Eof | .Err { .. } => break,
+                }
+            }
+            let htxt = req.into_str_lossy()
+            if htxt.contains("/getMe") {
+                let r = w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":{\"id\":777001}}")
+                let _ = host_fd_write(sfd, r, 0u64)
+                host_fd_close(sfd)
+            } else if htxt.contains("/getUpdates") {
+                held.push((sfd, 1u8))
+            } else if htxt.contains("/sendMessage") {
+                w3c6_inc(send_seen)
+                held.push((sfd, 2u8))
+            } else {
+                let r = w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":true}")
+                let _ = host_fd_write(sfd, r, 0u64)
+                host_fd_close(sfd)
+            }
+        }
+
+        let next_held: Vec<(i32, u8)> = []
+        for i in 0..held.len() {
+            let (sfd, kind) = held[i]
+            if kind == 1u8 && release_updates.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                let body = if !updates_sent {
+                    updates_sent = true
+                    "{\"ok\":true,\"result\":[{\"update_id\":501,\"message\":{\"message_id\":9,\"from\":{\"id\":42,\"first_name\":\"SlowAlice\"},\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"async hello\"}}]}"
+                } else {
+                    "{\"ok\":true,\"result\":[]}"
+                }
+                let r = w3c6_http_json(200u16, "OK", body)
+                let _ = host_fd_write(sfd, r, 0u64)
+                host_fd_close(sfd)
+            } else if kind == 2u8 && release_send.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                let r = w3c6_http_json(200u16, "OK", "{\"ok\":true,\"result\":{\"message_id\":10}}")
+                let _ = host_fd_write(sfd, r, 0u64)
+                host_fd_close(sfd)
+            } else {
+                next_held.push((sfd, kind))
+            }
+        }
+        held = next_held
+        std.sys.Clock.sleep(std.time.millis(3i64))
+    }
+    for i in 0..held.len() { host_fd_close(held[i].0) }
+}
+
+test "W3C-6 Bug #2 non-blocking slow Telegram getUpdates & async outbound enqueue return in < 200ms" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c6-nonblock")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let port_slot = std.sync.Shared.new(std.sync.Atomic.new(0u16))
+        let stop_flag = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let rel_upd = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let rel_send = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let send_seen = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        defer std.sync.Shared.release_atomic(move port_slot)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_atomic(move rel_upd)
+        defer std.sync.Shared.release_atomic(move rel_send)
+        defer std.sync.Shared.release_atomic(move send_seen)
+
+        scope {
+            let srv = fork {
+                let ps = port_slot.share()
+                let sf = stop_flag.share()
+                let ru = rel_upd.share()
+                let rs = rel_send.share()
+                let ss = send_seen.share()
+                defer std.sync.Shared.release_atomic(move ps)
+                defer std.sync.Shared.release_atomic(move sf)
+                defer std.sync.Shared.release_atomic(move ru)
+                defer std.sync.Shared.release_atomic(move rs)
+                defer std.sync.Shared.release_atomic(move ss)
+                w3c6_run_slow_telegram_server(ps, sf, ru, rs, ss)
+                0u8
+            }
+            defer {
+                stop_flag.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+            let port = w3c6_wait_port(port_slot, 3_000u64)
+            assert port > 0u16
+
+            let ep = ChannelEndpoints.for_loopback("http://127.0.0.1:$port")
+            ep.http_timeout_ms = 5_000i64
+            ep.telegram_poll_timeout_s = 5i64
+            let ch_rt = ChannelRuntimeState.new(ep)
+            defer domain_channels_stop_all(move ch_rt)
+
+            assert domain_channels_dispatch(db, mut rt, "channels", "add",
+                "{\"platform\":\"telegram\",\"name\":\"SlowTG\",\"token\":\"slow-tok\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true}",
+                caller, 1000i64) is .Some(.Ok { .. })
+            let ch_id = db.query_text("SELECT id FROM channel WHERE name = 'SlowTG' LIMIT 1;")?
+
+            let evs: Vec<HostWireOutboundEvent> = []
+            let dirty: Vec<str> = []
+            let reply_ids: Vec<str> = []
+            // Wait for `getMe` to connect while `getUpdates` is intentionally held open by the server!
+            w3c6_poll_until_status(db, mut ch_rt, tmp.path(), ch_id, "connected", 1100i64, mut evs, mut dirty, mut reply_ids)
+            assert db.query_text("SELECT status FROM channel WHERE id = '$ch_id';")? == "connected"
+
+            // Now `getUpdates` is stalled on the server (never released yet). Polling MUST return in < 200ms!
+            let t0 = std.sys.Clock.now()
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 1500i64, mut evs, mut dirty, mut reply_ids)
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            assert elapsed_ms < 200u64
+            assert domain_channels_has_pending_io(ch_rt)
+
+            // Release the stalled `getUpdates` and verify inbound arrives cleanly!
+            rel_upd.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+            for step in 0..40 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 1600i64 + step.to_i64() * 10i64, mut evs, mut dirty, mut reply_ids)
+                if !reply_ids.is_empty() { break }
+                w3c6_pause_ms(5i64)
+            }
+            assert reply_ids.len() == 1u64
+            let rid = reply_ids[0].clone()
+
+            // Verify non-blocking enqueue hooks (`working`, `deliver`, `done`) + `domain_channels_endpoints_from_env`
+            let _ = domain_channels_endpoints_from_env()
+            db.exec("UPDATE message SET status = 'working' WHERE id = '$rid';")?
+            domain_channels_enqueue_working(mut ch_rt, rid)
+            assert domain_channels_has_pending_io(ch_rt)
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 1900i64, mut evs, mut dirty, mut reply_ids)
+            assert ch_rt.typing_sent.contains(rid)
+            db.exec("UPDATE message SET status = 'stopped' WHERE id = '$rid';")?
+            domain_channels_enqueue_done(mut ch_rt, rid)
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 1950i64, mut evs, mut dirty, mut reply_ids)
+            assert !ch_rt.typing_sent.contains(rid)
+
+            // Enqueue slow outbound delivery (`sendMessage` held open) -> poll MUST return in < 200ms!
+            db.exec("UPDATE message SET status = 'done', text = 'Async outbound!' WHERE id = '$rid';")?
+            domain_channels_enqueue_deliver(mut ch_rt, rid, 2000i64)
+            assert domain_channels_has_pending_io(ch_rt)
+            let t1 = std.sys.Clock.now()
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 2010i64, mut evs, mut dirty, mut reply_ids)
+            let elapsed_out_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+            assert elapsed_out_ms < 200u64
+            assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup;")? == 0i64
+
+            // Release `sendMessage` -> completes asynchronously and claims dedup!
+            rel_send.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+            for step in 0..40 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 2050i64 + step.to_i64() * 10i64, mut evs, mut dirty, mut reply_ids)
+                if (try db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup;")) is .Ok(1i64) { break }
+                w3c6_pause_ms(5i64)
+            }
+            assert w3c6_load(send_seen) == 1u64
+            assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup;")? == 1i64
+
+            // Verify `domain_channels_stop_all` aborts in-flight curl `ChAsyncHttp` & deletes staged temp dir!
+            let staged_payload = host_str_bytes("{\"secret\":\"cleanup-check\"}")
+            let .Ok(curl_req) = move ChAsyncHttp.start_curl(
+                "http://127.0.0.1:$port/telegram/botx/getUpdates",
+                "POST",
+                [("Content-Type", "application/json")],
+                staged_payload.view_of(),
+                4096u64,
+                5_000i64,
+            ) else {
+                assert false
+                return
+            }
+            let staged_dir_path = match curl_req.backend {
+                .Curl { staged_dir, .. } => staged_dir.clone(),
+                _ => "",
+            }
+            assert !staged_dir_path.is_empty()
+            assert (try std.sys.Fs.lstat(staged_dir_path)) is .Ok(_)
+            let stop_rt = ChannelRuntimeState.new(ChannelEndpoints.for_loopback("http://127.0.0.1:$port"))
+            stop_rt.active_outbound.push(ChAsyncOutboundJob {
+                kind: .Working { reply_id: "r-cleanup" },
+                http: move curl_req,
+            })
+            assert domain_channels_has_pending_io(stop_rt)
+            domain_channels_stop_all(move stop_rt)
+            assert (try std.sys.Fs.lstat(staged_dir_path)) is .Err(_)
+        }
+    }
+}
+
+// ============================================================================
+// Test 7: Bug #3 Regression — Metadata Edit Preserves Connected, Reconnect &
+//         Repair Binding Recover From Connected / Stopped / target_unavailable
+// ============================================================================
+
+test "W3C-6 Bug #3 channels.update metadata edit preserves connected, setEnabled(true) reconnects & repair binding recovers from target_unavailable" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c6-bug3")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let port_slot = std.sync.Shared.new(std.sync.Atomic.new(0u16))
+        let stop_flag = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let counters = w3c6_counters_new()
+        defer std.sync.Shared.release_atomic(move port_slot)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer w3c6_counters_release(move counters)
+
+        scope {
+            let srv = fork {
+                let ps = port_slot.share()
+                let sf = stop_flag.share()
+                let cs = w3c6_counters_share(counters)
+                defer std.sync.Shared.release_atomic(move ps)
+                defer std.sync.Shared.release_atomic(move sf)
+                defer w3c6_counters_release(move cs)
+                w3c6_run_mock_server(ps, sf, cs)
+                0u8
+            }
+            defer {
+                stop_flag.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+            let port = w3c6_wait_port(port_slot, 3_000u64)
+            assert port > 0u16
+
+            let ep = ChannelEndpoints.for_loopback("http://127.0.0.1:$port")
+            let ch_rt = ChannelRuntimeState.new(ep)
+            defer domain_channels_stop_all(move ch_rt)
+
+            assert domain_channels_dispatch(db, mut rt, "channels", "add",
+                "{\"platform\":\"telegram\",\"name\":\"EditBot\",\"token\":\"tg-edit-tok\",\"allowedSenders\":[\"42\"],\"agentId\":\"a1\",\"enabled\":true}",
+                caller, 1000i64) is .Some(.Ok { .. })
+            let ch_id = db.query_text("SELECT id FROM channel WHERE name = 'EditBot' LIMIT 1;")?
+
+            let evs: Vec<HostWireOutboundEvent> = []
+            let dirty: Vec<str> = []
+            let reply_ids: Vec<str> = []
+            w3c6_poll_until_status(db, mut ch_rt, tmp.path(), ch_id, "connected", 1100i64, mut evs, mut dirty, mut reply_ids)
+            assert db.query_text("SELECT status FROM channel WHERE id = '$ch_id';")? == "connected"
+
+            // 1. Pure metadata edit (name, allowedSenders, mirror, same enabled:true) MUST preserve `status == "connected"`!
+            let .Some(.Ok { result_json: edit_json, .. }) = domain_channels_dispatch(db, mut rt, "channels", "update",
+                "{\"channelId\":\"$ch_id\",\"name\":\"EditBotRenamed\",\"allowedSenders\":[\"42\",\"43\"],\"mirror\":false,\"enabled\":true}",
+                caller, 1500i64) else { assert false; return }
+            assert edit_json.contains("\"status\":\"connected\"")
+            assert db.query_text("SELECT status FROM channel WHERE id = '$ch_id';")? == "connected"
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 1550i64, mut evs, mut dirty, mut reply_ids)
+            assert db.query_text("SELECT status FROM channel WHERE id = '$ch_id';")? == "connected"
+            // `channels.pair` MUST still succeed (would fail with `unavailable` if wedged in `connecting`)!
+            assert domain_channels_dispatch(db, mut rt, "channels", "pair", "{\"channelId\":\"$ch_id\"}", caller, 1600i64) is .Some(.Ok { .. })
+
+            // 2. Explicit Reconnect (`channels.setEnabled(id, true)`) transitions to `connecting`, retires old loop, and reconnects to `connected`!
+            let .Some(.Ok { result_json: reconn_json, .. }) = domain_channels_dispatch(db, mut rt, "channels", "setEnabled",
+                "{\"channelId\":\"$ch_id\",\"enabled\":true}",
+                caller, 2000i64) else { assert false; return }
+            assert reconn_json.contains("\"status\":\"connecting\"")
+            w3c6_poll_until_status(db, mut ch_rt, tmp.path(), ch_id, "connected", 2100i64, mut evs, mut dirty, mut reply_ids)
+            assert db.query_text("SELECT status FROM channel WHERE id = '$ch_id';")? == "connected"
+
+            // 3. Repair binding (`channels.update({ channelId, agentId })`) from `target_unavailable` with `.Stopped` loop entry MUST recover!
+            ch_set_status_tx(db, ch_id, "target_unavailable", .Some("agent missing"), 2500i64)?
+            for li in 0..ch_rt.loops.len() {
+                if ch_rt.loops[li].channel_id == ch_id {
+                    ch_rt.loops[li].phase = .Stopped
+                }
+            }
+            let .Some(.Ok { result_json: rep_json, .. }) = domain_channels_dispatch(db, mut rt, "channels", "update",
+                "{\"channelId\":\"$ch_id\",\"agentId\":\"a1\"}",
+                caller, 2600i64) else { assert false; return }
+            assert rep_json.contains("\"status\":\"connecting\"")
+            let .Some(after_rep) = ch_db_get(db, ch_id)? else { assert false; return }
+            assert after_rep.last_error.is_none()
+            w3c6_poll_until_status(db, mut ch_rt, tmp.path(), ch_id, "connected", 2700i64, mut evs, mut dirty, mut reply_ids)
+            assert db.query_text("SELECT status FROM channel WHERE id = '$ch_id';")? == "connected"
+
+            // 4. `setEnabled(id, true)` from `needs_reauth` with `.Stopped` entry clears stale error & reconnects!
+            ch_set_status_tx(db, ch_id, "needs_reauth", .Some("old auth error"), 3000i64)?
+            for li in 0..ch_rt.loops.len() {
+                if ch_rt.loops[li].channel_id == ch_id {
+                    ch_rt.loops[li].phase = .Stopped
+                }
+            }
+            assert domain_channels_dispatch(db, mut rt, "channels", "setEnabled",
+                "{\"channelId\":\"$ch_id\",\"enabled\":true}",
+                caller, 3100i64) is .Some(.Ok { .. })
+            let .Some(after_reauth_reconn) = ch_db_get(db, ch_id)? else { assert false; return }
+            assert after_reauth_reconn.last_error.is_none()
+            w3c6_poll_until_status(db, mut ch_rt, tmp.path(), ch_id, "connected", 3200i64, mut evs, mut dirty, mut reply_ids)
+            assert db.query_text("SELECT status FROM channel WHERE id = '$ch_id';")? == "connected"
+        }
+    }
+}
+
+// ============================================================================
+// Test 8: Bug #4 Regression — 'failed' Clears Typing, Bounded Retry, Permanent
+//         Error Stop, Partial-Piece Resume, Attachment-Only No-Spin, No Mirror Backfill
+// ============================================================================
+
+priv fn w3c6_run_delivery_edge_server(
+    port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    transient_attempts: std.sync.Shared<std.sync.Atomic<u64>>,
+    perm_attempts: std.sync.Shared<std.sync.Atomic<u64>>,
+    piece1_sends: std.sync.Shared<std.sync.Atomic<u64>>,
+    piece2_sends: std.sync.Shared<std.sync.Atomic<u64>>,
+    mirror_sends: std.sync.Shared<std.sync.Atomic<u64>>,
+    sl_rem_count: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 16 }) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => { std.sys.Net.close_quiet(move listener); return },
+    }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let lfd = std.os.into_raw(move listener)
+    defer host_fd_close(lfd)
+    port_slot.with({ a => a.store(port, std.sync.Ordering.SeqCst) })
+
+    while !stop.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+        let lf = std.os.from_raw(lfd)
+        let acc: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move lf)
+        if move acc is .Some(cfd) {
+            std.sys.Net.set_nonblocking(cfd, true) ?? ()
+            let sfd = std.os.into_raw(move cfd)
+            let req = std.bytes.Bytes.with_capacity(2048u64)
+            let dl = std.sys.Clock.now() + 300_000_000u64
+            let done_read = false
+            while !done_read && std.sys.Clock.now() < dl {
+                match host_fd_read(sfd, mut req) {
+                    .Done { .. } => {
+                        if relay_find_hdr_end(req) is .Some(hend) {
+                            let hb = std.bytes.Bytes.with_capacity(hend)
+                            hb.push_bytes(req.view_range(0u64, hend))
+                            let cl = w3c6_parse_content_length(hb.into_str_lossy())
+                            if req.len() >= hend + 4u64 + cl { done_read = true }
+                        }
+                    },
+                    .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
+                    .Eof | .Err { .. } => break,
+                }
+            }
+            let full = req.into_str_lossy()
+            let resp = if full.contains("/slack/api/reactions.add") {
+                w3c6_http_json(200u16, "OK", "{\"ok\":true}")
+            } else if full.contains("/slack/api/reactions.remove") {
+                w3c6_inc(sl_rem_count)
+                w3c6_http_json(200u16, "OK", "{\"ok\":true}")
+            } else if full.contains("/discord/api/v10/channels/ch-transient/messages") {
+                w3c6_inc(transient_attempts)
+                w3c6_http_json(503u16, "Service Unavailable", "{\"message\":\"down\"}")
+            } else if full.contains("/discord/api/v10/channels/ch-perm404/messages") {
+                w3c6_inc(perm_attempts)
+                w3c6_http_json(404u16, "Not Found", "{\"message\":\"Unknown Channel\"}")
+            } else if full.contains("/discord/api/v10/channels/ch-partial/messages") {
+                if full.contains("PIECE_ONE_TAG") {
+                    w3c6_inc(piece1_sends)
+                    w3c6_http_json(200u16, "OK", "{\"id\":\"p1\"}")
+                } else {
+                    w3c6_inc(piece2_sends)
+                    if w3c6_load(piece2_sends) == 1u64 {
+                        w3c6_http_json(503u16, "Service Unavailable", "{\"message\":\"fail piece 2 once\"}")
+                    } else {
+                        w3c6_http_json(200u16, "OK", "{\"id\":\"p2\"}")
+                    }
+                }
+            } else if full.contains("/discord/api/v10/channels/ch-mirror/messages") {
+                w3c6_inc(mirror_sends)
+                w3c6_http_json(200u16, "OK", "{\"id\":\"m1\"}")
+            } else {
+                w3c6_http_json(200u16, "OK", "{\"ok\":true}")
+            }
+            let off: u64 = 0u64
+            while off < resp.len() {
+                match host_fd_write(sfd, resp, off) {
+                    .Done { n } if n > 0u64 => off += n,
+                    .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
+                    _ => break,
+                }
+            }
+            host_fd_close(sfd)
+        } else {
+            std.sys.Clock.sleep(std.time.millis(3i64))
+        }
+    }
+}
+
+test "W3C-6 Bug #4 failed clears typing, bounded retry, permanent error stop, partial-piece resume, attachment-only no-spin & no mirror=0 backfill" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c6-bug4")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let port_slot = std.sync.Shared.new(std.sync.Atomic.new(0u16))
+        let stop_flag = std.sync.Shared.new(std.sync.Atomic.new(false))
+        let transient_attempts = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let perm_attempts = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let piece1_sends = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let piece2_sends = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let mirror_sends = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let sl_rem_count = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        defer std.sync.Shared.release_atomic(move port_slot)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_atomic(move transient_attempts)
+        defer std.sync.Shared.release_atomic(move perm_attempts)
+        defer std.sync.Shared.release_atomic(move piece1_sends)
+        defer std.sync.Shared.release_atomic(move piece2_sends)
+        defer std.sync.Shared.release_atomic(move mirror_sends)
+        defer std.sync.Shared.release_atomic(move sl_rem_count)
+
+        scope {
+            let srv = fork {
+                let ps = port_slot.share()
+                let sf = stop_flag.share()
+                let ta = transient_attempts.share()
+                let pa = perm_attempts.share()
+                let p1 = piece1_sends.share()
+                let p2 = piece2_sends.share()
+                let ms = mirror_sends.share()
+                let sr = sl_rem_count.share()
+                defer std.sync.Shared.release_atomic(move ps)
+                defer std.sync.Shared.release_atomic(move sf)
+                defer std.sync.Shared.release_atomic(move ta)
+                defer std.sync.Shared.release_atomic(move pa)
+                defer std.sync.Shared.release_atomic(move p1)
+                defer std.sync.Shared.release_atomic(move p2)
+                defer std.sync.Shared.release_atomic(move ms)
+                defer std.sync.Shared.release_atomic(move sr)
+                w3c6_run_delivery_edge_server(ps, sf, ta, pa, p1, p2, ms, sr)
+                0u8
+            }
+            defer {
+                stop_flag.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+            let port = w3c6_wait_port(port_slot, 3_000u64)
+            assert port > 0u16
+
+            let ep = ChannelEndpoints.for_loopback("http://127.0.0.1:$port")
+            let ch_rt = ChannelRuntimeState.new(ep)
+            defer domain_channels_stop_all(move ch_rt)
+
+            // Seed connected Discord, Slack, and DingTalk channels bound to c1
+            assert domain_channels_dispatch(db, mut rt, "channels", "add",
+                "{\"platform\":\"discord\",\"name\":\"DC4\",\"token\":\"dc-tok\",\"allowedSenders\":[\"u1\"],\"conversationId\":\"c1\",\"enabled\":true,\"mirror\":true}",
+                caller, 1000i64) is .Some(.Ok { .. })
+            assert domain_channels_dispatch(db, mut rt, "channels", "add",
+                "{\"platform\":\"slack\",\"name\":\"SL4\",\"token\":\"xoxb-4\",\"appKey\":\"xapp-4\",\"allowedSenders\":[\"u1\"],\"conversationId\":\"c1\",\"enabled\":true,\"mirror\":true}",
+                caller, 1001i64) is .Some(.Ok { .. })
+            assert domain_channels_dispatch(db, mut rt, "channels", "add",
+                "{\"platform\":\"dingtalk\",\"name\":\"DT4\",\"token\":\"dt-s\",\"appKey\":\"dt-k\",\"allowedSenders\":[\"u1\"],\"conversationId\":\"c1\",\"enabled\":true,\"mirror\":true}",
+                caller, 1002i64) is .Some(.Ok { .. })
+            assert domain_channels_dispatch(db, mut rt, "channels", "add",
+                "{\"platform\":\"discord\",\"name\":\"DCMirror\",\"token\":\"dc-m\",\"allowedSenders\":[\"u1\"],\"conversationId\":\"c1\",\"enabled\":true,\"mirror\":false}",
+                caller, 1003i64) is .Some(.Ok { .. })
+            let dc_id = db.query_text("SELECT id FROM channel WHERE name = 'DC4';")?
+            let sl_id = db.query_text("SELECT id FROM channel WHERE name = 'SL4';")?
+            let dt_id = db.query_text("SELECT id FROM channel WHERE name = 'DT4';")?
+            let dcm_id = db.query_text("SELECT id FROM channel WHERE name = 'DCMirror';")?
+            ch_set_status_tx(db, dc_id, "connected", .None, 1010i64)?
+            ch_set_status_tx(db, sl_id, "connected", .None, 1010i64)?
+            ch_set_status_tx(db, dt_id, "connected", .None, 1010i64)?
+            ch_set_status_tx(db, dcm_id, "connected", .None, 1010i64)?
+
+            // Pre-arm loops in `.Connected` so poll does not need gateway WS handshakes for these unit tests
+            let evs: Vec<HostWireOutboundEvent> = []
+            let dirty: Vec<str> = []
+            let reply_ids: Vec<str> = []
+            let ids_pre: Vec<(str, str)> = [(dc_id.clone(), "discord"), (sl_id.clone(), "slack"), (dt_id.clone(), "dingtalk"), (dcm_id.clone(), "discord")]
+            for pi in 0..ids_pre.len() {
+                let (cid_p, plat_p) = ids_pre[pi]
+                let .Some(r_p) = ch_db_get(db, cid_p)? else { assert false; return }
+                ch_rt.loops.push(ChannelLoopEntry {
+                    channel_id: r_p.id, platform: r_p.platform, token: r_p.token, app_key: r_p.app_key,
+                    conversation_id: r_p.conversation_id, agent_id: r_p.agent_id, connecting_updated_at: r_p.updated_at,
+                    phase: .Connected, delay_ms: 50i64, next_action_ms: 1000i64, ws: .None, http: .None, http_kind: .Idle,
+                    discord_seq: .None, expected_account: "", slack_team_id: "", account_verified: true,
+                })
+            }
+            // Initialize runtime on empty message table
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 1100i64, mut evs, mut dirty, mut reply_ids)
+
+            // (a) `'failed'` status MUST clear `typing_sent` AND call Slack `reactions.remove`!
+            db.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, text, thinking, status, revision, mentions, data, created_at, updated_at)
+                   VALUES ('u-fail', 'c1', 1, 'message', 'user', 'hi', '', 'done', 1, '[]',
+                           '{\"channel\":{\"channelId\":\"$sl_id\",\"platform\":\"slack\",\"senderId\":\"u1\",\"senderName\":\"U1\",\"replyTo\":\"D1\",\"messageId\":\"1700.99\"}}', 1200, 1200);
+                 INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                   VALUES ('r-fail', 'c1', 2, 'message', 'agent', 'a1', '', '', 'working', 1, '[]', 'u-fail', 'u-fail', '{}', 1201, 1201);",
+            )?
+            for step in 0..20 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 1210i64 + step.to_i64() * 5i64, mut evs, mut dirty, mut reply_ids)
+                if ch_rt.typing_sent.contains("r-fail") && !domain_channels_has_pending_io(ch_rt) { break }
+                w3c6_pause_ms(5i64)
+            }
+            assert ch_rt.typing_sent.contains("r-fail")
+            db.exec("UPDATE message SET status = 'failed' WHERE id = 'r-fail';")?
+            for step in 0..30 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 1300i64 + step.to_i64() * 5i64, mut evs, mut dirty, mut reply_ids)
+                if w3c6_load(sl_rem_count) >= 1u64 && !ch_rt.typing_sent.contains("r-fail") { break }
+                w3c6_pause_ms(5i64)
+            }
+            assert !ch_rt.typing_sent.contains("r-fail")
+            assert w3c6_load(sl_rem_count) == 1u64
+
+            // (b) Transient 503 retries bounded at max 3 attempts (never infinite)!
+            db.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, text, thinking, status, revision, mentions, data, created_at, updated_at)
+                   VALUES ('u-tr', 'c1', 3, 'message', 'user', 'hi', '', 'done', 1, '[]',
+                           '{\"channel\":{\"channelId\":\"$dc_id\",\"platform\":\"discord\",\"senderId\":\"u1\",\"senderName\":\"U1\",\"replyTo\":\"ch-transient\"}}', 1400, 1400);
+                 INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                   VALUES ('r-tr', 'c1', 4, 'message', 'agent', 'a1', 'retry me', '', 'done', 1, '[]', 'u-tr', 'u-tr', '{}', 1401, 1401);",
+            )?
+            for step in 0..30 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 2000i64 + step.to_i64() * 200i64, mut evs, mut dirty, mut reply_ids)
+                w3c6_pause_ms(5i64)
+            }
+            assert w3c6_load(transient_attempts) == 3u64
+            assert ch_rt.terminal_deliveries.contains("r-tr")
+
+            // (c) Permanent 404 failure MUST NOT retry (exactly 1 attempt)!
+            db.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, text, thinking, status, revision, mentions, data, created_at, updated_at)
+                   VALUES ('u-p404', 'c1', 5, 'message', 'user', 'hi', '', 'done', 1, '[]',
+                           '{\"channel\":{\"channelId\":\"$dc_id\",\"platform\":\"discord\",\"senderId\":\"u1\",\"senderName\":\"U1\",\"replyTo\":\"ch-perm404\"}}', 8000, 8000);
+                 INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                   VALUES ('r-p404', 'c1', 6, 'message', 'agent', 'a1', 'perm fail', '', 'done', 1, '[]', 'u-p404', 'u-p404', '{}', 8001, 8001);",
+            )?
+            for step in 0..15 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 8500i64 + step.to_i64() * 200i64, mut evs, mut dirty, mut reply_ids)
+                w3c6_pause_ms(5i64)
+            }
+            assert w3c6_load(perm_attempts) == 1u64
+            assert ch_rt.terminal_deliveries.contains("r-p404")
+
+            // (d) Partial-piece resume: piece 1 succeeds, piece 2 fails once then succeeds on retry -> piece 1 sent ONLY ONCE!
+            let pad_b = std.bytes.Bytes.with_capacity(2200u64)
+            pad_b.push_str("PIECE_ONE_TAG ")
+            for _ in 0..1900 { pad_b.push_byte('a') }
+            pad_b.push_str("\nPIECE_TWO_TAG ")
+            for _ in 0..300 { pad_b.push_byte('b') }
+            let long_two_piece = pad_b.into_str_lossy()
+            let ins_p_u = db.prepare(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, text, thinking, status, revision, mentions, data, created_at, updated_at)
+                   VALUES ('u-part', 'c1', 7, 'message', 'user', 'hi', '', 'done', 1, '[]',
+                           '{\"channel\":{\"channelId\":\"$dc_id\",\"platform\":\"discord\",\"senderId\":\"u1\",\"senderName\":\"U1\",\"replyTo\":\"ch-partial\"}}', 12000, 12000);",
+            )?
+            defer ins_p_u.finalize_quiet()
+            let _ = ins_p_u.step()?
+            let ins_p_r = db.prepare(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                   VALUES ('r-part', 'c1', 8, 'message', 'agent', 'a1', ?1, '', 'done', 1, '[]', 'u-part', 'u-part', '{}', 12001, 12001);",
+            )?
+            defer ins_p_r.finalize_quiet()
+            ins_p_r.bind_text(1, long_two_piece)?
+            let _ = ins_p_r.step()?
+            for step in 0..40 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 12_100i64 + step.to_i64() * 100i64, mut evs, mut dirty, mut reply_ids)
+                if (try db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup WHERE reply_message_id = 'r-part';")) is .Ok(1i64) {
+                    break
+                }
+                w3c6_pause_ms(5i64)
+            }
+            assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup WHERE reply_message_id = 'r-part';")? == 1i64
+            assert w3c6_load(piece1_sends) == 1u64
+            assert w3c6_load(piece2_sends) == 2u64
+
+            // (e) Unsendable attachment-only reply (DingTalk lacks CH_CAP_ATTACHMENT) records error ONCE and NEVER spins!
+            db.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, text, thinking, status, revision, mentions, data, created_at, updated_at)
+                   VALUES ('u-att', 'c1', 9, 'message', 'user', 'hi', '', 'done', 1, '[]',
+                           '{\"channel\":{\"channelId\":\"$dt_id\",\"platform\":\"dingtalk\",\"senderId\":\"u1\",\"senderName\":\"U1\",\"replyTo\":\"http://127.0.0.1:$port/dt\"}}', 17000, 17000);
+                 INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                   VALUES ('r-att', 'c1', 10, 'message', 'agent', 'a1', '   ', '', 'done', 1, '[]', 'u-att', 'u-att', '{\"attachments\":[{\"id\":\"missing-att\",\"name\":\"x.bin\"}]}', 17001, 17001);",
+            )?
+            dirty.clear()
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 17_100i64, mut evs, mut dirty, mut reply_ids)
+            let .Some(dt_row) = ch_db_get(db, dt_id)? else { assert false; return }
+            assert dt_row.reply_error == .Some("No attachment could be sent")
+            assert host_vec_contains_str(dirty, "channels")
+            assert ch_rt.terminal_deliveries.contains("r-att")
+            // Subsequent poll MUST NOT rewrite DB or re-dirty `"channels"`!
+            dirty.clear()
+            domain_channels_poll(db, mut ch_rt, tmp.path(), 17_600i64, mut evs, mut dirty, mut reply_ids)
+            assert !host_vec_contains_str(dirty, "channels")
+
+            // (f) No historical `mirror = 0` backfill when `mirror` is later toggled on!
+            db.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, text, thinking, status, revision, mentions, data, created_at, updated_at)
+                   VALUES ('u-m0', 'c1', 11, 'message', 'user', 'hi', '', 'done', 1, '[]',
+                           '{\"channel\":{\"channelId\":\"$dcm_id\",\"platform\":\"discord\",\"senderId\":\"u1\",\"senderName\":\"U1\",\"replyTo\":\"ch-mirror\"}}', 18000, 18000);
+                 INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                   VALUES ('r-m0-old', 'c1', 12, 'message', 'agent', 'a1', 'old unmirrored reply', '', 'done', 1, '[]', 'u-m0', 'u-m0', '{}', 18001, 18001);",
+            )?
+            // Toggle mirror ON at 18_500 WITHOUT even polling in between!
+            assert domain_channels_dispatch(db, mut rt, "channels", "update",
+                "{\"channelId\":\"$dcm_id\",\"mirror\":true,\"enabled\":true}",
+                caller, 18_500i64) is .Some(.Ok { .. })
+            for step in 0..10 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 18_600i64 + step.to_i64() * 20i64, mut evs, mut dirty, mut reply_ids)
+                w3c6_pause_ms(5i64)
+            }
+            assert w3c6_load(mirror_sends) == 0u64
+
+            // New reply completed AFTER mirror was enabled (`updated_at = 19_000 >= 18_500`) IS delivered!
+            db.exec(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                   VALUES ('r-m1-new', 'c1', 13, 'message', 'agent', 'a1', 'fresh mirrored reply', '', 'done', 1, '[]', 'u-m0', 'u-m0', '{}', 19000, 19000);",
+            )?
+            for step in 0..30 {
+                domain_channels_poll(db, mut ch_rt, tmp.path(), 19_100i64 + step.to_i64() * 20i64, mut evs, mut dirty, mut reply_ids)
+                if w3c6_load(mirror_sends) >= 1u64 { break }
+                w3c6_pause_ms(5i64)
+            }
+            assert w3c6_load(mirror_sends) == 1u64
+        }
+    }
+}
+
+// ============================================================================
+// Test 9: Bug #5 & #6 Regression — `ChannelWsClient` Write-Failure `.Closed`,
+//         Handshake Timeout & `ch_ws_openssl_argv` Hardening
+// ============================================================================
+
+priv fn w3c6_run_stall_tcp_server(
+    port_slot: std.sync.Shared<std.sync.Atomic<u16>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 }) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => { std.sys.Net.close_quiet(move listener); return },
+    }
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let lfd = std.os.into_raw(move listener)
+    defer host_fd_close(lfd)
+    port_slot.with({ a => a.store(port, std.sync.Ordering.SeqCst) })
+
+    let held: Vec<i32> = []
+    while !stop.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+        let lf = std.os.from_raw(lfd)
+        let acc: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(lf)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move lf)
+        if move acc is .Some(cfd) {
+            held.push(std.os.into_raw(move cfd))
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    for i in 0..held.len() { host_fd_close(held[i]) }
+}
+
+test "W3C-6 Bug #5 & #6 ChannelWsClient write-failure Closed emission, handshake timeout & ch_ws_openssl_argv hardening" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. `ch_ws_openssl_argv` hostname, IPv4 & IPv6 assertions
+        let argv_host = ch_ws_openssl_argv("gateway.discord.gg", 443u16)
+        assert host_vec_contains_str(argv_host, "-nocommands")
+        assert host_vec_contains_str(argv_host, "-servername")
+        assert host_vec_contains_str(argv_host, "-verify_hostname")
+        assert host_vec_contains_str(argv_host, "gateway.discord.gg:443")
+        assert host_vec_contains_str(argv_host, "-verify_return_error")
+        assert !host_vec_contains_str(argv_host, "-verify_ip")
+
+        let argv_v4 = ch_ws_openssl_argv("127.0.0.1", 8443u16)
+        assert host_vec_contains_str(argv_v4, "-nocommands")
+        assert host_vec_contains_str(argv_v4, "-verify_ip")
+        assert host_vec_contains_str(argv_v4, "127.0.0.1:8443")
+        assert !host_vec_contains_str(argv_v4, "-verify_hostname")
+
+        let argv_v6 = ch_ws_openssl_argv("::1", 8443u16)
+        assert host_vec_contains_str(argv_v6, "-nocommands")
+        assert host_vec_contains_str(argv_v6, "-verify_ip")
+        assert host_vec_contains_str(argv_v6, "[::1]:8443")
+
+        // 2. Write-failure on `.Open` WS MUST make `send_text` return `false` AND next `poll()` emit `.Closed` once!
+        let dead_ws = ChannelWsClient {
+            transport: .Tcp { fd: -1, connecting: false },
+            phase: .Open,
+            expected_accept: "",
+            rx: std.bytes.Bytes.new(),
+            tx: std.bytes.Bytes.new(),
+            tx_off: 0u64,
+            frag: RelayWsFragmenter.new(),
+            heartbeat_interval_ms: 0i64,
+            next_heartbeat_ms: 0i64,
+            close_code: 0u16,
+            close_emitted: false,
+            handshake_deadline_ns: 0u64,
+        }
+        defer ChannelWsClient.close_and_drop(move dead_ws)
+        assert !dead_ws.send_text("{\"op\":1}")
+        assert dead_ws.phase == .Closed
+        let ev1 = dead_ws.poll()
+        assert ev1.len() == 1u64
+        assert ev1[0] is .Closed { code: 1006u16, .. }
+        // Second poll MUST NOT emit a duplicate `.Closed`!
+        let ev2 = dead_ws.poll()
+        assert ev2.is_empty()
+
+        // 3. Stalled `.Handshake` MUST time out with `.Error { detail: "WebSocket handshake timed out" }`!
+        let port_slot = std.sync.Shared.new(std.sync.Atomic.new(0u16))
+        let stop_flag = std.sync.Shared.new(std.sync.Atomic.new(false))
+        defer std.sync.Shared.release_atomic(move port_slot)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        scope {
+            let srv = fork {
+                let ps = port_slot.share()
+                let sf = stop_flag.share()
+                defer std.sync.Shared.release_atomic(move ps)
+                defer std.sync.Shared.release_atomic(move sf)
+                w3c6_run_stall_tcp_server(ps, sf)
+                0u8
+            }
+            defer {
+                stop_flag.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+            let port = w3c6_wait_port(port_slot, 3_000u64)
+            assert port > 0u16
+
+            let .Ok(ws) = move ChannelWsClient.open("ws://127.0.0.1:$port/stall", 60i64) else {
+                assert false
+                return
+            }
+            defer ChannelWsClient.close_and_drop(move ws)
+            let before_ev = ws.poll()
+            assert before_ev.is_empty()
+            w3c6_pause_ms(90i64)
+            let timeout_ev = ws.poll()
+            assert timeout_ev.len() == 1u64
+            assert timeout_ev[0] is .Error { detail: "WebSocket handshake timed out" }
+            assert ws.phase == .Closed
+            assert ws.poll().is_empty()
+        }
+    }
+}
+
+// ============================================================================
+// Test 10: Bug #7 Regression — Inbound Marks "conversations" Dirty &
+//          Disconnected Mirrored Channel Records "Account disconnected before delivery"
+// ============================================================================
+
+test "W3C-6 Bug #7 inbound marks conversations dirty & disconnected channel records replyError" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c6-bug7")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3c6_seed_base(db)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        assert domain_channels_dispatch(db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"Tg7\",\"token\":\"tok-7\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true,\"mirror\":true}",
+            caller, 1000i64) is .Some(.Ok { .. })
+        let ch_id = db.query_text("SELECT id FROM channel WHERE name = 'Tg7';")?
+        ch_set_status_tx(db, ch_id, "connected", .None, 1010i64)?
+
+        let ch_rt = ChannelRuntimeState.new(ChannelEndpoints.production())
+        defer domain_channels_stop_all(move ch_rt)
+
+        // (a) Inbound into existing conversation `c1` MUST mark `"conversations"` dirty (plus `"channels"` & `"conversations.c1"`)!
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        let reply_ids: Vec<str> = []
+        let in_msg = ChannelInbound {
+            id: "m7-1", cursor: "1", sender_id: "42", sender_name: "Alice",
+            text: "ping existing conv", reply_to: "42", quote_id: .Some("1"), files: [],
+        }
+        assert domain_channels_accept_inbound(db, mut ch_rt, tmp.path(), ch_id, in_msg, 1100i64, mut evs, mut dirty, mut reply_ids) is .Ok(())
+        assert reply_ids.len() == 1u64
+        assert host_vec_contains_str(dirty, "channels")
+        assert host_vec_contains_str(dirty, "conversations")
+        assert host_vec_contains_str(dirty, "conversations.c1")
+
+        // (b) Disconnected enabled mirrored channel MUST record `replyError = "Account disconnected before delivery"`!
+        let rid = reply_ids[0].clone()
+        db.exec("UPDATE message SET status = 'done', text = 'Ready reply' WHERE id = '$rid';")?
+        ch_set_status_tx(db, ch_id, "error", .Some("network lost"), 1200i64)?
+        // `domain_channels_verify_outbound_send` still requires `connected`
+        assert domain_channels_verify_outbound_send(db, ch_id, "c1", "42")?.is_none()
+        dirty.clear()
+        domain_channels_enqueue_deliver(mut ch_rt, rid, 1300i64)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 1300i64, mut evs, mut dirty, mut reply_ids)
+        let .Some(ch_after) = ch_db_get(db, ch_id)? else { assert false; return }
+        assert ch_after.reply_error == .Some("Account disconnected before delivery")
+        assert host_vec_contains_str(dirty, "channels")
+        assert ch_rt.terminal_deliveries.contains(rid)
     }
 }

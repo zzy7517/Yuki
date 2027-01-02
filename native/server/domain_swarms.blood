@@ -157,22 +157,23 @@ priv fn ds_cancel_queued_replies_for_conv(
     }
 }
 
-priv fn ds_ensure_conv_directory_tx(db: SqliteDb, conv_id: str, cwd: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+priv fn ds_ensure_conv_directory_tx(db: SqliteDb, conv_id: str, machine_id: str, cwd: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
     if cwd.is_empty() || !host_sql_has_table(db, "directory") || !host_sql_has_table(db, "conversation_directory") { return }
     let primary_mid = host_sql_primary_machine_id(db)?
+    let eff_mid = if machine_id.is_empty() || machine_id == "primary" { primary_mid } else { machine_id.clone() }
     let dir_id = ""
     let find = db.prepare("SELECT id FROM directory WHERE machine_id = ?1 AND path = ?2 LIMIT 1;")?
     defer find.finalize_quiet()
-    find.bind_text(1, primary_mid)?
+    find.bind_text(1, eff_mid)?
     find.bind_text(2, cwd)?
     if find.step()? is .Row {
         dir_id = find.column_text(0)?
     } else {
-        dir_id = "dir-sw-${host_str_slice(host_sha256_str("$primary_mid:$cwd"), 0, 12)}"
+        dir_id = "dir-sw-${host_str_slice(host_sha256_str("$eff_mid:$cwd"), 0, 12)}"
         let ins = db.prepare("INSERT OR IGNORE INTO directory (id, machine_id, path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4);")?
         defer ins.finalize_quiet()
         ins.bind_text(1, dir_id)?
-        ins.bind_text(2, primary_mid)?
+        ins.bind_text(2, eff_mid)?
         ins.bind_text(3, cwd)?
         ins.bind_i64(4, now_ms)?
         let _ = ins.step()?
@@ -222,45 +223,28 @@ priv fn ds_complete_task_on_swarm_done(
 ) -> Result<(), (str, str)> needs { SqliteFfi } {
     if task_id.is_empty() || !host_sql_has_table(db, "task") { return .Ok(()) }
     if host_sql_has_table(db, "task_bug_review") {
-        let br_res = try {
-            let q = db.prepare("SELECT phase, round, max_rounds, resolved_agent_id FROM task_bug_review WHERE task_id = ?1 LIMIT 1;")?
-            defer q.finalize_quiet()
-            q.bind_text(1, task_id)?
-            if q.step()? is .Row {
-                let phase = q.column_text(0)?
-                let round = q.column_i64(1)
-                let max_r = q.column_i64(2)
-                let rev_agent = q.column_text(3)?
-                if (phase == "idle" || phase == "waiting_fix") && round < max_r {
-                    let up = db.prepare("UPDATE task_bug_review SET phase = 'reviewing', round = ?2, submission = ?3, updated_at = ?4 WHERE task_id = ?1;")?
-                    defer up.finalize_quiet()
-                    up.bind_text(1, task_id)?
-                    up.bind_i64(2, round + 1)?
-                    up.bind_text(3, summary)?
-                    up.bind_i64(4, now_ms)?
-                    let _ = up.step()?
-                    if host_sql_has_table(db, "task_run") {
-                        let rid = "trun-br-${host_str_slice(host_sha256_str("$task_id:$round:$now_ms"), 0, 10)}"
-                        let ins = db.prepare(
-                            "INSERT OR IGNORE INTO task_run (id, task_id, machine_id, agent_id, status, waits_for_deps, role, created_at)
-                             SELECT ?1, id, machine_id, ?2, 'queued', 0, 'bug_review', ?3 FROM task WHERE id = ?4;",
-                        )?
-                        defer ins.finalize_quiet()
-                        ins.bind_text(1, rid)?
-                        ins.bind_text(2, rev_agent)?
-                        ins.bind_i64(3, now_ms)?
-                        ins.bind_text(4, task_id)?
-                        let _ = ins.step()?
-                    }
-                    return .Ok(())
-                }
-                if phase == "reviewing" {
-                    return .Ok(())
-                }
+        let br_res: Result<bool, ServerError> = try {
+            if dt_br_begin_tx(db, task_id, summary, now_ms)? is .Some(_) {
+                let ut = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2 AND status = 'todo';")?
+                defer ut.finalize_quiet()
+                ut.bind_i64(1, now_ms)?
+                ut.bind_text(2, task_id)?
+                let _ = ut.step()?
+                true
+            } else {
+                let cur_phase = host_sql_query_opt_text_1(
+                    db,
+                    "SELECT phase FROM task_bug_review WHERE task_id = ?1 LIMIT 1;",
+                    task_id,
+                )?
+                cur_phase == .Some("reviewing")
             }
-            ()
         }
-        if br_res is .Err(err) { return .Err(("db_error", err.format())) }
+        match br_res {
+            .Ok(true) => return .Ok(()),
+            .Ok(false) => (),
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
     }
     let upd_res = try {
         let up = db.prepare("UPDATE task SET status = 'in_review', updated_at = ?2 WHERE id = ?1 AND status IN ('todo', 'in_progress');")?
@@ -268,6 +252,9 @@ priv fn ds_complete_task_on_swarm_done(
         up.bind_text(1, task_id)?
         up.bind_i64(2, now_ms)?
         let _ = up.step()?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_sync_task(db, task_id, now_ms)?
+        }
     }
     if upd_res is .Err(err) { return .Err(("db_error", err.format())) }
     .Ok(())
@@ -490,18 +477,70 @@ pub fn domain_swarms_bind_task_coordinator(
     }
 
     let next_run = state.task_run_id != eff_run_id
+    // Check if `eff_run_id` is a continuation wake run (`continues_run_id IS NOT NULL`) so we
+    // preserve the coordinator's live ACP session continuity instead of clobbering `session_id`
+    // (or reset `coordinator_skill_injected` when a genuinely fresh non-continuation session starts).
+    let continues_run_opt: Option<str> = if host_sql_has_table(db, "task_run") {
+        match try host_sql_query_opt_text_1(
+            db,
+            "SELECT continues_run_id FROM task_run WHERE id = ?1 LIMIT 1;",
+            eff_run_id,
+        ) {
+            .Ok(.Some(cr)) if !cr.is_empty() => .Some(cr),
+            _ => .None,
+        }
+    } else { .None }
+    let continued_sid_opt: Option<str> = match continues_run_opt {
+        .Some(crid) => {
+            if host_sql_has_table(db, "session") {
+                match try {
+                    let ps = db.prepare(
+                        "SELECT s.id FROM task_run tr JOIN session s ON s.id = tr.session_id
+                         WHERE tr.id = ?1 AND s.task_id = ?2 AND s.retired = 0 AND s.purpose = 'task'
+                         LIMIT 1;",
+                    )?
+                    defer ps.finalize_quiet()
+                    ps.bind_text(1, crid)?
+                    ps.bind_text(2, tid)?
+                    if ps.step()? is .Row { Option<str>.Some(ps.column_text(0)?) } else { Option<str>.None }
+                } {
+                    .Ok(s) => s,
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    let is_continuation = continues_run_opt.is_some()
     state.task_run_id = eff_run_id.clone()
     state.project_id = project_id.clone()
     state.machine_id = machine_id.clone()
     if state.task_cwd.is_empty() || next_run || state.task_cwd != eff_cwd { state.task_cwd = eff_cwd.clone() }
     let coord_conv = match existing_conv_opt { .Some(c) => c.clone(), .None => "" }
-    let coord_sid = "sess-$eff_run_id"
+    let coord_sid = match continued_sid_opt { .Some(cs) => cs.clone(), .None => "sess-$eff_run_id" }
     for i in 0..state.members.len() {
         if state.members[i].role is .Coordinator {
             if !coord_conv.is_empty() { state.members[i].conversation_id = coord_conv.clone() }
             else { coord_conv = state.members[i].conversation_id.clone() }
-            if next_run || state.members[i].session_id.is_empty() { state.members[i].session_id = coord_sid.clone() }
-            else { coord_sid = state.members[i].session_id.clone() }
+            if is_continuation {
+                if continued_sid_opt is .Some(cs) {
+                    state.members[i].session_id = cs.clone()
+                    coord_sid = cs.clone()
+                } else if !state.members[i].session_id.is_empty() {
+                    coord_sid = state.members[i].session_id.clone()
+                } else {
+                    state.members[i].session_id = coord_sid.clone()
+                }
+            } else if next_run || state.members[i].session_id.is_empty() {
+                if next_run && state.members[i].session_id != coord_sid {
+                    state.coordinator_skill_injected = false
+                }
+                state.members[i].session_id = coord_sid.clone()
+            } else {
+                coord_sid = state.members[i].session_id.clone()
+            }
             if next_run || state.members[i].agent_id.is_empty() { state.members[i].agent_id = agent_id.clone() }
             if next_run || state.members[i].cwd.is_empty() || state.members[i].cwd != eff_cwd { state.members[i].cwd = eff_cwd.clone() }
             if next_run || state.members[i].dir_identity.is_none() { state.members[i].dir_identity = dir_id_opt }
@@ -695,7 +734,7 @@ pub fn domain_swarms_probe_member(
         }
     }
     let has_open_task_q = is_task_coord && host_sql_has_table(db, "task_question") && (
-        match try host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_question WHERE task_id = ?1 AND answered_at IS NULL;", state.task_id) {
+        match try host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_question WHERE task_id = ?1 AND status = 'pending';", state.task_id) {
             .Ok(.Some(n)) => n > 0, _ => false,
         }
     )
@@ -910,7 +949,7 @@ priv fn ds_revive_worker(
         ins.bind_text(5, state.id)?
         ins.bind_i64(6, now_ms)?
         let _ = ins.step()?
-        ds_ensure_conv_directory_tx(db, new_conv, eff_cwd, now_ms)?
+        ds_ensure_conv_directory_tx(db, new_conv, state.machine_id, eff_cwd, now_ms)?
         if host_sql_has_table(db, "session") {
             let _ = host_db_ensure_session(db, HostEnsureSessionInput {
                 session_id: new_sess.clone(),
@@ -1555,7 +1594,7 @@ pub fn domain_swarms_spawn_worker(
                 ins_c.bind_text(5, state.id)?
                 ins_c.bind_i64(6, now_ms)?
                 let _ = ins_c.step()?
-                ds_ensure_conv_directory_tx(db, conv_id, wc_cwd, now_ms)?
+                ds_ensure_conv_directory_tx(db, conv_id, state.machine_id, wc_cwd, now_ms)?
                 if host_sql_has_table(db, "session") {
                     let _ = host_db_ensure_session(db, HostEnsureSessionInput {
                         session_id: sess_id.clone(),

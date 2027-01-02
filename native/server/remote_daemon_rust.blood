@@ -1470,10 +1470,18 @@ pub fn remote_rust_inject_session_start(
 
     // Inspect original payload for isolated-profile flags & strict caller `blood.envPairs`.
     // Fail-closed: malformed `envPairs` or isolated profile with empty `envPairs` returns `.None`.
+    let has_non_null_profile = match acp_json_opt_field(orig_params, "profile") {
+        .Some(pf) => acp_json_kind_or_null(pf) != .Null,
+        .None => false,
+    }
     let is_isolated_profile = acp_json_opt_str(orig_params, "profileId").is_some()
-        || acp_json_opt_field(orig_params, "profile").is_some()
+        || has_non_null_profile
     if acp_json_opt_field(orig_params, "options") is .Some(opts_c) {
-        if acp_json_opt_str(opts_c, "profileId").is_some() || acp_json_opt_field(opts_c, "profile").is_some() {
+        let opt_has_profile = match acp_json_opt_field(opts_c, "profile") {
+            .Some(pf) => acp_json_kind_or_null(pf) != .Null,
+            .None => false,
+        }
+        if acp_json_opt_str(opts_c, "profileId").is_some() || opt_has_profile {
             is_isolated_profile = true
         }
     }

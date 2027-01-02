@@ -1088,6 +1088,97 @@ pub fn domain_collab_speak_for(
     }
 }
 
+/// One pending collaboration answering turn ready for `host_api_dispatch_ready` (`#29` #1).
+pub struct CollabPendingTurn {
+    pub request_id: str
+    pub session_id: str
+    pub turn_id: str
+    pub conversation_id: Option<str>
+    pub project_id: str
+    pub agent_id: str
+    pub machine_id: str
+    pub runtime_id: str
+    pub profile_id: Option<str>
+    pub model: str
+    pub config_version: u64
+    pub cwd: str
+    pub prompt: str
+}
+
+/// Lists every `agent_request(status='working')` whose `execution_dispatch` (`collab-turn-<id>`)
+/// is still `'pending'` and whose session does not already have an active turn in `rt.sessions`.
+/// Driven by `host_api_dispatch_ready` so `request_agent` and `domain_collab_recover_on_boot`
+/// execute answering turns through `api_dispatch_acp_turn` (`#29` #1).
+pub fn domain_collab_list_pending_turns(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+) -> Vec<CollabPendingTurn> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<CollabPendingTurn> = []
+    if !host_sql_has_table(db, "agent_request") || !host_sql_has_table(db, "execution_dispatch") {
+        return out
+    }
+    let primary_mid = host_sql_primary_machine_id(db)?
+    let s = db.prepare(
+        "SELECT ar.id, ar.to_project_id, ar.to_agent_id, ar.to_conversation_id,
+                a.runtime, COALESCE(a.model, 'acp-default'), COALESCE(a.machine_id, ''), a.profile_id, a.updated_at,
+                COALESCE(sess.cwd, '')
+         FROM agent_request ar
+         JOIN execution_dispatch ed ON ed.turn_id = ('collab-turn-' || ar.id) AND ed.phase = 'pending'
+         JOIN agent a ON a.id = ar.to_agent_id AND a.deleted_at IS NULL
+         LEFT JOIN session sess ON sess.id = ('collab-sess-' || ar.id)
+         WHERE ar.status = 'working' AND ar.to_project_id IS NOT NULL
+         ORDER BY ar.created_at ASC, ar.id ASC;",
+    )?
+    defer s.finalize_quiet()
+    let rows: Vec<(str, str, str, Option<str>, str, str, str, Option<str>, i64, str)> = []
+    while s.step()? is .Row {
+        rows.push((
+            s.column_text(0)?,
+            s.column_text(1)?,
+            s.column_text(2)?,
+            s.column_text_opt(3)?,
+            s.column_text(4)?,
+            s.column_text(5)?,
+            s.column_text(6)?,
+            s.column_text_opt(7)?,
+            s.column_i64(8),
+            s.column_text(9)?,
+        ))
+    }
+    for i in 0..rows.len() {
+        let (req_id, to_pid, to_aid, to_cid, runtime, model, ag_mid_raw, profile_id, ag_updated, sess_cwd) = rows[i]
+        let sess_id = "collab-sess-$req_id"
+        let turn_id = "collab-turn-$req_id"
+        let already_live = for si in 0..rt.sessions.len() {
+            if rt.sessions[si].session_id == sess_id && rt.sessions[si].active_turn_id.is_some() {
+                break true
+            }
+        } else { false }
+        if already_live { continue }
+        let .Some(req) = domain_collab_open_request(db, req_id)? else { continue }
+        let eff_mid = if ag_mid_raw.is_empty() { primary_mid.clone() } else { ag_mid_raw.clone() }
+        let cwd = if !sess_cwd.is_empty() { sess_cwd.clone() } else { collab_resolve_project_cwd(db, to_pid, eff_mid, rt.default_cwd)? }
+        let prompt = domain_collab_build_prompt(db, req)?
+        let cfg_ver = if ag_updated > 0i64 { ag_updated.to_u64() } else { 1u64 }
+        out.push(CollabPendingTurn {
+            request_id: req_id.clone(),
+            session_id: sess_id,
+            turn_id,
+            conversation_id: to_cid.clone(),
+            project_id: to_pid.clone(),
+            agent_id: to_aid.clone(),
+            machine_id: eff_mid,
+            runtime_id: runtime.clone(),
+            profile_id: profile_id.clone(),
+            model: model.clone(),
+            config_version: cfg_ver,
+            cwd,
+            prompt,
+        })
+    }
+    out
+}
+
 /// Settles a collaboration answering turn when `speakFor` completes (`AgentCollaboration.#run`).
 /// - When `closing` is true, leaves the row untouched so `domain_collab_recover_on_boot` settles it.
 /// - When already `cancelled`, does nothing (cancel already told the asker if needed).

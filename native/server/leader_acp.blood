@@ -263,6 +263,8 @@ priv fn codex_turn_failure(params: std.json.Cursor) -> str {
 priv fn LeaderPeer.reject(mut peer: LeaderPeer, reason: str) needs { std.sys.Stdio } {
     acp_cli_reply_err(peer.pending,-32000,reason)
     peer.pending = ""
+    peer.turn = ""
+    peer.claude_steps = .None
     peer.retry_deadline_ms = 0
 }
 
@@ -279,8 +281,11 @@ priv fn LeaderPeer.read(mut peer: LeaderPeer, wait: u64) -> Option<str> fails { 
         let got = try {
             peer.child.read_stdout_within(mut peer.output,wait)?
         } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => return .None,
-            err => fail io_err("Leader CLI read",err),
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } => return .None,
+            err => {
+                if err.is_interrupted() { return .None }
+                fail io_err("Leader CLI read",err)
+            },
         }
         if got == 0 { fail ServerError.Process { detail: "Leader CLI closed stdout" } }
     }
@@ -508,16 +513,31 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
             leader_emit_usage(peer.session, .None, totals, used_opt, size_opt)
         }
         if acp_json_bool_or(msg, "is_error", true) || ext_str(msg, "subtype") != "success" {
-            fail ServerError.Process { detail: "Claude Leader turn failed" }
+            let err_detail = acp_json_opt_str(msg, "result") ?? "Claude Leader turn failed"
+            peer.reject(if err_detail.trim().is_empty() { "Claude Leader turn failed" } else { err_detail })
+            return
         }
         if !peer.streamed { leader_emit_text(peer.session, ext_str(msg, "result")) }
     } else {
         if acp_json_opt_field(msg, "id") is .Some(id) {
             if ext_raw(id) != peer.pending { return }
-            let .Some(result) = acp_json_opt_field(msg, "result") else { fail ServerError.Process { detail: "Codex Leader rejected turn" } }
-            let .Some(turn) = acp_json_opt_field(result, "turn") else { fail ServerError.Process { detail: "Missing Leader turn" } }
+            let .Some(result) = acp_json_opt_field(msg, "result") else {
+                let err_msg = match acp_json_opt_field(msg, "error") {
+                    .Some(e) => acp_json_opt_str(e, "message") ?? "Codex Leader rejected turn",
+                    .None => "Codex Leader rejected turn",
+                }
+                peer.reject(err_msg)
+                return
+            }
+            let .Some(turn) = acp_json_opt_field(result, "turn") else {
+                peer.reject("Missing Leader turn")
+                return
+            }
             peer.turn = ext_str(turn, "id")
-            if peer.turn.is_empty() { fail ServerError.Process { detail: "Missing Leader turn id" } }
+            if peer.turn.is_empty() {
+                peer.reject("Missing Leader turn id")
+                return
+            }
             return
         }
         let .Some(params) = acp_json_opt_field(msg, "params") else { return }
@@ -693,7 +713,29 @@ priv fn leader_loop(mut peer: LeaderPeer, mut input: std.bytes.Bytes, mut poll: 
             input.consume(consumed)
             let msg = std.json.Cursor.new(line)
             let method = ext_str(msg,"method")
-            if method == "session/cancel" { return }
+            if method == "session/cancel" {
+                if !peer.pending.is_empty() {
+                    if !peer.claude && !peer.turn.is_empty() {
+                        let sid = std.json.encode<str>(peer.session)
+                        let tid = std.json.encode<str>(peer.turn)
+                        match try peer.send("{\"id\":\"cancel\",\"method\":\"turn/interrupt\",\"params\":{\"threadId\":$sid,\"turnId\":$tid}}") {
+                            .Ok(_) | .Err(_) => (),
+                        }
+                    } else if peer.claude {
+                        match try peer.send("{\"type\":\"control_request\",\"request_id\":\"cancel\",\"request\":{\"subtype\":\"interrupt\"}}") {
+                            .Ok(_) | .Err(_) => (),
+                        }
+                    }
+                    acp_cli_reply_ok(peer.pending, "{\"stopReason\":\"cancelled\"}")
+                    peer.pending = ""
+                    peer.turn = ""
+                    peer.retry_deadline_ms = 0
+                    peer.streamed = false
+                    peer.streamed_thinking = false
+                    peer.claude_steps = .None
+                }
+                continue
+            }
             let .Some(id) = acp_json_opt_field(msg,"id") else { continue }
             let .Some(params) = acp_json_opt_field(msg,"params") else { continue }
             if method == "session/prompt" {

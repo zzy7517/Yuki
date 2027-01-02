@@ -382,6 +382,7 @@ priv fn art_dom_extract_lib_name(path: str) -> Option<str> {
 priv fn art_dom_handle_resource(
     db: SqliteDb,
     data_dir: str,
+    mut script_cache: ArtScriptCache,
     doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
@@ -430,34 +431,81 @@ priv fn art_dom_handle_resource(
         return .Err { message: "expected a safe relative artifact path", problem_code: .Some("bad_path") }
     }
     let comps = art_dom_parse_companions(v.files_json)
-    let ct: Option<str> = if path == v.filename {
-        .Some(v.content_type.clone())
-    } else {
-        let found: Option<str> = .None
-        for i in 0..comps.len() {
-            if comps[i].path == path {
-                found = .Some(comps[i].content_type.clone())
-                break
-            }
-        }
-        found
-    }
-    let .Some(content_type) = ct else {
+    let .Some(content_type) = art_dom_resolve_manifest_file(v, path) else {
         return .Err { message: "No such artifact resource: $path", problem_code: .Some("not_found") }
     }
     let rel = "artifacts/$artifact_id/v${v.version}/$path"
-    let raw_bytes = match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
-        .Ok(b) => move b,
-        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
-    }
     let lower_p = host_ascii_lower(path)
+    let is_compiled = art_is_compiled_script_path(path)
     let module_script = is_module && (lower_p.ends_with(".js") || lower_p.ends_with(".mjs"))
-    let needs_compile = art_is_compiled_script_path(path) || module_script
-    let (bytes, final_ct) = if needs_compile {
+    let needs_compile = is_compiled || module_script
+    let start = offset.to_u64()
+
+    // Fast path for compiled single-file scripts: symlink-safe `lstat` validation + stat-tagged
+    // cache slice avoids re-reading, UTF-8-scanning, and SHA-256-hashing 512 KiB+ on chunk 1+.
+    let full_and_stat: Option<(str, std.sys.Stat)> = if is_compiled {
+        let full = match art_dom_resolve_safe_path(data_dir, rel, false) {
+            .Ok(p) => p,
+            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let st = match try std.sys.Fs.lstat(full) {
+            .Ok(s) => s,
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err { message: "there is no such artifact file", problem_code: .Some("not_found") },
+            .Err(err) => return .Err { message: "the artifact file could not be read: ${err.kind.message()}", problem_code: .Some("unreadable") },
+        }
+        if !(st.kind is .File) || st.nlink < 1 {
+            return .Err { message: "refusing symlink or non-regular artifact file", problem_code: .Some("bad_path") }
+        }
+        if st.len > ART_DOM_MAX_BINARY_BYTES {
+            return .Err { message: "artifact exceeds maximum size", problem_code: .Some("artifact_too_large") }
+        }
+        if art_jsx_cache_slice_by_stat(mut script_cache, full, st, start, ART_DOM_CHUNK_BYTES) is .Some((total, chunk)) {
+            let end = start + chunk.len()
+            let b64 = if !chunk.is_empty() { host_base64_encode(chunk.view_of()) } else { "" }
+            let w = std.json.Writer.with_capacity(192 + b64.len())
+            w.begin_object()
+            w.field_str("data", b64)
+            w.field_u64("offset", start)
+            w.field_u64("nextOffset", end)
+            w.field_u64("size", total)
+            w.field_str("contentType", "text/javascript; charset=utf-8")
+            w.field_str("name", path)
+            w.field_bool("done", end >= total)
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
+        .Some((full, st))
+    } else {
+        .None
+    }
+
+    let raw_bytes = match full_and_stat {
+        .Some((full, st)) => {
+            let buf = std.bytes.Bytes.with_capacity(st.len)
+            if (try std.sys.Fs.read_into(full, mut buf)) is .Err(err) {
+                return .Err { message: "the artifact file could not be read: ${err.kind.message()}", problem_code: .Some("unreadable") }
+            }
+            move buf
+        },
+        .None => match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
+            .Ok(b) => move b,
+            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+        },
+    }
+    let (total, end, b64, final_ct) = if needs_compile {
         let src = raw_bytes.into_str_lossy()
         let uses_comp = art_uses_companion_scripts(src)
-        if module_script && !uses_comp && !art_is_compiled_script_path(path) {
-            (host_str_bytes(src), content_type)
+        if module_script && !uses_comp && !is_compiled {
+            let t = src.len()
+            let e = if start >= t { t } else if start + ART_DOM_CHUNK_BYTES < t { start + ART_DOM_CHUNK_BYTES } else { t }
+            let enc = if start < e {
+                let chunk = std.bytes.Bytes.with_capacity(e - start)
+                chunk.push_str_range(src, start, e - start)
+                host_base64_encode(chunk.view_of())
+            } else {
+                ""
+            }
+            (t, e, enc, content_type)
         } else {
             let comp_srcs: Vec<(str, str)> = []
             if uses_comp {
@@ -470,19 +518,26 @@ priv fn art_dom_handle_resource(
                     }
                 }
             }
-            let cache = ArtScriptCache.new()
-            match art_compile_script(path, src, comp_srcs, mut cache) {
-                .Ok(code) => (host_str_bytes(code), "text/javascript; charset=utf-8"),
+            match art_compile_script_chunk(path, src, comp_srcs, mut script_cache, start, ART_DOM_CHUNK_BYTES) {
+                .Ok((t, chunk, cache_key)) => {
+                    if !uses_comp {
+                        if full_and_stat is .Some((full, st)) {
+                            art_jsx_cache_record_stat(mut script_cache, full, st, cache_key)
+                        }
+                    }
+                    let e = start + chunk.len()
+                    let enc = if !chunk.is_empty() { host_base64_encode(chunk.view_of()) } else { "" }
+                    (t, e, enc, "text/javascript; charset=utf-8")
+                },
                 .Err((m, c)) => return .Err { message: m, problem_code: .Some(c) },
             }
         }
     } else {
-        (move raw_bytes, content_type)
+        let t = raw_bytes.len()
+        let e = if start >= t { t } else if start + ART_DOM_CHUNK_BYTES < t { start + ART_DOM_CHUNK_BYTES } else { t }
+        let enc = if start < e { host_base64_encode(raw_bytes.view_range(start, e)) } else { "" }
+        (t, e, enc, content_type)
     }
-    let total = bytes.len()
-    let start = offset.to_u64()
-    let end = if start >= total { total } else if start + ART_DOM_CHUNK_BYTES < total { start + ART_DOM_CHUNK_BYTES } else { total }
-    let b64 = if start < end { host_base64_encode(bytes.view_range(start, end)) } else { "" }
     let w = std.json.Writer.with_capacity(192 + b64.len())
     w.begin_object()
     w.field_str("data", b64)
@@ -856,33 +911,352 @@ priv fn art_dom_db_read_rev(data_dir: str, artifact_id: str) -> i64 needs { Sqli
     }
 }
 
-/// Long-polls up to `timeout_ms` (default 4000ms) until `data.db` revision advances past `base_rev`,
-/// enforcing the 32 concurrent subscriber cap (`db.ts:367-385`).
-pub fn art_dom_db_watch_wait(
-    data_dir: str,
-    artifact_id: str,
-    base_rev: i64,
-    timeout_ms: u64,
-    active_subs: u64,
-) -> Result<i64, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
-    if active_subs >= ART_DOM_WATCH_MAX_SUBS {
-        return .Err(("Too many subscriptions", "rate_limited"))
+/// Non-blocking `watch` subscriber state for per-artifact isolated `data.db` (`db.ts:367-385`).
+pub struct ArtDbWatchWaiter {
+    pub conn_id: u64
+    pub request_id: str
+    pub artifact_id: str
+    pub base_rev: i64
+    pub deadline_ms: i64
+}
+
+pub struct ArtDbWatchPending {
+    pub artifact_id: str
+    pub base_rev: i64
+    pub timeout_ms: u64
+}
+
+pub struct ArtDbWatchSettled {
+    pub conn_id: u64
+    pub request_id: str
+    pub revision: i64
+}
+
+pub struct ArtDbWatchRegistry {
+    pub waiters: Vec<ArtDbWatchWaiter>
+    pub settled: Vec<ArtDbWatchSettled>
+    pub last_pending: Option<ArtDbWatchPending>
+}
+
+pub fn ArtDbWatchRegistry.new() -> ArtDbWatchRegistry {
+    ArtDbWatchRegistry { waiters: [], settled: [], last_pending: .None }
+}
+
+pub fn ArtDbWatchRegistry.has_waiters(w: ArtDbWatchRegistry) -> bool {
+    !w.waiters.is_empty() || !w.settled.is_empty()
+}
+
+pub fn art_watch_active_count(w: ArtDbWatchRegistry, artifact_id: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..w.waiters.len() {
+        if w.waiters[i].artifact_id == artifact_id { n += 1u64 }
     }
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    loop {
-        let cur = art_dom_db_read_rev(data_dir, artifact_id)
-        if cur != base_rev { return .Ok(cur) }
-        if std.sys.Clock.now() >= deadline { return .Ok(base_rev) }
-        std.sys.Clock.sleep(std.time.millis(25))
+    n
+}
+
+/// Consumes a deferred `watch` registration recorded during `domain_artifacts_dispatch`.
+/// Returns `true` when the WS call should stay pending until write wakeup or 4s deadline.
+pub fn art_watch_take_pending(
+    mut w: ArtDbWatchRegistry,
+    conn_id: u64,
+    request_id: Option<str>,
+    now_ms: i64,
+) -> bool {
+    let pend = std.mem.replace(mut w.last_pending, .None)
+    let .Some(p) = move pend else { return false }
+    let .Some(rid) = request_id else { return false }
+    if rid.is_empty() { return false }
+    if art_watch_active_count(w, p.artifact_id) >= ART_DOM_WATCH_MAX_SUBS {
+        return false
+    }
+    w.waiters.push(ArtDbWatchWaiter {
+        conn_id,
+        request_id: rid.clone(),
+        artifact_id: p.artifact_id,
+        base_rev: p.base_rev,
+        deadline_ms: now_ms + p.timeout_ms.to_i64(),
+    })
+    true
+}
+
+/// Immediately wakes all non-blocking `watch` waiters on `artifact_id` whose `base_rev != new_rev`.
+pub fn art_watch_notify_write(
+    mut w: ArtDbWatchRegistry,
+    artifact_id: str,
+    new_rev: i64,
+) {
+    if w.waiters.is_empty() { return }
+    let active = std.mem.replace(mut w.waiters, [])
+    for waiter in move active {
+        if waiter.artifact_id == artifact_id && waiter.base_rev != new_rev {
+            w.settled.push(ArtDbWatchSettled {
+                conn_id: waiter.conn_id,
+                request_id: waiter.request_id,
+                revision: new_rev,
+            })
+        } else {
+            w.waiters.push(move waiter)
+        }
     }
 }
 
-priv fn art_dom_db_exec_request(
+/// Removes all pending `watch` waiters belonging to a closed WebSocket connection.
+pub fn art_watch_drop_conn(mut w: ArtDbWatchRegistry, conn_id: u64) {
+    if !w.waiters.is_empty() {
+        let active = std.mem.replace(mut w.waiters, [])
+        for waiter in move active {
+            if waiter.conn_id != conn_id {
+                w.waiters.push(move waiter)
+            }
+        }
+    }
+    if !w.settled.is_empty() {
+        let done = std.mem.replace(mut w.settled, [])
+        for item in move done {
+            if item.conn_id != conn_id {
+                w.settled.push(move item)
+            }
+        }
+    }
+}
+
+/// Settles and removes any active `watch` waiters on a soft-deleted artifact.
+pub fn art_watch_cancel_artifact(mut w: ArtDbWatchRegistry, artifact_id: str) {
+    if w.waiters.is_empty() { return }
+    let active = std.mem.replace(mut w.waiters, [])
+    for waiter in move active {
+        if waiter.artifact_id == artifact_id {
+            w.settled.push(ArtDbWatchSettled {
+                conn_id: waiter.conn_id,
+                request_id: waiter.request_id,
+                revision: waiter.base_rev,
+            })
+        } else {
+            w.waiters.push(move waiter)
+        }
+    }
+}
+
+/// Drains write-woken and deadline-expired `watch` waiters without ever sleeping.
+pub fn art_watch_poll_settled(
+    data_dir: str,
+    mut w: ArtDbWatchRegistry,
+    now_ms: i64,
+) -> Vec<ArtDbWatchSettled> needs { SqliteFfi, std.sys.Fs } {
+    let out = std.mem.replace(mut w.settled, [])
+    if w.waiters.is_empty() { return out }
+    let checked_revs: Map<str, i64> = Map.new()
+    let active = std.mem.replace(mut w.waiters, [])
+    for waiter in move active {
+        if now_ms >= waiter.deadline_ms {
+            let cur = match checked_revs.lookup(waiter.artifact_id) {
+                .Some(r) => r,
+                .None => {
+                    let r = art_dom_db_read_rev(data_dir, waiter.artifact_id)
+                    checked_revs.insert(waiter.artifact_id.clone(), r)
+                    r
+                },
+            }
+            out.push(ArtDbWatchSettled {
+                conn_id: waiter.conn_id,
+                request_id: waiter.request_id,
+                revision: cur,
+            })
+        } else {
+            w.waiters.push(move waiter)
+        }
+    }
+    out
+}
+
+priv struct ArtDbReadPlan {
+    where_clause: str
+    order_clause: str
+    bind_params: Vec<str>
+    limit: i64
+    offset: i64
+}
+
+/// Shared validator and SQL builder for `get`/`list`/`query` used identically on both empty
+/// (no `data.db` yet) and populated document stores (`db.ts:165-260`).
+priv fn art_dom_db_plan_read(
+    action: str,
+    req: std.json.Cursor,
+) -> Result<ArtDbReadPlan, HostApiCallResult> {
+    let limit = if action == "get" { 1i64 } else { acp_json_opt_i64(req, "limit") ?? 100i64 }
+    let offset = if action == "get" { 0i64 } else { acp_json_opt_i64(req, "offset") ?? 0i64 }
+    if limit < 1i64 || limit > 1000i64 || offset < 0i64 || offset > ART_DOM_DB_MAX_DOCS {
+        return .Err(.Err { message: "Invalid pagination", problem_code: .Some("bad_args") })
+    }
+    let where_sql = std.bytes.Bytes.with_capacity(128)
+    let order_sql = std.bytes.Bytes.with_capacity(64)
+    let bind_params: Vec<str> = []
+
+    if action == "get" {
+        let p = acp_json_opt_str(req, "path") ?? ""
+        if art_dom_db_check_path(p, true) is .Err(msg) {
+            return .Err(.Err { message: msg, problem_code: .Some("bad_args") })
+        }
+        where_sql.push_str(" WHERE path = ?1")
+        bind_params.push(p)
+    } else if action == "query" {
+        let col = acp_json_opt_str(req, "path") ?? ""
+        if art_dom_db_check_path(col, false) is .Err(msg) {
+            return .Err(.Err { message: msg, problem_code: .Some("bad_args") })
+        }
+        where_sql.push_str(" WHERE collection = ?1")
+        bind_params.push(col)
+        if acp_json_opt_field(req, "where") is .Some(w_cur) && acp_json_kind_or_null(w_cur) != .Null {
+            if acp_json_kind_or_null(w_cur) != .Array {
+                return .Err(.Err { message: "Invalid query constraints", problem_code: .Some("bad_args") })
+            }
+            let warr = w_cur
+            let wcount: u64 = 0
+            loop {
+                let .Some(fl) = acp_json_next_elem(mut warr) else { break }
+                wcount += 1
+                if wcount > 10u64 {
+                    return .Err(.Err { message: "Invalid query constraints", problem_code: .Some("bad_args") })
+                }
+                if acp_json_kind_or_null(fl) != .Object {
+                    return .Err(.Err { message: "Missing query value", problem_code: .Some("bad_args") })
+                }
+                let field = acp_json_opt_str(fl, "field") ?? ""
+                let op = acp_json_opt_str(fl, "op") ?? ""
+                let .Some(val_c) = acp_json_opt_field(fl, "value") else {
+                    return .Err(.Err { message: "Missing query value", problem_code: .Some("bad_args") })
+                }
+                if !art_dom_db_valid_field_path(field) {
+                    return .Err(.Err { message: "Invalid query field", problem_code: .Some("bad_args") })
+                }
+                if art_dom_json_check_depth(val_c, 0u64) is .Err(msg) {
+                    return .Err(.Err { message: msg, problem_code: .Some("bad_args") })
+                }
+                let vr = match try val_c.raw() {
+                    .Ok(r) => r,
+                    .Err(_) => return .Err(.Err { message: "Invalid query value", problem_code: .Some("bad_args") }),
+                }
+                if vr.len > 8192u64 {
+                    return .Err(.Err { message: "Query value too large", problem_code: .Some("bad_args") })
+                }
+                let vb = std.bytes.Bytes.with_capacity(vr.len)
+                vb.push_bytes(vr)
+                let val_str = vb.into_str_lossy()
+                let vkind = acp_json_kind_or_null(val_c)
+                let jpath = "'$.$field'"
+                let p_idx = bind_params.len() + 1
+                bind_params.push(val_str)
+                where_sql.push_str(" AND json_type(body, $jpath) IS NOT NULL")
+                if op == "==" {
+                    where_sql.push_str(" AND (body -> $jpath) IS json(?$p_idx)")
+                } else if op == "!=" {
+                    where_sql.push_str(" AND (body -> $jpath) IS NOT json(?$p_idx)")
+                } else if op == ">" || op == "<" || op == ">=" || op == "<=" {
+                    if vkind != .Number && vkind != .Str {
+                        return .Err(.Err { message: "Ordered filters compare numbers or strings", problem_code: .Some("bad_args") })
+                    }
+                    if vkind == .Str {
+                        where_sql.push_str(" AND json_type(body, $jpath) = 'text'")
+                    } else {
+                        where_sql.push_str(" AND json_type(body, $jpath) IN ('real','integer')")
+                    }
+                    where_sql.push_str(" AND json_extract(body, $jpath) $op json_extract(?$p_idx, '$')")
+                } else if op == "in" || op == "not-in" {
+                    if vkind != .Array {
+                        return .Err(.Err { message: "Expected 1 to 30 query values", problem_code: .Some("bad_args") })
+                    }
+                    let in_arr = val_c
+                    let in_cnt: u64 = 0
+                    loop {
+                        let .Some(_) = acp_json_next_elem(mut in_arr) else { break }
+                        in_cnt += 1
+                        if in_cnt > 30u64 { break }
+                    }
+                    if in_cnt == 0u64 || in_cnt > 30u64 {
+                        return .Err(.Err { message: "Expected 1 to 30 query values", problem_code: .Some("bad_args") })
+                    }
+                    let kw = if op == "in" { "IN" } else { "NOT IN" }
+                    where_sql.push_str(" AND (body -> $jpath) $kw (SELECT j.json -> j.fullkey FROM json_each(?$p_idx) j)")
+                } else if op == "array-contains" {
+                    let p_idx2 = bind_params.len() + 1
+                    bind_params.push(bind_params[p_idx - 1].clone())
+                    where_sql.push_str(" AND json_type(body, $jpath) = 'array' AND EXISTS (SELECT 1 FROM json_each(body, $jpath) j WHERE j.type = json_type(?$p_idx) AND j.value IS json_extract(?$p_idx2, '$'))")
+                } else {
+                    return .Err(.Err { message: "Unknown query operator", problem_code: .Some("bad_args") })
+                }
+                continue
+            }
+        }
+        if acp_json_opt_field(req, "orderBy") is .Some(o_cur) && acp_json_kind_or_null(o_cur) != .Null {
+            if acp_json_kind_or_null(o_cur) != .Array {
+                return .Err(.Err { message: "Invalid query constraints", problem_code: .Some("bad_args") })
+            }
+            let oarr = o_cur
+            let ocount: u64 = 0
+            loop {
+                let .Some(ord) = acp_json_next_elem(mut oarr) else { break }
+                ocount += 1
+                if ocount > 4u64 { return .Err(.Err { message: "Invalid query constraints", problem_code: .Some("bad_args") }) }
+                let field = acp_json_opt_str(ord, "field") ?? ""
+                let dir = acp_json_opt_str(ord, "direction") ?? "asc"
+                if !art_dom_db_valid_field_path(field) || (dir != "asc" && dir != "desc") {
+                    return .Err(.Err { message: "Invalid order", problem_code: .Some("bad_args") })
+                }
+                let jpath = "'$.$field'"
+                where_sql.push_str(" AND json_type(body, $jpath) IS NOT NULL")
+                if order_sql.len() > 0 { order_sql.push_str(", ") }
+                order_sql.push_str("json_extract(body, $jpath) ")
+                order_sql.push_str(if dir == "desc" { "DESC" } else { "ASC" })
+                continue
+            }
+        }
+    }
+    if order_sql.len() > 0 { order_sql.push_str(", ") }
+    order_sql.push_str("path ASC")
+    .Ok(ArtDbReadPlan {
+        where_clause: where_sql.into_str_lossy(),
+        order_clause: order_sql.into_str_lossy(),
+        bind_params,
+        limit,
+        offset,
+    })
+}
+
+priv fn art_dom_db_exec_watch(
+    artifact_id: str,
+    cur_rev: i64,
+    req: std.json.Cursor,
+    mut watches: ArtDbWatchRegistry,
+) -> HostApiCallResult {
+    let rv = acp_json_opt_i64(req, "revision") ?? -1i64
+    if rv < 0i64 {
+        return .Err { message: "Invalid watch revision", problem_code: .Some("bad_args") }
+    }
+    if rv == cur_rev {
+        if art_watch_active_count(watches, artifact_id) >= ART_DOM_WATCH_MAX_SUBS {
+            return .Err { message: "Too many subscriptions", problem_code: .Some("rate_limited") }
+        }
+        let wait_ms = acp_json_opt_u64(req, "timeoutMs") ?? ART_DOM_WATCH_TIMEOUT_MS
+        let eff_wait = if wait_ms > ART_DOM_WATCH_TIMEOUT_MS { ART_DOM_WATCH_TIMEOUT_MS } else { wait_ms }
+        if eff_wait > 0u64 {
+            watches.last_pending = .Some(ArtDbWatchPending {
+                artifact_id: artifact_id.clone(),
+                base_rev: cur_rev,
+                timeout_ms: eff_wait,
+            })
+        }
+    }
+    .Ok { result_json: "{\"revision\":$cur_rev}", events: [] }
+}
+
+priv fn art_dom_db_exec_request_with_watches(
     data_dir: str,
     artifact_id: str,
     req: std.json.Cursor,
     from_page: bool,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    mut watches: ArtDbWatchRegistry,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    watches.last_pending = .None
     if acp_json_kind_or_null(req) != .Object {
         return .Err { message: "Invalid database call", problem_code: .Some("bad_args") }
     }
@@ -896,6 +1270,15 @@ priv fn art_dom_db_exec_request(
         return .Err { message: "Database operation unavailable", problem_code: .Some("not_granted") }
     }
 
+    let read_plan_opt: Option<ArtDbReadPlan> = if action == "get" || action == "list" || action == "query" {
+        match art_dom_db_plan_read(action, req) {
+            .Ok(plan) => .Some(plan),
+            .Err(err_res) => return err_res,
+        }
+    } else {
+        .None
+    }
+
     let adb_opt = match art_dom_open_isolated_data_db(data_dir, artifact_id, is_write) {
         .Ok(o) => move o,
         .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
@@ -904,227 +1287,52 @@ priv fn art_dom_db_exec_request(
         // Non-existent data.db on read-only action behaves as empty revision 0 DB.
         if action == "stats" { return .Ok { result_json: "{\"revision\":0,\"count\":0,\"bytes\":0}", events: [] } }
         if action == "watch" {
-            let rv = acp_json_opt_i64(req, "revision") ?? -1i64
-            if rv < 0i64 { return .Err { message: "Invalid watch revision", problem_code: .Some("bad_args") } }
-            if rv == 0i64 {
-                let wait_ms = acp_json_opt_u64(req, "timeoutMs") ?? ART_DOM_WATCH_TIMEOUT_MS
-                let eff_wait = if wait_ms > ART_DOM_WATCH_TIMEOUT_MS { ART_DOM_WATCH_TIMEOUT_MS } else { wait_ms }
-                let rev_after = match art_dom_db_watch_wait(data_dir, artifact_id, 0i64, eff_wait, 0u64) {
-                    .Ok(r) => r,
-                    .Err((m, c)) => return .Err { message: m, problem_code: .Some(c) },
-                }
-                return .Ok { result_json: "{\"revision\":$rev_after}", events: [] }
-            }
-            return .Ok { result_json: "{\"revision\":0}", events: [] }
-        }
-        if action == "get" {
-            let p = acp_json_opt_str(req, "path") ?? ""
-            if art_dom_db_check_path(p, true) is .Err(msg) { return .Err { message: msg, problem_code: .Some("bad_args") } }
-        } else if action == "query" {
-            let p = acp_json_opt_str(req, "path") ?? ""
-            if art_dom_db_check_path(p, false) is .Err(msg) { return .Err { message: msg, problem_code: .Some("bad_args") } }
-            if acp_json_opt_field(req, "where") is .Some(wc) && acp_json_kind_or_null(wc) != .Null {
-                if acp_json_kind_or_null(wc) != .Array { return .Err { message: "Invalid where filter", problem_code: .Some("bad_args") } }
-                let warr = wc
-                let fcnt: u64 = 0
-                loop {
-                    let .Some(fcur) = acp_json_next_elem(mut warr) else { break }
-                    fcnt += 1
-                    if fcnt > 8u64 { return .Err { message: "Too many filters", problem_code: .Some("bad_args") } }
-                    let f = acp_json_opt_str(fcur, "field") ?? ""
-                    let op = acp_json_opt_str(fcur, "op") ?? ""
-                    if !art_dom_db_valid_field_path(f) { return .Err { message: "Invalid query field", problem_code: .Some("bad_args") } }
-                    let .Some(vc) = acp_json_opt_field(fcur, "value") else { return .Err { message: "Missing filter value", problem_code: .Some("bad_args") } }
-                    let vk = acp_json_kind_or_null(vc)
-                    if op == ">" || op == "<" || op == ">=" || op == "<=" {
-                        if vk != .Number && vk != .Str { return .Err { message: "Ordered filters compare numbers or strings", problem_code: .Some("bad_args") } }
-                    } else if op == "in" || op == "not-in" {
-                        if vk != .Array { return .Err { message: "Expected 1 to 30 query values", problem_code: .Some("bad_args") } }
-                        let ia = vc
-                        let cnt: u64 = 0
-                        loop {
-                            let .Some(_) = acp_json_next_elem(mut ia) else { break }
-                            cnt += 1
-                        }
-                        if cnt == 0u64 || cnt > 30u64 { return .Err { message: "Expected 1 to 30 query values", problem_code: .Some("bad_args") } }
-                    } else if op != "==" && op != "!=" {
-                        return .Err { message: "Unsupported filter operator", problem_code: .Some("bad_args") }
-                    }
-                }
-            }
+            return art_dom_db_exec_watch(artifact_id, 0i64, req, mut watches)
         }
         return .Ok { result_json: "{\"revision\":0,\"documents\":[],\"count\":0}", events: [] }
     }
     defer adb.close_quiet()
 
-    let cur_rev: i64 = match try {
-        let s = adb.prepare("SELECT revision FROM metadata LIMIT 1;")?
-        defer s.finalize_quiet()
-        match s.step()? {
-            .Row => s.column_i64(0),
-            .Done => 0i64,
-        }
-    } {
-        .Ok(r) => r,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("unreadable") },
-    }
-
-    if action == "watch" {
-        let rv = acp_json_opt_i64(req, "revision") ?? -1i64
-        if rv < 0i64 {
-            return .Err { message: "Invalid watch revision", problem_code: .Some("bad_args") }
-        }
-        if rv == cur_rev {
-            let wait_ms = acp_json_opt_u64(req, "timeoutMs") ?? ART_DOM_WATCH_TIMEOUT_MS
-            let eff_wait = if wait_ms > ART_DOM_WATCH_TIMEOUT_MS { ART_DOM_WATCH_TIMEOUT_MS } else { wait_ms }
-            let next_r = match art_dom_db_watch_wait(data_dir, artifact_id, cur_rev, eff_wait, 0u64) {
-                .Ok(r) => r,
-                .Err((m, c)) => return .Err { message: m, problem_code: .Some(c) },
-            }
-            return .Ok { result_json: "{\"revision\":$next_r}", events: [] }
-        }
-        return .Ok { result_json: "{\"revision\":$cur_rev}", events: [] }
-    }
-    if action == "stats" {
-        let st_res: Result<(i64, i64), ServerError> = try {
-            let s = adb.prepare("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM documents;")?
+    if !is_write {
+        let cur_rev: i64 = match try {
+            let s = adb.prepare("SELECT revision FROM metadata LIMIT 1;")?
             defer s.finalize_quiet()
             match s.step()? {
-                .Row => .Ok((s.column_i64(0), s.column_i64(1))),
-                .Done => .Ok((0i64, 0i64)),
+                .Row => s.column_i64(0),
+                .Done => 0i64,
             }
-        } catch {
-            err => .Err(err),
+        } {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("unreadable") },
         }
-        return match st_res {
-            .Ok((cnt, b)) => .Ok { result_json: "{\"revision\":$cur_rev,\"count\":$cnt,\"bytes\":$b}", events: [] },
-            .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-    }
-    if action == "get" || action == "list" || action == "query" {
-        let limit = if action == "get" { 1i64 } else { acp_json_opt_i64(req, "limit") ?? 100i64 }
-        let offset = if action == "get" { 0i64 } else { acp_json_opt_i64(req, "offset") ?? 0i64 }
-        if limit < 1i64 || limit > 1000i64 || offset < 0i64 || offset > ART_DOM_DB_MAX_DOCS {
-            return .Err { message: "Invalid pagination", problem_code: .Some("bad_args") }
-        }
-        let where_sql = std.bytes.Bytes.with_capacity(128)
-        let order_sql = std.bytes.Bytes.with_capacity(64)
-        let bind_params: Vec<str> = []
 
-        if action == "get" {
-            let p = acp_json_opt_str(req, "path") ?? ""
-            if art_dom_db_check_path(p, true) is .Err(msg) {
-                return .Err { message: msg, problem_code: .Some("bad_args") }
-            }
-            where_sql.push_str(" WHERE path = ?1")
-            bind_params.push(p)
-        } else if action == "query" {
-            let col = acp_json_opt_str(req, "path") ?? ""
-            if art_dom_db_check_path(col, false) is .Err(msg) {
-                return .Err { message: msg, problem_code: .Some("bad_args") }
-            }
-            where_sql.push_str(" WHERE collection = ?1")
-            bind_params.push(col)
-            if acp_json_opt_field(req, "where") is .Some(w_cur) && acp_json_kind_or_null(w_cur) == .Array {
-                let warr = w_cur
-                let wcount: u64 = 0
-                loop {
-                    let .Some(fl) = acp_json_next_elem(mut warr) else { break }
-                    wcount += 1
-                    if wcount > 10u64 {
-                        return .Err { message: "Invalid query constraints", problem_code: .Some("bad_args") }
-                    }
-                    let field = acp_json_opt_str(fl, "field") ?? ""
-                    let op = acp_json_opt_str(fl, "op") ?? ""
-                    let .Some(val_c) = acp_json_opt_field(fl, "value") else {
-                        return .Err { message: "Missing query value", problem_code: .Some("bad_args") }
-                    }
-                    if !art_dom_db_valid_field_path(field) {
-                        return .Err { message: "Invalid query field", problem_code: .Some("bad_args") }
-                    }
-                    if art_dom_json_check_depth(val_c, 0u64) is .Err(msg) {
-                        return .Err { message: msg, problem_code: .Some("bad_args") }
-                    }
-                    let vr = match try val_c.raw() {
-                        .Ok(r) => r,
-                        .Err(_) => return .Err { message: "Invalid query value", problem_code: .Some("bad_args") },
-                    }
-                    if vr.len > 8192u64 {
-                        return .Err { message: "Query value too large", problem_code: .Some("bad_args") }
-                    }
-                    let vb = std.bytes.Bytes.with_capacity(vr.len)
-                    vb.push_bytes(vr)
-                    let val_str = vb.into_str_lossy()
-                    let vkind = acp_json_kind_or_null(val_c)
-                    let jpath = "'$.$field'"
-                    let p_idx = bind_params.len() + 1
-                    bind_params.push(val_str)
-                    where_sql.push_str(" AND json_type(body, $jpath) IS NOT NULL")
-                    if op == "==" {
-                        where_sql.push_str(" AND (body -> $jpath) IS ?$p_idx")
-                    } else if op == "!=" {
-                        where_sql.push_str(" AND (body -> $jpath) IS NOT ?$p_idx")
-                    } else if op == ">" || op == "<" || op == ">=" || op == "<=" {
-                        if vkind != .Number && vkind != .Str {
-                            return .Err { message: "Ordered filters compare numbers or strings", problem_code: .Some("bad_args") }
-                        }
-                        if vkind == .Str {
-                            where_sql.push_str(" AND json_type(body, $jpath) = 'text'")
-                        } else {
-                            where_sql.push_str(" AND json_type(body, $jpath) IN ('real','integer')")
-                        }
-                        where_sql.push_str(" AND json_extract(body, $jpath) $op json_extract(?$p_idx, '$')")
-                    } else if op == "in" || op == "not-in" {
-                        if vkind != .Array {
-                            return .Err { message: "Expected 1 to 30 query values", problem_code: .Some("bad_args") }
-                        }
-                        let in_arr = val_c
-                        let in_cnt: u64 = 0
-                        loop {
-                            let .Some(_) = acp_json_next_elem(mut in_arr) else { break }
-                            in_cnt += 1
-                            if in_cnt > 30u64 { break }
-                        }
-                        if in_cnt == 0u64 || in_cnt > 30u64 {
-                            return .Err { message: "Expected 1 to 30 query values", problem_code: .Some("bad_args") }
-                        }
-                        let kw = if op == "in" { "IN" } else { "NOT IN" }
-                        where_sql.push_str(" AND (body -> $jpath) $kw (SELECT j.json -> j.fullkey FROM json_each(?$p_idx) j)")
-                    } else if op == "array-contains" {
-                        let p_idx2 = bind_params.len() + 1
-                        bind_params.push(bind_params[p_idx - 1].clone())
-                        where_sql.push_str(" AND json_type(body, $jpath) = 'array' AND EXISTS (SELECT 1 FROM json_each(body, $jpath) j WHERE j.type = json_type(?$p_idx) AND j.value IS json_extract(?$p_idx2, '$'))")
-                    } else {
-                        return .Err { message: "Unknown query operator", problem_code: .Some("bad_args") }
-                    }
-                    continue
+        if action == "watch" {
+            return art_dom_db_exec_watch(artifact_id, cur_rev, req, mut watches)
+        }
+        if action == "stats" {
+            let st_res: Result<(i64, i64), ServerError> = try {
+                let s = adb.prepare("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM documents;")?
+                defer s.finalize_quiet()
+                match s.step()? {
+                    .Row => .Ok((s.column_i64(0), s.column_i64(1))),
+                    .Done => .Ok((0i64, 0i64)),
                 }
+            } catch {
+                err => .Err(err),
             }
-            if acp_json_opt_field(req, "orderBy") is .Some(o_cur) && acp_json_kind_or_null(o_cur) == .Array {
-                let oarr = o_cur
-                let ocount: u64 = 0
-                loop {
-                    let .Some(ord) = acp_json_next_elem(mut oarr) else { break }
-                    ocount += 1
-                    if ocount > 4u64 { return .Err { message: "Invalid query constraints", problem_code: .Some("bad_args") } }
-                    let field = acp_json_opt_str(ord, "field") ?? ""
-                    let dir = acp_json_opt_str(ord, "direction") ?? "asc"
-                    if !art_dom_db_valid_field_path(field) || (dir != "asc" && dir != "desc") {
-                        return .Err { message: "Invalid order", problem_code: .Some("bad_args") }
-                    }
-                    let jpath = "'$.$field'"
-                    where_sql.push_str(" AND json_type(body, $jpath) IS NOT NULL")
-                    if order_sql.len() > 0 { order_sql.push_str(", ") }
-                    order_sql.push_str("json_extract(body, $jpath) ")
-                    order_sql.push_str(if dir == "desc" { "DESC" } else { "ASC" })
-                    continue
-                }
+            return match st_res {
+                .Ok((cnt, b)) => .Ok { result_json: "{\"revision\":$cur_rev,\"count\":$cnt,\"bytes\":$b}", events: [] },
+                .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
             }
         }
-        if order_sql.len() > 0 { order_sql.push_str(", ") }
-        order_sql.push_str("path ASC")
-        let w_clause = where_sql.into_str_lossy()
-        let o_clause = order_sql.into_str_lossy()
+        let .Some(plan) = read_plan_opt else {
+            return .Err { message: "Invalid database call", problem_code: .Some("bad_args") }
+        }
+        let w_clause = plan.where_clause
+        let o_clause = plan.order_clause
+        let bind_params = plan.bind_params
+        let limit = plan.limit
+        let offset = plan.offset
 
         let q_res: Result<str, ServerError> = try {
             let count_sql = "SELECT COUNT(*) FROM documents$w_clause;"
@@ -1183,19 +1391,28 @@ priv fn art_dom_db_exec_request(
     }
 
     // Write path: clear | batch | set | update | delete
-    if action == "batch" {
-        if acp_json_opt_i64(req, "expectedRevision") is .Some(er) && er != cur_rev {
-            return .Err { message: "Document revision conflict", problem_code: .Some("conflict") }
-        }
-    }
-    let next_rev = cur_rev + 1i64
+    // Read and verify `metadata.revision` strictly INSIDE `BEGIN IMMEDIATE` to eliminate TOCTOU races.
+    let expected_rev_opt: Option<i64> = if action == "batch" { acp_json_opt_i64(req, "expectedRevision") } else { .None }
     let write_err: Option<(str, str)> = .None
     let out_count: i64 = 0
     let out_bytes: i64 = 0
-    let out_rev = cur_rev
+    let tx_base_rev: i64 = 0
+    let out_rev: i64 = 0
 
     let tx_res: Result<(), ServerError> = try {
         adb.with_transaction() {
+            let rev_stmt = adb.prepare("SELECT revision FROM metadata LIMIT 1;")?
+            defer rev_stmt.finalize_quiet()
+            tx_base_rev = match rev_stmt.step()? {
+                .Row => rev_stmt.column_i64(0),
+                .Done => 0i64,
+            }
+            out_rev = tx_base_rev
+            if expected_rev_opt is .Some(er) && er != tx_base_rev {
+                write_err = .Some(("Document revision conflict", "conflict"))
+                fail ServerError.InvalidArg { detail: "abort_write" }
+            }
+            let next_rev = tx_base_rev + 1i64
             if action == "clear" {
                 adb.exec("DELETE FROM documents;")?
             } else if action == "batch" {
@@ -1223,7 +1440,7 @@ priv fn art_dom_db_exec_request(
                     continue
                 }
                 if wcount == 0u64 {
-                    out_rev = cur_rev
+                    out_rev = tx_base_rev
                     return
                 }
             } else {
@@ -1259,17 +1476,21 @@ priv fn art_dom_db_exec_request(
     if tx_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    if action == "batch" && out_rev == cur_rev {
-        return .Ok { result_json: "{\"revision\":$cur_rev}", events: [] }
+    if out_rev != tx_base_rev {
+        art_watch_notify_write(mut watches, artifact_id, out_rev)
+    }
+    if action == "batch" && out_rev == tx_base_rev {
+        return .Ok { result_json: "{\"revision\":$tx_base_rev}", events: [] }
     }
     .Ok { result_json: "{\"revision\":$out_rev,\"count\":$out_count,\"bytes\":$out_bytes}", events: [] }
 }
 
-priv fn art_dom_handle_data(
+priv fn art_dom_handle_data_with_watches(
     db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    mut watches: ArtDbWatchRegistry,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     if artifact_id.is_empty() {
         return .Err { message: "artifacts.data requires artifactId", problem_code: .Some("bad_args") }
@@ -1285,7 +1506,7 @@ priv fn art_dom_handle_data(
     let .Some(req) = acp_json_opt_field(doc, "request") else {
         return .Err { message: "artifacts.data requires request object", problem_code: .Some("bad_args") }
     }
-    art_dom_db_exec_request(data_dir, artifact_id, req, false)
+    art_dom_db_exec_request_with_watches(data_dir, artifact_id, req, false, mut watches)
 }
 
 priv fn art_dom_handle_storage(
@@ -1354,12 +1575,13 @@ priv fn art_dom_handle_storage(
     .Ok { result_json: w.finish(), events: [] }
 }
 
-priv fn art_dom_handle_page(
+priv fn art_dom_handle_page_with_watches(
     db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    mut watches: ArtDbWatchRegistry,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     let ver_opt = acp_json_opt_i64(doc, "version")
     let version = ver_opt ?? 0i64
@@ -1396,7 +1618,7 @@ priv fn art_dom_handle_page(
         if act == "batch" || act == "set" || act == "delete" || act == "update" {
             if art_dom_check_rate_limit(data_dir, artifact_id, now_ms) is .Err(e) { return e }
         }
-        return art_dom_db_exec_request(data_dir, artifact_id, req_cur, true)
+        return art_dom_db_exec_request_with_watches(data_dir, artifact_id, req_cur, true, mut watches)
     }
     if cap == "assets" {
         let act = acp_json_opt_str(req_cur, "action") ?? ""
@@ -1476,15 +1698,13 @@ priv fn art_dom_handle_page(
 
 // ============================================================================
 // S3 §4.1.1 Isolated Loopback Preview Listener (`artifacts.openBrowser`)
-// & Private IPv4 LAN Sharing (`artifacts.lan`)
+// & Volatile Private IPv4 LAN Sharing (`artifacts.lan`)
 //
 // NEVER mounted on Yuki's main Origin!
-// - `openBrowser`: binds `127.0.0.1:<ephemeral>` at `/p/<48-hex-token>/`
-// - `lan`: binds `<private-ipv4>:<ephemeral>` at `/s/<48-hex-token>/`
-// - Strictly rejects `Forwarded`, `X-Forwarded-*`, `CF-*`, `X-Real-IP`, `Via`,
-//   `X-Original-*`, `Tailscale-*`, `X-Proxy-*`, `X-Tunnel-*`, `CDN-Loop`,
-//   `True-Client-IP`, `Fly-Client-IP`, duplicate/mismatched `Host`, and
-//   non-loopback peers (or non-private-IPv4 peers for LAN).
+// - `openBrowser`: binds persistent `127.0.0.1:<ephemeral>` at `/s/<48-hex-token>/`
+//   (persisted in `.browser.json` and resumed across restarts).
+// - `lan`: binds persistent volatile `<private-ipv4>:<ephemeral>` at `/s/<48-hex-token>/`
+//   (strictly in-memory on `ArtSharingManager`; NEVER persisted to disk).
 // ============================================================================
 /// Returns true iff IPv4 host-order bits fall in RFC 1918 private space (`10/8`, `172.16/12`, `192.168/16`).
 pub fn domain_artifacts_is_private_ipv4_bits(bits: u32) -> bool {
@@ -1495,224 +1715,46 @@ pub fn domain_artifacts_is_private_ipv4_bits(bits: u32) -> bool {
         || (a == 172u32 && b >= 16u32 && b <= 31u32)
 }
 
-priv fn art_dom_lan_state_path(data_dir: str) -> str {
-    std.path.join(std.path.join(data_dir, "artifacts"), ".lan-grants.json")
-}
-
-priv fn art_dom_browser_state_path(data_dir: str) -> str {
-    std.path.join(std.path.join(data_dir, "artifacts"), ".browser-grants.json")
-}
-
-priv fn art_dom_read_grant_map(path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
-    let out: Vec<(str, str)> = []
-    let raw_bytes = match try std.sys.Fs.read(path) {
-        .Ok(b) => b,
-        .Err(_) => return out,
-    }
-    let b = std.bytes.Bytes.with_capacity(raw_bytes.len())
-    b.push_bytes(raw_bytes.slice(0, raw_bytes.len()))
-    let c = std.json.Cursor.new(b.view_of())
-    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return out }
-    let .Some(obj_c) = doc_opt else { return out }
-    if acp_json_kind_or_null(obj_c) != .Object { return out }
-    let obj = obj_c
-    loop {
-        let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
-        let .Some(f) = f_opt else { break }
-        let k = match try f.key_str() { .Ok(s) => s, .Err(_) => continue }
-        if acp_json_as_str_opt(f.value) is .Some(v) {
-            out.push((k, v))
-        }
-        continue
-    }
-    out
-}
-
-priv fn art_dom_write_grant_map(data_dir: str, path: str, pairs: Vec<(str, str)>) needs { std.sys.Fs } {
-    let arts_root = std.path.join(data_dir, "artifacts")
-    if art_dom_ensure_real_dir(arts_root) is .Err(_) { return }
-    if pairs.is_empty() {
-        match try std.sys.Fs.remove(path) { .Ok(_) | .Err(_) => () }
-        return
-    }
-    let w = std.json.Writer.with_capacity(64 + pairs.len() * 96)
-    w.begin_object()
-    for i in 0..pairs.len() {
-        let (k, v) = pairs[i]
-        w.field_str(k, v)
-    }
-    w.end_object()
-    let s = w.finish()
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_str(s)
-    match try std.sys.Fs.write_atomic(path, b.view_of()) { .Ok(_) | .Err(_) => () }
-}
-
-priv fn art_dom_revoke_grant(data_dir: str, path: str, artifact_id: str) needs { std.sys.Fs } {
-    let grants = art_dom_read_grant_map(path)
-    if grants.is_empty() { return }
-    let next: Vec<(str, str)> = []
-    let changed = false
-    let prefix = "$artifact_id:"
-    for i in 0..grants.len() {
-        let (k, v) = grants[i]
-        if k == artifact_id || k.starts_with(prefix) {
-            changed = true
-        } else {
-            next.push((k.clone(), v.clone()))
-        }
-    }
-    if changed {
-        art_dom_write_grant_map(data_dir, path, next)
-    }
-}
-
-priv fn art_dom_revoke_browser_json_grant(data_dir: str, artifact_id: str) needs { std.sys.Fs, std.sys.Random } {
-    let bpath = art_prev_browser_json_path(data_dir)
-    let raw_opt: Option<str> = match try std.sys.Fs.read_regular_bounded_nofollow(bpath, ART_PREV_BROWSER_JSON_MAX) {
-        .Ok(b) => .Some(b.into_str_lossy()),
-        .Err(_) => .None,
-    }
-    let .Some(raw) = raw_opt else { return }
-    let rb = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(rb.view_of())
-    let doc = match host_json_parse_object(mut cur) { .Ok(d) => d, .Err(_) => return }
-    let port = acp_json_opt_i64(doc, "port") ?? 0i64
-    let .Some(lc) = acp_json_opt_field(doc, "links") else { return }
-    if acp_json_kind_or_null(lc) != .Array { return }
-    let kept: Vec<(str, str)> = []
-    let changed = false
-    let larr = lc
-    loop {
-        let .Some(el) = acp_json_next_elem(mut larr) else { break }
-        let id = acp_json_opt_str(el, "id") ?? ""
-        let shell = acp_json_opt_str(el, "shell") ?? ""
-        if id == artifact_id { changed = true } else if !id.is_empty() && !shell.is_empty() { kept.push((id, shell)) }
-    }
-    if !changed { return }
-    let w = std.json.Writer.with_capacity(128 + kept.len() * 96)
-    w.begin_object()
-    w.field_i64("port", port)
-    w.key("links")
-    w.begin_array()
-    for i in 0..kept.len() {
-        let (id, sh) = kept[i]
-        w.begin_object()
-        w.field_str("id", id)
-        w.field_str("shell", sh)
-        w.end_object()
-    }
-    w.end_array()
-    w.end_object()
-    let _ = art_prev_write_safe_json(bpath, w.finish(), ART_PREV_BROWSER_JSON_MAX)
-}
-
-priv fn art_dom_handle_open_browser(
+/// Persistent `artifacts.openBrowser` handler operating on the host's long-lived `ArtSharingManager`.
+pub fn art_dom_handle_open_browser_mgr(
     db: SqliteDb,
-    data_dir: str,
+    mut mgr: ArtSharingManager,
     doc: std.json.Cursor,
-    now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     if artifact_id.is_empty() {
         return .Err { message: "artifacts.openBrowser requires artifactId", problem_code: .Some("bad_args") }
     }
     let ver_opt = acp_json_opt_i64(doc, "version")
-    let mgr = ArtSharingManager.new(data_dir)
     let url = match art_sharing_open_browser(db, mut mgr, artifact_id, ver_opt) {
         .Ok(u) => u,
-        .Err(err_res) => {
-            art_sharing_close(mut mgr)
-            return err_res
-        },
+        .Err(err_res) => return err_res,
     }
-    match move mgr.local {
-        .Some(lv) => {
-            let _ = art_prev_serve_one(db, mut lv, 0u64, now_ms)
-            mgr.local = .Some(move lv)
-        },
-        .None => { mgr.local = .None },
-    }
-    art_sharing_close(mut mgr)
     .Ok { result_json: "{\"url\":${std.json.encode<str>(url)}}", events: [] }
 }
 
-pub fn art_dom_handle_lan_core(
+/// Persistent volatile `artifacts.lan` handler operating on the host's long-lived `ArtSharingManager`.
+/// NEVER writes `.lan-grants.json` — LAN shares are strictly in-memory and expire on stop/delete/restart.
+pub fn art_dom_handle_lan_mgr(
     db: SqliteDb,
-    data_dir: str,
+    mut mgr: ArtSharingManager,
     doc: std.json.Cursor,
     lan_ip_opt: Option<str>,
     lan_port_opt: Option<u16>,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Process, std.sys.Random } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     let action = acp_json_opt_str(doc, "action") ?? ""
     if artifact_id.is_empty() || (action != "status" && action != "start" && action != "stop") {
         return .Err { message: "Unknown LAN action", problem_code: .Some("bad_args") }
     }
-    let path = art_dom_lan_state_path(data_dir)
-    let grants = art_dom_read_grant_map(path)
-    if action == "stop" {
-        let next: Vec<(str, str)> = []
-        for i in 0..grants.len() {
-            let (k, v) = grants[i]
-            if k != artifact_id { next.push((k.clone(), v.clone())) }
-        }
-        art_dom_write_grant_map(data_dir, path, next)
-        return .Ok { result_json: "{\"url\":null}", events: [] }
-    }
-    if action == "status" {
-        let existing: Option<str> = for i in 0..grants.len() {
-            let (k, v) = grants[i]
-            if k == artifact_id { break .Some(v.clone()) }
-        } else { .None }
-        return match existing {
-            .Some(u) => .Ok { result_json: "{\"url\":${std.json.encode<str>(u)}}", events: [] },
-            .None => .Ok { result_json: "{\"url\":null}", events: [] },
-        }
-    }
-    // action == "start"
-    let a = match try art_dom_db_get(db, artifact_id, false) {
-        .Ok(.Some(r)) => r,
-        .Ok(.None) => return .Err { message: "Preview unavailable", problem_code: .Some("not_found") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if a.kind != "html" {
-        return .Err { message: "Preview unavailable", problem_code: .Some("not_found") }
-    }
-    let existing: Option<str> = for i in 0..grants.len() {
-        let (k, v) = grants[i]
-        if k == artifact_id { break .Some(v.clone()) }
-    } else { .None }
-    if existing is .Some(u) {
-        return .Ok { result_json: "{\"url\":${std.json.encode<str>(u)}}", events: [] }
-    }
-    let .Some(ip) = lan_ip_opt else {
+    if lan_ip_opt is .Some(ip) && !ip.is_empty() && !art_prev_is_private_ipv4_str(ip) {
         return .Err { message: "No private IPv4 interface is available", problem_code: .Some("lan_unavailable") }
     }
-    if !art_prev_is_private_ipv4_str(ip) {
-        return .Err { message: "No private IPv4 interface is available", problem_code: .Some("lan_unavailable") }
+    match art_sharing_lan(db, mut mgr, artifact_id, action, lan_ip_opt, lan_port_opt) {
+        .Ok(.Some(u)) => .Ok { result_json: "{\"url\":${std.json.encode<str>(u)}}", events: [] },
+        .Ok(.None) => .Ok { result_json: "{\"url\":null}", events: [] },
+        .Err(err_res) => err_res,
     }
-    // When no mock port override is passed, bind a REAL isolated private-IPv4 TCP socket via `ArtSharingManager`!
-    let url = if lan_port_opt.is_none() {
-        let mgr = ArtSharingManager.new(data_dir)
-        let res = art_sharing_lan(db, mut mgr, artifact_id, "start", .Some(ip.clone()), .None)
-        art_sharing_close(mut mgr)
-        match res {
-            .Ok(.Some(u)) => u,
-            .Ok(.None) => return .Err { message: "No private IPv4 interface is available", problem_code: .Some("lan_unavailable") },
-            .Err(err_res) => return err_res,
-        }
-    } else {
-        let tok = match try host_random_id("", 24u64) {
-            .Ok(t) => t,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
-        }
-        let port_u64 = (lan_port_opt ?? 0u16).to_u64()
-        "http://$ip:$port_u64/s/$tok/"
-    }
-    grants.push((artifact_id.clone(), url.clone()))
-    art_dom_write_grant_map(data_dir, path, grants)
-    .Ok { result_json: "{\"url\":${std.json.encode<str>(url)}}", events: [] }
 }
 
 /// Finds the first RFC 1918 private IPv4 address on this machine via `std.sys.Net.local_addrs()`.

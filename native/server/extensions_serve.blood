@@ -20,9 +20,9 @@ namespace yuki_server
 //   SQLite and reaping the dead child) and NEVER terminates Blood server or interrupts ACP.
 // ============================================================================
 
-pub const EXT_SERVE_MAX_LINE_BYTES: u64 = 1_048_576
+pub const EXT_SERVE_MAX_LINE_BYTES: u64 = 8_388_608
 pub const EXT_SERVE_STDERR_CAP_BYTES: u64 = 4_096
-pub const EXT_SERVE_MAX_TIMEOUT_MS: u64 = 30_000
+pub const EXT_SERVE_MAX_TIMEOUT_MS: u64 = 180_000
 
 /// Registered worker plugin specification synced to the isolated JS host on spawn/respawn.
 pub struct ExtServePluginSpec {
@@ -50,6 +50,7 @@ pub struct ExtServeActivationMeta {
     pub wire_ops_json: str
     pub actions_json: str
     pub tools_json: str
+    pub tool_instructions_json: str = "[]"
     pub events_json: str
 }
 
@@ -66,6 +67,7 @@ pub struct ExtServeHost {
     pub command: str
     pub base_args: Vec<str>
     pub cwd: str
+    pub env: Option<Vec<str>> = .None
     pub next_req_id: u64
     pub crash_count: u64
     pub last_crash: Option<str>
@@ -73,6 +75,7 @@ pub struct ExtServeHost {
     pub child: Vec<std.sys.IoChild>
     pub stdout_buf: std.bytes.Bytes
     pub stderr_buf: BoundedStderr
+    pub deferred_replies: Vec<(u64, str)> = []
 }
 
 /// Summary reported by `ext_serve_probe`.
@@ -99,6 +102,7 @@ pub fn ext_serve_new(command: str, base_args: Vec<str>, cwd: str) -> ExtServeHos
         command: command.clone(),
         base_args: owned_args,
         cwd: cwd.clone(),
+        env: .None,
         next_req_id: 1,
         crash_count: 0,
         last_crash: .None,
@@ -106,7 +110,17 @@ pub fn ext_serve_new(command: str, base_args: Vec<str>, cwd: str) -> ExtServeHos
         child: [],
         stdout_buf: std.bytes.Bytes.with_capacity(4096),
         stderr_buf: BoundedStderr.new(EXT_SERVE_STDERR_CAP_BYTES),
+        deferred_replies: [],
     }
+}
+
+/// Sets the sanitized child environment (`KEY=VALUE` pairs) applied when spawning the worker.
+pub fn ext_serve_set_env(mut host: ExtServeHost, env: Vec<str>) {
+    let copied: Vec<str> = Vec.with_capacity(env.len())
+    for i in 0..env.len() {
+        copied.push(env[i].clone())
+    }
+    host.env = .Some(copied)
 }
 
 /// Returns the live child PID if the isolated JS plugin host has been started.
@@ -184,6 +198,7 @@ priv fn ext_serve_reap_child_clean(mut host: ExtServeHost) needs { std.sys.Proce
         }
     }
     host.stdout_buf.clear()
+    host.deferred_replies.clear()
 }
 
 pub fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
@@ -233,11 +248,14 @@ priv fn ext_serve_write_line(mut host: ExtServeHost, json_line: str) fails { Ser
     }
 }
 
-priv fn ext_serve_process_line(
+/// Single-pass frame processor shared by sync roundtrips (`expected_id != 0`) and async poll
+/// dispatch (`expected_id == 0`), avoiding double copying/parsing of every NDJSON frame (`#114` #5b).
+priv fn ext_serve_process_line_with_reply(
     mut host: ExtServeHost,
     line: str,
     expected_id: u64,
     on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+    on_reply: (u64, str) -> (),
 ) -> bool fails { ServerError } {
     let bytes = std.bytes.Bytes.with_capacity(line.len())
     bytes.push_str(line)
@@ -251,48 +269,116 @@ priv fn ext_serve_process_line(
     if !valid_obj {
         return false
     }
-    // Detect reverse JSON-RPC request from isolated worker (carries `"method"`).
+    // Detect reverse JSON-RPC request or fire-and-forget notification from isolated worker.
     if acp_json_opt_str(cur, "method") is .Some(rev_method) {
+        let has_id = acp_json_opt_field(cur, "id").is_some()
         let rev_id_raw = ext_serve_field_raw_json(cur, "id", "null")
         let rev_params_raw = ext_serve_field_raw_json(cur, "params", "{}")
-        let reply_json = match on_host_call(rev_method, rev_params_raw) {
-            .Ok(res_json) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"result\":$res_json}",
-            .Err(e) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"error\":{\"code\":${e.rpc_code},\"message\":${std.json.encode<str>(e.message)},\"data\":{\"code\":${std.json.encode<str>(e.error_code)}}}}",
+        let cb_res = on_host_call(rev_method, rev_params_raw)
+        if has_id {
+            let reply_json = match cb_res {
+                .Ok(res_json) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"result\":$res_json}",
+                .Err(e) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"error\":{\"code\":${e.rpc_code},\"message\":${std.json.encode<str>(e.message)},\"data\":{\"code\":${std.json.encode<str>(e.error_code)}}}}",
+            }
+            if (try ext_serve_write_line(mut host, reply_json)) is .Err(err) {
+                match err {
+                    ServerError.Framing { detail } => {
+                        let fallback = "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"error\":{\"code\":-32000,\"message\":${std.json.encode<str>(detail)},\"data\":{\"code\":\"response_too_large\"}}}"
+                        ext_serve_write_line(mut host, fallback)?
+                    },
+                    other => fail other,
+                }
+            }
         }
-        ext_serve_write_line(mut host, reply_json)?
         return false
     }
-    expected_id != 0 && acp_json_opt_u64(cur, "id") is .Some(got_id) && got_id == expected_id
+    if acp_json_opt_u64(cur, "id") is .Some(got_id) && got_id != 0 {
+        if expected_id != 0 {
+            if got_id == expected_id {
+                return true
+            }
+            // Preserve interleaved replies for pending async RPCs instead of dropping them.
+            host.deferred_replies.push((got_id, line.clone()))
+        } else {
+            on_reply(got_id, line)
+        }
+    }
+    false
 }
 
-/// Read at most one chunk per loop tick. A quiet worker must not block the host.
+priv fn ext_serve_process_line(
+    mut host: ExtServeHost,
+    line: str,
+    expected_id: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> bool fails { ServerError } {
+    ext_serve_process_line_with_reply(mut host, line, expected_id, on_host_call, { _rid, _line => () })?
+}
+
+/// Returns true for non-fatal transient pipe read errors (`TimedOut`, `WouldBlock`, `EINTR`).
+pub fn ext_serve_is_transient_read_err(err: std.sys.IoError) -> bool {
+    err.kind == .TimedOut || err.kind == .WouldBlock || err.is_interrupted()
+}
+
+priv fn ext_serve_buf_has_newline_from(buf: std.bytes.Bytes, start: u64) -> bool {
+    let view = buf.view_of()
+    for i in start..view.len {
+        if view[i] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+/// Non-blocking drain of worker stdout in a bounded loop until a complete frame newline is
+/// ready, `stdout_buf` exceeds `EXT_SERVE_MAX_LINE_BYTES`, or the pipe returns `WouldBlock`
+/// (`#114` #5a: prevents multi-tick stall & O(N²) full-buffer rescans on 1–2 MiB async replies).
 pub fn ext_serve_poll_output(mut host: ExtServeHost) -> bool needs { std.sys.Process } {
     if host.child.is_empty() { return false }
     ext_serve_drain_stderr(mut host)
-    if !((try decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)) is .Ok(.Incomplete)) {
+    if !host.deferred_replies.is_empty() {
         return true
     }
-    match try host.child[0].read_stdout_within(mut host.stdout_buf, 0u64) {
-        .Err(std.sys.IoError { kind: .TimedOut, .. }) => false,
-        .Ok(n) if n > 0 => true,
-        _ => {
-            ext_serve_teardown_dead_child(mut host, "plugin worker exited")
-            false
-        },
+    if host.stdout_buf.len() > EXT_SERVE_MAX_LINE_BYTES || ext_serve_buf_has_newline_from(host.stdout_buf, 0u64) {
+        return true
     }
+    for _ in 0u64..128u64 {
+        let prev_len = host.stdout_buf.len()
+        match try host.child[0].read_stdout_within(mut host.stdout_buf, 0u64) {
+            .Err(err) if ext_serve_is_transient_read_err(err) => return false,
+            .Ok(n) if n > 0 => {
+                if host.stdout_buf.len() > EXT_SERVE_MAX_LINE_BYTES || ext_serve_buf_has_newline_from(host.stdout_buf, prev_len) {
+                    return true
+                }
+            },
+            _ => {
+                ext_serve_teardown_dead_child(mut host, "plugin worker exited")
+                return false
+            },
+        }
+    }
+    host.stdout_buf.len() > EXT_SERVE_MAX_LINE_BYTES || ext_serve_buf_has_newline_from(host.stdout_buf, 0u64)
 }
 
-/// Dispatch unsolicited reverse calls (including events after the originating reply).
-pub fn ext_serve_dispatch_output(
+/// Dispatch unsolicited reverse calls AND completed async JSON-RPC replies in a single JSON parse per frame.
+pub fn ext_serve_dispatch_output_with_replies(
     mut host: ExtServeHost,
     on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+    on_reply: (u64, str) -> (),
 ) fails { ServerError } {
+    if !host.deferred_replies.is_empty() {
+        let queued = std.mem.take(mut host.deferred_replies)
+        for i in 0..queued.len() {
+            let (rid, rline) = queued[i]
+            on_reply(rid, rline)
+        }
+    }
     for _ in 0..64 {
         match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
             .Incomplete => break,
             .Ready { line, consumed } => {
                 host.stdout_buf.consume(consumed)
-                let _ = ext_serve_process_line(mut host, line, 0, on_host_call)?
+                let _ = ext_serve_process_line_with_reply(mut host, line, 0, on_host_call, on_reply)?
             },
         }
     }
@@ -323,7 +409,18 @@ pub fn ext_serve_rpc_roundtrip_cb(
         match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
             .Ready { line, consumed } => {
                 host.stdout_buf.consume(consumed)
+                let cb_t0 = std.sys.Clock.now()
                 if ext_serve_process_line(mut host, line, expected_id, on_host_call)? { return line }
+                // Exclude host-side reverse callback duration (e.g. oneshot review / gh CLI) from worker deadline.
+                let cb_t1 = std.sys.Clock.now()
+                if cb_t1 > cb_t0 {
+                    let delta = cb_t1 - cb_t0
+                    deadline = if deadline > 18_446_744_073_709_551_615u64 - delta {
+                        18_446_744_073_709_551_615u64
+                    } else {
+                        deadline + delta
+                    }
+                }
                 continue
             },
             .Incomplete => {
@@ -337,8 +434,13 @@ pub fn ext_serve_rpc_roundtrip_cb(
                 let got: i64 = try {
                     host.child[0].read_stdout_within(mut host.stdout_buf, step)?.to_i64()
                 } catch {
-                    std.sys.IoError { kind: .TimedOut, .. } => -1,
-                    err => fail io_err("ext_serve.read_stdout", err),
+                    err => {
+                        if ext_serve_is_transient_read_err(err) {
+                            -1
+                        } else {
+                            fail io_err("ext_serve.read_stdout", err)
+                        }
+                    },
                 }
                 if got == 0 {
                     fail ServerError.Process { detail: "plugin host EOF (process exited or killed)" }
@@ -542,6 +644,10 @@ priv fn ext_serve_parse_activation_meta(
         .Some(r) => ext_serve_field_raw_json(r, "tools", "[]"),
         .None => "[]",
     }
+    let tool_instructions_json = match res_opt {
+        .Some(r) => ext_serve_field_raw_json(r, "toolInstructions", "[]"),
+        .None => "[]",
+    }
     let events_json = match res_opt {
         .Some(r) => ext_serve_field_raw_json(r, "events", "[]"),
         .None => "[]",
@@ -551,6 +657,7 @@ priv fn ext_serve_parse_activation_meta(
         wire_ops_json,
         actions_json,
         tools_json,
+        tool_instructions_json,
         events_json,
     }
 }
@@ -615,6 +722,13 @@ priv fn ext_serve_ensure_started_inner(
         std.sys.arg(mut cmd, a)
     }
     std.sys.in_dir(mut cmd, host.cwd)
+    if host.env is .Some(env_pairs) {
+        let copied_env: Vec<str> = Vec.with_capacity(env_pairs.len())
+        for i in 0..env_pairs.len() {
+            copied_env.push(env_pairs[i].clone())
+        }
+        cmd.env = .Some(copied_env)
+    }
     let child = try {
         std.sys.spawn_io(cmd, ext_serve_spawn_options())?
     } catch {
@@ -906,7 +1020,7 @@ priv fn ext_serve_parse_invoke_line(
     .Ok { output }
 }
 
-priv fn ext_serve_parse_rpc_line(
+pub fn ext_serve_parse_rpc_line(
     db: SqliteDb,
     token: ExtActivationToken,
     line: str,
@@ -1007,6 +1121,18 @@ priv fn ext_serve_dispatch_rpc_method(
             code: .Some("bad_args"),
             crashed: false,
         },
+        .Err(ServerError.Timeout { context }) => {
+            let msg = "plugin rpc timeout ($context)"
+            if !ext_serve_record_fault(db, token, msg, now_ms)? {
+                return .RejectedStale
+            }
+            .Faulted {
+                plugin_id: token.plugin_id.clone(),
+                error: msg,
+                code: .Some("plugin_timeout"),
+                crashed: false,
+            }
+        },
         .Err(err) => {
             let msg = err.format()
             ext_serve_teardown_dead_child(mut host, msg)
@@ -1022,6 +1148,81 @@ priv fn ext_serve_dispatch_rpc_method(
         },
         .Ok(line) => ext_serve_parse_rpc_line(db, token, line, now_ms)?,
     }
+}
+
+/// Sends `plugin.invokeWireOp` to the live isolated worker WITHOUT blocking on stdout,
+/// returning `.Ok(rid)` when the request was written so the caller can match the reply
+/// asynchronously in `ext_serve_dispatch_output_with_replies`.
+pub fn ext_serve_start_wire_op_async(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    target: str,
+    action: str,
+    args_json: str,
+    conn_id: Option<u64>,
+    now_ms: i64,
+) -> Result<u64, ExtServeRpcOutcome> needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if !ext_verify_token(db, token)? {
+        return .Err(.RejectedStale)
+    }
+    let safe_args = match ext_serve_validate_compact_json_object(args_json) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(.Faulted {
+            plugin_id: token.plugin_id.clone(),
+            error: err.format(),
+            code: .Some("bad_args"),
+            crashed: false,
+        }),
+    }
+    let start_err: Option<ServerError> = try {
+        let _ = ext_serve_ensure_started(db, mut host)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if start_err is .Some(err) {
+        let msg = err.format()
+        if !ext_serve_record_fault(db, token, msg, now_ms)? {
+            return .Err(.RejectedStale)
+        }
+        return .Err(.Faulted {
+            plugin_id: token.plugin_id.clone(),
+            error: msg,
+            code: .Some("plugin_worker_start_failed"),
+            crashed: true,
+        })
+    }
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let conn_field = match conn_id {
+        .Some(cid) => ",\"connId\":$cid",
+        .None => "",
+    }
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.invokeWireOp\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"target\":${std.json.encode<str>(target)},\"action\":${std.json.encode<str>(action)},\"args\":$safe_args$conn_field}}"
+    let preflight = std.bytes.Bytes.with_capacity(req_json.len() + 1)
+    if (try encode_line_frame(mut preflight, req_json, EXT_SERVE_MAX_LINE_BYTES)) is .Err(err) {
+        return .Err(.Faulted {
+            plugin_id: token.plugin_id.clone(),
+            error: err.format(),
+            code: .Some("bad_args"),
+            crashed: false,
+        })
+    }
+    if (try ext_serve_write_line(mut host, req_json)) is .Err(err) {
+        let msg = err.format()
+        ext_serve_teardown_dead_child(mut host, msg)
+        if !ext_serve_record_fault(db, token, msg, now_ms)? {
+            return .Err(.RejectedStale)
+        }
+        return .Err(.Faulted {
+            plugin_id: token.plugin_id.clone(),
+            error: msg,
+            code: .Some("plugin_worker_crashed"),
+            crashed: true,
+        })
+    }
+    .Ok(rid)
 }
 
 /// Dispatches `plugin.invoke` to the isolated JS plugin host process inside a strict fault boundary.
@@ -1245,6 +1446,7 @@ pub fn ext_serve_stop(move host: ExtServeHost) needs { std.sys.Process } {
         command: _,
         base_args: _,
         cwd: _,
+        env: _,
         next_req_id,
         crash_count: _,
         last_crash: _,
@@ -1252,6 +1454,7 @@ pub fn ext_serve_stop(move host: ExtServeHost) needs { std.sys.Process } {
         child,
         stdout_buf: _,
         stderr_buf: _,
+        deferred_replies: _,
     } = move host
     let _ = next_req_id
     for c in move child {

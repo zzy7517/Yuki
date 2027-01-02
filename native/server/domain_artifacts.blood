@@ -193,13 +193,23 @@ priv fn art_dom_derive_filename(title: str, kind: str, explicit_opt: Option<str>
     if explicit_opt is .Some(raw) {
         let trimmed = raw.trim()
         if !trimmed.is_empty() {
+            // Validate traversal (`..`), leading `/`, NFD, and Windows reserved names FIRST (PM 153),
+            // then flatten safe relative subpaths (`docs/plan.md` -> `docs-plan.md`) so single-segment
+            // HTTP `/artifacts/<id>/v<N>/<name>` matches stored filenames cleanly.
             if !art_dom_valid_part_path(trimmed) {
                 return .Err(.Err {
                     message: "expected a safe relative artifact path",
                     problem_code: .Some("bad_path"),
                 })
             }
-            return .Ok(trimmed.clone())
+            let cleaned = domain_attachments_stored_name(trimmed)
+            if !art_dom_valid_part_path(cleaned) {
+                return .Err(.Err {
+                    message: "expected a safe relative artifact path",
+                    problem_code: .Some("bad_path"),
+                })
+            }
+            return .Ok(cleaned)
         }
     }
     let ext = art_dom_default_ext(kind)
@@ -210,53 +220,54 @@ priv fn art_dom_derive_filename(title: str, kind: str, explicit_opt: Option<str>
         "$stem$ext"
     }
     if !art_dom_valid_part_path(candidate) {
-        return .Ok("artifact$ext")
+        return .Ok(if kind == "html" { "index.html" } else { "artifact$ext" })
     }
     .Ok(candidate)
 }
 
-priv fn art_dom_trim_incomplete_utf8(data: [u8]) -> u64 {
-    let n = data.len
-    if n == 0u64 { return 0u64 }
-    let back: u64 = 0
-    while back < 4u64 && back < n {
-        let b = data[n - 1u64 - back]
-        if (b & 0xC0u8) != 0x80u8 {
-            let need: u64 = if (b & 0x80u8) == 0u8 {
-                1u64
-            } else if (b & 0xE0u8) == 0xC0u8 {
-                2u64
-            } else if (b & 0xF0u8) == 0xE0u8 {
-                3u64
-            } else if (b & 0xF8u8) == 0xF0u8 {
-                4u64
-            } else {
-                return n - 1u64 - back
-            }
-            let have = back + 1u64
-            if have < need {
-                return n - have
-            }
-            return n
-        }
-        back += 1u64
-    }
-    n
+priv fn art_dom_bytes_have_nul(data: [u8]) -> bool {
+    std.bytes.find_byte(data, 0u64, data.len, 0u8) < data.len
 }
 
-priv fn art_dom_is_binary_payload(kind: str, content_type: str, data: [u8]) -> bool {
+priv fn art_dom_is_binary_mime(kind: str, content_type: str) -> bool {
     if kind == "image" { return true }
     let ct = host_ascii_lower(content_type)
-    let probe_len = if data.len < 8192u64 { data.len } else { 8192u64 }
-    for i in 0..probe_len {
-        if data[i] == 0u8 { return true }
-    }
-    if !host_is_valid_utf8(data) { return true }
     if ct.starts_with("image/") && !ct.starts_with("image/svg+xml") { return true }
     if ct.starts_with("application/pdf") || ct.starts_with("application/zip") || ct.starts_with("audio/") || ct.starts_with("video/") {
         return true
     }
     false
+}
+
+priv fn art_dom_is_binary_payload(kind: str, content_type: str, data: [u8]) -> bool {
+    if art_dom_is_binary_mime(kind, content_type) { return true }
+    if art_dom_bytes_have_nul(data) { return true }
+    !host_is_valid_utf8(data)
+}
+
+/// Checks whether a possibly truncated prefix buffer is binary: scans ALL buffered bytes for NUL
+/// (matching legacy `index.ts:1443`), and when `truncated` trims trailing incomplete UTF-8 bytes
+/// BEFORE validating UTF-8 so >2 MiB multi-byte UTF-8 files are never misclassified.
+priv fn art_dom_classify_text_prefix(
+    kind: str,
+    content_type: str,
+    bytes: std.bytes.Bytes,
+    truncated: bool,
+    max_text_bytes: u64,
+) -> (bool, u64) {
+    if art_dom_is_binary_mime(kind, content_type) || art_dom_bytes_have_nul(bytes.view_of()) {
+        return (true, 0u64)
+    }
+    let slice_len = if truncated && bytes.len() > max_text_bytes { max_text_bytes } else { bytes.len() }
+    let cut = if truncated {
+        host_utf8_complete_prefix_len(bytes.view_range(0u64, slice_len))
+    } else {
+        slice_len
+    }
+    if !host_is_valid_utf8(bytes.view_range(0u64, cut)) {
+        return (true, 0u64)
+    }
+    (false, cut)
 }
 
 pub fn art_dom_str_contains_ci(haystack: str, needle: str) -> bool {
@@ -848,6 +859,58 @@ pub fn art_dom_is_hex_len(s: str, expected_len: u64) -> bool {
     true
 }
 
+/// Resolves `path` against a version's entry filename and companion manifest (`files_json`),
+/// returning its recorded `contentType` iff the file belongs to this version.
+pub fn art_dom_resolve_manifest_file(v: ArtDomVersionRow, path: str) -> Option<str> {
+    if path == v.filename {
+        return .Some(v.content_type.clone())
+    }
+    let comps = art_dom_parse_companions(v.files_json)
+    for i in 0..comps.len() {
+        if comps[i].path == path {
+            return .Some(comps[i].content_type.clone())
+        }
+    }
+    .None
+}
+
+/// Validates a JSON array of artifact capability names against the strict allowlist
+/// (`["db","user","artifact","self","assets","comments"]`), returning sorted deduplicated names.
+pub fn art_dom_parse_and_validate_caps(raw_json: str) -> Result<Vec<str>, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" { return .Ok([]) }
+    let b = host_str_bytes(trimmed)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return .Err("capabilities must be an array") }
+    let .Some(arr_c) = doc_opt else { return .Err("capabilities must be an array") }
+    if acp_json_kind_or_null(arr_c) != .Array { return .Err("capabilities must be an array") }
+    let valid_caps: Vec<str> = ["db", "user", "artifact", "self", "assets", "comments"]
+    let uniq: Vec<str> = []
+    let arr = arr_c
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        let .Some(cn) = acp_json_as_str_opt(el) else {
+            return .Err("files and supported capabilities require an HTML artifact")
+        }
+        if !host_vec_contains_str(valid_caps, cn) {
+            return .Err("files and supported capabilities require an HTML artifact")
+        }
+        if !host_vec_contains_str(uniq, cn) {
+            uniq.push(cn)
+        }
+    }
+    for i in 0..uniq.len() {
+        for j in (i + 1)..uniq.len() {
+            if uniq[j] < uniq[i] {
+                let t = uniq[i].clone()
+                uniq[i] = uniq[j].clone()
+                uniq[j] = t
+            }
+        }
+    }
+    .Ok(uniq)
+}
+
 priv fn art_dom_parse_str_list(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     if raw.is_empty() || raw == "[]" { return out }
@@ -993,7 +1056,7 @@ pub fn domain_artifacts_dispatch(
     if action == "createFromMessage" { return .Some(art_dom_handle_create_from_message(db, data_dir, doc, now_ms)) }
     if action == "createFromWidget" { return .Some(art_dom_handle_create_from_widget(db, data_dir, doc, now_ms)) }
     if action == "updateMeta" { return .Some(art_dom_handle_update_meta(db, data_dir, doc, now_ms)) }
-    if action == "delete" { return .Some(art_dom_handle_delete(db, data_dir, doc, now_ms)) }
+    if action == "delete" { return .Some(art_dom_handle_delete(db, mut rt.subs.artifact_sharing, mut rt.subs.art_watches, doc, now_ms)) }
     if action == "restore" { return .Some(art_dom_handle_restore(db, doc, now_ms)) }
     if action == "restoreVersion" { return .Some(art_dom_handle_restore_version(db, data_dir, doc, now_ms)) }
     if action == "diff" { return .Some(art_dom_handle_diff(db, data_dir, doc)) }
@@ -1005,14 +1068,14 @@ pub fn domain_artifacts_dispatch(
     if action == "kvClear" { return .Some(art_dom_handle_kv_clear(db, data_dir, doc, now_ms)) }
     if action == "kvList" { return .Some(art_dom_handle_kv_list(db, data_dir, doc)) }
     if action == "createFromTemplate" { return .Some(art_dom_handle_create_from_template(db, data_dir, doc, now_ms)) }
-    if action == "resource" { return .Some(art_dom_handle_resource(db, data_dir, doc)) }
+    if action == "resource" { return .Some(art_dom_handle_resource(db, data_dir, mut rt.subs.art_script_cache, doc)) }
     if action == "runtime" { return .Some(art_dom_handle_runtime(db, doc)) }
-    if action == "page" { return .Some(art_dom_handle_page(db, data_dir, doc, now_ms)) }
-    if action == "data" { return .Some(art_dom_handle_data(db, data_dir, doc)) }
+    if action == "page" { return .Some(art_dom_handle_page_with_watches(db, data_dir, doc, now_ms, mut rt.subs.art_watches)) }
+    if action == "data" { return .Some(art_dom_handle_data_with_watches(db, data_dir, doc, mut rt.subs.art_watches)) }
     if action == "storage" { return .Some(art_dom_handle_storage(db, data_dir, doc)) }
     if action == "comments" { return .Some(art_dom_handle_comments(db, doc, now_ms)) }
-    if action == "openBrowser" { return .Some(art_dom_handle_open_browser(db, data_dir, doc, now_ms)) }
-    if action == "lan" { return .Some(art_dom_handle_lan_core(db, data_dir, doc, .None, .None)) }
+    if action == "openBrowser" { return .Some(art_dom_handle_open_browser_mgr(db, mut rt.subs.artifact_sharing, doc)) }
+    if action == "lan" { return .Some(art_dom_handle_lan_mgr(db, mut rt.subs.artifact_sharing, doc, .None, .None)) }
     if action == "__internal_mcp_probe" {
         return .Some(art_dom_internal_mcp_probe(db, data_dir, doc, now_ms))
     }
@@ -1025,7 +1088,7 @@ pub fn domain_artifacts_dispatch_lan_net(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     args_raw: str,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Process, std.sys.Random } {
     let src = if args_raw.is_empty() { "{}" } else { args_raw }
     let bytes = std.bytes.Bytes.with_capacity(src.len())
     bytes.push_str(src)
@@ -1035,7 +1098,7 @@ pub fn domain_artifacts_dispatch_lan_net(
         _ => return .Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") },
     }
     let ip_opt = art_prev_pick_lan_ipv4()
-    art_dom_handle_lan_core(db, rt.subs.data_dir, doc, ip_opt, .None)
+    art_dom_handle_lan_mgr(db, mut rt.subs.artifact_sharing, doc, ip_opt, .None)
 }
 
 /// Internal local-only MCP bridge entry keeping all 5 Artifact MCP tools and live preview

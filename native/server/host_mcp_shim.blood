@@ -827,7 +827,7 @@ pub fn broker_select_mcp_servers(
     if opts.host_build && opts.can_bridge_local_stdio {
         for i in 0..given.len() {
             let s = given[i]
-            if !s.is_http && s.env.len() > 0u64 {
+            if (!s.is_http && s.env.len() > 0u64) || (s.is_http && s.headers.len() > 0u64) {
                 local.push(mcp_with_login_env(s, login_overlay))
             } else {
                 kept.push(mcp_clone_spec(s))
@@ -909,6 +909,15 @@ pub fn broker_encode_acp_mcp_servers_json(specs: Vec<BrokerMcpServerSpec>) -> st
         if s.is_http {
             w.field_str("type", "http")
             w.field_str("url", s.url)
+            w.key("headers")
+            w.begin_array()
+            s.headers.for_each { k, v =>
+                w.begin_object()
+                w.field_str("name", k)
+                w.field_str("value", v)
+                w.end_object()
+            }
+            w.end_array()
         } else {
             w.field_str("command", s.command)
             host_json_write_str_array(mut w, "args", s.args)
@@ -1013,6 +1022,7 @@ pub fn host_mcp_run_bridge_shim(
     socket_path: str,
     max_line_bytes: u64,
 ) -> u8 needs {
+    PtyFfi,
     std.sys.Unix,
     std.sys.Net,
     std.sys.Poll,
@@ -1075,12 +1085,16 @@ pub fn host_mcp_run_bridge_shim(
     let stdin_buf = std.bytes.Bytes.with_capacity(4096)
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
 
-    // Immediately queue `mcp.open { bridgeId, pid }` BEFORE reading stdin so even
+    // Immediately queue `mcp.open { bridgeId, pid, ppid }` BEFORE reading stdin so even
     // immediate stdin write+EOF is ordered after `mcp.open`.
-    let open_w = std.json.Writer.with_capacity(96)
+    let open_w = std.json.Writer.with_capacity(128)
     open_w.begin_object()
     open_w.field_str("bridgeId", bridge_id)
     open_w.field_u64("pid", std.os.current_pid().to_u64())
+    let ppid_raw = PtyFfi.getppid()
+    if ppid_raw > 0i32 {
+        open_w.field_u64("ppid", ppid_raw.to_u64())
+    }
     open_w.end_object()
     if !mcp_shim_queue_frame(mut to_uds, mut frame_id, "mcp.open", open_w.finish()) {
         return 1u8

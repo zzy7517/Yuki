@@ -422,6 +422,67 @@ priv fn upg_web_dir_of(root: str) -> str {
     std.path.join(std.path.join(std.path.join(root, "apps"), "client"), "dist")
 }
 
+priv fn upg_server_dist_dir_of(root: str) -> str {
+    std.path.join(std.path.join(std.path.join(root, "native"), "server"), "dist")
+}
+
+priv fn upg_server_bin_name() -> str {
+    if server_platform() == "win32" { "yuki-server.exe" } else { "yuki-server" }
+}
+
+priv fn upg_staged_server_bin_path(root: str) -> str {
+    std.path.join(std.path.join(upg_server_dist_dir_of(root), UPG_NEXT_DIR), upg_server_bin_name())
+}
+
+/// Stamps `yuki-server.commit` and `yuki-server.sha256` beside the staged native binary
+/// so `supervisor.mjs` swaps them atomically and `/upgrade/verification` rejects stale binaries.
+priv fn upg_stamp_staged_server(root: str, target_sha: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bin_path = upg_staged_server_bin_path(root)
+    let st = match try std.sys.Fs.lstat(bin_path) {
+        .Ok(s) if s.kind == .File => s,
+        _ => return .Err("the native server build did not produce $bin_path"),
+    }
+    if st.len == 0u64 {
+        return .Err("the staged native server binary $bin_path is empty")
+    }
+    let bytes = match try std.sys.Fs.read(bin_path) {
+        .Ok(b) if !b.is_empty() => b,
+        _ => return .Err("failed to read staged native server binary $bin_path"),
+    }
+    let sha = host_sha256_hex(bytes.slice(0, bytes.len()))
+    let next_dir = std.path.join(upg_server_dist_dir_of(root), UPG_NEXT_DIR)
+    let commit_path = std.path.join(next_dir, "yuki-server.commit")
+    let sha_path = std.path.join(next_dir, "yuki-server.sha256")
+    let c_buf = std.bytes.Bytes.with_capacity(target_sha.len() + 1u64)
+    c_buf.push_str(target_sha)
+    c_buf.push_byte('\n')
+    let s_buf = std.bytes.Bytes.with_capacity(sha.len() + 32u64)
+    s_buf.push_str(sha)
+    s_buf.push_str("  ${upg_server_bin_name()}\n")
+    if (try std.sys.Fs.write(commit_path, c_buf.into_vec())) is .Err(err) {
+        return .Err("failed to stamp native server commit: ${err.kind.message()}")
+    }
+    if (try std.sys.Fs.write(sha_path, s_buf.into_vec())) is .Err(err) {
+        return .Err("failed to stamp native server checksum: ${err.kind.message()}")
+    }
+    .Ok(())
+}
+
+priv fn upg_spawn_build_native_server(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut writer: UpgStatusWriter,
+    mut run: UpgRunnerState,
+    now_ms: i64,
+) -> Result<(), str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rel_out = "native/server/dist/$UPG_NEXT_DIR/${upg_server_bin_name()}"
+    upg_spawn_pnpm_async(
+        db, mut rt, mut writer, mut run,
+        ["exec", "node", "scripts/native.mjs", "server:build", rel_out],
+        run.checkout_dir, run.build_ms, false, now_ms,
+    )
+}
+
 /// Checks whether `<dir>/.upgrade-next` exists and contains at least one non-dot entry.
 priv fn upg_is_staged(dir: str) -> bool needs { std.sys.Fs } {
     let next_dir = std.path.join(dir, UPG_NEXT_DIR)
@@ -788,6 +849,8 @@ priv fn upg_put_back(
     }
     let web_dir = upg_web_dir_of(run.checkout_dir)
     upg_rm_tree_quiet(std.path.join(web_dir, UPG_NEXT_DIR))
+    let server_dist_dir = upg_server_dist_dir_of(run.checkout_dir)
+    upg_rm_tree_quiet(std.path.join(server_dist_dir, UPG_NEXT_DIR))
     .None
 }
 
@@ -1070,7 +1133,7 @@ pub fn domain_upgrade_poll(
         } else if timed_out {
             let step_ms = if run.stage == "installing" {
                 run.install_ms
-            } else if run.stage == "dry_run" {
+            } else if run.stage == "dry_run" || run.stage == "dry_run_server" {
                 run.dry_run_ms
             } else {
                 run.build_ms
@@ -1169,7 +1232,7 @@ pub fn domain_upgrade_poll(
         return false
     }
 
-    // Stage 4 completion: `installing` -> `building_web` (or `dry_run` if `--web-dir` set).
+    // Stage 4 completion: `installing` -> `building_web` (or `building_server` if `--web-dir` set).
     if run.stage == "installing" {
         upg_writer_phase(mut writer, "building", .None, now_ms)
         if run.web_dir.is_none() {
@@ -1186,21 +1249,16 @@ pub fn domain_upgrade_poll(
             upg_runner_save(data_dir, run)
             return false
         }
-        let host_dir = std.path.join(std.path.join(run.checkout_dir, "apps"), "host")
-        if upg_spawn_pnpm_async(
-            db, mut rt, mut writer, mut run,
-            ["run", "serve", "--version"],
-            host_dir, run.dry_run_ms, false, now_ms,
-        ) is .Err(msg) {
+        if upg_spawn_build_native_server(db, mut rt, mut writer, mut run, now_ms) is .Err(msg) {
             upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
             return false
         }
-        run.stage = "dry_run"
+        run.stage = "building_server"
         upg_runner_save(data_dir, run)
         return false
     }
 
-    // Stage 5 completion: `building_web` -> verify staged `.upgrade-next` -> `dry_run`.
+    // Stage 5a completion: `building_web` -> verify staged `.upgrade-next` -> `building_server`.
     if run.stage == "building_web" {
         let web_dir = upg_web_dir_of(run.checkout_dir)
         if !upg_is_staged(web_dir) {
@@ -1212,6 +1270,48 @@ pub fn domain_upgrade_poll(
             )
             return false
         }
+        if upg_spawn_build_native_server(db, mut rt, mut writer, mut run, now_ms) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "building_server"
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // Stage 5b completion: `building_server` -> verify staged native binary, stamp commit+sha -> `dry_run_server`.
+    if run.stage == "building_server" {
+        let server_dist_dir = upg_server_dist_dir_of(run.checkout_dir)
+        if !upg_is_staged(server_dist_dir) {
+            let next_p = std.path.join(server_dist_dir, UPG_NEXT_DIR)
+            upg_fail_or_cancel_run(
+                db, mut rt, run, mut writer, false,
+                "nothing was built into $next_p: the native server build wrote nowhere",
+                now_ms, mut events, mut dirty,
+            )
+            return false
+        }
+        if upg_stamp_staged_server(run.checkout_dir, run.target_sha) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        let staged_bin = upg_staged_server_bin_path(run.checkout_dir)
+        upg_writer_log(mut writer, "$ $staged_bin --version", now_ms)
+        run.cmd_label = "${upg_server_bin_name()} --version"
+        run.tail_lines = []
+        let env = domain_upgrade_sanitized_child_env()
+        if upg_spawn_child_probe(mut rt, staged_bin, ["--version"], run.checkout_dir, move env, run.dry_run_ms) is .Err(msg) {
+            upg_fail_or_cancel_run(db, mut rt, run, mut writer, false, msg, now_ms, mut events, mut dirty)
+            return false
+        }
+        run.stage = "dry_run_server"
+        upg_runner_save(data_dir, run)
+        return false
+    }
+
+    // Stage 5c completion: `dry_run_server` -> `dry_run` (`pnpm run serve --version`).
+    if run.stage == "dry_run_server" {
+        upg_writer_log(mut writer, "the new native server loads", now_ms)
         let host_dir = std.path.join(std.path.join(run.checkout_dir, "apps"), "host")
         if upg_spawn_pnpm_async(
             db, mut rt, mut writer, mut run,
@@ -1243,7 +1343,10 @@ pub fn domain_upgrade_poll(
         upg_writer_phase(mut writer, "stopping", .None, now_ms)
 
         let web_dir = upg_web_dir_of(run.checkout_dir)
-        let swaps: Vec<str> = if run.web_dir.is_none() { [web_dir] } else { [] }
+        let server_dist_dir = upg_server_dist_dir_of(run.checkout_dir)
+        let swaps: Vec<str> = []
+        if run.web_dir.is_none() { swaps.push(web_dir) }
+        swaps.push(server_dist_dir)
         let body_w = std.json.Writer.with_capacity(384)
         body_w.begin_object()
         body_w.field_str("id", run.id)

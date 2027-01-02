@@ -132,7 +132,7 @@ priv fn dws_list_claimed_worktrees(db: SqliteDb) -> Vec<DwsClaimedRow> needs { S
          FROM task_workspace tw
          JOIN task t ON t.id = tw.task_id
          JOIN directory d ON d.id = tw.directory_id
-         LEFT JOIN machine m ON m.id = d.machine_id
+         LEFT JOIN machine m ON (m.id = d.machine_id OR (d.machine_id = 'primary' AND m.kind = 'primary'))
          WHERE tw.path IS NOT NULL AND tw.path <> ''
          ORDER BY t.number ASC, tw.position ASC;",
     )?
@@ -518,7 +518,14 @@ priv fn dws_parse_cached_facts(raw: str) -> Option<DwsFacts> {
     let (has_at_risk, at_risk_count, at_risk_complete, at_risk_samples) = match acp_json_opt_field(doc, "atRisk") {
         .Some(af) if acp_json_kind_or_null(af) == .Object => {
             let samples: Vec<str> = []
-            if acp_json_opt_field(af, "samplePaths") is .Some(sp_f) {
+            let sp_opt: Option<std.json.Cursor> = match acp_json_opt_field(af, "samplePaths") {
+                .Some(f) if acp_json_kind_or_null(f) == .Array => .Some(f),
+                _ => match acp_json_opt_field(af, "paths") {
+                    .Some(f) if acp_json_kind_or_null(f) == .Array => .Some(f),
+                    _ => .None,
+                },
+            }
+            if sp_opt is .Some(sp_f) {
                 let arr = sp_f
                 loop {
                     let .Some(el) = acp_json_next_elem(mut arr) else { break }
@@ -889,6 +896,8 @@ priv fn dws_take_one_claimed(
                         if res == "removed" || res == "absent" {
                             let br_s = acp_json_opt_str(rdoc, "branch") ?? "none"
                             let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
+                            let br_evs = domain_browser_close_scope(db, mut rt, "task", one.task_id, "workspace_closed", now_ms)
+                            for bev in move br_evs { term_evs.push(move bev) }
                             match try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, br_s == "deleted") {
                                 .Ok(_) | .Err(_) => (),
                             }
@@ -919,6 +928,7 @@ priv fn dws_take_one_claimed(
         keep_ignored_files: eff_keep_ignored,
         delete_branch,
         branch: one.branch.clone(),
+        base: one.base.clone(),
     }
 
     // PM 131 / PM 143 / PM 147: `read_live` re-queries `task_workspace` claims, live process/session/PTY
@@ -948,8 +958,10 @@ priv fn dws_take_one_claimed(
 
     match outcome {
         .Removed { branch_deleted } => {
-            // Only close bound PTYs AFTER pre-delete rechecks & removal succeeded!
+            // Only close bound PTYs/browsers AFTER pre-delete rechecks & removal succeeded!
             let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
+            let br_evs = domain_browser_close_scope(db, mut rt, "task", one.task_id, "workspace_closed", now_ms)
+            for bev in move br_evs { term_evs.push(move bev) }
             if (try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, branch_deleted)) is .Err(err) {
                 return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
             }
@@ -961,6 +973,8 @@ priv fn dws_take_one_claimed(
         },
         .Absent => {
             let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
+            let br_evs = domain_browser_close_scope(db, mut rt, "task", one.task_id, "workspace_closed", now_ms)
+            for bev in move br_evs { term_evs.push(move bev) }
             if (try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, false)) is .Err(err) {
                 return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
             }
@@ -1151,9 +1165,10 @@ priv fn dws_handle_workspaces_scan(
 
 priv fn dws_handle_workspaces_set_settings(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let cur = dws_read_settings(db)
     let finished = match host_json_opt_bool_checked(doc, "finished") {
         .Ok(.Some(v)) => v,
@@ -1200,7 +1215,8 @@ priv fn dws_handle_workspaces_set_settings(
     if (try host_db_set_setting(db, DWS_SETTINGS_KEY, sjson, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    .Ok { result_json: "{\"settings\":$sjson}", events: [] }
+    let auto_evs = domain_workspace_run_auto_cleanup(db, mut rt, "settings", now_ms)
+    .Ok { result_json: "{\"settings\":$sjson}", events: move auto_evs }
 }
 
 priv fn dws_generate_run_id(now_ms: i64) -> str needs { std.sys.Random } {
@@ -1210,22 +1226,31 @@ priv fn dws_generate_run_id(now_ms: i64) -> str needs { std.sys.Random } {
     }
 }
 
-priv fn dws_handle_workspaces_run_now(
+priv fn dws_execute_cleanup_run(
     db: SqliteDb,
     mut rt: HostRuntimeState,
+    trigger: str,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<(str, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let is_manual = trigger == "run-now"
+    if !is_manual && !dws_any_rule_on(dws_read_settings(db)) {
+        return .Ok(("{}", []))
+    }
     let primary_id = match try host_sql_primary_machine_id(db) {
         .Ok(id) if !id.is_empty() => id,
         _ => "primary",
     }
     let snapshot_list = match try dws_list_claimed_worktrees(db) {
         .Ok(r) => r,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if !is_manual && snapshot_list.is_empty() {
+        return .Ok(("{}", []))
     }
     let run_id = dws_generate_run_id(now_ms)
     let rows_json: Vec<str> = []
     let out_events: Vec<HostWireOutboundEvent> = []
+    let removed_machines: Set<str> = Set.new()
     let removed_n: i64 = 0
     let kept_n: i64 = 0
     let failed_n: i64 = 0
@@ -1332,6 +1357,7 @@ priv fn dws_handle_workspaces_run_now(
         let bpfx = dws_branch_prefix(db)
         let del_branch = live_settings.delete_merged_branch
             && domain_workspace_owns_branch(live.branch_changed, live.branch, live.allocated_branch, last_facts_branch, live.task_number, bpfx)
+        let live_mid = live.machine_id.clone()
         let (outcome, row_str, term_evs) = dws_take_one_claimed(
             db,
             mut rt,
@@ -1349,11 +1375,17 @@ priv fn dws_handle_workspaces_run_now(
         rows_json.push(row_str)
         if outcome == "removed" {
             removed_n += 1
+            let _ = removed_machines.insert(live_mid)
         } else if outcome == "failed" {
             failed_n += 1
         } else {
             kept_n += 1
         }
+    }
+
+    let rm_mids = removed_machines.items_view()
+    for rmi in 0..rm_mids.len {
+        domain_workspace_refresh_layer_slots(db, rt, .Some(rm_mids[rmi].clone()), now_ms)
     }
 
     let rows_arr = std.bytes.Bytes.with_capacity(128 + rows_json.len() * 96)
@@ -1366,42 +1398,49 @@ priv fn dws_handle_workspaces_run_now(
     let rows_str = rows_arr.into_str_lossy()
 
     // Persist run in `workspace_cleanup_run` (keeping newest DWS_RUNS_KEPT).
-    let save_err: Option<ServerError> = try {
-        let ins = db.prepare(
-            "INSERT INTO workspace_cleanup_run
-                (id, trigger, started_at, finished_at, removed, kept, failed, rows)
-             VALUES (?1, 'run-now', ?2, ?3, ?4, ?5, ?6, ?7);",
-        )?
-        defer ins.finalize_quiet()
-        ins.bind_text(1, run_id)?
-        ins.bind_i64(2, now_ms)?
-        ins.bind_i64(3, now_ms)?
-        ins.bind_i64(4, removed_n)?
-        ins.bind_i64(5, kept_n)?
-        ins.bind_i64(6, failed_n)?
-        ins.bind_text(7, rows_str)?
-        let _ = ins.step()?
+    // For `finished` triggers, only persist when work was removed or failed (cleanup.ts parity).
+    let should_save = is_manual || trigger != "finished" || removed_n > 0 || failed_n > 0
+    if should_save {
+        let save_err: Option<ServerError> = try {
+            let ins = db.prepare(
+                "INSERT INTO workspace_cleanup_run
+                    (id, trigger, started_at, finished_at, removed, kept, failed, rows)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, run_id)?
+            ins.bind_text(2, trigger)?
+            ins.bind_i64(3, now_ms)?
+            ins.bind_i64(4, now_ms)?
+            ins.bind_i64(5, removed_n)?
+            ins.bind_i64(6, kept_n)?
+            ins.bind_i64(7, failed_n)?
+            ins.bind_text(8, rows_str)?
+            let _ = ins.step()?
 
-        let trim = db.prepare(
-            "DELETE FROM workspace_cleanup_run WHERE id NOT IN (
-                SELECT id FROM workspace_cleanup_run ORDER BY started_at DESC LIMIT ?1
-             );",
-        )?
-        defer trim.finalize_quiet()
-        trim.bind_i64(1, DWS_RUNS_KEPT)?
-        let _ = trim.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if save_err is .Some(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+            let trim = db.prepare(
+                "DELETE FROM workspace_cleanup_run WHERE id NOT IN (
+                    SELECT id FROM workspace_cleanup_run ORDER BY started_at DESC LIMIT ?1
+                 );",
+            )?
+            defer trim.finalize_quiet()
+            trim.bind_i64(1, DWS_RUNS_KEPT)?
+            let _ = trim.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if save_err is .Some(err) {
+            return .Err(("db_error", err.format()))
+        }
     }
 
     let out = std.bytes.Bytes.with_capacity(256 + rows_str.len())
     out.push_str("{\"id\":")
     out.push_str(std.json.encode<str>(run_id))
-    out.push_str(",\"trigger\":\"run-now\",\"startedAt\":")
+    out.push_str(",\"trigger\":")
+    out.push_str(std.json.encode<str>(trigger))
+    out.push_str(",\"startedAt\":")
     out.push_i64(now_ms)
     out.push_str(",\"finishedAt\":")
     out.push_i64(now_ms)
@@ -1414,7 +1453,105 @@ priv fn dws_handle_workspaces_run_now(
     out.push_str("},\"rows\":")
     out.push_str(rows_str)
     out.push_byte('}')
-    .Ok { result_json: out.into_str_lossy(), events: move out_events }
+    let run_json = out.into_str_lossy()
+    if removed_n > 0 || failed_n > 0 {
+        out_events.push(HostWireOutboundEvent {
+            target: "workspaces",
+            name: "workspaces:slots",
+            data_json: "{}",
+            at_ms: now_ms,
+        })
+    }
+    .Ok((run_json, move out_events))
+}
+
+/// Public automatic workspace cleanup entrypoint (`startup`, `hourly`, `linked`, `finished`, `settings`).
+/// Respects persisted `workspaces.cleanup` rules & two-phase PM 131/143/147 pre-delete rechecks.
+pub fn domain_workspace_run_auto_cleanup(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    trigger: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match dws_execute_cleanup_run(db, mut rt, trigger, now_ms) {
+        .Ok((_, evs)) => move evs,
+        .Err(_) => [],
+    }
+}
+
+priv fn dws_handle_workspaces_run_now(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match dws_execute_cleanup_run(db, mut rt, "run-now", now_ms) {
+        .Ok((result_json, events)) => .Ok { result_json, events: move events },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+/// Removes a local dead unreadable leftover directory after verifying non-symlink confinement
+/// under `<data_dir>/worktrees` and matching `dev:ino` identity (keeping `ws_safe_rollback_directory`
+/// empty-dir-only for checkout rollback).
+priv fn dws_remove_dead_local_leftover(
+    wt_root: str,
+    lpath: str,
+    expected_identity: str,
+) -> WsRollbackOutcome needs { std.sys.Fs } fails { ServerError } {
+    let norm_wt = match ws_normalize_dir_path(lpath) {
+        .Some(p) => p,
+        .None => return .AbortedIdentityChanged,
+    }
+    let norm_root = match ws_normalize_dir_path(wt_root) {
+        .Some(p) => p,
+        .None => return .AbortedIdentityChanged,
+    }
+    let base_nm = dws_basename(norm_wt)
+    let parent = dws_dirname(norm_wt)
+    let parent_nm = dws_basename(parent)
+    if base_nm.is_empty() || base_nm.starts_with(".") {
+        return .AbortedIdentityChanged
+    }
+    let flat = parent == norm_root && layerfs_parse_worktree_dir_number(base_nm).is_some()
+    let nested = dws_dirname(parent) == norm_root
+        && !parent_nm.is_empty()
+        && parent_nm != ".deps"
+        && parent_nm != ".layerfs"
+        && !parent_nm.starts_with(".")
+    if !flat && !nested {
+        return .AbortedIdentityChanged
+    }
+    match try std.sys.Fs.lstat(norm_wt) {
+        .Ok(st) if st.kind == .Dir => (),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Absent,
+        _ => return .AbortedIdentityChanged,
+    }
+    if nested {
+        match try std.sys.Fs.lstat(parent) {
+            .Ok(st) if st.kind == .Dir => (),
+            _ => return .AbortedIdentityChanged,
+        }
+    }
+    let confined = match (try std.sys.Fs.resolve(norm_root), try std.sys.Fs.resolve(parent)) {
+        (.Ok(rr), .Ok(rp)) => if flat { rp == rr } else { host_starts_with(rp, "$rr/") },
+        _ => false,
+    }
+    if !confined {
+        return .AbortedIdentityChanged
+    }
+    let matched = match ws_directory_identity(norm_wt) {
+        .Some(actual) => actual == expected_identity,
+        .None => false,
+    }
+    if !matched {
+        return .AbortedIdentityChanged
+    }
+    try {
+        std.sys.Fs.remove_tree(norm_wt)?
+    } catch {
+        err => fail io_err("dws_remove_dead_local_leftover.remove_tree", err),
+    }
+    .Removed
 }
 
 priv fn dws_manual_cause_str(code: u32) -> str {
@@ -1660,9 +1797,10 @@ priv fn dws_handle_workspaces_remove(
                         rows_json.push(dws_encode_run_row(key, "failed", .None, .None, .None, .Some(msg.clone())))
                     },
                     .Ok(false) => {
+                        let wt_root = std.path.join(rt.subs.data_dir, "worktrees")
                         let id_opt = ws_directory_identity(lpath)
                         match id_opt {
-                            .Some(dir_id_tok) => match try ws_safe_rollback_directory(lpath, dir_id_tok) {
+                            .Some(dir_id_tok) => match try dws_remove_dead_local_leftover(wt_root, lpath, dir_id_tok) {
                                 .Ok(.Removed) | .Ok(.Absent) => {
                                     let _ = dws_forget_cached_key(db, key)
                                     let _ = dws_delete_leftover_row(db, key)
@@ -1699,6 +1837,7 @@ priv fn dws_handle_workspaces_remove(
                     }),
                     delete_branch: false,
                     branch: .None,
+                    base: .None,
                 }
                 match try ws_safe_take_away_worktree_live(
                     mut guard,

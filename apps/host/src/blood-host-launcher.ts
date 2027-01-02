@@ -362,9 +362,93 @@ function validatePositiveInt(
   return value;
 }
 
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+] as const;
+
+function hasProxyEnv(env: NodeJS.ProcessEnv): boolean {
+  return PROXY_ENV_KEYS.some((key) => nonEmpty(env[key]) !== undefined);
+}
+
+function isTsxPreloadSpecifier(specifier: string): boolean {
+  const normalized = specifier.trim().replaceAll("\\", "/").toLowerCase();
+  if (normalized === "tsx" || normalized.startsWith("tsx/")) {
+    return true;
+  }
+  return (
+    normalized.includes("/node_modules/tsx/") ||
+    normalized.endsWith("/tsx") ||
+    normalized.endsWith("/tsx.mjs") ||
+    normalized.endsWith("/tsx.cjs") ||
+    normalized.endsWith("/tsx.js")
+  );
+}
+
+/**
+ * Extract explicit non-tsx `--import` preload flags from Node `execArgv` so
+ * isolated plugin workers inherit host proxy/TLS preloads without pulling in
+ * the parent CLI's TypeScript loader.
+ */
+export function extractForwardedPluginPreloadArgs(
+  execArgv: readonly string[] = process.execArgv,
+): string[] {
+  const forwarded: string[] = [];
+  for (let i = 0; i < execArgv.length; i += 1) {
+    const arg = execArgv[i] ?? "";
+    if (arg === "--import") {
+      const next = nonEmpty(execArgv[i + 1]);
+      if (next !== undefined) {
+        if (!isTsxPreloadSpecifier(next)) {
+          forwarded.push("--import", next);
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("--import=")) {
+      const spec = nonEmpty(arg.slice("--import=".length));
+      if (spec !== undefined && !isTsxPreloadSpecifier(spec)) {
+        forwarded.push("--import", spec);
+      }
+    }
+  }
+  return forwarded;
+}
+
+/**
+ * Build default `--plugin-arg` entries for the isolated Node plugin worker,
+ * preserving host proxy configuration (`--use-env-proxy`) and non-tsx `--import`
+ * preloads so built-in plugins (e.g. `yuki.market-watch`) work behind HTTP proxies.
+ */
+export function defaultPluginWorkerArgs(
+  env: NodeJS.ProcessEnv = process.env,
+  execArgv: readonly string[] = process.execArgv,
+): string[] {
+  const workerArgs: string[] = [];
+  const enableEnvProxy =
+    env.NODE_USE_ENV_PROXY !== "0" &&
+    (hasProxyEnv(env) || env.NODE_USE_ENV_PROXY === "1");
+  if (enableEnvProxy) {
+    workerArgs.push("--use-env-proxy");
+  }
+  workerArgs.push(
+    ...extractForwardedPluginPreloadArgs(execArgv),
+    "--experimental-strip-types",
+    join(import.meta.dirname, "plugins", "blood-plugin-host.ts"),
+    "--worker",
+  );
+  return workerArgs;
+}
+
 function buildHostArgs(
   options: StandaloneBloodHostOptions,
   readyFile?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const args = ["host", "--data-dir", resolvePath(options.dataDir)];
   const migrationsDir = nonEmpty(options.migrationsDir);
@@ -425,16 +509,10 @@ function buildHostArgs(
     }
   }
   if (options.pluginCmd === undefined) {
-    args.push(
-      "--plugin-cmd",
-      process.execPath,
-      "--plugin-arg",
-      "--experimental-strip-types",
-      "--plugin-arg",
-      join(import.meta.dirname, "plugins", "blood-plugin-host.ts"),
-      "--plugin-arg",
-      "--worker",
-    );
+    args.push("--plugin-cmd", process.execPath);
+    for (const arg of defaultPluginWorkerArgs(env)) {
+      args.push("--plugin-arg", arg);
+    }
   } else {
     args.push("--plugin-cmd", options.pluginCmd);
     for (const arg of options.pluginArgs ?? []) {
@@ -543,26 +621,33 @@ export function execBloodHost(
   }
   const env = { ...process.env };
   env.YUKI_PLUGINS_ROOT ??= join(import.meta.dirname, "plugins");
+  if (hasProxyEnv(env) && env.NODE_USE_ENV_PROXY === undefined) {
+    env.NODE_USE_ENV_PROXY = "1";
+  }
   applyPackagedHostEnv(env, backend.binaryPath);
   if (backend.sqliteLib !== undefined) {
     env.YUKI_SQLITE_LIB = backend.sqliteLib;
   }
-  const args = buildHostArgs({
-    dataDir: options.dataDir,
-    port: options.port,
-    host: options.host,
-    webDir: options.webDir,
-    tokenFile: options.tokenFile,
-    allowOrigins: options.allowOrigins,
-    worktreesDir: options.worktreesDir,
-    relayUrl: options.relayUrl,
-    relayJoinSecret: options.relayJoinSecret,
-    devbox: options.devbox,
-    checkout: options.checkout,
-    dev: options.dev,
-    acpCmd: nonEmpty(env.YUKI_ACP_COMMAND),
-    acpArgs: nonEmpty(env.YUKI_ACP_ARGS)?.split(/\s+/u),
-  });
+  const args = buildHostArgs(
+    {
+      dataDir: options.dataDir,
+      port: options.port,
+      host: options.host,
+      webDir: options.webDir,
+      tokenFile: options.tokenFile,
+      allowOrigins: options.allowOrigins,
+      worktreesDir: options.worktreesDir,
+      relayUrl: options.relayUrl,
+      relayJoinSecret: options.relayJoinSecret,
+      devbox: options.devbox,
+      checkout: options.checkout,
+      dev: options.dev,
+      acpCmd: nonEmpty(env.YUKI_ACP_COMMAND),
+      acpArgs: nonEmpty(env.YUKI_ACP_ARGS)?.split(/\s+/u),
+    },
+    undefined,
+    env,
+  );
   return process.execve(backend.binaryPath, [backend.binaryPath, ...args], env);
 }
 
@@ -675,19 +760,25 @@ export async function launchStandaloneBloodHost(
     output === undefined
       ? join(dataDir, `.blood-host-ready-${randomUUID()}.json`)
       : resolvePath(output);
-  const args = buildHostArgs({ ...options, dataDir, migrationsDir }, readyFile);
+  const childEnv: NodeJS.ProcessEnv = {
+    ...(options.env ?? process.env),
+    YUKI_HOST_BACKEND: "blood",
+  };
+  childEnv.YUKI_PLUGINS_ROOT ??= join(import.meta.dirname, "plugins");
+  if (hasProxyEnv(childEnv) && childEnv.NODE_USE_ENV_PROXY === undefined) {
+    childEnv.NODE_USE_ENV_PROXY = "1";
+  }
+  const args = buildHostArgs(
+    { ...options, dataDir, migrationsDir },
+    readyFile,
+    childEnv,
+  );
   // Blood publishes with an exclusive link. Never unlink an earlier owner's output.
   if (lstatSync(readyFile, { throwIfNoEntry: false }) !== undefined) {
     throw new Error(
       `readyFile already exists (file, directory or symlink): ${readyFile}`,
     );
   }
-
-  const childEnv: NodeJS.ProcessEnv = {
-    ...(options.env ?? process.env),
-    YUKI_HOST_BACKEND: "blood",
-  };
-  childEnv.YUKI_PLUGINS_ROOT ??= join(import.meta.dirname, "plugins");
   const resolved = resolveHostBackend(childEnv, {
     bloodServerBin: options.bloodServerBin,
     sqliteLib: options.sqliteLib,
@@ -749,7 +840,7 @@ export async function launchStandaloneBloodHost(
       state.spawnError = err;
       finish(null, null, err.message);
     });
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       finish(code, signal);
     });
   });

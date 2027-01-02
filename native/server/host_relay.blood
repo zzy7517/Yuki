@@ -31,6 +31,7 @@ pub fn host_relay_run_bridge(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Stdio,
 } fails { ServerError } {
@@ -51,11 +52,15 @@ pub fn host_relay_run_bridge(
     let dyn = RelayBridgeDynState {
         active_enabled: false,
         active_managed_local: false,
+        pending_local_start: false,
+        local_srv_confirmed: false,
         active_advertise_url: "",
+        active_dial_url: "",
         active_join_secret: match config.join_secret {
             .Some(s) => .Some(s.clone()),
             .None => .None,
         },
+        last_error: .None,
         relay_parsed: HostRelayUrl {
             host: "127.0.0.1",
             port: 8799u16,
@@ -71,17 +76,27 @@ pub fn host_relay_run_bridge(
         last_cfg_updated_at: 0i64,
         last_db_sync_ms: 0i64,
     }
-    let start_in_local_mode = false
 
     let init_url_trimmed = config.relay_url.trim()
     if init_url_trimmed == "local" {
-        start_in_local_mode = true
+        dyn.active_managed_local = true
+        dyn.pending_local_start = true
     } else if !init_url_trimmed.is_empty() {
-        dyn.relay_parsed = host_relay_parse_url(init_url_trimmed, true)?
-        host_relay_require_tls_if_needed(dyn.relay_parsed)?
-        dyn.relay_addr = host_relay_resolve_addr(dyn.relay_parsed.host, dyn.relay_parsed.port)?
+        // Standalone `relay-bridge --relay wss://...` MUST fail closed immediately on startup
+        // if OpenSSL 3 TLS loading failed permanently (`pthread_once`, unrecoverable at runtime).
+        // Transient DNS/network errors still enter the event loop with `relay-bridge.ctl` bound and retry.
+        let parsed_init = try host_relay_parse_url(init_url_trimmed, true)
+        if stop_flag.is_none() {
+            if parsed_init is .Ok(p) {
+                host_relay_require_tls_if_needed(p)?
+            }
+        }
         dyn.active_enabled = true
-        dyn.active_advertise_url = dyn.relay_parsed.origin.clone()
+        dyn.active_dial_url = init_url_trimmed.clone()
+        dyn.active_advertise_url = match parsed_init {
+            .Ok(p) => p.origin,
+            .Err(_) => init_url_trimmed.clone(),
+        }
     }
 
     let identity = host_relay_load_or_create_identity(config.data_dir)?
@@ -109,7 +124,8 @@ pub fn host_relay_run_bridge(
         std.sys.Poll.close(mut poll) ?? ()
     }
 
-    // Bind private loopback control listener (`<dataDir>/relay-bridge.ctl`, 0600).
+    // Bind private loopback control listener FIRST (`<dataDir>/relay-bridge.ctl`, 0600) with
+    // structured `defer` cleanup so startup DNS/TLS/local-relay failures NEVER kill or leak it!
     let ctl_listener_fd: i32 = -1
     let ctl_token = ""
     if relay_ctl_bind_listener(config.data_dir) is .Some((cfd, _, ctok)) {
@@ -121,39 +137,17 @@ pub fn host_relay_run_bridge(
             host_relay_ctl_remove_if_owned(config.data_dir, ctok)
         }
     }
+    defer {
+        if ctl_listener_fd >= 0 {
+            std.sys.Poll.deregister(mut poll, ctl_listener_fd) ?? ()
+            host_fd_close(ctl_listener_fd)
+            host_relay_ctl_remove_if_owned(config.data_dir, ctl_token)
+            ctl_listener_fd = -1
+        }
+    }
 
     let local_srv: Vec<HostRelayServer> = []
     defer relay_bridge_consume_local_srv(move local_srv, mut poll)
-    if start_in_local_mode {
-        let lan_ip = match config.lan_ip_override {
-            .Some(ip) if !ip.is_empty() => ip.clone(),
-            _ => match host_relay_pick_lan_ipv4_net() {
-                .Some(ip) => ip,
-                .None => "127.0.0.1",
-            },
-        }
-        let local_secret = match dyn.active_join_secret {
-            .Some(s) if !s.is_empty() => s.clone(),
-            _ => host_relay_random_token(24u64)?,
-        }
-        let srv = HostRelayServer.start(HostRelayServerConfig {
-            hostname: "0.0.0.0",
-            port: config.local_relay_port,
-            fallback_ephemeral_on_in_use: true,
-            db_path: std.path.join(config.data_dir, "relay.sqlite"),
-            join_secret: .Some(local_secret.clone()),
-        })?
-        let _ = srv.register_in_poller(mut poll)
-        let bp = srv.bound_port
-        local_srv.push(move srv)
-        let dial_u = "ws://127.0.0.1:$bp"
-        dyn.relay_parsed = host_relay_parse_url(dial_u, true)?
-        dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
-        dyn.active_enabled = true
-        dyn.active_managed_local = true
-        dyn.active_advertise_url = "ws://$lan_ip:$bp"
-        dyn.active_join_secret = .Some(local_secret)
-    }
 
     // CRITICAL: Only install a process-wide SignalWatcher in standalone CLI mode (`stop_flag.is_none()`).
     // In-process worker threads rely on `stop_flag` + `wake_fd` so `host_boot` owns SIGTERM/SIGINT!
@@ -221,6 +215,9 @@ pub fn host_relay_run_bridge(
         0,
         0u16,
         start_ms,
+        relay_dyn_status(dyn, false),
+        dyn.last_error.clone(),
+        .Some(dyn.active_managed_local),
     )
     relay_persist_live_state(
         db,
@@ -248,85 +245,286 @@ pub fn host_relay_run_bridge(
 
         let now_ms = host_now_ms()
 
+        // Start/retry saved local LAN relay inside the event loop (never crashing worker on bind/LAN failure).
+        if dyn.pending_local_start && local_srv.len() == 0 && now_ms >= dyn.next_connect_at_ms {
+            let lan_ip_opt: Option<str> = match config.lan_ip_override {
+                .Some(ip) if !ip.is_empty() => .Some(ip.clone()),
+                _ => host_relay_pick_lan_ipv4(),
+            }
+            match lan_ip_opt {
+                .Some(lan_ip) => {
+                    let local_secret = match dyn.active_join_secret {
+                        .Some(s) if !s.is_empty() => s.clone(),
+                        _ => match try host_relay_random_token(24u64) {
+                            .Ok(t) => t,
+                            .Err(_) => "local-secret",
+                        },
+                    }
+                    match try HostRelayServer.start(HostRelayServerConfig {
+                        hostname: "0.0.0.0",
+                        port: config.local_relay_port,
+                        fallback_ephemeral_on_in_use: true,
+                        db_path: std.path.join(config.data_dir, "relay.sqlite"),
+                        join_secret: .Some(local_secret.clone()),
+                    }) {
+                        .Ok(srv) => {
+                            let _ = srv.register_in_poller(mut poll)
+                            let bp = srv.bound_port
+                            let dial_u = "ws://127.0.0.1:$bp"
+                            if (try host_relay_parse_url(dial_u, true)) is .Ok(dp) {
+                                dyn.relay_parsed = dp
+                                dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
+                                dyn.active_enabled = true
+                                dyn.active_managed_local = true
+                                dyn.pending_local_start = false
+                                dyn.local_srv_confirmed = false
+                                dyn.active_advertise_url = "ws://$lan_ip:$bp"
+                                dyn.active_dial_url = dial_u
+                                dyn.active_join_secret = .Some(local_secret)
+                                dyn.last_error = .None
+                                local_srv.push(move srv)
+                            } else {
+                                srv.stop(mut poll)
+                                dyn.last_error = .Some("failed to parse local relay url")
+                            }
+                        },
+                        .Err(err) => {
+                            dyn.last_error = .Some(err.format())
+                        },
+                    }
+                },
+                .None => {
+                    dyn.last_error = .Some("No LAN IP address found.")
+                },
+            }
+            if dyn.pending_local_start {
+                dyn.reconnect_attempts += 1u32
+                let jit = relay_jitter_or_half()
+                let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                dyn.next_connect_at_ms = now_ms + delay.to_i64()
+                relay_publish_snapshot(
+                    snapshot_slot,
+                    false,
+                    dyn.active_advertise_url,
+                    identity,
+                    relay_epoch,
+                    generation,
+                    reconnect_count,
+                    legs.len(),
+                    relay_count_active_devices(db, now_ms),
+                    0,
+                    last_close_code,
+                    now_ms,
+                    relay_dyn_status(dyn, false),
+                    dyn.last_error.clone(),
+                    .Some(dyn.active_managed_local),
+                )
+            }
+        }
+
         // Dial outbound control WebSocket when enabled, disconnected, and backoff elapsed.
+        // Re-resolve external DNS on EVERY connect/reconnect attempt so DNS changes or offline boot recover cleanly!
         if dyn.active_enabled && ctrl.len() == 0 && now_ms >= dyn.next_connect_at_ms {
-            let ctrl_path = "${dyn.relay_parsed.path_prefix}/v1/host/control?hostId=${identity.relay_host_id}"
-            let empty_hdrs: Vec<(str, str)> = []
-            match try relay_dial_ws_nonblocking(dyn.relay_addr, ctrl_path, dyn.relay_parsed.host_header, empty_hdrs) {
-                .Ok((cfd, cstage, caccept, cout)) => {
-                    let cs = RelayControlSock {
-                        fd: cfd,
-                        tls_handle: 0u64,
-                        tls_hs_want_read: false,
-                        tls_hs_want_write: false,
-                        tls_read_want_write: false,
-                        tls_write_want_read: false,
-                        stage: cstage,
-                        expected_accept: caccept,
-                        inbox: std.bytes.Bytes.with_capacity(4096),
-                        outbox: move cout,
-                        frag: RelayWsFragmenter.new(),
-                        authed: false,
-                        started_at_ms: now_ms,
-                        last_heard_ms: now_ms,
-                        last_ping_ms: now_ms,
-                        connected_since_ms: 0,
-                        close_code: 0u16,
-                    }
-                    let flush_ok = if cs.stage == .WsHandshaking {
-                        if dyn.relay_parsed.use_tls {
-                            relay_begin_or_step_tls(
-                                cs.fd,
-                                dyn.relay_parsed.host,
-                                mut cs.tls_handle,
-                                mut cs.stage,
-                                mut cs.tls_hs_want_read,
-                                mut cs.tls_hs_want_write,
-                                mut cs.tls_read_want_write,
-                                mut cs.tls_write_want_read,
-                                mut cs.outbox,
-                            )
-                        } else {
-                            relay_flush_outbox(cs.fd, mut cs.outbox)
-                        }
-                    } else {
+            let resolve_ok = if dyn.active_managed_local {
+                true
+            } else {
+                let target_url = if !dyn.active_dial_url.is_empty() {
+                    dyn.active_dial_url.clone()
+                } else {
+                    dyn.active_advertise_url.clone()
+                }
+                match try {
+                    let p = host_relay_parse_url(target_url, true)?
+                    host_relay_require_tls_if_needed(p)?
+                    let a = host_relay_resolve_addr(p.host, p.port)?
+                    (p, a)
+                } {
+                    .Ok((rp, ra)) => {
+                        dyn.relay_parsed = rp
+                        dyn.relay_addr = ra
                         true
-                    }
-                    if flush_ok && relay_watch_sock(
-                        mut poll,
-                        cs.fd,
-                        cs.stage,
-                        cs.outbox.len(),
-                        cs.tls_hs_want_read,
-                        cs.tls_hs_want_write,
-                        cs.tls_read_want_write,
-                        cs.tls_write_want_read,
-                    ) {
-                        ctrl.push(move cs)
-                    } else {
-                        relay_close_sock(cs.fd, cs.tls_handle)
+                    },
+                    .Err(err) => {
+                        dyn.last_error = .Some(err.format())
                         dyn.reconnect_attempts += 1u32
                         let jit = relay_jitter_or_half()
                         let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
                         dyn.next_connect_at_ms = now_ms + delay.to_i64()
-                    }
-                },
-                .Err(_) => {
-                    dyn.reconnect_attempts += 1u32
-                    let jit = relay_jitter_or_half()
-                    let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
-                    dyn.next_connect_at_ms = now_ms + delay.to_i64()
-                },
+                        relay_publish_snapshot(
+                            snapshot_slot,
+                            false,
+                            dyn.active_advertise_url,
+                            identity,
+                            relay_epoch,
+                            generation,
+                            reconnect_count,
+                            legs.len(),
+                            relay_count_active_devices(db, now_ms),
+                            0,
+                            last_close_code,
+                            now_ms,
+                            relay_dyn_status(dyn, false),
+                            dyn.last_error.clone(),
+                            .Some(dyn.active_managed_local),
+                        )
+                        false
+                    },
+                }
+            }
+            if resolve_ok {
+                let ctrl_path = "${dyn.relay_parsed.path_prefix}/v1/host/control?hostId=${identity.relay_host_id}"
+                let empty_hdrs: Vec<(str, str)> = []
+                match try relay_dial_ws_nonblocking(dyn.relay_addr, ctrl_path, dyn.relay_parsed.host_header, empty_hdrs) {
+                    .Ok((cfd, cstage, caccept, cout)) => {
+                        let cs = RelayControlSock {
+                            fd: cfd,
+                            tls_handle: 0u64,
+                            tls_hs_want_read: false,
+                            tls_hs_want_write: false,
+                            tls_read_want_write: false,
+                            tls_write_want_read: false,
+                            stage: cstage,
+                            expected_accept: caccept,
+                            inbox: std.bytes.Bytes.with_capacity(4096),
+                            outbox: move cout,
+                            frag: RelayWsFragmenter.new(),
+                            authed: false,
+                            started_at_ms: now_ms,
+                            last_heard_ms: now_ms,
+                            last_ping_ms: now_ms,
+                            connected_since_ms: 0,
+                            close_code: 0u16,
+                            close_reason: "",
+                        }
+                        let flush_ok = if cs.stage == .WsHandshaking {
+                            if dyn.relay_parsed.use_tls {
+                                relay_begin_or_step_tls(
+                                    cs.fd,
+                                    dyn.relay_parsed.host,
+                                    mut cs.tls_handle,
+                                    mut cs.stage,
+                                    mut cs.tls_hs_want_read,
+                                    mut cs.tls_hs_want_write,
+                                    mut cs.tls_read_want_write,
+                                    mut cs.tls_write_want_read,
+                                    mut cs.outbox,
+                                )
+                            } else {
+                                relay_flush_outbox(cs.fd, mut cs.outbox)
+                            }
+                        } else {
+                            true
+                        }
+                        if flush_ok && relay_watch_sock(
+                            mut poll,
+                            cs.fd,
+                            cs.stage,
+                            cs.outbox.len(),
+                            cs.tls_hs_want_read,
+                            cs.tls_hs_want_write,
+                            cs.tls_read_want_write,
+                            cs.tls_write_want_read,
+                        ) {
+                            ctrl.push(move cs)
+                        } else {
+                            relay_close_sock(cs.fd, cs.tls_handle)
+                            dyn.last_error = .Some("relay connection failed")
+                            dyn.reconnect_attempts += 1u32
+                            let jit = relay_jitter_or_half()
+                            let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                            dyn.next_connect_at_ms = now_ms + delay.to_i64()
+                            relay_publish_snapshot(
+                                snapshot_slot,
+                                false,
+                                dyn.active_advertise_url,
+                                identity,
+                                relay_epoch,
+                                generation,
+                                reconnect_count,
+                                legs.len(),
+                                relay_count_active_devices(db, now_ms),
+                                0,
+                                last_close_code,
+                                now_ms,
+                                relay_dyn_status(dyn, false),
+                                dyn.last_error.clone(),
+                                .Some(dyn.active_managed_local),
+                            )
+                        }
+                    },
+                    .Err(err) => {
+                        dyn.last_error = .Some(err.format())
+                        dyn.reconnect_attempts += 1u32
+                        let jit = relay_jitter_or_half()
+                        let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                        dyn.next_connect_at_ms = now_ms + delay.to_i64()
+                        relay_publish_snapshot(
+                            snapshot_slot,
+                            false,
+                            dyn.active_advertise_url,
+                            identity,
+                            relay_epoch,
+                            generation,
+                            reconnect_count,
+                            legs.len(),
+                            relay_count_active_devices(db, now_ms),
+                            0,
+                            last_close_code,
+                            now_ms,
+                            relay_dyn_status(dyn, false),
+                            dyn.last_error.clone(),
+                            .Some(dyn.active_managed_local),
+                        )
+                    },
+                }
             }
         }
 
-        let poll_wait_ns: u64 = if ctrl.len() > 0 && ctrl[0].authed {
-            20_000_000u64
+        // Compute event-driven poll timeout: 0 Hz sleep on `wake_fd`/`ctl_listener_fd`/`Signals`
+        // when disabled & idle, exact reconnect deadline when backing off, and bounded tick only
+        // when an active connection/leg/local server/ctl waiter or wake-less test stop_flag exists.
+        let has_event_wakeup = stop_flag.is_none() || (wake_fd is .Some(wfd) && wfd >= 0)
+        let poll_wait_opt: Option<u64> = if !dyn.active_enabled
+            && !dyn.pending_local_start
+            && ctrl.len() == 0
+            && legs.len() == 0
+            && local_srv.len() == 0
+            && ctl_conns.len() == 0
+            && pending_ctl_invites.len() == 0
+            && pending_ctl_installs.len() == 0
+            && pending_start_local_fds.len() == 0
+        {
+            if has_event_wakeup { .None } else { .Some(50_000_000u64) }
+        } else if (dyn.active_enabled || dyn.pending_local_start)
+            && ctrl.len() == 0
+            && legs.len() == 0
+            && local_srv.len() == 0
+            && ctl_conns.len() == 0
+            && pending_ctl_invites.len() == 0
+            && pending_ctl_installs.len() == 0
+            && pending_start_local_fds.len() == 0
+        {
+            let wait_ms: u64 = if dyn.next_connect_at_ms > now_ms {
+                (dyn.next_connect_at_ms - now_ms).to_u64()
+            } else {
+                1u64
+            }
+            let capped_ms = if !has_event_wakeup && wait_ms > 50u64 { 50u64 } else { wait_ms }
+            .Some(capped_ms * 1_000_000u64)
+        } else if ctrl.len() > 0 && ctrl[0].authed
+            && legs.len() == 0
+            && local_srv.len() == 0
+            && ctl_conns.len() == 0
+            && pending_ctl_invites.len() == 0
+            && pending_ctl_installs.len() == 0
+            && pending_start_local_fds.len() == 0
+        {
+            .Some(if has_event_wakeup { 200_000_000u64 } else { 50_000_000u64 })
         } else {
-            50_000_000u64
+            .Some(20_000_000u64)
         }
         let waited = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
+            let _ = std.sys.Poll.wait(mut poll, mut ready, poll_wait_opt)?
             true
         } catch {
             err => err.is_interrupted(),
@@ -388,10 +586,16 @@ pub fn host_relay_run_bridge(
             // ---- Loopback bridge control client FD ----
             if ev.token.raw >= HOST_RELAY_CTL_FD_BASE && ev.token.raw < HOST_RELAY_CTL_FD_MAX {
                 relay_bridge_handle_ctl_client(
+                    db,
                     ev,
                     ctl_token,
                     config,
+                    identity,
                     relay_epoch,
+                    generation,
+                    reconnect_count,
+                    last_close_code,
+                    snapshot_slot,
                     mut dyn,
                     mut poll,
                     mut ctrl,
@@ -556,8 +760,9 @@ pub fn host_relay_run_bridge(
                                                             continue
                                                         },
                                                         .Pong => continue,
-                                                        .Close { code, .. } => {
+                                                        .Close { code, reason } => {
                                                             cs.close_code = code
+                                                            cs.close_reason = reason.clone()
                                                             host_ws_client_encode_close(mut cs.outbox, code, "")
                                                             cs.stage = .Closing
                                                             break
@@ -628,6 +833,10 @@ pub fn host_relay_run_bridge(
                                                                 }
                                                                 ever_connected = true
                                                                 dyn.reconnect_attempts = 0u32
+                                                                dyn.last_error = .None
+                                                                if dyn.active_managed_local && local_srv.len() > 0 {
+                                                                    dyn.local_srv_confirmed = true
+                                                                }
                                                                 relay_publish_snapshot(
                                                                     snapshot_slot,
                                                                     true,
@@ -641,6 +850,9 @@ pub fn host_relay_run_bridge(
                                                                     cs.connected_since_ms,
                                                                     last_close_code,
                                                                     tick_ms,
+                                                                    "connected",
+                                                                    .None,
+                                                                    .Some(dyn.active_managed_local),
                                                                 )
                                                                 relay_persist_live_state(
                                                                     db,
@@ -652,13 +864,16 @@ pub fn host_relay_run_bridge(
                                                                     tick_ms,
                                                                 )
                                                                 if !pending_start_local_fds.is_empty() && local_srv.len() > 0 {
-                                                                    let slw = std.json.Writer.with_capacity(192)
+                                                                    let slw = std.json.Writer.with_capacity(224)
                                                                     slw.begin_object()
                                                                     slw.field_bool("ok", true)
                                                                     slw.field_str("url", dyn.active_advertise_url)
                                                                     slw.field_str("connectUrl", local_srv[0].ws_url)
                                                                     slw.field_u64("port", local_srv[0].bound_port.to_u64())
                                                                     slw.field_i64("relayEpoch", relay_epoch)
+                                                                    if dyn.active_join_secret is .Some(js) {
+                                                                        slw.field_str("joinSecret", js)
+                                                                    }
                                                                     slw.end_object()
                                                                     let sl_reply = slw.finish()
                                                                     for sli in 0..pending_start_local_fds.len() {
@@ -792,8 +1007,11 @@ pub fn host_relay_run_bridge(
                                                                 }
                                                             } else if mtype == "device-revoked" {
                                                                 let rid = acp_json_opt_str(doc, "reqId") ?? ""
+                                                                let rev_ok = acp_json_bool_or(doc, "ok", false)
                                                                 if pending_db_revokes.remove(rid) is .Some(rev_dev_id) {
-                                                                    relay_delete_pending_revoke(db, rev_dev_id)
+                                                                    if rev_ok {
+                                                                        relay_delete_pending_revoke(db, rev_dev_id)
+                                                                    }
                                                                 }
                                                             } else if mtype == "credential-installed" {
                                                                 let rid = acp_json_opt_str(doc, "reqId") ?? ""
@@ -887,6 +1105,7 @@ pub fn host_relay_run_bridge(
                                                                                 if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_AUTH_JSON, auth_reply, config.max_outbox_bytes) {
                                                                                     keep_leg = false
                                                                                 } else if !relay_start_upstream_for_leg(
+                                                                                    db,
                                                                                     mut poll,
                                                                                     mut leg,
                                                                                     mut upstream_to_leg,
@@ -1032,6 +1251,8 @@ pub fn host_relay_run_bridge(
                     if keep {
                         ctrl.push(move cs)
                     } else {
+                        let drop_code = cs.close_code
+                        let drop_reason = cs.close_reason.clone()
                         relay_drop_control_and_schedule_reconnect(
                             mut poll,
                             move cs,
@@ -1046,15 +1267,33 @@ pub fn host_relay_run_bridge(
                             mut dyn.next_connect_at_ms,
                             tick_ms,
                             config.reconnect_base_ms,
+                            config.max_outbox_bytes,
                         )
-                        relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, "relay control closed")
+                        let drop_err_msg = if !drop_reason.is_empty() {
+                            if drop_code != 0u16 { "relay closed ($drop_code $drop_reason)" } else { drop_reason }
+                        } else if drop_code >= 4000u16 {
+                            "relay closed ($drop_code)"
+                        } else {
+                            ""
+                        }
+                        if !drop_err_msg.is_empty() {
+                            dyn.last_error = .Some(drop_err_msg.clone())
+                        }
+                        let waiter_msg = if !drop_err_msg.is_empty() { drop_err_msg } else { "relay control closed" }
+                        relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, waiter_msg)
+                        relay_bridge_fail_start_local_waiters(mut poll, mut ctl_conns, mut pending_start_local_fds, waiter_msg)
+                        if dyn.active_managed_local && !dyn.local_srv_confirmed && local_srv.len() > 0 && drop_code >= 4000u16 {
+                            relay_bridge_stop_local_srv(mut local_srv, mut poll)
+                            dyn.active_enabled = false
+                            dyn.active_managed_local = false
+                        }
                         relay_persist_live_state(
                             db,
                             false,
                             dyn.active_advertise_url,
                             relay_epoch,
                             identity.relay_host_id,
-                            [],
+                            relay_collect_connected_devices(legs),
                             tick_ms,
                         )
                         relay_publish_snapshot(
@@ -1065,11 +1304,14 @@ pub fn host_relay_run_bridge(
                             relay_epoch,
                             generation,
                             reconnect_count,
-                            0u64,
+                            legs.len(),
                             relay_count_active_devices(db, tick_ms),
                             0,
                             last_close_code,
                             tick_ms,
+                            relay_dyn_status(dyn, false),
+                            dyn.last_error.clone(),
+                            .Some(dyn.active_managed_local),
                         )
                     }
                 }
@@ -1278,6 +1520,32 @@ pub fn host_relay_run_bridge(
                                                                                 nonce_expires_at: 0,
                                                                                 is_rotation: true,
                                                                             })
+                                                                        } else {
+                                                                            let rw = std.json.Writer.with_capacity(192)
+                                                                            rw.begin_object()
+                                                                            rw.field_str("type", "e2ee-rotate-credential-result")
+                                                                            rw.field_str("reqId", req_id)
+                                                                            rw.field_bool("ok", false)
+                                                                            rw.field_bool("committed", false)
+                                                                            rw.field_str("error", "control outbox full")
+                                                                            rw.end_object()
+                                                                            if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), config.max_outbox_bytes) {
+                                                                                keep = false
+                                                                                break
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        let rw = std.json.Writer.with_capacity(192)
+                                                                        rw.begin_object()
+                                                                        rw.field_str("type", "e2ee-rotate-credential-result")
+                                                                        rw.field_str("reqId", req_id)
+                                                                        rw.field_bool("ok", false)
+                                                                        rw.field_bool("committed", false)
+                                                                        rw.field_str("error", "relay control is not connected")
+                                                                        rw.end_object()
+                                                                        if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), config.max_outbox_bytes) {
+                                                                            keep = false
+                                                                            break
                                                                         }
                                                                     }
                                                                 },
@@ -1307,7 +1575,7 @@ pub fn host_relay_run_bridge(
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
                                                                         break
                                                                     }
-                                                                    if !(relay_nonce_precheck(nonces, pair_nonce, .Relay, tick_ms) is .Valid) {
+                                                                    let .Some(real_nonce_exp) = relay_nonce_get_expiry(nonces, pair_nonce, .Relay, tick_ms) else {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
                                                                         break
                                                                     }
@@ -1329,13 +1597,14 @@ pub fn host_relay_run_bridge(
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
                                                                         break
                                                                     }
-                                                                    if !(relay_nonce_claim(mut nonces, pair_nonce, .Relay, tick_ms) is .Valid) {
-                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
-                                                                        break
-                                                                    }
+                                                                    // Check control readiness BEFORE claiming `pair_nonce` so brief control blips never burn QR codes!
                                                                     let ctrl_ready = ctrl.len() > 0 && ctrl[0].authed && ctrl[0].stage == .Open
                                                                     if !ctrl_ready {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
+                                                                        break
+                                                                    }
+                                                                    if !(relay_nonce_claim(mut nonces, pair_nonce, .Relay, tick_ms) is .Valid) {
+                                                                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
                                                                         break
                                                                     }
                                                                     let exp_at = tick_ms + HOST_RELAY_RESUME_TTL_MS
@@ -1384,10 +1653,16 @@ pub fn host_relay_run_bridge(
                                                                             device_name: if clean_name.is_empty() { "Mobile device" } else { clean_name },
                                                                             device_pub_key_b64,
                                                                             pair_nonce,
-                                                                            nonce_expires_at: tick_ms + HOST_RELAY_INVITE_TTL_MS,
+                                                                            nonce_expires_at: real_nonce_exp,
                                                                             is_rotation: false,
                                                                         })
                                                                     } else {
+                                                                        if real_nonce_exp > tick_ms {
+                                                                            match try relay_nonce_issue(mut nonces, pair_nonce, .Relay, real_nonce_exp, tick_ms) {
+                                                                                .Ok(()) => (),
+                                                                                .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: re-issue nonce failed: ${err.format()}"),
+                                                                            }
+                                                                        }
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
                                                                         break
                                                                     }
@@ -1417,7 +1692,9 @@ pub fn host_relay_run_bridge(
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                                                         break
                                                                     }
-                                                                    if !dev.is_active(tick_ms) || !device_store_is_ed25519_pubkey(dev.pub_key) {
+                                                                    if !dev.is_active(tick_ms)
+                                                                        || !device_store_transport_allows_e2ee(dev.transport)
+                                                                        || !device_store_is_ed25519_pubkey(dev.pub_key) {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                                                         break
                                                                     }
@@ -1455,6 +1732,7 @@ pub fn host_relay_run_bridge(
                                                                         break
                                                                     }
                                                                     if !relay_start_upstream_for_leg(
+                                                                        db,
                                                                         mut poll,
                                                                         mut leg,
                                                                         mut upstream_to_leg,
@@ -1590,12 +1868,17 @@ pub fn host_relay_run_bridge(
                 mut pending_invite,
                 mut pending_db_invites,
                 mut pending_db_revokes,
+                mut ctl_conns,
+                mut pending_ctl_invites,
+                mut pending_ctl_installs,
+                mut pending_start_local_fds,
                 mut last_close_code,
-                mut dyn.reconnect_attempts,
-                mut dyn.next_connect_at_ms,
-                dyn.active_advertise_url,
+                mut dyn,
+                snapshot_slot,
                 identity,
                 relay_epoch,
+                generation,
+                reconnect_count,
                 config,
                 ping_interval_ms,
                 silent_timeout_ms,
@@ -1607,6 +1890,8 @@ pub fn host_relay_run_bridge(
                 mut pending_ctl_invites,
                 mut pending_ctl_installs,
                 mut pending_start_local_fds,
+                mut local_srv,
+                mut dyn,
                 tick_ms,
             )
             if tick_ms - dyn.last_db_sync_ms >= 20i64 {
@@ -1635,6 +1920,7 @@ pub fn host_relay_run_bridge(
                     mut ctl_conns,
                     mut pending_ctl_invites,
                     mut pending_ctl_installs,
+                    mut pending_start_local_fds,
                     tick_ms,
                 )
                 relay_sync_db_commands(
@@ -1686,6 +1972,7 @@ pub fn host_relay_run_bridge(
         std.sys.Poll.deregister(mut poll, ctl_listener_fd) ?? ()
         host_fd_close(ctl_listener_fd)
         host_relay_ctl_remove_if_owned(config.data_dir, ctl_token)
+        ctl_listener_fd = -1
     }
     relay_shutdown_bridge(
         db,

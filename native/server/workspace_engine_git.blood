@@ -771,12 +771,50 @@ pub struct WsGitResult {
     pub stderr_truncated: bool
 }
 
+priv fn ws_is_stripped_git_env_key(k: str) -> bool {
+    k == "GIT_DIR"
+        || k == "GIT_WORK_TREE"
+        || k == "GIT_INDEX_FILE"
+        || k == "GIT_COMMON_DIR"
+        || k == "GIT_OBJECT_DIRECTORY"
+        || k == "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+        || k == "GIT_NAMESPACE"
+        || k == "GIT_PREFIX"
+        || k == "GIT_CONFIG_PARAMETERS"
+        || k == "GIT_CONFIG_COUNT"
+        || k == "LANGUAGE"
+        || k == "LANG"
+        || host_starts_with(k, "LC_")
+        || k == "GIT_TERMINAL_PROMPT"
+        || k == "GIT_ASKPASS"
+        || k == "SSH_ASKPASS"
+        || k == "SSH_ASKPASS_REQUIRE"
+        || k == "GCM_INTERACTIVE"
+        || k == "GIT_OPTIONAL_LOCKS"
+        || host_is_supervisor_env_key(k)
+}
+
 priv fn ws_non_interactive_git_env() -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = []
-    let path_val = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-    env.push("PATH=$path_val")
-    if std.sys.Env.var("HOME") is .Some(h) {
-        env.push("HOME=$h")
+    let entries = std.sys.Env.vars_bytes()
+    let env: Vec<str> = Vec.with_capacity(entries.len() + 8)
+    let has_path = false
+    for i in 0..entries.len() {
+        let kb = std.bytes.Bytes.with_capacity(entries[i].key.len())
+        kb.push_bytes(entries[i].key.view_of())
+        let k = kb.into_str_lossy()
+        if k.is_empty() || ws_is_stripped_git_env_key(k) {
+            continue
+        }
+        if k == "PATH" {
+            has_path = true
+        }
+        let vb = std.bytes.Bytes.with_capacity(entries[i].value.len())
+        vb.push_bytes(entries[i].value.view_of())
+        let v = vb.into_str_lossy()
+        env.push("$k=$v")
+    }
+    if !has_path {
+        env.push("PATH=/usr/bin:/bin")
     }
     env.push("LC_ALL=C")
     env.push("GIT_TERMINAL_PROMPT=0")

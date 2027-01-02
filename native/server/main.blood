@@ -72,6 +72,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
     SqliteFfi,
     PtyFfi,
     TlsFfi,
+    HostEnvFfi,
+    std.os.Libc,
     std.tasks.Tasks,
     std.sys.Env,
     std.sys.Clock,
@@ -281,6 +283,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
 }
 
 pub fn main() -> u8 needs {
+    std.os.Libc,
     std.sys.Env,
     std.sys.Clock,
     std.sys.Unix,
@@ -293,7 +296,7 @@ pub fn main() -> u8 needs {
     std.sys.Signals,
     std.sys.Stdio,
 } {
-    provide { SqliteFfi, PtyFfi, TlsFfi, std.tasks.PoolTasks } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, HostEnvFfi, std.tasks.PoolTasks } {
         dispatch(std.os.args())
     }
 }

@@ -26,20 +26,31 @@ priv fn ch_telegram_root(ep: ChannelEndpoints, token: str) -> str {
     "$base/bot${ch_url_encode_component(token, true)}"
 }
 
-/// Verifies bot token via `getMe` and returns numeric bot account ID as string.
-pub fn ch_telegram_verify(
+/// Starts non-blocking Telegram `getMe` verification request.
+pub fn ch_telegram_start_verify(
     ep: ChannelEndpoints,
     token: str,
-) -> Result<str, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let empty = std.bytes.Bytes.new()
-    let raw = match ch_platform_fetch_json(
+    match move ChAsyncHttp.start(
         "${ch_telegram_root(ep, token)}/getMe",
         "GET",
         [],
         empty.view_of(),
-        token,
+        CH_MAX_JSON_HTTP_BYTES,
         ep.http_timeout_ms,
     ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+/// Completes Telegram `getMe` response and returns numeric bot account ID as string.
+pub fn ch_telegram_finish_verify(
+    move resp: ChHttpRawResponse,
+    token: str,
+) -> Result<str, ChannelConnError> {
+    let raw = match ch_platform_classify_json_response(move resp, token) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
@@ -63,12 +74,12 @@ pub fn ch_telegram_verify(
     .Ok("$id")
 }
 
-/// Polls Telegram `getUpdates` once with `offset` cursor and configured timeout.
-pub fn ch_telegram_get_updates(
+/// Starts non-blocking Telegram `getUpdates` long-poll request with `offset` cursor.
+pub fn ch_telegram_start_get_updates(
     ep: ChannelEndpoints,
     token: str,
     cursor: Option<str>,
-) -> Result<(Vec<ChannelInbound>, str), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let off = match cursor {
         .Some(c) if !c.is_empty() => "&offset=${ch_url_encode_component(c, true)}",
         _ => "",
@@ -76,14 +87,26 @@ pub fn ch_telegram_get_updates(
     let empty = std.bytes.Bytes.new()
     let poll_ms = (ep.telegram_poll_timeout_s + 5i64) * 1000i64
     let timeout = if poll_ms > ep.http_timeout_ms { poll_ms } else { ep.http_timeout_ms }
-    let raw = match ch_platform_fetch_json(
+    match move ChAsyncHttp.start(
         "${ch_telegram_root(ep, token)}/getUpdates?timeout=${ep.telegram_poll_timeout_s}$off",
         "GET",
         [],
         empty.view_of(),
-        token,
+        CH_MAX_JSON_HTTP_BYTES,
         timeout,
     ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+/// Completes Telegram `getUpdates` response into inbound messages and next cursor.
+pub fn ch_telegram_finish_get_updates(
+    move resp: ChHttpRawResponse,
+    token: str,
+    cursor: Option<str>,
+) -> Result<(Vec<ChannelInbound>, str), ChannelConnError> {
+    let raw = match ch_platform_classify_json_response(move resp, token) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
@@ -96,35 +119,39 @@ pub fn ch_telegram_get_updates(
     .Ok((msgs, final_cur))
 }
 
-priv fn ch_telegram_call_json(
-    ep: ChannelEndpoints,
-    token: str,
-    method: str,
-    payload_json: str,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let body_b = host_str_bytes(payload_json)
-    let raw = match ch_platform_fetch_json(
-        "${ch_telegram_root(ep, token)}/$method",
-        "POST",
-        [("Content-Type", "application/json")],
-        body_b.view_of(),
-        token,
-        ep.http_timeout_ms,
-    ) {
-        .Ok(s) => s,
-        .Err(e) => return .Err(e),
-    }
+priv fn ch_telegram_check_ok_json(raw: str, fallback_err: str) -> Result<(), ChannelConnError> {
     let b = host_str_bytes(raw)
     let cur = std.json.Cursor.new(b.view_of())
     if host_json_parse_object(mut cur) is .Ok(doc) {
         if acp_json_opt_bool(doc, "ok") == .Some(false) {
             let desc = acp_json_opt_str(doc, "description") ?? ""
             return .Err(.Transient {
-                message: if desc.is_empty() { "Telegram refused the message" } else { desc },
+                message: if desc.is_empty() { fallback_err.clone() } else { desc },
             })
         }
     }
     .Ok(())
+}
+
+pub fn ch_telegram_finish_call(
+    move resp: ChHttpRawResponse,
+    token: str,
+    fallback_err: str,
+) -> Result<(), ChannelConnError> {
+    let raw = match ch_platform_classify_json_response(move resp, token) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    ch_telegram_check_ok_json(raw, fallback_err)
+}
+
+priv fn ch_run_async_json_resp(
+    move req: ChAsyncHttp,
+) -> Result<ChHttpRawResponse, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    match move ch_async_http_run_sync(move req) {
+        .Ok(resp) => .Ok(move resp),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
 }
 
 priv fn ch_telegram_reply_params_num(quote_id: Option<str>) -> Option<i64> {
@@ -137,99 +164,167 @@ priv fn ch_telegram_reply_params_num(quote_id: Option<str>) -> Option<i64> {
     parsed
 }
 
-pub fn ch_telegram_send(
+priv fn ch_telegram_build_piece_json(
+    reply_to: str,
+    quote_id: Option<str>,
+    piece: ChannelOutboundPiece,
+    plain_fallback: bool,
+) -> str {
+    let reply_num = ch_telegram_reply_params_num(quote_id)
+    let txt = if plain_fallback { piece.source } else { piece.body }
+    let w = std.json.Writer.with_capacity(txt.len() + 128u64)
+    w.begin_object()
+    w.field_str("chat_id", reply_to)
+    w.field_str("text", txt)
+    if !plain_fallback {
+        w.field_str("parse_mode", "HTML")
+    }
+    if reply_num is .Some(mid) {
+        w.key("reply_parameters")
+        w.begin_object()
+        w.field_i64("message_id", mid)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn ch_telegram_start_piece(
+    ep: ChannelEndpoints,
+    token: str,
+    reply_to: str,
+    quote_id: Option<str>,
+    piece: ChannelOutboundPiece,
+    plain_fallback: bool,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let body_b = host_str_bytes(ch_telegram_build_piece_json(reply_to, quote_id, piece, plain_fallback))
+    match move ChAsyncHttp.start(
+        "${ch_telegram_root(ep, token)}/sendMessage",
+        "POST",
+        [("Content-Type", "application/json")],
+        body_b.view_of(),
+        CH_MAX_JSON_HTTP_BYTES,
+        ep.http_timeout_ms,
+    ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+pub fn ch_telegram_start_file(
+    ep: ChannelEndpoints,
+    token: str,
+    reply_to: str,
+    quote_id: Option<str>,
+    file: ChannelOutboundFile,
+    idx: u64,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let reply_num = ch_telegram_reply_params_num(quote_id)
+    let is_photo = domain_attachments_is_picture_type(file.content_type)
+    let b_id = match try host_random_id("mp-", 8u64) { .Ok(v) => v, .Err(_) => "mp-$idx" }
+    let boundary = "yuki-$b_id"
+    let fields: Vec<(str, str)> = [("chat_id", reply_to.clone())]
+    if reply_num is .Some(mid) {
+        fields.push(("reply_parameters", "{\"message_id\":$mid}"))
+    }
+    let fcopy = std.bytes.Bytes.with_capacity(file.bytes.len())
+    fcopy.push_bytes(file.bytes.view_of())
+    let mbody = ch_multipart_build(
+        boundary,
+        fields,
+        [(if is_photo { "photo" } else { "document" }, file.name.clone(), file.content_type.clone(), move fcopy)],
+    )
+    let method = if is_photo { "sendPhoto" } else { "sendDocument" }
+    match move ChAsyncHttp.start(
+        "${ch_telegram_root(ep, token)}/$method",
+        "POST",
+        [("Content-Type", "multipart/form-data; boundary=$boundary")],
+        mbody.view_of(),
+        CH_MAX_JSON_HTTP_BYTES,
+        ep.http_timeout_ms,
+    ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+pub fn ch_telegram_send_from(
     ep: ChannelEndpoints,
     token: str,
     outbound: ChannelOutbound,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let reply_num = ch_telegram_reply_params_num(outbound.quote_id)
-    for i in 0..outbound.pieces.len() {
+    start_piece: u64,
+    start_file: u64,
+) -> Result<(), (ChannelConnError, u64, u64)> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sent_p = start_piece
+    let sent_f = start_file
+    for i in start_piece..outbound.pieces.len() {
         let piece = outbound.pieces[i]
-        let w = std.json.Writer.with_capacity(piece.body.len() + 128u64)
-        w.begin_object()
-        w.field_str("chat_id", outbound.reply_to)
-        w.field_str("text", piece.body)
-        w.field_str("parse_mode", "HTML")
-        if reply_num is .Some(mid) {
-            w.key("reply_parameters")
-            w.begin_object()
-            w.field_i64("message_id", mid)
-            w.end_object()
+        let req_html = match move ch_telegram_start_piece(ep, token, outbound.reply_to, outbound.quote_id, piece, false) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        w.end_object()
-        match ch_telegram_call_json(ep, token, "sendMessage", w.finish()) {
-            .Ok(()) => (),
+        let resp_html = match move ch_run_async_json_resp(move req_html) {
+            .Ok(resp) => move resp,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
+        }
+        match ch_telegram_finish_call(move resp_html, token, "Telegram refused the message") {
+            .Ok(()) => sent_p = i + 1u64,
             .Err(.Transient { message }) if message.contains("400") => {
-                let w2 = std.json.Writer.with_capacity(piece.source.len() + 128u64)
-                w2.begin_object()
-                w2.field_str("chat_id", outbound.reply_to)
-                w2.field_str("text", piece.source)
-                if reply_num is .Some(mid) {
-                    w2.key("reply_parameters")
-                    w2.begin_object()
-                    w2.field_i64("message_id", mid)
-                    w2.end_object()
+                let req_plain = match move ch_telegram_start_piece(ep, token, outbound.reply_to, outbound.quote_id, piece, true) {
+                    .Ok(r) => move r,
+                    .Err(e) => return .Err((e, sent_p, sent_f)),
                 }
-                w2.end_object()
-                match ch_telegram_call_json(ep, token, "sendMessage", w2.finish()) {
-                    .Ok(()) => (),
-                    .Err(e2) => return .Err(e2),
+                let resp_plain = match move ch_run_async_json_resp(move req_plain) {
+                    .Ok(resp) => move resp,
+                    .Err(e) => return .Err((e, sent_p, sent_f)),
+                }
+                match ch_telegram_finish_call(move resp_plain, token, "Telegram refused the message") {
+                    .Ok(()) => sent_p = i + 1u64,
+                    .Err(e2) => return .Err((e2, sent_p, sent_f)),
                 }
             },
-            .Err(e) => return .Err(e),
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
     }
-    for i in 0..outbound.files.len() {
-        let file = outbound.files[i]
-        let is_photo = domain_attachments_is_picture_type(file.content_type)
-        let b_id = match try host_random_id("mp-", 8u64) { .Ok(v) => v, .Err(_) => "mp-$i" }
-        let boundary = "yuki-$b_id"
-        let fields: Vec<(str, str)> = [("chat_id", outbound.reply_to.clone())]
-        if reply_num is .Some(mid) {
-            fields.push(("reply_parameters", "{\"message_id\":$mid}"))
+    for i in start_file..outbound.files.len() {
+        let req_f = match move ch_telegram_start_file(ep, token, outbound.reply_to, outbound.quote_id, outbound.files[i], i) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        let fcopy = std.bytes.Bytes.with_capacity(file.bytes.len())
-        fcopy.push_bytes(file.bytes.view_of())
-        let mbody = ch_multipart_build(
-            boundary,
-            fields,
-            [(if is_photo { "photo" } else { "document" }, file.name.clone(), file.content_type.clone(), move fcopy)],
-        )
-        let method = if is_photo { "sendPhoto" } else { "sendDocument" }
-        let raw = match ch_platform_fetch_json(
-            "${ch_telegram_root(ep, token)}/$method",
-            "POST",
-            [("Content-Type", "multipart/form-data; boundary=$boundary")],
-            mbody.view_of(),
-            token,
-            ep.http_timeout_ms,
-        ) {
-            .Ok(s) => s,
-            .Err(e) => return .Err(e),
+        let resp_f = match move ch_run_async_json_resp(move req_f) {
+            .Ok(resp) => move resp,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        let b = host_str_bytes(raw)
-        let cur = std.json.Cursor.new(b.view_of())
-        if host_json_parse_object(mut cur) is .Ok(doc) {
-            if acp_json_opt_bool(doc, "ok") == .Some(false) {
-                let desc = acp_json_opt_str(doc, "description") ?? "Telegram refused the file"
-                return .Err(.Transient { message: desc })
-            }
+        if ch_telegram_finish_call(move resp_f, token, "Telegram refused the file") is .Err(e) {
+            return .Err((e, sent_p, sent_f))
         }
+        sent_f = i + 1u64
     }
     .Ok(())
 }
 
-pub fn ch_telegram_typing(
+pub fn ch_telegram_start_typing(
     ep: ChannelEndpoints,
     token: str,
     reply_to: str,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let w = std.json.Writer.with_capacity(96u64)
     w.begin_object()
     w.field_str("chat_id", reply_to)
     w.field_str("action", "typing")
     w.end_object()
-    ch_telegram_call_json(ep, token, "sendChatAction", w.finish())
+    let body_b = host_str_bytes(w.finish())
+    match move ChAsyncHttp.start(
+        "${ch_telegram_root(ep, token)}/sendChatAction",
+        "POST",
+        [("Content-Type", "application/json")],
+        body_b.view_of(),
+        CH_MAX_JSON_HTTP_BYTES,
+        ep.http_timeout_ms,
+    ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
 }
 
 pub fn ch_telegram_pull(
@@ -275,21 +370,33 @@ pub fn ch_telegram_pull(
 // 2. Discord Connector (`discord.ts`)
 // ============================================================================
 
-/// Fetches Discord Gateway URL and opens a non-blocking Gateway v10 WebSocket.
-pub fn ch_discord_open_ws(
+/// Starts non-blocking Discord `/gateway` discovery request.
+pub fn ch_discord_start_gateway(
     ep: ChannelEndpoints,
     token: str,
-) -> Result<ChannelWsClient, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let base = host_trim_trailing_slash(ep.discord_api_base)
     let empty = std.bytes.Bytes.new()
-    let raw = match ch_platform_fetch_json(
+    match move ChAsyncHttp.start(
         "$base/gateway",
         "GET",
         [("Authorization", "Bot $token")],
         empty.view_of(),
-        token,
+        CH_MAX_JSON_HTTP_BYTES,
         ep.http_timeout_ms,
     ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+/// Completes Discord `/gateway` response and opens a non-blocking Gateway v10 WebSocket.
+pub fn ch_discord_finish_gateway(
+    ep: ChannelEndpoints,
+    move resp: ChHttpRawResponse,
+    token: str,
+) -> Result<ChannelWsClient, ChannelConnError> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = match ch_platform_classify_json_response(move resp, token) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
@@ -316,7 +423,7 @@ pub fn ch_discord_ws_step(
     token: str,
     mut sequence: Option<i64>,
     now_ms: i64,
-) -> ChWsStepResult needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> ChWsStepResult needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if ws.phase == .Open && ws.heartbeat_interval_ms > 0i64 && now_ms >= ws.next_heartbeat_ms {
         let hw = std.json.Writer.with_capacity(48u64)
         hw.begin_object()
@@ -377,7 +484,10 @@ pub fn ch_discord_ws_step(
                     iw.end_object()
                     iw.end_object()
                     iw.end_object()
-                    let _ = ws.send_text(iw.finish())
+                    if !ws.send_text(iw.finish()) {
+                        ws.close()
+                        return .Failed { err: .Transient { message: "Discord's gateway closed" } }
+                    }
                 } else if op == 0i64 {
                     let ev_t = acp_json_opt_str(doc, "t") ?? ""
                     if ev_t == "READY" {
@@ -406,90 +516,135 @@ pub fn ch_discord_ws_step(
     .Continue { ready_account, messages }
 }
 
-pub fn ch_discord_send(
+pub fn ch_discord_start_piece(
+    ep: ChannelEndpoints,
+    token: str,
+    reply_to: str,
+    quote_id: Option<str>,
+    piece: ChannelOutboundPiece,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base = host_trim_trailing_slash(ep.discord_api_base)
+    let url = "$base/channels/${ch_url_encode_component(reply_to, true)}/messages"
+    let w = std.json.Writer.with_capacity(piece.body.len() + 96u64)
+    w.begin_object()
+    w.field_str("content", piece.body)
+    if quote_id is .Some(qid) && !qid.is_empty() {
+        w.key("message_reference")
+        w.begin_object()
+        w.field_str("message_id", qid)
+        w.end_object()
+    }
+    w.end_object()
+    let body_b = host_str_bytes(w.finish())
+    match move ChAsyncHttp.start(
+        url,
+        "POST",
+        [("Authorization", "Bot $token"), ("Content-Type", "application/json")],
+        body_b.view_of(),
+        CH_MAX_JSON_HTTP_BYTES,
+        ep.http_timeout_ms,
+    ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+pub fn ch_discord_start_files(
+    ep: ChannelEndpoints,
+    token: str,
+    reply_to: str,
+    quote_id: Option<str>,
+    files: Vec<ChannelOutboundFile>,
+    start_file: u64,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base = host_trim_trailing_slash(ep.discord_api_base)
+    let url = "$base/channels/${ch_url_encode_component(reply_to, true)}/messages"
+    let pw = std.json.Writer.with_capacity(96u64)
+    pw.begin_object()
+    if quote_id is .Some(qid) && !qid.is_empty() {
+        pw.key("message_reference")
+        pw.begin_object()
+        pw.field_str("message_id", qid)
+        pw.end_object()
+    }
+    pw.end_object()
+    let b_id = match try host_random_id("dm-", 8u64) { .Ok(v) => v, .Err(_) => "dm-0" }
+    let boundary = "yuki-$b_id"
+    let files_vec: Vec<(str, str, str, std.bytes.Bytes)> = Vec.with_capacity(files.len() - start_file)
+    for i in start_file..files.len() {
+        let f = files[i]
+        let fcopy = std.bytes.Bytes.with_capacity(f.bytes.len())
+        fcopy.push_bytes(f.bytes.view_of())
+        let slot = i - start_file
+        files_vec.push(("files[$slot]", f.name.clone(), f.content_type.clone(), move fcopy))
+    }
+    let mbody = ch_multipart_build(boundary, [("payload_json", pw.finish())], files_vec)
+    match move ChAsyncHttp.start(
+        url,
+        "POST",
+        [("Authorization", "Bot $token"), ("Content-Type", "multipart/form-data; boundary=$boundary")],
+        mbody.view_of(),
+        CH_MAX_JSON_HTTP_BYTES,
+        ep.http_timeout_ms,
+    ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+pub fn ch_discord_send_from(
     ep: ChannelEndpoints,
     token: str,
     outbound: ChannelOutbound,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let base = host_trim_trailing_slash(ep.discord_api_base)
-    let url = "$base/channels/${ch_url_encode_component(outbound.reply_to, true)}/messages"
-    for i in 0..outbound.pieces.len() {
-        let piece = outbound.pieces[i]
-        let w = std.json.Writer.with_capacity(piece.body.len() + 96u64)
-        w.begin_object()
-        w.field_str("content", piece.body)
-        if outbound.quote_id is .Some(qid) && !qid.is_empty() {
-            w.key("message_reference")
-            w.begin_object()
-            w.field_str("message_id", qid)
-            w.end_object()
+    start_piece: u64,
+    start_file: u64,
+) -> Result<(), (ChannelConnError, u64, u64)> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sent_p = start_piece
+    let sent_f = start_file
+    for i in start_piece..outbound.pieces.len() {
+        let req = match move ch_discord_start_piece(ep, token, outbound.reply_to, outbound.quote_id, outbound.pieces[i]) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        w.end_object()
-        let body_b = host_str_bytes(w.finish())
-        match ch_platform_fetch_json(
-            url,
-            "POST",
-            [("Authorization", "Bot $token"), ("Content-Type", "application/json")],
-            body_b.view_of(),
-            token,
-            ep.http_timeout_ms,
-        ) {
-            .Ok(_) => (),
-            .Err(e) => return .Err(e),
+        let resp = match move ch_run_async_json_resp(move req) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
+        if ch_platform_classify_json_response(move resp, token) is .Err(e) { return .Err((e, sent_p, sent_f)) }
+        sent_p = i + 1u64
     }
-    if !outbound.files.is_empty() {
-        let pw = std.json.Writer.with_capacity(96u64)
-        pw.begin_object()
-        if outbound.quote_id is .Some(qid) && !qid.is_empty() {
-            pw.key("message_reference")
-            pw.begin_object()
-            pw.field_str("message_id", qid)
-            pw.end_object()
+    if start_file < outbound.files.len() {
+        let req_f = match move ch_discord_start_files(ep, token, outbound.reply_to, outbound.quote_id, outbound.files, start_file) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        pw.end_object()
-        let b_id = match try host_random_id("dm-", 8u64) { .Ok(v) => v, .Err(_) => "dm-0" }
-        let boundary = "yuki-$b_id"
-        let files_vec: Vec<(str, str, str, std.bytes.Bytes)> = Vec.with_capacity(outbound.files.len())
-        for i in 0..outbound.files.len() {
-            let f = outbound.files[i]
-            let fcopy = std.bytes.Bytes.with_capacity(f.bytes.len())
-            fcopy.push_bytes(f.bytes.view_of())
-            files_vec.push(("files[$i]", f.name.clone(), f.content_type.clone(), move fcopy))
+        let resp_f = match move ch_run_async_json_resp(move req_f) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        let mbody = ch_multipart_build(boundary, [("payload_json", pw.finish())], files_vec)
-        match ch_platform_fetch_json(
-            url,
-            "POST",
-            [("Authorization", "Bot $token"), ("Content-Type", "multipart/form-data; boundary=$boundary")],
-            mbody.view_of(),
-            token,
-            ep.http_timeout_ms,
-        ) {
-            .Ok(_) => (),
-            .Err(e) => return .Err(e),
-        }
+        if ch_platform_classify_json_response(move resp_f, token) is .Err(e) { return .Err((e, sent_p, sent_f)) }
+        sent_f = outbound.files.len()
     }
     .Ok(())
 }
 
-pub fn ch_discord_typing(
+pub fn ch_discord_start_typing(
     ep: ChannelEndpoints,
     token: str,
     reply_to: str,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let base = host_trim_trailing_slash(ep.discord_api_base)
     let empty = std.bytes.Bytes.new()
-    match ch_platform_fetch_json(
+    match move ChAsyncHttp.start(
         "$base/channels/${ch_url_encode_component(reply_to, true)}/typing",
         "POST",
         [("Authorization", "Bot $token")],
         empty.view_of(),
-        token,
+        CH_MAX_JSON_HTTP_BYTES,
         ep.http_timeout_ms,
     ) {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(e),
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
     }
 }
 
@@ -546,22 +701,11 @@ priv fn ch_slack_refuse(raw_json: str) -> Result<(), ChannelConnError> {
     })
 }
 
-priv fn ch_slack_post(
-    ep: ChannelEndpoints,
+pub fn ch_slack_finish_post(
+    move resp: ChHttpRawResponse,
     token: str,
-    method: str,
-    payload_json: str,
-) -> Result<str, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let base = host_trim_trailing_slash(ep.slack_api_base)
-    let body_b = host_str_bytes(payload_json)
-    let raw = match ch_platform_fetch_json(
-        "$base/$method",
-        "POST",
-        [("Authorization", "Bearer $token"), ("Content-Type", "application/json; charset=utf-8")],
-        body_b.view_of(),
-        token,
-        ep.http_timeout_ms,
-    ) {
+) -> Result<str, ChannelConnError> {
+    let raw = match ch_platform_classify_json_response(move resp, token) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
@@ -571,44 +715,82 @@ priv fn ch_slack_post(
     }
 }
 
-/// Opens Slack Socket Mode WS after `apps.connections.open` + `auth.test`.
-pub fn ch_slack_open_ws(
+/// Starts non-blocking Slack `apps.connections.open` request.
+pub fn ch_slack_start_open_conn(
     ep: ChannelEndpoints,
-    token: str,
     app_key: Option<str>,
-) -> Result<(ChannelWsClient, str, str), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<(ChAsyncHttp, str), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let ak = match app_key {
-        .Some(k) if !k.is_empty() => k,
+        .Some(k) if !k.is_empty() => k.clone(),
         _ => return .Err(.Transient { message: "Slack needs an app-level token and a bot token" }),
     }
     let base = host_trim_trailing_slash(ep.slack_api_base)
     let empty = std.bytes.Bytes.new()
-    let open_raw = match ch_platform_fetch_json(
+    match move ChAsyncHttp.start(
         "$base/apps.connections.open",
         "POST",
         [("Authorization", "Bearer $ak")],
         empty.view_of(),
-        ak,
+        CH_MAX_JSON_HTTP_BYTES,
         ep.http_timeout_ms,
     ) {
+        .Ok(req) => .Ok((move req, ak)),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+/// Parses Slack `apps.connections.open` response and returns the Socket Mode `wss://` URL.
+pub fn ch_slack_finish_open_conn(
+    move resp: ChHttpRawResponse,
+    app_key: str,
+) -> Result<str, ChannelConnError> {
+    let open_raw = match ch_slack_finish_post(move resp, app_key) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
-    if ch_slack_refuse(open_raw) is .Err(e) { return .Err(e) }
+    let ob = host_str_bytes(open_raw)
+    let ocur = std.json.Cursor.new(ob.view_of())
+    let .Ok(odoc) = host_json_parse_object(mut ocur) else {
+        return .Err(.Transient { message: "Slack did not open a socket" })
+    }
+    let ws_url = acp_json_opt_str(odoc, "url") ?? ""
+    if !(acp_json_opt_bool(odoc, "ok") ?? false) || ws_url.is_empty() {
+        return .Err(.Transient { message: "Slack did not open a socket" })
+    }
+    .Ok(ws_url)
+}
 
-    let auth_raw = match ch_platform_fetch_json(
+/// Starts non-blocking Slack `auth.test` request.
+pub fn ch_slack_start_auth_test(
+    ep: ChannelEndpoints,
+    token: str,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base = host_trim_trailing_slash(ep.slack_api_base)
+    let empty = std.bytes.Bytes.new()
+    match move ChAsyncHttp.start(
         "$base/auth.test",
         "GET",
         [("Authorization", "Bearer $token")],
         empty.view_of(),
-        token,
+        CH_MAX_JSON_HTTP_BYTES,
         ep.http_timeout_ms,
     ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+/// Parses Slack `auth.test` response and opens the Socket Mode WebSocket.
+pub fn ch_slack_finish_auth_test(
+    ep: ChannelEndpoints,
+    move resp: ChHttpRawResponse,
+    token: str,
+    ws_url: str,
+) -> Result<(ChannelWsClient, str, str), ChannelConnError> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let auth_raw = match ch_slack_finish_post(move resp, token) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
-    if ch_slack_refuse(auth_raw) is .Err(e) { return .Err(e) }
-
     let ab = host_str_bytes(auth_raw)
     let acur = std.json.Cursor.new(ab.view_of())
     let .Ok(adoc) = host_json_parse_object(mut acur) else {
@@ -618,16 +800,6 @@ pub fn ch_slack_open_ws(
     let tid = acp_json_opt_str(adoc, "team_id") ?? ""
     if !(acp_json_opt_bool(adoc, "ok") ?? false) || uid.is_empty() || tid.is_empty() {
         return .Err(.Transient { message: "Slack could not verify the bot" })
-    }
-
-    let ob = host_str_bytes(open_raw)
-    let ocur = std.json.Cursor.new(ob.view_of())
-    let .Ok(odoc) = host_json_parse_object(mut ocur) else {
-        return .Err(.Transient { message: "Slack did not open a socket" })
-    }
-    let ws_url = acp_json_opt_str(odoc, "url") ?? ""
-    if !(acp_json_opt_bool(odoc, "ok") ?? false) || ws_url.is_empty() {
-        return .Err(.Transient { message: "Slack did not open a socket" })
     }
     let ws = match move ChannelWsClient.open(ws_url, ep.http_timeout_ms) {
         .Ok(w) => move w,
@@ -641,7 +813,7 @@ pub fn ch_slack_ws_step(
     mut ws: ChannelWsClient,
     expected_account: str,
     expected_team_id: str,
-) -> ChWsStepResult needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> ChWsStepResult needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let events = ws.poll()
     let ready_account: Option<str> = .None
     let messages: Vec<ChannelInbound> = []
@@ -653,7 +825,10 @@ pub fn ch_slack_ws_step(
             },
             .Text { payload } => {
                 if ch_parse_slack_inbound(payload) is .Some((msg_opt, ack_json, team_opt)) {
-                    let _ = ws.send_text(ack_json)
+                    if !ws.send_text(ack_json) {
+                        ws.close()
+                        return .Failed { err: .Transient { message: "Slack's socket closed" } }
+                    }
                     if msg_opt is .Some(msg) {
                         if team_opt == .Some(expected_team_id.clone()) {
                             messages.push(msg)
@@ -666,93 +841,205 @@ pub fn ch_slack_ws_step(
     .Continue { ready_account, messages }
 }
 
-/// Sends Slack mrkdwn pieces via `chat.postMessage` + 3-step external file uploads.
-pub fn ch_slack_send(
+priv fn ch_slack_start_post(
+    ep: ChannelEndpoints,
+    token: str,
+    method: str,
+    payload_json: str,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let base = host_trim_trailing_slash(ep.slack_api_base)
+    let body_b = host_str_bytes(payload_json)
+    match move ChAsyncHttp.start(
+        "$base/$method",
+        "POST",
+        [("Authorization", "Bearer $token"), ("Content-Type", "application/json; charset=utf-8")],
+        body_b.view_of(),
+        CH_MAX_JSON_HTTP_BYTES,
+        ep.http_timeout_ms,
+    ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+pub fn ch_slack_start_piece(
+    ep: ChannelEndpoints,
+    token: str,
+    reply_to: str,
+    quote_id: Option<str>,
+    piece: ChannelOutboundPiece,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let w = std.json.Writer.with_capacity(piece.body.len() + 96u64)
+    w.begin_object()
+    w.field_str("channel", reply_to)
+    w.field_str("text", piece.body)
+    if quote_id is .Some(ts) && !ts.is_empty() {
+        w.field_str("thread_ts", ts)
+    }
+    w.end_object()
+    ch_slack_start_post(ep, token, "chat.postMessage", w.finish())
+}
+
+pub fn ch_slack_start_upload_url(
+    ep: ChannelEndpoints,
+    token: str,
+    file: ChannelOutboundFile,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let w1 = std.json.Writer.with_capacity(96u64)
+    w1.begin_object()
+    w1.field_str("filename", file.name)
+    w1.field_i64("length", file.bytes.len().to_i64())
+    w1.end_object()
+    ch_slack_start_post(ep, token, "files.getUploadURLExternal", w1.finish())
+}
+
+pub fn ch_slack_finish_upload_url(
+    ep: ChannelEndpoints,
+    move resp: ChHttpRawResponse,
+    token: str,
+) -> Result<(str, str), ChannelConnError> {
+    let raw1 = match ch_slack_finish_post(move resp, token) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let b1 = host_str_bytes(raw1)
+    let c1 = std.json.Cursor.new(b1.view_of())
+    let .Ok(d1) = host_json_parse_object(mut c1) else {
+        return .Err(.Transient { message: "Slack did not take the file" })
+    }
+    let upload_url = acp_json_opt_str(d1, "upload_url") ?? ""
+    let file_id = acp_json_opt_str(d1, "file_id") ?? ""
+    if upload_url.is_empty() || file_id.is_empty() {
+        return .Err(.Transient { message: "Slack did not take the file" })
+    }
+    if !ch_url_allowed_external(ep, upload_url) {
+        return .Err(.Transient { message: "Slack upload URL blocked" })
+    }
+    .Ok((upload_url, file_id))
+}
+
+pub fn ch_slack_start_upload_bytes(
+    ep: ChannelEndpoints,
+    upload_url: str,
+    file: ChannelOutboundFile,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ct = if file.content_type.is_empty() { "application/octet-stream" } else { file.content_type.clone() }
+    match move ChAsyncHttp.start(upload_url, "POST", [("Content-Type", ct)], file.bytes.view_of(), 65_536u64, ep.http_timeout_ms) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "Slack did not take the file" }),
+    }
+}
+
+pub fn ch_slack_start_complete_upload(
+    ep: ChannelEndpoints,
+    token: str,
+    file_id: str,
+    file: ChannelOutboundFile,
+    reply_to: str,
+    quote_id: Option<str>,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let w3 = std.json.Writer.with_capacity(160u64)
+    w3.begin_object()
+    w3.key("files")
+    w3.begin_array()
+    w3.begin_object()
+    w3.field_str("id", file_id)
+    w3.field_str("title", file.name)
+    w3.end_object()
+    w3.end_array()
+    w3.field_str("channel_id", reply_to)
+    if quote_id is .Some(ts) && !ts.is_empty() {
+        w3.field_str("thread_ts", ts)
+    }
+    w3.end_object()
+    ch_slack_start_post(ep, token, "files.completeUploadExternal", w3.finish())
+}
+
+/// Sends Slack mrkdwn pieces via `chat.postMessage` + 3-step external file uploads, resuming from `(start_piece, start_file)`.
+pub fn ch_slack_send_from(
     ep: ChannelEndpoints,
     token: str,
     outbound: ChannelOutbound,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    for i in 0..outbound.pieces.len() {
-        let piece = outbound.pieces[i]
-        let w = std.json.Writer.with_capacity(piece.body.len() + 96u64)
-        w.begin_object()
-        w.field_str("channel", outbound.reply_to)
-        w.field_str("text", piece.body)
-        if outbound.quote_id is .Some(ts) && !ts.is_empty() {
-            w.field_str("thread_ts", ts)
+    start_piece: u64,
+    start_file: u64,
+) -> Result<(), (ChannelConnError, u64, u64)> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sent_p = start_piece
+    let sent_f = start_file
+    for i in start_piece..outbound.pieces.len() {
+        let req = match move ch_slack_start_piece(ep, token, outbound.reply_to, outbound.quote_id, outbound.pieces[i]) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        w.end_object()
-        if ch_slack_post(ep, token, "chat.postMessage", w.finish()) is .Err(e) {
-            return .Err(e)
+        let resp = match move ch_run_async_json_resp(move req) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
+        if ch_slack_finish_post(move resp, token) is .Err(e) { return .Err((e, sent_p, sent_f)) }
+        sent_p = i + 1u64
     }
-    for i in 0..outbound.files.len() {
+    for i in start_file..outbound.files.len() {
         let file = outbound.files[i]
-        let w1 = std.json.Writer.with_capacity(96u64)
-        w1.begin_object()
-        w1.field_str("filename", file.name)
-        w1.field_i64("length", file.bytes.len().to_i64())
-        w1.end_object()
-        let raw1 = match ch_slack_post(ep, token, "files.getUploadURLExternal", w1.finish()) {
-            .Ok(s) => s,
-            .Err(e) => return .Err(e),
+        let req1 = match move ch_slack_start_upload_url(ep, token, file) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        let b1 = host_str_bytes(raw1)
-        let c1 = std.json.Cursor.new(b1.view_of())
-        let .Ok(d1) = host_json_parse_object(mut c1) else {
-            return .Err(.Transient { message: "Slack did not take the file" })
+        let resp1 = match move ch_run_async_json_resp(move req1) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        let upload_url = acp_json_opt_str(d1, "upload_url") ?? ""
-        let file_id = acp_json_opt_str(d1, "file_id") ?? ""
-        if upload_url.is_empty() || file_id.is_empty() {
-            return .Err(.Transient { message: "Slack did not take the file" })
+        let (upload_url, file_id) = match ch_slack_finish_upload_url(ep, move resp1, token) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        if !ch_url_allowed_external(ep, upload_url) {
-            return .Err(.Transient { message: "Slack upload URL blocked" })
+        let req2 = match move ch_slack_start_upload_bytes(ep, upload_url, file) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-
-        let ct = if file.content_type.is_empty() { "application/octet-stream" } else { file.content_type.clone() }
-        match move ch_http_exchange(upload_url, "POST", [("Content-Type", ct)], file.bytes.view_of(), 65_536u64, ep.http_timeout_ms) {
+        match move ch_async_http_run_sync(move req2) {
             .Ok(r) if r.status >= 200u16 && r.status < 300u16 => (),
-            _ => return .Err(.Transient { message: "Slack did not take the file" }),
+            _ => return .Err((.Transient { message: "Slack did not take the file" }, sent_p, sent_f)),
         }
-
-        let w3 = std.json.Writer.with_capacity(160u64)
-        w3.begin_object()
-        w3.key("files")
-        w3.begin_array()
-        w3.begin_object()
-        w3.field_str("id", file_id)
-        w3.field_str("title", file.name)
-        w3.end_object()
-        w3.end_array()
-        w3.field_str("channel_id", outbound.reply_to)
-        if outbound.quote_id is .Some(ts) && !ts.is_empty() {
-            w3.field_str("thread_ts", ts)
+        let req3 = match move ch_slack_start_complete_upload(ep, token, file_id, file, outbound.reply_to, outbound.quote_id) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
-        w3.end_object()
-        if ch_slack_post(ep, token, "files.completeUploadExternal", w3.finish()) is .Err(e) {
-            return .Err(e)
+        let resp3 = match move ch_run_async_json_resp(move req3) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, sent_f)),
         }
+        if ch_slack_finish_post(move resp3, token) is .Err(e) { return .Err((e, sent_p, sent_f)) }
+        sent_f = i + 1u64
     }
     .Ok(())
 }
 
-pub fn ch_slack_sender_name(
+/// Starts a non-blocking Slack `users.info` lookup to resolve a sender's display name off the main tick.
+pub fn ch_slack_start_sender_name(
     ep: ChannelEndpoints,
     token: str,
     sender_id: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let base = host_trim_trailing_slash(ep.slack_api_base)
     let empty = std.bytes.Bytes.new()
-    let raw = match ch_platform_fetch_json(
+    match move ChAsyncHttp.start(
         "$base/users.info?user=${ch_url_encode_component(sender_id, true)}",
         "GET",
         [("Authorization", "Bearer $token")],
         empty.view_of(),
-        token,
+        CH_MAX_JSON_HTTP_BYTES,
         ep.http_timeout_ms,
     ) {
+        .Ok(req) => .Ok(move req),
+        .Err(e) => .Err(.Transient { message: ch_scrub_secret(.Some(e), token, .None) ?? "the platform could not be reached" }),
+    }
+}
+
+/// Parses a completed Slack `users.info` HTTP response into the user's preferred display name.
+pub fn ch_slack_finish_sender_name(
+    move resp: ChHttpRawResponse,
+    token: str,
+) -> Option<str> {
+    let raw = match ch_platform_classify_json_response(move resp, token) {
         .Ok(s) => s,
         .Err(_) => return .None,
     }
@@ -776,40 +1063,24 @@ pub fn ch_slack_sender_name(
     if !u_name.is_empty() { .Some(u_name) } else { .None }
 }
 
-priv fn ch_slack_react(
+priv fn ch_slack_start_react(
     ep: ChannelEndpoints,
     token: str,
     method: str,
     mark: ChannelMark,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let .Some(ts) = mark.message_id else { return .Ok(()) }
-    if ts.is_empty() { return .Ok(()) }
+) -> Result<Option<ChAsyncHttp>, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(ts) = mark.message_id else { return .Ok(.None) }
+    if ts.is_empty() { return .Ok(.None) }
     let w = std.json.Writer.with_capacity(128u64)
     w.begin_object()
     w.field_str("channel", mark.reply_to)
     w.field_str("timestamp", ts)
     w.field_str("name", "eyes")
     w.end_object()
-    match ch_slack_post(ep, token, method, w.finish()) {
-        .Ok(_) => .Ok(()),
+    match move ch_slack_start_post(ep, token, method, w.finish()) {
+        .Ok(req) => .Ok(.Some(move req)),
         .Err(e) => .Err(e),
     }
-}
-
-pub fn ch_slack_typing(
-    ep: ChannelEndpoints,
-    token: str,
-    mark: ChannelMark,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    ch_slack_react(ep, token, "reactions.add", mark)
-}
-
-pub fn ch_slack_clear_typing(
-    ep: ChannelEndpoints,
-    token: str,
-    mark: ChannelMark,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    ch_slack_react(ep, token, "reactions.remove", mark)
 }
 
 pub fn ch_slack_pull(
@@ -840,14 +1111,14 @@ pub fn ch_slack_pull(
 // 4. DingTalk Stream Connector (`dingtalk.ts`)
 // ============================================================================
 
-/// Opens DingTalk Stream WebSocket via `POST /v1.0/gateway/connections/open`.
-pub fn ch_dingtalk_open_ws(
+/// Starts non-blocking DingTalk `POST /v1.0/gateway/connections/open` request.
+pub fn ch_dingtalk_start_open_stream(
     ep: ChannelEndpoints,
     token: str,
     app_key: Option<str>,
-) -> Result<(ChannelWsClient, str), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Result<(ChAsyncHttp, str), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let ak = match app_key {
-        .Some(k) if !k.is_empty() => k,
+        .Some(k) if !k.is_empty() => k.clone(),
         _ => return .Err(.Transient { message: "DingTalk needs an app key and an app secret" }),
     }
     let base = host_trim_trailing_slash(ep.dingtalk_api_base)
@@ -865,14 +1136,27 @@ pub fn ch_dingtalk_open_ws(
     w.field_str("ua", "yuki")
     w.end_object()
     let body_b = host_str_bytes(w.finish())
-    let raw = match ch_platform_fetch_json(
+    match move ChAsyncHttp.start(
         "$base/v1.0/gateway/connections/open",
         "POST",
         [("Content-Type", "application/json")],
         body_b.view_of(),
-        token,
+        CH_MAX_JSON_HTTP_BYTES,
         ep.http_timeout_ms,
     ) {
+        .Ok(req) => .Ok((move req, ak)),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+/// Parses DingTalk `/v1.0/gateway/connections/open` response and opens the Stream WebSocket.
+pub fn ch_dingtalk_finish_open_stream(
+    ep: ChannelEndpoints,
+    move resp: ChHttpRawResponse,
+    token: str,
+    app_key: str,
+) -> Result<(ChannelWsClient, str), ChannelConnError> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = match ch_platform_classify_json_response(move resp, token) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
@@ -892,14 +1176,14 @@ pub fn ch_dingtalk_open_ws(
         .Ok(w_c) => move w_c,
         .Err(_) => return .Err(.Transient { message: "DingTalk's stream closed" }),
     }
-    .Ok((move ws, ak.clone()))
+    .Ok((move ws, app_key.clone()))
 }
 
 /// Steps DingTalk Stream WS: acks every frame with `headers.messageId` and extracts direct callbacks.
 pub fn ch_dingtalk_ws_step(
     mut ws: ChannelWsClient,
     expected_account: str,
-) -> ChWsStepResult needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+) -> ChWsStepResult needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let events = ws.poll()
     let ready_account: Option<str> = .None
     let messages: Vec<ChannelInbound> = []
@@ -911,7 +1195,10 @@ pub fn ch_dingtalk_ws_step(
             },
             .Text { payload } => {
                 if ch_parse_dingtalk_inbound(payload) is .Some((msg_opt, ack_json)) {
-                    let _ = ws.send_text(ack_json)
+                    if !ws.send_text(ack_json) {
+                        ws.close()
+                        return .Failed { err: .Transient { message: "DingTalk's stream closed" } }
+                    }
                     if msg_opt is .Some(msg) {
                         messages.push(msg)
                     }
@@ -922,46 +1209,72 @@ pub fn ch_dingtalk_ws_step(
     .Continue { ready_account, messages }
 }
 
-/// Sends DingTalk markdown pieces to `outbound.reply_to` (`sessionWebhook`).
-pub fn ch_dingtalk_send(
+pub fn ch_dingtalk_start_piece(
     ep: ChannelEndpoints,
-    outbound: ChannelOutbound,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if !ch_url_allowed_external(ep, outbound.reply_to) {
+    reply_to: str,
+    piece: ChannelOutboundPiece,
+) -> Result<ChAsyncHttp, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !ch_url_allowed_external(ep, reply_to) {
         return .Err(.Transient { message: "DingTalk did not give an address to answer at" })
     }
-    for i in 0..outbound.pieces.len() {
-        let piece = outbound.pieces[i]
-        let w = std.json.Writer.with_capacity(piece.body.len() + 128u64)
-        w.begin_object()
-        w.field_str("msgtype", "markdown")
-        w.key("markdown")
-        w.begin_object()
-        w.field_str("title", ch_dingtalk_title(piece.source))
-        w.field_str("text", piece.body)
-        w.end_object()
-        w.end_object()
-        let body_b = host_str_bytes(w.finish())
-        let raw = match ch_platform_fetch_json(
-            outbound.reply_to,
-            "POST",
-            [("Content-Type", "application/json")],
-            body_b.view_of(),
-            "",
-            ep.http_timeout_ms,
-        ) {
-            .Ok(s) => s,
-            .Err(e) => return .Err(e),
+    let w = std.json.Writer.with_capacity(piece.body.len() + 128u64)
+    w.begin_object()
+    w.field_str("msgtype", "markdown")
+    w.key("markdown")
+    w.begin_object()
+    w.field_str("title", ch_dingtalk_title(piece.source))
+    w.field_str("text", piece.body)
+    w.end_object()
+    w.end_object()
+    let body_b = host_str_bytes(w.finish())
+    match move ChAsyncHttp.start(
+        reply_to,
+        "POST",
+        [("Content-Type", "application/json")],
+        body_b.view_of(),
+        CH_MAX_JSON_HTTP_BYTES,
+        ep.http_timeout_ms,
+    ) {
+        .Ok(req) => .Ok(move req),
+        .Err(_) => .Err(.Transient { message: "the platform could not be reached" }),
+    }
+}
+
+pub fn ch_dingtalk_finish_piece(move resp: ChHttpRawResponse) -> Result<(), ChannelConnError> {
+    let raw = match ch_platform_classify_json_response(move resp, "") {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let ok_errcode = match host_json_parse_object(mut cur) {
+        .Ok(doc) => acp_json_opt_i64(doc, "errcode") == .Some(0i64),
+        .Err(_) => false,
+    }
+    if !ok_errcode {
+        return .Err(.Transient { message: "DingTalk refused the reply. Check the session webhook." })
+    }
+    .Ok(())
+}
+
+/// Sends DingTalk markdown pieces to `outbound.reply_to` (`sessionWebhook`), resuming from `start_piece`.
+pub fn ch_dingtalk_send_from(
+    ep: ChannelEndpoints,
+    outbound: ChannelOutbound,
+    start_piece: u64,
+) -> Result<(), (ChannelConnError, u64, u64)> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sent_p = start_piece
+    for i in start_piece..outbound.pieces.len() {
+        let req = match move ch_dingtalk_start_piece(ep, outbound.reply_to, outbound.pieces[i]) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, 0u64)),
         }
-        let b = host_str_bytes(raw)
-        let cur = std.json.Cursor.new(b.view_of())
-        let ok_errcode = match host_json_parse_object(mut cur) {
-            .Ok(doc) => acp_json_opt_i64(doc, "errcode") == .Some(0i64),
-            .Err(_) => false,
+        let resp = match move ch_run_async_json_resp(move req) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err((e, sent_p, 0u64)),
         }
-        if !ok_errcode {
-            return .Err(.Transient { message: "DingTalk refused the reply. Check the session webhook." })
-        }
+        if ch_dingtalk_finish_piece(move resp) is .Err(e) { return .Err((e, sent_p, 0u64)) }
+        sent_p = i + 1u64
     }
     .Ok(())
 }
@@ -1073,40 +1386,68 @@ pub fn ch_dingtalk_pull(
 // Unified Platform Dispatchers (`platforms.ts`)
 // ============================================================================
 
+pub fn ch_platform_send_from(
+    ep: ChannelEndpoints,
+    platform: str,
+    token: str,
+    outbound: ChannelOutbound,
+    start_piece: u64,
+    start_file: u64,
+) -> Result<(), (ChannelConnError, u64, u64)> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if platform == "telegram" { return ch_telegram_send_from(ep, token, outbound, start_piece, start_file) }
+    if platform == "discord" { return ch_discord_send_from(ep, token, outbound, start_piece, start_file) }
+    if platform == "slack" { return ch_slack_send_from(ep, token, outbound, start_piece, start_file) }
+    if platform == "dingtalk" { return ch_dingtalk_send_from(ep, outbound, start_piece) }
+    .Err((.Transient { message: "unknown platform '$platform'" }, start_piece, start_file))
+}
+
 pub fn ch_platform_send(
     ep: ChannelEndpoints,
     platform: str,
     token: str,
     outbound: ChannelOutbound,
 ) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if platform == "telegram" { return ch_telegram_send(ep, token, outbound) }
-    if platform == "discord" { return ch_discord_send(ep, token, outbound) }
-    if platform == "slack" { return ch_slack_send(ep, token, outbound) }
-    if platform == "dingtalk" { return ch_dingtalk_send(ep, outbound) }
-    .Err(.Transient { message: "unknown platform '$platform'" })
+    match ch_platform_send_from(ep, platform, token, outbound, 0u64, 0u64) {
+        .Ok(()) => .Ok(()),
+        .Err((e, _, _)) => .Err(e),
+    }
 }
 
-pub fn ch_platform_typing(
+pub fn ch_platform_start_typing(
     ep: ChannelEndpoints,
     platform: str,
     token: str,
     mark: ChannelMark,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if !ch_cap_has(ch_platform_caps(platform), CH_CAP_TYPING) { return .Ok(()) }
-    if platform == "telegram" { return ch_telegram_typing(ep, token, mark.reply_to) }
-    if platform == "discord" { return ch_discord_typing(ep, token, mark.reply_to) }
-    if platform == "slack" { return ch_slack_typing(ep, token, mark) }
-    .Ok(())
+) -> Result<Option<ChAsyncHttp>, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !ch_cap_has(ch_platform_caps(platform), CH_CAP_TYPING) { return .Ok(.None) }
+    if platform == "telegram" {
+        return match move ch_telegram_start_typing(ep, token, mark.reply_to) {
+            .Ok(req) => .Ok(.Some(move req)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if platform == "discord" {
+        return match move ch_discord_start_typing(ep, token, mark.reply_to) {
+            .Ok(req) => .Ok(.Some(move req)),
+            .Err(e) => .Err(e),
+        }
+    }
+    if platform == "slack" {
+        return ch_slack_start_react(ep, token, "reactions.add", mark)
+    }
+    .Ok(.None)
 }
 
-pub fn ch_platform_clear_typing(
+pub fn ch_platform_start_clear_typing(
     ep: ChannelEndpoints,
     platform: str,
     token: str,
     mark: ChannelMark,
-) -> Result<(), ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if platform == "slack" { return ch_slack_clear_typing(ep, token, mark) }
-    .Ok(())
+) -> Result<Option<ChAsyncHttp>, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if platform == "slack" {
+        return ch_slack_start_react(ep, token, "reactions.remove", mark)
+    }
+    .Ok(.None)
 }
 
 pub fn ch_platform_pull(
@@ -1123,18 +1464,4 @@ pub fn ch_platform_pull(
     if platform == "slack" { return ch_slack_pull(ep, token, file) }
     if platform == "dingtalk" { return ch_dingtalk_pull(ep, mut token_cache, token, app_key, file, now_ms) }
     .None
-}
-
-pub fn ch_platform_sender_name(
-    ep: ChannelEndpoints,
-    ch: ChannelDbRow,
-    sender_id: str,
-    fallback: str,
-) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if ch.platform == "slack" {
-        if ch_slack_sender_name(ep, ch.token, sender_id) is .Some(n) {
-            if !n.is_empty() { return n }
-        }
-    }
-    fallback.clone()
 }

@@ -189,23 +189,71 @@ pub fn host_json_has_non_null_field(raw_json: str, field: str) -> bool {
     }
 }
 
-/// Checks whether the SQLite memory log index is enabled (default `true` when unset,
-/// falling back to `leader.memory.logIndexEnabled`, matching `domain_memory.blood:325-333`).
-pub fn host_mcp_memory_tools_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
-    if !host_sql_has_table(db, "setting") {
-        return true
-    }
-    match try host_db_get_setting(db, "memory.logIndexEnabled") {
-        .Ok(.Some(row)) => row.value.trim() != "false" && row.value.trim() != "0",
-        .Ok(.None) => match try host_db_get_setting(db, "leader.memory") {
-            .Ok(.Some(lrow)) => match host_json_with_object(lrow.value, { d => acp_json_opt_bool(d, "logIndexEnabled") }) {
-                .Ok(.Some(false)) => false,
-                _ => true,
-            },
-            _ => true,
+/// Appends `extra` instructions onto `srv.instructions` cleanly with a blank-line separator.
+priv fn host_mcp_append_instructions(mut srv: HostMcpServer, extra: str) {
+    if extra.trim().is_empty() { return }
+    match srv.instructions {
+        .Some(prev) if !prev.trim().is_empty() => {
+            if !prev.contains(extra) {
+                srv.instructions = .Some("$prev\n\n$extra")
+            }
         },
-        .Err(_) => true,
+        _ => srv.instructions = .Some(extra.clone()),
     }
+}
+
+/// Structured input for `host_api_build_launch_context_sources_json`.
+pub struct HostLaunchContextSourcesInput {
+    pub runtime: str
+    pub supports_breakdown: bool
+    pub instructions_chars: i64
+    pub instructions_mode: Option<str>
+    pub has_project_style: bool
+    pub rust_chars: i64
+    pub mcp_servers: Vec<str>
+    pub additional_directories: Vec<str>
+    pub disallowed_tools: Vec<str>
+    pub restriction: Option<str>
+    pub observed_at: i64
+}
+
+/// Builds canonical `session.context_sources_json.launch` payload consumed by `sessions.breakdown` (`#39` #25c).
+pub fn host_api_build_launch_context_sources_json(
+    input: HostLaunchContextSourcesInput,
+) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("runtime", input.runtime)
+    w.field_bool("supportsBreakdown", input.supports_breakdown)
+    w.field_i64("observedAt", input.observed_at)
+    if input.instructions_chars > 0i64 || input.instructions_mode.is_some() {
+        w.key("instructions")
+        w.begin_object()
+        w.field_i64("chars", input.instructions_chars)
+        if input.instructions_mode is .Some(m) && !m.is_empty() { w.field_str("mode", m) }
+        w.field_bool("hasProjectStyle", input.has_project_style)
+        w.end_object()
+    }
+    if input.rust_chars > 0i64 {
+        w.key("rustAcceleration")
+        w.begin_object()
+        w.field_i64("chars", input.rust_chars)
+        w.end_object()
+    }
+    if !input.mcp_servers.is_empty() {
+        host_json_write_str_array(mut w, "mcpServers", input.mcp_servers)
+    }
+    if !input.additional_directories.is_empty() {
+        host_json_write_str_array(mut w, "additionalDirectories", input.additional_directories)
+    }
+    if !input.disallowed_tools.is_empty() {
+        host_json_write_str_array(mut w, "disallowedTools", input.disallowed_tools)
+    }
+    if input.restriction is .Some(r) && !r.is_empty() {
+        w.field_str("restriction", r)
+    }
+    w.end_object()
+    w.finish()
 }
 
 /// Builds a unified role-scoped `HostMcpServer` registering ALL applicable domain MCP tool suites
@@ -261,6 +309,9 @@ pub fn host_api_build_session_mcp_server(
         .BugReviewer => {
             domain_tasks_register_mcp_tools(mut srv, db, .BugReviewer)?
             suites.push("tasks:bug_reviewer")
+            domain_artifacts_register_mcp_tools(mut srv)?
+            host_mcp_append_instructions(mut srv, ART_MCP_TOOLS_INSTRUCTIONS)
+            suites.push("artifacts")
             let baseline = host_mcp_baseline_server_names(HostMcpBaselinePolicy {
                 purpose: "chat",
                 restricted: true,
@@ -296,12 +347,8 @@ pub fn host_api_build_session_mcp_server(
         .SwarmWorker | .TaskWorkspaceFreeChat | .Schedule | .Naming => (),
     }
 
-    // 2. Schedules MCP tools (`list_schedules`, `manage_schedule`)
-    if cfg.role == .GlobalLeader
-        || cfg.role == .ProjectChat
-        || cfg.role == .TaskWorker
-        || cfg.role == .TaskSwarmCoordinator
-    {
+    // 2. Schedules MCP tools (`list_schedules`, `manage_schedule`): Global Leader & Project chats only (`#37` #43).
+    if cfg.role == .GlobalLeader || cfg.role == .ProjectChat {
         domain_schedules_register_mcp_tools(mut srv)?
         suites.push("schedules")
     }
@@ -312,8 +359,9 @@ pub fn host_api_build_session_mcp_server(
         suites.push("swarms")
     }
 
-    // 4. Artifacts MCP tools (all 5 `*_artifact` / `artifact_data` tools)
+    // 4. Artifacts MCP tools (all 5 `*_artifact` / `artifact_data` tools + canonical instructions)
     domain_artifacts_register_mcp_tools(mut srv)?
+    host_mcp_append_instructions(mut srv, ART_MCP_TOOLS_INSTRUCTIONS)
     suites.push("artifacts")
 
     // 5. Inter-agent Collaboration MCP tools (`request_agent`, `answer_request`, `cancel_request`)
@@ -347,15 +395,14 @@ pub fn host_api_build_session_mcp_server(
         }
     }
 
-    // 8. Memory MCP tools (`memory_search`, `memory_read`, `memory_hot_cache_*`, `memory_sql_query`)
-    // PM 142: Swarm workers (`memoryMode = "none"`) and task workspace free chats NEVER mount memory tools.
-    if cfg.include_memory
-        && cfg.role != .SwarmWorker
-        && cfg.role != .TaskWorkspaceFreeChat
-        && host_mcp_memory_tools_enabled(db)
-    {
-        domain_memory_register_mcp_tools(mut srv)?
-        suites.push("memory")
+    // 8. Memory MCP tools (`memory_*` via canonical `mem_resolve_mcp_scopes`, PM 093/142/166).
+    // Never advertises memory tools to swarm workers, task workspace free chats, free/archived chats,
+    // archived/deleted projects, or when `logIndexEnabled == false`.
+    if cfg.include_memory {
+        if (try mem_resolve_mcp_scopes(db, cfg.role, cfg.conversation_id, cfg.task_id, cfg.agent_id)) is .Ok(.Some(_)) {
+            domain_memory_register_mcp_tools(mut srv)?
+            suites.push("memory")
+        }
     }
 
     let baseline = host_mcp_baseline_server_names(HostMcpBaselinePolicy {
@@ -373,6 +420,97 @@ pub fn host_api_build_session_mcp_server(
         baseline_server_names: baseline,
         browser_attached,
         plugin_tool_count,
+    }
+}
+
+/// Builds & registers a session's `HostMcpServer` from `HostSessionRow` BEFORE broker `session.start`
+/// so adapters preloading MCP (`initialize`/`tools/list`) are serviced immediately (`#39` #3).
+pub fn host_api_build_session_mcp_for_row(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    row: HostSessionRow,
+    purpose: SessionPurpose,
+    task_run_id: Option<str>,
+    schedule_id: Option<str>,
+    is_leader: bool,
+) -> Option<(HostMcpServer, HostSessionMcpRole, Vec<str>)> needs { SqliteFfi } {
+    let role = host_api_resolve_session_mcp_role(
+        db, purpose, row.conversation_id, row.task_id, task_run_id, schedule_id,
+    )
+    let agent_label: Option<str> = match try host_db_get_agent(db, row.agent_id) {
+        .Ok(.Some(ag)) => .Some(ag.name),
+        _ => .None,
+    }
+    let cfg = HostSessionMcpConfig {
+        session_id: row.id.clone(),
+        role,
+        conversation_id: row.conversation_id.clone(),
+        task_id: row.task_id.clone(),
+        project_id: row.project_id.clone(),
+        directory_id: .None,
+        agent_id: row.agent_id.clone(),
+        agent_label,
+        is_leader: is_leader || role == .GlobalLeader,
+        bearer_token: "sess-mcp-${role.as_str()}-${row.id}",
+        include_memory: role != .SwarmWorker && role != .TaskWorkspaceFreeChat,
+        include_browser: true,
+    }
+    match try host_api_build_session_mcp_server(db, rt, cfg) {
+        .Ok(bundle) => {
+            let bridge_id = "mcp-${row.id}"
+            rt.mcp_bridge.register(bridge_id, bundle.server.name, bundle.server.role)
+            .Some((move bundle.server, bundle.role, bundle.baseline_server_names))
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Pumps interleaved `mcp.write` notifications arriving during broker `session.start` preload
+/// directly through `pre_srv` and sends replies back over `bconn` (`#39` #3).
+pub fn host_api_pump_pre_start_mcp_writes(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut srv: HostMcpServer,
+    mut bconn: HostBrokerConnection,
+    row: HostSessionRow,
+    eff_role: HostSessionMcpRole,
+    task_run_id: Option<str>,
+    move writes: Vec<(str, str)>,
+    now_ms: i64,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let bridge_id = "mcp-${row.id}"
+    let shim_epoch = match rt.mcp_bridge.targets.get_view(bridge_id) {
+        .Some(t) => t.shim_epoch,
+        .None => 0i64,
+    }
+    let eff_conv_id = match row.conversation_id { .Some(c) => c.clone(), .None => "" }
+    let dispatch_ctx = HostSessionMcpDispatchCtx {
+        session_id: row.id.clone(),
+        bridge_id: bridge_id.clone(),
+        eff_role,
+        eff_conv_id,
+        task_id: row.task_id.clone(),
+        task_run_id: task_run_id.clone(),
+        agent_id: row.agent_id.clone(),
+        turn_id: "preload-$now_ms",
+        data_dir: rt.subs.data_dir.clone(),
+        answering_request_id: .None,
+    }
+    for wi in 0..writes.len() {
+        let bid = writes[wi].0
+        let raw_data = writes[wi].1
+        let lines = raw_data.split("\n")
+        for li in 0..lines.len() {
+            let trimmed = lines[li].trim()
+            if trimmed.is_empty() { continue }
+            let outcome = srv.route_jsonrpc_with_db(db, bridge_id, shim_epoch, trimmed, now_ms, { tname, ajson, id_raw, is_mut =>
+                host_api_dispatch_session_mcp_tool(db, mut rt, dispatch_ctx, tname, ajson, id_raw, is_mut, now_ms)
+            })
+            let HostMcpRouteOutcome { replies, .. } = move outcome
+            for ri in 0..replies.len() {
+                host_broker_send_mcp_write(mut bconn, bid, replies[ri])
+            }
+        }
     }
 }
 
@@ -462,6 +600,81 @@ priv struct HostSessionMcpDispatchCtx {
     pub agent_id: str
     pub turn_id: str
     pub data_dir: str
+    pub answering_request_id: Option<str> = .None
+}
+
+priv fn host_api_take_session_round_budget(mut rt: HostRuntimeState, session_id: str) -> DtLeaderRoundBudget {
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id {
+            return std.mem.replace(mut rt.sessions[i].leader_round_budget, DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD))
+        }
+    }
+    DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+}
+
+priv fn host_api_put_session_round_budget(mut rt: HostRuntimeState, session_id: str, move budget: DtLeaderRoundBudget) {
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id {
+            rt.sessions[i].leader_round_budget = move budget
+            return
+        }
+    }
+}
+
+priv fn host_api_resolve_workspace_machine_id(
+    db: SqliteDb,
+    ctx: HostSessionMcpDispatchCtx,
+    fallback_mid: str,
+) -> str needs { SqliteFfi } {
+    if ctx.task_id is .Some(tid) && !tid.is_empty() {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT COALESCE(d.machine_id, '') FROM task_workspace w JOIN directory d ON d.id = w.directory_id WHERE w.task_id = ?1 ORDER BY w.position ASC LIMIT 1;",
+            tid,
+        )) is .Ok(.Some(mid)) && !mid.is_empty() {
+            return mid
+        }
+    }
+    if !ctx.eff_conv_id.is_empty() {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT COALESCE(d.machine_id, p.machine_id, '') FROM conversation c LEFT JOIN directory d ON d.id = c.workspace_directory_id LEFT JOIN project p ON p.id = c.project_id WHERE c.id = ?1 LIMIT 1;",
+            ctx.eff_conv_id,
+        )) is .Ok(.Some(mid)) && !mid.is_empty() {
+            return mid
+        }
+    }
+    fallback_mid.clone()
+}
+
+priv fn host_api_extract_turn_chain_meta(
+    db: SqliteDb,
+    conv_id: str,
+) -> (i64, Vec<str>) needs { SqliteFfi } {
+    if conv_id.is_empty() { return (0i64, []) }
+    let raw_opt: Option<str> = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT data FROM message WHERE conversation_id = ?1 AND author = 'user' ORDER BY seq DESC LIMIT 1;",
+        conv_id,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    let .Some(raw) = raw_opt else { return (0i64, []) }
+    if raw.trim().is_empty() { return (0i64, []) }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return (0i64, []) }
+    let depth = acp_json_opt_i64(doc, "chainDepth") ?? 0i64
+    let senders: Vec<str> = []
+    if acp_json_opt_field(doc, "reverseSenders") is .Some(arr) {
+        let it = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if (try el.as_str()) is .Ok(s) && !s.is_empty() { senders.push(s) }
+        }
+    }
+    (depth, senders)
 }
 
 priv fn host_api_mcp_resolve_project_cwd(
@@ -572,16 +785,31 @@ priv fn host_api_dispatch_session_mcp_tool(
         }
     }
     if tname == "list_schedules" || tname == "manage_schedule" {
+        if ctx.eff_role != .GlobalLeader && ctx.eff_role != .ProjectChat {
+            return .Some(HostMcpToolCallResult.err_text("Schedule tools are only available in Global Leader and Project chats."))
+        }
         let (project_id, _) = host_api_mcp_resolve_project_cwd(db, ctx)
+        let is_agent_home = match project_id {
+            .Some(pid) if !pid.is_empty() => match try host_sql_query_opt_text_1(db, "SELECT kind FROM project WHERE id = ?1 LIMIT 1;", pid) {
+                .Ok(.Some("agent_home")) => true,
+                _ => false,
+            },
+            _ => false,
+        }
         let sctx = DschedMcpContext {
             agent_id: ctx.agent_id.clone(),
             conversation_id: if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) },
-            bound_project_id: if ctx.eff_role == .GlobalLeader { .None } else { project_id },
-            is_general_chat: ctx.eff_role == .GlobalLeader,
+            bound_project_id: if ctx.eff_role == .GlobalLeader || is_agent_home { .None } else { project_id },
+            is_general_chat: ctx.eff_role == .GlobalLeader || is_agent_home,
             led_project_ids: .None,
             limits: .None,
         }
         if domain_schedules_mcp_call(db, mut rt, sctx, tname, ajson, now_ms) is .Some(res) {
+            if tname == "manage_schedule" && !res.is_error {
+                rt.recovered_events.push(HostWireOutboundEvent {
+                    target: "schedules", name: "schedule:updated", data_json: "{}", at_ms: now_ms,
+                })
+            }
             return .Some(res)
         }
     }
@@ -597,6 +825,7 @@ priv fn host_api_dispatch_session_mcp_tool(
             .Ok(.Some(m)) if !m.is_empty() => m,
             _ => primary_mid.clone(),
         }
+        let ws_mid = host_api_resolve_workspace_machine_id(db, ctx, agent_mid)
         let art_role = match ctx.eff_role {
             .GlobalLeader => "global_leader",
             .BugReviewer => "reviewer",
@@ -609,14 +838,51 @@ priv fn host_api_dispatch_session_mcp_tool(
             task_id: ctx.task_id.clone(),
             conversation_id: if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) },
             project_id,
-            reply_message_id: if ctx.task_id.is_none() { .Some(ctx.turn_id.clone()) } else { .None },
+            reply_message_id: if !ctx.turn_id.is_empty() { .Some(ctx.turn_id.clone()) } else { .None },
             run_id: ctx.task_run_id.clone(),
             workspace_root: cwd_opt,
-            workspace_machine_id: .Some(agent_mid.clone()),
+            workspace_machine_id: .Some(ws_mid),
             agent_machine_id: agent_mid,
             primary_machine_id: primary_mid,
         }
-        if domain_artifacts_mcp_call(db, ctx.data_dir, actx, tname, ajson, now_ms) is .Some(res) {
+        if domain_artifacts_mcp_call_with_rt(db, mut rt, actx, tname, ajson, now_ms) is .Some((res, evs)) {
+            for ev in move evs { rt.recovered_events.push(move ev) }
+            return .Some(res)
+        }
+    }
+    if domain_browser_is_mcp_tool(tname) {
+        if ctx.eff_role == .GlobalLeader
+            || ctx.eff_role == .BugReviewer
+            || ctx.eff_role == .TaskWorkspaceFreeChat
+            || ctx.eff_role == .Schedule
+            || ctx.eff_role == .Naming
+        {
+            return .Some(HostMcpToolCallResult.err_text("Browser tools are not permitted in this session."))
+        }
+        let agent_label: Option<str> = match try host_db_get_agent(db, ctx.agent_id) {
+            .Ok(.Some(ag)) => .Some(ag.name),
+            _ => .None,
+        }
+        let dir_id_opt: Option<str> = if !ctx.eff_conv_id.is_empty() {
+            match try host_sql_query_opt_text_1(
+                db,
+                "SELECT workspace_directory_id FROM conversation WHERE id = ?1 LIMIT 1;",
+                ctx.eff_conv_id,
+            ) {
+                .Ok(.Some(d)) if !d.is_empty() => .Some(d),
+                _ => .None,
+            }
+        } else { .None }
+        let bctx = DomainBrowserMcpContext {
+            conversation_id: if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) },
+            task_id: ctx.task_id.clone(),
+            directory_id: dir_id_opt,
+            agent_id: if ctx.agent_id.is_empty() { .None } else { .Some(ctx.agent_id.clone()) },
+            agent_label,
+            is_leader: ctx.eff_role == .GlobalLeader,
+        }
+        if domain_browser_mcp_call_tool(db, mut rt, bctx, tname, ajson, now_ms) is .Some((res, evs)) {
+            for ev in move evs { rt.recovered_events.push(move ev) }
             return .Some(res)
         }
     }
@@ -627,7 +893,7 @@ priv fn host_api_dispatch_session_mcp_tool(
             conversation_id: if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) },
             project_id,
             reply_id: .Some(ctx.turn_id.clone()),
-            answering_request_id: .None,
+            answering_request_id: ctx.answering_request_id.clone(),
             dedup_key: .None,
         }
         if domain_collab_handle_mcp_tool(db, mut rt, cctx, tname, ajson, now_ms) is .Some((res, evs)) {
@@ -635,35 +901,23 @@ priv fn host_api_dispatch_session_mcp_tool(
             return .Some(res)
         }
     }
-    if tname == "memory_search" || tname == "memory_read" || tname == "memory_hot_cache_set"
-        || tname == "memory_hot_cache_list" || tname == "memory_sql_query"
-    {
-        if ctx.eff_role == .SwarmWorker || ctx.eff_role == .TaskWorkspaceFreeChat {
+    if domain_memory_is_mcp_tool(tname) {
+        let conv_opt: Option<str> = if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) }
+        let mctx_opt: Option<MemMcpContext> = match try mem_resolve_mcp_scopes(db, ctx.eff_role, conv_opt, ctx.task_id, ctx.agent_id) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let .Some(mctx) = mctx_opt else {
             return .Some(HostMcpToolCallResult.err_text("Memory access is not permitted in this session."))
-        }
-        let (project_id, _) = host_api_mcp_resolve_project_cwd(db, ctx)
-        let scopes: Vec<str> = []
-        let write_scope = ""
-        if ctx.eff_role == .GlobalLeader {
-            scopes.push("personal")
-            write_scope = "personal"
-        }
-        if project_id is .Some(pid) && !pid.is_empty() {
-            scopes.push("project:$pid")
-            if write_scope.is_empty() { write_scope = "project:$pid" }
-        }
-        let mctx = MemMcpContext {
-            authorized_scopes: scopes,
-            write_scope,
-            current_session_id: .Some(ctx.session_id.clone()),
         }
         if domain_memory_handle_mcp_tool(db, ctx.data_dir, mctx, tname, ajson, now_ms) is .Some(res) {
             return .Some(res)
         }
     }
     if host_api_mcp_role_to_dt(ctx.eff_role) is .Some(dt_role) {
-        let guard = DtWorkerMessageGuard.new()
-        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+        let guard = std.mem.replace(mut rt.subs.worker_msg_guard, DtWorkerMessageGuard.new())
+        let budget = host_api_take_session_round_budget(mut rt, ctx.session_id)
+        let (chain_depth, reverse_senders) = host_api_extract_turn_chain_meta(db, ctx.eff_conv_id)
         let tctx = DtTaskMcpContext {
             role: dt_role,
             conversation_id: ctx.eff_conv_id.clone(),
@@ -672,11 +926,14 @@ priv fn host_api_dispatch_session_mcp_tool(
             run_id: ctx.task_run_id.clone(),
             turn_id: ctx.turn_id.clone(),
             wave_seq: .None,
-            chain_depth: 0i64,
-            reverse_senders: [],
+            chain_depth,
+            reverse_senders,
             now_ms,
         }
-        if domain_tasks_mcp_try_call_tool(db, mut rt, mut guard, mut budget, tctx, tname, ajson) is .Some(res) {
+        let dt_res = domain_tasks_mcp_try_call_tool(db, mut rt, mut guard, mut budget, tctx, tname, ajson)
+        rt.subs.worker_msg_guard = move guard
+        host_api_put_session_round_budget(mut rt, ctx.session_id, move budget)
+        if dt_res is .Some(res) {
             return .Some(res)
         }
     }
@@ -735,6 +992,7 @@ pub fn host_api_route_session_mcp_line(
     let sess_agent_id = rt.sessions[sess_idx].agent_id.clone()
     let sess_turn_id = rt.sessions[sess_idx].active_turn_id.clone() ?? "turn-$now_ms"
     let sess_mcp_role = rt.sessions[sess_idx].mcp_role
+    let sess_answering_req_id = rt.sessions[sess_idx].answering_request_id.clone()
     let data_dir = rt.subs.data_dir.clone()
     let .Some(srv) = std.mem.replace(mut rt.sessions[sess_idx].mcp_server, .None) else {
         let ids = mcp_jsonrpc_ids_of(line)
@@ -777,6 +1035,7 @@ pub fn host_api_route_session_mcp_line(
         agent_id: sess_agent_id,
         turn_id: sess_turn_id,
         data_dir,
+        answering_request_id: sess_answering_req_id,
     }
 
     let outcome = srv.route_jsonrpc_with_db(db, target_bridge_id, shim_epoch, line, now_ms, { tname, ajson, id_raw, is_mut =>
@@ -912,6 +1171,13 @@ pub struct HostTurnLaunchExtras {
     pub shared_reports_cursor: Option<(str, str, i64, str)> = .None
     pub schedule_workspace: Option<DschedPreparedWorkspace> = .None
     pub schedule_deadline_ms: Option<i64> = .None
+    pub asked_rust_sig: str = "off"
+    pub asked_dirs: Vec<str> = []
+    pub asked_model_override: Option<str> = .None
+    pub effort_override: Option<str> = .None
+    pub verbatim: bool = false
+    pub answering_request_id: Option<str> = .None
+    pub last_turn_context_json: Option<str> = .None
 }
 
 /// Runs post-settlement hooks for a session whose turn just finished (either synchronously inside
@@ -997,6 +1263,7 @@ pub fn host_api_finish_settled_session(
     let pre_task_run_id = sess.task_run_id.clone()
     let pre_sch_id = sess.schedule_id.clone()
     let pre_srun_id = sess.schedule_run_id.clone()
+    let pre_answering_req_id = sess.answering_request_id.clone()
     if pre_cid is .Some(scid) { let _ = rt.retirement.end_run(scid) }
     sess.briefing_seen_seq = .None
     sess.schedule_deadline_ms = .None
@@ -1010,15 +1277,38 @@ pub fn host_api_finish_settled_session(
         db, mut rt, pre_cid, settled_turn_id, pre_sch_id, pre_srun_id, st_str, snap.text, err_str,
         snaps, rep_cur, ws_opt, now_ms, mut out,
     )
+    if pre_answering_req_id is .Some(req_id) && !req_id.is_empty() {
+        let end_kind: CollabTurnEndKind = if st_str == "completed" { .Completed } else { .Failed }
+        if (try domain_collab_finish_spoken_turn(db, mut rt, req_id, end_kind, now_ms)) is .Ok(cevs) {
+            for ev in move cevs { out.push(move ev) }
+        }
+    }
     if pre_cid is .Some(cid) && !cid.is_empty() && pre_task_id.is_none() {
         let lfs_evs = domain_layerfs_on_reply(db, rt, cid, now_ms)
         for ev in move lfs_evs { out.push(move ev) }
+        if (try domain_conv_get_global_leader(db)) is .Ok(.Some((gl_cid, _))) && gl_cid == cid {
+            let lo_evs = domain_tasks_flush_leader_outbox(db, mut rt, false, now_ms)
+            for ev in move lo_evs { out.push(move ev) }
+        }
     }
     if pre_task_id is .Some(tid) && !tid.is_empty() {
         if pre_task_run_id is .Some(rid) && !rid.is_empty() {
-            host_api_checkpoint_task_workspaces(db, rt, tid, rid, st_str, now_ms, mut out)
+            if host_api_is_bug_review_session(db, pre_task_id, pre_task_run_id) {
+                let br_evs = domain_tasks_settle_bug_review_run(db, mut rt, tid, rid, st_str, err_str, now_ms)
+                for ev in move br_evs { out.push(move ev) }
+            } else {
+                host_api_checkpoint_task_workspaces(db, rt, tid, rid, st_str, now_ms, mut out)
+            }
+        }
+        if st_str == "completed" {
+            let ws_evs = domain_workspace_run_auto_cleanup(db, mut rt, "finished", now_ms)
+            for ev in move ws_evs { out.push(move ev) }
         }
     }
+    // Clear per-run IDs ONLY AFTER all settlement/checkpoint/collab hooks have consumed them (`#37` #9).
+    sess.task_run_id = .None
+    sess.schedule_run_id = .None
+    sess.answering_request_id = .None
 }
 
 /// Actively reaps a schedule session that hit its 30m timeout OR requested interactive input
@@ -1181,7 +1471,7 @@ priv fn prompt_compact_cursor(cur: std.json.Cursor, depth: u64) -> str {
         .Str => {
             let s = acp_json_as_str_opt(cur) ?? ""
             if s.len() > HOST_REPLY_MAX_VALUE {
-                let clipped = "${prompt_utf8_prefix(s, HOST_REPLY_MAX_VALUE)}… (${s.len()} characters)"
+                let clipped = "${host_utf8_prefix(s, HOST_REPLY_MAX_VALUE)}… (${s.len()} characters)"
                 return std.json.encode<str>(clipped)
             }
             std.json.encode<str>(s)
@@ -1208,6 +1498,23 @@ priv fn prompt_compact_cursor(cur: std.json.Cursor, depth: u64) -> str {
             out.push_byte(']')
             out.into_str_lossy()
         },
+        .Object => {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_byte('{')
+            let it = cur
+            let kept = 0u64
+            loop {
+                let .Some(field) = (try { it.next_field()? } catch { std.json.Bad { .. } => .None }) else { break }
+                let k = field.key_str() ?? ""
+                if kept > 0u64 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(k))
+                out.push_byte(':')
+                out.push_str(prompt_compact_cursor(field.value, depth + 1u64))
+                kept += 1u64
+            }
+            out.push_byte('}')
+            out.into_str_lossy()
+        },
         _ => match try cur.raw() {
             .Ok(slice) => {
                 let b = std.bytes.Bytes.with_capacity(slice.len)
@@ -1226,7 +1533,7 @@ priv fn prompt_compact_tool_input(raw_input: str) -> str {
     let cur = std.json.Cursor.new(b.view_of())
     let .Ok(.Some(doc)) = try cur.next_doc() else {
         if trimmed.len() > HOST_REPLY_MAX_VALUE {
-            let clipped = "${prompt_utf8_prefix(trimmed, HOST_REPLY_MAX_VALUE)}… (${trimmed.len()} characters)"
+            let clipped = "${host_utf8_prefix(trimmed, HOST_REPLY_MAX_VALUE)}… (${trimmed.len()} characters)"
             return "{\"input\":${std.json.encode<str>(clipped)}}"
         }
         return "{\"input\":${std.json.encode<str>(trimmed)}}"
@@ -1242,10 +1549,14 @@ pub fn host_reply_fold_on_event(mut fold: HostReplyFoldState, ev: DriverEvent) -
             if text.is_empty() { return false }
             let n = fold.blocks.len()
             if n > 0u64 {
-                if fold.blocks[n - 1u64] is .Text { text: prev } {
-                    fold.blocks[n - 1u64] = .Text { text: "$prev$text" }
-                    fold.dirty = true
-                    return true
+                if fold.blocks[n - 1u64] is .Text { .. } {
+                    let prev_blk = std.mem.replace(mut fold.blocks[n - 1u64], .Steer)
+                    if move prev_blk is .Text { text: acc } {
+                        acc.push(text)
+                        fold.blocks[n - 1u64] = .Text { text: move acc }
+                        fold.dirty = true
+                        return true
+                    }
                 }
             }
             fold.blocks.push(.Text { text: text.clone() })
@@ -1256,10 +1567,14 @@ pub fn host_reply_fold_on_event(mut fold: HostReplyFoldState, ev: DriverEvent) -
             if text.is_empty() { return false }
             let n = fold.blocks.len()
             if n > 0u64 {
-                if fold.blocks[n - 1u64] is .Thinking { text: prev } {
-                    fold.blocks[n - 1u64] = .Thinking { text: "$prev$text" }
-                    fold.dirty = true
-                    return true
+                if fold.blocks[n - 1u64] is .Thinking { .. } {
+                    let prev_blk = std.mem.replace(mut fold.blocks[n - 1u64], .Steer)
+                    if move prev_blk is .Thinking { text: acc } {
+                        acc.push(text)
+                        fold.blocks[n - 1u64] = .Thinking { text: move acc }
+                        fold.dirty = true
+                        return true
+                    }
                 }
             }
             fold.blocks.push(.Thinking { text: text.clone() })
@@ -1287,7 +1602,7 @@ pub fn host_reply_fold_on_event(mut fold: HostReplyFoldState, ev: DriverEvent) -
             let trimmed_out: Option<str> = if result.is_empty() {
                 .None
             } else {
-                .Some(prompt_utf8_prefix(result, HOST_REPLY_MAX_OUTPUT))
+                .Some(host_utf8_prefix(result, HOST_REPLY_MAX_OUTPUT))
             }
             for i in 0..fold.activity.len() {
                 if fold.activity[i].id == call_id {
@@ -1674,6 +1989,32 @@ pub fn host_api_detach_remote(mut rt: HostRuntimeState) -> u64 needs { std.sys.F
 // Post-Commit Settlement, Schedule Prep Failure & Ask Cleanup Hooks
 // ============================================================================
 
+/// Lazily initializes `rt.subs.channels` when at least one enabled channel exists in SQLite.
+pub fn host_api_ensure_channels_state(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    if rt.subs.channels.is_some() {
+        return true
+    }
+    let has_ch = match try {
+        let cs = db.prepare("SELECT 1 FROM channel WHERE enabled = 1 LIMIT 1;")?
+        defer cs.finalize_quiet()
+        cs.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !has_ch {
+        return false
+    }
+    let fresh_ch = ChannelRuntimeState.new(domain_channels_endpoints_from_env())
+    if move std.mem.replace(mut rt.subs.channels, .Some(move fresh_ch)) is .Some(old_ch) {
+        domain_channels_stop_all(move old_ch)
+    }
+    true
+}
+
 /// Post-commit turn settlement hooks (`M-055`/`M-063`/`M-066`/`M-075`/`M-078`/`M-099`).
 pub fn host_api_after_turn_settled(
     db: SqliteDb,
@@ -1718,15 +2059,17 @@ pub fn host_api_after_turn_settled(
             }
             ()
         }) is .Err(_) { () }
-        let ch_rt = ChannelRuntimeState.new(ChannelEndpoints.production())
-        let ch_dirty: Vec<str> = []
-        if status == "completed" {
-            let _ = domain_channels_deliver(db, mut ch_rt, rt.subs.data_dir, turn_id, at, mut ch_dirty)
-        }
-        let _ = domain_channels_done(db, mut ch_rt, turn_id)
-        domain_channels_stop_all(move ch_rt)
-        for di in 0..ch_dirty.len() {
-            out.push(HostWireOutboundEvent { target: ch_dirty[di].clone(), name: "channel:updated", data_json: "{}", at_ms: at })
+        // Non-blocking outbound channel delivery / typing completion (`#38` P2-2 / `#59` #1).
+        if host_api_ensure_channels_state(db, mut rt) {
+            if std.mem.replace(mut rt.subs.channels, .None) is .Some(ch_rt) {
+                if status == "completed" {
+                    domain_channels_enqueue_deliver(mut ch_rt, turn_id, at)
+                }
+                domain_channels_enqueue_done(mut ch_rt, turn_id)
+                if move std.mem.replace(mut rt.subs.channels, .Some(move ch_rt)) is .Some(old_ch) {
+                    domain_channels_stop_all(move old_ch)
+                }
+            }
         }
     }
     if schedule_id_opt is .Some(sch_id) && schedule_run_id_opt is .Some(srun_id) {
@@ -1735,7 +2078,7 @@ pub fn host_api_after_turn_settled(
                 let capped: Option<str> = if output_text.trim().is_empty() {
                     .None
                 } else {
-                    .Some(prompt_utf8_prefix(output_text, HOST_DSCHED_MAX_OUTPUT_CHARS))
+                    .Some(host_utf8_prefix(output_text, HOST_DSCHED_MAX_OUTPUT_CHARS))
                 }
                 let mat_res = try dsched_materialize_run_result(db, DschedRunResultInput {
                     run_id: srun_id.clone(),
@@ -1785,8 +2128,16 @@ pub fn host_api_has_active_chat_turn(rt: HostRuntimeState, cid: str, aid: str) -
 
 pub fn host_api_fail_reply_and_notify(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, reason: str, at: i64,
-) needs { SqliteFfi } fails { ServerError } {
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { ServerError } {
     host_db_finish_reply(db, id, "failed", "The reply could not be started: $reason", at)?
+    if rt.subs.channels is .Some(_) {
+        if std.mem.replace(mut rt.subs.channels, .None) is .Some(ch_rt) {
+            domain_channels_enqueue_done(mut ch_rt, id)
+            if move std.mem.replace(mut rt.subs.channels, .Some(move ch_rt)) is .Some(old_ch) {
+                domain_channels_stop_all(move old_ch)
+            }
+        }
+    }
     if host_sql_query_opt_text_1(db, "SELECT conversation_id FROM message WHERE id = ?1 LIMIT 1;", id)? is .Some(cid) && !cid.is_empty() {
         rt.recovered_events.push(HostWireOutboundEvent {
             target: "conversations.$cid",

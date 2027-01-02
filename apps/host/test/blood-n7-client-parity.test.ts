@@ -50,7 +50,8 @@ const requireBloodBin =
 const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
 
-const EXPECTED_TOTAL_CANONICAL_OPS = 326;
+// 326 canonical static ops minus `plugins.setEnabled` when `--plugin-cmd` is unconfigured (`#62` P1-1).
+const EXPECTED_TOTAL_CANONICAL_OPS = 325;
 const EXPECTED_EAGER_TARGETS = [
   "agents",
   "projects",
@@ -1219,7 +1220,7 @@ read -r unexpected && echo "$unexpected" > "${dir}/unexpected"
       dataDir,
       readyFile,
       token,
-      extraEnv: { PATH: fakeBinDir },
+      extraEnv: { PATH: fakeBinDir, HOME: tmpDir, YUKI_SKIP_LOGIN_ENV: "1" },
     });
     cleanups.push(async () => {
       await host.stop();

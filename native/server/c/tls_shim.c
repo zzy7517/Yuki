@@ -608,6 +608,7 @@ int32_t yuki_tls_handshake(uint64_t conn_raw) {
     }
     yuki_tls_conn_t *conn = (yuki_tls_conn_t *)(uintptr_t)conn_raw;
     tls_clear_err_queue();
+    errno = 0;
 
     int rc = g_tls.ssl_connect(conn->ssl);
     if (rc == 1) {
@@ -623,6 +624,7 @@ int32_t yuki_tls_handshake(uint64_t conn_raw) {
         return YUKI_TLS_OK;
     }
 
+    int saved_errno = errno;
     int err = g_tls.ssl_get_error(conn->ssl, rc);
     if (err == YUKI_SSL_ERROR_WANT_READ) {
         return YUKI_TLS_WANT_READ;
@@ -633,6 +635,15 @@ int32_t yuki_tls_handshake(uint64_t conn_raw) {
     if (err == YUKI_SSL_ERROR_ZERO_RETURN) {
         (void)snprintf(conn->last_err, sizeof(conn->last_err), "peer closed during TLS handshake");
         return YUKI_TLS_EOF;
+    }
+    if (err == YUKI_SSL_ERROR_SYSCALL) {
+        if (rc == 0 && saved_errno == 0) {
+            (void)snprintf(conn->last_err, sizeof(conn->last_err), "peer closed during TLS handshake");
+            return YUKI_TLS_EOF;
+        }
+        if (saved_errno == EINTR || saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
+            return YUKI_TLS_WANT_READ;
+        }
     }
     long vr = g_tls.ssl_get_verify_result(conn->ssl);
     if (vr != 0L) {
@@ -945,6 +956,37 @@ static int crypto_try_load_candidate(const char *path) {
     return 0;
 }
 
+static int tls_build_dir_lib_path(
+    const char *ref_path,
+    char *out,
+    size_t out_cap,
+    const char *lib_name
+) {
+    if (ref_path == NULL || ref_path[0] == '\0') {
+        return 0;
+    }
+    size_t ref_len = strlen(ref_path);
+    const char *slash = NULL;
+    for (size_t i = ref_len; i > 0; --i) {
+        if (ref_path[i - 1] == '/') {
+            slash = &ref_path[i - 1];
+            break;
+        }
+    }
+    if (slash == NULL) {
+        return 0;
+    }
+    size_t dir_len = (size_t)(slash - ref_path) + 1;
+    size_t name_len = strlen(lib_name);
+    if (dir_len + name_len + 1 > out_cap) {
+        return 0;
+    }
+    memcpy(out, ref_path, dir_len);
+    memcpy(out + dir_len, lib_name, name_len);
+    out[dir_len + name_len] = '\0';
+    return 1;
+}
+
 static void init_crypto_api_impl(void) {
     memset(&g_crypto, 0, sizeof(g_crypto));
 
@@ -955,7 +997,13 @@ static void init_crypto_api_impl(void) {
     }
 
     char sibling[PATH_MAX];
+    const char *tls_lib = getenv("YUKI_TLS_LIB");
 #if defined(__APPLE__)
+    if (tls_lib != NULL && tls_lib[0] != '\0' &&
+        tls_build_dir_lib_path(tls_lib, sibling, sizeof(sibling), "libcrypto.3.dylib") &&
+        crypto_try_load_candidate(sibling)) {
+        return;
+    }
     if (tls_build_sibling_lib_path(sibling, sizeof(sibling), "libcrypto.3.dylib") &&
         crypto_try_load_candidate(sibling)) {
         return;
@@ -967,6 +1015,11 @@ static void init_crypto_api_impl(void) {
         NULL
     };
 #else
+    if (tls_lib != NULL && tls_lib[0] != '\0' &&
+        tls_build_dir_lib_path(tls_lib, sibling, sizeof(sibling), "libcrypto.so.3") &&
+        crypto_try_load_candidate(sibling)) {
+        return;
+    }
     if (tls_build_sibling_lib_path(sibling, sizeof(sibling), "libcrypto.so.3") &&
         crypto_try_load_candidate(sibling)) {
         return;
@@ -981,6 +1034,22 @@ static void init_crypto_api_impl(void) {
             return;
         }
     }
+}
+
+/* Unsets a process environment variable (used at host boot after capturing supervisor secrets). */
+int32_t yuki_tls_unset_env(const uint8_t *name, size_t name_len) {
+    if (name == NULL || name_len == 0 || name_len >= 256) {
+        return YUKI_TLS_ERR_BAD_ARG;
+    }
+    char buf[256];
+    for (size_t i = 0; i < name_len; ++i) {
+        if (name[i] == 0 || name[i] == '=') {
+            return YUKI_TLS_ERR_BAD_ARG;
+        }
+        buf[i] = (char)name[i];
+    }
+    buf[name_len] = '\0';
+    return unsetenv(buf) == 0 ? YUKI_TLS_OK : YUKI_TLS_ERR_IO;
 }
 
 static int crypto_ensure_api(void) {

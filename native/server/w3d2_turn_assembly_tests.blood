@@ -897,14 +897,15 @@ test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suit
         assert !w3d2_server_has_tool(b_sw.server, "finish_task")
         assert !w3d2_server_has_tool(b_sw.server, "draft_task")
 
-        // BugReviewer: STRICTLY 1 tool (`submit_bug_review`)!
+        // BugReviewer: `submit_bug_review` + 5 artifact tools (`#37` #1 / `#34`).
         let b_br = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
             session_id: "s-br", role: .BugReviewer, conversation_id: .None, task_id: .Some("t-br"),
             project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-bob", agent_label: .Some("Bob"),
             is_leader: false, bearer_token: "tok-br",
         })?
-        assert b_br.server.tools.len() == 1u64
+        assert b_br.server.tools.len() == 6u64
         assert w3d2_server_has_tool(b_br.server, "submit_bug_review")
+        assert w3d2_server_has_tool(b_br.server, "write_artifact")
 
         // Schedule & Naming: 0 tools!
         let b_sch = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
@@ -1015,11 +1016,13 @@ test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suit
         assert host_api_is_bug_review_session(db, .Some("t-br"), .Some("tr-rev"))
         assert host_api_is_bug_review_session(db, .Some("t-br-sub"), .None)
 
-        // `host_mcp_memory_tools_enabled` falls back to `leader.memory.logIndexEnabled = false`.
+        // `mem_resolve_mcp_scopes` honors authoritative `leader.memory.logIndexEnabled` over stale `memory.logIndexEnabled`.
         host_db_set_setting(db, "leader.memory", "{\"logIndexEnabled\":false}", 530i64)?
-        assert !host_mcp_memory_tools_enabled(db)
+        assert mem_resolve_mcp_scopes(db, .GlobalLeader, .Some("c-gl"), .None, "ag-alice")?.is_none()
         host_db_set_setting(db, "memory.logIndexEnabled", "true", 540i64)?
-        assert host_mcp_memory_tools_enabled(db)
+        assert mem_resolve_mcp_scopes(db, .GlobalLeader, .Some("c-gl"), .None, "ag-alice")?.is_none()
+        host_db_set_setting(db, "leader.memory", "{\"logIndexEnabled\":true}", 550i64)?
+        assert mem_resolve_mcp_scopes(db, .GlobalLeader, .Some("c-gl"), .None, "ag-alice")?.is_some()
     }
 }
 
@@ -1483,5 +1486,173 @@ test "Phase 0 Track A: host_build_task_briefing injects SWARM_COORDINATOR_SKILL 
         assert inj3
         assert p3.contains("## Swarm Coordinator Mode")
         assert p3.contains(SWARM_COORDINATOR_SKILL)
+    }
+}
+
+test "Fix-Host-Core regressions: UTF-8 suffix, compact_cursor Object, launch context_sources, MCP role/scope gates, schedule_run_id preservation & runtime-only schedule" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-fhc-turns")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. `host_utf8_suffix` never splits multibyte UTF-8 mid-codepoint (`#39` #34, `#154` #6).
+        let cjk = "ab中文🚀end"
+        let suf = host_utf8_suffix(cjk, 5u64)
+        assert (try std.bytes.validate_utf8(host_str_bytes(suf).view_of())) is .Ok(_)
+        assert suf == "end"
+
+        // 2. `prompt_compact_tool_input` preserves nested `.Object` structure & clips long strings (`#39`).
+        let long_val = std.bytes.Bytes.with_capacity(700)
+        for _ in 0..700 { long_val.push_byte('x') }
+        let compacted = prompt_compact_tool_input("{\"nested\":{\"ok\":true,\"big\":\"${long_val.into_str_lossy()}\"}}")
+        assert compacted.contains("\"nested\":{") && compacted.contains("\"ok\":true") && compacted.contains("700 characters")
+
+        // 3. `host_api_build_launch_context_sources_json` emits full canonical launch breakdown schema (`#39` #25c).
+        let lj = host_api_build_launch_context_sources_json(HostLaunchContextSourcesInput {
+            runtime: "claude",
+            supports_breakdown: true,
+            instructions_chars: 120i64,
+            instructions_mode: .Some("system"),
+            has_project_style: true,
+            rust_chars: 40i64,
+            mcp_servers: ["yuki", "docs-srv"],
+            additional_directories: ["/extra"],
+            disallowed_tools: ["Edit"],
+            restriction: .Some("leader"),
+            observed_at: 500i64,
+        })
+        assert lj.contains("\"supportsBreakdown\":true")
+        assert lj.contains("\"hasProjectStyle\":true")
+        assert lj.contains("\"rustAcceleration\":{\"chars\":40}")
+        assert lj.contains("\"mcpServers\":[\"yuki\",\"docs-srv\"]")
+        assert lj.contains("\"restriction\":\"leader\"")
+
+        // 4. Role-scoped MCP server registration:
+        //    - `.BugReviewer` gets `submit_bug_review` + 5 artifact tools + `ART_MCP_TOOLS_INSTRUCTIONS` (`#37` #1, `#34`).
+        //    - `.TaskWorker` does NOT get schedule tools; `.ProjectChat` DOES (`#37` #43).
+        //    - `.SwarmWorker` & `.TaskWorkspaceFreeChat` NEVER get memory MCP tools (`#40` Sec 6).
+        let br_bundle = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-br", role: .BugReviewer, conversation_id: .None, task_id: .Some("t-1"),
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "t",
+        })?
+        assert br_bundle.server.tools.contains("submit_bug_review")
+        assert br_bundle.server.tools.contains("write_artifact")
+        assert (br_bundle.server.instructions ?? "").contains("write_artifact")
+        assert !br_bundle.server.tools.contains("list_schedules")
+
+        let tw_bundle = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-tw", role: .TaskWorker, conversation_id: .None, task_id: .Some("t-1"),
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "t",
+        })?
+        assert !tw_bundle.server.tools.contains("list_schedules")
+        assert !tw_bundle.server.tools.contains("manage_schedule")
+
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES ('c-proj', 'proj-1', 'group', 'P', 'project', 100, 100);")?
+        let pc_bundle = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-pc", role: .ProjectChat, conversation_id: .Some("c-proj"), task_id: .None,
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "t",
+        })?
+        assert pc_bundle.server.tools.contains("list_schedules")
+        assert pc_bundle.server.tools.contains("memory_search")
+
+        let sw_bundle = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-sw", role: .SwarmWorker, conversation_id: .Some("c-proj"), task_id: .None,
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "t",
+        })?
+        assert !sw_bundle.server.tools.contains("memory_search")
+
+        // 5. `api_flush_commit` preserves `sess.schedule_run_id` so `host_api_finish_settled_session`
+        //    materializes the run conversation + inbox item (`#37` #9 / `#30` #1).
+        let run_cwd = tmp.path()
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, cron, timezone, status, created_at, updated_at)
+               VALUES ('sch-1', 'Nightly', 'Check status', 'proj-1', 'dir-1', 'm-prim', 'ag-alice', 'claude', '0 * * * *', 'UTC', 'active', 100, 100);
+             INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd)
+               VALUES ('srun-1', 'sch-1', 'manual', 100, 100, 'running', 'ag-alice', 'claude', '$run_cwd');
+             INSERT INTO session (id, agent_id, project_id, runtime, cwd, model, purpose, created_at, updated_at)
+               VALUES ('sess-srun-1', 'ag-alice', 'proj-1', 'claude', '$run_cwd', 'claude-sonnet-4-6', 'chat', 100, 100);",
+        )?
+        let run_ref = RunRef { session_id: "sess-srun-1", source: .Schedule { schedule_run_id: "srun-1" }, turn_id: "srun-1" }
+        let cfg_ref = RuntimeConfigRef { machine_id: "m-prim", agent_id: "ag-alice", runtime_id: "claude", profile_id: .None, model: "claude-sonnet-4-6", role: "schedule", config_version: 1u64 }
+        let dk = run_ref.dispatch_key("primary")
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, cfg_ref, rt.writer_epoch, 100i64)?
+        let _ = host_db_dispatch_cas_claim_tx(db, dk, rt.writer_epoch, 1u64, 1u64, "tok-srun-1", 1u64, 100i64)?
+        let fence = ExecutionFence {
+            turn: TurnFence { host_epoch: rt.writer_epoch, session_id: "sess-srun-1", turn_gen: 1u64, run_token: "tok-srun-1" },
+            conn_gen: 1u64,
+        }
+        let _ = host_db_dispatch_mark_delivered(db, dk, fence.clone_fence(), "nat-srun-1", 100i64)?
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "sess-srun-1", native_id: "nat-srun-1", runtime: "claude", conn_gen: 1u64, instance_id: 1u64 },
+            purpose: .Chat, restricted: false,
+            capabilities: SessionCapabilities { steer: false, queue: true, withdraw: false, stop_task: false, resume: false, images: .None, subagent_no_terminal: false },
+            model: "claude-sonnet-4-6", scope: .Solo, persisted_committed_seq: .None, persisted_baseline: .None, charged_unknown: false, now_ms: 100i64,
+        })
+        let s_live = HostLiveSession {
+            session_id: "sess-srun-1", conversation_id: .None, task_id: .None, task_run_id: .None,
+            schedule_id: .Some("sch-1"), schedule_run_id: .Some("srun-1"), agent_id: "ag-alice",
+            provider: "claude", model: "claude-sonnet-4-6", conn_gen: 1u64,
+            active_dispatch_key: .None, active_fence: .None, driver_turn_fence: .None,
+            pending_dispatch_key: .Some(dk), pending_fence: .Some(fence),
+            last_commit_ack_json: .None, engine: eng, backend: .Closed, cli_lease_id: .None,
+            active_turn_id: .None, active_user_text: "Check status", active_assistant_text: std.bytes.Bytes.new(),
+            turn_input_tokens: 0, turn_output_tokens: 0, cumulative_input_tokens: 0, cumulative_output_tokens: 0,
+            remote_seq: 0, usage_seq: 0,
+            pending_commit: .Some(HostLiveTurnCommit {
+                session_id: "sess-srun-1", conversation_id: .None, task_id: .None, task_run_id: .None,
+                agent_id: "ag-alice", native_id: "nat-srun-1", turn_id: "srun-1",
+                user_entry_id: "u-srun-1", user_text: "Check status",
+                assistant_entry_id: "a-srun-1", assistant_text: "All green",
+                status: "completed", error: .None, request_key: "srun-1:1:0",
+                provider: "claude", model: "claude-sonnet-4-6", input: 10, output: 5,
+                remote_seq: 1, usage_seq: 1, charged_input: 10, charged_output: 5, at: 200i64,
+                batch: .None, context_saved: .None, reply_snap: .None,
+                fork_session: .None, fork_anchor: .None, briefing_seen_seq: .None,
+            }),
+            open_model_override: .None, open_leader: false, open_profile_id: .None,
+            open_dirs: [], open_rust_sig: "off", inline_instructions: .None,
+            reply_fold: HostReplyFoldState {
+                blocks: [.Text { text: "All green" }], activity: [], widget_inputs: Map.new(),
+                last_persist_ms: 0i64, fork_session: .None, fork_anchor: .None,
+                dirty: false, last_status: "completed", last_error: .None,
+            },
+        }
+        let flush_out: Vec<HostWireOutboundEvent> = []
+        assert api_flush_commit(db, mut s_live, rt.writer_epoch, 200i64, false, mut flush_out).is_none()
+        // CRITICAL: `schedule_run_id` MUST still be `.Some("srun-1")` right after `api_flush_commit`!
+        assert s_live.schedule_run_id == .Some("srun-1")
+        host_api_finish_settled_session(db, mut rt, mut s_live, "srun-1", 200i64, mut flush_out)
+        assert s_live.schedule_run_id.is_none()
+        rt_put_session(mut rt, move s_live)
+        let mat_cid = host_sql_query_opt_text_1(db, "SELECT conversation_id FROM schedule_run WHERE id = ?1;", "srun-1")?
+        assert mat_cid.is_some()
+
+        // 6. `host_api_resolve_workspace_machine_id` resolves `conversation.workspace_directory_id` & `project.machine_id` (`#154` #1).
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-ssh-ws', 'ssh', 'WsBox', 'online', 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('dir-ssh-1', 'm-ssh-ws', '/srv/repo', 0, 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, workspace_directory_id, created_at, updated_at)
+               VALUES ('c-ws-dir', 'proj-1', 'group', 'WsDir', 'project', 'dir-ssh-1', 100, 100);",
+        )?
+        let ws_ctx = HostSessionMcpDispatchCtx {
+            session_id: "s-ws", bridge_id: "mcp-s-ws", eff_role: .ProjectChat, eff_conv_id: "c-ws-dir", task_id: .None,
+            task_run_id: .None, agent_id: "ag-alice", turn_id: "t-1", answering_request_id: .None, data_dir: tmp.path(),
+        }
+        assert host_api_resolve_workspace_machine_id(db, ws_ctx, "fallback-m") == "m-ssh-ws"
+        let proj_ctx = HostSessionMcpDispatchCtx {
+            session_id: "s-proj", bridge_id: "mcp-s-proj", eff_role: .ProjectChat, eff_conv_id: "c-proj", task_id: .None,
+            task_run_id: .None, agent_id: "ag-alice", turn_id: "t-2", answering_request_id: .None, data_dir: tmp.path(),
+        }
+        assert host_api_resolve_workspace_machine_id(db, proj_ctx, "fallback-m") == "m-prim"
     }
 }

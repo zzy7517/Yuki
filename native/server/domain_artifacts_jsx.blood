@@ -1,0 +1,3159 @@
+namespace yuki_server
+
+// ============================================================================
+// High-Throughput Zero-Alloc JSX / TSX / TS / ESM -> CJS Compiler & LRU Cache
+// (`apps/host/src/artifacts/jsx.ts`, `#154` #9, `#156` #6)
+//
+// 3-pass strictly O(N) architecture:
+//   Pass 1 (`art_jsx_rewrite_esm_and_top_decls`):
+//     Single top-level pass rewriting ESM import/export statements (single- &
+//     multi-line, `* as`, `{ a as b, type T }`, `export { ... } from`,
+//     `export * [as ns] from`, destructured exports) AND stripping top-level TS
+//     `interface` / `type` / `declare` declarations before JSX runs.
+//   Pass 2 (`art_jsx_transform`):
+//     Single-pass streaming JSX -> `React.createElement(...)` writer directly
+//     into one output `Bytes` buffer with `Bytes.truncate` rollback (strict O(N)
+//     at arbitrary nesting depth, zero `Vec<str>` / substring copies).
+//   Pass 3 (`art_ts_erase_types`):
+//     Single-pass context-aware TS type eraser with flat-`Vec` O(1) paren-match
+//     index, explicit delimiter stack (`ParenParams`/`ParenOther`/`BraceBlock`/
+//     `BraceClass`/`BraceOther`/`Bracket`/`TemplateExpr`), zero-alloc `(s, e)`
+//     identifier spans, and bulk `Bytes.push_str_range` span flushing.
+// ============================================================================
+
+priv const ART_JSX_MAX_INPUT: u64 = 32 * 1024 * 1024
+priv const ART_JSX_MAX_OUTPUT: u64 = 8 * 1024 * 1024
+priv const ART_JSX_MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024
+priv const ART_JSX_MAX_CACHE_ENTRIES: u64 = 256
+
+/// Metadata tag validating a cached single-file compiled script against disk `lstat`.
+@derive(Copy)
+priv struct ArtScriptStatTag {
+    len: u64
+    dev: u64
+    inode: u64
+    mtime_ns: i64
+    ctime_ns: i64
+}
+
+priv struct ArtScriptStatEntry {
+    tag: ArtScriptStatTag
+    cache_key: str
+}
+
+/// Content-addressed LRU cache for compiled artifact scripts (max 256 entries / 32 MiB).
+pub struct ArtScriptCache {
+    pub order: Vec<str>
+    pub codes: Map<str, str>
+    pub total_bytes: u64
+    stat_entries: Map<str, ArtScriptStatEntry>
+}
+
+pub fn ArtScriptCache.new() -> ArtScriptCache {
+    ArtScriptCache { order: [], codes: Map.new(), total_bytes: 0u64, stat_entries: Map.new() }
+}
+
+priv fn art_jsx_cache_touch(mut cache: ArtScriptCache, key: str) {
+    // Fast path: sequential multi-chunk reads hit the MRU tail with zero Vec allocation.
+    if !cache.order.is_empty() && cache.order[cache.order.len() - 1] == key {
+        return
+    }
+    let next: Vec<str> = Vec.with_capacity(cache.order.len())
+    for i in 0..cache.order.len() {
+        if cache.order[i] != key { next.push(cache.order[i].clone()) }
+    }
+    next.push(key.clone())
+    cache.order = next
+}
+
+priv fn art_jsx_cache_get(mut cache: ArtScriptCache, key: str) -> Option<str> {
+    let val = match cache.codes.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => return .None,
+    }
+    art_jsx_cache_touch(mut cache, key)
+    .Some(val)
+}
+
+priv fn art_jsx_cache_get_slice(
+    mut cache: ArtScriptCache,
+    key: str,
+    start: u64,
+    max_len: u64,
+) -> Option<(u64, std.bytes.Bytes)> {
+    let res = match cache.codes.get_view(key) {
+        .Some(v) => {
+            let total = v.len()
+            let end = if start >= total { total } else if start + max_len < total { start + max_len } else { total }
+            let buf = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0u64 })
+            if start < end {
+                buf.push_str_range(v, start, end - start)
+            }
+            (total, move buf)
+        },
+        .None => return .None,
+    }
+    art_jsx_cache_touch(mut cache, key)
+    .Some(move res)
+}
+
+/// Stat-validated fast chunk lookup for single-file compiled scripts (zero file read / SHA-256
+/// when `(dev, inode, len, mtime, ctime)` match the cached entry and `codes` still holds it).
+pub fn art_jsx_cache_slice_by_stat(
+    mut cache: ArtScriptCache,
+    full_path: str,
+    st: std.sys.Stat,
+    start: u64,
+    max_len: u64,
+) -> Option<(u64, std.bytes.Bytes)> {
+    let key = match cache.stat_entries.get_view(full_path) {
+        .Some(entry)
+            if entry.tag.len == st.len
+                && entry.tag.dev == st.dev
+                && entry.tag.inode == st.inode
+                && entry.tag.mtime_ns == st.modified.ns
+                && entry.tag.ctime_ns == st.changed.ns => entry.cache_key.clone(),
+        _ => return .None,
+    }
+    art_jsx_cache_get_slice(mut cache, key, start, max_len)
+}
+
+pub fn art_jsx_cache_record_stat(
+    mut cache: ArtScriptCache,
+    full_path: str,
+    st: std.sys.Stat,
+    cache_key: str,
+) {
+    if cache.stat_entries.len() >= ART_JSX_MAX_CACHE_ENTRIES {
+        cache.stat_entries = Map.new()
+    }
+    cache.stat_entries.insert(
+        full_path.clone(),
+        ArtScriptStatEntry {
+            tag: ArtScriptStatTag {
+                len: st.len,
+                dev: st.dev,
+                inode: st.inode,
+                mtime_ns: st.modified.ns,
+                ctime_ns: st.changed.ns,
+            },
+            cache_key: cache_key.clone(),
+        },
+    )
+}
+
+priv fn art_jsx_cache_put_owned(mut cache: ArtScriptCache, key: str, move code: str) {
+    let sz = code.len()
+    if cache.codes.get_view(key) is .Some(old) {
+        if cache.total_bytes >= old.len() { cache.total_bytes -= old.len() } else { cache.total_bytes = 0u64 }
+        let next: Vec<str> = Vec.with_capacity(cache.order.len())
+        for i in 0..cache.order.len() {
+            if cache.order[i] != key { next.push(cache.order[i].clone()) }
+        }
+        cache.order = next
+    }
+    while !cache.order.is_empty() && (cache.order.len() >= ART_JSX_MAX_CACHE_ENTRIES || cache.total_bytes + sz > ART_JSX_MAX_CACHE_BYTES) {
+        let oldest = cache.order[0].clone()
+        let rest: Vec<str> = Vec.with_capacity(cache.order.len() - 1)
+        for i in 1..cache.order.len() { rest.push(cache.order[i].clone()) }
+        cache.order = rest
+        if cache.codes.remove(oldest) is .Some(evicted) {
+            if cache.total_bytes >= evicted.len() { cache.total_bytes -= evicted.len() } else { cache.total_bytes = 0u64 }
+        }
+    }
+    cache.order.push(key.clone())
+    cache.codes.insert(key.clone(), move code)
+    cache.total_bytes += sz
+}
+
+priv fn art_jsx_cache_put(mut cache: ArtScriptCache, key: str, code: str) {
+    art_jsx_cache_put_owned(mut cache, key, code.clone())
+}
+
+pub fn art_is_compiled_script_path(path: str) -> bool {
+    let l = host_ascii_lower(path)
+    (l.ends_with(".jsx") || l.ends_with(".tsx") || l.ends_with(".ts")) && !l.ends_with(".d.ts")
+}
+
+pub fn art_is_script_or_module_path(path: str) -> bool {
+    let l = host_ascii_lower(path)
+    if l.ends_with(".d.ts") { return false }
+    l.ends_with(".js") || l.ends_with(".mjs") || l.ends_with(".jsx") || l.ends_with(".tsx") || l.ends_with(".ts")
+}
+
+/// Zero-alloc SIMD detection of relative `./` or `../` `import` / `from` / `require` specifiers
+/// matching `usesCompanionScripts`.
+pub fn art_uses_companion_scripts(source: str) -> bool {
+    let n = source.len()
+    let i: u64 = 0
+    while i < n {
+        i = std.bytes.find_byte3(source, i, n, 'f', 'i', 'r')
+        if i >= n { return false }
+        let c = source.byte(i)
+        let after: u64 = if c == 'f' && std.text.matches_at(source, i, "from") {
+            i + 4
+        } else if c == 'i' && std.text.matches_at(source, i, "import") {
+            i + 6
+        } else if c == 'r' && std.text.matches_at(source, i, "require") {
+            i + 7
+        } else {
+            i += 1
+            continue
+        }
+        let j = art_jsx_skip_ws(source, after)
+        if j < n && source.byte(j) == '(' {
+            j = art_jsx_skip_ws(source, j + 1)
+        }
+        if j + 1u64 < n && (source.byte(j) == '\'' || source.byte(j) == '"') && source.byte(j + 1) == '.' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn art_has_quoted(source: str, pkg: str) -> bool {
+    art_svg_find_substr(source, "\"$pkg\"", 0u64).is_some()
+        || art_svg_find_substr(source, "'$pkg'", 0u64).is_some()
+}
+
+priv fn art_has_ident_prefix(source: str, token: str) -> bool {
+    let n = source.len()
+    let m = token.len()
+    let pos: u64 = 0
+    while pos + m <= n {
+        let .Some(idx) = art_svg_find_substr(source, token, pos) else { break }
+        if idx == 0u64 || !art_jsx_is_ident_char(source.byte(idx - 1)) { return true }
+        pos = idx + 1
+    }
+    false
+}
+
+/// Detects optional offline libraries referenced by a React/TSX component (`componentLibraries`).
+pub fn art_component_libraries(source: str, initial: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..initial.len() {
+        if !host_vec_contains_str(names, initial[i]) { names.push(initial[i].clone()) }
+    }
+    let checks: Vec<(str, bool)> = [
+        ("d3.js", art_has_quoted(source, "d3") || art_has_ident_prefix(source, "d3.")),
+        ("three-188.js", art_has_quoted(source, "three") || art_has_ident_prefix(source, "THREE.")),
+        ("chart.js", art_has_quoted(source, "chart.js") || art_has_quoted(source, "chart.js/auto") || art_has_ident_prefix(source, "new Chart(")),
+        ("katex.js", art_has_quoted(source, "katex") || art_has_ident_prefix(source, "katex.")),
+        ("marked.js", art_has_quoted(source, "marked")),
+        ("mermaid.js", art_has_quoted(source, "mermaid")),
+        ("papaparse.js", art_has_quoted(source, "papaparse")),
+        ("recharts.js", art_has_quoted(source, "recharts")),
+        ("lodash.js", art_has_quoted(source, "lodash")),
+        ("pele.js", art_has_quoted(source, "pele")),
+    ]
+    for i in 0..checks.len() {
+        let (lname, hit) = checks[i]
+        if hit && !host_vec_contains_str(names, lname) {
+            names.push(lname.clone())
+        }
+    }
+    names
+}
+
+priv fn art_encode_uri_component(seg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(seg.len() + 8)
+    for i in 0..seg.len() {
+        let c = seg.byte(i)
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '!' || c == '~'
+            || c == '*' || c == '\'' || c == '(' || c == ')'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(host_hex_nibble((c >> 4u8) & 0x0Fu8))
+            out.push_byte(host_hex_nibble(c & 0x0Fu8))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_encode_script_url_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 8)
+    let start: u64 = 0
+    for i in 0..(path.len() + 1) {
+        if i == path.len() || path.byte(i) == '/' {
+            if start > 0u64 { out.push_byte('/') }
+            out.push_str(art_encode_uri_component(host_str_slice(path, start, i)))
+            start = i + 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Wraps a React `.jsx`/`.tsx` component path in the canonical offline HTML harness (`wrapArtifactComponent`).
+pub fn art_wrap_component(path: str, source_opt: Option<str>, explicit_libs: Vec<str>) -> str {
+    let script = art_encode_script_url_path(path)
+    let deps = match source_opt {
+        .Some(src) => art_component_libraries(src, explicit_libs),
+        .None => explicit_libs,
+    }
+    let ordered_extras: Vec<str> = [
+        "d3.js", "three-188.js", "chart.js", "katex.js", "marked.js",
+        "mermaid.js", "papaparse.js", "recharts.js", "lodash.js", "pele.js",
+    ]
+    let names: Vec<str> = ["tailwind.js", "react.js", "react-dom.js", "lucide.js", "jsx.js"]
+    for i in 0..ordered_extras.len() {
+        if host_vec_contains_str(deps, ordered_extras[i]) {
+            names.push(ordered_extras[i].clone())
+        }
+    }
+    let scripts = std.bytes.Bytes.with_capacity(256)
+    for i in 0..names.len() {
+        if i > 0u64 { scripts.push_byte('\n') }
+        scripts.push_str("<script src=\"/artifacts/_libs/")
+        scripts.push_str(names[i])
+        scripts.push_str("\"></script>")
+    }
+    let katex_link = if host_vec_contains_str(names, "katex.js") {
+        "<link rel=\"stylesheet\" href=\"/artifacts/_libs/katex.css\">"
+    } else {
+        ""
+    }
+    let scripts_str = scripts.into_str_lossy()
+    "<!doctype html>\n<html lang=\"en\"><head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>React</title>\n<link rel=\"stylesheet\" href=\"/artifacts/_libs/fonts.css\">\n$katex_link\n$scripts_str\n<style>body{margin:0;font-family:Inter,system-ui,sans-serif}</style>\n</head><body>\n<div id=\"artifact-app\"></div>\n<script src=\"$script\"></script>\n<script>\n(() => {\n  const App = window.__yukiArtifactModule?.default ?? window.__yukiArtifactModule?.App ?? window.__yukiArtifactApp;\n  const root = document.getElementById(\"artifact-app\");\n  if (!App) {\n    root.textContent = \"Export a default component or define App.\";\n    return;\n  }\n  class ErrorBoundary extends React.Component {\n    static getDerivedStateFromError(error) { return { message: String(error) }; }\n    render() {\n      return this.state?.message\n        ? React.createElement(\"pre\", { style: { whiteSpace: \"pre-wrap\" } }, this.state.message)\n        : this.props.children;\n    }\n  }\n  ReactDOM.createRoot(root).render(React.createElement(ErrorBoundary, null, React.createElement(App)));\n})();\n</script>\n</body></html>"
+}
+
+/// Checks if `html` is an unmodified generated wrapper from `art_wrap_component` and returns its component path.
+pub fn art_wrapped_component_path(html: str) -> Option<str> {
+    let needle = "<div id=\"artifact-app\"></div>\n<script src=\""
+    let .Some(pos) = art_svg_find_substr(html, needle, 0u64) else { return .None }
+    let start = pos + needle.len()
+    let .Some(end) = art_svg_find_substr(html, "\"></script>", start) else { return .None }
+    let raw_script = host_str_slice(html, start, end)
+    let lower_s = host_ascii_lower(raw_script)
+    if !lower_s.ends_with(".jsx") && !lower_s.ends_with(".tsx") { return .None }
+    let decoded = art_svg_url_decode(raw_script) ?? { return .None }
+    let extras: Vec<str> = [
+        "d3.js", "three-188.js", "chart.js", "katex.js", "marked.js",
+        "mermaid.js", "papaparse.js", "recharts.js", "lodash.js", "pele.js",
+    ]
+    let prev: Vec<str> = []
+    for i in 0..extras.len() {
+        let marker = "src=\"/artifacts/_libs/${extras[i]}\""
+        if art_svg_find_substr(html, marker, 0u64).is_some() {
+            prev.push(extras[i].clone())
+        }
+    }
+    if html == art_wrap_component(decoded, .None, prev) {
+        .Some(decoded)
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Shared Zero-Alloc Lexical Primitives
+// ============================================================================
+
+priv fn art_jsx_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn art_jsx_is_ident_char(c: u8) -> bool {
+    art_jsx_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn art_jsx_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn art_jsx_skip_ws(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n && art_jsx_is_ws(src.byte(i)) { i += 1 }
+    i
+}
+
+priv fn art_jsx_try_skip_comment(src: str, pos: u64) -> Option<u64> {
+    let n = src.len()
+    if pos + 1u64 >= n || src.byte(pos) != '/' { return .None }
+    let c1 = src.byte(pos + 1)
+    if c1 == '/' {
+        return .Some(std.bytes.find_byte(src, pos + 2, n, '\n'))
+    }
+    if c1 == '*' {
+        let end = std.bytes.find(src, pos + 2, n, "*/")
+        return .Some(if end < n { end + 2 } else { n })
+    }
+    .None
+}
+
+priv fn art_jsx_skip_ws_and_comments(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        if art_jsx_is_ws(src.byte(i)) { i += 1; continue }
+        if art_jsx_try_skip_comment(src, i) is .Some(e) { i = e; continue }
+        break
+    }
+    i
+}
+
+priv fn art_jsx_match_kw(src: str, pos: u64, kw: str) -> bool {
+    let n = src.len()
+    let m = kw.len()
+    if pos + m > n { return false }
+    if pos > 0u64 && art_jsx_is_ident_char(src.byte(pos - 1)) { return false }
+    if pos + m < n && art_jsx_is_ident_char(src.byte(pos + m)) { return false }
+    std.text.matches_at(src, pos, kw)
+}
+
+priv fn art_jsx_range_eq(src: str, s: u64, e: u64, lit: str) -> bool {
+    e > s && (e - s) == lit.len() && std.text.matches_at(src, s, lit)
+}
+
+priv fn art_jsx_ranges_eq(src: str, a: u64, b: u64, len: u64) -> bool {
+    for k in 0..len {
+        if src.byte(a + k) != src.byte(b + k) { return false }
+    }
+    true
+}
+
+priv fn art_jsx_flush(mut out: std.bytes.Bytes, src: str, from: u64, to: u64) {
+    if to > from {
+        out.push_str_range(src, from, to - from)
+    }
+}
+
+priv fn art_jsx_push_json_str_range(mut out: std.bytes.Bytes, src: str, start: u64, end: u64) {
+    out.push_byte('"')
+    let seg = start
+    let i = start
+    while i < end {
+        let c = src.byte(i)
+        if c == '"' || c == '\\' || c < 0x20u8 {
+            art_jsx_flush(mut out, src, seg, i)
+            if c == '"' { out.push_str("\\\"") }
+            else if c == '\\' { out.push_str("\\\\") }
+            else if c == '\n' { out.push_str("\\n") }
+            else if c == '\r' { out.push_str("\\r") }
+            else if c == '\t' { out.push_str("\\t") }
+            else {
+                out.push_str("\\u00")
+                out.push_byte(host_hex_nibble((c >> 4u8) & 0x0Fu8))
+                out.push_byte(host_hex_nibble(c & 0x0Fu8))
+            }
+            seg = i + 1
+        }
+        i += 1
+    }
+    art_jsx_flush(mut out, src, seg, end)
+    out.push_byte('"')
+}
+
+priv fn art_jsx_can_precede_regex(src: str, prev_non_ws: u8, ws: u64, we: u64) -> bool {
+    if we > ws {
+        return art_jsx_range_eq(src, ws, we, "return")
+            || art_jsx_range_eq(src, ws, we, "case")
+            || art_jsx_range_eq(src, ws, we, "throw")
+            || art_jsx_range_eq(src, ws, we, "typeof")
+            || art_jsx_range_eq(src, ws, we, "void")
+            || art_jsx_range_eq(src, ws, we, "delete")
+            || art_jsx_range_eq(src, ws, we, "in")
+            || art_jsx_range_eq(src, ws, we, "instanceof")
+            || art_jsx_range_eq(src, ws, we, "new")
+            || art_jsx_range_eq(src, ws, we, "of")
+            || art_jsx_range_eq(src, ws, we, "await")
+            || art_jsx_range_eq(src, ws, we, "yield")
+            || art_jsx_range_eq(src, ws, we, "else")
+            || art_jsx_range_eq(src, ws, we, "do")
+    }
+    prev_non_ws == 0u8 || prev_non_ws == '(' || prev_non_ws == '[' || prev_non_ws == '{'
+        || prev_non_ws == ',' || prev_non_ws == ';' || prev_non_ws == ':' || prev_non_ws == '='
+        || prev_non_ws == '?' || prev_non_ws == '!' || prev_non_ws == '&' || prev_non_ws == '|'
+        || prev_non_ws == '^' || prev_non_ws == '~' || prev_non_ws == '+' || prev_non_ws == '-'
+        || prev_non_ws == '*' || prev_non_ws == '%' || prev_non_ws == '<' || prev_non_ws == '>'
+}
+
+priv fn art_jsx_skip_regex(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    if start + 1u64 >= n || src.byte(start) != '/' { return .None }
+    let next = src.byte(start + 1)
+    if next == '/' || next == '*' || next == '\n' || next == '\r' { return .None }
+    let i = start + 1
+    let in_class = false
+    while i < n {
+        let c = src.byte(i)
+        if c == '\n' || c == '\r' { return .None }
+        if c == '\\' { i += 2; continue }
+        if c == '[' { in_class = true; i += 1; continue }
+        if c == ']' && in_class { in_class = false; i += 1; continue }
+        if c == '/' && !in_class {
+            i += 1
+            while i < n && ((src.byte(i) >= 'a' && src.byte(i) <= 'z') || (src.byte(i) >= 'A' && src.byte(i) <= 'Z')) {
+                i += 1
+            }
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn art_jsx_skip_quoted(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let q = src.byte(start)
+    let i = start + 1
+    while i < n {
+        i = std.bytes.find_byte2(src, i, n, q, '\\')
+        if i >= n { return n }
+        if src.byte(i) == '\\' { i += 2; continue }
+        return i + 1
+    }
+    n
+}
+
+/// Scans template literal text starting at `pos` (after opening `` ` `` or closing `}` of `${...}`).
+/// Returns `(next_pos, opened_expr)` where `opened_expr == true` means `${` was hit (`next_pos` is
+/// right after `${`), and `false` means closing `` ` `` (or EOF) was hit.
+priv fn art_ts_advance_template(src: str, pos: u64) -> (u64, bool) {
+    let n = src.len()
+    let i = pos
+    while i < n {
+        i = std.bytes.find_byte3(src, i, n, '`', '\\', '$')
+        if i >= n { return (n, false) }
+        let c = src.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '`' { return (i + 1, false) }
+        if i + 1u64 < n && src.byte(i + 1) == '{' {
+            return (i + 2, true)
+        }
+        i += 1
+    }
+    (n, false)
+}
+
+priv fn art_jsx_skip_template(src: str, start: u64) -> u64 {
+    let i = start + 1
+    loop {
+        let (next_p, opened) = art_ts_advance_template(src, i)
+        if !opened { return next_p }
+        // `next_p` is right after `${`; `next_p - 1` is `{`
+        i = art_jsx_skip_balanced(src, next_p - 1, '{', '}')
+    }
+}
+
+priv fn art_jsx_skip_string(src: str, start: u64) -> u64 {
+    let n = src.len()
+    if start >= n { return n }
+    if src.byte(start) == '`' { return art_jsx_skip_template(src, start) }
+    art_jsx_skip_quoted(src, start)
+}
+
+/// Scans backward strictly inside a comment-free, string-free span `src[floor..pos]`
+/// to recover `(prev_non_ws, prev_word_start, prev_word_end)`. Falls back to the saved
+/// token if `src[floor..pos]` contains only whitespace.
+priv fn art_jsx_scan_back_plain(
+    src: str,
+    floor: u64,
+    pos: u64,
+    saved_tok: u8,
+    saved_ws: u64,
+    saved_we: u64,
+) -> (u8, u64, u64) {
+    let k = pos
+    while k > floor && art_jsx_is_ws(src.byte(k - 1)) { k -= 1 }
+    if k <= floor {
+        return (saved_tok, saved_ws, saved_we)
+    }
+    let last = src.byte(k - 1)
+    if art_jsx_is_ident_char(last) {
+        let ws = k - 1
+        while ws > floor && art_jsx_is_ident_char(src.byte(ws - 1)) { ws -= 1 }
+        if art_jsx_is_ident_start(src.byte(ws)) {
+            return (last, ws, k)
+        }
+        return (last, 0u64, 0u64)
+    }
+    (last, 0u64, 0u64)
+}
+
+/// Skips a single/double string, optional template literal, comment, or regex literal at `pos`.
+/// Returns `(end_pos, token_byte)` where `token_byte == 0` indicates a comment.
+priv fn art_jsx_try_skip_lex(
+    src: str,
+    pos: u64,
+    prev_non_ws: u8,
+    ws: u64,
+    we: u64,
+    include_template: bool,
+) -> Option<(u64, u8)> {
+    let c = src.byte(pos)
+    if c == '\'' || c == '"' {
+        return .Some((art_jsx_skip_quoted(src, pos), c))
+    }
+    if include_template && c == '`' {
+        return .Some((art_jsx_skip_template(src, pos), '`'))
+    }
+    if art_jsx_try_skip_comment(src, pos) is .Some(e) {
+        return .Some((e, 0u8))
+    }
+    if c == '/' && art_jsx_can_precede_regex(src, prev_non_ws, ws, we) {
+        if art_jsx_skip_regex(src, pos) is .Some(re_end) {
+            return .Some((re_end, '/'))
+        }
+    }
+    .None
+}
+
+priv fn art_jsx_skip_balanced(src: str, start: u64, open_c: u8, close_c: u8) -> u64 {
+    let n = src.len()
+    let depth: u64 = 0
+    let i = start
+    let prev_non_ws: u8 = 0u8
+    let pws: u64 = 0
+    let pwe: u64 = 0
+    while i < n {
+        if art_jsx_try_skip_lex(src, i, prev_non_ws, pws, pwe, true) is .Some((e, tok)) {
+            if tok != 0u8 { prev_non_ws = tok; pws = 0; pwe = 0 }
+            i = e
+            continue
+        }
+        let c = src.byte(i)
+        if c == open_c {
+            depth += 1
+            prev_non_ws = c
+            pws = 0
+            pwe = 0
+            i += 1
+            continue
+        }
+        if c == close_c {
+            if depth <= 1u64 { return i + 1 }
+            depth -= 1
+            prev_non_ws = c
+            pws = 0
+            pwe = 0
+            i += 1
+            continue
+        }
+        if art_jsx_is_ident_start(c) {
+            let ws = i
+            while i < n && art_jsx_is_ident_char(src.byte(i)) { i += 1 }
+            pws = ws
+            pwe = i
+            prev_non_ws = src.byte(i - 1)
+            continue
+        }
+        if !art_jsx_is_ws(c) {
+            prev_non_ws = c
+            pws = 0
+            pwe = 0
+        }
+        i += 1
+    }
+    n
+}
+
+// ============================================================================
+// Pass 1: Statement-Level ESM -> CJS + Top-Level TS Declarations (Single Pass)
+// ============================================================================
+
+priv fn art_esm_strip_comments(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let emit_from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            i = art_jsx_skip_string(raw, i)
+            continue
+        }
+        if art_jsx_try_skip_comment(raw, i) is .Some(e) {
+            art_jsx_flush(mut out, raw, emit_from, i)
+            out.push_byte(' ')
+            i = e
+            emit_from = e
+            continue
+        }
+        i += 1
+    }
+    if emit_from == 0u64 { return raw.clone() }
+    art_jsx_flush(mut out, raw, emit_from, n)
+    out.into_str_lossy()
+}
+
+priv fn art_esm_parse_spec_list(inner_raw: str) -> Vec<(str, str)> {
+    let inner = art_esm_strip_comments(inner_raw)
+    let out: Vec<(str, str)> = []
+    let n = inner.len()
+    let start: u64 = 0
+    for k in 0..(n + 1) {
+        if k == n || inner.byte(k) == ',' {
+            let item = host_str_slice(inner, start, k).trim()
+            start = k + 1
+            if item.is_empty() { continue }
+            if art_jsx_match_kw(item, 0u64, "type") {
+                let after = art_jsx_skip_ws(item, 4u64)
+                if after < item.len() && !art_jsx_match_kw(item, after, "as") {
+                    continue
+                }
+            }
+            let as_pos: Option<u64> = .None
+            let p: u64 = 0
+            while p < item.len() {
+                if art_jsx_match_kw(item, p, "as") {
+                    as_pos = .Some(p)
+                    break
+                }
+                p += 1
+            }
+            if as_pos is .Some(ap) {
+                let lhs = host_str_slice(item, 0u64, ap).trim()
+                let rhs = host_str_slice(item, ap + 2u64, item.len()).trim()
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    out.push((lhs, rhs))
+                }
+            } else {
+                out.push((item.clone(), item))
+            }
+        }
+    }
+    out
+}
+
+priv fn art_esm_format_destructured_imports(items: Vec<(str, str)>) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_str("{ ")
+    for i in 0..items.len() {
+        if i > 0u64 { b.push_str(", ") }
+        let (orig, local) = items[i]
+        if orig == local {
+            b.push_str(orig)
+        } else {
+            b.push_str(orig)
+            b.push_str(": ")
+            b.push_str(local)
+        }
+    }
+    b.push_str(" }")
+    b.into_str_lossy()
+}
+
+priv fn art_esm_find_from_kw(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let c = src.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            i = art_jsx_skip_string(src, i)
+            continue
+        }
+        if art_jsx_try_skip_comment(src, i) is .Some(e) { i = e; continue }
+        if c == '{' {
+            i = art_jsx_skip_balanced(src, i, '{', '}')
+            continue
+        }
+        if c == ';' { return .None }
+        if c == 'f' && art_jsx_match_kw(src, i, "from") {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn art_esm_consume_opt_semi(src: str, pos: u64) -> u64 {
+    let j = art_jsx_skip_ws_and_comments(src, pos)
+    if j < src.len() && src.byte(j) == ';' { j + 1 } else { pos }
+}
+
+priv fn art_esm_collect_binding_names(src: str, start: u64, end: u64, mut names: Vec<str>) {
+    let i = art_jsx_skip_ws_and_comments(src, start)
+    if i >= end { return }
+    let c = src.byte(i)
+    if c == '{' || c == '[' {
+        let is_obj = c == '{'
+        let close_c: u8 = if is_obj { '}' } else { ']' }
+        let inner_end = end
+        while inner_end > i + 1 && art_jsx_is_ws(src.byte(inner_end - 1)) { inner_end -= 1 }
+        if inner_end > i + 1 && src.byte(inner_end - 1) == close_c { inner_end -= 1 }
+        let p = i + 1
+        while p < inner_end {
+            p = art_jsx_skip_ws_and_comments(src, p)
+            if p >= inner_end { break }
+            if src.byte(p) == ',' { p += 1; continue }
+            let item_start = p
+            let scan = p
+            let colon_pos: Option<u64> = .None
+            let eq_pos: Option<u64> = .None
+            while scan < inner_end {
+                let sc = src.byte(scan)
+                if sc == '\'' || sc == '"' || sc == '`' {
+                    scan = art_jsx_skip_string(src, scan)
+                    continue
+                }
+                if art_jsx_try_skip_comment(src, scan) is .Some(e) {
+                    scan = if e > inner_end { inner_end } else { e }
+                    continue
+                }
+                if sc == '{' { scan = art_jsx_skip_balanced(src, scan, '{', '}'); continue }
+                if sc == '[' { scan = art_jsx_skip_balanced(src, scan, '[', ']'); continue }
+                if sc == '(' { scan = art_jsx_skip_balanced(src, scan, '(', ')'); continue }
+                if sc == ',' { break }
+                if sc == '=' && eq_pos.is_none() { eq_pos = .Some(scan) }
+                if sc == ':' && is_obj && colon_pos.is_none() && eq_pos.is_none() { colon_pos = .Some(scan) }
+                scan += 1
+            }
+            let pat_end = eq_pos ?? scan
+            if item_start + 3u64 <= pat_end && std.text.matches_at(src, item_start, "...") {
+                art_esm_collect_binding_names(src, item_start + 3, pat_end, mut names)
+            } else if colon_pos is .Some(cp) {
+                art_esm_collect_binding_names(src, cp + 1, pat_end, mut names)
+            } else {
+                art_esm_collect_binding_names(src, item_start, pat_end, mut names)
+            }
+            p = if scan < inner_end && src.byte(scan) == ',' { scan + 1 } else { scan }
+        }
+        return
+    }
+    if art_jsx_is_ident_start(c) {
+        let e = i
+        while e < end && art_jsx_is_ident_char(src.byte(e)) { e += 1 }
+        let id = host_str_slice(src, i, e)
+        if !host_vec_contains_str(names, id) {
+            names.push(id)
+        }
+    }
+}
+
+priv fn art_esm_emit_clause(clause: str, rhs_expr: str, leading_space: bool, mut out: std.bytes.Bytes) {
+    let sp = if leading_space { " " } else { "" }
+    if host_starts_with(clause, "*") {
+        let after_star = art_jsx_skip_ws(clause, 1u64)
+        if art_jsx_match_kw(clause, after_star, "as") {
+            let ns = host_str_slice(clause, after_star + 2u64, clause.len()).trim()
+            out.push_str("${sp}const $ns = $rhs_expr;")
+        }
+    } else if !clause.is_empty() && clause.byte(0) == '{' {
+        let close = art_jsx_skip_balanced(clause, 0u64, '{', '}')
+        let inner = host_str_slice(clause, 1u64, if close > 1u64 { close - 1 } else { close })
+        let items = art_esm_parse_spec_list(inner)
+        if !items.is_empty() {
+            let mapped = art_esm_format_destructured_imports(items)
+            out.push_str("${sp}const $mapped = $rhs_expr;")
+        }
+    }
+}
+
+priv fn art_esm_try_named_decl(src: str, pos: u64) -> Option<str> {
+    let n = src.len()
+    let kw_end: Option<u64> = if art_jsx_match_kw(src, pos, "async") {
+        let p2 = art_jsx_skip_ws_and_comments(src, pos + 5)
+        if art_jsx_match_kw(src, p2, "function") { .Some(p2 + 8) } else { .None }
+    } else if art_jsx_match_kw(src, pos, "function") {
+        .Some(pos + 8)
+    } else if art_jsx_match_kw(src, pos, "abstract") {
+        let p2 = art_jsx_skip_ws_and_comments(src, pos + 8)
+        if art_jsx_match_kw(src, p2, "class") { .Some(p2 + 5) } else { .None }
+    } else if art_jsx_match_kw(src, pos, "class") {
+        .Some(pos + 5)
+    } else {
+        .None
+    }
+    let .Some(ke) = kw_end else { return .None }
+    let ns = art_jsx_skip_ws_and_comments(src, ke)
+    if ns < n && src.byte(ns) == '*' {
+        ns = art_jsx_skip_ws_and_comments(src, ns + 1)
+    }
+    if ns >= n || !art_jsx_is_ident_start(src.byte(ns)) { return .None }
+    let ne = ns
+    while ne < n && art_jsx_is_ident_char(src.byte(ne)) { ne += 1 }
+    if art_jsx_range_eq(src, ns, ne, "extends") || art_jsx_range_eq(src, ns, ne, "implements") {
+        return .None
+    }
+    .Some(host_str_slice(src, ns, ne))
+}
+
+priv fn art_jsx_rewrite_esm_and_top_decls(src: str, is_ts: bool) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + 256)
+    let exports_tail: Vec<str> = []
+    let tmp_idx: u64 = 0
+    let brace_depth: u64 = 0
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let prev_non_ws: u8 = 0u8
+    let pws: u64 = 0
+    let pwe: u64 = 0
+    let emit_from: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        // Hot fast-path: inside any top-level `{ ... }` block (typically >95% of file),
+        // skip everything except `{`, `}`, quotes, templates, and `/` without per-byte token tracking.
+        if brace_depth > 0u64 {
+            let seg_start = i
+            let saved_tok = prev_non_ws
+            let saved_ws = pws
+            let saved_we = pwe
+            while i < n && brace_depth > 0u64 {
+                while i < n {
+                    let b = src.byte(i)
+                    if b == '{' || b == '}' || b == '\'' || b == '"' || b == '`' || b == '/' { break }
+                    i += 1
+                }
+                if i >= n { break }
+                let b = src.byte(i)
+                if b == '{' {
+                    brace_depth += 1
+                    saved_tok = '{'; saved_ws = 0; saved_we = 0
+                    i += 1
+                    seg_start = i
+                    continue
+                }
+                if b == '}' {
+                    brace_depth -= 1
+                    saved_tok = '}'; saved_ws = 0; saved_we = 0
+                    i += 1
+                    seg_start = i
+                    continue
+                }
+                if b == '\'' || b == '"' {
+                    i = art_jsx_skip_quoted(src, i)
+                    saved_tok = b; saved_ws = 0; saved_we = 0
+                    seg_start = i
+                    continue
+                }
+                if b == '`' {
+                    i = art_jsx_skip_template(src, i)
+                    saved_tok = '`'; saved_ws = 0; saved_we = 0
+                    seg_start = i
+                    continue
+                }
+                // `b == '/'`
+                if art_jsx_try_skip_comment(src, i) is .Some(ce) {
+                    let (nt, nws, nwe) = art_jsx_scan_back_plain(src, seg_start, i, saved_tok, saved_ws, saved_we)
+                    saved_tok = nt; saved_ws = nws; saved_we = nwe
+                    i = ce
+                    seg_start = ce
+                    continue
+                }
+                let (pt, pt_ws, pt_we) = art_jsx_scan_back_plain(src, seg_start, i, saved_tok, saved_ws, saved_we)
+                if art_jsx_can_precede_regex(src, pt, pt_ws, pt_we) {
+                    if art_jsx_skip_regex(src, i) is .Some(re_end) {
+                        i = re_end
+                        saved_tok = '/'; saved_ws = 0; saved_we = 0
+                        seg_start = re_end
+                        continue
+                    }
+                }
+                saved_tok = '/'; saved_ws = 0; saved_we = 0
+                i += 1
+                seg_start = i
+            }
+            prev_non_ws = saved_tok
+            pws = saved_ws
+            pwe = saved_we
+            if i >= n { break }
+        }
+
+        let c = src.byte(i)
+        if c == '\'' || c == '"' || c == '`' || c == '/' {
+            if art_jsx_try_skip_lex(src, i, prev_non_ws, pws, pwe, true) is .Some((e, tok)) {
+                if tok != 0u8 { prev_non_ws = tok; pws = 0; pwe = 0 }
+                i = e
+                continue
+            }
+        }
+
+        // Top-level ESM `import` / `export` AND (when `is_ts`) `interface` / `type` / `declare`
+        if brace_depth == 0u64 && paren_depth == 0u64 && bracket_depth == 0u64 && prev_non_ws != '.' {
+            if c == 'i' && art_jsx_match_kw(src, i, "import") {
+                let j = art_jsx_skip_ws_and_comments(src, i + 6)
+                if j < n && src.byte(j) != '(' && src.byte(j) != '.' {
+                    if src.byte(j) == '"' || src.byte(j) == '\'' {
+                        let qend = art_jsx_skip_quoted(src, j)
+                        art_jsx_flush(mut out, src, emit_from, i)
+                        out.push_str("require(")
+                        art_jsx_flush(mut out, src, j, qend)
+                        out.push_str(");")
+                        i = art_esm_consume_opt_semi(src, qend)
+                        emit_from = i
+                        prev_non_ws = ';'
+                        pws = 0
+                        pwe = 0
+                        continue
+                    }
+                    let is_type_only = if art_jsx_match_kw(src, j, "type") {
+                        let after_t = art_jsx_skip_ws_and_comments(src, j + 4)
+                        after_t < n && !art_jsx_match_kw(src, after_t, "from") && src.byte(after_t) != ','
+                    } else {
+                        false
+                    }
+                    if art_esm_find_from_kw(src, j) is .Some(fpos) {
+                        let spec_start = art_jsx_skip_ws_and_comments(src, fpos + 4)
+                        if spec_start < n && (src.byte(spec_start) == '"' || src.byte(spec_start) == '\'') {
+                            let spec_end = art_jsx_skip_quoted(src, spec_start)
+                            let next_i = art_esm_consume_opt_semi(src, spec_end)
+                            art_jsx_flush(mut out, src, emit_from, i)
+                            if !is_type_only {
+                                let spec = host_str_slice(src, spec_start, spec_end)
+                                let clause = art_esm_strip_comments(host_str_slice(src, j, fpos)).trim()
+                                if host_starts_with(clause, "*") || (!clause.is_empty() && clause.byte(0) == '{') {
+                                    art_esm_emit_clause(clause, "require($spec)", false, mut out)
+                                } else if host_str_find_byte(clause, ',', 0u64) is .Some(cpos) {
+                                    let def_id = host_str_slice(clause, 0u64, cpos).trim()
+                                    let rest_part = host_str_slice(clause, cpos + 1u64, clause.len()).trim()
+                                    let tmp = "__m$tmp_idx"
+                                    tmp_idx += 1
+                                    out.push_str("const $tmp = require($spec); const $def_id = $tmp && $tmp.default !== undefined ? $tmp.default : $tmp;")
+                                    art_esm_emit_clause(rest_part, tmp, true, mut out)
+                                } else if !clause.is_empty() {
+                                    let tmp = "__m$tmp_idx"
+                                    tmp_idx += 1
+                                    out.push_str("const $tmp = require($spec); const $clause = $tmp && $tmp.default !== undefined ? $tmp.default : $tmp;")
+                                }
+                            }
+                            i = next_i
+                            emit_from = i
+                            prev_non_ws = ';'
+                            pws = 0
+                            pwe = 0
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if c == 'e' && art_jsx_match_kw(src, i, "export") {
+                let j = art_jsx_skip_ws_and_comments(src, i + 6)
+                if art_jsx_match_kw(src, j, "type") {
+                    let after_t = art_jsx_skip_ws_and_comments(src, j + 4)
+                    if after_t < n && src.byte(after_t) == '{' {
+                        let close = art_jsx_skip_balanced(src, after_t, '{', '}')
+                        let af = art_jsx_skip_ws_and_comments(src, close)
+                        let end_pos = if art_jsx_match_kw(src, af, "from") {
+                            let ss = art_jsx_skip_ws_and_comments(src, af + 4)
+                            if ss < n && (src.byte(ss) == '"' || src.byte(ss) == '\'') {
+                                art_esm_consume_opt_semi(src, art_jsx_skip_quoted(src, ss))
+                            } else {
+                                art_esm_consume_opt_semi(src, close)
+                            }
+                        } else {
+                            art_esm_consume_opt_semi(src, close)
+                        }
+                        art_jsx_flush(mut out, src, emit_from, i)
+                        i = end_pos
+                        emit_from = i
+                        prev_non_ws = ';'
+                        pws = 0
+                        pwe = 0
+                        continue
+                    }
+                    if after_t < n && src.byte(after_t) == '*' {
+                        if art_esm_find_from_kw(src, after_t + 1) is .Some(fpos) {
+                            let ss = art_jsx_skip_ws_and_comments(src, fpos + 4)
+                            if ss < n && (src.byte(ss) == '"' || src.byte(ss) == '\'') {
+                                art_jsx_flush(mut out, src, emit_from, i)
+                                i = art_esm_consume_opt_semi(src, art_jsx_skip_quoted(src, ss))
+                                emit_from = i
+                                prev_non_ws = ';'
+                                pws = 0
+                                pwe = 0
+                                continue
+                            }
+                        }
+                    }
+                    // `export type Alias = ...`: strip completely in `.ts`/`.tsx` right here!
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    if is_ts && art_ts_try_skip_decl(src, j) is .Some(next_i) {
+                        out.push_byte('\n')
+                        i = next_i
+                        emit_from = i
+                        prev_non_ws = ';'
+                        pws = 0
+                        pwe = 0
+                        continue
+                    }
+                    i = j
+                    emit_from = j
+                    continue
+                }
+                if art_jsx_match_kw(src, j, "interface") || art_jsx_match_kw(src, j, "declare") {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    if is_ts && art_ts_try_skip_decl(src, j) is .Some(next_i) {
+                        out.push_byte('\n')
+                        i = next_i
+                        emit_from = i
+                        prev_non_ws = ';'
+                        pws = 0
+                        pwe = 0
+                        continue
+                    }
+                    i = j
+                    emit_from = j
+                    continue
+                }
+                if j < n && src.byte(j) == '*' {
+                    let after_star = art_jsx_skip_ws_and_comments(src, j + 1)
+                    let ns_opt: Option<str> = .None
+                    let from_search = after_star
+                    if art_jsx_match_kw(src, after_star, "as") {
+                        let ns_s = art_jsx_skip_ws_and_comments(src, after_star + 2)
+                        let ns_e = ns_s
+                        while ns_e < n && art_jsx_is_ident_char(src.byte(ns_e)) { ns_e += 1 }
+                        if ns_e > ns_s {
+                            ns_opt = .Some(host_str_slice(src, ns_s, ns_e))
+                            from_search = ns_e
+                        }
+                    }
+                    let fk = art_jsx_skip_ws_and_comments(src, from_search)
+                    if art_jsx_match_kw(src, fk, "from") {
+                        let ss = art_jsx_skip_ws_and_comments(src, fk + 4)
+                        if ss < n && (src.byte(ss) == '"' || src.byte(ss) == '\'') {
+                            let se = art_jsx_skip_quoted(src, ss)
+                            let spec = host_str_slice(src, ss, se)
+                            art_jsx_flush(mut out, src, emit_from, i)
+                            if ns_opt is .Some(ns) {
+                                out.push_str("exports.$ns = require($spec);")
+                            } else {
+                                let tmp = "__m$tmp_idx"
+                                tmp_idx += 1
+                                out.push_str("(() => { const $tmp = require($spec); for (const __k of Object.keys($tmp)) { if (__k !== \"default\") exports[__k] = $tmp[__k]; } })();")
+                            }
+                            i = art_esm_consume_opt_semi(src, se)
+                            emit_from = i
+                            prev_non_ws = ';'
+                            pws = 0
+                            pwe = 0
+                            continue
+                        }
+                    }
+                }
+                if j < n && src.byte(j) == '{' {
+                    let close = art_jsx_skip_balanced(src, j, '{', '}')
+                    let inner = host_str_slice(src, j + 1, if close > j + 1 { close - 1 } else { close })
+                    let items = art_esm_parse_spec_list(inner)
+                    let af = art_jsx_skip_ws_and_comments(src, close)
+                    if art_jsx_match_kw(src, af, "from") {
+                        let ss = art_jsx_skip_ws_and_comments(src, af + 4)
+                        if ss < n && (src.byte(ss) == '"' || src.byte(ss) == '\'') {
+                            let se = art_jsx_skip_quoted(src, ss)
+                            let spec = host_str_slice(src, ss, se)
+                            art_jsx_flush(mut out, src, emit_from, i)
+                            if !items.is_empty() {
+                                let tmp = "__m$tmp_idx"
+                                tmp_idx += 1
+                                out.push_str("const $tmp = require($spec); ")
+                                for it_i in 0..items.len() {
+                                    let (orig, exported) = items[it_i]
+                                    if orig == "default" {
+                                        out.push_str("exports.$exported = $tmp && $tmp.default !== undefined ? $tmp.default : $tmp; ")
+                                    } else {
+                                        out.push_str("exports.$exported = $tmp.$orig; ")
+                                    }
+                                }
+                            }
+                            i = art_esm_consume_opt_semi(src, se)
+                            emit_from = i
+                            prev_non_ws = ';'
+                            pws = 0
+                            pwe = 0
+                            continue
+                        }
+                    }
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    for it_i in 0..items.len() {
+                        let (local, exported) = items[it_i]
+                        out.push_str("exports.$exported = $local; ")
+                    }
+                    i = art_esm_consume_opt_semi(src, close)
+                    emit_from = i
+                    prev_non_ws = ';'
+                    pws = 0
+                    pwe = 0
+                    continue
+                }
+                if art_jsx_match_kw(src, j, "default") {
+                    let after_def = art_jsx_skip_ws_and_comments(src, j + 7)
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    if art_esm_try_named_decl(src, after_def) is .Some(name) {
+                        exports_tail.push("exports.default = $name;")
+                        i = after_def
+                        emit_from = after_def
+                        continue
+                    }
+                    out.push_str("exports.default = ")
+                    i = after_def
+                    emit_from = after_def
+                    prev_non_ws = '='
+                    pws = 0
+                    pwe = 0
+                    continue
+                }
+                if art_esm_try_named_decl(src, j) is .Some(name) {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    exports_tail.push("exports.$name = $name;")
+                    i = j
+                    emit_from = j
+                    continue
+                }
+                let var_kw_end: Option<u64> = if art_jsx_match_kw(src, j, "const") {
+                    .Some(j + 5)
+                } else if art_jsx_match_kw(src, j, "let") || art_jsx_match_kw(src, j, "var") {
+                    .Some(j + 3)
+                } else {
+                    .None
+                }
+                if var_kw_end is .Some(ve) {
+                    let bs = art_jsx_skip_ws_and_comments(src, ve)
+                    let be = if bs < n && src.byte(bs) == '{' {
+                        art_jsx_skip_balanced(src, bs, '{', '}')
+                    } else if bs < n && src.byte(bs) == '[' {
+                        art_jsx_skip_balanced(src, bs, '[', ']')
+                    } else {
+                        let e = bs
+                        while e < n && art_jsx_is_ident_char(src.byte(e)) { e += 1 }
+                        e
+                    }
+                    let bnames: Vec<str> = []
+                    art_esm_collect_binding_names(src, bs, be, mut bnames)
+                    for bi in 0..bnames.len() {
+                        let bn = bnames[bi]
+                        exports_tail.push("exports.$bn = $bn;")
+                    }
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    i = j
+                    emit_from = j
+                    continue
+                }
+            }
+
+            if is_ts && (c == 'i' || c == 't' || c == 'd') {
+                if art_ts_try_skip_decl(src, i) is .Some(next_i) {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    out.push_byte('\n')
+                    i = next_i
+                    emit_from = i
+                    prev_non_ws = ';'
+                    pws = 0
+                    pwe = 0
+                    continue
+                }
+            }
+        }
+
+        if c == '{' { brace_depth += 1 }
+        else if c == '}' && brace_depth > 0u64 { brace_depth -= 1 }
+        else if c == '(' { paren_depth += 1 }
+        else if c == ')' && paren_depth > 0u64 { paren_depth -= 1 }
+        else if c == '[' { bracket_depth += 1 }
+        else if c == ']' && bracket_depth > 0u64 { bracket_depth -= 1 }
+
+        if art_jsx_is_ident_start(c) {
+            let ws = i
+            while i < n && art_jsx_is_ident_char(src.byte(i)) { i += 1 }
+            pws = ws
+            pwe = i
+            prev_non_ws = src.byte(i - 1)
+            continue
+        }
+        if !art_jsx_is_ws(c) {
+            prev_non_ws = c
+            pws = 0
+            pwe = 0
+        }
+        i += 1
+    }
+
+    if emit_from == 0u64 && exports_tail.is_empty() {
+        return src.clone()
+    }
+    art_jsx_flush(mut out, src, emit_from, n)
+    if !exports_tail.is_empty() {
+        out.push_byte('\n')
+        for ei in 0..exports_tail.len() {
+            out.push_str(exports_tail[ei])
+            out.push_byte('\n')
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Shared Zero-Alloc TypeScript Type Expression & Generic Argument Scanners
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ArtTsTypeMode {
+    ParamType
+    ReturnType
+    VarType
+    AsType
+}
+
+priv fn art_ts_is_type_prefix_kw_range(src: str, s: u64, e: u64) -> bool {
+    art_jsx_range_eq(src, s, e, "keyof") || art_jsx_range_eq(src, s, e, "typeof")
+        || art_jsx_range_eq(src, s, e, "readonly") || art_jsx_range_eq(src, s, e, "unique")
+        || art_jsx_range_eq(src, s, e, "infer") || art_jsx_range_eq(src, s, e, "asserts")
+        || art_jsx_range_eq(src, s, e, "new") || art_jsx_range_eq(src, s, e, "abstract")
+}
+
+priv fn art_ts_is_expr_kw_range(src: str, s: u64, e: u64) -> bool {
+    if e <= s { return false }
+    let wlen = e - s
+    if wlen < 2u64 || wlen > 10u64 { return false }
+    let c0 = src.byte(s)
+    if c0 == 'r' { return wlen == 6u64 && std.text.matches_at(src, s, "return") }
+    if c0 == 'c' {
+        return (wlen == 5u64 && std.text.matches_at(src, s, "const"))
+            || (wlen == 4u64 && std.text.matches_at(src, s, "case"))
+    }
+    if c0 == 't' {
+        return (wlen == 6u64 && std.text.matches_at(src, s, "typeof"))
+            || (wlen == 5u64 && std.text.matches_at(src, s, "throw"))
+    }
+    if c0 == 'd' {
+        return (wlen == 7u64 && std.text.matches_at(src, s, "default"))
+            || (wlen == 6u64 && std.text.matches_at(src, s, "delete"))
+            || (wlen == 2u64 && std.text.matches_at(src, s, "do"))
+    }
+    if c0 == 'i' {
+        return (wlen == 2u64 && (std.text.matches_at(src, s, "in") || std.text.matches_at(src, s, "if")))
+            || (wlen == 10u64 && std.text.matches_at(src, s, "instanceof"))
+    }
+    if c0 == 'e' { return wlen == 4u64 && std.text.matches_at(src, s, "else") }
+    if c0 == 'o' { return wlen == 2u64 && std.text.matches_at(src, s, "of") }
+    if c0 == 'v' {
+        return (wlen == 4u64 && std.text.matches_at(src, s, "void"))
+            || (wlen == 3u64 && std.text.matches_at(src, s, "var"))
+    }
+    if c0 == 'a' { return wlen == 5u64 && std.text.matches_at(src, s, "await") }
+    if c0 == 'y' { return wlen == 5u64 && std.text.matches_at(src, s, "yield") }
+    if c0 == 'n' { return wlen == 3u64 && std.text.matches_at(src, s, "new") }
+    if c0 == 'l' { return wlen == 3u64 && std.text.matches_at(src, s, "let") }
+    if c0 == 'w' {
+        return (wlen == 5u64 && std.text.matches_at(src, s, "while"))
+            || (wlen == 4u64 && std.text.matches_at(src, s, "with"))
+    }
+    if c0 == 'f' { return wlen == 3u64 && std.text.matches_at(src, s, "for") }
+    if c0 == 's' { return wlen == 6u64 && std.text.matches_at(src, s, "switch") }
+    false
+}
+
+/// Validates and skips balanced generic type arguments `<...>` starting at `start`.
+/// Rejects JS comparison expressions (`&&`, `||`, `;`, `==`, `!=`, arithmetic, etc.).
+priv fn art_ts_try_skip_type_args(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    if start >= n || src.byte(start) != '<' { return .None }
+    let i = start + 1
+    let angle: u64 = 1
+    let saw_content = false
+    let saw_extends = false
+    while i < n {
+        let c = src.byte(i)
+        if art_jsx_is_ws(c) { i += 1; continue }
+        if c == '\'' || c == '"' || c == '`' {
+            i = art_jsx_skip_string(src, i)
+            saw_content = true
+            continue
+        }
+        if art_jsx_try_skip_comment(src, i) is .Some(e) { i = e; continue }
+        if c == '{' { i = art_jsx_skip_balanced(src, i, '{', '}'); saw_content = true; continue }
+        if c == '(' { i = art_jsx_skip_balanced(src, i, '(', ')'); saw_content = true; continue }
+        if c == '[' { i = art_jsx_skip_balanced(src, i, '[', ']'); saw_content = true; continue }
+        if c == '<' { angle += 1; i += 1; continue }
+        if c == '>' {
+            if angle == 1u64 {
+                if !saw_content { return .None }
+                return .Some(i + 1)
+            }
+            angle -= 1
+            i += 1
+            continue
+        }
+        if c == ';' || c == '+' || c == '*' || c == '/' || c == '%' || c == '^' || c == '~' || c == '!' {
+            return .None
+        }
+        if c == '&' && i + 1u64 < n && src.byte(i + 1) == '&' { return .None }
+        if c == '|' && i + 1u64 < n && src.byte(i + 1) == '|' { return .None }
+        if c == '=' {
+            if i + 1u64 < n && src.byte(i + 1) == '>' { i += 2; continue }
+            if i + 1u64 < n && src.byte(i + 1) == '=' { return .None }
+            i += 1
+            continue
+        }
+        if c == '?' {
+            if !saw_extends { return .None }
+            i += 1
+            continue
+        }
+        if c == '-' {
+            if i + 1u64 < n && src.byte(i + 1) >= '0' && src.byte(i + 1) <= '9' { i += 1; continue }
+            return .None
+        }
+        if art_jsx_is_ident_start(c) {
+            let ws = i
+            while i < n && art_jsx_is_ident_char(src.byte(i)) { i += 1 }
+            if art_jsx_range_eq(src, ws, i, "extends") { saw_extends = true }
+            saw_content = true
+            continue
+        }
+        if (c >= '0' && c <= '9') || c == '.' || c == ',' || c == '|' || c == '&' || c == ':' {
+            if c >= '0' && c <= '9' { saw_content = true }
+            i += 1
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn art_ts_skip_type(src: str, start: u64, mode: ArtTsTypeMode) -> u64 {
+    let n = src.len()
+    let i = start
+    let expect_atom = true
+    let cond_depth: u64 = 0
+    let last_was_paren = false
+    let last_end = start
+
+    while i < n {
+        let saw_nl = false
+        while i < n {
+            let ch = src.byte(i)
+            if ch == '\n' { saw_nl = true; i += 1; continue }
+            if art_jsx_is_ws(ch) { i += 1; continue }
+            if art_jsx_try_skip_comment(src, i) is .Some(e) { i = e; continue }
+            break
+        }
+        if i >= n { break }
+        let c = src.byte(i)
+
+        if expect_atom && (c == '|' || c == '&') {
+            if i + 1u64 < n && src.byte(i + 1) == c { break }
+            i += 1
+            last_was_paren = false
+            continue
+        }
+
+        if expect_atom {
+            if c == '\'' || c == '"' || c == '`' {
+                i = art_jsx_skip_string(src, i)
+                last_end = i
+                expect_atom = false
+                last_was_paren = false
+                continue
+            }
+            if c == '(' {
+                i = art_jsx_skip_balanced(src, i, '(', ')')
+                last_end = i
+                expect_atom = false
+                last_was_paren = true
+                continue
+            }
+            if c == '{' {
+                i = art_jsx_skip_balanced(src, i, '{', '}')
+                last_end = i
+                expect_atom = false
+                last_was_paren = false
+                continue
+            }
+            if c == '[' {
+                i = art_jsx_skip_balanced(src, i, '[', ']')
+                last_end = i
+                expect_atom = false
+                last_was_paren = false
+                continue
+            }
+            if c == '<' {
+                if art_ts_try_skip_type_args(src, i) is .Some(after_gt) {
+                    i = after_gt
+                    last_end = i
+                    continue
+                }
+                break
+            }
+            if c == '-' && i + 1u64 < n && src.byte(i + 1) >= '0' && src.byte(i + 1) <= '9' {
+                i += 1
+                while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '9') || src.byte(i) == '.' || src.byte(i) == '_') {
+                    i += 1
+                }
+                last_end = i
+                expect_atom = false
+                last_was_paren = false
+                continue
+            }
+            if c >= '0' && c <= '9' {
+                while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '9') || src.byte(i) == '.' || src.byte(i) == '_') {
+                    i += 1
+                }
+                last_end = i
+                expect_atom = false
+                last_was_paren = false
+                continue
+            }
+            if art_jsx_is_ident_start(c) {
+                let ws = i
+                while i < n && art_jsx_is_ident_char(src.byte(i)) { i += 1 }
+                last_end = i
+                last_was_paren = false
+                if art_ts_is_type_prefix_kw_range(src, ws, i) {
+                    let peek = art_jsx_skip_ws_and_comments(src, i)
+                    if peek < n {
+                        let pc = src.byte(peek)
+                        if art_jsx_is_ident_start(pc) || pc == '{' || pc == '[' || pc == '(' || pc == '\'' || pc == '"' || pc == '`' {
+                            expect_atom = true
+                            continue
+                        }
+                    }
+                }
+                expect_atom = false
+                continue
+            }
+            break
+        }
+
+        if c == '.' {
+            i += 1
+            expect_atom = true
+            last_was_paren = false
+            continue
+        }
+        if c == '<' {
+            if art_ts_try_skip_type_args(src, i) is .Some(after_gt) {
+                i = after_gt
+                last_end = i
+                last_was_paren = false
+                continue
+            }
+            return last_end
+        }
+        if c == '[' {
+            if saw_nl { return last_end }
+            i = art_jsx_skip_balanced(src, i, '[', ']')
+            last_end = i
+            last_was_paren = false
+            continue
+        }
+        if (c == '|' || c == '&') && (i + 1u64 >= n || src.byte(i + 1) != c) {
+            i += 1
+            expect_atom = true
+            last_was_paren = false
+            continue
+        }
+        if c == '=' && i + 1u64 < n && src.byte(i + 1) == '>' {
+            if mode == .ReturnType {
+                if last_was_paren {
+                    let probe = art_ts_skip_type(src, i + 2, .ReturnType)
+                    let after_p = art_jsx_skip_ws_and_comments(src, probe)
+                    if after_p < n && (src.byte(after_p) == '{' || (after_p + 1u64 < n && src.byte(after_p) == '=' && src.byte(after_p + 1) == '>')) {
+                        i += 2
+                        expect_atom = true
+                        last_was_paren = false
+                        continue
+                    }
+                }
+                return last_end
+            }
+            if last_was_paren {
+                i += 2
+                expect_atom = true
+                last_was_paren = false
+                continue
+            }
+            return last_end
+        }
+        if mode == .ReturnType && c == 'i' && art_jsx_match_kw(src, i, "is") {
+            i += 2
+            expect_atom = true
+            last_was_paren = false
+            continue
+        }
+        if mode != .AsType && c == 'e' && art_jsx_match_kw(src, i, "extends") {
+            i += 7
+            cond_depth += 1
+            expect_atom = true
+            last_was_paren = false
+            continue
+        }
+        if c == '?' && cond_depth > 0u64 {
+            i += 1
+            expect_atom = true
+            last_was_paren = false
+            continue
+        }
+        if c == ':' && cond_depth > 0u64 {
+            cond_depth -= 1
+            i += 1
+            expect_atom = true
+            last_was_paren = false
+            continue
+        }
+        return last_end
+    }
+    last_end
+}
+
+priv fn art_ts_skip_type_alias_rhs(src: str, after_eq: u64) -> u64 {
+    let n = src.len()
+    let i = after_eq
+    let expect_atom = true
+    while i < n {
+        let saw_nl = false
+        let before_ws = i
+        while i < n {
+            let ch = src.byte(i)
+            if ch == '\n' { saw_nl = true; i += 1; continue }
+            if art_jsx_is_ws(ch) { i += 1; continue }
+            if art_jsx_try_skip_comment(src, i) is .Some(e) { i = e; continue }
+            break
+        }
+        if i >= n { return n }
+        let c = src.byte(i)
+        if c == ';' { return i + 1 }
+        if !expect_atom && saw_nl {
+            let continues = c == '|' || c == '&' || c == '?' || c == ':'
+                || (c == '=' && i + 1u64 < n && src.byte(i + 1) == '>')
+                || (c == 'e' && art_jsx_match_kw(src, i, "extends"))
+            if !continues { return before_ws }
+        }
+        if c == '\'' || c == '"' || c == '`' {
+            i = art_jsx_skip_string(src, i)
+            expect_atom = false
+            continue
+        }
+        if c == '{' { i = art_jsx_skip_balanced(src, i, '{', '}'); expect_atom = false; continue }
+        if c == '(' { i = art_jsx_skip_balanced(src, i, '(', ')'); expect_atom = false; continue }
+        if c == '[' { i = art_jsx_skip_balanced(src, i, '[', ']'); expect_atom = false; continue }
+        if c == '<' {
+            if art_ts_try_skip_type_args(src, i) is .Some(after_gt) { i = after_gt; continue }
+            i += 1
+            continue
+        }
+        if c == '|' || c == '&' || c == '?' || c == ':' || c == '.' {
+            i += 1
+            expect_atom = true
+            continue
+        }
+        if c == '=' && i + 1u64 < n && src.byte(i + 1) == '>' {
+            i += 2
+            expect_atom = true
+            continue
+        }
+        if art_jsx_is_ident_start(c) {
+            let ws = i
+            while i < n && art_jsx_is_ident_char(src.byte(i)) { i += 1 }
+            expect_atom = art_ts_is_type_prefix_kw_range(src, ws, i)
+                || art_jsx_range_eq(src, ws, i, "extends")
+                || art_jsx_range_eq(src, ws, i, "is")
+            continue
+        }
+        i += 1
+        expect_atom = false
+    }
+    n
+}
+
+priv fn art_ts_try_skip_decl(src: str, pos: u64) -> Option<u64> {
+    let n = src.len()
+    let c0 = src.byte(pos)
+    if c0 == 'i' && art_jsx_match_kw(src, pos, "interface") {
+        let ns = art_jsx_skip_ws_and_comments(src, pos + 9)
+        if ns < n && art_jsx_is_ident_start(src.byte(ns)) {
+            let p = ns
+            while p < n && art_jsx_is_ident_char(src.byte(p)) { p += 1 }
+            while p < n {
+                p = art_jsx_skip_ws_and_comments(src, p)
+                if p >= n { return .None }
+                let ch = src.byte(p)
+                if ch == '{' { return .Some(art_jsx_skip_balanced(src, p, '{', '}')) }
+                if ch == ';' || ch == '=' { return .None }
+                if ch == '<' {
+                    p = art_ts_try_skip_type_args(src, p) ?? (p + 1)
+                    continue
+                }
+                p += 1
+            }
+        }
+        return .None
+    }
+    if c0 == 't' && art_jsx_match_kw(src, pos, "type") {
+        let ns = art_jsx_skip_ws_and_comments(src, pos + 4)
+        if ns < n && art_jsx_is_ident_start(src.byte(ns)) {
+            let p = ns
+            while p < n && art_jsx_is_ident_char(src.byte(p)) { p += 1 }
+            p = art_jsx_skip_ws_and_comments(src, p)
+            if p < n && src.byte(p) == '<' {
+                p = art_ts_try_skip_type_args(src, p) ?? p
+                p = art_jsx_skip_ws_and_comments(src, p)
+            }
+            if p < n && src.byte(p) == '=' && (p + 1u64 >= n || src.byte(p + 1) != '=') {
+                return .Some(art_ts_skip_type_alias_rhs(src, p + 1))
+            }
+        }
+        return .None
+    }
+    if c0 == 'd' && art_jsx_match_kw(src, pos, "declare") {
+        let ns = art_jsx_skip_ws_and_comments(src, pos + 7)
+        let is_decl = art_jsx_match_kw(src, ns, "const") || art_jsx_match_kw(src, ns, "let")
+            || art_jsx_match_kw(src, ns, "var") || art_jsx_match_kw(src, ns, "function")
+            || art_jsx_match_kw(src, ns, "class") || art_jsx_match_kw(src, ns, "global")
+            || art_jsx_match_kw(src, ns, "module") || art_jsx_match_kw(src, ns, "namespace")
+            || art_jsx_match_kw(src, ns, "type") || art_jsx_match_kw(src, ns, "interface")
+        if is_decl {
+            let p = ns
+            while p < n {
+                let ch = src.byte(p)
+                if ch == '\'' || ch == '"' || ch == '`' { p = art_jsx_skip_string(src, p); continue }
+                if ch == '{' { return .Some(art_jsx_skip_balanced(src, p, '{', '}')) }
+                if ch == ';' || ch == '\n' { return .Some(p + 1) }
+                p += 1
+            }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Pass 2: Strictly O(N) Single-Pass Streaming JSX -> React.createElement
+// ============================================================================
+
+priv fn art_jsx_can_start_here(src: str, prev_non_ws: u8, ws: u64, we: u64) -> bool {
+    if we > ws {
+        return art_jsx_range_eq(src, ws, we, "return")
+            || art_jsx_range_eq(src, ws, we, "case")
+            || art_jsx_range_eq(src, ws, we, "default")
+            || art_jsx_range_eq(src, ws, we, "throw")
+            || art_jsx_range_eq(src, ws, we, "yield")
+            || art_jsx_range_eq(src, ws, we, "await")
+            || art_jsx_range_eq(src, ws, we, "else")
+    }
+    prev_non_ws == 0u8 || prev_non_ws == '(' || prev_non_ws == '[' || prev_non_ws == '{'
+        || prev_non_ws == ',' || prev_non_ws == '=' || prev_non_ws == '?' || prev_non_ws == ':'
+        || prev_non_ws == ';' || prev_non_ws == '!' || prev_non_ws == '&' || prev_non_ws == '|'
+        || prev_non_ws == '>'
+}
+
+/// Streams a JSX element starting at `src[start] == '<'` directly into `mut out`.
+/// Returns `.Some(next_i)` on success, or `.None` on mismatch (caller truncates `out`).
+priv fn art_jsx_emit_element(src: str, start: u64, depth: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let n = src.len()
+    if depth > 64u64 || start >= n || src.byte(start) != '<' { return .None }
+    let i = start + 1
+    if i >= n { return .None }
+
+    out.push_str("React.createElement(")
+    let is_fragment = src.byte(i) == '>'
+    let tag_s: u64 = 0
+    let tag_e: u64 = 0
+    let self_closing = false
+
+    if is_fragment {
+        out.push_str("React.Fragment, null")
+        i += 1
+    } else {
+        if !art_jsx_is_ident_start(src.byte(i)) { return .None }
+        tag_s = i
+        while i < n && (art_jsx_is_ident_char(src.byte(i)) || src.byte(i) == '.' || src.byte(i) == '-') {
+            i += 1
+        }
+        tag_e = i
+        let first_ch = src.byte(tag_s)
+        let is_intrinsic = first_ch >= 'a' && first_ch <= 'z' && std.bytes.find_byte(src, tag_s, tag_e, '.') >= tag_e
+        if is_intrinsic {
+            art_jsx_push_json_str_range(mut out, src, tag_s, tag_e)
+        } else {
+            art_jsx_flush(mut out, src, tag_s, tag_e)
+        }
+
+        // Optional generic type args on capitalized component tag: `<Table<Row> data={rows} />`
+        if !is_intrinsic && i < n && src.byte(i) == '<' {
+            if art_ts_try_skip_type_args(src, i) is .Some(after_gt) {
+                let k = art_jsx_skip_ws_and_comments(src, after_gt)
+                if k < n && (src.byte(k) == '>' || src.byte(k) == '/' || src.byte(k) == '{' || art_jsx_is_ident_start(src.byte(k))) {
+                    i = after_gt
+                }
+            }
+        }
+
+        out.push_str(", ")
+        let prop_count: u64 = 0
+        loop {
+            i = art_jsx_skip_ws_and_comments(src, i)
+            if i >= n { return .None }
+            let ch = src.byte(i)
+            if ch == '>' { i += 1; break }
+            if ch == '/' {
+                if i + 1u64 >= n || src.byte(i + 1) != '>' { return .None }
+                self_closing = true
+                i += 2
+                break
+            }
+            if ch == '{' {
+                let p = art_jsx_skip_ws_and_comments(src, i + 1)
+                if p + 3u64 <= n && std.text.matches_at(src, p, "...") {
+                    if prop_count == 0u64 { out.push_str("{ ") } else { out.push_str(", ") }
+                    prop_count += 1
+                    out.push_str("...(")
+                    let (after_b, _) = art_jsx_emit_range(src, p + 3, true, depth + 1, mut out)
+                    out.push_byte(')')
+                    i = after_b
+                    continue
+                }
+                // Comment-only `{/* ... */}` inside opening tag
+                let m = out.len()
+                let (after_b, has_c) = art_jsx_emit_range(src, i + 1, true, depth + 1, mut out)
+                out.truncate(m)
+                if has_c { return .None }
+                i = after_b
+                continue
+            }
+            if !art_jsx_is_ident_start(ch) { return .None }
+            let an_s = i
+            while i < n && (art_jsx_is_ident_char(src.byte(i)) || src.byte(i) == '-' || src.byte(i) == ':') {
+                i += 1
+            }
+            let an_e = i
+            i = art_jsx_skip_ws_and_comments(src, i)
+            if i < n && src.byte(i) == '=' {
+                i = art_jsx_skip_ws_and_comments(src, i + 1)
+                if i >= n { return .None }
+                let vc = src.byte(i)
+                if prop_count == 0u64 { out.push_str("{ ") } else { out.push_str(", ") }
+                prop_count += 1
+                art_jsx_push_json_str_range(mut out, src, an_s, an_e)
+                out.push_str(": ")
+                if vc == '"' || vc == '\'' {
+                    let ve = art_jsx_skip_quoted(src, i)
+                    art_jsx_push_json_str_range(mut out, src, i + 1, if ve > i + 1 { ve - 1 } else { ve })
+                    i = ve
+                } else if vc == '{' {
+                    out.push_byte('(')
+                    let (after_b, _) = art_jsx_emit_range(src, i + 1, true, depth + 1, mut out)
+                    out.push_byte(')')
+                    i = after_b
+                } else {
+                    return .None
+                }
+            } else {
+                if art_jsx_range_eq(src, an_s, an_e, "extends") { return .None }
+                if prop_count == 0u64 { out.push_str("{ ") } else { out.push_str(", ") }
+                prop_count += 1
+                art_jsx_push_json_str_range(mut out, src, an_s, an_e)
+                out.push_str(": true")
+            }
+        }
+        if prop_count == 0u64 { out.push_str("null") } else { out.push_str(" }") }
+    }
+
+    if self_closing {
+        out.push_byte(')')
+        return .Some(i)
+    }
+
+    // Stream children directly into `mut out` until matching `</tag>` or `</>`
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '<' && i + 1u64 < n && src.byte(i + 1) == '/' {
+            let cs = i + 2
+            let ce = std.bytes.find_byte(src, cs, n, '>')
+            if ce >= n { return .None }
+            let cs_t = cs
+            while cs_t < ce && art_jsx_is_ws(src.byte(cs_t)) { cs_t += 1 }
+            let ce_t = ce
+            while ce_t > cs_t && art_jsx_is_ws(src.byte(ce_t - 1)) { ce_t -= 1 }
+            if is_fragment {
+                if ce_t != cs_t { return .None }
+            } else {
+                let tag_len = tag_e - tag_s
+                if (ce_t - cs_t) != tag_len || !art_jsx_ranges_eq(src, cs_t, tag_s, tag_len) {
+                    return .None
+                }
+            }
+            out.push_byte(')')
+            return .Some(ce + 1)
+        }
+        if ch == '<' {
+            out.push_str(", ")
+            let .Some(next_i) = art_jsx_emit_element(src, i, depth + 1, mut out) else { return .None }
+            i = next_i
+            continue
+        }
+        if ch == '{' {
+            let child_mark = out.len()
+            out.push_str(", ")
+            let (after_b, has_c) = art_jsx_emit_range(src, i + 1, true, depth + 1, mut out)
+            if !has_c { out.truncate(child_mark) }
+            i = after_b
+            continue
+        }
+        // SIMD scan to next `<` or `{` for plain JSX text node
+        let ts = i
+        i = std.bytes.find_byte2(src, i, n, '<', '{')
+        let has_non_ws = false
+        let has_nl = false
+        for k in ts..i {
+            let b = src.byte(k)
+            if b == '\n' { has_nl = true }
+            else if !art_jsx_is_ws(b) { has_non_ws = true; break }
+        }
+        if has_non_ws || (i > ts && !has_nl) {
+            out.push_str(", ")
+            art_jsx_push_json_str_range(mut out, src, ts, i)
+        }
+    }
+    .None
+}
+
+/// Streams `src[start..]` into `mut out`, transforming JSX elements in one strictly O(N) pass.
+/// When `stop_at_brace == true`, stops upon consuming the matching `}` at local brace depth 0
+/// and returns `(pos_after_brace, has_non_comment_code)`.
+/// Uses a tight non-allocating inner byte-skip loop and lazy backward token recovery ONLY on `<`
+/// and non-comment `/` so non-JSX JS/TS code runs at ~500+ MB/s with zero per-byte token tracking.
+priv fn art_jsx_emit_range(
+    src: str,
+    start: u64,
+    stop_at_brace: bool,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) -> (u64, bool) {
+    let n = src.len()
+    let i = start
+    let emit_from = start
+    let seg_start = start
+    let brace_depth: u64 = 0
+    let saved_tok: u8 = 0u8
+    let saved_ws: u64 = 0
+    let saved_we: u64 = 0
+    let has_code = false
+
+    while i < n {
+        if stop_at_brace {
+            let ws_only = has_code
+            while i < n {
+                let b = src.byte(i)
+                if b == '<' || b == '{' || b == '}' || b == '\'' || b == '"' || b == '`' || b == '/' { break }
+                if !ws_only && !art_jsx_is_ws(b) { ws_only = true }
+                i += 1
+            }
+            if ws_only { has_code = true }
+        } else {
+            while i < n {
+                let b = src.byte(i)
+                if b == '<' || b == '\'' || b == '"' || b == '`' || b == '/' { break }
+                i += 1
+            }
+        }
+        if i >= n { break }
+        let c = src.byte(i)
+
+        if c == '\'' || c == '"' {
+            has_code = true
+            i = art_jsx_skip_quoted(src, i)
+            saved_tok = c; saved_ws = 0; saved_we = 0
+            seg_start = i
+            continue
+        }
+        if c == '`' {
+            has_code = true
+            let ti = i + 1
+            loop {
+                let (next_p, opened) = art_ts_advance_template(src, ti)
+                if !opened {
+                    i = next_p
+                    saved_tok = '`'; saved_ws = 0; saved_we = 0
+                    seg_start = i
+                    break
+                }
+                art_jsx_flush(mut out, src, emit_from, next_p)
+                let (after_b, _) = art_jsx_emit_range(src, next_p, true, depth + 1, mut out)
+                out.push_byte('}')
+                emit_from = after_b
+                ti = after_b
+            }
+            continue
+        }
+        if c == '/' {
+            if art_jsx_try_skip_comment(src, i) is .Some(ce) {
+                let (nt, nws, nwe) = art_jsx_scan_back_plain(src, seg_start, i, saved_tok, saved_ws, saved_we)
+                saved_tok = nt; saved_ws = nws; saved_we = nwe
+                i = ce
+                seg_start = ce
+                continue
+            }
+            has_code = true
+            let (pt, pt_ws, pt_we) = art_jsx_scan_back_plain(src, seg_start, i, saved_tok, saved_ws, saved_we)
+            if art_jsx_can_precede_regex(src, pt, pt_ws, pt_we) {
+                if art_jsx_skip_regex(src, i) is .Some(re_end) {
+                    i = re_end
+                    saved_tok = '/'; saved_ws = 0; saved_we = 0
+                    seg_start = re_end
+                    continue
+                }
+            }
+            saved_tok = '/'; saved_ws = 0; saved_we = 0
+            i += 1
+            seg_start = i
+            continue
+        }
+        if c == '{' {
+            has_code = true
+            brace_depth += 1
+            saved_tok = '{'; saved_ws = 0; saved_we = 0
+            i += 1
+            seg_start = i
+            continue
+        }
+        if c == '}' {
+            if stop_at_brace && brace_depth == 0u64 {
+                art_jsx_flush(mut out, src, emit_from, i)
+                return (i + 1, has_code)
+            }
+            has_code = true
+            if brace_depth > 0u64 { brace_depth -= 1 }
+            saved_tok = '}'; saved_ws = 0; saved_we = 0
+            i += 1
+            seg_start = i
+            continue
+        }
+        // `c == '<'`
+        has_code = true
+        let (pt, pt_ws, pt_we) = art_jsx_scan_back_plain(src, seg_start, i, saved_tok, saved_ws, saved_we)
+        if art_jsx_can_start_here(src, pt, pt_ws, pt_we) {
+            art_jsx_flush(mut out, src, emit_from, i)
+            emit_from = i
+            let mark = out.len()
+            if art_jsx_emit_element(src, i, depth, mut out) is .Some(next_i) {
+                emit_from = next_i
+                i = next_i
+                saved_tok = ')'; saved_ws = 0; saved_we = 0
+                seg_start = next_i
+                continue
+            }
+            out.truncate(mark)
+        }
+        saved_tok = '<'; saved_ws = 0; saved_we = 0
+        i += 1
+        seg_start = i
+    }
+    art_jsx_flush(mut out, src, emit_from, n)
+    (n, has_code)
+}
+
+priv fn art_jsx_transform(src: str) -> str {
+    let n = src.len()
+    if std.bytes.find_byte(src, 0u64, n, '<') >= n {
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + n / 4 + 64)
+    let _ = art_jsx_emit_range(src, 0u64, false, 0u64, mut out)
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Pass 3: Strictly O(N) Zero-Alloc Context-Aware TS Type Eraser
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum ArtTsDelimKind {
+    Root
+    ParenParams
+    ParenOther
+    BraceBlock
+    BraceClass
+    BraceOther
+    Bracket
+    TemplateExpr
+}
+
+@derive(Copy)
+priv struct ArtTsFrame {
+    kind: ArtTsDelimKind
+    in_default_expr: bool
+    expect_var_binding: bool
+    in_var_stmt: bool
+    is_stmt_paren: bool
+}
+
+priv fn art_ts_frame_new(kind: ArtTsDelimKind, is_stmt_paren: bool) -> ArtTsFrame {
+    ArtTsFrame {
+        kind,
+        in_default_expr: false,
+        expect_var_binding: false,
+        in_var_stmt: false,
+        is_stmt_paren,
+    }
+}
+
+priv fn art_ts_can_follow_expr(src: str, prev_non_ws: u8, ws: u64, we: u64) -> bool {
+    if prev_non_ws == 0u8 { return false }
+    if prev_non_ws == ')' || prev_non_ws == ']' || prev_non_ws == '}'
+        || prev_non_ws == '"' || prev_non_ws == '\'' || prev_non_ws == '`'
+    {
+        return true
+    }
+    if art_jsx_is_ident_char(prev_non_ws) {
+        if we > ws && art_ts_is_expr_kw_range(src, ws, we) {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Precomputes sorted parallel arrays `(opens, closes)` mapping every `(` (including inside
+/// template `${...}` expressions) to its exclusive closing offset (`close_pos + 1`) in one O(N) pass.
+/// Eliminates both O(N^2) paren rescans and `Map<u64, u64>` hash table overhead.
+priv fn art_ts_build_paren_matches(src: str) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let opens: Vec<u64> = []
+    let closes: Vec<u64> = []
+    let open_idx_stack: Vec<u64> = []
+    let tpl_brace_depths: Vec<u64> = []
+    let prev_non_ws: u8 = 0u8
+    let pws: u64 = 0
+    let pwe: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        let c = src.byte(i)
+        if c == '`' {
+            let (next_p, opened) = art_ts_advance_template(src, i + 1)
+            if opened {
+                tpl_brace_depths.push(0u64)
+                prev_non_ws = '{'
+            } else {
+                prev_non_ws = '`'
+            }
+            pws = 0
+            pwe = 0
+            i = next_p
+            continue
+        }
+        if art_jsx_try_skip_lex(src, i, prev_non_ws, pws, pwe, false) is .Some((e, tok)) {
+            if tok != 0u8 { prev_non_ws = tok; pws = 0; pwe = 0 }
+            i = e
+            continue
+        }
+        if c == '{' {
+            if !tpl_brace_depths.is_empty() {
+                let d = match try tpl_brace_depths.pop() { .Ok(v) => v, .Err(_) => 0u64 }
+                tpl_brace_depths.push(d + 1)
+            }
+            prev_non_ws = '{'
+            pws = 0
+            pwe = 0
+            i += 1
+            continue
+        }
+        if c == '}' {
+            if !tpl_brace_depths.is_empty() {
+                let d = match try tpl_brace_depths.pop() { .Ok(v) => v, .Err(_) => 0u64 }
+                if d == 0u64 {
+                    // Resumes enclosing template literal right after `}`
+                    let (next_p, opened) = art_ts_advance_template(src, i + 1)
+                    if opened {
+                        tpl_brace_depths.push(0u64)
+                        prev_non_ws = '{'
+                    } else {
+                        prev_non_ws = '`'
+                    }
+                    pws = 0
+                    pwe = 0
+                    i = next_p
+                    continue
+                }
+                tpl_brace_depths.push(d - 1)
+            }
+            prev_non_ws = '}'
+            pws = 0
+            pwe = 0
+            i += 1
+            continue
+        }
+        if c == '(' {
+            let idx = opens.len()
+            opens.push(i)
+            closes.push(n)
+            open_idx_stack.push(idx)
+            prev_non_ws = '('
+            pws = 0
+            pwe = 0
+            i += 1
+            continue
+        }
+        if c == ')' {
+            if (try open_idx_stack.pop()) is .Ok(idx) {
+                closes[idx] = i + 1
+            }
+            prev_non_ws = ')'
+            pws = 0
+            pwe = 0
+            i += 1
+            continue
+        }
+        if art_jsx_is_ident_start(c) {
+            let ws = i
+            while i < n && art_jsx_is_ident_char(src.byte(i)) { i += 1 }
+            pws = ws
+            pwe = i
+            prev_non_ws = src.byte(i - 1)
+            continue
+        }
+        if !art_jsx_is_ws(c) {
+            prev_non_ws = c
+            pws = 0
+            pwe = 0
+        }
+        i += 1
+    }
+    (opens, closes)
+}
+
+priv fn art_ts_lookup_paren_close(
+    opens: Vec<u64>,
+    closes: Vec<u64>,
+    start_cursor: u64,
+    paren_pos: u64,
+    fallback: u64,
+) -> (u64, u64) {
+    let idx = start_cursor
+    let m = opens.len()
+    while idx < m && opens[idx] < paren_pos { idx += 1 }
+    if idx < m && opens[idx] == paren_pos {
+        (closes[idx], idx)
+    } else {
+        (fallback, idx)
+    }
+}
+
+/// Bounded fast scan for matching `)` within `budget` bytes of `paren_pos`.
+/// Returns `.Some(close_pos + 1)` on success, or `.None` if the `(` spans further than `budget`
+/// (in which case caller lazily builds the O(N) paren table once to guarantee O(N) worst-case).
+priv fn art_ts_find_paren_close_bounded(src: str, paren_pos: u64, budget: u64) -> Option<u64> {
+    let n = src.len()
+    let lim = if paren_pos + budget < n { paren_pos + budget } else { n }
+    let depth: u64 = 1
+    let i = paren_pos + 1
+    while i < lim {
+        let c = src.byte(i)
+        if c == '(' { depth += 1; i += 1; continue }
+        if c == ')' {
+            depth -= 1
+            if depth == 0u64 { return .Some(i + 1) }
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' { i = art_jsx_skip_quoted(src, i); continue }
+        if c == '`' { i = art_jsx_skip_template(src, i); continue }
+        if c == '/' {
+            if art_jsx_try_skip_comment(src, i) is .Some(ce) { i = ce; continue }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn art_ts_is_arrow_prefix_kw(src: str, s: u64, e: u64) -> bool {
+    if e <= s { return false }
+    let wlen = e - s
+    if wlen < 2u64 || wlen > 7u64 { return false }
+    let c0 = src.byte(s)
+    if c0 == 'a' {
+        return wlen == 5u64 && (std.text.matches_at(src, s, "async") || std.text.matches_at(src, s, "await"))
+    }
+    if c0 == 'r' { return wlen == 6u64 && std.text.matches_at(src, s, "return") }
+    if c0 == 't' {
+        return (wlen == 5u64 && std.text.matches_at(src, s, "throw"))
+            || (wlen == 6u64 && std.text.matches_at(src, s, "typeof"))
+    }
+    if c0 == 'c' { return wlen == 4u64 && std.text.matches_at(src, s, "case") }
+    if c0 == 'e' { return wlen == 4u64 && std.text.matches_at(src, s, "else") }
+    if c0 == 'y' { return wlen == 5u64 && std.text.matches_at(src, s, "yield") }
+    if c0 == 'i' { return wlen == 2u64 && std.text.matches_at(src, s, "in") }
+    if c0 == 'o' { return wlen == 2u64 && std.text.matches_at(src, s, "of") }
+    if c0 == 'v' { return wlen == 4u64 && std.text.matches_at(src, s, "void") }
+    if c0 == 'd' {
+        return (wlen == 6u64 && std.text.matches_at(src, s, "delete"))
+            || (wlen == 7u64 && std.text.matches_at(src, s, "default"))
+    }
+    if c0 == 'n' { return wlen == 3u64 && std.text.matches_at(src, s, "new") }
+    false
+}
+
+priv fn art_ts_is_stmt_kw(src: str, s: u64, e: u64) -> bool {
+    if e <= s { return false }
+    let wlen = e - s
+    if wlen < 2u64 || wlen > 6u64 { return false }
+    let c0 = src.byte(s)
+    if c0 == 'i' { return wlen == 2u64 && std.text.matches_at(src, s, "if") }
+    if c0 == 'w' {
+        return (wlen == 5u64 && std.text.matches_at(src, s, "while"))
+            || (wlen == 4u64 && std.text.matches_at(src, s, "with"))
+    }
+    if c0 == 'f' { return wlen == 3u64 && std.text.matches_at(src, s, "for") }
+    if c0 == 's' { return wlen == 6u64 && std.text.matches_at(src, s, "switch") }
+    false
+}
+
+priv fn art_ts_resolve_paren_close(
+    src: str,
+    paren_pos: u64,
+    mut parens_built: bool,
+    mut opens: Vec<u64>,
+    mut closes: Vec<u64>,
+    mut cursor: u64,
+) -> u64 {
+    if !parens_built {
+        if art_ts_find_paren_close_bounded(src, paren_pos, 256u64) is .Some(cp) {
+            return cp
+        }
+        let (o, cl) = art_ts_build_paren_matches(src)
+        opens = o
+        closes = cl
+        parens_built = true
+        cursor = 0u64
+    }
+    let (cp, next_cur) = art_ts_lookup_paren_close(opens, closes, cursor, paren_pos, src.len())
+    cursor = next_cur
+    cp
+}
+
+priv fn art_ts_is_arrow_after_paren(
+    src: str,
+    paren_pos: u64,
+    mut parens_built: bool,
+    mut opens: Vec<u64>,
+    mut closes: Vec<u64>,
+    mut cursor: u64,
+) -> bool {
+    let n = src.len()
+    if paren_pos >= n || src.byte(paren_pos) != '(' { return false }
+    let close_p = art_ts_resolve_paren_close(src, paren_pos, mut parens_built, mut opens, mut closes, mut cursor)
+    let after = art_jsx_skip_ws_and_comments(src, close_p)
+    if after + 1u64 < n && src.byte(after) == '=' && src.byte(after + 1) == '>' {
+        return true
+    }
+    if after < n && src.byte(after) == ':' {
+        let rt_end = art_ts_skip_type(src, after + 1, .ReturnType)
+        let after_rt = art_jsx_skip_ws_and_comments(src, rt_end)
+        if after_rt + 1u64 < n && src.byte(after_rt) == '=' && src.byte(after_rt + 1) == '>' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn art_ts_is_modifier_kw_range(src: str, s: u64, e: u64) -> bool {
+    if e <= s { return false }
+    let wlen = e - s
+    if wlen < 6u64 || wlen > 9u64 { return false }
+    let c0 = src.byte(s)
+    if c0 == 'p' {
+        return (wlen == 6u64 && std.text.matches_at(src, s, "public"))
+            || (wlen == 7u64 && std.text.matches_at(src, s, "private"))
+            || (wlen == 9u64 && std.text.matches_at(src, s, "protected"))
+    }
+    if c0 == 'r' { return wlen == 8u64 && std.text.matches_at(src, s, "readonly") }
+    if c0 == 'o' { return wlen == 8u64 && std.text.matches_at(src, s, "override") }
+    if c0 == 'a' { return wlen == 8u64 && std.text.matches_at(src, s, "abstract") }
+    false
+}
+
+priv fn art_ts_skip_postfix_ts(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    if i < n && src.byte(i) == '<' {
+        if art_ts_try_skip_type_args(src, i) is .Some(after_gt) {
+            let k = art_jsx_skip_ws_and_comments(src, after_gt)
+            if k < n && (src.byte(k) == '(' || src.byte(k) == '`') {
+                i = after_gt
+            }
+        }
+    }
+    if i < n && src.byte(i) == '!' && (i + 1u64 >= n || src.byte(i + 1) != '=') {
+        i += 1
+    }
+    i
+}
+
+priv fn art_ts_skip_binding_ann(src: str, pos: u64, mut top: ArtTsFrame) -> (u64, bool) {
+    let n = src.len()
+    if top.kind == .ParenParams && !top.in_default_expr {
+        let j = art_jsx_skip_ws_and_comments(src, pos)
+        if j + 1u64 < n && src.byte(j) == '?' && src.byte(j + 1) == ':' {
+            return (art_ts_skip_type(src, j + 2, .ParamType), true)
+        }
+        if j < n && src.byte(j) == '?' {
+            let k = art_jsx_skip_ws_and_comments(src, j + 1)
+            if k < n && (src.byte(k) == ',' || src.byte(k) == ')' || src.byte(k) == '=') {
+                return (j + 1, true)
+            }
+        }
+        if j < n && src.byte(j) == ':' {
+            return (art_ts_skip_type(src, j + 1, .ParamType), true)
+        }
+        return (pos, false)
+    }
+    if top.expect_var_binding {
+        let j = art_jsx_skip_ws_and_comments(src, pos)
+        let next = if j + 1u64 < n && src.byte(j) == '!' && src.byte(j + 1) == ':' {
+            art_ts_skip_type(src, j + 2, .VarType)
+        } else if j < n && src.byte(j) == ':' {
+            art_ts_skip_type(src, j + 1, .VarType)
+        } else {
+            pos
+        }
+        top.expect_var_binding = false
+        return (next, true)
+    }
+    (pos, false)
+}
+
+priv fn art_ts_erase_types(src: str) -> str {
+    let n = src.len()
+    let parens_built = false
+    let opens: Vec<u64> = []
+    let closes: Vec<u64> = []
+    let paren_cursor: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(n)
+    let stack: Vec<ArtTsFrame> = []
+    let top = art_ts_frame_new(.Root, false)
+    let prev_non_ws: u8 = 0u8
+    let pws: u64 = 0
+    let pwe: u64 = 0
+    let prev_was_dot = false
+    let after_function_kw = false
+    let in_class_header = false
+    let emit_from: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        let c = src.byte(i)
+
+        // 1. Run-skip horizontal whitespace (zero state changes)
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            while i < n {
+                let b = src.byte(i)
+                if b != ' ' && b != '\t' && b != '\r' { break }
+                i += 1
+            }
+            continue
+        }
+
+        // 2. Identifiers (most frequent token in JS/TS)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' {
+            // Block-scoped `interface` / `type` / `declare` declarations
+            if (c == 'i' || c == 't' || c == 'd')
+                && (top.kind == .Root || top.kind == .BraceBlock)
+                && (prev_non_ws == 0u8 || prev_non_ws == ';' || prev_non_ws == '{' || prev_non_ws == '}')
+            {
+                if art_ts_try_skip_decl(src, i) is .Some(next_i) {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    out.push_byte('\n')
+                    i = next_i
+                    emit_from = i
+                    prev_non_ws = ';'
+                    pws = 0
+                    pwe = 0
+                    prev_was_dot = false
+                    continue
+                }
+            }
+
+            let ws = i
+            i += 1
+            while i < n {
+                let b = src.byte(i)
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$') {
+                    break
+                }
+                i += 1
+            }
+            let we = i
+            let wlen = we - ws
+            let had_dot = prev_non_ws == '.'
+
+            // Postfix `as Type` / `satisfies Type`
+            if !had_dot && ((c == 'a' && wlen == 2u64 && std.text.matches_at(src, ws, "as"))
+                || (c == 's' && wlen == 9u64 && std.text.matches_at(src, ws, "satisfies")))
+                && art_ts_can_follow_expr(src, prev_non_ws, pws, pwe)
+            {
+                let j = art_jsx_skip_ws_and_comments(src, we)
+                if j < n {
+                    let jc = src.byte(j)
+                    if jc != ':' && jc != '=' && jc != ')' && jc != '}' && jc != ']' && jc != ',' && jc != ';' {
+                        art_jsx_flush(mut out, src, emit_from, ws)
+                        i = art_ts_skip_type(src, j, .AsType)
+                        emit_from = i
+                        continue
+                    }
+                }
+            }
+
+            // Ultra-fast expression path: inside object literals, call args, and array literals
+            // (with no active class/function header), only `function`/`class` or attached `<`/`!` matter!
+            if !after_function_kw && !in_class_header
+                && (top.kind == .BraceOther || top.kind == .ParenOther || top.kind == .Bracket)
+            {
+                if !had_dot {
+                    if c == 'f' && wlen == 8u64 && std.text.matches_at(src, ws, "function") {
+                        after_function_kw = true
+                    } else if c == 'c' && wlen == 5u64 && std.text.matches_at(src, ws, "class") {
+                        in_class_header = true
+                    }
+                }
+                prev_non_ws = src.byte(we - 1)
+                pws = ws
+                pwe = we
+                prev_was_dot = had_dot
+                if i < n {
+                    let nb = src.byte(i)
+                    if (nb == '<' || nb == '!') && !art_ts_is_expr_kw_range(src, ws, we) {
+                        let after_pf = art_ts_skip_postfix_ts(src, i)
+                        if after_pf > i {
+                            art_jsx_flush(mut out, src, emit_from, i)
+                            i = after_pf
+                            emit_from = i
+                        }
+                    }
+                }
+                continue
+            }
+
+            // `class ... implements A, B {`
+            if in_class_header && c == 'i' && wlen == 10u64 && std.text.matches_at(src, ws, "implements") {
+                let p = we
+                while p < n && src.byte(p) != '{' {
+                    if src.byte(p) == '<' {
+                        p = art_ts_try_skip_type_args(src, p) ?? (p + 1)
+                        continue
+                    }
+                    p += 1
+                }
+                art_jsx_flush(mut out, src, emit_from, ws)
+                i = p
+                emit_from = i
+                continue
+            }
+
+            // Access / readonly modifiers (guarded by context FIRST)
+            if !had_dot && wlen >= 6u64 && wlen <= 9u64
+                && ((top.kind == .ParenParams && !top.in_default_expr)
+                    || (top.kind == .BraceClass && (prev_non_ws == '{' || prev_non_ws == ';' || prev_non_ws == '}'
+                        || art_ts_is_modifier_kw_range(src, pws, pwe)
+                        || art_jsx_range_eq(src, pws, pwe, "static"))))
+                && art_ts_is_modifier_kw_range(src, ws, we)
+            {
+                let j = art_jsx_skip_ws_and_comments(src, we)
+                if j < n && (art_jsx_is_ident_start(src.byte(j)) || src.byte(j) == '[' || src.byte(j) == '#') {
+                    art_jsx_flush(mut out, src, emit_from, ws)
+                    i = j
+                    emit_from = i
+                    pws = ws
+                    pwe = we
+                    prev_was_dot = false
+                    continue
+                }
+            }
+
+            // Variable declaration keyword (`const`, `let`, `var`)
+            if !had_dot
+                && ((c == 'c' && wlen == 5u64 && std.text.matches_at(src, ws, "const"))
+                    || (c == 'l' && wlen == 3u64 && std.text.matches_at(src, ws, "let"))
+                    || (c == 'v' && wlen == 3u64 && std.text.matches_at(src, ws, "var")))
+            {
+                let j = art_jsx_skip_ws_and_comments(src, we)
+                if j < n && (art_jsx_is_ident_start(src.byte(j)) || src.byte(j) == '{' || src.byte(j) == '[') {
+                    top.expect_var_binding = true
+                    top.in_var_stmt = true
+                    prev_non_ws = src.byte(we - 1)
+                    pws = ws
+                    pwe = we
+                    prev_was_dot = false
+                    continue
+                }
+            }
+
+            if !had_dot && c == 'f' && wlen == 8u64 && std.text.matches_at(src, ws, "function") {
+                after_function_kw = true
+            }
+            if !had_dot && c == 'c' && wlen == 5u64 && std.text.matches_at(src, ws, "class") {
+                in_class_header = true
+            }
+
+            prev_non_ws = src.byte(we - 1)
+            pws = ws
+            pwe = we
+            prev_was_dot = had_dot
+
+            let need_binding = (top.kind == .ParenParams && !top.in_default_expr) || top.expect_var_binding
+            let next_b = if i < n { src.byte(i) } else { 0u8 }
+            let has_postfix_c = next_b == '<' || next_b == '!'
+
+            if !after_function_kw && !in_class_header && !need_binding && !has_postfix_c && top.kind != .BraceClass {
+                continue
+            }
+
+            let is_kw = art_ts_is_expr_kw_range(src, ws, we)
+
+            // 1. Generic params on `function foo<T>(...)`
+            if after_function_kw {
+                let j = art_jsx_skip_ws_and_comments(src, i)
+                if j < n && src.byte(j) == '<' {
+                    if art_ts_try_skip_type_args(src, j) is .Some(after_gt) {
+                        let k = art_jsx_skip_ws_and_comments(src, after_gt)
+                        if k < n && src.byte(k) == '(' {
+                            art_jsx_flush(mut out, src, emit_from, i)
+                            i = after_gt
+                            emit_from = i
+                            continue
+                        }
+                    }
+                }
+            }
+            // 2. Generics on `class Box<T> extends Base<U> {`
+            if in_class_header {
+                let j = art_jsx_skip_ws_and_comments(src, i)
+                if j < n && src.byte(j) == '<' {
+                    if art_ts_try_skip_type_args(src, j) is .Some(after_gt) {
+                        art_jsx_flush(mut out, src, emit_from, i)
+                        i = after_gt
+                        emit_from = i
+                        continue
+                    }
+                }
+            }
+            // 3 & 4. Parameter or variable binding type annotation
+            if need_binding && !is_kw {
+                let (next_pos, handled_b) = art_ts_skip_binding_ann(src, i, mut top)
+                if handled_b {
+                    if next_pos > i {
+                        art_jsx_flush(mut out, src, emit_from, i)
+                        i = next_pos
+                        emit_from = i
+                    }
+                    continue
+                }
+            }
+            // 5. Class field type annotation or generic method `<T>(` directly inside `BraceClass`
+            if top.kind == .BraceClass && !is_kw {
+                let j = art_jsx_skip_ws_and_comments(src, i)
+                if j < n && src.byte(j) == '<' {
+                    if art_ts_try_skip_type_args(src, j) is .Some(after_gt) {
+                        let k = art_jsx_skip_ws_and_comments(src, after_gt)
+                        if k < n && src.byte(k) == '(' {
+                            art_jsx_flush(mut out, src, emit_from, i)
+                            i = after_gt
+                            emit_from = i
+                            continue
+                        }
+                    }
+                }
+                if j + 1u64 < n && (src.byte(j) == '?' || src.byte(j) == '!') && src.byte(j + 1) == ':' {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    i = art_ts_skip_type(src, j + 2, .VarType)
+                    emit_from = i
+                    continue
+                }
+                if j < n && src.byte(j) == ':' {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    i = art_ts_skip_type(src, j + 1, .VarType)
+                    emit_from = i
+                    continue
+                }
+            }
+            // 6 & 7. Directly attached generic call/`new`/tagged-template or non-null `!`
+            if has_postfix_c && !is_kw {
+                let after_pf = art_ts_skip_postfix_ts(src, i)
+                if after_pf > i {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    i = after_pf
+                    emit_from = i
+                }
+            }
+            continue
+        }
+
+        // 3. String literals (SIMD `find_byte2`)
+        if c == '"' || c == '\'' {
+            i = art_jsx_skip_quoted(src, i)
+            prev_non_ws = c
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            continue
+        }
+
+        // 4. High-frequency single-byte punctuation (`,`, `:`, `.`, `\n`)
+        if c == ',' {
+            if top.kind == .ParenParams { top.in_default_expr = false }
+            if top.in_var_stmt { top.expect_var_binding = true }
+            prev_non_ws = ','
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if c == ':' || c == '.' {
+            prev_non_ws = c
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if c == '\n' {
+            if top.in_var_stmt && !top.expect_var_binding && prev_non_ws != ',' && prev_non_ws != '=' {
+                top.in_var_stmt = false
+            }
+            i += 1
+            continue
+        }
+
+        // 5. Numeric literals
+        if c >= '0' && c <= '9' {
+            i += 1
+            while i < n {
+                let b = src.byte(i)
+                if !((b >= '0' && b <= '9') || b == '_' || b == '.') { break }
+                i += 1
+            }
+            prev_non_ws = src.byte(i - 1)
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            continue
+        }
+
+        // 6. Delimiters
+        if c == '{' {
+            let bkind: ArtTsDelimKind = if in_class_header {
+                in_class_header = false
+                .BraceClass
+            } else if top.expect_var_binding || top.kind == .ParenParams {
+                .BraceOther
+            } else if prev_non_ws == ')' || prev_non_ws == '>' || prev_non_ws == ';'
+                || (pwe > pws && (art_jsx_range_eq(src, pws, pwe, "else")
+                    || art_jsx_range_eq(src, pws, pwe, "try")
+                    || art_jsx_range_eq(src, pws, pwe, "finally")
+                    || art_jsx_range_eq(src, pws, pwe, "do")
+                    || art_jsx_range_eq(src, pws, pwe, "static")))
+                || ((prev_non_ws == 0u8 || prev_non_ws == '{' || prev_non_ws == '}') && (top.kind == .Root || top.kind == .BraceBlock))
+            {
+                .BraceBlock
+            } else {
+                .BraceOther
+            }
+            after_function_kw = false
+            stack.push(top)
+            top = art_ts_frame_new(bkind, false)
+            prev_non_ws = '{'
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if c == '}' {
+            let popped = top
+            top = match try stack.pop() { .Ok(f) => f, .Err(_) => art_ts_frame_new(.Root, false) }
+            i += 1
+            prev_was_dot = false
+            if popped.kind == .TemplateExpr {
+                let (next_p, opened) = art_ts_advance_template(src, i)
+                if opened {
+                    stack.push(top)
+                    top = art_ts_frame_new(.TemplateExpr, false)
+                    prev_non_ws = '{'
+                } else {
+                    prev_non_ws = '`'
+                }
+                pws = 0
+                pwe = 0
+                i = next_p
+                continue
+            }
+            prev_non_ws = '}'
+            pws = 0
+            pwe = 0
+            if popped.kind == .BraceOther && ((top.kind == .ParenParams && !top.in_default_expr) || top.expect_var_binding) {
+                let (next_i, _) = art_ts_skip_binding_ann(src, i, mut top)
+                if next_i > i {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    i = next_i
+                    emit_from = i
+                }
+            }
+            continue
+        }
+        if c == '(' {
+            let pkind: ArtTsDelimKind = .ParenOther
+            let is_stmt_p = false
+            if after_function_kw {
+                pkind = .ParenParams
+            } else if pwe > pws && art_ts_is_stmt_kw(src, pws, pwe) {
+                is_stmt_p = true
+            } else if pwe > pws && (pwe - pws) == 5u64 && src.byte(pws) == 'c' && std.text.matches_at(src, pws, "catch") {
+                pkind = .ParenParams
+            } else {
+                let maybe_arrow = prev_non_ws != ')' && prev_non_ws != ']' && prev_non_ws != '}'
+                    && prev_non_ws != '"' && prev_non_ws != '\'' && prev_non_ws != '`'
+                    && !(prev_non_ws >= '0' && prev_non_ws <= '9')
+                    && (pwe == pws || art_ts_is_arrow_prefix_kw(src, pws, pwe))
+                let maybe_method = (top.kind == .BraceClass || top.kind == .BraceOther)
+                    && (prev_non_ws == ']' || (!prev_was_dot && pwe > pws && !art_ts_is_expr_kw_range(src, pws, pwe)))
+                if maybe_arrow || maybe_method {
+                    let close_p = art_ts_resolve_paren_close(
+                        src, i, mut parens_built, mut opens, mut closes, mut paren_cursor,
+                    )
+                    let after = art_jsx_skip_ws_and_comments(src, close_p)
+                    if after + 1u64 < n && src.byte(after) == '=' && src.byte(after + 1) == '>' {
+                        pkind = .ParenParams
+                    } else if after < n && src.byte(after) == ':' {
+                        let rt_end = art_ts_skip_type(src, after + 1, .ReturnType)
+                        let after_rt = art_jsx_skip_ws_and_comments(src, rt_end)
+                        if (after_rt + 1u64 < n && src.byte(after_rt) == '=' && src.byte(after_rt + 1) == '>')
+                            || (after_rt < n && src.byte(after_rt) == '{' && maybe_method)
+                        {
+                            pkind = .ParenParams
+                        }
+                    } else if after < n && src.byte(after) == '{' && maybe_method {
+                        pkind = .ParenParams
+                    }
+                }
+            }
+            after_function_kw = false
+            stack.push(top)
+            top = art_ts_frame_new(pkind, is_stmt_p)
+            prev_non_ws = '('
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if c == ')' {
+            let popped = top
+            top = match try stack.pop() { .Ok(f) => f, .Err(_) => art_ts_frame_new(.Root, false) }
+            prev_non_ws = ')'
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            if popped.kind == .ParenParams {
+                let j = art_jsx_skip_ws_and_comments(src, i)
+                if j < n && src.byte(j) == ':' {
+                    let rt_end = art_ts_skip_type(src, j + 1, .ReturnType)
+                    let after_rt = art_jsx_skip_ws_and_comments(src, rt_end)
+                    if after_rt < n && (src.byte(after_rt) == '{' || (after_rt + 1u64 < n && src.byte(after_rt) == '=' && src.byte(after_rt + 1) == '>')) {
+                        art_jsx_flush(mut out, src, emit_from, i)
+                        out.push_byte(' ')
+                        i = after_rt
+                        emit_from = i
+                        continue
+                    }
+                }
+            } else if !popped.is_stmt_paren && i < n && (src.byte(i) == '<' || src.byte(i) == '!') {
+                let after_pf = art_ts_skip_postfix_ts(src, i)
+                if after_pf > i {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    i = after_pf
+                    emit_from = i
+                }
+            }
+            continue
+        }
+        if c == '[' {
+            stack.push(top)
+            top = art_ts_frame_new(.Bracket, false)
+            prev_non_ws = '['
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if c == ']' {
+            top = match try stack.pop() { .Ok(f) => f, .Err(_) => art_ts_frame_new(.Root, false) }
+            prev_non_ws = ']'
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            let handled = false
+            let eff_next = i
+            if (top.kind == .ParenParams && !top.in_default_expr) || top.expect_var_binding {
+                let (ni, h) = art_ts_skip_binding_ann(src, i, mut top)
+                eff_next = ni
+                handled = h
+            }
+            if !handled && i < n && (src.byte(i) == '<' || src.byte(i) == '!') {
+                eff_next = art_ts_skip_postfix_ts(src, i)
+            }
+            if eff_next > i {
+                art_jsx_flush(mut out, src, emit_from, i)
+                i = eff_next
+                emit_from = i
+            }
+            continue
+        }
+        if c == '=' {
+            if top.kind == .ParenParams || top.expect_var_binding {
+                let is_eq_op = (i + 1u64 < n && (src.byte(i + 1) == '=' || src.byte(i + 1) == '>'))
+                    || prev_non_ws == '=' || prev_non_ws == '!' || prev_non_ws == '<' || prev_non_ws == '>'
+                if !is_eq_op {
+                    if top.kind == .ParenParams { top.in_default_expr = true }
+                    top.expect_var_binding = false
+                }
+            }
+            prev_non_ws = '='
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if c == ';' {
+            top.in_var_stmt = false
+            top.expect_var_binding = false
+            after_function_kw = false
+            in_class_header = false
+            prev_non_ws = ';'
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if c == '`' {
+            let (next_p, opened) = art_ts_advance_template(src, i + 1)
+            if opened {
+                stack.push(top)
+                top = art_ts_frame_new(.TemplateExpr, false)
+                prev_non_ws = '{'
+            } else {
+                prev_non_ws = '`'
+            }
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i = next_p
+            continue
+        }
+        if c == '/' {
+            if art_jsx_try_skip_comment(src, i) is .Some(ce) {
+                i = ce
+                continue
+            }
+            if art_jsx_can_precede_regex(src, prev_non_ws, pws, pwe) {
+                if art_jsx_skip_regex(src, i) is .Some(re_end) {
+                    prev_non_ws = '/'
+                    pws = 0
+                    pwe = 0
+                    prev_was_dot = false
+                    i = re_end
+                    continue
+                }
+            }
+            prev_non_ws = '/'
+            pws = 0
+            pwe = 0
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        // Generic arrow function `<T,>(x: T) => ...` or `<T extends U>(x: T) => ...`
+        if c == '<' && (prev_non_ws == 0u8 || prev_non_ws == '=' || prev_non_ws == '('
+            || prev_non_ws == '[' || prev_non_ws == ',' || prev_non_ws == ':'
+            || prev_non_ws == '?' || prev_non_ws == ';' || prev_non_ws == '{'
+            || art_ts_is_arrow_prefix_kw(src, pws, pwe))
+        {
+            if art_ts_try_skip_type_args(src, i) is .Some(after_gt) {
+                let k = art_jsx_skip_ws_and_comments(src, after_gt)
+                if k < n && src.byte(k) == '('
+                    && art_ts_is_arrow_after_paren(src, k, mut parens_built, mut opens, mut closes, mut paren_cursor)
+                {
+                    art_jsx_flush(mut out, src, emit_from, i)
+                    i = after_gt
+                    emit_from = i
+                    continue
+                }
+            }
+        }
+
+        prev_non_ws = c
+        pws = 0
+        pwe = 0
+        prev_was_dot = false
+        i += 1
+    }
+
+    if emit_from == 0u64 { return src.clone() }
+    art_jsx_flush(mut out, src, emit_from, n)
+    out.into_str_lossy()
+}
+
+priv fn art_jsx_transform_one_module(path: str, source: str) -> str {
+    let lower = host_ascii_lower(path)
+    if lower.ends_with(".json") {
+        return "module.exports = $source;"
+    }
+    let is_ts = lower.ends_with(".ts") || lower.ends_with(".tsx")
+    let is_jsx = lower.ends_with(".jsx") || lower.ends_with(".tsx")
+    // 1. Merged top-level ESM -> CJS + TS `interface`/`type`/`declare` pass
+    let work = art_jsx_rewrite_esm_and_top_decls(source, is_ts)
+    // 2. Single-pass streaming O(N) JSX -> React.createElement
+    if is_jsx {
+        work = art_jsx_transform(work)
+    }
+    // 3. Single-pass O(N) context-aware TS inline type erasure
+    if is_ts {
+        work = art_ts_erase_types(work)
+    }
+    work
+}
+
+priv const ART_JSX_MODULE_LOADER: str = "const libraries = new Map([[\"react\",\"React\"],[\"react-dom\",\"ReactDOM\"],[\"react-dom/client\",\"ReactDOM\"],[\"lucide\",\"lucide\"],[\"lucide-react\",\"LucideReact\"],[\"chart.js\",\"Chart\"],[\"chart.js/auto\",\"Chart\"],[\"d3\",\"d3\"],[\"three\",\"THREE\"],[\"katex\",\"katex\"],[\"marked\",\"marked\"],[\"mermaid\",\"mermaid\"],[\"recharts\",\"Recharts\"],[\"papaparse\",\"Papa\"],[\"lodash\",\"_\"],[\"pele\",\"pele\"]]);\nconst modules = Object.create(null);\nconst loaded = new Map();\nfunction requireFrom(parent, name) {\n  if (libraries.has(name)) {\n    const api = globalThis[libraries.get(name)];\n    if (!api) throw new Error(\"Add the offline library to the HTML entry: \" + name);\n    return name === \"lucide-react\" ? Object.create(api) : api;\n  }\n  if (name.startsWith(\"./\") || name.startsWith(\"../\")) {\n    const path = parent.split(\"/\");\n    path.pop();\n    for (const segment of name.split(\"/\")) {\n      if (segment === \"\" || segment === \".\") continue;\n      if (segment !== \"..\") path.push(segment);\n      else if (!path.length) throw new Error(\"Invalid artifact import\");\n      else path.pop();\n    }\n    const base = path.join(\"/\");\n    if (base.endsWith(\".css\")) throw new Error(\"Use a <link rel=stylesheet> in the HTML entry for CSS files\");\n    for (const suffix of [\"\", \".ts\", \".tsx\", \".js\", \".jsx\", \".json\", \"/index.ts\", \"/index.tsx\", \"/index.js\", \"/index.jsx\"]) {\n      if (modules[base + suffix]) return load(base + suffix);\n    }\n  }\n  throw new Error(\"Unknown artifact import: \" + name);\n}\nfunction load(name) {\n  if (loaded.has(name)) return loaded.get(name).exports;\n  const mod = {exports:{}};\n  loaded.set(name,mod);\n  try {\n    modules[name](mod,mod.exports,specifier => requireFrom(name,specifier));\n    return mod.exports;\n  } catch (error) {\n    loaded.delete(name);\n    throw error;\n  }\n}\n"
+
+priv fn art_compile_script_cache_key(
+    path: str,
+    source: str,
+    companions: Vec<(str, str)>,
+) -> Result<str, (str, str)> {
+    if !art_is_script_or_module_path(path) {
+        return .Err(("Expected a JavaScript, JSX, TSX or TypeScript source file", "bad_path"))
+    }
+    if companions.len() > 256u64 {
+        return .Err(("Too many companion files", "artifact_too_large"))
+    }
+    let key_buf = std.bytes.Bytes.with_capacity(256)
+    key_buf.push_str(std.json.encode<str>(path))
+    let total_in: u64 = 0
+    for i in 0..companions.len() {
+        let (cn, cs) = companions[i]
+        if cn == path { continue }
+        let sz = cs.len()
+        total_in += sz
+        if sz > ART_DOM_MAX_TEXT_BYTES || total_in > ART_JSX_MAX_INPUT {
+            return .Err(("Scripts are limited to 2 MiB each and 32 MiB per build", "artifact_too_large"))
+        }
+        key_buf.push_str(std.json.encode<str>(cn))
+        key_buf.push_byte(':')
+        key_buf.push_u64(sz)
+        key_buf.push_byte(':')
+        key_buf.push_str(host_sha256_hex(cs))
+        key_buf.push_byte('\n')
+    }
+    let src_sz = source.len()
+    total_in += src_sz
+    if src_sz > ART_DOM_MAX_TEXT_BYTES || total_in > ART_JSX_MAX_INPUT {
+        return .Err(("Scripts are limited to 2 MiB each and 32 MiB per build", "artifact_too_large"))
+    }
+    key_buf.push_str(std.json.encode<str>(path))
+    key_buf.push_byte(':')
+    key_buf.push_u64(src_sz)
+    key_buf.push_byte(':')
+    key_buf.push_str(host_sha256_hex(source))
+    key_buf.push_byte('\n')
+    .Ok(host_sha256_hex(key_buf.view_of()))
+}
+
+priv fn art_compile_script_build(
+    path: str,
+    source: str,
+    companions: Vec<(str, str)>,
+) -> Result<str, (str, str)> {
+    let out = std.bytes.Bytes.with_capacity(source.len() + ART_JSX_MODULE_LOADER.len() + 256)
+    out.push_str("(() => {\n")
+    out.push_str(ART_JSX_MODULE_LOADER)
+    let total_out: u64 = 0
+    for i in 0..companions.len() {
+        let (fnm, fsrc) = companions[i]
+        if fnm == path { continue }
+        let compiled = art_jsx_transform_one_module(fnm, fsrc)
+        total_out += compiled.len()
+        if total_out > ART_JSX_MAX_OUTPUT {
+            return .Err(("Compiled script must fit within 8 MiB", "artifact_too_large"))
+        }
+        out.push_str("modules[")
+        out.push_str(std.json.encode<str>(fnm))
+        out.push_str("] = function(module, exports, require) {\n")
+        out.push_str(compiled)
+        out.push_str("\n};\n")
+    }
+    let main_compiled = art_jsx_transform_one_module(path, source)
+    total_out += main_compiled.len()
+    if total_out > ART_JSX_MAX_OUTPUT {
+        return .Err(("Compiled script must fit within 8 MiB", "artifact_too_large"))
+    }
+    out.push_str("modules[")
+    out.push_str(std.json.encode<str>(path))
+    out.push_str("] = function(module, exports, require) {\n")
+    out.push_str(main_compiled)
+    let fl = host_ascii_lower(path)
+    if fl.ends_with(".jsx") || fl.ends_with(".tsx") {
+        out.push_str("\nif(typeof App!=='undefined')globalThis.__yukiArtifactApp=App;")
+    }
+    out.push_str("\n};\n")
+    out.push_str("globalThis.__yukiArtifactModule = load(")
+    out.push_str(std.json.encode<str>(path))
+    out.push_str(");\n})();")
+    .Ok(out.into_str_lossy())
+}
+
+/// Compiles a `.jsx`/`.tsx`/`.ts`/`.js`/`.mjs` entry + companion modules into a sandboxed
+/// CJS bundle with SHA-256 LRU caching (`compileArtifactScript` in `jsx.ts`).
+pub fn art_compile_script(
+    path: str,
+    source: str,
+    companions: Vec<(str, str)>,
+    mut cache: ArtScriptCache,
+) -> Result<str, (str, str)> {
+    let cache_key = match art_compile_script_cache_key(path, source, companions) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    if art_jsx_cache_get(mut cache, cache_key) is .Some(hit) {
+        return .Ok(hit)
+    }
+    let code = match art_compile_script_build(path, source, companions) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    art_jsx_cache_put(mut cache, cache_key, code)
+    .Ok(code)
+}
+
+/// Compiles or fetches a cached script and returns `(total_len, slice_bytes, cache_key)` for
+/// `[start, min(start + max_len, total_len))` without cloning the full compiled bundle on hits.
+pub fn art_compile_script_chunk(
+    path: str,
+    source: str,
+    companions: Vec<(str, str)>,
+    mut cache: ArtScriptCache,
+    start: u64,
+    max_len: u64,
+) -> Result<(u64, std.bytes.Bytes, str), (str, str)> {
+    let cache_key = match art_compile_script_cache_key(path, source, companions) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    if art_jsx_cache_get_slice(mut cache, cache_key, start, max_len) is .Some((total, chunk)) {
+        return .Ok((total, move chunk, cache_key))
+    }
+    let code = match art_compile_script_build(path, source, companions) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let total = code.len()
+    let end = if start >= total { total } else if start + max_len < total { start + max_len } else { total }
+    let chunk = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0u64 })
+    if start < end {
+        chunk.push_str_range(code, start, end - start)
+    }
+    art_jsx_cache_put_owned(mut cache, cache_key, move code)
+    .Ok((total, move chunk, cache_key))
+}

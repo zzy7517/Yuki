@@ -354,10 +354,30 @@ pub fn SessionPromptFilter.filter(mut pf: SessionPromptFilter, event: SessionEve
     }
 }
 
+priv enum FoldOpenTail {
+    None
+    Text { buf: std.bytes.Bytes }
+    Thinking { buf: std.bytes.Bytes }
+}
+
 priv struct FoldOpenMessage {
     open_id: u64
     message: SessionMessage
     native_id: Option<str>
+    tail: FoldOpenTail
+}
+
+priv fn FoldOpenMessage.flush_tail(mut om: FoldOpenMessage) {
+    let tail = std.mem.replace(mut om.tail, .None)
+    match move tail {
+        .None => (),
+        .Text { buf } => {
+            om.message.content.push(.Text { text: buf.into_str_lossy() })
+        },
+        .Thinking { buf } => {
+            om.message.content.push(.Thinking { thinking: buf.into_str_lossy(), redacted: false })
+        },
+    }
 }
 
 priv struct FoldPendingCall {
@@ -414,8 +434,7 @@ priv fn truncate_str_chars(s: str, max_bytes: u64) -> (str, bool) {
     if s.len() <= max_bytes {
         return (s.clone(), false)
     }
-    let cut = s.floor_char_boundary(max_bytes)
-    (s[0..cut].clone(), true)
+    (host_utf8_prefix(s, max_bytes), true)
 }
 
 /// Native Blood event folder (`fold.ts` + Peek-then-Ack Contract A.5 + Postmortem 130).
@@ -550,7 +569,23 @@ pub fn Fold.confirmed_baseline(f: Fold) -> Option<SessionChargedBaseline> {
 /// Cloned snapshot of the currently streaming assistant message (isolated from live fold state).
 pub fn Fold.streaming(f: Fold) -> Option<SessionMessage> {
     match f.open {
-        .Some(ref_open) => .Some(ref_open.message.clone()),
+        .Some(ref_open) => {
+            let msg = ref_open.message.clone()
+            match ref_open.tail {
+                .None => (),
+                .Text { buf } => {
+                    let copy = std.bytes.Bytes.with_capacity(buf.len())
+                    copy.push_bytes(buf.view_of())
+                    msg.content.push(.Text { text: copy.into_str_lossy() })
+                },
+                .Thinking { buf } => {
+                    let copy = std.bytes.Bytes.with_capacity(buf.len())
+                    copy.push_bytes(buf.view_of())
+                    msg.content.push(.Thinking { thinking: copy.into_str_lossy(), redacted: false })
+                },
+            }
+            .Some(move msg)
+        },
         .None => .None,
     }
 }
@@ -617,6 +652,7 @@ priv fn Fold.take_message_usage(mut f: Fold) -> Option<(SessionUsageCounts, bool
 priv fn Fold.close_open(mut f: Fold, stop_reason: str, error_message: Option<str>) {
     let taken = std.mem.take(mut f.open)
     let .Some(open_msg) = taken else { return }
+    open_msg.flush_tail()
     let msg = open_msg.message
     msg.model = f.model.clone()
     let has_tool_call = for blk in msg.content {
@@ -664,6 +700,7 @@ priv fn Fold.ensure_open(mut f: Fold, native_id: Option<str>, at_ms: i64) {
                     open_id: om.open_id,
                     message: om.message,
                     native_id: .Some(owned_nid),
+                    tail: om.tail,
                 })
             }
         }
@@ -691,7 +728,7 @@ priv fn Fold.ensure_open(mut f: Fold, native_id: Option<str>, at_ms: i64) {
         cache_write_1h: .None,
         timestamp_ms: ts,
     }
-    f.open = .Some(FoldOpenMessage { open_id: oid, message: move msg, native_id: native_id.clone() })
+    f.open = .Some(FoldOpenMessage { open_id: oid, message: move msg, native_id: native_id.clone(), tail: .None })
 }
 
 /// Inserts a user/steer message, cutting any open streaming assistant message first (`fold.ts` `user`).
@@ -721,12 +758,12 @@ pub fn Fold.user(mut f: Fold, text: str, at_ms: i64) -> SessionMessage {
     msg
 }
 
-priv fn Fold.keep_usage(mut f: Fold, move delta: SessionUsageDelta) {
+priv fn Fold.keep_usage(mut f: Fold, move delta: SessionUsageDelta, from_derived: bool) {
     // The transcript may still need a sum after some of these rows have been acknowledged.
     f.message_usage.push(delta.clone())
     if delta.usage.total_tokens > 0 || (delta.usage.reasoning ?? 0) > 0 || delta.provider_cost.is_some() {
         f.had_usage_in_turn = true
-        if f.first_pending_seq is .None {
+        if !from_derived && f.first_pending_seq is .None {
             f.first_pending_seq = .Some(delta.seq)
         }
         f.pending_deltas.push(move delta)
@@ -822,7 +859,7 @@ priv fn Fold.record_usage(
             span_id: span_id.clone(),
             at_ms,
         }
-        f.keep_usage(move delta)
+        f.keep_usage(move delta, parent_override.is_some())
     }
 
     if total_opt is .Some(tot) {
@@ -871,7 +908,7 @@ priv fn Fold.record_usage(
             span_id: span_id.clone(),
             at_ms,
         }
-        f.keep_usage(move delta)
+        f.keep_usage(move delta, parent_override.is_some())
     }
 }
 
@@ -879,42 +916,63 @@ priv fn Fold.append_text(mut f: Fold, text: str, message_id: Option<str>, at_ms:
     f.ensure_open(message_id, at_ms)
     let cur = std.mem.take(mut f.open)
     let .Some(om) = cur else { return }
-    let msg = om.message
-    let merged = false
-    if !msg.content.is_empty() {
-        let last_idx = msg.content.len() - 1
-        if msg.content[last_idx] is .Text { text: prev } {
-            let combined = prev.clone()
-            combined.push(text)
-            msg.content[last_idx] = .Text { text: combined }
-            merged = true
-        }
+    let tail = std.mem.replace(mut om.tail, .None)
+    match move tail {
+        .Text { buf } => {
+            buf.push_str(text)
+            om.tail = .Text { buf: move buf }
+        },
+        other => {
+            om.tail = move other
+            om.flush_tail()
+            let cap = if text.len() > 256u64 { text.len() } else { 256u64 }
+            let buf = std.bytes.Bytes.with_capacity(cap)
+            buf.push_str(text)
+            om.tail = .Text { buf: move buf }
+        },
     }
-    if !merged {
-        msg.content.push(.Text { text: text.clone() })
-    }
-    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+    f.open = .Some(move om)
+}
+
+priv fn Fold.append_image(mut f: Fold, mime_type: str, data: str, message_id: Option<str>, at_ms: i64) {
+    if data.is_empty() { return }
+    f.ensure_open(message_id, at_ms)
+    let cur = std.mem.take(mut f.open)
+    let .Some(om) = cur else { return }
+    om.flush_tail()
+    om.message.content.push(.Image {
+        mime_type: if mime_type.is_empty() { "image/png" } else { mime_type.clone() },
+        data: data.clone(),
+    })
+    f.open = .Some(move om)
 }
 
 priv fn Fold.append_thinking(mut f: Fold, text: str, redacted: bool, message_id: Option<str>, at_ms: i64) {
     f.ensure_open(message_id, at_ms)
     let cur = std.mem.take(mut f.open)
     let .Some(om) = cur else { return }
-    let msg = om.message
-    let merged = false
-    if !redacted && !msg.content.is_empty() {
-        let last_idx = msg.content.len() - 1
-        if msg.content[last_idx] is .Thinking { thinking: prev, redacted: was_redacted } {
-            let combined = prev.clone()
-            combined.push(text)
-            msg.content[last_idx] = .Thinking { thinking: combined, redacted: was_redacted }
-            merged = true
-        }
+    if redacted {
+        om.flush_tail()
+        om.message.content.push(.Thinking { thinking: text.clone(), redacted: true })
+        f.open = .Some(move om)
+        return
     }
-    if !merged {
-        msg.content.push(.Thinking { thinking: text.clone(), redacted })
+    let tail = std.mem.replace(mut om.tail, .None)
+    match move tail {
+        .Thinking { buf } => {
+            buf.push_str(text)
+            om.tail = .Thinking { buf: move buf }
+        },
+        other => {
+            om.tail = move other
+            om.flush_tail()
+            let cap = if text.len() > 256u64 { text.len() } else { 256u64 }
+            let buf = std.bytes.Bytes.with_capacity(cap)
+            buf.push_str(text)
+            om.tail = .Thinking { buf: move buf }
+        },
     }
-    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+    f.open = .Some(move om)
 }
 
 priv fn Fold.call_started(mut f: Fold, call_id: str, tool: str, input: Option<str>, at_ms: i64) {
@@ -923,13 +981,13 @@ priv fn Fold.call_started(mut f: Fold, call_id: str, tool: str, input: Option<st
     let (norm_name, norm_args) = session_normalize_tool_call(f.runtime, tool, args)
     let cur = std.mem.take(mut f.open)
     let .Some(om) = cur else { return }
-    let msg = om.message
-    msg.content.push(.ToolCall {
+    om.flush_tail()
+    om.message.content.push(.ToolCall {
         id: call_id.clone(),
         name: norm_name.clone(),
         arguments_json: norm_args.clone(),
     })
-    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+    f.open = .Some(move om)
     f.pending_calls.insert(call_id.clone(), FoldPendingCall {
         raw_name: tool.clone(),
         name: norm_name,
@@ -966,7 +1024,7 @@ priv fn Fold.call_input(mut f: Fold, call_id: str, input: str) {
             break
         }
     }
-    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id, tail: om.tail })
 }
 
 priv fn Fold.open_has_call(f: Fold, call_id: str) -> bool {
@@ -1184,6 +1242,9 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
         .TextDelta { text, message_id } => {
             f.append_text(text, message_id, event.received_at_ms)
         },
+        .ImageDelta { mime_type, data, message_id } => {
+            f.append_image(mime_type, data, message_id, event.received_at_ms)
+        },
         .Reasoning { text, redacted, empty, message_id } => {
             if !empty {
                 let body = if redacted { "" } else { text }
@@ -1195,6 +1256,9 @@ pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
         },
         .ToolCallInput { call_id, input } => {
             f.call_input(call_id, input)
+        },
+        .ToolCallInputDelta { call_id, delta } => {
+            f.call_input(call_id, delta)
         },
         .ToolCallEnded { call_id, parts, failed, exit_code } => {
             if f.open_has_call(call_id) {
@@ -1570,6 +1634,7 @@ pub fn Fold.push_assistant_image(mut f: Fold, mime_type: str, data: str, at_ms: 
             FoldOpenMessage {
                 open_id: f.next_open_id,
                 native_id: .None,
+                tail: .None,
                 message: SessionMessage {
                     role: .Assistant, content: [], api: "messages", provider: f.runtime.clone(),
                     model: f.model.clone(), stop_reason: "stop", error_message: .None,
@@ -1580,6 +1645,7 @@ pub fn Fold.push_assistant_image(mut f: Fold, mime_type: str, data: str, at_ms: 
             }
         },
     }
+    open_msg.flush_tail()
     open_msg.message.content.push(.Image { mime_type: mime_type.clone(), data: data.clone() })
     f.open = .Some(move open_msg)
 }
@@ -1763,33 +1829,38 @@ pub fn SessionMessage.to_agent_message_json(msg: SessionMessage) -> str {
             if msg.tool_call_id is .Some(cid) { w.field_str("toolCallId", cid) }
             if msg.tool_name is .Some(tn) { w.field_str("toolName", tn) }
             w.field_bool("isError", msg.is_error)
-            if msg.exit_code is .Some(ec) { w.field_i64("exitCode", ec) }
-            if !msg.child_steps.is_empty() {
-                w.key("childSteps")
-                w.begin_array()
-                for cs in msg.child_steps {
-                    match cs {
-                        .Text { text } => {
-                            w.begin_object()
-                            w.field_str("kind", "text")
-                            w.field_str("text", text)
-                            w.end_object()
-                        },
-                        .Tool { id, name, input, status, output, output_truncated, exit_code } => {
-                            w.begin_object()
-                            w.field_str("kind", "tool")
-                            w.field_str("id", id)
-                            w.field_str("name", name)
-                            if input is .Some(inp) { w.field_str("input", inp) }
-                            w.field_str("status", status)
-                            if output is .Some(outp) { w.field_str("output", outp) }
-                            if output_truncated { w.field_bool("outputTruncated", true) }
-                            if exit_code is .Some(ec) { w.field_i64("exitCode", ec) }
-                            w.end_object()
-                        },
+            if msg.exit_code.is_some() || !msg.child_steps.is_empty() {
+                w.key("details")
+                w.begin_object()
+                if msg.exit_code is .Some(ec) { w.field_i64("exitCode", ec) }
+                if !msg.child_steps.is_empty() {
+                    w.key("children")
+                    w.begin_array()
+                    for cs in msg.child_steps {
+                        match cs {
+                            .Text { text } => {
+                                w.begin_object()
+                                w.field_str("kind", "text")
+                                w.field_str("text", text)
+                                w.end_object()
+                            },
+                            .Tool { id, name, input, status, output, output_truncated, exit_code } => {
+                                w.begin_object()
+                                w.field_str("kind", "tool")
+                                w.field_str("id", id)
+                                w.field_str("name", name)
+                                if input is .Some(inp) { w.field_str("input", inp) }
+                                w.field_str("status", status)
+                                if output is .Some(outp) { w.field_str("output", outp) }
+                                if output_truncated { w.field_bool("outputTruncated", true) }
+                                if exit_code is .Some(ec) { w.field_i64("exitCode", ec) }
+                                w.end_object()
+                            },
+                        }
                     }
+                    w.end_array()
                 }
-                w.end_array()
+                w.end_object()
             }
         },
     }

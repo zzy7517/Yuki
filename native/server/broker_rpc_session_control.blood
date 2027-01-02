@@ -920,23 +920,9 @@ priv fn broker_handle_session_control(
                 },
             }
         } else if op == "compact" {
-            let can_compact = match session.engine { .Some(eng) => eng.supports_compact, .None => false }
-            if dkind == .Acp && can_compact {
-                if std.mem.take(mut session.engine) is .Some(eng) {
-                    let _ = eng.context.compact_now(now_ms)
-                    session.engine = .Some(move eng)
-                }
-                let rseq = session.next_seq
-                session.next_seq += 1
-                let _ = session.ring.push(rseq, broker_raw_request_json(session_id, rseq, now_ms, ctrl_req_id, "toRuntime", "compact", .None))
-                let resp_seq = session.next_seq
-                session.next_seq += 1
-                let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "compacted"))
-                target_seq = resp_seq
-                result_json = "{\"kind\":\"compacted\"}"
-            } else {
-                result_json = broker_told_outcome_json("rejected", target_seq, .Some(ctrl_req_id), .Some("unsupported"), .Some("runtime does not support compact"))
-            }
+            // Lody `compaction` only declares activity notifications; never fabricate a fake
+            // local-only `compacted` reply without a real agent compact transport.
+            result_json = broker_told_outcome_json("rejected", target_seq, .Some(ctrl_req_id), .Some("unsupported"), .Some("runtime does not support compact"))
         } else if op == "goalSet" || op == "goalRead" || op == "goalClear" {
             let can_goal = match session.engine { .Some(eng) => eng.supports_goal, .None => false }
             let active_tid: Option<str> = match session.engine { .Some(eng) => eng.active_turn_id.clone(), .None => .None }
@@ -1079,7 +1065,7 @@ priv fn broker_handle_session_control(
                 rw.begin_object()
                 rw.field_str("kind", "rejected")
                 rw.field_str("code", "invalid_approval")
-                rw.field_str("reason", "approval requires explicit requestId, turnId, and decision (allow_once|reject_once|cancel)")
+                rw.field_str("reason", "approval requires explicit requestId, turnId, and non-empty decision")
                 rw.end_object()
                 broker_send_result(mut state, mut client, req_id, rw.finish())
                 return
@@ -1236,10 +1222,6 @@ priv fn broker_handle_session_control(
                     return
                 }
             } else {
-            if std.mem.take(mut session.engine) is .Some(eng) {
-                let _ = eng.cancel_active_turn()
-                session.engine = .Some(move eng)
-            }
             session.pending_requests.clear()
             if dkind == .Acp {
                 if kill_pg {
@@ -1247,15 +1229,15 @@ priv fn broker_handle_session_control(
                         let (receipt, evs) = acp.cancel_and_reap(mut state.driver_registry, "aborted", 150u64)
                         produced_driver_events = move evs
                         session.acp_child = .None
-                        session.dead = true
-                        session.running = false
-                        session.died_at_ms = .Some(now_ms)
                         session.reason = .Some("aborted")
-                        broker_mark_session_dispatches_finished(mut state, session_id, "aborted", .Some("aborted"), session.ring.last_seq)
                         disposed_now = true
                         result_json = receipt.to_json()
                     }
                 } else if drivers.take_acp(session_id) is .Some(acp) {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        let _ = eng.cancel_active_turn()
+                        session.engine = .Some(move eng)
+                    }
                     let (cleared, evs) = acp.send_graceful_cancel()
                     drivers.insert_acp(session_id, move acp)
                     produced_driver_events = move evs
@@ -1267,6 +1249,10 @@ priv fn broker_handle_session_control(
                     result_json = rw.finish()
                 }
             } else {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    let _ = eng.cancel_active_turn()
+                    session.engine = .Some(move eng)
+                }
                 result_json = "{\"kind\":\"accepted\"}"
             }
             }
@@ -1304,12 +1290,8 @@ priv fn broker_handle_session_control(
             session.next_seq += 1
             let _ = session.ring.push(resp_seq, broker_raw_response_json(session_id, resp_seq, now_ms, ctrl_req_id, "disposed"))
             target_seq = resp_seq
-            session.dead = true
-            session.running = false
-            session.died_at_ms = .Some(now_ms)
             session.reason = .Some("disposed")
             session.pending_requests.clear()
-            broker_mark_session_dispatches_finished(mut state, session_id, "aborted", .Some("disposed"), resp_seq)
             if session.read_to >= said_before {
                 session.read_to = session.ring.last_seq
             }
@@ -1328,25 +1310,49 @@ priv fn broker_handle_session_control(
         if op_id_opt is .Some(op_id) {
             broker_op_cache_put(mut session, op_id, fingerprint, result_json.clone())
         }
-        let last_seq_after = session.ring.last_seq
         let dispose_host_id = session.host_id.clone()
+        let dispose_reason = session.reason.clone() ?? "disposed"
         state.sessions.insert(session_id.clone(), move session)
         if disposed_now {
             let dispose_bridge_ids = state.mcp_bridges.bridge_ids_for_host(dispose_host_id)
             if !dispose_bridge_ids.is_empty() {
-                let end_n = state.mcp_bridges.end_session(dispose_bridge_ids, .Some("disposed"))
+                let end_n = state.mcp_bridges.end_session(dispose_bridge_ids, .Some(dispose_reason.clone()))
                 broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
             }
         }
 
+        // Ingest any produced `.TurnEnded`/`.Exited` driver events BEFORE marking `session.running = false`
+        // so `broker_ingest_driver_events` records `.TurnEnded` into `BrokerRing`, `Fold`, and final `commitBatch`.
         if !produced_driver_events.is_empty() {
             broker_ingest_driver_events(mut state, session_id, produced_driver_events)
         }
+        let last_seq_after = match state.sessions.remove(session_id) {
+            .Some(s_post) => {
+                if disposed_now {
+                    if std.mem.take(mut s_post.engine) is .Some(eng) {
+                        if eng.active_turn_id.is_some() {
+                            let _ = eng.cancel_active_turn()
+                        }
+                        s_post.engine = .Some(move eng)
+                    }
+                    s_post.dead = true
+                    s_post.running = false
+                    s_post.died_at_ms = .Some(now_ms)
+                    s_post.reason = .Some(dispose_reason.clone())
+                    s_post.pending_requests.clear()
+                }
+                let ls = s_post.ring.last_seq
+                state.sessions.insert(session_id.clone(), move s_post)
+                ls
+            },
+            .None => target_seq,
+        }
         if disposed_now {
+            broker_mark_session_dispatches_finished(mut state, session_id, "aborted", .Some(dispose_reason.clone()), last_seq_after)
             if client.attached.contains(session_id) {
                 client.pending_closed.push(BrokerPendingClosed {
                     session_id: session_id.clone(),
-                    reason: "disposed",
+                    reason: dispose_reason.clone(),
                     last_seq: last_seq_after,
                 })
             }
@@ -1357,7 +1363,7 @@ priv fn broker_handle_session_control(
                     if !oc.closed && oc.attached.contains(session_id) {
                         oc.pending_closed.push(BrokerPendingClosed {
                             session_id: session_id.clone(),
-                            reason: "disposed",
+                            reason: dispose_reason.clone(),
                             last_seq: last_seq_after,
                         })
                     }

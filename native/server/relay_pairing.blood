@@ -115,6 +115,11 @@ pub struct RelaySpliceState {
     pub direct_forwarded: u64
     pub paused: bool
     pub closed_code: i32
+    pub paused_since_ms: Option<i64> = .None
+    pub paused_drained_bytes: u64 = 0u64
+    priv frame_sizes: Vec<u64> = []
+    priv frame_head: u64 = 0u64
+    priv drained_partial: u64 = 0u64
 }
 
 priv fn relay_host_kind_str(kind: RelayHostKind) -> str {
@@ -485,8 +490,8 @@ pub fn relay_authorize_device(
     db: SqliteDb,
     req: RelayAuthorizeRequest,
 ) -> RelayAuthResult needs { SqliteFfi } fails { ServerError } {
-    if req.device_id.is_empty() || req.resume_hash.is_empty() {
-        fail ServerError.InvalidArg { detail: "device_id and resume_hash must be non-empty" }
+    if req.device_id.is_empty() || req.resume_hash.is_empty() || req.req_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "device_id, resume_hash, and req_id must be non-empty" }
     }
     db.with_transaction() {
         if !relay_is_host_online(db, req.relay_host_id)? {
@@ -720,6 +725,24 @@ pub fn relay_nonce_precheck(
     }
 }
 
+/// Returns the exact `expires_at` of a valid nonce for `leg_transport` without consuming it.
+pub fn relay_nonce_get_expiry(
+    store: RelayPairNonceStore,
+    nonce: str,
+    leg_transport: RelayTransport,
+    now_ms: i64,
+) -> Option<i64> {
+    for i in 0..store.entries.len() {
+        if store.entries[i].nonce == nonce {
+            if relay_pair_nonce_entry_valid(store.entries[i], leg_transport, now_ms) {
+                return .Some(store.entries[i].expires_at)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
 /// Phase 2 (post-verify atomic claim): re-evaluates the exact same `relay_pair_nonce_entry_valid`
 /// predicate (including transport isolation!) and consumes the single-use nonce atomically.
 pub fn relay_nonce_claim(
@@ -829,6 +852,11 @@ pub fn relay_splice_state_new(
         direct_forwarded: 0,
         paused: false,
         closed_code: 0,
+        paused_since_ms: .None,
+        paused_drained_bytes: 0u64,
+        frame_sizes: [],
+        frame_head: 0u64,
+        drained_partial: 0u64,
     }
 }
 
@@ -868,6 +896,7 @@ pub fn relay_splice_push(
             state.queued_frames += 1
             state.queued_bytes += frame_size
             state.budget_used_bytes += frame_size
+            state.frame_sizes.push(frame_size)
             let flow = relay_splice_flow_decision(
                 state.paused,
                 state.queued_bytes + target_buffered,
@@ -889,7 +918,7 @@ pub fn relay_splice_push(
     decision
 }
 
-/// Credits bytes drained from a peer outbox so queued counters and pause state recover cleanly.
+/// Credits bytes drained from a peer outbox so queued frame/byte counters and pause state recover cleanly.
 pub fn relay_splice_on_drain(
     mut state: RelaySpliceState,
     drained_bytes: u64,
@@ -900,25 +929,121 @@ pub fn relay_splice_on_drain(
         state.queued_bytes = 0u64
         state.budget_used_bytes = 0u64
         state.paused = false
+        state.paused_since_ms = .None
+        state.paused_drained_bytes = 0u64
+        state.frame_sizes.clear()
+        state.frame_head = 0u64
+        state.drained_partial = 0u64
         return
     }
     if drained_bytes > 0u64 {
-        state.queued_bytes = if drained_bytes >= state.queued_bytes {
-            0u64
+        let credited = if drained_bytes >= state.queued_bytes {
+            state.queued_bytes
         } else {
-            state.queued_bytes - drained_bytes
+            drained_bytes
         }
+        state.queued_bytes -= credited
         state.budget_used_bytes = if drained_bytes >= state.budget_used_bytes {
             0u64
         } else {
             state.budget_used_bytes - drained_bytes
         }
+        if state.paused {
+            state.paused_drained_bytes += drained_bytes
+        }
         if state.queued_bytes == 0u64 {
             state.queued_frames = 0u64
+            state.frame_sizes.clear()
+            state.frame_head = 0u64
+            state.drained_partial = 0u64
+        } else if credited > 0u64 {
+            let avail = state.drained_partial + credited
+            while state.frame_head < state.frame_sizes.len() {
+                let fsz = state.frame_sizes[state.frame_head]
+                if avail < fsz {
+                    break
+                }
+                avail -= fsz
+                state.frame_head += 1u64
+                if state.queued_frames > 0u64 {
+                    state.queued_frames -= 1u64
+                }
+            }
+            if state.frame_head >= state.frame_sizes.len() {
+                state.frame_sizes.clear()
+                state.frame_head = 0u64
+                state.drained_partial = 0u64
+                state.queued_frames = 0u64
+            } else {
+                state.drained_partial = avail
+                if state.frame_head >= 64u64 && state.frame_head * 2u64 >= state.frame_sizes.len() {
+                    let compacted: Vec<u64> = Vec.with_capacity(state.frame_sizes.len() - state.frame_head)
+                    for fi in state.frame_head..state.frame_sizes.len() {
+                        compacted.push(state.frame_sizes[fi])
+                    }
+                    state.frame_sizes = compacted
+                    state.frame_head = 0u64
+                }
+            }
         }
     }
     if state.paused && state.queued_bytes + remaining_outbox <= state.low_water_bytes {
         state.paused = false
+        state.paused_since_ms = .None
+        state.paused_drained_bytes = 0u64
+    }
+}
+
+/// Evaluates whether a paused splice direction has stalled past `stall_window_ms` below `min_bytes_per_sec`.
+/// Returns `true` iff the splice is `.Wedged` and must be terminated with `4429`.
+pub fn relay_splice_check_wedged(
+    mut state: RelaySpliceState,
+    remaining_outbox: u64,
+    now_ms: i64,
+    stall_window_ms: u64,
+    min_bytes_per_sec: u64,
+) -> bool {
+    if !state.paused {
+        state.paused_since_ms = .None
+        state.paused_drained_bytes = 0u64
+        return false
+    }
+    let since = match state.paused_since_ms {
+        .Some(ts) => ts,
+        .None => {
+            state.paused_since_ms = .Some(now_ms)
+            state.paused_drained_bytes = 0u64
+            return false
+        },
+    }
+    let elapsed_ms = if now_ms > since { (now_ms - since).to_u64() } else { 0u64 }
+    let flow = relay_splice_flow_decision(
+        true,
+        state.queued_bytes + remaining_outbox,
+        state.low_water_bytes,
+        state.high_water_bytes,
+        elapsed_ms,
+        state.paused_drained_bytes,
+        stall_window_ms,
+        min_bytes_per_sec,
+    )
+    match flow {
+        .Wedged => {
+            state.closed_code = RELAY_CLOSE_OVERLOADED_OR_WEDGED
+            true
+        },
+        .ResetProgress => {
+            state.paused_since_ms = .Some(now_ms)
+            state.paused_drained_bytes = 0u64
+            false
+        },
+        .Resume => {
+            state.paused = false
+            state.paused_since_ms = .None
+            state.paused_drained_bytes = 0u64
+            false
+        },
+        .NoChange | .Pause => false,
     }
 }
 

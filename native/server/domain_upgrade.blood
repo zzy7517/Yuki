@@ -153,7 +153,11 @@ pub fn domain_upgrade_strip_supervisor_env(env: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(env.len())
     for i in 0..env.len() {
         let entry = env[i]
-        if entry.starts_with("YUKI_SUPERVISOR=") || entry.starts_with("YUKI_SUPERVISOR_TOKEN=") {
+        let key = match host_str_find_byte(entry, '=', 0u64) {
+            .Some(eq) => host_str_slice(entry, 0u64, eq),
+            .None => entry.clone(),
+        }
+        if host_is_supervisor_env_key(key) {
             continue
         }
         out.push(entry.clone())
@@ -162,23 +166,9 @@ pub fn domain_upgrade_strip_supervisor_env(env: Vec<str>) -> Vec<str> {
 }
 
 /// Builds a full `KEY=VALUE` child environment from the current process with
-/// `YUKI_SUPERVISOR` and `YUKI_SUPERVISOR_TOKEN` stripped.
+/// all `YUKI_SUPERVISOR*` secrets stripped (delegating to canonical `host_sanitized_child_env`).
 pub fn domain_upgrade_sanitized_child_env() -> Vec<str> needs { std.sys.Env } {
-    let entries = std.sys.Env.vars_bytes()
-    let out: Vec<str> = Vec.with_capacity(entries.len())
-    for i in 0..entries.len() {
-        let kb = std.bytes.Bytes.with_capacity(entries[i].key.len())
-        kb.push_bytes(entries[i].key.view_of())
-        let k = kb.into_str_lossy()
-        if k == "YUKI_SUPERVISOR" || k == "YUKI_SUPERVISOR_TOKEN" {
-            continue
-        }
-        let vb = std.bytes.Bytes.with_capacity(entries[i].value.len())
-        vb.push_bytes(entries[i].value.view_of())
-        let v = vb.into_str_lossy()
-        out.push("$k=$v")
-    }
-    out
+    host_sanitized_child_env()
 }
 
 priv fn upg_parse_loopback_port(url: str) -> Option<u16> {
@@ -387,8 +377,7 @@ priv fn upg_build_git_env_for_fetch(kept_core_ssh: Option<str>) -> Vec<str> need
             || k == "SSH_ASKPASS"
             || k == "SSH_ASKPASS_REQUIRE"
             || k == "GIT_ASKPASS"
-            || k == "YUKI_SUPERVISOR"
-            || k == "YUKI_SUPERVISOR_TOKEN"
+            || host_is_supervisor_env_key(k)
         {
             continue
         }
@@ -1488,6 +1477,47 @@ priv fn upg_verify_installation(
     if !status_out.is_empty() { return .None }
     if domain_upgrade_checkout_head(checkout_dir) != .Some(running.clone()) {
         return .None
+    }
+    // Verify the swapped native server binary's commit stamp (and checksum if present)
+    // matches `running`, preventing stale pre-upgrade binaries from passing `/upgrade/verification`.
+    let server_dist = upg_server_dist_dir_of(checkout_dir)
+    let bin_path = std.path.join(server_dist, upg_server_bin_name())
+    let commit_path = std.path.join(server_dist, "yuki-server.commit")
+    let has_bin = (try std.sys.Fs.lstat(bin_path)) is .Ok(st) && st.kind == .File
+    let has_commit = (try std.sys.Fs.lstat(commit_path)) is .Ok(st) && st.kind == .File
+    if has_bin || has_commit {
+        let stamped_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(commit_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        let .Some(stamped_raw) = stamped_opt else { return .None }
+        let stamped = stamped_raw.trim().clone()
+        if stamped != running {
+            return .None
+        }
+        let sha_path = std.path.join(server_dist, "yuki-server.sha256")
+        if has_bin && ((try std.sys.Fs.lstat(sha_path)) is .Ok(st) && st.kind == .File) {
+            let expected_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(sha_path)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None,
+            }
+            let .Some(expected_raw) = expected_opt else { return .None }
+            let expected_line = expected_raw.trim().clone()
+            let expected_sha = if expected_line.len() >= 64u64 {
+                host_str_slice(expected_line, 0u64, 64u64)
+            } else {
+                expected_line
+            }
+            let actual_bytes = match try std.sys.Fs.read(bin_path) {
+                .Ok(b) if !b.is_empty() => b,
+                _ => return .None,
+            }
+            if host_sha256_hex(actual_bytes.slice(0, actual_bytes.len())) != expected_sha {
+                return .None
+            }
+        }
     }
     let .Some(cur) = upg_read_public_status(data_dir, now_ms) else { return .None }
     if cur.id != res.id || cur.state != "done" || cur.to_sha != .Some(running.clone()) {

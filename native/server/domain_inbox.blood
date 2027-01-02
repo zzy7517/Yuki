@@ -192,24 +192,83 @@ priv fn di_project_list_json(db: SqliteDb) -> str needs { SqliteFfi } fails { Se
 }
 
 priv fn di_project_reviews_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT id FROM task WHERE status = 'in_review' AND archived_at IS NULL ORDER BY updated_at DESC, number DESC;",
-    )?
-    defer stmt.finalize_quiet()
-    let task_ids: Vec<str> = []
-    while stmt.step()? is .Row {
-        task_ids.push(stmt.column_text(0)?)
+    // Q1: Eligible non-archived `in_review` tasks (excluding plans, archived projects, and bug-review subtasks).
+    let tasks: Vec<(str, str)> = []
+    {
+        let stmt = db.prepare(
+            "SELECT t.id, t.title
+             FROM task t
+             LEFT JOIN project p ON p.id = t.project_id
+             WHERE t.status = 'in_review' AND t.archived_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM task_bug_review b WHERE b.review_task_id = t.id)
+               AND (t.runs_with_children = 1 OR NOT EXISTS (SELECT 1 FROM task c WHERE c.parent_id = t.id))
+               AND (t.project_id IS NULL OR p.archived = 0)
+             ORDER BY t.updated_at DESC, t.number DESC;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            tasks.push((stmt.column_text(0)?, stmt.column_text(1)?))
+        }
     }
+    if tasks.is_empty() {
+        return "[]"
+    }
+
+    // Q2: Batch-load non-bug_review activities for all `in_review` tasks in one pass (eliminates N+1).
+    let acts_by_task: Map<str, Vec<DiReviewActRow>> = Map.new()
+    {
+        let act_s = db.prepare(
+            "SELECT a.task_id, a.id, a.kind, a.actor, a.body, a.data, a.created_at, m.data, m.text
+             FROM task_activity a
+             JOIN task t ON t.id = a.task_id
+             LEFT JOIN message m ON m.id = a.message_id
+             LEFT JOIN task_run r ON r.id = a.run_id
+             WHERE t.status = 'in_review' AND t.archived_at IS NULL
+               AND (r.id IS NULL OR r.role <> 'bug_review')
+             ORDER BY a.task_id ASC, a.rowid ASC;",
+        )?
+        defer act_s.finalize_quiet()
+        let cur_tid = ""
+        let cur_acts: Vec<DiReviewActRow> = []
+        while act_s.step()? is .Row {
+            let tid = act_s.column_text(0)?
+            if !cur_tid.is_empty() && tid != cur_tid {
+                acts_by_task.insert(cur_tid.clone(), std.mem.replace(mut cur_acts, []))
+            }
+            cur_tid = tid
+            let aid = act_s.column_text(1)?
+            let kind = act_s.column_text(2)?
+            let actor = act_s.column_text(3)?
+            let abody = act_s.column_text_opt(4)?
+            let adata = act_s.column_text(5)?
+            let at = act_s.column_i64(6)
+            let mdata = act_s.column_text_opt(7)?
+            let mtext = act_s.column_text_opt(8)?
+            let eff_body: Option<str> = match abody {
+                .Some(b) if !b.trim().is_empty() => .Some(b),
+                _ => mtext,
+            }
+            let is_report = kind == "comment" && domain_inbox_classify_comment_kind(mdata ?? adata) == "report"
+            cur_acts.push(DiReviewActRow { id: aid, kind, actor, body: eff_body, is_report, at })
+        }
+        if !cur_tid.is_empty() {
+            acts_by_task.insert(cur_tid, move cur_acts)
+        }
+    }
+
     let w = std.json.Writer.with_capacity(256)
     w.begin_array()
-    for i in 0..task_ids.len() {
-        if domain_inbox_compute_task_review(db, task_ids[i])? is .Some(rev) {
-            w.begin_object()
-            w.field_str("id", rev.id)
-            w.field_str("taskId", rev.task_id)
-            w.field_str("summary", rev.summary)
-            w.field_i64("at", rev.at)
-            w.end_object()
+    for i in 0..tasks.len() {
+        let (tid, title) = tasks[i]
+        if acts_by_task.get_view(tid) is .Some(acts) {
+            if domain_inbox_compute_review_from_acts(tid, title, acts) is .Some(rev) {
+                w.begin_object()
+                w.field_str("id", rev.id)
+                w.field_str("taskId", rev.task_id)
+                w.field_str("summary", rev.summary)
+                w.field_i64("at", rev.at)
+                w.end_object()
+            }
         }
     }
     w.end_array()
@@ -222,36 +281,38 @@ priv struct DiDraftEnrichment {
     draft_task_id: Option<str>
 }
 
-/// Resolves live draft metadata for an open draft inbox row (`inbox-wire.ts:91-116`, PM 037).
-/// Preserves `actorAgentId` and `draftTaskId` even when the chat is archived; emits `draft`
-/// only when `!chat.archived` and `typeof proposal.data.description === "string"`.
-priv fn di_lookup_draft_enrichment(
-    db: SqliteDb,
-    conv_id: str,
-    msg_id: str,
-) -> Option<DiDraftEnrichment> needs { SqliteFfi } fails { ServerError } {
-    let dm = db.prepare(
-        "SELECT m.kind, m.agent_id, m.data, c.archived, c.task_id
-         FROM message m
-         JOIN conversation c ON c.id = m.conversation_id
-         WHERE m.id = ?1 AND m.conversation_id = ?2 AND c.deleted_at IS NULL
-         LIMIT 1;",
-    )?
-    defer dm.finalize_quiet()
-    dm.bind_text(1, msg_id)?
-    dm.bind_text(2, conv_id)?
-    if dm.step()? is .Done {
-        return .None
-    }
-    let mkind = dm.column_text(0)?
-    if mkind != "task_draft" {
-        return .None
-    }
-    let magent = dm.column_text_opt(1)?
-    let mdata = dm.column_text(2)?
-    let carch = dm.column_bool(3)
-    let ctid = dm.column_text_opt(4)?
-    if mdata.is_empty() || mdata.byte(0) != '{' {
+priv struct DiItemProjRow {
+    id: str
+    task_id: Option<str>
+    kind: str
+    unread_raw: bool
+    archived: bool
+    snooze_raw: Option<i64>
+    held: i64
+    woke_raw: Option<str>
+    item_title: str
+    number: Option<i64>
+    detail: str
+    item_status: Option<str>
+    actor_agent: Option<str>
+    conv_id: Option<str>
+    msg_id: Option<str>
+    at: i64
+    surfaced_raw: i64
+    live_title: Option<str>
+    live_status: Option<str>
+    live_pinned_raw: Option<bool>
+    live_archived_at: Option<i64>
+}
+
+priv fn di_parse_draft_enrichment(
+    mkind: str,
+    magent: Option<str>,
+    mdata: str,
+    carch: bool,
+    ctid: Option<str>,
+) -> Option<DiDraftEnrichment> {
+    if mkind != "task_draft" || mdata.is_empty() || mdata.byte(0) != '{' {
         return .None
     }
     let info = host_json_with_doc(mdata, { ddoc =>
@@ -266,132 +327,223 @@ priv fn di_lookup_draft_enrichment(
     if discarded {
         return .None
     }
-    let draft_json: Option<str> = if !carch && has_desc_str { .Some(mdata) } else { .None }
+    let draft_json: Option<str> = if !carch && has_desc_str { .Some(mdata.clone()) } else { .None }
     let draft_task_id: Option<str> = match ctid {
-        .Some(v) if !v.is_empty() => .Some(v),
+        .Some(v) if !v.is_empty() => .Some(v.clone()),
         _ => .None,
     }
     .Some(DiDraftEnrichment {
-        actor_agent_id: magent,
+        actor_agent_id: match magent { .Some(v) => .Some(v.clone()), .None => .None },
         draft_json,
         draft_task_id,
     })
 }
 
 priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT i.id, i.task_id, i.kind, i.unread, i.archived, i.snooze_until, i.held, i.woke,
-                i.title, i.number, i.detail, i.status, i.actor_agent, i.conversation_id,
-                i.message_id, i.at, i.surfaced_at,
-                t.title, t.status, t.pinned, t.archived_at,
-                (SELECT COUNT(*) FROM task_dependency d JOIN task dt ON dt.id = d.task_id
-                 WHERE d.depends_on_id = i.task_id AND dt.archived_at IS NULL AND dt.status NOT IN ('done','cancelled')),
-                (SELECT r.status FROM task_run r WHERE r.task_id = i.task_id AND r.agent_id IS NULL AND r.role = 'executor'
-                 ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1),
-                EXISTS (SELECT 1 FROM task_question q WHERE q.task_id = i.task_id AND q.status = 'pending'),
-                (SELECT COUNT(*) FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
-                 WHERE d.task_id = i.task_id AND NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0)))
-         FROM inbox_item i
-         LEFT JOIN task t ON t.id = i.task_id
-         ORDER BY i.surfaced_at DESC, i.rowid DESC;",
-    )?
-    defer stmt.finalize_quiet()
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_byte('[')
-    let count: u64 = 0
-    while stmt.step()? is .Row {
-        if count > 0 { out.push_byte(',') }
-        count += 1
-        let id = stmt.column_text(0)?
-        let task_id = stmt.column_text_opt(1)?
-        let kind = stmt.column_text(2)?
-        let unread_raw = stmt.column_bool(3)
-        let archived = stmt.column_bool(4)
-        let snooze_raw = stmt.column_i64_opt(5)?
-        let held = stmt.column_i64(6)
-        let woke_raw = stmt.column_text_opt(7)?
-        let item_title = stmt.column_text(8)?
-        let number = stmt.column_i64_opt(9)?
-        let detail = stmt.column_text(10)?
-        let item_status = stmt.column_text_opt(11)?
-        let actor_agent = stmt.column_text_opt(12)?
-        let conv_id = stmt.column_text_opt(13)?
-        let msg_id = stmt.column_text_opt(14)?
-        let at = stmt.column_i64(15)
-        let surfaced_raw = stmt.column_i64(16)
-        let live_title = stmt.column_text_opt(17)?
-        let live_status = stmt.column_text_opt(18)?
-        let live_pinned_raw = stmt.column_bool_opt(19)?
-        let live_archived_at = stmt.column_i64_opt(20)?
-        let downstream_cnt = stmt.column_i64(21)
-        let latest_run_status = stmt.column_text_opt(22)?
-        let has_q = stmt.column_bool(23)
-        let waiting_on_cnt = stmt.column_i64(24)
+    // Q1: Flat scan of `inbox_item LEFT JOIN task` (zero correlated subqueries).
+    let rows: Vec<DiItemProjRow> = []
+    let has_task_items = false
+    let has_open_drafts = false
+    {
+        let stmt = db.prepare(
+            "SELECT i.id, i.task_id, i.kind, i.unread, i.archived, i.snooze_until, i.held, i.woke,
+                    i.title, i.number, i.detail, i.status, i.actor_agent, i.conversation_id,
+                    i.message_id, i.at, i.surfaced_at,
+                    t.title, t.status, t.pinned, t.archived_at
+             FROM inbox_item i
+             LEFT JOIN task t ON t.id = i.task_id
+             ORDER BY i.surfaced_at DESC, i.rowid DESC;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let id = stmt.column_text(0)?
+            let task_id = stmt.column_text_opt(1)?
+            let kind = stmt.column_text(2)?
+            let archived = stmt.column_bool(4)
+            let conv_id = stmt.column_text_opt(13)?
+            let msg_id = stmt.column_text_opt(14)?
+            let live_status = stmt.column_text_opt(18)?
+            if !host_starts_with(id, "report:") && task_id.is_some() && live_status.is_some() {
+                has_task_items = true
+            }
+            if kind == "draft" && !archived && conv_id.is_some() && msg_id.is_some() {
+                has_open_drafts = true
+            }
+            rows.push(DiItemProjRow {
+                id,
+                task_id,
+                kind,
+                unread_raw: stmt.column_bool(3),
+                archived,
+                snooze_raw: stmt.column_i64_opt(5)?,
+                held: stmt.column_i64(6),
+                woke_raw: stmt.column_text_opt(7)?,
+                item_title: stmt.column_text(8)?,
+                number: stmt.column_i64_opt(9)?,
+                detail: stmt.column_text(10)?,
+                item_status: stmt.column_text_opt(11)?,
+                actor_agent: stmt.column_text_opt(12)?,
+                conv_id,
+                msg_id,
+                at: stmt.column_i64(15),
+                surfaced_raw: stmt.column_i64(16),
+                live_title: stmt.column_text_opt(17)?,
+                live_status,
+                live_pinned_raw: stmt.column_bool_opt(19)?,
+                live_archived_at: stmt.column_i64_opt(20)?,
+            })
+        }
+    }
+    if rows.is_empty() {
+        return "[]"
+    }
 
-        let due_woke = !archived && match snooze_raw { .Some(su) => su <= now_ms, .None => false }
-        let eff_unread = if due_woke { true } else { unread_raw }
-        let eff_snooze: Option<i64> = if due_woke { .None } else { snooze_raw }
-        let eff_woke: Option<str> = if due_woke { .Some("due") } else { woke_raw }
-        let eff_surfaced = if due_woke { now_ms } else { surfaced_raw }
-        let is_report = host_starts_with(id, "report:")
-
-        let eff_title = if is_report { live_title ?? item_title } else { item_title }
-        let eff_status: Option<str> = if is_report {
-            match live_status { .Some(s) => .Some(s.clone()), .None => match item_status { .Some(v) => .Some(v.clone()), .None => .None } }
-        } else {
-            match item_status { .Some(v) => .Some(v.clone()), .None => .None }
+    // Q2: Batch task enrichment (only when task-backed inbox items exist).
+    let downstream_cnt: Map<str, i64> = Map.new()
+    let waiting_cnt: Map<str, i64> = Map.new()
+    let latest_run_status_by_task: Map<str, str> = Map.new()
+    let pending_q_tasks: Set<str> = Set.new()
+    if has_task_items {
+        let qd = db.prepare(
+            "SELECT d.task_id, d.depends_on_id, d.require_done,
+                    dt.archived_at, dt.status, p.status
+             FROM task_dependency d
+             JOIN task dt ON dt.id = d.task_id
+             JOIN task p ON p.id = d.depends_on_id;",
+        )?
+        defer qd.finalize_quiet()
+        while qd.step()? is .Row {
+            let tid = qd.column_text(0)?
+            let dep_id = qd.column_text(1)?
+            let req_done = qd.column_i64(2) != 0i64
+            let dt_arch = qd.column_i64_opt(3)?
+            let dt_st = qd.column_text(4)?
+            let p_st = qd.column_text(5)?
+            if dt_arch.is_none() && dt_st != "done" && dt_st != "cancelled" {
+                let prev_dc = downstream_cnt.lookup(dep_id) ?? 0i64
+                downstream_cnt.insert(dep_id, prev_dc + 1i64)
+            }
+            if !(p_st == "done" || (p_st == "in_review" && !req_done)) {
+                let prev_wc = waiting_cnt.lookup(tid) ?? 0i64
+                waiting_cnt.insert(tid, prev_wc + 1i64)
+            }
         }
 
-        // Draft enrichment (computed before writing `actorAgentId` so `proposal.row.agentId` applies)
-        let draft_enr: Option<DiDraftEnrichment> = if kind == "draft" && !archived {
-            match (conv_id, msg_id) {
-                (.Some(cid), .Some(mid)) if !cid.is_empty() && !mid.is_empty() =>
-                    di_lookup_draft_enrichment(db, cid, mid)?,
-                _ => .None,
+        let qr = db.prepare(
+            "SELECT r.task_id, r.status
+             FROM task_run r
+             JOIN inbox_item i ON i.task_id = r.task_id
+             WHERE r.agent_id IS NULL AND r.role = 'executor'
+             ORDER BY r.task_id ASC, r.created_at DESC, r.rowid DESC;",
+        )?
+        defer qr.finalize_quiet()
+        let prev_tid = ""
+        while qr.step()? is .Row {
+            let tid = qr.column_text(0)?
+            if tid == prev_tid { continue }
+            prev_tid = tid.clone()
+            latest_run_status_by_task.insert(tid, qr.column_text(1)?)
+        }
+
+        let qq = db.prepare("SELECT DISTINCT task_id FROM task_question WHERE status = 'pending';")?
+        defer qq.finalize_quiet()
+        while qq.step()? is .Row {
+            pending_q_tasks.insert(qq.column_text(0)?)
+        }
+    }
+
+    // Q3: Batch draft enrichment for open draft rows (eliminates N+1 per-row draft lookup).
+    let draft_by_item: Map<str, DiDraftEnrichment> = Map.new()
+    if has_open_drafts {
+        let qdr = db.prepare(
+            "SELECT i.id, m.kind, m.agent_id, m.data, c.archived, c.task_id
+             FROM inbox_item i
+             JOIN message m ON m.id = i.message_id AND m.conversation_id = i.conversation_id
+             JOIN conversation c ON c.id = m.conversation_id
+             WHERE i.kind = 'draft' AND i.archived = 0 AND c.deleted_at IS NULL;",
+        )?
+        defer qdr.finalize_quiet()
+        while qdr.step()? is .Row {
+            let iid = qdr.column_text(0)?
+            if di_parse_draft_enrichment(
+                qdr.column_text(1)?,
+                qdr.column_text_opt(2)?,
+                qdr.column_text(3)?,
+                qdr.column_bool(4),
+                qdr.column_text_opt(5)?,
+            ) is .Some(enr) {
+                draft_by_item.insert(iid, enr)
             }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 320u64 + 64u64)
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let r = rows[i]
+        let due_woke = !r.archived && match r.snooze_raw { .Some(su) => su <= now_ms, .None => false }
+        let eff_unread = if due_woke { true } else { r.unread_raw }
+        let eff_snooze: Option<i64> = if due_woke { .None } else { r.snooze_raw }
+        let eff_woke: Option<str> = if due_woke { .Some("due") } else { r.woke_raw }
+        let eff_surfaced = if due_woke { now_ms } else { r.surfaced_raw }
+        let is_report = host_starts_with(r.id, "report:")
+
+        let eff_title = if is_report { r.live_title ?? r.item_title } else { r.item_title }
+        let eff_status: Option<str> = if is_report {
+            match r.live_status {
+                .Some(s) => .Some(s.clone()),
+                .None => match r.item_status { .Some(v) => .Some(v.clone()), .None => .None },
+            }
+        } else {
+            match r.item_status { .Some(v) => .Some(v.clone()), .None => .None }
+        }
+
+        let draft_enr: Option<DiDraftEnrichment> = if r.kind == "draft" && !r.archived {
+            draft_by_item.lookup(r.id)
         } else {
             .None
         }
         let eff_actor_agent: Option<str> = match draft_enr {
             .Some(enr) => enr.actor_agent_id,
-            .None => actor_agent,
+            .None => r.actor_agent,
         }
 
         out.push_str("{\"id\":")
-        out.push_str(std.json.encode<str>(id))
+        out.push_str(std.json.encode<str>(r.id))
         if is_report {
             out.push_str(",\"report\":true")
         }
         out.push_str(",\"taskId\":")
-        match task_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+        match r.task_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"kind\":")
-        out.push_str(std.json.encode<str>(kind))
+        out.push_str(std.json.encode<str>(r.kind))
         out.push_str(",\"unread\":")
         out.push_str(if eff_unread { "true" } else { "false" })
         out.push_str(",\"archived\":")
-        out.push_str(if archived { "true" } else { "false" })
+        out.push_str(if r.archived { "true" } else { "false" })
         out.push_str(",\"snoozeUntil\":")
         match eff_snooze { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
         out.push_str(",\"held\":")
-        out.push_i64(held)
+        out.push_i64(r.held)
         out.push_str(",\"woke\":")
         match eff_woke { .Some(v) if v == "due" => out.push_str("\"due\""), _ => out.push_str("null") }
         out.push_str(",\"title\":")
         out.push_str(std.json.encode<str>(eff_title))
         out.push_str(",\"number\":")
-        match number { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
+        match r.number { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
         out.push_str(",\"detail\":")
-        out.push_str(std.json.encode<str>(detail))
+        out.push_str(std.json.encode<str>(r.detail))
         out.push_str(",\"status\":")
         match eff_status { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"actorAgentId\":")
         match eff_actor_agent { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"conversationId\":")
-        match conv_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+        match r.conv_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"messageId\":")
-        match msg_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+        match r.msg_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
         out.push_str(",\"at\":")
-        out.push_i64(at)
+        out.push_i64(r.at)
         out.push_str(",\"surfacedAt\":")
         out.push_i64(eff_surfaced)
 
@@ -405,25 +557,32 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
                 out.push_str(std.json.encode<str>(dtid))
             }
         }
-        if !is_report && task_id.is_some() && live_status is .Some(lst) {
-            let eff_pinned = (live_pinned_raw ?? false) && domain_tasks_is_pinnable(lst, live_archived_at)
-            let next_action = if kind == "question" {
-                "answer_question"
-            } else if kind == "failed" {
-                "fix_failure"
-            } else if kind == "review" {
-                "review"
-            } else if kind == "blocked" {
-                "unblock"
-            } else {
-                domain_tasks_derive_next_action(lst, latest_run_status, has_q, waiting_on_cnt)
+        if !is_report {
+            if r.task_id is .Some(tid) && r.live_status is .Some(lst) {
+                let eff_pinned = (r.live_pinned_raw ?? false) && domain_tasks_is_pinnable(lst, r.live_archived_at)
+                let next_action = if r.kind == "question" {
+                    "answer_question"
+                } else if r.kind == "failed" {
+                    "fix_failure"
+                } else if r.kind == "review" {
+                    "review"
+                } else if r.kind == "blocked" {
+                    "unblock"
+                } else {
+                    domain_tasks_derive_next_action(
+                        lst,
+                        latest_run_status_by_task.lookup(tid),
+                        pending_q_tasks.contains(tid),
+                        waiting_cnt.lookup(tid) ?? 0i64,
+                    )
+                }
+                out.push_str(",\"pinned\":")
+                out.push_str(if eff_pinned { "true" } else { "false" })
+                out.push_str(",\"downstreamBlockCount\":")
+                out.push_i64(downstream_cnt.lookup(tid) ?? 0i64)
+                out.push_str(",\"nextAction\":")
+                out.push_str(std.json.encode<str>(next_action))
             }
-            out.push_str(",\"pinned\":")
-            out.push_str(if eff_pinned { "true" } else { "false" })
-            out.push_str(",\"downstreamBlockCount\":")
-            out.push_i64(downstream_cnt)
-            out.push_str(",\"nextAction\":")
-            out.push_str(std.json.encode<str>(next_action))
         }
         out.push_byte('}')
     }
@@ -437,8 +596,8 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
 
 /// Projects the `inbox` state target with all 4 exact `@yuki/client-contracts` sections:
 /// `list`, `approvals`, `items`, `reviews`.
-/// Persists due snooze wakes (`wakeDue`), reconciles waiting/stale drafts & finished schedules
-/// (`scanDrafts`), and prunes settled `task_question` rows older than 30 days (`prune`).
+/// Strictly read-only (`#156` #4): maintenance sweeps (`wake_due`, `scan_drafts`, `prune_questions`)
+/// run on boot, periodic timers, and mutations rather than on every reactive subscribe.
 pub fn domain_inbox_project_state(
     db: SqliteDb,
     _rt: HostRuntimeState,
@@ -450,9 +609,6 @@ pub fn domain_inbox_project_state(
         return .None
     }
     let snap_res: Result<WireTargetSnapshot, ServerError> = try {
-        let _ = domain_inbox_wake_due(db, now_ms)?
-        let _ = domain_inbox_scan_drafts(db, now_ms)?
-        let _ = domain_inbox_prune_questions(db, now_ms)?
         let list_json = di_project_list_json(db)?
         let items_json = di_project_items_json(db, now_ms)?
         let reviews_json = di_project_reviews_json(db)?
@@ -506,7 +662,7 @@ priv fn di_handle_review(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let task_id = match host_json_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "inbox.review requires taskId", problem_code: .Some("invalid_args") },
@@ -534,7 +690,7 @@ priv fn di_handle_review(
         return .Err { message: "Describe the changes needed.", problem_code: .Some("invalid_args") }
     }
 
-    let tx_res: Result<Result<(str, Option<str>), (str, str)>, ServerError> = try db.with_transaction() {
+    let tx_res: Result<Result<(str, Option<str>, bool), (str, str)>, ServerError> = try db.with_transaction() {
         let cur_rev = domain_inbox_compute_task_review(db, task_id)?
         let valid = match cur_rev {
             .Some(rev) => rev.id == review_id,
@@ -543,6 +699,7 @@ priv fn di_handle_review(
         if !valid {
             return .Err(("expired", "This delivery is no longer awaiting review."))
         }
+        let is_swarm_task = host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", task_id)? == .Some("swarm")
         let posted_conv: Option<str> = .None
         if decision == "accept" {
             let ut = db.prepare("UPDATE task SET status = 'done', pinned = 0, updated_at = ?2 WHERE id = ?1;")?
@@ -550,10 +707,22 @@ priv fn di_handle_review(
             ut.bind_text(1, task_id)?
             ut.bind_i64(2, now_ms)?
             let _ = ut.step()?
+            let sr = db.prepare(
+                "UPDATE task_run SET status = 'interrupted', error = COALESCE(error, 'Task marked done'),
+                 finished_at = COALESCE(finished_at, ?1), last_event_at = ?1, reported = 1
+                 WHERE task_id = ?2 AND status IN ('queued', 'starting', 'running');",
+            )?
+            defer sr.finalize_quiet()
+            sr.bind_i64(1, now_ms)?
+            sr.bind_text(2, task_id)?
+            let _ = sr.step()?
             let _ = domain_tasks_log_activity(
                 db, task_id, .None, "status", "user", .None, .None,
                 "{\"from\":\"in_review\",\"to\":\"done\"}", .None, now_ms,
             )?
+            dt_cancel_pending_questions_tx(db, task_id, now_ms)?
+            let _ = dt_apply_bug_review_event_tx(db, task_id, .ParentAccepted, now_ms)?
+            let _ = dt_orch_deliver_completion_tx(db, task_id, now_ms)?
             let _ = domain_inbox_reconsider_question(db, task_id, false, now_ms)?
             let _ = domain_inbox_sync_task(db, task_id, now_ms)?
             let arch = db.prepare(
@@ -596,12 +765,28 @@ priv fn di_handle_review(
             let _ = arch.step()?
             let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
         }
-        .Ok((task_id.clone(), posted_conv))
+        .Ok((task_id.clone(), posted_conv, is_swarm_task))
     }
 
     match tx_res {
-        .Ok(.Ok((tid, posted_conv))) => {
-            if decision == "return" {
+        .Ok(.Ok((tid, posted_conv, is_swarm_task))) => {
+            let json = "{\"taskId\":${std.json.encode<str>(tid)}}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "inbox", name: "inbox:reviewed", data_json: json.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
+            ]
+            if decision == "accept" {
+                if domain_swarms_mark_done_by_task(db, mut rt, tid, "Task accepted.", now_ms) is .Some(st) {
+                    evs.push(domain_swarms_changed_event(st, now_ms))
+                }
+                let _ = host_api_reap_sessions_for_task(mut rt, tid, "done")
+            } else {
+                if is_swarm_task {
+                    if domain_swarms_reopen_or_ensure_for_task(db, mut rt, tid, now_ms) is .Some(st) {
+                        evs.push(domain_swarms_changed_event(st, now_ms))
+                    }
+                }
                 let steered = di_try_steer_task_live(mut rt, tid, posted_conv, feedback)
                 if !steered {
                     let qres: Result<(), ServerError> = try db.with_transaction() {
@@ -613,12 +798,6 @@ priv fn di_handle_review(
                     }
                 }
             }
-            let json = "{\"taskId\":${std.json.encode<str>(tid)}}"
-            let evs: Vec<HostWireOutboundEvent> = [
-                HostWireOutboundEvent { target: "inbox", name: "inbox:reviewed", data_json: json.clone(), at_ms: now_ms },
-                HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
-                HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
-            ]
             if posted_conv is .Some(cid) {
                 evs.push(HostWireOutboundEvent { target: "conversations.$cid", name: "message:created", data_json: json.clone(), at_ms: now_ms })
             }
@@ -779,7 +958,7 @@ priv fn di_answer_chat_question(
     ask: DiChatAskRow,
     resp: DiParsedResponse,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = ask.conversation_id.clone()
     let mid = ask.message_id.clone()
     let req_id = ask.request_id.clone()
@@ -876,11 +1055,7 @@ priv fn di_answer_chat_question(
         }
     }
     let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
-    if (try host_sql_exec_1_text(
-        db,
-        "UPDATE message SET data = json_remove(data, '$.ask'), revision = revision + 1 WHERE id = ?1;",
-        mid,
-    )) is .Err(err) {
+    if (try conv_clear_native_ask(db, mid, .Some(req_id.clone()), now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     if outcome != "answered" {
@@ -901,6 +1076,11 @@ priv fn di_answer_chat_question(
             at_ms: now_ms,
         },
     ]
+    if domain_swarms_on_native_ask_answered(db, mut rt, cid, now_ms) {
+        if ds_find_active_index_by_conv(rt.subs.swarms, cid) is .Some(sidx) {
+            evs.push(domain_swarms_changed_event(rt.subs.swarms.swarms[sidx], now_ms))
+        }
+    }
     .Ok { result_json: resp_json, events: move evs }
 }
 
@@ -919,7 +1099,7 @@ priv fn di_handle_answer(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let qid = match host_json_opt_str_checked(doc, "id") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "inbox.answer requires id", problem_code: .Some("invalid_args") },
@@ -1457,7 +1637,7 @@ pub fn domain_inbox_dispatch(
     args_raw: str,
     _caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if target != "inbox" {
         return .None
     }

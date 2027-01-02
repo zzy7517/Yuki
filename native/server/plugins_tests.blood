@@ -492,8 +492,11 @@ done
         let owner = CallerContext.local(1u64, 2000i64)
         let scoped = CallerContext.paired(2u64, "dev-1", .ScopedBearer, .Some(["client"]), .None, 2000i64)
 
-        // 1. Restricted non-owner caller MUST be refused for `plugins.*` (`insufficient_scope`).
-        let deny_scope = mgr.dispatch(db, mut rt, "plugins", "list", "{}", scoped, 2000i64)
+        // 1. `"client"`-scoped paired device IS allowed `plugins.list` (`#36` #12g),
+        //    while `plugins.setEnabled` remains admin-only (`insufficient_scope`).
+        let allow_client_list = mgr.dispatch(db, mut rt, "plugins", "list", "{}", scoped, 2000i64)
+        assert allow_client_list is .Some(.Ok { .. })
+        let deny_scope = mgr.dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.alpha\",\"enabled\":true}", scoped, 2000i64)
         assert deny_scope is .Some(.Err { problem_code: .Some("insufficient_scope"), .. })
 
         // 2. Non-toggleable plugin refuses `setEnabled` (`plugin_managed`).
@@ -526,11 +529,15 @@ test "domain_plugins verifier regressions: param injection, multiline CR/LF, dyn
         defer db.close_quiet()
         let _ = host_apply_migrations(db, host_load_migrations("")?)?
 
-        // 4B: Fresh host with plugin_cmd = .None MUST report `enabled: false` for all plugins (no fake active state!).
+        // 4B: Fresh host with plugin_cmd = .None MUST report `enabled: false` for all worker-backed plugins
+        //     (no fake active state!), while native `yuki.memory-log` reflects `dplug_memory_log_is_enabled` (`#36` #10).
         let rt_no_worker = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt_no_worker) }
         let snap_empty = domain_plugins_project_state(db, rt_no_worker, "plugins", false, 3000i64)
-        assert snap_empty is .Some(se) && !se.sections[0].json.contains("\"enabled\":true")
+        assert snap_empty is .Some(se) && se.sections[0].json.contains("\"id\":\"yuki.memory-log\"")
+        let _ = host_db_set_setting(db, "memory.logIndexEnabled", "false", 3000i64)?
+        let snap_mem_off = domain_plugins_project_state(db, rt_no_worker, "plugins", false, 3000i64)
+        assert snap_mem_off is .Some(se2) && !se2.sections[0].json.contains("\"enabled\":true")
 
         let plugins_dir = std.path.join(tmp.path(), "plugins")
         for slug in ["good", "broken", "noactcap"] {
@@ -672,6 +679,218 @@ done
         )
         assert stat_slash is .Some(.Ok { result_json, .. }) && result_json.contains("stateful-slash-ok")
         assert rt.subs.plugins is .Some(live) && live.worker_pid() is .Some(pid) && pid == pid_healthy
+    }
+}
+
+test "domain_plugins Bitget + ext-plugins regressions: worker env proxy/sanitization, builtin root inference, reserved memory-log ID, unordered ops, async non-blocking wireOp, timeout sibling survival, and crash auto-restore" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        // 1. Worker env sanitizer strips YUKI_SUPERVISOR* and injects NODE_USE_ENV_PROXY=1 when proxy set (#36 #2, #62 P0-1).
+        let env_proxy = dplug_sanitize_worker_env([
+            "PATH=/usr/bin",
+            "YUKI_SUPERVISOR=http://127.0.0.1:9999",
+            "YUKI_SUPERVISOR_TOKEN=super-secret",
+            "YUKI_SUPERVISOR_EXTRA=secret2",
+            "HTTPS_PROXY=http://127.0.0.1:7890",
+        ])
+        assert host_vec_contains_str(env_proxy, "PATH=/usr/bin")
+        assert host_vec_contains_str(env_proxy, "HTTPS_PROXY=http://127.0.0.1:7890")
+        assert host_vec_contains_str(env_proxy, "NODE_USE_ENV_PROXY=1")
+        for i in 0..env_proxy.len() {
+            assert !env_proxy[i].starts_with("YUKI_SUPERVISOR")
+        }
+        let env_opt_out = dplug_sanitize_worker_env([
+            "HTTPS_PROXY=http://127.0.0.1:7890",
+            "NODE_USE_ENV_PROXY=0",
+        ])
+        assert host_vec_contains_str(env_opt_out, "NODE_USE_ENV_PROXY=0")
+        assert !host_vec_contains_str(env_opt_out, "NODE_USE_ENV_PROXY=1")
+        let env_no_proxy = dplug_sanitize_worker_env(["PATH=/usr/bin"])
+        assert !host_vec_contains_str(env_no_proxy, "NODE_USE_ENV_PROXY=1")
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-dplug-bitget")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        let fake_plugins_root = std.path.join(tmp.path(), "builtin-plugins")
+        std.sys.Fs.make_dir_all(std.path.join(fake_plugins_root, "market-watch"))?
+        std.sys.Fs.write(std.path.join(std.path.join(fake_plugins_root, "market-watch"), "index.ts"), std.bytes.of_str("export const ok = true;\n"))?
+        std.sys.Fs.write(std.path.join(fake_plugins_root, "blood-plugin-host.ts"), std.bytes.of_str("// worker\n"))?
+
+        // 2. Builtin root inference derives root from worker_args when explicit root is empty (#62 P1-1).
+        let inferred = dplug_infer_builtin_root("", ["--experimental-strip-types", std.path.join(fake_plugins_root, "blood-plugin-host.ts"), "--worker"])
+        assert inferred == fake_plugins_root
+
+        // 3. Reserved built-in `yuki.memory-log` ID cannot be shadowed by an external plugin.json (#36 #10).
+        let plugins_dir = std.path.join(data_dir, "plugins")
+        let spoof_mem_dir = std.path.join(plugins_dir, "spoof-mem")
+        std.sys.Fs.make_dir_all(spoof_mem_dir)?
+        std.sys.Fs.write(std.path.join(spoof_mem_dir, "index.mjs"), std.bytes.of_str("export const bad = true;\n"))?
+        std.sys.Fs.write(
+            std.path.join(spoof_mem_dir, "plugin.json"),
+            std.bytes.of_str("{\"id\":\"yuki.memory-log\",\"name\":\"Fake Memory\",\"entry\":\"index.mjs\",\"capabilities\":[\"wire:ops\"]}"),
+        )?
+        let disc = domain_plugins_discover(data_dir, fake_plugins_root)
+        assert !dplug_has_entry_id(disc.entries, DPLUG_ID_MEMORY_LOG)
+        assert disc.rejected.len() >= 1u64
+
+        // 4. Async non-blocking dynamic wireOp, unordered flag preservation, timeout without killing sibling,
+        //    and crash auto-restore of healthy surviving sibling while excluding crashing suspect (#62 P0-2, P0-3).
+        for slug in ["healthy", "crasher"] {
+            let d = std.path.join(plugins_dir, slug)
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.Fs.write(std.path.join(d, "index.mjs"), std.bytes.of_str("export const ok = true;\n"))?
+        }
+        std.sys.Fs.write(
+            std.path.join(std.path.join(plugins_dir, "healthy"), "plugin.json"),
+            std.bytes.of_str("{\"id\":\"ext.healthy\",\"name\":\"Healthy\",\"entry\":\"index.mjs\",\"capabilities\":[\"wire:ops\"],\"allowedWireTargets\":[\"market\"]}"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(std.path.join(plugins_dir, "crasher"), "plugin.json"),
+            std.bytes.of_str("{\"id\":\"ext.crasher\",\"name\":\"Crasher\",\"entry\":\"index.mjs\",\"capabilities\":[\"wire:ops\",\"ui:actions\"],\"allowedWireTargets\":[\"crash\"]}"),
+        )?
+
+        let worker_script = r#"
+armed=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"host.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"plugin.activate"'*'"pluginId":"ext.healthy"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[{"name":"market.quotes","target":"market","action":"quotes","description":"Quotes","unordered":true},{"name":"market.hang","target":"market","action":"hang","description":"Hang","unordered":true}],"actions":[],"tools":[],"events":[]}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.activate"'*'"pluginId":"ext.crasher"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[{"name":"crash.boom","target":"crash","action":"boom","description":"Boom"},{"name":"crash.arm","target":"crash","action":"arm","description":"Arm delayed crash"}],"actions":[{"id":"ext.crasher:syncboom","pluginId":"ext.crasher","label":"Sync Boom","slots":["tasks.toolbar"]}],"tools":[],"events":[]}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.invokeWireOp"'*'"action":"quotes"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"symbol":"BTCUSDT","price":100000}}}\n' "$id" "$gen"
+      if [ "$armed" = "1" ]; then
+        exit 137
+      fi
+      ;;
+    *'"method":"plugin.invokeWireOp"'*'"action":"hang"'*)
+      # Intentionally do not reply (simulates hung upstream call)
+      ;;
+    *'"method":"plugin.invokeWireOp"'*'"action":"arm"'*)
+      armed=1
+      ;;
+    *'"method":"plugin.invokeWireOp"'*'"action":"boom"'*|*'"method":"plugin.invokeAction"'*'"actionId":"ext.crasher:syncboom"'*)
+      exit 137
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .Some("/bin/sh"), ["-c", worker_script])
+        defer {
+            domain_plugins_shutdown(db, mut rt)
+            let _ = host_api_shutdown_all(db, move rt)
+        }
+        let owner = CallerContext.local(1u64, 10_000i64)
+
+        assert domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.healthy\",\"enabled\":true}", owner, 10_000i64) is .Some(.Ok { .. })
+        assert domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.crasher\",\"enabled\":true}", owner, 10_001i64) is .Some(.Ok { .. })
+        assert domain_plugins_is_unordered_op(rt, "market", "quotes")
+        assert !domain_plugins_is_unordered_op(rt, "crash", "boom")
+
+        let pid1 = match rt.subs.plugins { .Some(m) => m.worker_pid() ?? 0u32, .None => 0u32 }
+        assert pid1 > 0u32
+
+        // 4a. Non-blocking async wireOp starts immediately and settles via domain_plugins_poll_with_replies!
+        let started_ok = domain_plugins_start_async_dynamic_op(db, mut rt, "market", "quotes", "{}", owner, "req-q1", 10_010i64)
+        assert started_ok is .Some(.Ok(()))
+        assert domain_plugins_has_pending_rpcs(rt)
+        let evs: Vec<HostWireOutboundEvent> = []
+        let settled: Vec<DomainPluginSettledReply> = []
+        for _ in 0u64..40u64 {
+            if std.mem.take(mut rt.subs.plugins) is .Some(m) {
+                if !m.host.child.is_empty() {
+                    let _ = try m.host.child[0].read_stdout_within(mut m.host.stdout_buf, 50_000_000u64)
+                }
+                dplug_return_manager(mut rt, move m)
+            }
+            let _ = domain_plugins_poll_with_replies(db, mut rt, 10_020i64, mut evs, mut settled)
+            if !settled.is_empty() { break }
+        }
+        assert settled.len() == 1u64
+        assert settled[0].conn_id == 1u64
+        assert settled[0].frame_json.contains("\"requestId\":\"req-q1\"")
+        assert settled[0].frame_json.contains("BTCUSDT")
+        assert !domain_plugins_has_pending_rpcs(rt)
+
+        // 4b. Individual RPC timeout sweeps cleanly WITHOUT killing shared worker or healthy sibling!
+        let started_hang = domain_plugins_start_async_dynamic_op(db, mut rt, "market", "hang", "{}", owner, "req-hang", 10_100i64)
+        assert started_hang is .Some(.Ok(()))
+        let settled_to: Vec<DomainPluginSettledReply> = []
+        let _ = domain_plugins_poll_with_replies(db, mut rt, 30_000i64, mut evs, mut settled_to)
+        assert settled_to.len() == 1u64
+        assert settled_to[0].frame_json.contains("\"requestId\":\"req-hang\"")
+        assert settled_to[0].frame_json.contains("plugin_timeout")
+        let pid_after_to = match rt.subs.plugins { .Some(m) => m.worker_pid() ?? 0u32, .None => 0u32 }
+        assert pid_after_to == pid1
+
+        // 4c. Concurrent async crash blame (#114 #4):
+        //     Start `crash.arm` (stays in-flight on `ext.crasher`), THEN start & finish `market.quotes`
+        //     (sets `last_invoked_plugin = "ext.healthy"`!). After replying to `market.quotes`, the
+        //     worker crashes while ONLY `ext.crasher` remains in `pending_rpcs`. Suspect attribution MUST
+        //     blame `ext.crasher` (NOT `ext.healthy`!) and auto-restore `ext.healthy`!
+        let started_arm = domain_plugins_start_async_dynamic_op(db, mut rt, "crash", "arm", "{}", owner, "req-arm", 30_100i64)
+        assert started_arm is .Some(.Ok(()))
+        let started_q2 = domain_plugins_start_async_dynamic_op(db, mut rt, "market", "quotes", "{}", owner, "req-q2", 30_105i64)
+        assert started_q2 is .Some(.Ok(()))
+        let settled_conc: Vec<DomainPluginSettledReply> = []
+        let saw_ops_drop = false
+        for _ in 0u64..40u64 {
+            if std.mem.take(mut rt.subs.plugins) is .Some(m) {
+                if !m.host.child.is_empty() {
+                    let _ = try m.host.child[0].read_stdout_within(mut m.host.stdout_buf, 50_000_000u64)
+                }
+                dplug_return_manager(mut rt, move m)
+            }
+            let changed = domain_plugins_poll_with_replies(db, mut rt, 30_150i64, mut evs, mut settled_conc)
+            if changed { saw_ops_drop = true }
+            if saw_ops_drop && settled_conc.len() >= 2u64 { break }
+        }
+        assert saw_ops_drop
+        assert settled_conc.len() == 2u64
+        assert settled_conc[0].frame_json.contains("\"requestId\":\"req-q2\"") && settled_conc[0].frame_json.contains("BTCUSDT")
+        assert settled_conc[1].frame_json.contains("\"requestId\":\"req-arm\"") && settled_conc[1].frame_json.contains("plugin_worker_crashed")
+        assert rt.subs.plugins is .Some(mc) && !dmgr_is_active(mc, "ext.healthy") && !dmgr_is_active(mc, "ext.crasher")
+
+        // Advance past 1.5s crash-restore backoff -> `ext.healthy` auto-restores, `ext.crasher` stays excluded!
+        let settled_restore: Vec<DomainPluginSettledReply> = []
+        let restored_ops = domain_plugins_poll_with_replies(db, mut rt, 32_000i64, mut evs, mut settled_restore)
+        assert restored_ops
+        assert rt.subs.plugins is .Some(mr)
+            && dmgr_is_active(mr, "ext.healthy")
+            && !dmgr_is_active(mr, "ext.crasher")
+            && (mr.worker_pid() ?? 0u32) != pid1
+
+        // 4d. Sync crash path (`plugins.invokeAction` crashing while async `market.hang` is in flight, `#114` #2):
+        //     MUST buffer `plugin_worker_crashed` reply for `req-sync-inflight` in `settled_replies`,
+        //     keep `domain_plugins_has_pending_rpcs(rt) == true` until drained, and blame `ext.crasher`!
+        assert domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.crasher\",\"enabled\":true}", owner, 32_100i64) is .Some(.Ok { .. })
+        let started_inf = domain_plugins_start_async_dynamic_op(db, mut rt, "market", "hang", "{}", owner, "req-sync-inflight", 32_110i64)
+        assert started_inf is .Some(.Ok(()))
+        let sync_crash = domain_plugins_dispatch(db, mut rt, "plugins", "invokeAction", "{\"actionId\":\"ext.crasher:syncboom\"}", owner, 32_120i64)
+        assert sync_crash is .Some(.Err { problem_code: .Some("plugin_worker_crashed"), .. })
+        // Buffered crash-settled reply MUST keep `has_pending_rpcs` true until drained!
+        assert domain_plugins_has_pending_rpcs(rt)
+        let drained_sync: Vec<DomainPluginSettledReply> = []
+        let _ = domain_plugins_poll_with_replies(db, mut rt, 32_130i64, mut evs, mut drained_sync)
+        assert drained_sync.len() == 1u64
+        assert drained_sync[0].frame_json.contains("\"requestId\":\"req-sync-inflight\"")
+        assert drained_sync[0].frame_json.contains("plugin_worker_crashed")
+        assert !domain_plugins_has_pending_rpcs(rt)
     }
 }
 

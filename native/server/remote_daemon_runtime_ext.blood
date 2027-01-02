@@ -1255,6 +1255,167 @@ priv fn remote_rt_lib_write_skills_list(db: SqliteDb, machine_id: str, mut w: st
     w.end_array()
 }
 
+priv fn remote_rt_lib_is_wire_action(target: str, action: str, inp: std.json.Cursor) -> bool {
+    if target == "mcp" {
+        if action == "add" || action == "update" || action == "check" || action == "tools"
+            || action == "reconnect" || action == "login" || action == "completeLogin"
+            || action == "logout" || action == "market"
+        {
+            return true
+        }
+        if action == "remove" {
+            return acp_json_opt_str(inp, "serverId").is_none()
+        }
+        return false
+    }
+    if target == "skills" {
+        if action == "add" || action == "read" || action == "save" || action == "create"
+            || action == "files" || action == "readFile" || action == "setAgents"
+            || action == "addToProject" || action == "removeFromProject" || action == "resolve"
+            || action == "probe" || action == "install" || action == "checkUpdate"
+            || action == "applyUpdate" || action == "checkUpdates" || action == "updateAll"
+            || action == "market"
+        {
+            return true
+        }
+        if action == "remove" {
+            return acp_json_opt_str(inp, "skillId").is_none()
+                && acp_json_opt_str(inp, "placementKey").is_none()
+        }
+    }
+    false
+}
+
+priv fn remote_rt_lib_is_legacy_action(target: str, action: str, inp: std.json.Cursor) -> bool {
+    if target == "mcp" {
+        if action == "list" || action == "scan" || action == "upsert" || action == "retract"
+            || action == "toggle" || action == "effectiveTools" || action == "oauthStart"
+            || action == "oauthPoll" || action == "oauthCancel" || action == "oauthClear"
+        {
+            return true
+        }
+        if action == "remove" {
+            return acp_json_opt_str(inp, "serverId").is_some()
+        }
+        return false
+    }
+    if target == "skills" {
+        if action == "list" || action == "scan" || action == "upsert" || action == "place"
+            || action == "retract" || action == "preview" || action == "plan" || action == "syncExclude"
+        {
+            return true
+        }
+        if action == "remove" {
+            return acp_json_opt_str(inp, "skillId").is_some()
+                || acp_json_opt_str(inp, "placementKey").is_some()
+        }
+    }
+    false
+}
+
+priv fn remote_rt_open_domain_library_db(
+    lib_dir: str,
+    machine_id: str,
+    home: str,
+    now_ms: i64,
+) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let dom_path = std.path.join(lib_dir, "domain.sqlite")
+    let dom_db = SqliteDb.open(dom_path, 5000)?
+    let has_tables = host_sql_has_table(dom_db, "mcp_server") && host_sql_has_table(dom_db, "skill")
+    if !has_tables {
+        let mig_res: Result<(), ServerError> = try {
+            let _ = host_apply_migrations(dom_db, host_embedded_migrations())?
+        }
+        if mig_res is .Err(err) {
+            dom_db.close_quiet()
+            fail err
+        }
+    }
+    let eff_mid = if machine_id.is_empty() { "local" } else { machine_id }
+    let seed_res: Result<(), ServerError> = try {
+        let existing_mid: Option<str> = {
+            let s = dom_db.prepare("SELECT id FROM machine WHERE kind = 'primary' ORDER BY created_at ASC LIMIT 1;")?
+            defer s.finalize_quiet()
+            match s.step()? {
+                .Row => .Some(s.column_text(0)?),
+                .Done => .None,
+            }
+        }
+        if existing_mid.is_none() {
+            let ins = dom_db.prepare(
+                "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+                 VALUES (?1, 'primary', ?1, 'online', NULL, ?2, ?3, ?4, ?4);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, eff_mid)?
+            if home.is_empty() { ins.bind_null(2)? } else { ins.bind_text(2, home)? }
+            ins.bind_text(3, server_platform())?
+            ins.bind_i64(4, now_ms)?
+            let _ = ins.step()?
+        }
+        if !home.is_empty() {
+            let cur_home: Option<str> = match host_db_get_setting(dom_db, "library.home")? {
+                .Some(row) => .Some(row.value),
+                .None => .None,
+            }
+            if cur_home != .Some(home.clone()) {
+                let _ = host_db_set_setting(dom_db, "library.home", home, now_ms)?
+            }
+        }
+    }
+    if seed_res is .Err(err) {
+        dom_db.close_quiet()
+        fail err
+    }
+    dom_db
+}
+
+/// Non-blocking poll for active remote MCP OAuth loopback listeners stored on `RemoteRtState`.
+pub fn remote_rt_poll_oauth(
+    mut rt_ext: RemoteRtState,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if rt_ext.oauth_listeners.is_empty() {
+        return
+    }
+    let .Some(lib_dir) = rt_ext.oauth_lib_dir else {
+        return
+    }
+    let dom_path = std.path.join(lib_dir, "domain.sqlite")
+    let dom_db = match try SqliteDb.open(dom_path, 5000) {
+        .Ok(d) => d,
+        .Err(_) => return,
+    }
+    defer dom_db.close_quiet()
+    let evs: Vec<HostWireOutboundEvent> = []
+    let dirty: Vec<str> = []
+    let _ = lib_mcp_oauth_poll_all(dom_db, mut rt_ext.oauth_listeners, now_ms, mut evs, mut dirty)
+}
+
+priv fn remote_rt_write_canonical_sections(
+    dom_db: SqliteDb,
+    fake_rt: HostRuntimeState,
+    target: str,
+    now_ms: i64,
+    mut w: std.json.Writer,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    if domain_library_project_state(dom_db, fake_rt, target, false, now_ms) is .Some(snap) {
+        for i in 0..snap.sections.len() {
+            let sec = snap.sections[i]
+            w.field_raw(sec.name, sec.json) ?? ()
+        }
+        return
+    }
+    if target == "skills" {
+        w.field_raw("list", "[]") ?? ()
+        w.field_raw("roots", "{\"machineId\":\"local\",\"runtimes\":[],\"sharedDirectory\":\"\"}") ?? ()
+        w.field_raw("projects", "{}") ?? ()
+    } else {
+        w.field_raw("list", "[]") ?? ()
+        w.field_raw("unread", "[]") ?? ()
+    }
+}
+
 pub fn remote_rt_handle_library(
     mut state: BrokerState,
     mut rt_ext: RemoteRtState,
@@ -1262,19 +1423,123 @@ pub fn remote_rt_handle_library(
     req_id: i64,
     params: std.json.Cursor,
     now_ms: i64,
-) needs { SqliteFfi, std.sys.Fs } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let target = acp_json_opt_str(params, "target") ?? ""
     if target != "skills" && target != "mcp" {
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Unknown library", .None)
         return
     }
-    let action = acp_json_opt_str(params, "action") ?? ""
+    let action = (acp_json_opt_str(params, "action") ?? "").trim()
     let machine_id = acp_json_opt_str(params, "machineId") ?? "local"
     let lib_dir = std.path.join(state.paths.root, "library")
     if (try broker_ensure_private_dir(lib_dir)) is .Err(err) {
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None)
         return
     }
+
+    remote_rt_poll_oauth(mut rt_ext, now_ms)
+
+    let empty_b = host_str_bytes("{}")
+    let inp = acp_json_opt_field(params, "input") ?? std.json.Cursor.new(empty_b.view_of())
+    let inp_raw = match acp_json_opt_field(params, "input") {
+        .Some(ic) if acp_json_kind_or_null(ic) != .Null => match try acp_cursor_raw_str(ic) { .Ok(s) => s, .Err(_) => "{}" },
+        _ => "{}",
+    }
+
+    let is_empty = action.is_empty()
+    let is_wire = !is_empty && remote_rt_lib_is_wire_action(target, action, inp)
+    let is_legacy = !is_empty && !is_wire && remote_rt_lib_is_legacy_action(target, action, inp)
+    if !is_empty && !is_wire && !is_legacy {
+        remote_send_error(
+            mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+            "Unknown $target action: $action", .None,
+        )
+        return
+    }
+
+    if is_wire || is_empty {
+        let dom_db = match try remote_rt_open_domain_library_db(lib_dir, machine_id, state.config.home, now_ms) {
+            .Ok(d) => d,
+            .Err(err) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None)
+                return
+            },
+        }
+        defer dom_db.close_quiet()
+
+        // Preserve persistent OAuth loopback listeners across RPC calls on `rt_ext` (never close them on return!).
+        let fake_rt = HostRuntimeState.new(false, .None, [], lib_dir, .None, [])
+        fake_rt.subs.oauth_listeners = std.mem.replace(mut rt_ext.oauth_listeners, [])
+        let wire_err: Option<(i64, str, Option<str>)> = .None
+        let result_json = "null"
+
+        if is_wire {
+            let caller = CallerContext.local(0u64, now_ms)
+            match domain_library_dispatch(dom_db, mut fake_rt, target, action, inp_raw, caller, now_ms) {
+                .Some(.Ok { result_json: rj, .. }) => {
+                    result_json = rj
+                },
+                .Some(.Err { message, problem_code }) => {
+                    let err_code = match problem_code {
+                        .Some("bad_args") | .Some("invalid_args") | .Some("bad_request") => BROKER_ERR_BAD_REQUEST,
+                        _ => BROKER_ERR_RUNTIME_ERROR,
+                    }
+                    let data_opt: Option<str> = match problem_code {
+                        .Some(pc) if !pc.is_empty() => {
+                            let dw = std.json.Writer.with_capacity(64)
+                            dw.begin_object()
+                            dw.field_str("code", pc)
+                            dw.end_object()
+                            .Some(dw.finish())
+                        },
+                        _ => .None,
+                    }
+                    wire_err = .Some((err_code, message, data_opt))
+                },
+                .None => {
+                    wire_err = .Some((BROKER_ERR_BAD_REQUEST, "Unknown $target action: $action", .None))
+                },
+            }
+        }
+
+        let reply_opt: Option<str> = if wire_err.is_none() {
+            rt_ext.library_seq += 1
+            let w = std.json.Writer.with_capacity(512)
+            w.begin_object()
+            w.field_u64("sequence", rt_ext.library_seq)
+            w.key("sections")
+            w.begin_object()
+            remote_rt_write_canonical_sections(dom_db, fake_rt, target, now_ms, mut w)
+            w.end_object()
+            if result_json != "null" {
+                w.field_raw("result", result_json) ?? ()
+            }
+            w.end_object()
+            .Some(w.finish())
+        } else {
+            .None
+        }
+
+        // Move active OAuth listeners back onto persistent `rt_ext` BEFORE disposing empty `fake_rt.subs`.
+        rt_ext.oauth_listeners = std.mem.replace(mut fake_rt.subs.oauth_listeners, [])
+        if !rt_ext.oauth_listeners.is_empty() {
+            rt_ext.oauth_lib_dir = .Some(lib_dir.clone())
+        }
+        let HostRuntimeState { driver_registry: fake_drivers, sessions: fake_sessions, subs: fake_subs, .. } = move fake_rt
+        for sess in move fake_sessions {
+            let _ = api_reap_session(move sess, mut fake_drivers, lib_dir, "library_tmp", 0u64)
+        }
+        host_subsystems_shutdown_all(move fake_subs)
+
+        match wire_err {
+            .Some((ec, msg, data_opt)) => remote_send_error(mut state, mut client, req_id, ec, msg, data_opt),
+            .None => remote_send_result(mut state, mut client, req_id, reply_opt ?? "{}"),
+        }
+        return
+    }
+
+    let result_json = "null"
+
     let db_path = std.path.join(lib_dir, "catalog.sqlite")
     let db = match try SqliteDb.open(db_path, 5000) {
         .Ok(d) => d,
@@ -1288,10 +1553,6 @@ pub fn remote_rt_handle_library(
         remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err.format(), .None)
         return
     }
-
-    let result_json = "null"
-    let empty_b = host_str_bytes("{}")
-    let inp = acp_json_opt_field(params, "input") ?? std.json.Cursor.new(empty_b.view_of())
 
     if !action.is_empty() && target == "mcp" {
         if action == "list" {

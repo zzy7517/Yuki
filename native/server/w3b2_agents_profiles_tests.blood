@@ -170,10 +170,23 @@ priv fn w3b2_make_mock_ssh(
     b.push_str("            continue\n")
     b.push_str("        em = ('quota-' + prof['id'] + '@devbox.test') if prof else 'ssh-user@devbox.test'\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'available','plan':'pro','email':em,'pools':[{'id':'rem-5h','usedPercent':33}]}})\n")
+    b.push_str("    elif method == 'schedules.bind':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'bound':True,'endpoint':'ep-devbox'}})\n")
     b.push_str("    elif method == 'schedules.guard':\n")
-    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'allowed':(not GUARD_BUSY),'busy':GUARD_BUSY}})\n")
+    b.push_str("        phase = params.get('phase', '')\n")
+    b.push_str("        tok = params.get('token', '')\n")
+    b.push_str("        if GUARD_BUSY:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'busy'}})\n")
+    b.push_str("        elif phase == 'prepare':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'ready'}})\n")
+    b.push_str("        elif phase == 'apply':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'applied'}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'token':tok,'status':'released'}})\n")
+    b.push_str("    elif method == 'schedules.pullRuns':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'runs':[]}})\n")
     b.push_str("    elif method == 'schedules.sync':\n")
-    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True}})\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'synced':len(params.get('schedules', []))}})\n")
     b.push_str("    elif method == 'machine.resources':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
     b.push_str("            'sampledAt':1767000555000,'platform':'linux',\n")
@@ -415,13 +428,8 @@ test "M-039: interactive PTY runtimeAdmin (login/poll/answer/cancel/logout/provi
         cli_b.push_str("  exit 2\n")
         cli_b.push_str("fi\n")
         cli_b.push_str("if [ \"$$1\" = \"quota\" ]; then\n")
-        cli_b.push_str("  if [ -f \"$$HOME_DIR/session.txt\" ]; then\n")
-        cli_b.push_str("    ACCT=$$(cat \"$$HOME_DIR/session.txt\")\n")
-        cli_b.push_str("    echo \"{\\\"status\\\":\\\"ok\\\",\\\"plan\\\":\\\"pro\\\",\\\"account\\\":\\\"$$ACCT\\\",\\\"windows\\\":[{\\\"label\\\":\\\"5h\\\",\\\"usedRatio\\\":0.25}]}\"\n")
-        cli_b.push_str("    exit 0\n")
-        cli_b.push_str("  fi\n")
-        cli_b.push_str("  echo '{\"status\":\"needs_login\"}'\n")
-        cli_b.push_str("  exit 2\n")
+        cli_b.push_str("  echo '{\"error\":\"codex has no quota subcommand\"}' >&2\n")
+        cli_b.push_str("  exit 99\n")
         cli_b.push_str("fi\n")
         cli_b.push_str("if [ \"$$1\" = \"login\" ]; then\n")
         cli_b.push_str("  echo 'Open https://auth.example.test/device to sign in'\n")
@@ -531,7 +539,15 @@ test "M-039: interactive PTY runtimeAdmin (login/poll/answer/cancel/logout/provi
         assert !readings_after.contains(p1_id)
         assert readings_after.contains(p2_id)
 
-        // 4. `runtimeAccount` for ProfA now reports `logged_in` (`alpha@isolated.test`) + usage `available`,
+        // Seed fresh subscription usage reading for ProfA (replacing the invalidated entry; CLI never invokes `codex quota`).
+        db.exec(
+            "UPDATE subscription_machine_cache
+             SET readings_json = '[{\"source\":\"codex\",\"profileId\":\"$p1_id\",\"status\":\"ok\",\"plan\":\"pro\",\"pools\":[{\"label\":\"5h\",\"usedPercent\":25}],\"rateLimited\":false},{\"source\":\"codex\",\"profileId\":\"$p2_id\",\"status\":\"ok\",\"pools\":[],\"rateLimited\":false}]'
+             WHERE machine_id = 'primary';",
+        )?
+
+        // 4. `runtimeAccount` for ProfA now reports `logged_in` (`alpha@isolated.test`) + usage `available`
+        //    from `subscription_machine_cache` (never invoking nonexistent `codex quota`),
         //    while ProfB remains `logged_out` (strict profile isolation)!
         let .Some(.Ok { result_json: acct_p1, .. }) = domain_agents_dispatch(
             db, mut rt, "agents", "runtimeAccount",
@@ -879,7 +895,7 @@ test "M-041: sharedHostAssets materialization & reconciliation, delete guards, p
             bin_dir,
             "/home/rem41",
             rpc_log,
-            "['hello','runtime.profilePrepare','runtime.profileRemove','runtime.authStatus','runtime.accountUsage','runtime.inventory','runtime.admin','schedules.guard','schedules.sync']",
+            "['hello','runtime.profilePrepare','runtime.profileRemove','runtime.authStatus','runtime.accountUsage','runtime.inventory','runtime.admin','schedules.bind','schedules.guard','schedules.pullRuns','schedules.sync']",
             false,
         )?
         w3b2_seed_connected_ssh_machine(
@@ -887,7 +903,7 @@ test "M-041: sharedHostAssets materialization & reconciliation, delete guards, p
             "mach-ssh-m041",
             "host-m041",
             "/home/rem41",
-            "{\"protocol\":1,\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"runtimes\":[\"claude\",\"codex\"],\"capabilities\":[\"hello\",\"runtime.profilePrepare\",\"runtime.profileRemove\"]}",
+            "{\"protocol\":1,\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"runtimes\":[\"claude\",\"codex\"],\"capabilities\":[\"hello\",\"runtime.profilePrepare\",\"runtime.profileRemove\",\"schedules.bind\",\"schedules.guard\",\"schedules.pullRuns\",\"schedules.sync\"]}",
             now + 20i64,
         )?
 
@@ -980,17 +996,13 @@ test "M-042: primary stateful CPU delta + disk + process-tree metrics, remote SS
             "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('ag-m042', 'TreeAgent', 'claude', 'primary', 1000, 1000);
              INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at) VALUES ('sess-m042-live', 'ag-m042', 'claude', '$real_sess_cwd', 1000, 1000);",
         )?
-        // Spawn a real child process with cwd == `real_sess_cwd` and synchronize on its stdout READY line
-        // so `cd` has deterministically completed before `/proc` scan (no sleep).
-        let sleep_cmd = std.sys.command("/bin/sh")
-        std.sys.arg(mut sleep_cmd, "-c")
-        std.sys.arg(mut sleep_cmd, "cd ${ssh_shell_quote(real_sess_cwd)} && echo READY && exec sleep 10")
-        let child = std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
-        })?
-        defer { child.abort() }
-        let ready_buf = std.bytes.Bytes.with_capacity(16)
-        let _ = child.read_stdout_within(mut ready_buf, 2_000_000_000u64)?
+        // Attach a real live local ACP session to `rt.sessions` (`dmach_load_active_sessions` sources
+        // direct primary sessions exclusively from live `rt.sessions`, never dead DB rows).
+        let live_sc = w3b4_mock_acp_script(tmp.path(), "m042_live", "sleep_live")?
+        w3b4_spawn_live_session(mut rt, live_sc, real_sess_cwd, "sess-m042-live", "claude", now)?
+        if !rt.sessions.is_empty() {
+            rt.sessions[rt.sessions.len() - 1u64].agent_id = "ag-m042"
+        }
 
         let .Some(.Ok { result_json: r1, .. }) = domain_machines_dispatch(
             db, mut rt, "machines", "resources", "{\"machineId\":\"primary\"}", caller, now,
@@ -1474,5 +1486,104 @@ test "Track2-3: composite ModelCatalog isolates prof-a vs prof-b and preserves c
             assert verr.get("errorCode")?.as_str() == .Some("probe_timeout")
             assert !err_json.contains("\"canLead\"")
         }
+    }
+}
+
+test "Swarm regressions: resolveRuntime remote isolation, primary library dispatch, unsupported runtime, UTF-16 limits, inventory detail" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b2-swarm-reg")?
+        defer tmp.close_quiet()
+        let db = w3b2_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_100_000_000i64)
+        let now = 1_767_100_000_000i64
+
+        // 1. `agents.resolveRuntime` on a remote SSH machine MUST NOT match primary (`machine_id IS NULL`) agents (#33 #4).
+        w3b2_seed_connected_ssh_machine(
+            db, "mach-rem-rr", "host-rem-rr", "/home/rr",
+            "{\"protocol\":1,\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"runtimes\":[\"claude\",\"codex\"],\"capabilities\":[\"hello\"]}",
+            now,
+        )?
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('ag-null-prim', 'NullPrim', 'claude', NULL, $now, $now),
+                      ('ag-rem-rr', 'RemClaude', 'claude', 'mach-rem-rr', $now, $now);",
+        )?
+        da_save_runtime_bindings(db, ["ag-null-prim", "ag-rem-rr"], now)?
+        let .Some(.Ok { result_json: rr_rem, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "resolveRuntime",
+            "{\"runtime\":\"claude\",\"machineId\":\"mach-rem-rr\"}", caller, now + 1i64,
+        ) else { assert false; return }
+        assert rr_rem.contains("ag-rem-rr")
+        assert !rr_rem.contains("ag-null-prim")
+
+        // 2. Primary `agents.library` dispatches real `domain_library_dispatch` + sections with strictly increasing `sequence` (#25 #1 / #33 #14 / #141 #3).
+        let .Some(.Ok { result_json: lib_res1, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "library",
+            "{\"machineId\":\"primary\",\"target\":\"mcp\"}", caller, now + 2i64,
+        ) else { assert false; return }
+        assert lib_res1.contains("\"sections\":")
+        let seq1 = std.json.Value.parse(lib_res1)?.get("sequence")?.as_i64() ?? 0i64
+        let .Some(.Ok { result_json: lib_res2, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "library",
+            "{\"machineId\":\"primary\",\"target\":\"mcp\"}", caller, now + 2i64,
+        ) else { assert false; return }
+        let seq2 = std.json.Value.parse(lib_res2)?.get("sequence")?.as_i64() ?? 0i64
+        assert seq1 >= 1i64 && seq2 > seq1
+
+        // 2b. `da_lookup_subscription_usage`: UUID primary machine cleanly falls back to `'primary'` cache row (#141 #2).
+        let _ = host_db_ensure_primary_machine(db, "local-dev", .Some(tmp.path()), server_platform(), now)?
+        let uuid_prim_id = host_db_primary_machine_id(db)?
+        db.exec(
+            "INSERT OR REPLACE INTO subscription_machine_cache (machine_id, magpie_detected, magpie_unread, readings_json, magpie_accounts_json, updated_at)
+             VALUES ('primary', 0, 0, '[{\"source\":\"codex\",\"profileId\":null,\"status\":\"ok\",\"plan\":\"pro\",\"pools\":[{\"label\":\"5h\",\"usedPercent\":40}],\"rateLimited\":false}]', '[]', $now);",
+        )?
+        let uuid_sub_id = if uuid_prim_id == "primary" {
+            db.exec("UPDATE machine SET id = 'mach-uuid-prim-sub' WHERE kind = 'primary';")?
+            "mach-uuid-prim-sub"
+        } else { uuid_prim_id }
+        let .Some(sub_hit) = da_lookup_subscription_usage(db, uuid_sub_id, "codex", .None) else {
+            assert false; return
+        }
+        assert sub_hit.status == "ok" && sub_hit.pools_json.contains("\"5h\"")
+
+        // 3. `.Unsupported` runtime is rejected in `agents.create` & `agents.configureRuntime` (#33 #16).
+        assert da_is_unsupported_runtime("cursor") || da_is_unsupported_runtime("amp") || !da_is_unsupported_runtime("claude")
+        let unsup_id = for item in adapter_catalog_all() {
+            if item.transport == .Unsupported { break item.id.clone() }
+        } else { "" }
+        if !unsup_id.is_empty() {
+            let bad_ag = domain_agents_dispatch(
+                db, mut rt, "agents", "create",
+                "{\"name\":\"BadUnsup\",\"runtime\":\"$unsup_id\"}", caller, now + 3i64,
+            )
+            assert bad_ag is .Some(.Err { .. })
+            let bad_cfg = domain_agents_dispatch(
+                db, mut rt, "agents", "configureRuntime",
+                "{\"runtime\":\"$unsup_id\"}", caller, now + 4i64,
+            )
+            assert bad_cfg is .Some(.Err { .. })
+        }
+
+        // 4. UTF-16 CJK length limits on agent name (<= 64 UTF-16) and profile label (#33 #20).
+        let cjk50 = std.bytes.Bytes.with_capacity(160)
+        for _ in 0..50 { cjk50.push_str("你") }
+        let cjk50_s = cjk50.into_str_lossy()
+        let ok_cjk_ag = domain_agents_dispatch(
+            db, mut rt, "agents", "create",
+            "{\"name\":${std.json.encode<str>(cjk50_s)},\"runtime\":\"claude\"}", caller, now + 5i64,
+        )
+        assert ok_cjk_ag is .Some(.Ok { .. })
+        let ok_cjk_prof = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"codex\",\"label\":${std.json.encode<str>(cjk50_s)}}", caller, now + 6i64,
+        )
+        assert ok_cjk_prof is .Some(.Ok { .. })
+
+        // 5. `da_inventory_inst_detail` prefers `detail` over `command` when `kind == "unauthenticated"` (#33 #15).
+        let inst_cur = std.json.Cursor.new("{\"kind\":\"unauthenticated\",\"command\":\"claude login\",\"detail\":\"Run claude auth login\"}")
+        assert da_inventory_inst_detail(inst_cur) == .Some("Run claude auth login")
     }
 }

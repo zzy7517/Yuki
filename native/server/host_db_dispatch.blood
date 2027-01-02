@@ -618,7 +618,7 @@ priv fn host_db_commit_live_turn_tx(
 
     if schedule_run_id is .Some(id) {
         let status = if c.status == "completed" { "succeeded" } else { "failed" }
-        let capped = prompt_utf8_prefix(c.assistant_text, HOST_DSCHED_MAX_OUTPUT_CHARS)
+        let capped = host_utf8_prefix(c.assistant_text, HOST_DSCHED_MAX_OUTPUT_CHARS)
         host_db_settle_schedule_run(db, id, status, .Some(capped), c.error, c.at)?
     }
 
@@ -1284,35 +1284,30 @@ pub fn host_db_sweep_orphaned_runs(
 ) needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
         let primary_mid = host_db_primary_machine_id(db)?
-        // Settle local `'stopping' -> 'stopped'` and stamp `RESTART_TEXT` + `data.code='restart'` on interrupted local replies (`M-056`).
+        // Single-pass sweep of local `'stopping' -> 'stopped'` and `'working'/'waiting_for_input' -> 'failed'`
+        // with `RESTART_TEXT` + `data.code='restart'` (`M-056`, `#156` #3).
         {
-            let stopping = db.prepare(
-                "UPDATE message SET status='stopped', data=json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'), revision=revision+1, updated_at=?1
-                 WHERE author='agent' AND status='stopping'
+            let sweep_msgs = db.prepare(
+                "UPDATE message
+                 SET status = CASE WHEN status = 'stopping' THEN 'stopped' ELSE 'failed' END,
+                     text = CASE WHEN status = 'stopping' THEN text ELSE COALESCE(NULLIF(text,''), ?3) END,
+                     data = CASE WHEN status = 'stopping'
+                         THEN json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask')
+                         ELSE json_set(json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'),'$.code','restart')
+                     END,
+                     revision = revision + 1,
+                     text_revision = CASE WHEN status = 'stopping' THEN text_revision ELSE text_revision + 1 END,
+                     updated_at = ?1
+                 WHERE author='agent' AND status IN ('stopping','working','waiting_for_input')
                    AND agent_id IN (SELECT id FROM agent WHERE COALESCE(machine_id,'primary') IN ('primary', ?2))
                    AND conversation_id IN (SELECT c.id FROM conversation c LEFT JOIN project p ON p.id=c.project_id
                      WHERE COALESCE(p.machine_id,'primary') IN ('primary', ?2) AND c.scope <> 'task');",
             )?
-            defer stopping.finalize_quiet()
-            stopping.bind_i64(1, at)?
-            stopping.bind_text(2, primary_mid)?
-            let _ = stopping.step()?
-        }
-        {
-            let replies = db.prepare(
-                "UPDATE message SET status='failed', text=COALESCE(NULLIF(text,''), ?3),
-                     data=json_set(json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'),'$.code','restart'),
-                     revision=revision+1, text_revision=text_revision+1, updated_at=?1
-                 WHERE author='agent' AND status IN ('working','waiting_for_input')
-                   AND agent_id IN (SELECT id FROM agent WHERE COALESCE(machine_id,'primary') IN ('primary', ?2))
-                   AND conversation_id IN (SELECT c.id FROM conversation c LEFT JOIN project p ON p.id=c.project_id
-                     WHERE COALESCE(p.machine_id,'primary') IN ('primary', ?2) AND c.scope <> 'task');",
-            )?
-            defer replies.finalize_quiet()
-            replies.bind_i64(1, at)?
-            replies.bind_text(2, primary_mid)?
-            replies.bind_text(3, HOST_RESTART_TEXT)?
-            let _ = replies.step()?
+            defer sweep_msgs.finalize_quiet()
+            sweep_msgs.bind_i64(1, at)?
+            sweep_msgs.bind_text(2, primary_mid)?
+            sweep_msgs.bind_text(3, HOST_RESTART_TEXT)?
+            let _ = sweep_msgs.step()?
         }
 
         let run_reason = if reason.trim().is_empty() { HOST_RUN_RESTART_TEXT } else { reason }

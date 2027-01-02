@@ -30,6 +30,9 @@ pub struct HostDevboxTunnel {
     pub to_child: std.bytes.Bytes
     pub to_peer: std.bytes.Bytes
     pub stderr_buf: BoundedStderr
+    pub exited_code: Option<i32> = .None
+    pub child_stdout_eof: bool = false
+    pub child_stderr_eof: bool = false
 }
 
 /// Validates RFC 6455 `Sec-WebSocket-Key` (`^[A-Za-z0-9+/]{22}==$`, matching `connector.ts:169`).
@@ -140,25 +143,30 @@ pub fn host_devbox_build_upgrade_request(
     out
 }
 
-/// Looks up a raw bearer ticket in the `0085` `devbox_ticket` table via SHA-256 base64url hash.
+/// Looks up a raw bearer ticket in the `0085` `devbox_ticket` table via SHA-256 base64url hash,
+/// enforcing `DRELAY_DEVBOX_TICKET_TTL_MS` expiry (`#48` #19 / `#59` #5).
 pub fn host_devbox_lookup_ticket(
     db: SqliteDb,
     raw_ticket: str,
-) -> Option<(str, str, bool)> needs { SqliteFfi } {
+    now_ms: i64 = 0i64,
+) -> Option<(str, str, bool)> needs { SqliteFfi, std.sys.Clock } {
     if raw_ticket.is_empty() {
         return .None
     }
+    let eff_now_ms = if now_ms > 0i64 { now_ms } else { host_now_ms() }
+    let min_created = eff_now_ms - DRELAY_DEVBOX_TICKET_TTL_MS
     let tk_bytes = host_str_bytes(raw_ticket)
     let tk_hash = host_relay_sha256_b64url(tk_bytes.view_of())
     let res: Result<Option<(str, str, bool)>, ServerError> = try {
         let stmt = db.prepare(
             "SELECT host_id, paired_host_id, fallback
              FROM devbox_ticket
-             WHERE token_hash = ?1
+             WHERE token_hash = ?1 AND created_at > ?2
              LIMIT 1;",
         )?
         defer stmt.finalize_quiet()
         stmt.bind_text(1, tk_hash)?
+        stmt.bind_i64(2, min_created)?
         match stmt.step()? {
             .Row => {
                 let host_id = stmt.column_text(0)?
@@ -224,7 +232,7 @@ priv fn host_devbox_try_upgrade(
     now_ns: u64,
     mut poll: std.sys.Poller,
     mut tunnels: Vec<HostDevboxTunnel>,
-) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Poll } {
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock } {
     let method = req.method
     let path = req.path
     let query = req.query
@@ -286,6 +294,7 @@ priv fn host_devbox_try_upgrade(
         std.sys.arg(mut cmd, ssh_args[i])
     }
     std.sys.arg(mut cmd, HOST_DEVBOX_REMOTE_CMD)
+    cmd.env = .Some(host_sanitized_child_env())
 
     let child = match try std.sys.spawn_io(
         cmd,
@@ -368,35 +377,49 @@ priv fn host_devbox_drain_child_pipes(mut tunnel: HostDevboxTunnel) {
         return
     }
     let scratch = std.bytes.Bytes.with_capacity(8192)
-    // Drain available stdout non-blockingly.
-    for _ in 0..8 {
-        if tunnel.to_peer.len() >= HOST_DEVBOX_MAX_BUF_BYTES {
-            break
+    // Drain available stdout non-blockingly, distinguishing EOF (`Ok(0)`) from `TimedOut`.
+    if !tunnel.child_stdout_eof {
+        for _ in 0..8 {
+            if tunnel.to_peer.len() >= HOST_DEVBOX_MAX_BUF_BYTES {
+                break
+            }
+            scratch.clear()
+            match try tunnel.child[0].read_stdout_within(mut scratch, 0u64) {
+                .Ok(0u64) => {
+                    tunnel.child_stdout_eof = true
+                    break
+                },
+                .Ok(_) => {
+                    tunnel.attached = true
+                    tunnel.to_peer.push_bytes(scratch.view_of())
+                },
+                .Err(err) if err.kind == .TimedOut || err.kind == .WouldBlock || err.is_interrupted() => break,
+                .Err(_) => {
+                    tunnel.child_stdout_eof = true
+                    break
+                },
+            }
         }
-        scratch.clear()
-        let n = try {
-            tunnel.child[0].read_stdout_within(mut scratch, 0u64)?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        if n == 0u64 {
-            break
-        }
-        tunnel.attached = true
-        tunnel.to_peer.push_bytes(scratch.view_of())
     }
     // Drain available stderr non-blockingly for failure classification.
-    for _ in 0..8 {
-        scratch.clear()
-        let n = try {
-            tunnel.child[0].read_stderr_within(mut scratch, 0u64)?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
+    if !tunnel.child_stderr_eof {
+        for _ in 0..8 {
+            scratch.clear()
+            match try tunnel.child[0].read_stderr_within(mut scratch, 0u64) {
+                .Ok(0u64) => {
+                    tunnel.child_stderr_eof = true
+                    break
+                },
+                .Ok(_) => {
+                    tunnel.stderr_buf.push(scratch.view_of())
+                },
+                .Err(err) if err.kind == .TimedOut || err.kind == .WouldBlock || err.is_interrupted() => break,
+                .Err(_) => {
+                    tunnel.child_stderr_eof = true
+                    break
+                },
+            }
         }
-        if n == 0u64 {
-            break
-        }
-        tunnel.stderr_buf.push(scratch.view_of())
     }
 }
 
@@ -466,7 +489,7 @@ priv fn host_devbox_step_one(
         if tunnel.to_child.len() > 0u64 {
             match try tunnel.child[0].write_some(tunnel.to_child.view_of()) {
                 .Ok(n) if n > 0u64 => tunnel.to_child.consume(n),
-                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+                .Err(err) if err.kind == .WouldBlock || err.is_interrupted() => (),
                 .Err(_) => {
                     tunnel.to_child.clear()
                 },
@@ -489,8 +512,9 @@ priv fn host_devbox_step_one(
         host_devbox_finish_preattach_error(mut tunnel, 255i32)
     }
 
-    // 5. Check if child has exited.
-    let child_exited: Option<i32> = if !tunnel.child.is_empty() {
+    // 5. Check if child has exited; keep draining stdout/stderr across ticks until pipes reach EOF
+    //    so large final payloads (> 8 chunks / 4 MiB) are never truncated on exit (`#41` #9 / `#48` #23).
+    if tunnel.exited_code.is_none() && !tunnel.child.is_empty() {
         match try tunnel.child[0].try_wait() {
             .Ok(.Some(exit_status)) => {
                 let code = match exit_status {
@@ -498,30 +522,29 @@ priv fn host_devbox_step_one(
                     .Signal { .. } => -1i32,
                     .Unknown => -1i32,
                 }
-                .Some(code)
+                tunnel.exited_code = .Some(code)
             },
-            .Ok(.None) => .None,
-            .Err(_) => .Some(-1i32),
+            .Ok(.None) => (),
+            .Err(_) => tunnel.exited_code = .Some(-1i32),
         }
-    } else {
-        .None
     }
 
-    if child_exited is .Some(exit_code) {
-        // Final drain before releasing child handle.
+    if tunnel.exited_code is .Some(exit_code) && !tunnel.child.is_empty() {
         host_devbox_drain_child_pipes(mut tunnel)
-        let done_children = std.mem.take(mut tunnel.child)
-        for ch in move done_children {
-            let _reaped = match try ch.wait() {
-                .Ok(_) => true,
-                .Err(_) => false,
+        if tunnel.child_stdout_eof && tunnel.child_stderr_eof {
+            let done_children = std.mem.take(mut tunnel.child)
+            for ch in move done_children {
+                let _reaped = match try ch.wait() {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
             }
-        }
-        if !tunnel.closing_ws {
-            if tunnel.attached {
-                tunnel.closing_ws = true
-            } else {
-                host_devbox_finish_preattach_error(mut tunnel, exit_code)
+            if !tunnel.closing_ws {
+                if tunnel.attached {
+                    tunnel.closing_ws = true
+                } else {
+                    host_devbox_finish_preattach_error(mut tunnel, exit_code)
+                }
             }
         }
     }
@@ -557,7 +580,9 @@ priv fn host_devbox_step_one(
     }
 
     let want_write = tunnel.to_peer.len() > 0u64
-    let also_read = !tunnel.closing_ws && !tunnel.peer_eof
+    // Gate `.Readable` on `to_child < HOST_DEVBOX_MAX_BUF_BYTES` to avoid level-triggered
+    // 100% CPU busy-spin when backpressured (`#41` #6 / `#48` #17).
+    let also_read = !tunnel.closing_ws && !tunnel.peer_eof && tunnel.to_child.len() < HOST_DEVBOX_MAX_BUF_BYTES
     host_watch_client(mut poll, cfd, want_write, also_read)
 }
 
@@ -681,136 +706,6 @@ priv fn host_etag_for_bytes(body: [u8]) -> str {
     "\"${body.len}-${hex.into_str_lossy()}\""
 }
 
-priv fn host_is_artifact_lib_name(name: str) -> bool {
-    name == "inter.woff2" || name == "dm-sans.woff2" || name == "space-grotesk.woff2"
-        || name == "fonts.css" || name == "chart.js" || name == "d3.js"
-        || name == "grid.js" || name == "grid.css" || name == "jsx.js"
-        || name == "katex.js" || name == "katex.css" || name == "lucide.js"
-        || name == "lodash.js" || name == "marked.js" || name == "mermaid.js"
-        || name == "papaparse.js" || name == "pele.js" || name == "react.js"
-        || name == "react-dom.js" || name == "recharts.js" || name == "tailwind.js"
-        || name == "three.js" || name == "three-188.js"
-}
-
-priv fn host_find_artifact_libs_dir(meta: HostHttpMeta, data_dir: str, name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let candidates: Vec<str> = []
-    if std.sys.Env.var("YUKI_ARTIFACT_LIBS_DIR") is .Some(env_dir) {
-        if !env_dir.trim().is_empty() { candidates.push(env_dir.trim()) }
-    }
-    if !meta.checkout_dir.is_empty() {
-        candidates.push(std.path.join(meta.checkout_dir, "apps/host/src/artifacts/libs"))
-    }
-    if meta.web_dir is .Some(wd) {
-        candidates.push(std.path.join(wd, "_libs"))
-    }
-    candidates.push("apps/host/src/artifacts/libs")
-    candidates.push("../../apps/host/src/artifacts/libs")
-    candidates.push(std.path.join(data_dir, "artifact-libs"))
-    for i in 0..candidates.len() {
-        let dir = candidates[i]
-        if (try std.sys.Fs.stat(dir)) is .Ok(st) && st.kind == .Dir {
-            let has_plain = match try std.sys.Fs.exists(std.path.join(dir, name)) {
-                .Ok(v) => v,
-                .Err(_) => false,
-            }
-            let has_gz = match try std.sys.Fs.exists(std.path.join(dir, "$name.gz")) {
-                .Ok(v) => v,
-                .Err(_) => false,
-            }
-            if has_plain || has_gz {
-                return .Some(dir.clone())
-            }
-        }
-    }
-    .None
-}
-
-priv fn host_replace_str_once(haystack: str, needle: str, repl: str) -> str {
-    let hlen = haystack.len()
-    let nlen = needle.len()
-    if nlen == 0u64 || nlen > hlen { return haystack.clone() }
-    let lim = hlen - nlen + 1u64
-    for i in 0..lim {
-        let matched = for j in 0..nlen {
-            if haystack.byte(i + j) != needle.byte(j) { break false }
-        } else { true }
-        if matched {
-            let out = std.bytes.Bytes.with_capacity(hlen - nlen + repl.len())
-            for k in 0..i { out.push_byte(haystack.byte(k)) }
-            out.push_str(repl)
-            for k in (i + nlen)..hlen { out.push_byte(haystack.byte(k)) }
-            return out.into_str_lossy()
-        }
-    }
-    haystack.clone()
-}
-
-priv fn host_load_artifact_lib(
-    meta: HostHttpMeta,
-    data_dir: str,
-    name: str,
-) -> Option<(std.bytes.Bytes, str)> needs { std.sys.Env, std.sys.Fs } {
-    if !host_is_artifact_lib_name(name) { return .None }
-    let .Some(dir) = host_find_artifact_libs_dir(meta, data_dir, name) else { return .None }
-    if host_ends_with(name, ".woff2") {
-        let raw = match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), 8_388_608u64) {
-            .Ok(b) => move b,
-            .Err(_) => return .None,
-        }
-        return .Some((move raw, "font/woff2"))
-    }
-    let ct = if host_ends_with(name, ".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" }
-    if name == "fonts.css" {
-        let raw = match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, "fonts.css"), 1_048_576u64) {
-            .Ok(b) => move b,
-            .Err(_) => return .None,
-        }
-        let css = raw.into_str_lossy()
-        let fonts: Vec<str> = ["inter.woff2", "dm-sans.woff2", "space-grotesk.woff2"]
-        for fi in 0..fonts.len() {
-            let fnm = fonts[fi]
-            if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, fnm), 4_194_304u64)) is .Ok(fb) {
-                let b64 = host_base64_encode(fb.view_of())
-                css = host_replace_str_once(css, "/artifacts/_libs/$fnm", "data:font/woff2;base64,$b64")
-            }
-        }
-        return .Some((host_str_bytes(css), ct))
-    }
-    let gz_path = std.path.join(dir, "$name.gz")
-    let out = match try std.sys.Fs.read_regular_bounded_nofollow(gz_path, 16_777_216u64) {
-        .Ok(gz) => {
-            let inflated = match try std.compress.gzip.decompress(gz.view_of(), 33_554_432u64) {
-                .Ok(v) => move v,
-                .Err(_) => return .None,
-            }
-            let buf = std.bytes.Bytes.with_capacity(inflated.len() + 8192u64)
-            for k in 0..inflated.len() { buf.push_byte(inflated[k]) }
-            move buf
-        },
-        .Err(_) => match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), 33_554_432u64) {
-            .Ok(b) => move b,
-            .Err(_) => return .None,
-        },
-    }
-    let helper_opt: Option<str> = if name == "marked.js" {
-        .Some("marked_safe.js")
-    } else if name == "jsx.js" {
-        .Some("jsx_runner.js")
-    } else {
-        .None
-    }
-    if helper_opt is .Some(hname) {
-        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, hname), 1_048_576u64)) is .Ok(hb) {
-            out.push_byte('\n')
-            out.push_bytes(hb.view_of())
-        }
-    }
-    if name == "tailwind.js" {
-        out.push_str("\nif (document.body) twind.install();")
-    }
-    .Some((move out, ct))
-}
-
 priv struct HostArtifactRespMeta {
     ct: str
     etag: str
@@ -850,16 +745,19 @@ priv fn host_write_artifact_response(
     }
 }
 
-/// Serves `GET`/`HEAD` `/artifacts/_libs/<name>`, `/artifacts/_blob/<32hex>`,
-/// and `/artifacts/<id>/v<N>/<name>` matching `apps/host/src/http.ts:352-487` (`M-012`).
+/// Serves `GET`/`HEAD` `/artifacts/_blob/<32hex>` and `/artifacts/<id>/v<N>/<name>`
+/// (`/artifacts/_libs/<name>` is exclusively handled by `host_try_serve_artifact_lib_http`
+/// via `domain_artifacts_svg.blood`, `#41` #13 / `#48` #27).
+/// Enforces `artifacts.readChunk` scope on paired device callers (`#34` #14).
 priv fn host_serve_artifact_http(
     db: SqliteDb,
     data_dir: str,
-    meta: HostHttpMeta,
+    _meta: HostHttpMeta,
     req: HostHttpRequestInfo,
+    caller: CallerContext,
     cors_origin: Option<str>,
     mut out: std.bytes.Bytes,
-) needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+) needs { SqliteFfi, std.sys.Fs } {
     let method = req.method
     let path = req.path
     let headers_text = req.headers_text
@@ -867,32 +765,11 @@ priv fn host_serve_artifact_http(
         host_write_http_response(mut out, 405u16, "Method Not Allowed", "application/json; charset=utf-8", host_json_error("method_not_allowed"), cors_origin)
         return
     }
-    let is_head = method == "HEAD"
-    if host_starts_with(path, "/artifacts/_libs/") {
-        let name = host_str_slice(path, 17u64, path.len())
-        if host_str_contains_byte(name, '/') || !host_is_artifact_lib_name(name) {
-            host_write_http_response(mut out, 404u16, "Not Found", "text/plain; charset=utf-8", "not found", cors_origin)
-            return
-        }
-        let .Some((bytes, ct)) = host_load_artifact_lib(meta, data_dir, name) else {
-            host_write_http_response(mut out, 404u16, "Not Found", "text/plain; charset=utf-8", "not found", cors_origin)
-            return
-        }
-        let etag = host_etag_for_bytes(bytes.view_of())
-        host_write_artifact_response(
-            mut out,
-            HostArtifactRespMeta {
-                ct,
-                etag,
-                cache_control: "private, max-age=3600",
-                corp: "same-origin",
-                csp: .Some("default-src 'none'; sandbox"),
-                disposition: .None,
-            },
-            bytes.view_of(), is_head, headers_text, cors_origin,
-        )
+    if !caller_permits_op(caller, "artifacts", "readChunk") {
+        host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("insufficient_scope"), cors_origin)
         return
     }
+    let is_head = method == "HEAD"
     if host_starts_with(path, "/artifacts/_blob/") {
         let blob_id = host_str_slice(path, 17u64, path.len())
         let hex32 = blob_id.len() == 32u64 && (for i in 0u64..32u64 {

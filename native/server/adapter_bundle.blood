@@ -145,24 +145,6 @@ priv fn ab_is_safe_base_env_key(upper: str) -> bool {
         || upper.starts_with("LC_")
 }
 
-priv fn ab_is_vendor_credential_key(upper: str) -> bool {
-    upper.starts_with("CODEX_")
-        || upper.starts_with("OPENAI_")
-        || upper.starts_with("CLAUDE_")
-        || upper.starts_with("ANTHROPIC_")
-        || upper.starts_with("GROK_")
-        || upper.starts_with("XAI_")
-        || upper == "MODEL_PROVIDER"
-        || upper == "DEFAULT_AUTH_REQUEST"
-        || upper == "AWS_BEARER_TOKEN_BEDROCK"
-        || upper == "CLOUD_ML_REGION"
-        || upper.ends_with("_API_KEY")
-        || upper.ends_with("_ACCESS_TOKEN")
-        || upper.ends_with("_AUTH_TOKEN")
-        || upper.ends_with("_SECRET")
-        || upper.ends_with("_PASSWORD")
-}
-
 priv fn ab_isolated_env_var_for(runtime: str) -> Option<str> {
     if runtime == "codex" {
         .Some("CODEX_HOME")
@@ -302,10 +284,29 @@ priv fn ab_verify_profile_home(
     }
 }
 
+priv fn ab_is_other_vendor_credential_key(runtime: str, upper: str) -> bool {
+    let is_codex = upper.starts_with("CODEX_") || upper.starts_with("OPENAI_")
+    let is_claude = upper.starts_with("CLAUDE_") || upper.starts_with("ANTHROPIC_")
+    let is_grok = upper.starts_with("GROK_") || upper.starts_with("XAI_")
+    if runtime == "codex" {
+        return is_claude || is_grok
+    }
+    if runtime == "claude" {
+        return is_codex || is_grok
+    }
+    if runtime == "grok" {
+        return is_codex || is_claude
+    }
+    false
+}
+
 /// Builds a minimal, scrubbed child process environment.
-/// Always strips process injection keys (`LD_*`, `DYLD_*`, `NODE_OPTIONS`, ...).
-/// When an isolated account profile is active, strips ALL ambient & cross-vendor credentials
-/// and binds ONLY the verified, symlink-free `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GROK_HOME`.
+/// Always strips process injection keys (`LD_*`, `DYLD_*`, `NODE_OPTIONS`, ...) and supervisor tokens.
+/// When an isolated account profile is active, enforces a strict safe-base allowlist (stripping ALL
+/// ambient & vendor credentials) and binds ONLY the verified, symlink-free
+/// `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GROK_HOME`.
+/// When non-isolated (`profile_home.is_none()`), preserves user/vendor API keys, custom endpoints,
+/// cloud auth, `XDG_*`, `SSH_AUTH_SOCK`, etc., stripping only injection keys and cross-vendor keys.
 pub fn adapter_build_minimal_env(
     runtime: str,
     inherited: Vec<str>,
@@ -332,27 +333,21 @@ pub fn adapter_build_minimal_env(
     for i in 0..inherited.len() {
         let .Some((k, v)) = ab_split_env_pair(inherited[i]) else { continue }
         let upper = ab_to_upper(k)
-        if ab_is_process_injection_key(upper) {
+        if ab_is_process_injection_key(upper)
+            || host_is_supervisor_env_key(upper)
+        {
             continue
         }
-        if ab_is_safe_base_env_key(upper) {
-            env_map.insert(k, v)
-            continue
-        }
-        if ab_is_vendor_credential_key(upper) {
-            // Never carry any ambient or cross-vendor credentials into isolated accounts.
-            // Even without a profile, never forward another vendor's credentials.
-            if isolated {
-                continue
-            }
-            let same_vendor = (runtime == "codex" && (upper.starts_with("CODEX_") || upper.starts_with("OPENAI_")))
-                || (runtime == "claude" && (upper.starts_with("CLAUDE_") || upper.starts_with("ANTHROPIC_")))
-                || (runtime == "grok" && (upper.starts_with("GROK_") || upper.starts_with("XAI_")))
-            if same_vendor {
+        if isolated {
+            if ab_is_safe_base_env_key(upper) {
                 env_map.insert(k, v)
             }
             continue
         }
+        if ab_is_other_vendor_credential_key(runtime, upper) {
+            continue
+        }
+        env_map.insert(k, v)
     }
 
     if verified_home is .Some(home) {
@@ -389,7 +384,7 @@ priv fn ab_find_in_inherited_path(command: str, inherited: Vec<str>) -> Option<s
     }
     for i in 0..command.len() {
         if command.byte(i) == '/' {
-            return if mcli_is_user_executable(command) { .Some(command.clone()) } else { .None }
+            return if host_is_exec_file(command) { .Some(command.clone()) } else { .None }
         }
     }
     let path_val: Option<str> = .None
@@ -409,7 +404,7 @@ priv fn ab_find_in_inherited_path(command: str, inherited: Vec<str>) -> Option<s
         let dir = host_str_slice(path_env, pos, end)
         if !dir.is_empty() {
             let cand = std.path.join(dir, command)
-            if mcli_is_user_executable(cand) {
+            if host_is_exec_file(cand) {
                 return .Some(cand)
             }
         }
@@ -472,7 +467,7 @@ priv fn ab_resolve_blood_bin(
     } else {
         std.sys.Process.self_path() ?? { return .None }
     }
-    if places_is_exec_file(path) { .Some(path) } else { .None }
+    if mcli_is_user_executable(path) { .Some(path) } else { .None }
 }
 
 priv fn ab_strip_model_prefix(runtime: str, model: str) -> str {
@@ -1116,21 +1111,29 @@ pub fn AdapterLaunchConfig.to_diagnostic_json(cfg: AdapterLaunchConfig) -> str {
 // ============================================================================
 
 priv fn ab_collect_safe_process_env() -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
+    let raw = host_sanitized_child_env()
+    let out: Vec<str> = Vec.with_capacity(raw.len() + 1u64)
     let aug_path = ac_augmented_path_env()
-    if !aug_path.is_empty() {
-        out.push("PATH=$aug_path")
-    }
-    for name in [
-        "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "TERM", "TZ",
-        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
-        "http_proxy", "https_proxy", "no_proxy", "all_proxy",
-        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-        "CODEX_PATH", "CLAUDE_CODE_EXECUTABLE", "GROK_PATH",
-    ] {
-        if std.sys.Env.var(name) is .Some(v) && !v.is_empty() {
-            out.push("$name=$v")
+    let wrote_path = false
+    for i in 0..raw.len() {
+        let .Some((k, _)) = ab_split_env_pair(raw[i]) else { continue }
+        let upper = ab_to_upper(k)
+        if ab_is_process_injection_key(upper)
+            || host_is_supervisor_env_key(upper)
+        {
+            continue
         }
+        if upper == "PATH" {
+            if !wrote_path && !aug_path.is_empty() {
+                out.push("PATH=$aug_path")
+                wrote_path = true
+            }
+            continue
+        }
+        out.push(raw[i].clone())
+    }
+    if !wrote_path && !aug_path.is_empty() {
+        out.push("PATH=$aug_path")
     }
     out
 }

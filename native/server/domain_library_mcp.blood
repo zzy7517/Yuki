@@ -125,7 +125,19 @@ priv fn lib_dom_mcp_handle_add(
         .Ok(.None) => return .Err { message: "failed to read created MCP server", problem_code: .Some("db_error") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, created, .None, sync_errors) {
+    lib_dom_mcp_save_runtime_state(
+        db,
+        id,
+        LibDomMcpRuntimeState {
+            health_json: .None,
+            checking: false,
+            running: false,
+            retry_at: .None,
+            sync_errors: sync_errors.clone(),
+        },
+        now_ms,
+    )
+    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, created, now_ms, .None, sync_errors) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -138,35 +150,57 @@ priv fn lib_dom_mcp_handle_add(
 
 priv fn lib_dom_mcp_handle_update(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let raw_id = acp_json_opt_str(doc, "id") ?? ""
     if raw_id.is_empty() {
         return .Err { message: "mcp.update requires id", problem_code: .Some("bad_args") }
     }
-    // Promote native-only MCP server (`native:<key>`) into catalog on edit/share.
-    let id = if raw_id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+    // Load native-only server without mutating SQLite yet so validation + promotion + update
+    // happen atomically inside ONE transaction (zero orphaned `mcp_server` rows on failure).
+    let is_promote = raw_id.starts_with(LIB_DOM_NATIVE_PREFIX)
+    let current = if is_promote {
         let key = host_str_slice(raw_id, LIB_DOM_NATIVE_PREFIX.len(), raw_id.len())
-        match lib_dom_mcp_promote_native(db, key, doc, now_ms) {
-            .Ok(new_id) => new_id,
+        match lib_dom_mcp_load_native_as_row(db, key, now_ms) {
+            .Ok(r) => r,
             .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
         }
     } else {
-        raw_id
+        match try lib_dom_mcp_get_row(db, raw_id) {
+            .Ok(.Some(r)) => r,
+            .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
     }
-    let current = match try lib_dom_mcp_get_row(db, id) {
-        .Ok(.Some(r)) => r,
-        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
+    let id = current.id.clone()
 
-    if (try lib_dom_mcp_check_applied(db, current)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("conflict") }
+    if !is_promote {
+        if (try lib_dom_mcp_check_applied(db, current)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("conflict") }
+        }
     }
-    let name = match acp_json_opt_str(doc, "name") {
+    let explicit_name = acp_json_opt_str(doc, "name")
+    let name = match explicit_name {
         .Some(n) => n.trim().clone(),
-        .None => current.name.clone(),
+        .None => {
+            if is_promote {
+                let candidate = current.name.clone()
+                if lib_dom_mcp_valid_name(candidate) is .Err(_) {
+                    candidate = lib_mcp_market_sanitize_name(candidate)
+                }
+                let base_n = candidate.clone()
+                let suffix: u64 = 2
+                while (try host_sql_exists_1(db, "SELECT 1 FROM mcp_server WHERE name = ?1 LIMIT 1;", candidate)) is .Ok(true) {
+                    candidate = "$base_n-$suffix"
+                    suffix += 1
+                }
+                candidate
+            } else {
+                current.name.clone()
+            }
+        },
     }
     if lib_dom_mcp_valid_name(name) is .Err(msg) {
         return .Err { message: msg, problem_code: .Some("bad_args") }
@@ -253,39 +287,67 @@ priv fn lib_dom_mcp_handle_update(
             if dup.step()? is .Row {
                 fail ServerError.InvalidArg { detail: "a server named $name is already in the catalog" }
             }
-            let up = if same_signin {
-                db.prepare(
-                    "UPDATE mcp_server
-                     SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
-                         args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
-                         disabled_tools = ?11, about = ?12, updated_at = ?13
-                     WHERE id = ?14;",
+            if is_promote {
+                let ins = db.prepare(
+                    "INSERT INTO mcp_server
+                     (id, name, enabled, direct, transport, command, args, env, url, headers,
+                      agents, disabled_tools, auth_required, auth, about, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, NULL, ?13, ?14, ?14);",
                 )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, id)?
+                ins.bind_text(2, name)?
+                ins.bind_i64(3, if enabled { 1i64 } else { 0i64 })?
+                ins.bind_i64(4, if direct { 1i64 } else { 0i64 })?
+                ins.bind_text(5, transport)?
+                ins.bind_opt_text(6, final_cmd)?
+                ins.bind_text(7, host_json_encode_str_array(final_args))?
+                ins.bind_text(8, lib_dom_encode_str_map(final_env))?
+                ins.bind_opt_text(9, final_url)?
+                ins.bind_text(10, lib_dom_encode_str_map(final_headers))?
+                ins.bind_text(11, host_json_encode_str_array(agents))?
+                ins.bind_text(12, host_json_encode_str_array(disabled_tools))?
+                ins.bind_opt_text(13, about)?
+                ins.bind_i64(14, now_ms)?
+                let _ = ins.step()?
             } else {
-                db.prepare(
-                    "UPDATE mcp_server
-                     SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
-                         args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
-                         disabled_tools = ?11, about = ?12, auth = NULL, auth_required = 0, updated_at = ?13
-                     WHERE id = ?14;",
-                )?
+                let up = if same_signin {
+                    db.prepare(
+                        "UPDATE mcp_server
+                         SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
+                             args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
+                             disabled_tools = ?11, about = ?12, updated_at = ?13
+                         WHERE id = ?14;",
+                    )?
+                } else {
+                    db.prepare(
+                        "UPDATE mcp_server
+                         SET name = ?1, enabled = ?2, direct = ?3, transport = ?4, command = ?5,
+                             args = ?6, env = ?7, url = ?8, headers = ?9, agents = ?10,
+                             disabled_tools = ?11, about = ?12, auth = NULL, auth_required = 0, updated_at = ?13
+                         WHERE id = ?14;",
+                    )?
+                }
+                defer up.finalize_quiet()
+                up.bind_text(1, name)?
+                up.bind_i64(2, if enabled { 1i64 } else { 0i64 })?
+                up.bind_i64(3, if direct { 1i64 } else { 0i64 })?
+                up.bind_text(4, transport)?
+                up.bind_opt_text(5, final_cmd)?
+                up.bind_text(6, host_json_encode_str_array(final_args))?
+                up.bind_text(7, lib_dom_encode_str_map(final_env))?
+                up.bind_opt_text(8, final_url)?
+                up.bind_text(9, lib_dom_encode_str_map(final_headers))?
+                up.bind_text(10, host_json_encode_str_array(agents))?
+                up.bind_text(11, host_json_encode_str_array(disabled_tools))?
+                up.bind_opt_text(12, about)?
+                up.bind_i64(13, now_ms)?
+                up.bind_text(14, id)?
+                let _ = up.step()?
+                if !same_signin {
+                    host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", id)?
+                }
             }
-            defer up.finalize_quiet()
-            up.bind_text(1, name)?
-            up.bind_i64(2, if enabled { 1i64 } else { 0i64 })?
-            up.bind_i64(3, if direct { 1i64 } else { 0i64 })?
-            up.bind_text(4, transport)?
-            up.bind_opt_text(5, final_cmd)?
-            up.bind_text(6, host_json_encode_str_array(final_args))?
-            up.bind_text(7, lib_dom_encode_str_map(final_env))?
-            up.bind_opt_text(8, final_url)?
-            up.bind_text(9, lib_dom_encode_str_map(final_headers))?
-            up.bind_text(10, host_json_encode_str_array(agents))?
-            up.bind_text(11, host_json_encode_str_array(disabled_tools))?
-            up.bind_opt_text(12, about)?
-            up.bind_i64(13, now_ms)?
-            up.bind_text(14, id)?
-            let _ = up.step()?
             sync_errors = lib_dom_mcp_sync_applied_rows(db, id, name, enabled, agents, def, now_ms, mut undos)?
         }?
         .Ok(())
@@ -304,7 +366,23 @@ priv fn lib_dom_mcp_handle_update(
         .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, updated, .None, sync_errors) {
+    // Clear stale health/running/retry state on update while persisting latest syncErrors.
+    if !is_promote && !same_signin {
+        lib_mcp_oauth_remove_listener(mut rt.subs.oauth_listeners, id)
+    }
+    lib_dom_mcp_save_runtime_state(
+        db,
+        id,
+        LibDomMcpRuntimeState {
+            health_json: .None,
+            checking: false,
+            running: false,
+            retry_at: .None,
+            sync_errors: sync_errors.clone(),
+        },
+        now_ms,
+    )
+    let view_json = match try lib_dom_mcp_encode_view_with_errors(db, updated, now_ms, .None, sync_errors) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -317,9 +395,10 @@ priv fn lib_dom_mcp_handle_update(
 
 priv fn lib_dom_mcp_handle_remove(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.remove requires id", problem_code: .Some("bad_args") }
@@ -368,7 +447,7 @@ priv fn lib_dom_mcp_handle_remove(
                 if t.format == "toml" {
                     lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
                 } else {
-                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                    lib_mcp_mutate_json_file_for(t.runtime, t.file_path, rec.server_name, .None)?
                 }
                 .None
             } catch {
@@ -415,6 +494,8 @@ priv fn lib_dom_mcp_handle_remove(
         lib_dom_mcp_restore_undos(undos)
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    lib_mcp_oauth_remove_listener(mut rt.subs.oauth_listeners, id)
+    lib_dom_mcp_clear_runtime_state(db, id)
     let result_json = "{\"id\":${std.json.encode<str>(id)}}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "mcp", name: "mcp:removed", data_json: result_json.clone(), at_ms: now_ms },
@@ -426,7 +507,7 @@ priv fn lib_dom_mcp_handle_check(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let filter_ids = match host_json_opt_str_array(doc, "ids") {
         .Ok(v) => v,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
@@ -450,11 +531,24 @@ priv fn lib_dom_mcp_handle_check(
         }
         if !include { continue }
         let (health_json, _) = lib_dom_mcp_probe_server(db, row, now_ms)
+        let prev_rt = lib_dom_mcp_load_runtime_state(db, row.id)
+        lib_dom_mcp_save_runtime_state(
+            db,
+            row.id,
+            LibDomMcpRuntimeState {
+                health_json: .Some(health_json.clone()),
+                checking: false,
+                running: lib_dom_mcp_health_is_ok(health_json),
+                retry_at: .None,
+                sync_errors: prev_rt.sync_errors,
+            },
+            now_ms,
+        )
         let fresh_row = match try lib_dom_mcp_get_row(db, row.id) {
             .Ok(.Some(r)) => r,
             _ => row,
         }
-        let vjson = match try lib_dom_mcp_encode_view_plain(db, fresh_row, .Some(health_json)) {
+        let vjson = match try lib_dom_mcp_encode_view_plain(db, fresh_row, now_ms, .Some(health_json)) {
             .Ok(j) => j,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
@@ -463,14 +557,20 @@ priv fn lib_dom_mcp_handle_check(
         emitted += 1
     }
     out.push_str("]}")
-    .Ok { result_json: out.into_str_lossy(), events: [] }
+    let result_json = out.into_str_lossy()
+    let evs: Vec<HostWireOutboundEvent> = if emitted > 0 {
+        [HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: result_json.clone(), at_ms: now_ms }]
+    } else {
+        []
+    }
+    .Ok { result_json, events: move evs }
 }
 
 priv fn lib_dom_mcp_handle_tools(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.tools requires id", problem_code: .Some("bad_args") }
@@ -488,15 +588,31 @@ priv fn lib_dom_mcp_handle_tools(
     }
     let disabled = row.disabled_tools
     let (health_json, tools) = lib_dom_mcp_probe_server(db, row, now_ms)
+    let prev_rt = lib_dom_mcp_load_runtime_state(db, id)
+    lib_dom_mcp_save_runtime_state(
+        db,
+        id,
+        LibDomMcpRuntimeState {
+            health_json: .Some(health_json.clone()),
+            checking: false,
+            running: lib_dom_mcp_health_is_ok(health_json),
+            retry_at: .None,
+            sync_errors: prev_rt.sync_errors,
+        },
+        now_ms,
+    )
     let tools_json = lib_dom_mcp_encode_tool_views(tools, disabled)
-    .Ok { result_json: "{\"tools\":$tools_json,\"health\":$health_json}", events: [] }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"tools\":$tools_json,\"health\":$health_json}", events: move evs }
 }
 
 priv fn lib_dom_mcp_handle_reconnect(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.reconnect requires id", problem_code: .Some("bad_args") }
@@ -513,7 +629,23 @@ priv fn lib_dom_mcp_handle_reconnect(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let (health_json, _) = lib_dom_mcp_probe_server(db, row, now_ms)
-    .Ok { result_json: "{\"health\":$health_json}", events: [] }
+    let prev_rt = lib_dom_mcp_load_runtime_state(db, id)
+    lib_dom_mcp_save_runtime_state(
+        db,
+        id,
+        LibDomMcpRuntimeState {
+            health_json: .Some(health_json.clone()),
+            checking: false,
+            running: lib_dom_mcp_health_is_ok(health_json),
+            retry_at: .None,
+            sync_errors: prev_rt.sync_errors,
+        },
+        now_ms,
+    )
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"health\":$health_json}", events: move evs }
 }
 
 // ============================================================================
@@ -630,9 +762,10 @@ priv fn lib_dom_parse_query_params(url: str) -> Vec<(str, str)> {
 
 priv fn lib_dom_mcp_handle_login(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.login requires id", problem_code: .Some("bad_args") }
@@ -656,10 +789,11 @@ priv fn lib_dom_mcp_handle_login(
         .Ok(res) => res,
         .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    if listener_opt is .Some(l) {
-        let l_mut = l
-        let _ = lib_mcp_oauth_listener_poll(db, mut l_mut, now_ms, 0u64)
-        lib_mcp_oauth_listener_close(mut l_mut)
+    // Keep the active loopback callback listener alive in `rt.subs.oauth_listeners` so the browser
+    // redirect to `http://127.0.0.1:<port>/callback` is served and polled by the host timer loop!
+    match listener_opt {
+        .Some(l) => lib_mcp_oauth_store_listener(mut rt.subs.oauth_listeners, l),
+        .None => lib_mcp_oauth_remove_listener(mut rt.subs.oauth_listeners, id),
     }
 
     let w = std.json.Writer.with_capacity(256 + started.authorization_url.len())
@@ -676,6 +810,7 @@ priv fn lib_dom_mcp_handle_login(
 
 priv fn lib_dom_mcp_handle_complete_login(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
@@ -697,6 +832,7 @@ priv fn lib_dom_mcp_handle_complete_login(
     }
     match lib_mcp_oauth_complete_callback(db, id, callback, now_ms) {
         .Ok(()) => {
+            lib_mcp_oauth_remove_listener(mut rt.subs.oauth_listeners, id)
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
             ]
@@ -708,9 +844,10 @@ priv fn lib_dom_mcp_handle_complete_login(
 
 priv fn lib_dom_mcp_handle_logout(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Net } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.logout requires id", problem_code: .Some("bad_args") }
@@ -740,10 +877,71 @@ priv fn lib_dom_mcp_handle_logout(
     if res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    lib_mcp_oauth_remove_listener(mut rt.subs.oauth_listeners, id)
+    lib_dom_mcp_clear_runtime_state(db, id)
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
     ]
     .Ok { result_json: "{}", events: move evs }
+}
+
+/// Session-ready catalog MCP server specification (with OAuth Bearer token refreshed into `headers`).
+pub struct LibDomMcpSessionSpec {
+    pub id: str
+    pub name: str
+    pub transport: str
+    pub command: Option<str>
+    pub args: Vec<str>
+    pub env: Vec<(str, str)>
+    pub url: Option<str>
+    pub headers: Vec<(str, str)>
+    pub disabled_tools: Vec<str>
+}
+
+/// Loads all enabled `yuki.sqlite:mcp_server` rows assigned to `agent_id` or `runtime:<runtime>`
+/// and attaches refreshed OAuth Bearer tokens for HTTP/SSE servers (never exposing catalog servers
+/// unassigned to this agent/runtime).
+pub fn domain_library_load_session_mcp_servers(
+    db: SqliteDb,
+    agent_id: str,
+    runtime: str,
+    now_ms: i64,
+) -> Vec<LibDomMcpSessionSpec> needs {
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { ServerError } {
+    let rows = lib_dom_mcp_list_rows(db)?
+    let rt_key = if runtime.is_empty() { "" } else { "runtime:$runtime" }
+    let out: Vec<LibDomMcpSessionSpec> = []
+    for row in rows {
+        if !row.enabled { continue }
+        let matched = (!agent_id.is_empty() && host_vec_contains_str(row.agents, agent_id))
+            || (!rt_key.is_empty() && host_vec_contains_str(row.agents, rt_key))
+        if !matched { continue }
+        let hdrs: Vec<(str, str)> = []
+        let has_auth_hdr = false
+        for i in 0..row.headers.len() {
+            let (k, v) = row.headers[i]
+            if host_eq_ci(k, "authorization") { has_auth_hdr = true }
+            hdrs.push((k.clone(), v.clone()))
+        }
+        if row.transport != "stdio" && !has_auth_hdr {
+            if lib_mcp_oauth_get_token(db, row.id, now_ms) is .Some(tok) && !tok.is_empty() {
+                hdrs.push(("Authorization", "Bearer $tok"))
+            }
+        }
+        out.push(LibDomMcpSessionSpec {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            transport: row.transport.clone(),
+            command: row.command.clone(),
+            args: row.args.clone(),
+            env: row.env.clone(),
+            url: row.url.clone(),
+            headers: hdrs,
+            disabled_tools: row.disabled_tools.clone(),
+        })
+    }
+    out
 }
 
 priv struct LibDomMcpMarketInput {
@@ -1133,7 +1331,7 @@ priv fn lib_mcp_market_fetch_live(
     q: str,
     now_ms: i64,
 ) -> (Vec<LibMcpMarketEntry>, Option<str>) needs {
-    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock
 } {
     if q.len() < 2 {
         return ([], .None)
@@ -1240,7 +1438,7 @@ priv fn lib_dom_mcp_handle_market(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let q = host_ascii_lower((acp_json_opt_str(doc, "query") ?? "").trim().clone())
     let catalog = match try lib_dom_mcp_list_rows(db) {
         .Ok(r) => r,

@@ -88,6 +88,9 @@ pub fn AcpSessionMachine.plan_open_request(
         if req.model is .Some(model) { w.field_str("model",model) }
         if req.effort is .Some(effort) { w.field_str("effort",effort) }
         if req.append_system_prompt is .Some(text) { w.field_str("appendSystemPrompt",text) }
+        if acp_json_opt_field(opts, "outputSchema") is .Some(os) && acp_json_kind_or_null(os) == .Object {
+            w.field_raw("outputSchema", ext_raw(os)) ?? ()
+        }
         if !req.additional_directories.is_empty() {
             w.key("additionalDirectories")
             w.begin_array()
@@ -268,7 +271,38 @@ pub fn AcpSessionMachine.handle_update_params(
     m.project_metadata(update,now_ms,mut events)
     if kind == "agent_message_chunk" {
         if acp_json_opt_field(update, "content") is .Some(content) {
-            if acp_extract_content_text(content) is .Some(txt) {
+            let ckind = acp_json_kind_or_null(content)
+            if ckind == .Object && ext_str(content, "type") == "image" {
+                let data = ext_str(content, "data")
+                if !data.is_empty() {
+                    let mime = acp_json_opt_str(content, "mimeType") ?? (acp_json_opt_str(content, "mediaType") ?? "image/png")
+                    let iw = std.json.Writer.with_capacity(64 + data.len())
+                    iw.begin_object()
+                    iw.field_str("mimeType", if mime.is_empty() { "image/png" } else { mime })
+                    iw.field_str("data", data)
+                    iw.end_object()
+                    events.push(m.signal("agent_image", iw.finish(), now_ms))
+                }
+            } else if ckind == .Array {
+                let iter = content
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                    if acp_json_kind_or_null(el) == .Object && ext_str(el, "type") == "image" {
+                        let data = ext_str(el, "data")
+                        if !data.is_empty() {
+                            let mime = acp_json_opt_str(el, "mimeType") ?? (acp_json_opt_str(el, "mediaType") ?? "image/png")
+                            let iw = std.json.Writer.with_capacity(64 + data.len())
+                            iw.begin_object()
+                            iw.field_str("mimeType", if mime.is_empty() { "image/png" } else { mime })
+                            iw.field_str("data", data)
+                            iw.end_object()
+                            events.push(m.signal("agent_image", iw.finish(), now_ms))
+                        }
+                    } else if acp_extract_content_text(el) is .Some(txt) && !txt.is_empty() {
+                        events.push(m.emit(.TextDelta { text: txt }, now_ms))
+                    }
+                }
+            } else if acp_extract_content_text(content) is .Some(txt) {
                 if !txt.is_empty() {
                     events.push(m.emit(.TextDelta { text: txt }, now_ms))
                 }
@@ -380,6 +414,13 @@ pub fn AcpSessionMachine.handle_update_params(
                         }, now_ms))
                     }
                 }
+            }
+        }
+    } else if kind == "plan" {
+        if acp_json_opt_field(update, "entries") is .Some(entries_cur) {
+            let raw_entries = acp_cursor_raw_str(entries_cur)?
+            if !raw_entries.is_empty() {
+                events.push(m.signal("plan", raw_entries, now_ms))
             }
         }
     } else if kind == "subagent_update"

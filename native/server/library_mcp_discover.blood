@@ -38,10 +38,17 @@ pub struct LibMcpDiscoverResult {
     pub refuse_overwrite: bool
 }
 
+pub struct LibMcpRuntimeOrigin {
+    pub runtime: str
+    pub file_path: str
+    pub name: str
+}
+
 pub struct LibMcpCluster {
     pub name: str
     pub primary: LibMcpDiscoveredEntry
     pub from_runtimes: Vec<str>
+    pub from_entries: Vec<LibMcpDiscoveredEntry> = []
     pub others: Vec<LibMcpDiscoveredEntry>
 }
 
@@ -49,6 +56,8 @@ pub struct LibMcpCatalogMatch {
     pub server_id: str
     pub native_runtimes: Vec<str>
     pub diff_runtimes: Vec<str>
+    pub native_origins: Vec<LibMcpRuntimeOrigin> = []
+    pub diff_entries: Vec<LibMcpDiscoveredEntry> = []
 }
 
 pub struct LibMcpRuntimeTarget {
@@ -440,7 +449,18 @@ pub fn lib_mcp_discover_json(runtime: str, file_path: str, raw: str) -> LibMcpDi
     }
     let table_opt: Option<std.json.Cursor> = match acp_json_opt_field(cur, "mcpServers") {
         .Some(t) => .Some(t),
-        .None => acp_json_opt_field(cur, "mcp"),
+        .None => match acp_json_opt_field(cur, "mcp") {
+            .Some(m) => {
+                // Respect OpenCode 2's `mcp.servers` nested object when present.
+                match acp_json_opt_field(m, "servers") {
+                    .Some(sv) if acp_json_kind_or_null(sv) == .Object
+                        && acp_json_opt_field(sv, "command").is_none()
+                        && acp_json_opt_field(sv, "url").is_none() => .Some(sv),
+                    _ => .Some(m),
+                }
+            },
+            .None => .None,
+        },
     }
     let entries: Vec<LibMcpDiscoveredEntry> = []
     let unread = false
@@ -522,6 +542,108 @@ priv fn lib_mcp_toml_unquote(raw: str) -> Option<str> {
     .None
 }
 
+priv fn lib_mcp_toml_is_bare_key(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// Quotes a TOML key segment when it contains any non-bare characters (spaces, `.`, `=`, `[`, `\n`, etc.),
+/// preventing TOML syntax corruption and key/table injection.
+pub fn lib_mcp_toml_quote_key(s: str) -> str {
+    if lib_mcp_toml_is_bare_key(s) {
+        s.clone()
+    } else {
+        std.json.encode<str>(s)
+    }
+}
+
+priv fn lib_mcp_toml_unquote_key(raw: str) -> Option<str> {
+    let s = lib_trim_str(raw)
+    if s.is_empty() { return .None }
+    let first = s.byte(0)
+    if first == 34 || first == 39 {
+        return lib_mcp_toml_unquote(s)
+    }
+    if lib_mcp_toml_is_bare_key(s) {
+        .Some(s)
+    } else {
+        .None
+    }
+}
+
+priv fn lib_mcp_toml_find_eq(s: str) -> Option<u64> {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if quote == 34 && c == 92 && i + 1 < s.len() {
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if c == 34 || c == 39 {
+            quote = c
+            i += 1
+        } else if c == 35 {
+            return .None
+        } else if c == 61 {
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn lib_mcp_toml_array_is_closed(s: str) -> bool {
+    let quote: u8 = 0
+    let depth: i64 = 0
+    let saw_open = false
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if quote != 0 {
+            if quote == 34 && c == 92 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if c == 34 || c == 39 {
+            quote = c
+            i += 1
+        } else if c == 35 {
+            while i < n && s.byte(i) != 10 { i += 1 }
+        } else if c == 91 {
+            depth += 1
+            saw_open = true
+            i += 1
+        } else if c == 93 {
+            depth -= 1
+            i += 1
+            if saw_open && depth <= 0 {
+                return true
+            }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
 priv fn lib_mcp_toml_parse_str_array(raw: str) -> Option<Vec<str>> {
     let s = lib_trim_str(raw)
     if s.len() < 2 || s.byte(0) != 91 {
@@ -532,14 +654,22 @@ priv fn lib_mcp_toml_parse_str_array(raw: str) -> Option<Vec<str>> {
     let n = s.len()
     let closed = false
     while i < n {
-        while i < n && (lib_is_ws_byte(s.byte(i)) || s.byte(i) == 44) {
-            i += 1
+        while i < n {
+            let b = s.byte(i)
+            if lib_is_ws_byte(b) || b == 44 {
+                i += 1
+            } else if b == 35 {
+                while i < n && s.byte(i) != 10 { i += 1 }
+            } else {
+                break
+            }
         }
         if i >= n {
             break
         }
         if s.byte(i) == 93 {
             closed = true
+            i += 1
             break
         }
         let q = s.byte(i)
@@ -555,7 +685,11 @@ priv fn lib_mcp_toml_parse_str_array(raw: str) -> Option<Vec<str>> {
                 if i + 1 >= n {
                     return .None
                 }
-                item.push_byte(s.byte(i + 1))
+                let nx = s.byte(i + 1)
+                if nx == 110 { item.push_byte(10) }
+                else if nx == 116 { item.push_byte(9) }
+                else if nx == 114 { item.push_byte(13) }
+                else { item.push_byte(nx) }
                 i += 2
                 continue
             }
@@ -575,7 +709,118 @@ priv fn lib_mcp_toml_parse_str_array(raw: str) -> Option<Vec<str>> {
     if !closed {
         return .None
     }
+    let rest = lib_trim_str(s[i..n])
+    if !rest.is_empty() && rest.byte(0) != 35 {
+        return .None
+    }
     .Some(items)
+}
+
+/// Parses a TOML inline table `{ k = "v", "A-B" = 'c' }` of string values.
+priv fn lib_mcp_toml_parse_inline_table(raw: str) -> Option<Vec<LibMcpKv>> {
+    let s = lib_trim_str(raw)
+    let n = s.len()
+    if n < 2 || s.byte(0) != 123 {
+        return .None
+    }
+    let out: Vec<LibMcpKv> = []
+    let i: u64 = 1
+    let closed = false
+    while i < n {
+        while i < n && lib_is_ws_byte(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        if s.byte(i) == 125 {
+            closed = true
+            i += 1
+            break
+        }
+        // Parse key (quoted or bare)
+        let key_b = std.bytes.Bytes.with_capacity(16)
+        let kc = s.byte(i)
+        if kc == 34 || kc == 39 {
+            i += 1
+            let kclosed = false
+            while i < n {
+                let ch = s.byte(i)
+                if kc == 34 && ch == 92 {
+                    if i + 1 >= n { return .None }
+                    let nx = s.byte(i + 1)
+                    if nx == 110 { key_b.push_byte(10) }
+                    else if nx == 116 { key_b.push_byte(9) }
+                    else if nx == 114 { key_b.push_byte(13) }
+                    else { key_b.push_byte(nx) }
+                    i += 2
+                    continue
+                }
+                if ch == kc {
+                    kclosed = true
+                    i += 1
+                    break
+                }
+                key_b.push_byte(ch)
+                i += 1
+            }
+            if !kclosed { return .None }
+        } else {
+            let kstart = i
+            while i < n {
+                let ch = s.byte(i)
+                let bare = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+                    || (ch >= 48 && ch <= 57) || ch == 95 || ch == 45
+                if !bare { break }
+                key_b.push_byte(ch)
+                i += 1
+            }
+            if i == kstart { return .None }
+        }
+        let key = key_b.into_str_lossy()
+        while i < n && lib_is_ws_byte(s.byte(i)) { i += 1 }
+        if i >= n || s.byte(i) != 61 { return .None }
+        i += 1
+        while i < n && lib_is_ws_byte(s.byte(i)) { i += 1 }
+        if i >= n { return .None }
+        let vc = s.byte(i)
+        if vc != 34 && vc != 39 { return .None }
+        let val_b = std.bytes.Bytes.with_capacity(24)
+        i += 1
+        let vclosed = false
+        while i < n {
+            let ch = s.byte(i)
+            if vc == 34 && ch == 92 {
+                if i + 1 >= n { return .None }
+                let nx = s.byte(i + 1)
+                if nx == 110 { val_b.push_byte(10) }
+                else if nx == 116 { val_b.push_byte(9) }
+                else if nx == 114 { val_b.push_byte(13) }
+                else { val_b.push_byte(nx) }
+                i += 2
+                continue
+            }
+            if ch == vc {
+                vclosed = true
+                i += 1
+                break
+            }
+            val_b.push_byte(ch)
+            i += 1
+        }
+        if !vclosed { return .None }
+        out.push(LibMcpKv { key, value: val_b.into_str_lossy() })
+        while i < n && lib_is_ws_byte(s.byte(i)) { i += 1 }
+        if i < n && s.byte(i) == 44 {
+            i += 1
+        } else if i < n && s.byte(i) == 125 {
+            // handled on next loop iteration
+        } else {
+            return .None
+        }
+    }
+    if !closed { return .None }
+    let rest = lib_trim_str(s[i..n])
+    if !rest.is_empty() && rest.byte(0) != 35 {
+        return .None
+    }
+    .Some(out)
 }
 
 priv fn lib_mcp_parse_toml_header_parts(line: str) -> Option<Vec<str>> {
@@ -702,9 +947,11 @@ priv fn lib_mcp_find_or_add_toml_entry(
     idx
 }
 
-/// Fault-tolerant TOML discovery for `[mcp_servers.<name>]` configs.
+/// Fault-tolerant TOML discovery for `[mcp_servers.<name>]` and `[[mcp_servers]]` configs.
+/// Supports quoted keys, inline tables (`env = {...}`, `headers`/`http_headers = {...}`),
+/// multiline `args = [\n...\n]`, and Vibe `[[mcp_servers]]` `env`/`headers`.
 /// Truncated/malformed files keep all complete prior servers, drop ONLY the incomplete
-/// open `[mcp_servers.<name>]` section, and set `unread = true, refuse_overwrite = true`.
+/// open section, and set `unread = true, refuse_overwrite = true`.
 pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDiscoverResult {
     let lines = lib_split_lines(raw)
     let entries: Vec<LibMcpDiscoveredEntry> = []
@@ -713,9 +960,12 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
     let cur_sub: str = ""
     let unread = false
     let open_truncated_server: Option<str> = .None
+    let open_truncated_array: Option<u64> = .None
 
-    for line in lines {
-        let s = lib_trim_str(line)
+    let li: u64 = 0
+    while li < lines.len() {
+        let s = lib_trim_str(lines[li])
+        li += 1
         if s.is_empty() || s.byte(0) == 35 {
             continue
         }
@@ -741,6 +991,12 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
                             },
                         })
                         cur_array_idx = .Some(new_idx)
+                    } else if !is_array_tbl && cur_array_idx.is_some()
+                        && parts.len() == 2 && parts[0] == "mcp_servers"
+                        && (parts[1] == "env" || parts[1] == "headers" || parts[1] == "http_headers")
+                    {
+                        // Subtable attached to the preceding `[[mcp_servers]]` array item (Vibe).
+                        cur_sub = parts[1].clone()
                     } else if parts.len() >= 2 && parts[0] == "mcp_servers" {
                         cur_array_idx = .None
                         cur_server = .Some(parts[1].clone())
@@ -756,61 +1012,163 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
                     // Malformed/truncated header starts a NEW section; keep all prior completed sections!
                     unread = true
                     open_truncated_server = .None
+                    open_truncated_array = .None
                     break
                 },
             }
             continue
         }
-        // Key = value assignment
-        let eq: u64 = 0
-        let found_eq = false
-        while eq < s.len() {
-            if s.byte(eq) == 61 {
-                found_eq = true
-                break
-            }
-            eq += 1
-        }
-        if !found_eq || eq == 0 {
+        // Key = value assignment (scan `=` outside quotes so `"A=B" = "1"` works)
+        let eq_opt = lib_mcp_toml_find_eq(s)
+        let .Some(eq) = eq_opt else {
             unread = true
             open_truncated_server = cur_server
+            open_truncated_array = cur_array_idx
             break
         }
-        let key = lib_trim_str(s[0..eq])
+        if eq == 0 {
+            unread = true
+            open_truncated_server = cur_server
+            open_truncated_array = cur_array_idx
+            break
+        }
+        let raw_key = lib_trim_str(s[0..eq])
         let val_raw = lib_trim_str(s[eq + 1..s.len()])
         if val_raw.is_empty() {
             unread = true
             open_truncated_server = cur_server
+            open_truncated_array = cur_array_idx
             break
         }
+        // Support multiline arrays `[ ... \n ... ]` for `args` or any bracketed array value.
+        if val_raw.byte(0) == 91 && !lib_mcp_toml_array_is_closed(val_raw) {
+            let acc = val_raw.clone()
+            let closed_arr = false
+            while li < lines.len() {
+                acc.push("\n")
+                acc.push(lines[li])
+                li += 1
+                if lib_mcp_toml_array_is_closed(acc) {
+                    closed_arr = true
+                    break
+                }
+            }
+            val_raw = acc
+            if !closed_arr {
+                unread = true
+                open_truncated_server = cur_server
+                open_truncated_array = cur_array_idx
+                break
+            }
+        }
+
         if cur_array_idx is .Some(aidx) {
-            if key == "name" {
-                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
-                    entries[aidx].name = v
+            let .Some(key) = lib_mcp_toml_unquote_key(raw_key) else {
+                unread = true
+                open_truncated_array = .Some(aidx)
+                break
+            }
+            if cur_sub == "env" {
+                match lib_mcp_toml_unquote(val_raw) {
+                    .Some(v) => entries[aidx].def.env.push(LibMcpKv { key, value: v }),
+                    .None => {
+                        unread = true
+                        open_truncated_array = .Some(aidx)
+                        break
+                    },
                 }
-            } else if key == "command" {
-                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
-                    entries[aidx].def.command = .Some(v)
+            } else if cur_sub == "headers" || cur_sub == "http_headers" {
+                match lib_mcp_toml_unquote(val_raw) {
+                    .Some(v) => entries[aidx].def.headers.push(LibMcpKv { key, value: v }),
+                    .None => {
+                        unread = true
+                        open_truncated_array = .Some(aidx)
+                        break
+                    },
                 }
-            } else if key == "url" {
-                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
-                    entries[aidx].def.url = .Some(v)
-                    if entries[aidx].def.command is .None {
-                        entries[aidx].def.transport = .Http
+            } else if cur_sub.is_empty() {
+                if key == "name" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => entries[aidx].name = v,
+                        .None => {
+                            unread = true
+                            open_truncated_array = .Some(aidx)
+                            break
+                        },
                     }
-                }
-            } else if key == "type" || key == "transport" {
-                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
-                    entries[aidx].def.transport = lib_mcp_transport_from_str(v)
-                }
-            } else if key == "args" {
-                if lib_mcp_toml_parse_str_array(val_raw) is .Some(arr) {
-                    entries[aidx].def.args = arr
+                } else if key == "command" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => entries[aidx].def.command = .Some(v),
+                        .None => {
+                            unread = true
+                            open_truncated_array = .Some(aidx)
+                            break
+                        },
+                    }
+                } else if key == "url" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => {
+                            entries[aidx].def.url = .Some(v)
+                            if entries[aidx].def.command is .None {
+                                entries[aidx].def.transport = .Http
+                            }
+                        },
+                        .None => {
+                            unread = true
+                            open_truncated_array = .Some(aidx)
+                            break
+                        },
+                    }
+                } else if key == "type" || key == "transport" {
+                    match lib_mcp_toml_unquote(val_raw) {
+                        .Some(v) => entries[aidx].def.transport = lib_mcp_transport_from_str(v),
+                        .None => {
+                            unread = true
+                            open_truncated_array = .Some(aidx)
+                            break
+                        },
+                    }
+                } else if key == "args" {
+                    match lib_mcp_toml_parse_str_array(val_raw) {
+                        .Some(arr) => entries[aidx].def.args = arr,
+                        .None => {
+                            unread = true
+                            open_truncated_array = .Some(aidx)
+                            break
+                        },
+                    }
+                } else if key == "env" {
+                    match lib_mcp_toml_parse_inline_table(val_raw) {
+                        .Some(kvs) => {
+                            for kv in kvs { entries[aidx].def.env.push(LibMcpKv { key: kv.key.clone(), value: kv.value.clone() }) }
+                        },
+                        .None => {
+                            unread = true
+                            open_truncated_array = .Some(aidx)
+                            break
+                        },
+                    }
+                } else if key == "headers" || key == "http_headers" {
+                    match lib_mcp_toml_parse_inline_table(val_raw) {
+                        .Some(kvs) => {
+                            for kv in kvs { entries[aidx].def.headers.push(LibMcpKv { key: kv.key.clone(), value: kv.value.clone() }) }
+                        },
+                        .None => {
+                            unread = true
+                            open_truncated_array = .Some(aidx)
+                            break
+                        },
+                    }
                 }
             }
             continue
         }
         if cur_server is .Some(srv_name) {
+            let .Some(key) = lib_mcp_toml_unquote_key(raw_key) else {
+                unread = true
+                open_truncated_server = .Some(srv_name.clone())
+                break
+            }
             let idx = lib_mcp_find_or_add_toml_entry(mut entries, runtime, file_path, srv_name)
             if cur_sub == "env" {
                 match lib_mcp_toml_unquote(val_raw) {
@@ -872,18 +1230,45 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
                             break
                         },
                     }
+                } else if key == "env" {
+                    match lib_mcp_toml_parse_inline_table(val_raw) {
+                        .Some(kvs) => {
+                            for kv in kvs { entries[idx].def.env.push(LibMcpKv { key: kv.key.clone(), value: kv.value.clone() }) }
+                        },
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
+                } else if key == "http_headers" || key == "headers" {
+                    match lib_mcp_toml_parse_inline_table(val_raw) {
+                        .Some(kvs) => {
+                            for kv in kvs { entries[idx].def.headers.push(LibMcpKv { key: kv.key.clone(), value: kv.value.clone() }) }
+                        },
+                        .None => {
+                            unread = true
+                            open_truncated_server = .Some(srv_name.clone())
+                            break
+                        },
+                    }
                 }
             }
         }
     }
 
     let kept: Vec<LibMcpDiscoveredEntry> = []
-    for e in entries {
-        let drop_it = match open_truncated_server {
+    for ei in 0..entries.len() {
+        let e = entries[ei]
+        let drop_srv = match open_truncated_server {
             .Some(bad) => e.name == bad,
             .None => false,
         }
-        if drop_it {
+        let drop_arr = match open_truncated_array {
+            .Some(bad_idx) => ei == bad_idx,
+            .None => false,
+        }
+        if drop_srv || drop_arr {
             continue
         }
         let valid = !e.name.is_empty() && if e.def.transport == .Stdio {
@@ -1095,6 +1480,7 @@ pub fn lib_mcp_cluster_found(entries: Vec<LibMcpDiscoveredEntry>) -> Vec<LibMcpC
             }
         }
         let from_runtimes: Vec<str> = []
+        let from_entries: Vec<LibMcpDiscoveredEntry> = []
         let primary_opt: Option<LibMcpDiscoveredEntry> = .None
         for i in 0..members.len() {
             if membership[i] == best_c {
@@ -1102,6 +1488,7 @@ pub fn lib_mcp_cluster_found(entries: Vec<LibMcpDiscoveredEntry>) -> Vec<LibMcpC
                     primary_opt = .Some(lib_mcp_clone_entry(members[i]))
                 }
                 from_runtimes.push(members[i].runtime.clone())
+                from_entries.push(lib_mcp_clone_entry(members[i]))
             }
         }
         let others: Vec<LibMcpDiscoveredEntry> = []
@@ -1119,6 +1506,7 @@ pub fn lib_mcp_cluster_found(entries: Vec<LibMcpDiscoveredEntry>) -> Vec<LibMcpC
                 name: group_names[g].clone(),
                 primary,
                 from_runtimes,
+                from_entries,
                 others,
             })
         }
@@ -1149,6 +1537,8 @@ pub fn lib_mcp_match_catalog(
     for srv in servers {
         let native_rts: Vec<str> = []
         let diff_rts: Vec<str> = []
+        let native_origins: Vec<LibMcpRuntimeOrigin> = []
+        let diff_entries: Vec<LibMcpDiscoveredEntry> = []
         for ci in 0..clusters.len() {
             let cl = clusters[ci]
             let same_name = cl.name == srv.name
@@ -1156,13 +1546,22 @@ pub fn lib_mcp_match_catalog(
             if same_name {
                 for pi in 0..cl.from_runtimes.len() {
                     let rt = cl.from_runtimes[pi]
+                    let fp = if pi < cl.from_entries.len() { cl.from_entries[pi].file_path.clone() } else { cl.primary.file_path.clone() }
+                    let nm = if pi < cl.from_entries.len() { cl.from_entries[pi].name.clone() } else { cl.primary.name.clone() }
                     consumed_from[ci][pi] = true
                     if primary_same {
                         if !host_vec_contains_str(native_rts, rt) {
                             native_rts.push(rt.clone())
+                            native_origins.push(LibMcpRuntimeOrigin { runtime: rt.clone(), file_path: fp, name: nm })
                         }
                     } else if !host_vec_contains_str(native_rts, rt) && !host_vec_contains_str(diff_rts, rt) {
                         diff_rts.push(rt.clone())
+                        let entry = if pi < cl.from_entries.len() {
+                            lib_mcp_clone_entry(cl.from_entries[pi])
+                        } else {
+                            LibMcpDiscoveredEntry { runtime: rt.clone(), file_path: fp, name: nm, def: lib_mcp_clone_def(cl.primary.def) }
+                        }
+                        diff_entries.push(entry)
                     }
                 }
                 for oi in 0..cl.others.len() {
@@ -1171,18 +1570,27 @@ pub fn lib_mcp_match_catalog(
                     if lib_mcp_same_definition(srv.def, o.def) {
                         if !host_vec_contains_str(native_rts, o.runtime) {
                             native_rts.push(o.runtime.clone())
+                            native_origins.push(LibMcpRuntimeOrigin {
+                                runtime: o.runtime.clone(),
+                                file_path: o.file_path.clone(),
+                                name: o.name.clone(),
+                            })
                         }
                     } else if !host_vec_contains_str(native_rts, o.runtime) && !host_vec_contains_str(diff_rts, o.runtime) {
                         diff_rts.push(o.runtime.clone())
+                        diff_entries.push(lib_mcp_clone_entry(o))
                     }
                 }
             } else {
                 if primary_same {
                     for pi in 0..cl.from_runtimes.len() {
                         let rt = cl.from_runtimes[pi]
+                        let fp = if pi < cl.from_entries.len() { cl.from_entries[pi].file_path.clone() } else { cl.primary.file_path.clone() }
+                        let nm = if pi < cl.from_entries.len() { cl.from_entries[pi].name.clone() } else { cl.primary.name.clone() }
                         consumed_from[ci][pi] = true
                         if !host_vec_contains_str(native_rts, rt) {
                             native_rts.push(rt.clone())
+                            native_origins.push(LibMcpRuntimeOrigin { runtime: rt.clone(), file_path: fp, name: nm })
                         }
                     }
                 }
@@ -1192,6 +1600,11 @@ pub fn lib_mcp_match_catalog(
                         consumed_other[ci][oi] = true
                         if !host_vec_contains_str(native_rts, o.runtime) {
                             native_rts.push(o.runtime.clone())
+                            native_origins.push(LibMcpRuntimeOrigin {
+                                runtime: o.runtime.clone(),
+                                file_path: o.file_path.clone(),
+                                name: o.name.clone(),
+                            })
                         }
                     }
                 }
@@ -1201,6 +1614,8 @@ pub fn lib_mcp_match_catalog(
             server_id: srv.server_id.clone(),
             native_runtimes: native_rts,
             diff_runtimes: diff_rts,
+            native_origins,
+            diff_entries,
         })
     }
 
@@ -1208,9 +1623,13 @@ pub fn lib_mcp_match_catalog(
     for ci in 0..clusters.len() {
         let cl = clusters[ci]
         let rem_from: Vec<str> = []
+        let rem_from_entries: Vec<LibMcpDiscoveredEntry> = []
         for pi in 0..cl.from_runtimes.len() {
             if !consumed_from[ci][pi] {
                 rem_from.push(cl.from_runtimes[pi].clone())
+                if pi < cl.from_entries.len() {
+                    rem_from_entries.push(lib_mcp_clone_entry(cl.from_entries[pi]))
+                }
             }
         }
         let rem_other: Vec<LibMcpDiscoveredEntry> = []
@@ -1220,15 +1639,22 @@ pub fn lib_mcp_match_catalog(
             }
         }
         if rem_from.len() > 0 {
+            let new_primary = if !rem_from_entries.is_empty() {
+                lib_mcp_clone_entry(rem_from_entries[0])
+            } else {
+                lib_mcp_clone_entry(cl.primary)
+            }
             remaining.push(LibMcpCluster {
                 name: cl.name.clone(),
-                primary: lib_mcp_clone_entry(cl.primary),
+                primary: new_primary,
                 from_runtimes: rem_from,
+                from_entries: rem_from_entries,
                 others: rem_other,
             })
         } else if rem_other.len() > 0 {
             let first = lib_mcp_clone_entry(rem_other[0])
             let promoted_from: Vec<str> = [first.runtime.clone()]
+            let promoted_entries: Vec<LibMcpDiscoveredEntry> = [lib_mcp_clone_entry(first)]
             let rest_other: Vec<LibMcpDiscoveredEntry> = []
             for k in 1..rem_other.len() {
                 rest_other.push(lib_mcp_clone_entry(rem_other[k]))
@@ -1237,6 +1663,7 @@ pub fn lib_mcp_match_catalog(
                 name: cl.name.clone(),
                 primary: first,
                 from_runtimes: promoted_from,
+                from_entries: promoted_entries,
                 others: rest_other,
             })
         }
@@ -1463,11 +1890,25 @@ priv fn lib_mcp_find_target(
     .None
 }
 
-priv fn lib_mcp_encode_json_entry(def: LibMcpDef, preserved_extra: Vec<(str, str)>) -> str {
-    let out = std.bytes.Bytes.with_capacity(128)
+priv fn lib_mcp_push_kv_json_obj(mut out: std.bytes.Bytes, kvs: Vec<LibMcpKv>) {
+    out.push_byte('{')
+    for i in 0..kvs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(kvs[i].key))
+        out.push_byte(':')
+        out.push_str(std.json.encode<str>(kvs[i].value))
+    }
+    out.push_byte('}')
+}
+
+priv fn lib_mcp_encode_json_entry_for(runtime: str, def: LibMcpDef, preserved_extra: Vec<(str, str)>) -> str {
+    let rt = host_ascii_lower(runtime)
+    let out = std.bytes.Bytes.with_capacity(160)
     out.push_byte('{')
     let first = true
+    let has_enabled_extra = false
     for kv in preserved_extra {
+        if kv.0 == "enabled" { has_enabled_extra = true }
         if !first { out.push_byte(',') }
         first = false
         out.push_str(std.json.encode<str>(kv.0))
@@ -1475,48 +1916,158 @@ priv fn lib_mcp_encode_json_entry(def: LibMcpDef, preserved_extra: Vec<(str, str
         out.push_str(kv.1)
     }
     if def.transport == .Stdio {
-        if def.command is .Some(cmd) {
+        if rt == "opencode" {
             if !first { out.push_byte(',') }
             first = false
-            out.push_str("\"command\":")
-            out.push_str(std.json.encode<str>(cmd))
-        }
-        if def.args.len() > 0 {
-            if !first { out.push_byte(',') }
-            first = false
-            out.push_str("\"args\":")
-            out.push_str(host_json_encode_str_array(def.args))
-        }
-        if def.env.len() > 0 {
-            if !first { out.push_byte(',') }
-            first = false
-            out.push_str("\"env\":{")
-            for i in 0..def.env.len() {
-                if i > 0 { out.push_byte(',') }
-                out.push_str(std.json.encode<str>(def.env[i].key))
-                out.push_byte(':')
-                out.push_str(std.json.encode<str>(def.env[i].value))
+            out.push_str("\"type\":\"local\",\"command\":")
+            let cmd_arr: Vec<str> = []
+            match def.command {
+                .Some(c) => cmd_arr.push(c.clone()),
+                .None => cmd_arr.push(""),
             }
-            out.push_byte('}')
+            for a in def.args { cmd_arr.push(a.clone()) }
+            out.push_str(host_json_encode_str_array(cmd_arr))
+            if def.env.len() > 0 {
+                out.push_str(",\"environment\":")
+                lib_mcp_push_kv_json_obj(mut out, def.env)
+            }
+            if !has_enabled_extra {
+                out.push_str(",\"enabled\":true")
+            }
+        } else {
+            if rt == "claude" {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"type\":\"stdio\"")
+            }
+            if def.command is .Some(cmd) {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"command\":")
+                out.push_str(std.json.encode<str>(cmd))
+            }
+            if def.args.len() > 0 || rt == "claude" {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"args\":")
+                out.push_str(host_json_encode_str_array(def.args))
+            }
+            if def.env.len() > 0 || rt == "claude" {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"env\":")
+                lib_mcp_push_kv_json_obj(mut out, def.env)
+            }
+            if rt == "devin" {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"transport\":\"stdio\"")
+            }
         }
     } else {
-        if !first { out.push_byte(',') }
-        first = false
-        out.push_str("\"type\":")
-        out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
-        if def.url is .Some(u) {
-            out.push_str(",\"url\":")
-            out.push_str(std.json.encode<str>(u))
-        }
-        if def.headers.len() > 0 {
-            out.push_str(",\"headers\":{")
-            for i in 0..def.headers.len() {
-                if i > 0 { out.push_byte(',') }
-                out.push_str(std.json.encode<str>(def.headers[i].key))
-                out.push_byte(':')
-                out.push_str(std.json.encode<str>(def.headers[i].value))
+        let tr_str = lib_mcp_transport_to_str(def.transport)
+        if rt == "opencode" {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"type\":\"remote\"")
+            if def.url is .Some(u) {
+                out.push_str(",\"url\":")
+                out.push_str(std.json.encode<str>(u))
             }
-            out.push_byte('}')
+            if def.headers.len() > 0 {
+                out.push_str(",\"headers\":")
+                lib_mcp_push_kv_json_obj(mut out, def.headers)
+            }
+            if !has_enabled_extra {
+                out.push_str(",\"enabled\":true")
+            }
+        } else if rt == "antigravity" {
+            if def.transport == .Sse {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"type\":\"sse\"")
+            }
+            if def.url is .Some(u) {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"serverUrl\":")
+                out.push_str(std.json.encode<str>(u))
+            }
+            if def.headers.len() > 0 {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"headers\":")
+                lib_mcp_push_kv_json_obj(mut out, def.headers)
+            }
+        } else if rt == "gemini" || rt == "qwen" {
+            if def.transport == .Http {
+                if def.url is .Some(u) {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("\"httpUrl\":")
+                    out.push_str(std.json.encode<str>(u))
+                }
+            } else {
+                if rt == "qwen" {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("\"type\":\"sse\"")
+                }
+                if def.url is .Some(u) {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("\"url\":")
+                    out.push_str(std.json.encode<str>(u))
+                }
+            }
+            if def.headers.len() > 0 {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"headers\":")
+                lib_mcp_push_kv_json_obj(mut out, def.headers)
+            }
+        } else if rt == "devin" || rt == "kimi" {
+            if def.url is .Some(u) {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"url\":")
+                out.push_str(std.json.encode<str>(u))
+            }
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"transport\":")
+            out.push_str(std.json.encode<str>(tr_str))
+            if def.headers.len() > 0 {
+                out.push_str(",\"headers\":")
+                lib_mcp_push_kv_json_obj(mut out, def.headers)
+            }
+        } else if rt == "cursor" || rt == "pi" {
+            if def.url is .Some(u) {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"url\":")
+                out.push_str(std.json.encode<str>(u))
+            }
+            if def.headers.len() > 0 {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("\"headers\":")
+                lib_mcp_push_kv_json_obj(mut out, def.headers)
+            }
+        } else {
+            // claude, omp, codebuddy, factory, qoder
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"type\":")
+            out.push_str(std.json.encode<str>(tr_str))
+            if def.url is .Some(u) {
+                out.push_str(",\"url\":")
+                out.push_str(std.json.encode<str>(u))
+            }
+            if def.headers.len() > 0 {
+                out.push_str(",\"headers\":")
+                lib_mcp_push_kv_json_obj(mut out, def.headers)
+            }
         }
     }
     out.push_byte('}')
@@ -1604,11 +2155,86 @@ pub fn lib_mcp_toml_strip_server(raw: str, server_name: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn lib_mcp_format_toml_entry(name: str, def: LibMcpDef) -> str {
-    let out = std.bytes.Bytes.with_capacity(128)
-    out.push_str("[mcp_servers.")
-    out.push_str(std.json.encode<str>(name))
-    out.push_str("]\n")
+/// Extracts unmanaged keys/lines and unknown subtables from an existing `[mcp_servers.<server_name>]`
+/// TOML section so updates preserve user-authored settings (`startup_timeout_sec`, `tool_timeout_sec`,
+/// `enabled`, `cwd`, `bearer_token_env_var`, etc.).
+priv fn lib_mcp_toml_extract_unmanaged(raw: str, server_name: str) -> (Vec<str>, Vec<str>) {
+    let lines = lib_split_lines(raw)
+    let extra_main: Vec<str> = []
+    let extra_subs: Vec<str> = []
+    let mode: u8 = 0 // 0 = other, 1 = target main table, 2 = target managed subtable, 3 = target unknown subtable
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        li += 1
+        let s = lib_trim_str(line)
+        if !s.is_empty() && s.byte(0) == 91 {
+            match lib_mcp_parse_toml_header_parts(s) {
+                .Some(parts) => {
+                    if parts.len() >= 2 && parts[0] == "mcp_servers" && parts[1] == server_name {
+                        if parts.len() == 2 {
+                            mode = 1
+                        } else if parts[2] == "env" || parts[2] == "headers" || parts[2] == "http_headers" {
+                            mode = 2
+                        } else {
+                            mode = 3
+                            extra_subs.push(line.clone())
+                        }
+                    } else {
+                        mode = 0
+                    }
+                },
+                .None => { mode = 0 },
+            }
+            continue
+        }
+        if mode == 3 {
+            if !s.is_empty() {
+                extra_subs.push(line.clone())
+            }
+            continue
+        }
+        if mode == 1 {
+            if s.is_empty() || s.byte(0) == 35 { continue }
+            if lib_mcp_toml_find_eq(s) is .Some(eq) && eq > 0 {
+                let raw_k = lib_trim_str(s[0..eq])
+                let val_r = lib_trim_str(s[eq + 1..s.len()])
+                let is_managed = match lib_mcp_toml_unquote_key(raw_k) {
+                    .Some(k) => k == "command" || k == "args" || k == "type" || k == "transport"
+                        || k == "url" || k == "env" || k == "headers" || k == "http_headers",
+                    .None => false,
+                }
+                if !val_r.is_empty() && val_r.byte(0) == 91 && !lib_mcp_toml_array_is_closed(val_r) {
+                    let acc = line.clone()
+                    while li < lines.len() {
+                        acc.push("\n")
+                        acc.push(lines[li])
+                        li += 1
+                        if lib_mcp_toml_array_is_closed(acc) { break }
+                    }
+                    if !is_managed {
+                        extra_main.push(acc)
+                    }
+                } else if !is_managed {
+                    extra_main.push(line.clone())
+                }
+            }
+        }
+    }
+    (extra_main, extra_subs)
+}
+
+priv fn lib_mcp_format_toml_entry_for(
+    runtime: str,
+    name: str,
+    def: LibMcpDef,
+    extra_main: Vec<str>,
+    extra_subs: Vec<str>,
+) -> str {
+    let rt = host_ascii_lower(runtime)
+    let qname = lib_mcp_toml_quote_key(name)
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("[mcp_servers.$qname]\n")
     if def.transport == .Stdio {
         if def.command is .Some(cmd) {
             out.push_str("command = ")
@@ -1620,37 +2246,49 @@ priv fn lib_mcp_format_toml_entry(name: str, def: LibMcpDef) -> str {
             out.push_str(host_json_encode_str_array(def.args))
             out.push_byte('\n')
         }
+        for el in extra_main {
+            out.push_str(el)
+            out.push_byte('\n')
+        }
         if def.env.len() > 0 {
-            out.push_str("[mcp_servers.")
-            out.push_str(std.json.encode<str>(name))
-            out.push_str(".env]\n")
+            out.push_str("[mcp_servers.$qname.env]\n")
             for kv in def.env {
-                out.push_str(kv.key)
+                out.push_str(lib_mcp_toml_quote_key(kv.key))
                 out.push_str(" = ")
                 out.push_str(std.json.encode<str>(kv.value))
                 out.push_byte('\n')
             }
         }
     } else {
-        out.push_str("type = ")
-        out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
-        out.push_byte('\n')
+        // Codex and Grok infer HTTP transport from `url` and reject `type = "http"|"sse"`.
+        if rt != "codex" && rt != "grok" {
+            out.push_str("type = ")
+            out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
+            out.push_byte('\n')
+        }
         if def.url is .Some(u) {
             out.push_str("url = ")
             out.push_str(std.json.encode<str>(u))
             out.push_byte('\n')
         }
+        for el in extra_main {
+            out.push_str(el)
+            out.push_byte('\n')
+        }
         if def.headers.len() > 0 {
-            out.push_str("[mcp_servers.")
-            out.push_str(std.json.encode<str>(name))
-            out.push_str(".http_headers]\n")
+            let hdr_tbl = if rt == "grok" { "headers" } else { "http_headers" }
+            out.push_str("[mcp_servers.$qname.$hdr_tbl]\n")
             for kv in def.headers {
-                out.push_str(kv.key)
+                out.push_str(lib_mcp_toml_quote_key(kv.key))
                 out.push_str(" = ")
                 out.push_str(std.json.encode<str>(kv.value))
                 out.push_byte('\n')
             }
         }
+    }
+    for sl in extra_subs {
+        out.push_str(sl)
+        out.push_byte('\n')
     }
     out.into_str_lossy()
 }

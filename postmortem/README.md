@@ -312,3 +312,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 262  | 2027-01-02 | [主机重启或适配器重开后，回复正常但用量归零](262-usage-after-reconnect.md)                                                             | 复盘 261 后续     |
 | 263  | 2027-01-02 | [Antigravity 的整轮用量漏记，分项上报少算推理](263-acp-prompt-usage.md)                                                                | 用户反馈          |
 | 264  | 2027-01-02 | [Leader 重复统计逐步读数和整轮汇总](264-leader-usage-recount.md)                                                                       | 用量复查          |
+| 265  | 2027-01-02 | [独立 Blood 主机 MCP/插件、SQL 漂移、软链与分块、ACP 及热路径缺陷与卡顿](265-blood-server-parity-perf-hardening.md)                    | 本地排查          |

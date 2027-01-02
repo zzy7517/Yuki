@@ -563,10 +563,11 @@ priv fn lib_dom_skill_handle_add(
         ]
         return .Ok { result_json, events: move evs }
     }
-    let path = (acp_json_opt_str(doc, "path") ?? "").trim().clone()
-    if path.is_empty() {
+    let raw_path = (acp_json_opt_str(doc, "path") ?? "").trim().clone()
+    if raw_path.is_empty() {
         return .Err { message: "skills.add(folder) requires path", problem_code: .Some("bad_args") }
     }
+    let path = lib_dom_skill_expand_home(raw_path)
     let fallback = lib_dom_skill_basename(path)
     let id = match lib_dom_skill_import_dir(
         db,
@@ -726,11 +727,17 @@ priv fn lib_dom_skill_handle_remove(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     // Retract all Yuki-owned disk placements BEFORE removing library folder and DB rows (M-108).
+    // Abort on any disk retraction failure so broken symlinks/copies are never orphaned on disk.
     let touched_projects: Vec<str> = match try lib_dom_skill_projects_for(db, id) {
         .Ok(ps) => ps,
         .Err(_) => [],
     }
-    lib_dom_skill_retract_all(db, data_dir, id, row.name, now_ms)
+    if lib_dom_skill_retract_all(db, data_dir, id, row.name, now_ms) is .Err(msg) {
+        return .Err {
+            message: "failed to retract skill placements ($msg); ownership retained for retry",
+            problem_code: .Some("retract_failed"),
+        }
+    }
     let del_res: Result<(), ServerError> = try {
         db.with_transaction() {
             let s1 = db.prepare("DELETE FROM skill_kept WHERE skill_id = ?1;")?
@@ -801,6 +808,12 @@ priv fn lib_dom_skill_handle_save(
     if id.is_empty() {
         return .Err { message: "skills.save requires id and text", problem_code: .Some("bad_args") }
     }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "this skill lives in a runtime's own skills folder; Yuki does not edit original files",
+            problem_code: .Some("nativeOwned"),
+        }
+    }
     let current = match try lib_dom_skill_get_row(db, id) {
         .Ok(.Some(r)) => r,
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
@@ -846,6 +859,11 @@ priv fn lib_dom_skill_handle_save(
             return .Err { message: "refusing symlinked SKILL.md", problem_code: .Some("notAFile") }
         }
     }
+    // Snapshot prior SKILL.md so a DB update failure rolls back disk cleanly (DB + disk stay atomic).
+    let prev_md: Option<Vec<u8>> = match try std.sys.Fs.read(md_path) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
     let buf = std.bytes.Bytes.with_capacity(text.len())
     buf.push_str(text)
     if (try std.sys.Fs.write_atomic(md_path, buf.view_of())) is .Err(err) {
@@ -853,23 +871,39 @@ priv fn lib_dom_skill_handle_save(
     }
 
     let up_res: Result<(), ServerError> = try {
-        let s = db.prepare(
-            "UPDATE skill SET name = ?1, description = ?2, frontmatter = ?3, updated_at = ?4
-             WHERE id = ?5;",
-        )?
-        defer s.finalize_quiet()
-        s.bind_text(1, new_name)?
-        s.bind_text(2, desc)?
-        s.bind_text(3, fm_label)?
-        s.bind_i64(4, now_ms)?
-        s.bind_text(5, id)?
-        let _ = s.step()?
+        db.with_transaction() {
+            let dup = db.prepare("SELECT id FROM skill WHERE name = ?1 AND id != ?2 LIMIT 1;")?
+            defer dup.finalize_quiet()
+            dup.bind_text(1, new_name)?
+            dup.bind_text(2, id)?
+            if dup.step()? is .Row {
+                fail ServerError.InvalidArg { detail: "a skill named $new_name is already in the library" }
+            }
+            let s = db.prepare(
+                "UPDATE skill SET name = ?1, description = ?2, frontmatter = ?3, updated_at = ?4
+                 WHERE id = ?5;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, new_name)?
+            s.bind_text(2, desc)?
+            s.bind_text(3, fm_label)?
+            s.bind_i64(4, now_ms)?
+            s.bind_text(5, id)?
+            let _ = s.step()?
+        }?
         .Ok(())
     } catch {
         err => .Err(err),
     }
     if up_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+        if prev_md is .Some(old_bytes) {
+            match try std.sys.Fs.write_atomic(md_path, old_bytes.slice(0, old_bytes.len())) {
+                .Ok(_) | .Err(_) => (),
+            }
+        }
+        let msg = err.format()
+        let code = if lib_dom_contains_str(msg, "already in the library") { "nameTaken" } else { "db_error" }
+        return .Err { message: msg, problem_code: .Some(code) }
     }
 
     let updated = match try lib_dom_skill_get_row(db, id) {
@@ -1046,6 +1080,12 @@ priv fn lib_dom_skill_handle_add_to_project(
     if project_id.is_empty() || id.is_empty() {
         return .Err { message: "skills.addToProject requires projectId and id", problem_code: .Some("bad_args") }
     }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        return .Err {
+            message: "this skill lives in a runtime's own skills folder; import it into the library before adding it to a project",
+            problem_code: .Some("nativeOwned"),
+        }
+    }
     let _row = match try lib_dom_skill_get_row(db, id) {
         .Ok(.Some(r)) => r,
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
@@ -1156,6 +1196,12 @@ priv fn lib_dom_skill_handle_resolve(
         .Ok(.Some(r)) => r,
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !lib_dom_skill_has_wanted_where(db, row, where_key) {
+        return .Err {
+            message: "no placement matches $where_key",
+            problem_code: .Some("not_found"),
+        }
     }
     if choice == "library" {
         if lib_dom_skill_backup_conflict(db, data_dir, row, where_key, now_ms) is .Err(msg) {

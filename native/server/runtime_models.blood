@@ -332,46 +332,77 @@ priv fn model_env_has_any_key(env_pairs: Vec<str>, keys: Vec<str>) -> bool {
     false
 }
 
-priv fn model_fast_auth_precheck(
+priv fn model_auth_precheck_start(
     runtime: str,
     path: str,
+    profile: Option<str>,
+    cache_key: str,
     env_pairs: Vec<str>,
-) -> Option<ModelProbeOutcome> needs { std.sys.Process } {
-    if runtime == "claude" {
+    timeout_ms: u64,
+) -> Option<RemoteModelProbe> needs { std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = if runtime == "claude" {
         if model_env_has_any_key(env_pairs, [
             "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_OAUTH_TOKEN",
         ]) {
             return .None
         }
-        if mcli_run_cli_probe(path, ["auth", "status", "--json"], env_pairs) is .Ok((code, out, err)) {
-            let (kind, _, _, _, detail) = da_classify_auth_probe_failure(code, out, err)
-            if kind == "logged_out" {
-                return .Some(ModelProbeOutcome {
-                    status: "unauthenticated",
-                    models_json: "[]",
-                    message: .Some(detail ?? "Not signed in"),
-                })
-            }
-        }
-        return .None
-    }
-    if runtime == "codex" {
+        ["auth", "status", "--json"]
+    } else if runtime == "codex" {
         if model_env_has_any_key(env_pairs, ["OPENAI_API_KEY", "CODEX_API_KEY"]) {
             return .None
         }
-        if mcli_run_cli_probe(path, ["login", "status"], env_pairs) is .Ok((code, out, err)) {
-            let (kind, _, _, _, detail) = da_classify_auth_probe_failure(code, out, err)
-            if kind == "logged_out" {
-                return .Some(ModelProbeOutcome {
-                    status: "unauthenticated",
-                    models_json: "[]",
-                    message: .Some(detail ?? "Not signed in"),
-                })
-            }
-        }
+        ["login", "status"]
+    } else {
+        return .None
     }
-    .None
+    let cmd = std.sys.command(path)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd.env = .Some(env_pairs.clone())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch { std.sys.IoError { .. } => return .None }
+    let models = std.json.Writer.with_capacity(8)
+    models.begin_array()
+    .Some(RemoteModelProbe {
+        runtime: runtime.clone(),
+        path: path.clone(),
+        profile: profile.clone(),
+        cache_key: cache_key.clone(),
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(1024),
+        stderr_buf: std.bytes.Bytes.with_capacity(1024),
+        deadline: std.sys.Clock.now() + timeout_ms * 1_000_000u64,
+        request: 0u64,
+        models: move models,
+        stream_mode: false,
+        probe_mode: "auth_precheck",
+        probe_dir: .None,
+        agent_version: .None,
+    })
+}
+
+priv fn model_fast_auth_precheck(
+    runtime: str,
+    path: str,
+    env_pairs: Vec<str>,
+) -> Option<ModelProbeOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(rprobe) = model_auth_precheck_start(runtime, path, .None, "", env_pairs, 15_000u64) else {
+        return .None
+    }
+    let outcome_opt = model_remote_probe_wait_bounded(mut rprobe, 15_100u64)
+    model_remote_probe_cleanup(move rprobe)
+    match outcome_opt {
+        .Some(o) if o.status == "unauthenticated" => .Some(o),
+        _ => .None,
+    }
 }
 
 priv fn model_spawn_probe_for_resolved(
@@ -429,14 +460,16 @@ priv fn model_start_for_resolved(
         subs.data_dir, res.runtime_id, profile, .Some(bin_path.clone()),
     ) else { return }
 
-    if model_fast_auth_precheck(res.runtime_id, bin_path, env_pairs) is .Some(unauth) {
-        model_catalog_record_outcome(
-            mut subs, cache_key, bin_path, profile, res.source_version, unauth, .None,
-        )
+    let timeout_ms = model_probe_timeout_ms()
+    // Non-blocking auth precheck: spawns `claude auth status --json` / `codex login status`
+    // asynchronously as a `ModelProbe` stage so `agents.runtimes` never stalls the event loop.
+    if model_auth_precheck_start(res.runtime_id, bin_path, profile, cache_key, env_pairs, timeout_ms) is .Some(pre) {
+        subs.model_probes.push(model_probe_from_remote(
+            res.machine_id, res.source_version, move pre, env_pairs, false,
+        ))
         return
     }
 
-    let timeout_ms = model_probe_timeout_ms()
     let .Some(rprobe) = model_spawn_probe_for_resolved(
         subs.data_dir, res, profile, cache_key, env_pairs, timeout_ms,
     ) else { return }
@@ -488,7 +521,7 @@ pub fn model_probe_run_sync(
     (outcome, ver)
 }
 
-priv fn model_poll(mut subs: HostSubsystemsState) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+priv fn model_poll(mut subs: HostSubsystemsState) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let completed = false
     for job in move std.mem.take(mut subs.model_probes) {
         let ModelProbe {
@@ -508,8 +541,18 @@ priv fn model_poll(mut subs: HostSubsystemsState) -> bool needs { std.sys.Clock,
             ))
             continue
         }
+        let was_auth_precheck = rprobe.probe_mode == "auth_precheck"
         let agent_ver = rprobe.agent_version.clone()
         model_remote_probe_cleanup(move rprobe)
+
+        if was_auth_precheck && outcome.status != "unauthenticated" {
+            if model_remote_probe_start(runtime, path, profile, cache_key, env_pairs, model_probe_timeout_ms()) is .Some(next_probe) {
+                subs.model_probes.push(model_probe_from_remote(
+                    machine_id, source_version, move next_probe, env_pairs, false,
+                ))
+                continue
+            }
+        }
 
         // OpenCode fallback: if ACP `session/new` returned no models (and not unauthenticated),
         // retry once with `opencode models`.
@@ -537,7 +580,7 @@ pub fn model_poll_bounded(
     mut subs: HostSubsystemsState,
     runtime: str,
     budget_ms: u64,
-) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let stop_at = std.sys.Clock.now() + budget_ms * 1_000_000u64
     let any_done = false
     loop {
@@ -1421,13 +1464,25 @@ pub fn model_remote_probe_step(mut job: RemoteModelProbe) -> Option<ModelProbeOu
             std.sys.IoError { .. } => 0u64,
         }
         if got == 0u64 {
-            let exit_ok = match try job.child.wait_within(200_000_000u64) {
-                .Ok(.Some(.Code { code: 0u8 })) => true,
-                _ => false,
+            let exit_code: i32 = match try job.child.wait_within(200_000_000u64) {
+                .Ok(.Some(.Code { code })) => code.to_i32(),
+                _ => 1i32,
             }
+            let exit_ok = exit_code == 0i32
             model_remote_drain_stderr(mut job.child, mut job.stderr_buf)
             let out_s = job.output.clone().into_str_lossy()
             let err_s = job.stderr_buf.clone().into_str_lossy()
+            if job.probe_mode == "auth_precheck" {
+                let (kind, _, _, _, detail) = da_classify_auth_probe_failure(exit_code.to_u8(), out_s, err_s)
+                if kind == "logged_out" {
+                    return .Some(ModelProbeOutcome {
+                        status: "unauthenticated",
+                        models_json: "[]",
+                        message: .Some(detail ?? "Not signed in"),
+                    })
+                }
+                return .Some(ModelProbeOutcome { status: "ok", models_json: "[]", message: .None })
+            }
             if job.runtime == "cursor" {
                 return .Some(model_parse_cursor_stdout(out_s, err_s, exit_ok))
             }

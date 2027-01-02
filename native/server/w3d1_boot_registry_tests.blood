@@ -138,6 +138,9 @@ test "W3D1-2: reg_is_read_only_action keyed on (target, action) never classifies
     assert host_vec_contains_str(conv_read_dirty, "conversations")
     assert host_vec_contains_str(conv_read_dirty, "taskChats")
     assert host_vec_contains_str(conv_read_dirty, "inbox")
+    assert !host_vec_contains_str(conv_read_dirty, "tasks")
+    assert !host_vec_contains_str(conv_read_dirty, "archivedConversations")
+    assert !host_vec_contains_str(conv_read_dirty, "swarms")
     let conv_read_dyn = host_registry_dynamic_prefixes_for_call("conversations", "read")
     assert host_vec_contains_str(conv_read_dyn, "conversations.")
 
@@ -753,5 +756,241 @@ test "W3D1-6: host_boot_timers_tick runs domain_channels_poll and appends return
             let _ = host_api_shutdown_all(db, move rt)
             let _ = std.tasks.Task.join_ok(move srv)
         }
+    }
+}
+
+test "Fix-Host-Core regressions: tx ACLs, effective_ops filtering, E2EE caller hydration, unordered ops, PTY UTF-8 carry, devbox ticket TTL & artifact scope" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-fhc-boot")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now: i64 = 1_767_000_000_000i64
+
+        // 1. `tx_is_admin_only_op` & `tx_is_read_op` (`#36` #12g, `#48` #2, `#62` P1-3, `#155` A#2/A#8).
+        assert !tx_is_admin_only_op("plugins", "list")
+        assert tx_is_admin_only_op("plugins", "setEnabled")
+        assert !tx_is_read_op("plugins", "list")
+        let read_caller = CallerContext.paired(3u64, "dev-r", .ScopedBearer, .Some(["read", "artifacts.read"]), .None, now)
+        let client_caller = CallerContext.paired(4u64, "dev-c", .ScopedBearer, .Some(["client"]), .None, now)
+        assert !caller_permits_target_read(read_caller, "plugins")
+        assert caller_permits_target_read(client_caller, "plugins")
+        assert !tx_is_admin_only_op("relay", "devbox")
+        assert tx_is_admin_only_op("relay", "devboxPair")
+        assert tx_is_admin_only_op("browserHost", "mcpRoute")
+        assert tx_is_admin_only_op("runtimeProfiles", "configureRuntime")
+        assert tx_is_admin_only_op("swarms", "create")
+        assert tx_is_read_op("marketWatch", "quotes")
+        assert tx_is_read_op("marketWatch", "candles")
+
+        // 2. `host_registry_effective_ops` filters `relay.devbox*` on devbox/non-loopback/paired & `plugins.setEnabled` when worker unconfigured.
+        let local_caller = CallerContext.local(1u64, now)
+        let ops_unconf = host_registry_effective_ops(db, rt, local_caller)
+        let has_set_en = for i in 0..ops_unconf.len() { if ops_unconf[i].name == "plugins.setEnabled" { break true } } else { false }
+        let has_devbox = for i in 0..ops_unconf.len() { if ops_unconf[i].name == "relay.devbox" { break true } } else { false }
+        assert !has_set_en
+        assert has_devbox
+
+        rt.is_devbox = true
+        let ops_devbox = host_registry_effective_ops(db, rt, local_caller)
+        let has_devbox_in_devbox = for i in 0..ops_devbox.len() { if ops_devbox[i].name == "relay.devbox" { break true } } else { false }
+        assert !has_devbox_in_devbox
+        rt.is_devbox = false
+
+        // 3. E2EE caller hydration (`token_hash IS NULL`) stays active for `.Relay`/`.Devbox`, fails closed on `.Bearer` or spoofed Origin (`#35` #1 / `#38`).
+        db.exec(
+            "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+               VALUES ('dev-e2ee-1', 'Phone', 'ed25519:pk1', $now, $now, NULL);
+             INSERT INTO paired_device_meta (device_id, scopes_json, transport, token_hash, expires_at, invite_id, updated_at)
+               VALUES ('dev-e2ee-1', '[\"read\"]', 'relay', NULL, NULL, NULL, $now);",
+        )?
+        assert host_boot_is_device_still_active(db, "dev-e2ee-1", .RelayE2ee, now + 20i64)
+        assert !host_boot_is_device_still_active(db, "dev-e2ee-1", .ScopedBearer, now + 20i64)
+        let hyd_ok = host_boot_hydrate_loopback_caller(
+            db,
+            "GET /ws HTTP/1.1\r\nX-Yuki-Caller-Device-Id: dev-e2ee-1\r\nX-Yuki-Caller-Transport: relay\r\n\r\n",
+            now + 20i64,
+        )
+        assert hyd_ok is .Ok(.Some(("dev-e2ee-1", _, .RelayE2ee, false)))
+        let hyd_spoof = host_boot_hydrate_loopback_caller(
+            db,
+            "GET /ws HTTP/1.1\r\nOrigin: https://evil.test\r\nX-Yuki-Caller-Device-Id: dev-e2ee-1\r\nX-Yuki-Caller-Transport: relay\r\n\r\n",
+            now + 20i64,
+        )
+        assert hyd_spoof is .Err(())
+
+        // 4. Unordered WS fast-lane ops (`#38`, `#26`, `#29`).
+        assert host_ws_is_unordered_op("memory", "overview")
+        assert host_ws_is_unordered_op("memory", "readScope")
+        assert host_ws_is_unordered_op("conversations", "readMemory")
+        assert host_ws_is_unordered_op("taskWorkspace", "terminalList")
+
+        // 5. Canonical UTF-8/UTF-16, LIKE escape, and byte-range helpers (`#37` #54, `#154` #6/#8).
+        let split_utf8 = std.bytes.Bytes.new()
+        split_utf8.push_str("ok")
+        split_utf8.push_byte(0xE4u8)
+        split_utf8.push_byte(0xB8u8)
+        assert host_utf8_complete_prefix_len(split_utf8.view_of()) == 2u64
+        split_utf8.push_byte(0xADu8)
+        assert host_utf8_complete_prefix_len(split_utf8.view_of()) == 5u64
+        assert host_utf16_len("a🚀中") == 4u64
+        assert host_escape_like_literal("a_b%c\\d") == "a\\_b\\%c\\\\d"
+        assert host_str_eq_at("export default fn", 7u64, "default")
+        assert !host_str_eq_at("export default fn", 7u64, "const")
+        assert host_is_supervisor_env_key("YUKI_SUPERVISOR_EXTRA")
+        // Symlink-aware `host_is_exec_file` (`#154` #2 / PM 249 root fix): follows leaf symlink to executable.
+        let real_bin = std.path.join(tmp.path(), "real-tool")
+        let link_bin = std.path.join(tmp.path(), "sym-tool")
+        std.sys.Fs.write(real_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let chmod_c = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_c, "755")
+        std.sys.arg(mut chmod_c, real_bin)
+        let _ = std.sys.Process.run(chmod_c)?
+        let ln_c = std.sys.command("/bin/ln")
+        std.sys.arg(mut ln_c, "-s")
+        std.sys.arg(mut ln_c, real_bin)
+        std.sys.arg(mut ln_c, link_bin)
+        let _ = std.sys.Process.run(ln_c)?
+        assert host_is_exec_file(real_bin)
+        assert host_is_exec_file(link_bin)
+        assert host_find_in_path("sym-tool", .Some(tmp.path())) == .Some(link_bin.clone())
+        // Narrow dirty targets: `conversations.read` must NOT dirty `tasks`/`swarms`/`archivedConversations` (`#156` #4).
+        let read_dirty = host_registry_dirty_targets_for_call("conversations", "read", [])
+        assert host_vec_contains_str(read_dirty, "conversations")
+        assert host_vec_contains_str(read_dirty, "inbox")
+        assert !host_vec_contains_str(read_dirty, "tasks")
+        assert !host_vec_contains_str(read_dirty, "swarms")
+        assert !host_vec_contains_str(read_dirty, "archivedConversations")
+        // Separate-data-dir E2EE bridge hydration (`#155` A#3) accepts non-admin `X-Yuki-Caller-Scopes` and refuses escalation.
+        let ext_ok = host_boot_hydrate_loopback_caller(
+            db,
+            "GET /ws HTTP/1.1\r\nX-Yuki-Caller-Device-Id: dev-ext-1\r\nX-Yuki-Caller-Transport: relay\r\nX-Yuki-Caller-Scopes: [\"client\"]\r\n\r\n",
+            now + 20i64,
+        )
+        assert ext_ok is .Ok(.Some((edid, escopes, .RelayE2ee, true))) && edid == "dev-ext-1" && escopes.len() == 1u64
+        let ext_esc = host_boot_hydrate_loopback_caller(
+            db,
+            "GET /ws HTTP/1.1\r\nX-Yuki-Caller-Device-Id: dev-ext-1\r\nX-Yuki-Caller-Transport: relay\r\nX-Yuki-Caller-Scopes: [\"*\"]\r\n\r\n",
+            now + 20i64,
+        )
+        assert ext_esc is .Err(())
+
+        // 6. Devbox ticket TTL expiry (`#35` #9 / `#48` #19).
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-ttl', 'ssh', 'TtlBox', $now);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+               VALUES ('sh-ttl', 'm-ttl', 'TtlBox', '10.0.0.1', 22, 'dev', 'manual', $now, $now);",
+        )?
+        let raw_tk = "devbox-ticket-ttl-test"
+        let tk_hash = host_relay_sha256_b64url(host_str_bytes(raw_tk).view_of())
+        let ins_tk = db.prepare(
+            "INSERT INTO devbox_ticket (token_hash, host_id, paired_host_id, fallback, created_at, updated_at)
+             VALUES (?1, 'sh-ttl', 'paired-ttl', 1, ?2, ?2);",
+        )?
+        defer ins_tk.finalize_quiet()
+        ins_tk.bind_text(1, tk_hash)?
+        ins_tk.bind_i64(2, now)?
+        let _ = ins_tk.step()?
+        assert host_devbox_lookup_ticket(db, raw_tk, now + 1000i64).is_some()
+        assert host_devbox_lookup_ticket(db, raw_tk, now + DRELAY_DEVBOX_TICKET_TTL_MS + 1i64).is_none()
+
+        // 7. Artifact HTTP route enforces `artifacts.readChunk` device-token scope (`#34` #14).
+        let meta = HostHttpMeta {
+            pid: 1u32,
+            port: 12345u16,
+            is_loopback: true,
+            bind_host: "127.0.0.1",
+            display_host: "127.0.0.1",
+            web_dir: .None,
+            worktrees_dir: tmp.path(),
+            allow_origins: [],
+            lock_path: std.path.join(tmp.path(), "host.lock"),
+            sqlite_version: "3.50.2",
+            schema_migrations: 85u64,
+            latest_migration_id: "0085",
+            latest_migration_sha256: "",
+            probe_token: "probe",
+            auth_token: .None,
+            checkout_dir: "",
+            running_commit: .None,
+            ws_max_frame_bytes: HOST_WS_DEFAULT_MAX_FRAME_BYTES,
+            ws_max_outbox_bytes: WIRE_OUTBOX_HARD_CAP_BYTES,
+        }
+        let no_art_caller = CallerContext.paired(2u64, "dev-no-art", .ScopedBearer, .Some(["sessions.read"]), .None, now)
+        let req = HostHttpRequestInfo {
+            method: "GET",
+            path: "/artifacts/a1/v1/index.html",
+            query: "",
+            headers_text: "GET /artifacts/a1/v1/index.html HTTP/1.1\r\n\r\n",
+        }
+        let resp_buf = std.bytes.Bytes.new()
+        host_serve_artifact_http(db, tmp.path(), meta, req, no_art_caller, .None, mut resp_buf)
+        assert resp_buf.into_str_lossy().starts_with("HTTP/1.1 403 ")
+
+        // 8. `host_boot_art_watch_wait_ns` clamps to earliest deadline (zero 10ms idle spin, `#140` #1).
+        let aw = ArtDbWatchRegistry.new()
+        assert host_boot_art_watch_wait_ns(aw, now).is_none()
+        aw.waiters.push(ArtDbWatchWaiter {
+            conn_id: 1u64, request_id: "r1", artifact_id: "a1", base_rev: 1i64, deadline_ms: now + 30_000i64,
+        })
+        assert host_boot_art_watch_wait_ns(aw, now) == .Some(30_000_000_000u64)
+        aw.waiters.push(ArtDbWatchWaiter {
+            conn_id: 2u64, request_id: "r2", artifact_id: "a2", base_rev: 1i64, deadline_ms: now + 45i64,
+        })
+        assert host_boot_art_watch_wait_ns(aw, now) == .Some(45_000_000u64)
+        aw.settled.push(ArtDbWatchSettled { conn_id: 1u64, request_id: "r1", revision: 2i64 })
+        assert host_boot_art_watch_wait_ns(aw, now) == .Some(0u64)
+
+        // 9. `host_boot_timers_tick_memory` dirties `"conversations"` when queued EverOS flush changes status (`#140` #2).
+        host_db_set_setting(db, "leader.memory", "{\"enabled\":true,\"provider\":\"everos\"}", now)?
+        host_db_set_setting(db, "leader.memory.status", "idle", now)?
+        host_db_set_setting(
+            db,
+            "leader.memory.pending",
+            "[{\"id\":\"msg-1\",\"scope\":\"personal\"}]",
+            now,
+        )?
+        let mem_timers = HostBootTimers.new(0u64)
+        let mem_dirty: Vec<str> = []
+        host_boot_timers_tick_memory(db, rt, mut mem_timers, HOST_TIMER_MEMORY_FLUSH_NS + 1u64, now + 5_000i64, mut mem_dirty)
+        host_boot_graceful_shutdown(db, mut rt, move mem_timers, now + 5_000i64)
+        assert host_vec_contains_str(mem_dirty, "conversations")
+        assert (host_db_get_setting(db, "leader.memory.status")? is .Some(st_row) && st_row.value == "error")
+
+        // 10. `WireEventRing` O(1) circular buffer wraparound preserves exact oldest-first replay (`#201`/`#202`).
+        let ring1 = WireEventRing.new(1u64)
+        let _ = ring1.push("t1", "ev:0", "{}", 100i64, true)
+        let _ = ring1.push("t1", "ev:1", "{}", 100i64, true)
+        let _ = ring1.push("t1", "ev:2", "{}", 100i64, true)
+        let t1_tail = ring1.tail("t1", .None)
+        assert t1_tail.len() == 1u64 && t1_tail[0].name == "ev:2" && t1_tail[0].at_ms == 102i64
+
+        let ring3 = WireEventRing.new(3u64)
+        for k in 0..10u64 {
+            let name = if k % 2u64 == 0u64 { "chat:delta:$k" } else { "tool:step:$k" }
+            let _ = ring3.push("sessions.wrap", name, "{\"k\":$k}", 1000i64, true)
+        }
+        let w_all = ring3.tail("sessions.wrap", .None)
+        assert w_all.len() == 3u64
+        assert w_all[0].name == "tool:step:7" && w_all[0].at_ms == 1007i64
+        assert w_all[1].name == "chat:delta:8" && w_all[1].at_ms == 1008i64
+        assert w_all[2].name == "tool:step:9" && w_all[2].at_ms == 1009i64
+        let w_filt = ring3.tail("sessions.wrap", .Some("TOOL"))
+        assert w_filt.len() == 2u64 && w_filt[0].name == "tool:step:7" && w_filt[1].name == "tool:step:9"
+        ring3.clear_target("sessions.wrap")
+        assert ring3.tail("sessions.wrap", .None).is_empty()
+
+        let ring_big = WireEventRing.new(WIRE_EVENT_RING_CAPACITY)
+        for k in 0..10_000u64 {
+            let _ = ring_big.push("sessions.burst", "chat:delta", "{\"k\":$k}", 2000i64, true)
+        }
+        let big_tail = ring_big.tail("sessions.burst", .None)
+        assert big_tail.len() == WIRE_EVENT_RING_CAPACITY
+        assert big_tail[0].data_json == "{\"k\":9488}" && big_tail[0].at_ms == 11488i64
+        assert big_tail[WIRE_EVENT_RING_CAPACITY - 1u64].data_json == "{\"k\":9999}"
+        assert big_tail[WIRE_EVENT_RING_CAPACITY - 1u64].at_ms == 11999i64
     }
 }

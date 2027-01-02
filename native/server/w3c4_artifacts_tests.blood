@@ -5,6 +5,21 @@ namespace yuki_server
 // Covers M-089, M-090, M-091, M-092, M-093 in isolated TempDirs (zero ~/.yuki).
 // ============================================================================
 
+priv fn w3c4_art_prev_serve_one(
+    db: SqliteDb,
+    mut viewer: ArtSharingViewer,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if viewer.listener_fd < 0 { return false }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let work: u64 = 0u64
+    while (work == 0u64 || !viewer.pending_conns.is_empty()) && std.sys.Clock.now() < deadline {
+        work += art_prev_viewer_poll(db, mut viewer, std.sys.Clock.now(), now_ms)
+    }
+    work > 0u64 && viewer.pending_conns.is_empty()
+}
+
 priv fn w3c4_http_exchange(port: u16, req_str: str) -> std.bytes.Bytes needs { std.sys.Net } {
     let addr = std.sys.SocketAddr.localhost(port)
     let fd = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) {
@@ -137,7 +152,7 @@ test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, secu
             let cli = fork {
                 w3c4_http_exchange(port, "GET /s/$shell_tok/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept-Language: en-US\r\nConnection: close\r\n\r\n").into_str_lossy()
             }
-            assert art_prev_serve_one(db, mut lv, 2000u64, 1001i64)
+            assert w3c4_art_prev_serve_one(db, mut lv, 2000u64, 1001i64)
             shell_en = cli.join_ok()
         }
         assert shell_en.starts_with("HTTP/1.1 200 OK")
@@ -155,7 +170,7 @@ test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, secu
             let cli = fork {
                 w3c4_http_exchange(port, "GET /s/$shell_tok/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept-Language: zh-CN,zh;q=0.9\r\nConnection: close\r\n\r\n").into_str_lossy()
             }
-            assert art_prev_serve_one(db, mut lv, 2000u64, 1002i64)
+            assert w3c4_art_prev_serve_one(db, mut lv, 2000u64, 1002i64)
             shell_zh = cli.join_ok()
         }
         assert art_dom_str_contains_ci(shell_zh, "只读预览")
@@ -166,7 +181,7 @@ test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, secu
             let cli = fork {
                 w3c4_http_exchange(port, "GET /p/$page_tok/1/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
             }
-            assert art_prev_serve_one(db, mut lv, 2000u64, 1003i64)
+            assert w3c4_art_prev_serve_one(db, mut lv, 2000u64, 1003i64)
             page_resp = cli.join_ok()
         }
         assert page_resp.starts_with("HTTP/1.1 200 OK")
@@ -178,7 +193,7 @@ test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, secu
             let cli = fork {
                 w3c4_http_exchange(port, "GET /p/$page_tok/1/app.tsx HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
             }
-            assert art_prev_serve_one(db, mut lv, 2000u64, 1004i64)
+            assert w3c4_art_prev_serve_one(db, mut lv, 2000u64, 1004i64)
             tsx_resp = cli.join_ok()
         }
         assert tsx_resp.starts_with("HTTP/1.1 200 OK")
@@ -191,7 +206,7 @@ test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, secu
             let cli = fork {
                 w3c4_http_exchange(port, "GET /s/$shell_tok/app.webmanifest HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
             }
-            assert art_prev_serve_one(db, mut lv, 2000u64, 1005i64)
+            assert w3c4_art_prev_serve_one(db, mut lv, 2000u64, 1005i64)
             mf_resp = cli.join_ok()
         }
         assert mf_resp.starts_with("HTTP/1.1 200 OK")
@@ -203,7 +218,7 @@ test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, secu
             let cli = fork {
                 w3c4_http_exchange(port, "GET /s/$shell_tok/app-sw.js HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
             }
-            assert art_prev_serve_one(db, mut lv, 2000u64, 1006i64)
+            assert w3c4_art_prev_serve_one(db, mut lv, 2000u64, 1006i64)
             sw_resp = cli.join_ok()
         }
         assert sw_resp.starts_with("HTTP/1.1 200 OK")
@@ -214,7 +229,7 @@ test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, secu
             let cli = fork {
                 w3c4_http_exchange(port, "GET /s/$shell_tok/icon-192.png HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
             }
-            assert art_prev_serve_one(db, mut lv, 2000u64, 1007i64)
+            assert w3c4_art_prev_serve_one(db, mut lv, 2000u64, 1007i64)
             icon_raw = cli.join_ok()
         }
         let png_body = w3c4_http_body_bytes(icon_raw.view_of())
@@ -944,7 +959,7 @@ test "w3c4 M-093: watch long-poll wakeup, query validation, packageOf TSX wrap, 
         )
         assert bad_ord is .Some(.Err { problem_code: .Some("bad_args"), .. })
 
-        // Seed rev 1 in data.db, then concurrently bump to rev 2 while `art_dom_db_watch_wait` polls!
+        // Seed rev 1 in data.db, then verify non-blocking `ArtDbWatchRegistry` wakeup, deadline & 32-sub cap!
         let _ = domain_artifacts_dispatch(
             db, mut rt, "artifacts", "data",
             "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"set\",\"path\":\"items/a\",\"data\":{\"v\":1}}}",
@@ -952,25 +967,48 @@ test "w3c4 M-093: watch long-poll wakeup, query validation, packageOf TSX wrap, 
         )
         let ddir = tmp.path().clone()
         let aid_w = aid.clone()
-        let watched_rev: i64 = 0
-        assert art_dom_db_watch_wait(ddir, aid_w, 1i64, 50u64, 32u64) is .Err((_, "rate_limited"))
-        scope {
-            let writer = fork {
-                let wreq_b = host_str_bytes("{\"action\":\"set\",\"path\":\"items/b\",\"data\":{\"v\":2}}")
-                let wcur = std.json.Cursor.new(wreq_b.view_of())
-                if (try wcur.next_doc()) is .Ok(.Some(wd)) {
-                    let _ = art_dom_db_exec_request(ddir, aid_w, wd, false)
-                }
-            }
-            let wres = art_dom_db_watch_wait(ddir, aid_w, 1i64, 2000u64, 0u64)
-            let _ = writer.join_ok()
-            let .Ok(rev) = wres else { assert false; return }
-            watched_rev = rev
+        let watches = ArtDbWatchRegistry.new()
+        let watch_b = host_str_bytes("{\"action\":\"watch\",\"revision\":1,\"timeoutMs\":4000}")
+        let watch_c = std.json.Cursor.new(watch_b.view_of())
+        let .Some(watch_doc) = (try watch_c.next_doc())? else { assert false; return }
+        // Register 32 concurrent waiters without sleeping — 33rd MUST be rejected with `rate_limited`!
+        for wi in 0u64..32u64 {
+            let wr = art_dom_db_exec_request_with_watches(ddir, aid_w, watch_doc, false, mut watches)
+            assert wr is .Ok { .. }
+            assert art_watch_take_pending(mut watches, 100u64 + wi, .Some("req-$wi"), 10_000i64)
         }
-        assert watched_rev >= 2i64
+        assert art_watch_active_count(watches, aid_w) == 32u64
+        let over_cap = art_dom_db_exec_request_with_watches(ddir, aid_w, watch_doc, false, mut watches)
+        assert over_cap is .Err { problem_code: .Some("rate_limited"), .. }
+        // Dropping one connection frees a slot; a DB write wakes all active waiters immediately!
+        art_watch_drop_conn(mut watches, 100u64)
+        assert art_watch_active_count(watches, aid_w) == 31u64
+        let wreq_b = host_str_bytes("{\"action\":\"set\",\"path\":\"items/b\",\"data\":{\"v\":2}}")
+        let wcur = std.json.Cursor.new(wreq_b.view_of())
+        let .Some(wd) = (try wcur.next_doc())? else { assert false; return }
+        let wres = art_dom_db_exec_request_with_watches(ddir, aid_w, wd, false, mut watches)
+        assert wres is .Ok { .. }
+        // `has_waiters` MUST stay true while `settled` holds undelivered replies (so host_boot polls & delivers them)!
+        assert art_watch_active_count(watches, aid_w) == 0u64
+        assert ArtDbWatchRegistry.has_waiters(watches)
+        let settled = art_watch_poll_settled(ddir, mut watches, 10_001i64)
+        assert settled.len() == 31u64
+        assert settled[0].revision >= 2i64
+        assert !ArtDbWatchRegistry.has_waiters(watches)
+        // `art_watch_cancel_artifact` cancels pending waiters for a deleted artifact; `has_waiters` stays true until drained!
+        let watch_b2 = host_str_bytes("{\"action\":\"watch\",\"revision\":2,\"timeoutMs\":4000}")
+        let watch_c2 = std.json.Cursor.new(watch_b2.view_of())
+        let .Some(watch_doc2) = (try watch_c2.next_doc())? else { assert false; return }
+        assert art_dom_db_exec_request_with_watches(ddir, aid_w, watch_doc2, false, mut watches) is .Ok { .. }
+        assert art_watch_take_pending(mut watches, 200u64, .Some("req-del"), 10_005i64)
+        art_watch_cancel_artifact(mut watches, aid_w)
+        assert ArtDbWatchRegistry.has_waiters(watches)
+        let cancelled = art_watch_poll_settled(ddir, mut watches, 10_006i64)
+        assert cancelled.len() == 1u64 && cancelled[0].conn_id == 200u64
+        assert !ArtDbWatchRegistry.has_waiters(watches)
 
         // 6. UTF-16 comment length & stored anchor re-validation!
-        assert art_prev_utf16_len("😀") == 2u64
+        assert host_utf16_len("😀") == 2u64
         db.exec("INSERT INTO artifact_comment (id, artifact_id, version, anchor, body, created_at) VALUES ('cmt-bad', '$aid', 1, '{\"selector\":\"<script>\",\"tag\":\"BAD\",\"excerpt\":\"\",\"x\":9,\"y\":0}', 'bad', 1);")?
         let bad_cmt = domain_artifacts_dispatch(
             db, mut rt, "artifacts", "comments",
@@ -1041,7 +1079,7 @@ test "w3c4 #1092 fixes: live kernel peer_addr, dispatch auth/probe gating, remot
             let cli = fork {
                 w3c4_http_exchange(lport, "GET /s/cccccccccccccccccccccccccccccccccccccccccccccccc/comments HTTP/1.1\r\nHost: 127.0.0.1:$lport\r\nConnection: close\r\n\r\n").into_str_lossy()
             }
-            assert art_prev_serve_one(db, mut lan_spoof_check, 2000u64, 1001i64)
+            assert w3c4_art_prev_serve_one(db, mut lan_spoof_check, 2000u64, 1001i64)
             peer_resp = cli.join_ok()
         }
         assert peer_resp.starts_with("HTTP/1.1 404")
@@ -1152,4 +1190,598 @@ test "w3c4 #1092 fixes: live kernel peer_addr, dispatch auth/probe gating, remot
         }
         assert art_dom_str_contains_ci(v2_hb.into_str_lossy(), "_libs/d3.js")
     }
+}
+
+// ============================================================================
+// Audit #34 Revert-Fails Regression Suite (Bugs #1-#17)
+// ============================================================================
+
+test "audit #34 #3: TSX/TS/JSX/ESM compiler preserves object literals, ESM aliases/re-exports, strips TS annotations & generics cleanly" {
+    let cache = ArtScriptCache.new()
+    let utils_ts = """
+        export type Tag = "a" | "b";
+        export interface Item { id: number; name: string; }
+        export const helper = (x: number): number => x + 1;
+        export const { alpha, beta: renamedBeta }: { alpha: number; beta: string } = { alpha: 1, beta: "ok" };
+        export default function makeItem(id: number): Item { return { id, name: "n" }; }
+    """
+    let reexport_ts = """
+        export {
+          helper,
+          helper as plusOne,
+          default as createItem,
+          type Item,
+        } from "./utils";
+        export * from "./utils";
+        export * as utilsNs from "./utils";
+    """
+    let app_tsx = """
+        import * as React from "react";
+        import {
+          useState as useLocalState,
+          useRef,
+          type ReactNode,
+        } from "react";
+        import type { Item } from "./utils";
+        import { plusOne, createItem, utilsNs } from "./reexport";
+
+        interface CardProps {
+          title: string;
+          count?: number;
+        }
+        type Mode =
+          | "view"
+          | "edit";
+
+        function Badge({ title: heading, count = 0 }: CardProps, cb?: (n: number) => void): ReactNode {
+          const label: string = heading;
+          const { x, y: mappedY }: { x: number; y: number } = { x: 1, y: 2 };
+          const [state, setState] = useLocalState<{ count: number; done: boolean }>({ count: 1, done: true });
+          const ref = useRef<HTMLDivElement | null>(null);
+          const lookup = new Map<string, number>();
+          const total = [1, 2].reduce<number>((acc: number, n: number) => acc + n, 0);
+          const cmpOk = (x < mappedY && total > (0));
+          const cmpArgs = Math.max(x < mappedY ? 1 : 0, total > (0) ? 2 : 0);
+          const flagText = (cmpOk as boolean) ? "yes" : "no";
+          setState({ count: plusOne(state.count), done: true });
+          if (cb) cb(utilsNs.alpha);
+          return (
+            <div ref={ref} style={{ color: "red", padding: 8 }}>
+              <h1>Save as PDF: {label as string}</h1>
+              <span>{createItem(total).name} {flagText} {cmpArgs} {lookup.size}</span>
+            </div>
+          );
+        }
+
+        export default function App() {
+          return <Badge title="Report" />;
+        }
+    """
+    let comps: Vec<(str, str)> = [("utils.ts", utils_ts), ("reexport.ts", reexport_ts)]
+    let .Ok(bundle) = art_compile_script("App.tsx", app_tsx, comps, mut cache) else {
+        assert false
+        return
+    }
+    // 1. ESM ran BEFORE TS erasure: `import * as React`, `{ useState as useLocalState }`, multi-line & re-exports intact!
+    assert bundle.contains("const React = require(\"react\");")
+    assert bundle.contains("useState: useLocalState")
+    assert bundle.contains("exports.plusOne = ")
+    assert bundle.contains("exports.createItem = ")
+    assert bundle.contains("exports.utilsNs = require(\"./utils\");")
+    assert bundle.contains("exports.alpha = alpha;")
+    assert bundle.contains("exports.renamedBeta = renamedBeta;")
+    assert !bundle.contains("import * as React")
+    assert !bundle.contains("import type")
+    assert !bundle.contains("interface CardProps")
+    assert !bundle.contains("type Mode")
+    // 2. Object literals inside calls & JSX style NEVER corrupted!
+    assert bundle.contains("{ count: plusOne(state.count), done: true }")
+    assert bundle.contains("{ count: 1, done: true }")
+    assert bundle.contains("color: \"red\", padding: 8")
+    // 3. Destructuring rename preserved, TS param/var/return/generic/`as` types stripped cleanly!
+    assert bundle.contains("{ title: heading, count = 0 }")
+    assert !bundle.contains(": CardProps")
+    assert !bundle.contains("const label: string")
+    assert !bundle.contains(": { x: number; y: number }")
+    assert bundle.contains("{ x, y: mappedY }")
+    assert bundle.contains("useLocalState({ count: 1, done: true })")
+    assert bundle.contains("useRef(null)")
+    assert bundle.contains("new Map()")
+    assert bundle.contains(".reduce((acc, n) => acc + n, 0)")
+    assert !bundle.contains("label as string")
+    assert !bundle.contains("cmpOk as boolean")
+    // 4. JSX prose `"Save as PDF: "` preserved as string literal (NOT corrupted by `as` stripping)!
+    assert bundle.contains("Save as PDF: ")
+    // 5. JS comparisons with `<` and `> (` preserved intact!
+    assert bundle.contains("x < mappedY && total > (0)")
+    assert bundle.contains("total > (0)")
+}
+
+test "audit #34 #1, #4: persistent ArtSharingManager live poll with peer_addr, .browser.json resume, delete revoke, and overflow-safe ?v=/p/v" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-audit34-share")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer {
+            art_sharing_close(mut rt.subs.artifact_sharing)
+            let _ = host_api_shutdown_all(db, move rt)
+        }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let c = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Persist Share\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><h1>Live Persistent</h1>\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cj, .. }) = c else { assert false; return }
+        let aid = std.json.Value.parse(cj)?.get("artifact")?.get("id")?.as_str() ?? ""
+
+        // 1. `artifacts.openBrowser` keeps listener alive on `rt.subs.artifact_sharing`!
+        let ob = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "openBrowser",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: obj, .. }) = ob else { assert false; return }
+        let url = std.json.Value.parse(obj)?.get("url")?.as_str() ?? ""
+        assert art_sharing_has_listeners(rt.subs.artifact_sharing)
+        // Parse port & shell token from `http://127.0.0.1:<port>/s/<48hex>/`
+        let after_host = host_str_slice(url, 17u64, url.len())
+        let .Some(slash_pos) = host_str_find_byte(after_host, '/', 0u64) else { assert false; return }
+        let port = std.num.parse_u64(host_str_slice(after_host, 0u64, slash_pos))?.to_u16()
+        let path_part = host_str_slice(after_host, slash_pos, after_host.len())
+
+        // Live non-blocking HTTP serve via `art_sharing_poll` (uses `std.os.peer_addr`, zero sleep!)
+        assert !art_sharing_has_active_work(rt.subs.artifact_sharing)
+        let resp_shell = ""
+        scope {
+            let cli = fork {
+                art_p1_send_http(port, "GET $path_part HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            let served: u64 = 0u64
+            while (served == 0u64 || art_sharing_has_active_work(rt.subs.artifact_sharing)) && std.sys.Clock.now() < deadline {
+                served += art_sharing_poll(db, mut rt.subs.artifact_sharing, std.sys.Clock.now(), 1002i64)
+            }
+            assert served >= 1u64
+            resp_shell = cli.join_ok()
+        }
+        assert resp_shell.starts_with("HTTP/1.1 200 OK")
+
+        // 2. Bug #4: overflow `?v=99999999999999999999` and `/p/<tok>/99999999999999999999/` return 404 (NO trap!)
+        let resp_ov1 = ""
+        scope {
+            let cli = fork {
+                art_p1_send_http(port, "GET ${path_part}?v=99999999999999999999 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            let served: u64 = 0u64
+            while (served == 0u64 || art_sharing_has_active_work(rt.subs.artifact_sharing)) && std.sys.Clock.now() < deadline {
+                served += art_sharing_poll(db, mut rt.subs.artifact_sharing, std.sys.Clock.now(), 1003i64)
+            }
+            assert served >= 1u64
+            resp_ov1 = cli.join_ok()
+        }
+        assert resp_ov1.starts_with("HTTP/1.1 404 Not Found")
+
+        let resp_ov2 = ""
+        scope {
+            let cli = fork {
+                art_p1_send_http(port, "GET /p/0123456789abcdef0123456789abcdef0123456789abcdef/99999999999999999999/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            let served: u64 = 0u64
+            while (served == 0u64 || art_sharing_has_active_work(rt.subs.artifact_sharing)) && std.sys.Clock.now() < deadline {
+                served += art_sharing_poll(db, mut rt.subs.artifact_sharing, std.sys.Clock.now(), 1004i64)
+            }
+            assert served >= 1u64
+            resp_ov2 = cli.join_ok()
+        }
+        assert resp_ov2.starts_with("HTTP/1.1 404 Not Found")
+
+        // 3. Close manager and resume from `.browser.json` via `art_sharing_resume_boot`!
+        art_sharing_close(mut rt.subs.artifact_sharing)
+        assert !art_sharing_has_listeners(rt.subs.artifact_sharing)
+        rt.subs.artifact_sharing = ArtSharingManager.new(tmp.path())
+        art_sharing_resume_boot(db, mut rt.subs.artifact_sharing)
+        assert art_sharing_has_listeners(rt.subs.artifact_sharing)
+        let ob2_b = host_str_bytes("{\"artifactId\":${std.json.encode<str>(aid)}}")
+        let ob2_c = std.json.Cursor.new(ob2_b.view_of())
+        let .Some(ob2_doc) = (try ob2_c.next_doc())? else { assert false; return }
+        let ob2 = art_dom_handle_open_browser_mgr(db, mut rt.subs.artifact_sharing, ob2_doc)
+        let .Ok { result_json: obj2, .. } = ob2 else { assert false; return }
+        let url2 = std.json.Value.parse(obj2)?.get("url")?.as_str() ?? ""
+        assert url2.contains(path_part)
+
+        // 4. `artifacts.delete` revokes live grant & removes `.browser.json`!
+        let del = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "delete",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1005i64,
+        )
+        assert del is .Some(.Ok { .. })
+        assert !art_sharing_has_listeners(rt.subs.artifact_sharing)
+        assert !((try std.sys.Fs.lstat(art_prev_browser_json_path(tmp.path()))) is .Ok(_))
+    }
+}
+
+test "audit #34 #5-#17: export file_exists, MCP events/empty-edit/schemas/preview-gating/manifest, empty-DB query & JSON eq, wrapped delete, >2MiB UTF-8 & full NUL, PM016 restoreVersion, filename, caps, sweep" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-audit34-all")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let ws = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p-34', 'primary', 'P34', 'project', 0, 1, 1);")?
+        db.exec("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('d-34', 'primary', '$ws', 0, 1, 1);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-34', 'd-34', 0);")?
+        db.exec("INSERT INTO task (id, project_id, number, title, description, status, workspace_mode, created_at, updated_at) VALUES ('t-34', 'p-34', 1, 'T34', '', 'in_progress', 'local', 1, 1);")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES ('c-34', 'p-34', 'group', 'C34', 'project', 1, 1);")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at) VALUES ('m-34', 'c-34', 1, 'message', 'agent', '', 'done', '{}', 1, 1);")?
+
+        // #14: `art_dom_derive_filename` rejects traversal/NFD/reserved names FIRST (PM 153), then flattens safe `/`!
+        assert (match art_dom_derive_filename("T", "markdown", .Some("docs/plan.md")) { .Ok(f) => f, .Err(_) => "" }) == "docs-plan.md"
+        assert art_dom_derive_filename("T", "markdown", .Some("../escape.md")) is .Err(.Err { problem_code: .Some("bad_path"), .. })
+        assert art_dom_derive_filename("T", "html", .Some("Cafe\u{0301}.html")) is .Err(.Err { problem_code: .Some("bad_path"), .. })
+        assert art_dom_derive_filename("T", "html", .Some("con.html")) is .Err(.Err { problem_code: .Some("bad_path"), .. })
+
+        // #16: `artifacts.create` rejects unknown or malformed capability entries with `bad_args`
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"BadCap\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html>\",\"capabilities\":[\"bogus\"]}",
+            caller, 1000i64,
+        ) is .Some(.Err { problem_code: .Some("bad_args"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"BadCap2\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html>\",\"capabilities\":[123]}",
+            caller, 1001i64,
+        ) is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        // #8 & #13: MCP schemas include `items`/`properties` and gate unavailable `preview`
+        let srv = HostMcpServer.new("yuki", .Yuki, .Some(ART_MCP_TOOLS_INSTRUCTIONS), "t")?
+        domain_artifacts_register_mcp_tools(mut srv)?
+        let no_db: Option<SqliteDb> = .None
+        let list_out = srv.route_jsonrpc(no_db, "b-34", 1i64, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", 1000i64)
+        match move no_db { .Some(d) => d.close_quiet(), .None => () }
+        let tools_json = list_out.body
+        assert tools_json.contains("\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"}")
+        assert tools_json.contains("\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"old_str\",\"new_str\"],\"properties\":{\"path\":{\"type\":\"string\"},\"old_str\"")
+        assert tools_json.contains("\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"put\",\"delete\"]}")
+        assert tools_json.contains("\"items\":{\"type\":\"object\",\"required\":[\"field\",\"op\",\"value\"],\"properties\":{\"field\":{\"type\":\"string\"},\"op\"")
+        assert tools_json.contains("\"action\":{\"type\":\"string\",\"enum\":[\"verify\"]}")
+        assert !ART_MCP_TOOLS_INSTRUCTIONS.contains("action \"preview\"")
+
+        // #6 & #7: `domain_artifacts_mcp_call_with_rt` emits outbound events AND `edits` emptying entry file publishes v2!
+        let mctx = ArtMcpContext {
+            role: "worker",
+            agent_id: "ag-34",
+            project_id: .Some("p-34"),
+            task_id: .Some("t-34"),
+            conversation_id: .Some("c-34"),
+            reply_message_id: .Some("m-34"),
+            run_id: .None,
+            workspace_root: .Some(ws.clone()),
+            workspace_machine_id: .Some("primary"),
+            agent_machine_id: "primary",
+            primary_machine_id: "primary",
+        }
+        let .Some((w1_res, w1_evs)) = domain_artifacts_mcp_call_with_rt(
+            db, mut rt, mctx, "write_artifact",
+            "{\"title\":\"Doc\",\"kind\":\"markdown\",\"content\":\"hello world\"}",
+            1002i64,
+        ) else { assert false; return }
+        assert !w1_res.is_error
+        let w1_txt = std.json.Value.parse(w1_res.content_json)?.at(0)?.get("text")?.as_str() ?? ""
+        let .Some(aid_s) = art_svg_find_substr(w1_txt, "art-", 0u64) else { assert false; return }
+        let aid_e = aid_s
+        while aid_e < w1_txt.len() && w1_txt.byte(aid_e) != ' ' && w1_txt.byte(aid_e) != '\n' && w1_txt.byte(aid_e) != ')' { aid_e += 1 }
+        let doc_id = host_str_slice(w1_txt, aid_s, aid_e)
+        assert !doc_id.is_empty()
+        let saw_arts = false
+        let saw_art = false
+        let saw_conv = false
+        let saw_task = false
+        for ei in 0..w1_evs.len() {
+            if w1_evs[ei].target == "artifacts" { saw_arts = true }
+            if w1_evs[ei].target == "artifacts.$doc_id" { saw_art = true }
+            if w1_evs[ei].target == "conversations.c-34" { saw_conv = true }
+            if w1_evs[ei].target == "tasks.t-34" { saw_task = true }
+        }
+        assert saw_arts && saw_art && saw_conv && saw_task
+
+        // #7: edit replacing entire entry content with `""` MUST publish v2 (NOT unchanged)!
+        let .Some((w2_res, _)) = domain_artifacts_mcp_call_with_rt(
+            db, mut rt, mctx, "write_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(doc_id)},\"expected_version\":1,\"edits\":[{\"old_str\":\"hello world\",\"new_str\":\"\"}]}",
+            1003i64,
+        ) else { assert false; return }
+        assert !w2_res.is_error
+        let w2_txt = std.json.Value.parse(w2_res.content_json)?.at(0)?.get("text")?.as_str() ?? ""
+        assert w2_txt.contains(" v2:") && !w2_txt.contains("unchanged")
+        let .Some(doc_v2) = art_dom_db_get_version(db, doc_id, 2i64)? else { assert false; return }
+        assert doc_v2.size == 0i64
+
+        // #12 (PM 016): `artifacts.restoreVersion` preserves concurrent rename (`title: .None`)!
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "updateMeta",
+            "{\"artifactId\":${std.json.encode<str>(doc_id)},\"title\":\"Renamed Title\"}",
+            caller, 1004i64,
+        ) is .Some(.Ok { .. })
+        let rv = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "restoreVersion",
+            "{\"artifactId\":${std.json.encode<str>(doc_id)},\"version\":1}",
+            caller, 1005i64,
+        )
+        let .Some(.Ok { result_json: rv_j, .. }) = rv else { assert false; return }
+        assert (std.json.Value.parse(rv_j)?.get("artifact")?.get("title")?.as_str() ?? "") == "Renamed Title"
+
+        // #5: `exportToWorkspace` returns `problem_code: "file_exists"` (NOT `"already_exists"`)
+        let ex1 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(doc_id)},\"target\":{\"taskId\":\"t-34\"},\"path\":\"out.md\",\"overwrite\":false}",
+            caller, 1006i64,
+        )
+        assert ex1 is .Some(.Ok { .. })
+        let ex2 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(doc_id)},\"target\":{\"taskId\":\"t-34\"},\"path\":\"out.md\",\"overwrite\":false}",
+            caller, 1007i64,
+        )
+        assert ex2 is .Some(.Err { problem_code: .Some("file_exists"), .. })
+
+        // #10: Deleting wrapped React component entry (`App.tsx`) MUST fail with `bad_args`!
+        let rx = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Wrapped\",\"kind\":\"html\",\"filename\":\"App.tsx\",\"content\":\"export default function App() { return <div>ok</div>; }\"}",
+            caller, 1008i64,
+        )
+        let .Some(.Ok { result_json: rx_j, .. }) = rx else { assert false; return }
+        let rx_id = std.json.Value.parse(rx_j)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let rx_del = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(rx_id)},\"expectedVersion\":1,\"files\":[{\"path\":\"App.tsx\",\"delete\":true}]}",
+            caller, 1009i64,
+        )
+        assert rx_del is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        // #9: Empty-DB `query` validates full rules (allows `array-contains` & 10 filters, rejects 11th) & `==` normalizes JSON whitespace
+        let html_c = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"DB Test\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html>\",\"projectId\":\"p-34\",\"taskId\":\"t-34\",\"capabilities\":[\"db\"]}",
+            caller, 1010i64,
+        )
+        let .Some(.Ok { result_json: hj, .. }) = html_c else { assert false; return }
+        let hid = std.json.Value.parse(hj)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let empty_ac = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(hid)},\"request\":{\"action\":\"query\",\"path\":\"items\",\"where\":[{\"field\":\"tags\",\"op\":\"array-contains\",\"value\":\"x\"}]}}",
+            caller, 1011i64,
+        )
+        assert empty_ac is .Some(.Ok { .. })
+        let too_many_w = "{\"artifactId\":${std.json.encode<str>(hid)},\"request\":{\"action\":\"query\",\"path\":\"items\",\"where\":[{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1},{\"field\":\"a\",\"op\":\"==\",\"value\":1}]}}"
+        assert domain_artifacts_dispatch(db, mut rt, "artifacts", "data", too_many_w, caller, 1012i64)
+            is .Some(.Err { problem_code: .Some("bad_args"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(hid)},\"request\":{\"action\":\"set\",\"path\":\"items/1\",\"data\":{\"meta\":{\"a\":1,\"b\":[2,3]}}}}",
+            caller, 1013i64,
+        ) is .Some(.Ok { .. })
+        let eq_ws = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(hid)},\"request\":{\"action\":\"query\",\"path\":\"items\",\"where\":[{\"field\":\"meta\",\"op\":\"==\",\"value\":{ \"a\" : 1 , \"b\" : [ 2 , 3 ] }}]}}",
+            caller, 1014i64,
+        )
+        let .Some(.Ok { result_json: eq_j, .. }) = eq_ws else { assert false; return }
+        assert std.json.Value.parse(eq_j)?.get("documents")?.len() == 1
+
+        // #2 end-to-end: `artifacts.data(watch)` via dispatch registers on `rt.subs.art_watches`, woken by `artifact_data` MCP write!
+        let dw_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(hid)},\"request\":{\"action\":\"watch\",\"revision\":1,\"timeoutMs\":4000}}",
+            caller, 1014i64,
+        )
+        assert dw_res is .Some(.Ok { .. })
+        assert art_watch_take_pending(mut rt.subs.art_watches, 77u64, .Some("req-mcp-wake"), 1014i64)
+        assert ArtDbWatchRegistry.has_waiters(rt.subs.art_watches)
+        let .Some((mcp_db_w, _)) = domain_artifacts_mcp_call_with_rt(
+            db, mut rt, mctx, "artifact_data",
+            "{\"artifact_id\":${std.json.encode<str>(hid)},\"action\":\"set\",\"path\":\"items/2\",\"data\":{\"k\":2}}",
+            1015i64,
+        ) else { assert false; return }
+        assert !mcp_db_w.is_error
+        let mcp_woken = art_watch_poll_settled(tmp.path(), mut rt.subs.art_watches, 1015i64)
+        assert mcp_woken.len() == 1u64 && mcp_woken[0].conn_id == 77u64 && mcp_woken[0].revision >= 2i64
+
+        // #15: `read_artifact` / `write_artifact` `edits` reject unmanifested paths AND respect companion content-type!
+        let rogue_path = std.path.join(std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), hid), "v1"), "rogue.txt")
+        std.sys.Fs.write(rogue_path, host_str_bytes("secret").into_vec())?
+        let (r_rogue_err, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), mctx, "read_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(hid)},\"path\":\"rogue.txt\"}",
+            1015i64,
+        ))
+        assert r_rogue_err
+        let (e_rogue_err, e_rogue_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), mctx, "write_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(hid)},\"expected_version\":1,\"edits\":[{\"path\":\"rogue.txt\",\"old_str\":\"secret\",\"new_str\":\"x\"}]}",
+            1016i64,
+        ))
+        assert e_rogue_err && art_dom_str_contains_ci(e_rogue_txt, "no such artifact file")
+        // Add an ASCII-only `application/pdf` companion to HTML artifact -> `read_artifact(path="doc.pdf")` MUST
+        // use the companion's `application/pdf` content_type from manifest and reject as binary (NOT text/html)!
+        let pdf_b64 = host_base64_encode(host_str_bytes("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").view_of())
+        let add_bin = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(hid)},\"expectedVersion\":1,\"files\":[{\"path\":\"doc.pdf\",\"contentBase64\":\"$pdf_b64\",\"contentType\":\"application/pdf\"}]}",
+            caller, 1017i64,
+        )
+        assert add_bin is .Some(.Ok { .. })
+        let (r_bin_err, r_bin_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), mctx, "read_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(hid)},\"path\":\"doc.pdf\"}",
+            1018i64,
+        ))
+        assert r_bin_err && art_dom_str_contains_ci(r_bin_txt, "binary companion")
+
+        // #11: >2 MiB multi-byte UTF-8 truncated mid-codepoint returns `binary: false, truncated: true`; NUL past 8 KiB returns `binary: true`!
+        let big_utf8 = std.bytes.Bytes.with_capacity(ART_DOM_MAX_TEXT_BYTES + 16u64)
+        for _ in 0u64..(ART_DOM_MAX_TEXT_BYTES - 1u64) { big_utf8.push_byte('a') }
+        // 3-byte UTF-8 '€' (0xE2 0x82 0xAC) split right across the 2 MiB boundary!
+        big_utf8.push_byte(0xE2u8)
+        big_utf8.push_byte(0x82u8)
+        big_utf8.push_byte(0xACu8)
+        let (utf8_bin, utf8_cut) = art_dom_classify_text_prefix("text", "text/plain", big_utf8, true, ART_DOM_MAX_TEXT_BYTES)
+        assert !utf8_bin && utf8_cut == ART_DOM_MAX_TEXT_BYTES - 1u64
+
+        // End-to-end `artifacts.readText` on >2 MiB multi-byte UTF-8 file & NUL-at-16KiB file!
+        let big_a = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"BigUtf8\",\"kind\":\"markdown\",\"filename\":\"big.md\",\"content\":\"seed\"}",
+            caller, 1019i64,
+        )
+        let .Some(.Ok { result_json: big_aj, .. }) = big_a else { assert false; return }
+        let big_id = std.json.Value.parse(big_aj)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let big_file = std.path.join(std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), big_id), "v1"), "big.md")
+        std.sys.Fs.write(big_file, big_utf8.view_of().to_vec())?
+        let rt_big = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readText",
+            "{\"artifactId\":${std.json.encode<str>(big_id)}}",
+            caller, 1020i64,
+        )
+        let .Some(.Ok { result_json: rt_big_j, .. }) = rt_big else { assert false; return }
+        let rt_big_v = std.json.Value.parse(rt_big_j)?
+        assert !(rt_big_v.get("binary")?.as_bool() ?? true)
+        assert rt_big_v.get("truncated")?.as_bool() ?? false
+        assert (rt_big_v.get("text")?.as_str() ?? "").len() == ART_DOM_MAX_TEXT_BYTES - 1u64
+
+        let nul_far = std.bytes.Bytes.with_capacity(16_400u64)
+        for _ in 0u64..16_384u64 { nul_far.push_byte('x') }
+        nul_far.push_byte(0u8)
+        nul_far.push_byte('y')
+        let (nul_bin, _) = art_dom_classify_text_prefix("text", "text/plain", nul_far, false, ART_DOM_MAX_TEXT_BYTES)
+        assert nul_bin
+        std.sys.Fs.write(big_file, nul_far.view_of().to_vec())?
+        let rt_nul = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readText",
+            "{\"artifactId\":${std.json.encode<str>(big_id)}}",
+            caller, 1021i64,
+        )
+        let .Some(.Ok { result_json: rt_nul_j, .. }) = rt_nul else { assert false; return }
+        assert std.json.Value.parse(rt_nul_j)?.get("binary")?.as_bool() ?? false
+
+        // #17: `domain_artifacts_sweep_with_ttl` purges expired soft-deleted artifacts & old `.staging/` dirs while preserving fresh/active ones!
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "delete",
+            "{\"artifactId\":${std.json.encode<str>(rx_id)}}",
+            caller, 2000i64,
+        ) is .Some(.Ok { .. })
+        let old_stage = std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), ".staging"), "stale-stage")
+        std.sys.Fs.make_dir_all(old_stage)?
+        let wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let sweep_now = wall_ms + ART_DOM_DELETED_TTL_MS + 1000i64
+        let swept = domain_artifacts_sweep(db, tmp.path(), sweep_now)
+        assert swept == 1u64
+        assert art_dom_db_get(db, rx_id, true)?.is_none()
+        assert !((try std.sys.Fs.lstat(std.path.join(std.path.join(tmp.path(), "artifacts"), rx_id))) is .Ok(_))
+        assert !((try std.sys.Fs.lstat(old_stage)) is .Ok(_))
+        assert art_dom_db_get(db, doc_id, false)?.is_some()
+        assert domain_artifacts_sweep_with_ttl(db, tmp.path(), sweep_now, ART_DOM_STAGING_TTL_MS, ART_DOM_DELETED_TTL_MS) == 0u64
+
+        // Wave 2 (`#156` #6): Persistent `rt.subs.art_script_cache` across multi-chunk `artifacts.resource` reads
+        let big_tsx = std.bytes.Bytes.with_capacity(420_000u64)
+        big_tsx.push_str("import React from \"react\";\ninterface Item { id: number; label: string; }\nexport default function App() {\n  const rows: Item[] = [\n")
+        for bi in 0u64..8000u64 {
+            big_tsx.push_str("    { id: $bi, label: \"row-$bi-payload-padding-for-chunked-resource-test\" },\n")
+        }
+        big_tsx.push_str("  ];\n  return <main>{rows.map((r: Item) => <span key={r.id}>{r.label}</span>)}</main>;\n}\n")
+        let big_tsx_str = big_tsx.into_str_lossy()
+        let big_c = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"ChunkCache\",\"kind\":\"html\",\"filename\":\"BigApp.tsx\",\"content\":${std.json.encode<str>(big_tsx_str)}}",
+            caller, 3000i64,
+        )
+        let .Some(.Ok { result_json: big_cj, .. }) = big_c else { assert false; return }
+        let big_tsx_id = std.json.Value.parse(big_cj)?.get("artifact")?.get("id")?.as_str() ?? ""
+        assert rt.subs.art_script_cache.order.is_empty()
+        let ch0 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "resource",
+            "{\"artifactId\":${std.json.encode<str>(big_tsx_id)},\"version\":1,\"path\":\"BigApp.tsx\",\"offset\":0}",
+            caller, 3001i64,
+        )
+        let .Some(.Ok { result_json: ch0_j, .. }) = ch0 else { assert false; return }
+        let ch0_v = std.json.Value.parse(ch0_j)?
+        assert !(ch0_v.get("done")?.as_bool() ?? true)
+        let next_off = ch0_v.get("nextOffset")?.as_u64() ?? 0u64
+        let total_sz = ch0_v.get("size")?.as_u64() ?? 0u64
+        assert next_off == ART_DOM_CHUNK_BYTES && total_sz > ART_DOM_CHUNK_BYTES
+        assert rt.subs.art_script_cache.order.len() == 1u64
+        let ch1 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "resource",
+            "{\"artifactId\":${std.json.encode<str>(big_tsx_id)},\"version\":1,\"path\":\"BigApp.tsx\",\"offset\":$next_off}",
+            caller, 3002i64,
+        )
+        let .Some(.Ok { result_json: ch1_j, .. }) = ch1 else { assert false; return }
+        let ch1_v = std.json.Value.parse(ch1_j)?
+        assert ch1_v.get("done")?.as_bool() ?? false
+        assert ch1_v.get("size")?.as_u64() == .Some(total_sz)
+        assert rt.subs.art_script_cache.order.len() == 1u64
+        // Verify concatenated chunks equal the cached compiled bundle verbatim.
+        let cached_key = rt.subs.art_script_cache.order[0].clone()
+        let .Some(cached_code) = rt.subs.art_script_cache.codes.get_view(cached_key) else { assert false; return }
+        let dec0 = host_base64_decode(ch0_v.get("data")?.as_str() ?? "") ?? std.bytes.Bytes.new()
+        let dec1 = host_base64_decode(ch1_v.get("data")?.as_str() ?? "") ?? std.bytes.Bytes.new()
+        let joined = std.bytes.Bytes.with_capacity(dec0.len() + dec1.len())
+        joined.push_bytes(dec0.view_of())
+        joined.push_bytes(dec1.view_of())
+        assert joined.into_str_lossy() == cached_code.to_owned()
+        // Stat-validated cache must invalidate immediately if disk content changes!
+        let big_tsx_disk = std.path.join(std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), big_tsx_id), "v1"), "BigApp.tsx")
+        std.sys.Fs.write(big_tsx_disk, std.bytes.of_str("export default function App() { return <div>UPDATED_ON_DISK</div>; }\n"))?
+        let ch_upd = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "resource",
+            "{\"artifactId\":${std.json.encode<str>(big_tsx_id)},\"version\":1,\"path\":\"BigApp.tsx\",\"offset\":0}",
+            caller, 3003i64,
+        )
+        let .Some(.Ok { result_json: ch_upd_j, .. }) = ch_upd else { assert false; return }
+        let upd_dec = host_base64_decode(std.json.Value.parse(ch_upd_j)?.get("data")?.as_str() ?? "") ?? std.bytes.Bytes.new()
+        assert upd_dec.into_str_lossy().contains("UPDATED_ON_DISK")
+        assert rt.subs.art_script_cache.order.len() == 2u64
+    }
+}
+
+test "w3c4_jsx_deep_nested_and_template_exprs" {
+    // Deeply nested JSX (depth = 20) + nested template literals with typed arrows + JSX comments + generic JSX tag.
+    let src = std.bytes.Bytes.with_capacity(4096u64)
+    src.push_str("import React from \"react\";\ninterface Row { id: number; }\nexport default function Deep({ label }: { label: string }) {\n  const fmt = (x: number): string => `outer $${`inner $${(y: number) => y + x}`}`;\n  const props = { role: \"region\" };\n  return (\n    <div>{/* drop me */}\n      <Table<Row> {...props} title={/* keep */ label}>\n")
+    for d in 0u64..20u64 {
+        src.push_str("<section data-depth=\"$d\">")
+    }
+    src.push_str("<span>{fmt(1)} {label}</span>")
+    for _ in 0u64..20u64 {
+        src.push_str("</section>")
+    }
+    src.push_str("\n      </Table>\n    </div>\n  );\n}\n")
+    let cache = ArtScriptCache.new()
+    let .Ok(out) = art_compile_script("Deep.tsx", src.into_str_lossy(), [], mut cache) else {
+        assert false
+        return
+    }
+    assert out.contains("React.createElement(Table, { ...(props), \"title\": (/* keep */ label) },")
+    assert out.contains("React.createElement(\"span\", null, fmt(1), \" \", label)")
+    assert out.contains("`outer $${`inner $${(y) => y + x}`}`")
+    assert !out.contains("interface Row")
+    assert !out.contains(": number")
+    assert !out.contains(": string")
+    assert !out.contains("drop me")
+    assert !out.contains("<section")
 }

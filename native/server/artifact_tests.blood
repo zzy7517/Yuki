@@ -561,7 +561,10 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
         defer db.close_quiet()
         let _ = host_apply_migrations(db, host_embedded_migrations())?
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
-        defer { let _ = host_api_shutdown_all(db, move rt) }
+        defer {
+            art_sharing_close(mut rt.subs.artifact_sharing)
+            let _ = host_api_shutdown_all(db, move rt)
+        }
         let caller = CallerContext.local(1u64, 1000i64)
 
         let created = domain_artifacts_dispatch(
@@ -679,7 +682,7 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
         let resp_barelf = domain_artifacts_preview_handle_http(db, srv, bare_lf.view_of(), 0x7f00_0001u32)
         assert resp_barelf.into_str_lossy().starts_with("HTTP/1.1 400 Bad Request")
 
-        // 3. Private IPv4 validator + LAN start / status / stop teardown
+        // 3. Private IPv4 validator + persistent volatile LAN sharing (NO `.lan-grants.json` on disk!)
         assert domain_artifacts_is_private_ipv4_bits(0x0A00_0001u32)     // 10.0.0.1
         assert domain_artifacts_is_private_ipv4_bits(0xAC10_0001u32)     // 172.16.0.1
         assert domain_artifacts_is_private_ipv4_bits(0xC0A8_0105u32)     // 192.168.1.5
@@ -690,26 +693,50 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
         lan_b.push_str("{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"start\"}")
         let lan_c = std.json.Cursor.new(lan_b.view_of())
         let .Some(lan_doc) = (try lan_c.next_doc())? else { assert false; return }
-        let lan_start = art_dom_handle_lan_core(db, tmp.path(), lan_doc, .Some("192.168.1.42"), .Some(54321u16))
-        let .Ok { result_json: lan_s_json, .. } = lan_start else { assert false; return }
-        let lan_url = std.json.Value.parse(lan_s_json)?.get("url")?.as_str() ?? ""
-        assert lan_url.starts_with("http://192.168.1.42:54321/s/")
+        // Non-private IP MUST be rejected with `lan_unavailable`
+        assert art_dom_handle_lan_mgr(db, mut rt.subs.artifact_sharing, lan_doc, .Some("8.8.8.8"), .None)
+            is .Err { problem_code: .Some("lan_unavailable"), .. }
+        assert art_dom_handle_lan_mgr(db, mut rt.subs.artifact_sharing, lan_doc, .Some("127.0.0.1"), .None)
+            is .Err { problem_code: .Some("lan_unavailable"), .. }
 
-        let lan_st = domain_artifacts_dispatch(
-            db, mut rt, "artifacts", "lan",
-            "{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"status\"}",
-            caller, 1002i64,
-        )
-        let .Some(.Ok { result_json: lan_st_json, .. }) = lan_st else { assert false; return }
-        assert (std.json.Value.parse(lan_st_json)?.get("url")?.as_str() ?? "") == lan_url
+        // If the host has a real private IPv4 interface, verify volatile in-memory LAN start/status/stop
+        if art_prev_pick_lan_ipv4() is .Some(real_ip) {
+            let lan_start = domain_artifacts_dispatch(
+                db, mut rt, "artifacts", "lan",
+                "{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"start\"}",
+                caller, 1001i64,
+            )
+            let .Some(.Ok { result_json: lan_s_json, .. }) = lan_start else { assert false; return }
+            let lan_url = std.json.Value.parse(lan_s_json)?.get("url")?.as_str() ?? ""
+            assert lan_url.starts_with("http://$real_ip:")
+            assert art_dom_str_contains_ci(lan_url, "/s/")
+            // Strictly volatile: NEVER persists `.lan-grants.json`
+            assert !((try std.sys.Fs.lstat(std.path.join(std.path.join(tmp.path(), "artifacts"), ".lan-grants.json"))) is .Ok(_))
 
-        let lan_stop = domain_artifacts_dispatch(
-            db, mut rt, "artifacts", "lan",
-            "{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"stop\"}",
-            caller, 1003i64,
-        )
-        let .Some(.Ok { result_json: lan_stop_json, .. }) = lan_stop else { assert false; return }
-        assert lan_stop_json == "{\"url\":null}"
+            let lan_st = domain_artifacts_dispatch(
+                db, mut rt, "artifacts", "lan",
+                "{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"status\"}",
+                caller, 1002i64,
+            )
+            let .Some(.Ok { result_json: lan_st_json, .. }) = lan_st else { assert false; return }
+            assert (std.json.Value.parse(lan_st_json)?.get("url")?.as_str() ?? "") == lan_url
+
+            // Fresh manager sees no LAN grant (volatile across restarts)
+            let fresh_mgr = ArtSharingManager.new(tmp.path())
+            let fresh_b = host_str_bytes("{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"status\"}")
+            let fresh_c = std.json.Cursor.new(fresh_b.view_of())
+            let .Some(fresh_doc) = (try fresh_c.next_doc())? else { assert false; return }
+            let fresh_st = art_dom_handle_lan_mgr(db, mut fresh_mgr, fresh_doc, .None, .None)
+            assert fresh_st is .Ok { result_json: "{\"url\":null}", .. }
+
+            let lan_stop = domain_artifacts_dispatch(
+                db, mut rt, "artifacts", "lan",
+                "{\"artifactId\":${std.json.encode<str>(aid)},\"action\":\"stop\"}",
+                caller, 1003i64,
+            )
+            let .Some(.Ok { result_json: lan_stop_json, .. }) = lan_stop else { assert false; return }
+            assert lan_stop_json == "{\"url\":null}"
+        }
     }
 }
 
@@ -730,7 +757,10 @@ test "domain_artifacts_p1: 29 total ops, KV CRUD/bounds/PM008, createFromTemplat
         defer db.close_quiet()
         let _ = host_apply_migrations(db, host_embedded_migrations())?
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
-        defer { let _ = host_api_shutdown_all(db, move rt) }
+        defer {
+            art_sharing_close(mut rt.subs.artifact_sharing)
+            let _ = host_api_shutdown_all(db, move rt)
+        }
         let caller = CallerContext.local(1u64, 1000i64)
 
         // 1. createFromTemplate (docs -> capabilities=["db"], safe title escaping; 3d -> capabilities=[])

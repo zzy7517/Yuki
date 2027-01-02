@@ -140,15 +140,23 @@ priv fn dws_handle_status_for_where(
     }
     let parsed = dws_parse_porcelain_z(status_res.stdout.view_of())
 
-    let head_sha: Option<str> = match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD"], DWS_GIT_TIMEOUT_MS) {
-        .Ok(r) if r.ok => {
-            let h = r.stdout.into_str_lossy().trim()
-            if h.is_empty() { .None } else { .Some(h) }
-        },
-        _ => .None,
+    // Skip redundant `git rev-parse --verify --quiet HEAD` when `status --branch`
+    // already proved either a named branch with HEAD (2) or an unborn branch (1) (`#156` #7).
+    // For named branches, `head_sha` is piggybacked onto the `for-each-ref` call below.
+    let head_sha: Option<str> = if parsed.head_state == 0u8 {
+        match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) if r.ok => {
+                let h = r.stdout.into_str_lossy().trim()
+                if h.is_empty() { .None } else { .Some(h) }
+            },
+            _ => .None,
+        }
+    } else {
+        .None
     }
+    let has_head = parsed.head_state == 2u8 || head_sha.is_some()
 
-    let counted: Map<str, (i64, i64)> = if head_sha.is_some() {
+    let counted: Map<str, (i64, i64)> = if has_head {
         match try ws_git_run(
             where.path,
             [
@@ -184,14 +192,29 @@ priv fn dws_handle_status_for_where(
         let item = parsed.entries[i]
         let (p, m) = match counted.get_view(item.path) {
             .Some(pair) => (pair.0, pair.1),
-            .None => if item.change == "untracked" || (head_sha.is_none() && item.change == "added") {
-                match dws_count_file_lines_local(where.path, item.path) {
-                    .Some(pair) => pair,
+            .None => if item.change == "untracked" || (!has_head && item.change == "added") {
+                match dws_count_file_lines_local_checked(where.path, item.path) {
+                    .Some((lp, lm, capped)) => {
+                        if capped { complete = false }
+                        (lp, lm)
+                    },
                     .None => { complete = false; (0i64, 0i64) },
                 }
             } else {
                 (0i64, 0i64)
             },
+        }
+        if item.change == "renamed" {
+            if item.from is .Some(old_path) {
+                if counted.get_view(old_path) is .Some(old_pair) {
+                    if p == -1 || old_pair.1 == -1 {
+                        p = -1
+                        m = -1
+                    } else {
+                        m = old_pair.1
+                    }
+                }
+            }
         }
         if p > 0 { total_plus += p }
         if m > 0 { total_minus += m }
@@ -206,10 +229,29 @@ priv fn dws_handle_status_for_where(
         })
     }
 
-    // Branch comparison
+    // Branch comparison (also piggybacks `refs/heads/<branch>` OID so we avoid both `rev-parse` forks)
     let saved_cmp = dws_saved_comparison(db, where.compare_key)
-    let (cmp_branches, cmp_target, cmp_oid, cmp_freshness, cmp_pre_state, cmp_cause, cmp_range_opt) =
-        dws_resolve_comparison_range(where, saved_cmp, refresh_remote)
+    let (cmp_branches, cmp_target, cmp_oid, cmp_freshness, cmp_pre_state, cmp_cause, cmp_range_opt, cmp_head_sha) =
+        dws_resolve_comparison_range_with_head(
+            where,
+            saved_cmp,
+            refresh_remote,
+            match parsed.branch { .Some(b) => .Some(b.clone()), .None => .None },
+            match head_sha { .Some(h) => .Some(h.clone()), .None => .None },
+            parsed.head_state == 1u8,
+        )
+    if head_sha.is_none() {
+        head_sha = cmp_head_sha
+    }
+    if head_sha.is_none() && has_head {
+        head_sha = match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) if r.ok => {
+                let h = r.stdout.into_str_lossy().trim()
+                if h.is_empty() { .None } else { .Some(h) }
+            },
+            _ => .None,
+        }
+    }
 
     let cmp_state = cmp_pre_state
     let cmp_ahead: Option<i64> = .None
@@ -835,6 +877,65 @@ priv fn dws_diff_batch_key(path: str, from_opt: Option<str>) -> str {
     b.into_str_lossy()
 }
 
+/// Defense-in-depth normalizer for remote `workspace.diffBatch` replies: translates any
+/// `{ ok: false, error, detail }` entries into contract `{ ok: false, code, message }`.
+priv fn dws_normalize_remote_diff_batch_json(raw: str) -> str {
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return raw.clone() }
+    let .Some(res_field) = acp_json_opt_field(doc, "results") else { return raw.clone() }
+    if acp_json_kind_or_null(res_field) != .Object { return raw.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    out.push_str("{\"results\":{")
+    let obj = res_field
+    let written: u64 = 0
+    loop {
+        let entry = match try obj.next_field() {
+            .Ok(.Some(e)) => e,
+            _ => break,
+        }
+        let k = entry.key_str() ?? ""
+        let v = entry.value
+        if written > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(k))
+        out.push_byte(':')
+        let normalized_err: Option<str> = if acp_json_kind_or_null(v) == .Object && acp_json_opt_bool(v, "ok") == .Some(false) {
+            let has_code = acp_json_opt_str(v, "code").is_some()
+            let has_msg = acp_json_opt_str(v, "message").is_some()
+            if !has_code || !has_msg {
+                let code = acp_json_opt_str(v, "code") ?? (acp_json_opt_str(v, "error") ?? "git_failed")
+                let msg = acp_json_opt_str(v, "message") ?? (acp_json_opt_str(v, "detail") ?? code.clone())
+                let ew = std.json.Writer.with_capacity(96 + msg.len())
+                ew.begin_object()
+                ew.field_bool("ok", false)
+                ew.field_str("code", code)
+                ew.field_str("message", msg)
+                ew.end_object()
+                .Some(ew.finish())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        match normalized_err {
+            .Some(ej) => out.push_str(ej),
+            .None => match try acp_cursor_raw_str(v) {
+                .Ok(rs) => out.push_str(rs),
+                .Err(_) => out.push_str("{\"ok\":false,\"code\":\"git_failed\",\"message\":\"Malformed remote diff entry\"}"),
+            },
+        }
+        written += 1
+    }
+    out.push_byte('}')
+    if acp_json_opt_bool(doc, "truncated") == .Some(true) {
+        out.push_str(",\"truncated\":true")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
 priv fn dws_handle_diff_batch(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -884,7 +985,7 @@ priv fn dws_handle_diff_batch(
         w.end_object()
         return match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.diffBatch", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("workspace.diffBatch")) {
             .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "") {
-                .Ok(bjson) => .Ok { result_json: bjson, events: [] },
+                .Ok(bjson) => .Ok { result_json: dws_normalize_remote_diff_batch_json(bjson), events: [] },
                 .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
             },
             .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
@@ -983,8 +1084,8 @@ priv fn dws_handle_file(
             .Err(err_res) => err_res,
         }
     }
-    match dws_snapshot_file(where, rel_path, true, want_image) {
-        .Ok(snap) => .Ok { result_json: dws_encode_file_view(snap), events: [] },
+    match dws_snapshot_file_json(where, rel_path, true, want_image) {
+        .Ok(fjson) => .Ok { result_json: fjson, events: [] },
         .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
     }
 }
@@ -1093,7 +1194,7 @@ priv fn dws_handle_search(
                     truncated = true
                     break
                 }
-                let col_u16 = dws_utf16_len(line, byte_col)
+                let col_u16 = host_utf16_len(host_utf8_prefix(line, byte_col))
                 let ex_start = if byte_col > 60 { byte_col - 60 } else { 0 }
                 // Snap ex_start forward to UTF-8 boundary
                 while ex_start < line.len() && (line.byte(ex_start) & 0xC0u8) == 0x80u8 {
@@ -1168,7 +1269,7 @@ priv fn dws_handle_save(
             .Err(err_res) => err_res,
         }
     }
-    let base = match dws_snapshot_file(where, rel_path, true, false) {
+    let base = match dws_read_file_raw(where, rel_path, true, false) {
         .Ok(s) => s,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
@@ -1243,7 +1344,7 @@ priv fn dws_handle_save(
     }
 
     // Re-check version immediately before atomic rename (CAS against external editors).
-    let recheck = match dws_snapshot_file(where, rel_path, true, false) {
+    let recheck = match dws_read_file_raw(where, rel_path, true, false) {
         .Ok(s) => s,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
@@ -1254,8 +1355,8 @@ priv fn dws_handle_save(
         return .Err { message: "Could not replace workspace file", problem_code: .Some("file_io") }
     }
 
-    match dws_snapshot_file(where, rel_path, true, false) {
-        .Ok(after) => .Ok { result_json: dws_encode_file_view(after), events: [] },
+    match dws_snapshot_file_json(where, rel_path, true, false) {
+        .Ok(fjson) => .Ok { result_json: fjson, events: [] },
         .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
     }
 }

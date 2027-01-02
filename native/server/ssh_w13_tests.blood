@@ -713,7 +713,7 @@ test "W13-07 remote SSH terminal launch refuses offline hosts (never falls back 
             assert s.contains("PermitLocalCommand=no")
             assert s.contains("UpdateHostKeys=no")
             assert s.contains("|--|devbox.internal|")
-            assert s.contains("cd '/remote/my project/app' && exec ")
+            assert s.contains("sh -c 'cd '\\''/remote/my project/app'\\'' && exec ")
         }
     }
 }

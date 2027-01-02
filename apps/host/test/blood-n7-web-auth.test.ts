@@ -258,7 +258,15 @@ describe.skipIf(process.platform === "win32")(
         "https://beta.example:8443",
         "--worktrees-dir",
         worktreesDir,
-        ...pluginWorkerArgs,
+        "--checkout",
+        repoRoot,
+        pluginWorkerArgs[0],
+        pluginWorkerArgs[1],
+        "--plugin-arg",
+        "--import",
+        "--plugin-arg",
+        guard,
+        ...pluginWorkerArgs.slice(2),
       ]);
 
       // Forwards `--devbox`, `--relay`, and `--relay-join-secret` directly to Blood Host.

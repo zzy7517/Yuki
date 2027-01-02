@@ -782,7 +782,7 @@ test "LayerFS v2: ws_safe_take_away_worktree_live & takeLayer handle uncommitted
                 task_id: "t10", directory_id: "d1", worktree_path: wt.clone(),
                 project_path: .Some(repo.clone()), expected_dir_identity: ws_directory_identity(wt),
                 discard_changes: false, keep_ignored_files: false, delete_branch: false,
-                branch: .Some("yuki/take-10"),
+                branch: .Some("yuki/take-10"), base: .None,
             }
             let k_out = ws_safe_take_away_worktree_live(mut guard, base_req.clone(), { =>
                 WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: false }
@@ -1243,6 +1243,108 @@ test "LayerFS v2: remote_daemon_worktree full LayerFS RPC lifecycle and workspac
                 }
                 assert saw_overlay && saw_mounted && saw_machines
             }
+        }
+    }
+}
+
+test "LayerFS v2 #27 #8, #10, #17: installChat fallback without agent_home, WsTakeRequest.base landing, and unmountFinished cleanup_lock" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-lfs-27-fixes")?
+        defer tmp.close_quiet()
+
+        let data_dir = std.path.join(tmp.path(), "data")
+        let wt_root = std.path.join(data_dir, "worktrees")
+        let empty_pkgs = std.path.join(tmp.path(), "empty-pkgs")
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(wt_root)?
+        std.sys.Fs.make_dir_all(empty_pkgs)?
+        lfs_v2_write_mode(std.path.join(empty_pkgs, "packages.json"), "{}", 420u32)?
+        let _ = lfs_v2_init_git_repo(repo)?
+        // Create a secondary base branch `release/v1` ahead of `main` to verify #27 #10 (`req.base` forwarded to layerfs_take_layer)!
+        let _ = ws_git_run(repo, ["checkout", "-qb", "release/v1"], 15_000u64)?
+        lfs_v2_write_mode(std.path.join(repo, "rel.txt"), "release commit\n", 420u32)?
+        let _ = ws_git_run(repo, ["add", "rel.txt"], 15_000u64)?
+        let _ = ws_git_run(repo, ["commit", "-qm", "release commit"], 15_000u64)?
+        let _ = ws_git_run(repo, ["checkout", "-q", "main"], 15_000u64)?
+
+        let db = lfs_v2_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+
+        // Note: NO `agent_home` project for agent `a1` — only regular project `p-reg` (#27 #8)!
+        // And upgraded directory uses `'primary'` alias on UUID primary machine `mach-uuid-9` (#27 #9)!
+        db.exec(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO machine (id, kind, name, status, created_at) VALUES ('mach-uuid-9', 'primary', 'Local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'mach-uuid-9', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p-reg', 'mach-uuid-9', 'Regular', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at)
+               VALUES ('d1', 'primary', '$repo', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-reg', 'd1', 0);
+             INSERT INTO task (number, id, title, status, project_id, workspace_mode, branch_slug, created_at, updated_at) VALUES
+               (11, 't-locked', 'Locked', 'done', 'p-reg', 'worktree', 'locked-11', 100, 100),
+               (12, 't-free', 'Free', 'done', 'p-reg', 'worktree', 'free-12', 100, 200);
+             INSERT INTO task_workspace (task_id, directory_id, position) VALUES
+               ('t-locked', 'd1', 0), ('t-free', 'd1', 0);
+             PRAGMA foreign_keys = ON;",
+        )?
+
+        // 1. #27 #8: layerfs.installChat with NO agent_home project MUST succeed using fallback project `p-reg`!
+        let sup_tmp = lfs_v2_supported_tmpdir()
+        provide { LfsTestEnv(.Some(.None), .Some(.Some(empty_pkgs.clone())), .None, sup_tmp) } {
+            let ic_res = domain_layerfs_dispatch(
+                db, mut rt, "layerfs", "installChat",
+                "{\"machineId\":\"mach-uuid-9\",\"agentId\":\"a1\"}",
+                caller, 2000i64,
+            )
+            let .Some(.Ok { result_json: ic_j, .. }) = ic_res else { assert false; return }
+            assert ic_j.contains("\"kind\":\"chat\"") && ic_j.contains("\"created\":true")
+            let bound_pid = db.query_text("SELECT project_id FROM conversation WHERE id LIKE 'lfs-chat-%' LIMIT 1;")?
+            assert bound_pid == "p-reg"
+        }
+
+        let bin = lfs_v2_install_fake_bundle(layerfs_managed_dir(wt_root))?
+        provide { LfsTestEnv(.Some(.Some(bin.clone())), .None, .None, .None) } {
+
+            // 2. #27 #10: WsTakeRequest.base passes `release/v1` to layerfs_take_layer!
+            let wt_base = std.path.join(wt_root, "task-base")
+            let prep_b = layerfs_prepare_layer(LayerPrepareInput {
+                wt_root: wt_root.clone(), project_id: "d1", project_path: repo.clone(), task_number: 55u64,
+                known: .None, place: .None, branch_name: .Some("yuki/base-55"),
+                base_task_number: .None, path: wt_base.clone(), cwd: wt_base.clone(), branch: .Some("yuki/base-55"),
+                base: .Some("release/v1"), base_gone: false, resolved_start: .Some("release/v1"), now_ms: 2100i64,
+            })
+            assert prep_b is .Ready { .. }
+            let guard = WsCleanupGuard.new()
+            let req_b = WsTakeRequest {
+                task_id: "t-base", directory_id: "d1", worktree_path: wt_base.clone(),
+                project_path: .Some(repo.clone()), expected_dir_identity: ws_directory_identity(wt_base),
+                discard_changes: false, keep_ignored_files: false, delete_branch: true,
+                branch: .Some("yuki/base-55"), base: .Some("release/v1"),
+            }
+            let out_b = ws_safe_take_away_worktree_live(mut guard, req_b, { =>
+                WsLivePreDeleteSnapshot { claims: [], keep_ignored_files: false, discard_changes: false }
+            }, 15_000u64)?
+            // Commit is landed on `release/v1` (even though NOT on `main`!) -> branch_deleted == true!
+            assert out_b == .Removed { branch_deleted: true }
+            assert !(std.sys.Fs.exists(layerfs_file_of(wt_base))?)
+
+            // 3. #27 #17 + #9: unmountFinished respects `rt.subs.cleanup_lock` AND `'primary'` directory alias!
+            let rl = task_checkout_run_with_reclaim(db, mut rt, "t-locked", "mach-uuid-9", false, 2200i64)?
+            let rf = task_checkout_run_with_reclaim(db, mut rt, "t-free", "mach-uuid-9", false, 2210i64)?
+            let .Some(lock_tok) = rt.subs.cleanup_lock.try_acquire("t-locked") else { assert false; return }
+            let u_res = domain_workspace_dispatch(db, mut rt, "workspaces", "unmountFinished", "{\"machineId\":\"primary\"}", caller, 2300i64)
+            let .Some(.Ok { result_json: uj, .. }) = u_res else { assert false; return }
+            assert uj.contains("\"unmounted\":1")
+            assert uj.contains("\"skippedBusy\":1")
+            // Existing holder's lock on `t-locked` MUST still be held (never released by unmountFinished)!
+            assert rt.subs.cleanup_lock.is_taking("t-locked")
+            assert host_sql_query_opt_text_1(db, "SELECT path FROM task_workspace WHERE task_id = ?1;", "t-locked")? == .Some(rl.cwd)
+            assert host_sql_query_opt_text_1(db, "SELECT path FROM task_workspace WHERE task_id = ?1;", "t-free")?.is_none()
+            assert rt.subs.cleanup_lock.release("t-locked", lock_tok)
+            let _ = rf
         }
     }
 }

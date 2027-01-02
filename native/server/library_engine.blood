@@ -1004,49 +1004,30 @@ pub fn lib_http_parse_head_block(raw_head: str) -> Result<(u16, Vec<(str, str)>)
     .Ok((code.to_u16(), hdrs))
 }
 
-priv fn lib_http_parse_hex_u64(raw: str) -> Option<u64> {
-    let s = lib_trim_str(raw)
-    if s.is_empty() { return .None }
-    let acc: u64 = 0
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == ';' { break }
-        let .Some(nib) = lib_dom_hex_nibble(c) else { return .None }
-        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
-        acc = (acc << 4u64) | nib.to_u64()
+/// Waits for `raw_fd` to become readable or writable via kernel `std.sys.Poll` until `deadline_ns`
+/// (replaces `Clock.sleep` busy-polling loops on non-blocking sockets per `#154` #5).
+priv fn lib_fd_wait_ready(raw_fd: i32, writable: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    if raw_fd < 0i32 { return false }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return false }
+    let rem = deadline_ns - now
+    let wait_ns = if rem > 250_000_000u64 { 250_000_000u64 } else { rem }
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let .Ok(poll) = (try std.sys.Poll.open()) else { return false }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if (try std.sys.Poll.register(mut poll, raw_fd, std.sys.Token { raw: 1u64 }, interest)) is .Err(_) {
+        return false
     }
-    .Some(acc)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    match try std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns)) {
+        .Ok(_) => (),
+        .Err(err) if err.is_interrupted() => (),
+        .Err(_) => return false,
+    }
+    std.sys.Clock.now() < deadline_ns
 }
 
-priv fn lib_http_decode_chunked(raw_body: [u8]) -> Result<str, str> {
-    let out = std.bytes.Bytes.with_capacity(raw_body.len)
-    let pos: u64 = 0
-    let n = raw_body.len
-    while pos < n {
-        let line_end: Option<u64> = for i in pos..n {
-            if raw_body[i] == '\n' { break .Some(i) }
-        } else { .None }
-        let .Some(le) = line_end else { break }
-        let sz_end = if le > pos && raw_body[le - 1] == '\r' { le - 1 } else { le }
-        let sz_b = std.bytes.Bytes.with_capacity(sz_end - pos)
-        for k in pos..sz_end { sz_b.push_byte(raw_body[k]) }
-        let .Some(chunk_len) = lib_http_parse_hex_u64(sz_b.into_str_lossy()) else {
-            return .Err("malformed chunked size")
-        }
-        pos = le + 1
-        if chunk_len == 0u64 { break }
-        if pos + chunk_len > n || out.len() + chunk_len > LIB_HTTP_MAX_BODY_BYTES {
-            return .Err("truncated or oversized chunked body")
-        }
-        for k in 0..chunk_len { out.push_byte(raw_body[pos + k]) }
-        pos += chunk_len
-        if pos < n && raw_body[pos] == '\r' { pos += 1 }
-        if pos < n && raw_body[pos] == '\n' { pos += 1 }
-    }
-    .Ok(out.into_str_lossy())
-}
-
-pub fn lib_http_write_all(raw_fd: i32, data: std.bytes.Bytes, deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+pub fn lib_http_write_all(raw_fd: i32, data: std.bytes.Bytes, deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let sent: u64 = 0
     while sent < data.len() {
         match host_fd_write(raw_fd, data, sent) {
@@ -1055,8 +1036,9 @@ pub fn lib_http_write_all(raw_fd: i32, data: std.bytes.Bytes, deadline_ns: u64) 
                 sent += n
             },
             .WouldBlock => {
-                if std.sys.Clock.now() >= deadline_ns { return .Err("timed out writing HTTP request") }
-                std.sys.Clock.sleep(std.time.millis(2i64))
+                if !lib_fd_wait_ready(raw_fd, true, deadline_ns) {
+                    return .Err("timed out writing HTTP request")
+                }
             },
             .Eof => return .Err("socket closed while writing"),
             .Err { msg } => return .Err(msg),
@@ -1092,7 +1074,7 @@ priv fn lib_http_request_tcp(
     headers: Vec<(str, str)>,
     body: Option<str>,
     timeout_ms: u64,
-) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Net, std.sys.Clock } {
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let addr = match lib_http_connect_addr(u) {
         .Ok(a) => a,
         .Err(m) => return .Err(("unreachable", m)),
@@ -1146,10 +1128,9 @@ priv fn lib_http_request_tcp(
         match host_fd_read(raw_fd, mut rx) {
             .Done { .. } => continue,
             .WouldBlock => {
-                if std.sys.Clock.now() >= deadline_ns {
+                if !lib_fd_wait_ready(raw_fd, false, deadline_ns) {
                     return .Err(("timeout", "the server did not answer in time"))
                 }
-                std.sys.Clock.sleep(std.time.millis(2i64))
             },
             .Eof => break,
             .Err { msg } => {
@@ -1175,8 +1156,8 @@ priv fn lib_http_request_tcp(
         .None => false,
     }
     let final_body = if is_chunked {
-        match lib_http_decode_chunked(raw_body) {
-            .Ok(b) => b,
+        match host_wire_decode_chunked_bytes(raw_body, LIB_HTTP_MAX_BODY_BYTES) {
+            .Ok(b) => b.into_str_lossy(),
             .Err(m) => return .Err(("protocol", m)),
         }
     } else {
@@ -1246,21 +1227,69 @@ priv fn lib_http_request_curl(
     headers: Vec<(str, str)>,
     body: Option<str>,
     timeout_ms: u64,
+    is_loopback: bool,
 ) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(curl_bin) = places_find_in_path("curl") else {
         return .Err(("unreachable", "curl is unavailable for HTTPS request"))
     }
     let eff_ms = if timeout_ms == 0 { LIB_HTTP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
     let max_sec = ((eff_ms + 999u64) / 1000u64).to_i64()
+    let cfg = std.bytes.Bytes.with_capacity(256)
+    cfg.push_str("url = ${lib_http_curl_quote(url)}\n")
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        cfg.push_str("header = ${lib_http_curl_quote("$k: $v")}\n")
+    }
+
+    // When sending a body, pass raw bytes over stdin (`--data-binary @-`) and keep headers/URL
+    // in a 0600 temp `-K` config file so multiline bodies (`\r`/`\n`) are never mangled by curl
+    // config quoting and credentials never appear on the command line.
+    let cfg_path_opt: Option<str> = .None
+    defer {
+        if cfg_path_opt is .Some(p) {
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(p)) ?? ()
+        }
+    }
     let cmd = std.sys.command(curl_bin)
     for arg in [
         "-q", "--silent", "--show-error", "--tlsv1.2",
         "--include", "--suppress-connect-headers", "--max-filesize", "4194304",
         "--max-time", "$max_sec",
         "-X", method.clone(),
-        "-K", "-",
     ] {
         std.sys.arg(mut cmd, arg)
+    }
+    if is_loopback {
+        std.sys.arg(mut cmd, "--noproxy")
+        std.sys.arg(mut cmd, "*")
+    }
+    let stdin_payload = if body is .Some(b) {
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let (pid, nonce) = std.sys.Fs.temp_seed(tmp_base)
+        let cfg_path = std.path.join(tmp_base, ".yuki-http-$pid-$nonce.cfg")
+        let cfg_os = std.path.OsPath.from_str(cfg_path)
+        let cfg_wr: Result<(), std.sys.IoError> = try {
+            let cfd = std.sys.Fs.open_mode_os(cfg_os, .CreateNew, 384u32)?
+            defer std.sys.Fs.close(move cfd) ?? ()
+            std.sys.Fs.write_all(cfd, cfg.view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if cfg_wr is .Err(err) {
+            std.sys.Fs.remove_os(cfg_os) ?? ()
+            return .Err(("unreachable", err.kind.message()))
+        }
+        cfg_path_opt = .Some(cfg_path.clone())
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, cfg_path)
+        std.sys.arg(mut cmd, "--data-binary")
+        std.sys.arg(mut cmd, "@-")
+        host_str_bytes(b)
+    } else {
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, "-")
+        cfg
     }
     cmd.env = .Some(domain_upgrade_sanitized_child_env())
     let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -1270,16 +1299,7 @@ priv fn lib_http_request_curl(
         .Ok(c) => move c,
         .Err(err) => return .Err(("unreachable", err.kind.message())),
     }
-    let cfg = std.bytes.Bytes.with_capacity(256)
-    cfg.push_str("url = ${lib_http_curl_quote(url)}\n")
-    for i in 0..headers.len() {
-        let (k, v) = headers[i]
-        cfg.push_str("header = ${lib_http_curl_quote("$k: $v")}\n")
-    }
-    if body is .Some(b) {
-        cfg.push_str("data-raw = ${lib_http_curl_quote(b)}\n")
-    }
-    if (try child.write_all(cfg.view_of())) is .Err(err) {
+    if (try child.write_all(stdin_payload.view_of())) is .Err(err) {
         child.abort()
         return .Err(("unreachable", err.kind.message()))
     }
@@ -1349,13 +1369,10 @@ priv fn lib_http_request_curl(
     }
 }
 
-pub fn lib_http_request(
-    method: str,
-    url: str,
+priv fn lib_http_validate_request(
     headers: Vec<(str, str)>,
-    body: Option<str>,
-    timeout_ms: u64,
-) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    url: str,
+) -> Result<(LibHttpUrl, bool), (str, str)> needs { std.sys.Env } {
     if lib_http_validate_headers(headers) is .Err(m) {
         return .Err(("protocol", m))
     }
@@ -1367,8 +1384,32 @@ pub fn lib_http_request(
     if !is_lo && lib_http_is_offline_env() {
         return .Err(("unreachable", "offline mode blocks non-loopback network request"))
     }
+    .Ok((parsed, is_lo))
+}
+
+/// Executes an HTTP/HTTPS request through `curl -K -` (zero `std.sys.Poll` requirement; used by
+/// session-open OAuth token refresh paths that do not hold `std.sys.Poll`).
+priv fn lib_http_request_via_curl(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (_, is_lo) = lib_http_validate_request(headers, url)?
+    lib_http_request_curl(method, url, headers, body, timeout_ms, is_lo)
+}
+
+pub fn lib_http_request(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let (parsed, is_lo) = lib_http_validate_request(headers, url)?
     if parsed.scheme == "http" && (is_lo || (try std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)) is .Ok(_)) {
         return lib_http_request_tcp(method, parsed, headers, body, timeout_ms)
     }
-    lib_http_request_curl(method, url, headers, body, timeout_ms)
+    lib_http_request_curl(method, url, headers, body, timeout_ms, is_lo)
 }

@@ -633,9 +633,10 @@ test "W3A4 M-013: /devbox WS tunnel validates ticket/regexes, splices mock yuki-
         )?
         let raw_ticket = "devbox_grant_secret_token_32bytes_ok"
         let tk_hash = host_relay_sha256_b64url(host_str_bytes(raw_ticket).view_of())
+        let now_tk = host_now_ms()
         db.exec(
             "INSERT INTO devbox_ticket (token_hash, host_id, paired_host_id, fallback, created_at, updated_at)
-             VALUES ('$tk_hash', 'sh-dbx', 'abcdef123456', 1, 100, 100);",
+             VALUES ('$tk_hash', 'sh-dbx', 'abcdef123456', 1, $now_tk, $now_tk);",
         )?
 
         let mode_file = std.path.join(tmp.path(), "mock_ssh_mode")

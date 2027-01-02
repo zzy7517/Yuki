@@ -121,6 +121,83 @@ priv fn lfs_map_unmount_result(res: LayerUnmountResult) -> WsLayerUnmountOutcome
     }
 }
 
+/// Builds live `WsLayerTask` state for machine `mid` (using `api_same_machine` for `'primary'`
+/// normalization) including open tasks whose `task_workspace.path` is not yet materialized.
+/// Returns `.None` on DB error (fail-closed).
+priv fn lfs_build_live_tasks_for_machine(
+    db: SqliteDb,
+    mid: str,
+    primary_id: str,
+) -> Option<Vec<WsLayerTask>> needs { SqliteFfi } {
+    let claimed = match try dws_list_claimed_worktrees(db) {
+        .Ok(rows) => rows,
+        .Err(_) => return .None,
+    }
+    let live_tasks: Vec<WsLayerTask> = []
+    let seen_open_keys: Set<str> = Set.new()
+    for ci in 0..claimed.len() {
+        let c = claimed[ci]
+        if !api_same_machine(c.machine_id, mid, primary_id) { continue }
+        let scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task", owner_id: c.task_id.clone(), directory_id: c.directory_id.clone(), machine_id: c.machine_id.clone(),
+        })
+        let is_run = dws_has_live_occupancy(db, c.task_id, c.path, scope, false)
+        let is_fin = c.status == "done" || c.status == "cancelled" || c.archived
+        let _ = seen_open_keys.insert("${c.task_id}:${c.directory_id}")
+        live_tasks.push(WsLayerTask {
+            task_id: c.task_id.clone(),
+            number: if c.task_number > 0 { c.task_number.to_u64() } else { 0u64 },
+            directory_id: c.directory_id.clone(),
+            path: .Some(c.path.clone()),
+            finished: is_fin,
+            running: is_run,
+            updated_at: if c.updated_at > 0 { c.updated_at.to_u64() } else { 0u64 },
+        })
+    }
+
+    // Protect in-flight open tasks whose `task_workspace.path` is still NULL/empty
+    // from Priority 2 orphan slot reclamation (PM 109 / `ws_is_proven_host_orphan`).
+    let open_res: Result<(), ServerError> = try {
+        let os = db.prepare(
+            "SELECT tw.task_id, COALESCE(t.number, 0), tw.directory_id, COALESCE(t.updated_at, 0)
+             FROM task_workspace tw
+             JOIN task t ON t.id = tw.task_id
+             JOIN directory d ON d.id = tw.directory_id
+             WHERE (d.machine_id = ?1 OR (?1 = ?2 AND d.machine_id = 'primary'))
+               AND (tw.path IS NULL OR tw.path = '')
+               AND t.status NOT IN ('done', 'cancelled')
+               AND t.archived_at IS NULL;",
+        )?
+        defer os.finalize_quiet()
+        os.bind_text(1, mid)?
+        os.bind_text(2, primary_id)?
+        while os.step()? is .Row {
+            let tid = os.column_text(0)?
+            let tnum = os.column_i64(1)
+            let did = os.column_text(2)?
+            let tup = os.column_i64(3)
+            let k = "$tid:$did"
+            if !seen_open_keys.contains(k) {
+                let _ = seen_open_keys.insert(k)
+                live_tasks.push(WsLayerTask {
+                    task_id: tid,
+                    number: if tnum > 0 { tnum.to_u64() } else { 0u64 },
+                    directory_id: did,
+                    path: .None,
+                    finished: false,
+                    running: false,
+                    updated_at: if tup > 0 { tup.to_u64() } else { 0u64 },
+                })
+            }
+        }
+        ()
+    }
+    if open_res is .Err(_) {
+        return .None
+    }
+    .Some(live_tasks)
+}
+
 /// Executes LayerFS slot reclamation across one or all online machines via `ws_reclaim_layer_slots`
 /// in `workspace_engine.blood` (Priority 1 ghosts + live recheck, Priority 2 proven orphans,
 /// Priority 3 finished idle tasks oldest-first). Used by `workspaces.unmountFinished` and capacity reclaim.
@@ -172,15 +249,15 @@ pub fn domain_layerfs_unmount_finished(
 
     for mi in 0..machines.len() {
         let (mid, online) = machines[mi]
-        if machine_id_opt is .Some(req_mid) && !req_mid.is_empty() && req_mid != mid {
-            if !(req_mid == "primary" && mid == primary_id) { continue }
+        if machine_id_opt is .Some(req_mid) && !req_mid.is_empty() && !api_same_machine(req_mid, mid, primary_id) {
+            continue
         }
         if !online {
             if machine_id_opt.is_some() {
                 for ci in 0..claimed.len() {
                     let c = claimed[ci]
                     let is_fin = c.status == "done" || c.status == "cancelled" || c.archived
-                    if c.machine_id == mid && is_fin {
+                    if api_same_machine(c.machine_id, mid, primary_id) && is_fin {
                         let key = dws_task_key(c.task_id, c.directory_id)
                         let w = std.json.Writer.with_capacity(128)
                         w.begin_object()
@@ -202,11 +279,9 @@ pub fn domain_layerfs_unmount_finished(
         let mounted_paths: Set<str> = Set.new()
         let initial_claims: Vec<WsClaim> = []
         let claimed_path_list: Vec<str> = []
-        let live_tasks: Vec<WsLayerTask> = []
-
         for ci in 0..claimed.len() {
             let c = claimed[ci]
-            if c.machine_id != mid { continue }
+            if !api_same_machine(c.machine_id, mid, primary_id) { continue }
             let scope = dws_make_scope(DwsScopeParts {
                 owner_kind: "task", owner_id: c.task_id.clone(), directory_id: c.directory_id.clone(), machine_id: c.machine_id.clone(),
             })
@@ -217,60 +292,12 @@ pub fn domain_layerfs_unmount_finished(
                 task_id: c.task_id.clone(), directory_id: c.directory_id.clone(), path: c.path.clone(),
                 finished: is_fin, running: is_run,
             })
-            live_tasks.push(WsLayerTask {
-                task_id: c.task_id.clone(),
-                number: if c.task_number > 0 { c.task_number.to_u64() } else { 0u64 },
-                directory_id: c.directory_id.clone(),
-                path: .Some(c.path.clone()),
-                finished: is_fin,
-                running: is_run,
-                updated_at: if c.updated_at > 0 { c.updated_at.to_u64() } else { 0u64 },
-            })
+        }
+        let .Some(live_tasks) = lfs_build_live_tasks_for_machine(db, mid, primary_id) else {
+            return .Err { message: "failed to read live task claims", problem_code: .Some("db_error") }
         }
 
-        // Protect in-flight open tasks whose `task_workspace.path` is still NULL/empty
-        // from Priority 2 orphan slot reclamation (PM 109 / `ws_is_proven_host_orphan`).
-        let seen_open_keys: Set<str> = Set.new()
-        for li in 0..live_tasks.len() {
-            let _ = seen_open_keys.insert("${live_tasks[li].task_id}:${live_tasks[li].directory_id}")
-        }
-        if (try {
-            let os = db.prepare(
-                "SELECT tw.task_id, COALESCE(t.number, 0), tw.directory_id, COALESCE(t.updated_at, 0)
-                 FROM task_workspace tw
-                 JOIN task t ON t.id = tw.task_id
-                 JOIN directory d ON d.id = tw.directory_id
-                 WHERE (d.machine_id = ?1 OR (?1 = ?2 AND d.machine_id = 'primary'))
-                   AND (tw.path IS NULL OR tw.path = '')
-                   AND t.status NOT IN ('done', 'cancelled')
-                   AND t.archived_at IS NULL;",
-            )?
-            defer os.finalize_quiet()
-            os.bind_text(1, mid)?
-            os.bind_text(2, primary_id)?
-            while os.step()? is .Row {
-                let tid = os.column_text(0)?
-                let tnum = os.column_i64(1)
-                let did = os.column_text(2)?
-                let tup = os.column_i64(3)
-                let k = "$tid:$did"
-                if !seen_open_keys.contains(k) {
-                    let _ = seen_open_keys.insert(k)
-                    live_tasks.push(WsLayerTask {
-                        task_id: tid,
-                        number: if tnum > 0 { tnum.to_u64() } else { 0u64 },
-                        directory_id: did,
-                        path: .None,
-                        finished: false,
-                        running: false,
-                        updated_at: if tup > 0 { tup.to_u64() } else { 0u64 },
-                    })
-                }
-            }
-            ()
-        }) is .Err(_) { () }
-
-        let is_local = mid == primary_id
+        let is_local = api_same_machine(mid, primary_id, primary_id)
         if is_local {
             if layerfs_layer_mount_snapshot(wt_dir, false) is .Some(snap) {
                 let _ = lfs_upsert_slot_cache(db, mid, snap.slots.mounted_count, snap.slots.max_workspaces, snap.slots.daemon_running)
@@ -306,20 +333,66 @@ pub fn domain_layerfs_unmount_finished(
             }
         }
 
+        // PM 131: Seed local mirror guard from live `rt.subs.cleanup_lock` so tasks already
+        // held by `workspaces.remove`/`runNow`/dispatch are skipped as Busy without releasing their lock!
+        let mirror_guard = WsCleanupGuard.new()
+        for li in 0..live_tasks.len() {
+            if rt.subs.cleanup_lock.is_taking(live_tasks[li].task_id) {
+                let _ = mirror_guard.taking.insert(live_tasks[li].task_id.clone())
+            }
+        }
         let live_state = WsLayerLiveState {
             tasks: live_tasks,
-            cleanup_guard: WsCleanupGuard.new(),
+            cleanup_guard: mirror_guard,
         }
         let rep = ws_reclaim_layer_slots(
             mid,
             slots,
-            initial_claims,
+            initial_claims.clone(),
             mounted_paths,
             owned_dirs,
             stop_after_freeing_one,
             mut live_state,
-            { mut _ls, path =>
-                if is_local {
+            { mut ls, path =>
+                // PM 131: Refresh live task/claim state before every unmount and acquire
+                // `rt.subs.cleanup_lock` around claimed-task unmounts!
+                let .Some(fresh_before) = lfs_build_live_tasks_for_machine(db, mid, primary_id) else {
+                    return WsLayerUnmountOutcome.Failed { error: "failed to refresh live task claims" }
+                }
+                ls.tasks = fresh_before
+                let owner_idx = ws_find_live_owner_by_path(ls.tasks, path)
+                let held_lock: Option<(str, u64)> = .None
+                if owner_idx is .Some(oi) {
+                    let owner = ls.tasks[oi]
+                    if owner.running {
+                        return WsLayerUnmountOutcome.SkippedRunning
+                    }
+                    if !owner.finished {
+                        let norm_p = ws_normalize_dir_path(path) ?? path.clone()
+                        let was_initial = for k in 0..initial_claims.len() {
+                            let ic = initial_claims[k]
+                            let ic_p = ws_normalize_dir_path(ic.path) ?? ic.path.clone()
+                            if ic_p == norm_p && ic.task_id == owner.task_id && ic.directory_id == owner.directory_id {
+                                break true
+                            }
+                        } else { false }
+                        if !was_initial {
+                            return WsLayerUnmountOutcome.SkippedRunning
+                        }
+                    }
+                    let .Some(tok) = rt.subs.cleanup_lock.try_acquire(owner.task_id) else {
+                        return WsLayerUnmountOutcome.SkippedBusy
+                    }
+                    held_lock = .Some((owner.task_id.clone(), tok))
+                    let owner_scope = dws_make_scope(DwsScopeParts {
+                        owner_kind: "task", owner_id: owner.task_id.clone(), directory_id: owner.directory_id.clone(), machine_id: mid.clone(),
+                    })
+                    if dws_has_live_occupancy(db, owner.task_id, path, owner_scope, false) {
+                        let _ = rt.subs.cleanup_lock.release(owner.task_id, tok)
+                        return WsLayerUnmountOutcome.SkippedRunning
+                    }
+                }
+                let out_res = if is_local {
                     lfs_map_unmount_result(layerfs_unmount_layer(path, wt_dir))
                 } else {
                     let uw = std.json.Writer.with_capacity(path.len() + 32)
@@ -351,6 +424,19 @@ pub fn domain_layerfs_unmount_finished(
                         .Err((_, msg)) => WsLayerUnmountOutcome.Failed { error: msg },
                     }
                 }
+                if held_lock is .Some((ltid, ltok)) {
+                    let _ = rt.subs.cleanup_lock.release(ltid, ltok)
+                }
+                // Refresh live tasks and mirror cleanup_lock for subsequent slots in this reclaim pass.
+                if lfs_build_live_tasks_for_machine(db, mid, primary_id) is .Some(fresh_after) {
+                    for fi in 0..fresh_after.len() {
+                        if rt.subs.cleanup_lock.is_taking(fresh_after[fi].task_id) {
+                            let _ = ls.cleanup_guard.taking.insert(fresh_after[fi].task_id.clone())
+                        }
+                    }
+                    ls.tasks = fresh_after
+                }
+                out_res
             },
         )
 
@@ -631,19 +717,19 @@ pub fn domain_workspace_refresh_layer_slots(
     for mi in 0..machines.len() {
         let (mid, online) = machines[mi]
         if !online { continue }
-        if machine_id_opt is .Some(req_mid) && !req_mid.is_empty() && req_mid != mid {
-            if !(req_mid == "primary" && mid == primary_id) { continue }
+        if machine_id_opt is .Some(req_mid) && !req_mid.is_empty() && !api_same_machine(req_mid, mid, primary_id) {
+            continue
         }
         let m_claimed_paths: Vec<str> = []
         let m_claimed_keys: Vec<(str, str)> = []
         for ci in 0..claimed.len() {
             let c = claimed[ci]
-            if c.machine_id == mid {
+            if api_same_machine(c.machine_id, mid, primary_id) {
                 m_claimed_paths.push(c.path.clone())
                 m_claimed_keys.push((dws_task_key(c.task_id, c.directory_id), c.path.clone()))
             }
         }
-        if mid == primary_id {
+        if api_same_machine(mid, primary_id, primary_id) {
             match layerfs_layer_mount_snapshot(wt_root, false) {
                 .Some(snap) => {
                     let _ = domain_layerfs_upsert_slot_cache(db, mid, snap.slots.mounted_count, snap.slots.max_workspaces, snap.slots.daemon_running)
@@ -707,7 +793,7 @@ priv fn dws_sync_local_layer_inventory(
     let local_all_paths: Vec<str> = []
     for ci in 0..claimed.len() {
         let c = claimed[ci]
-        if c.machine_id == primary_id {
+        if api_same_machine(c.machine_id, primary_id, primary_id) {
             let k = dws_task_key(c.task_id, c.directory_id)
             local_claimed_paths.push(c.path.clone())
             local_all_pairs.push((k, c.path.clone()))
@@ -721,8 +807,7 @@ priv fn dws_sync_local_layer_inventory(
     if layerfs_layer_overlay_sizes(wt_root, local_all_paths) is .Ok(ov_map) {
         for pi in 0..local_all_pairs.len() {
             let (k, p) = local_all_pairs[pi]
-            if ov_map.contains(p) {
-                let ov_opt: Option<i64> = match ov_map.lookup(p) { .Some(v) => v, .None => .None }
+            if ov_map.lookup(p) is .Some(ov_opt) {
                 dws_update_cached_overlay_bytes(db, k, ov_opt, now_ms)
             }
         }
@@ -800,8 +885,7 @@ priv fn dws_sync_remote_layer_inventory(
                     if c.machine_id != rmid { continue }
                     let ckey = dws_task_key(c.task_id, c.directory_id)
                     domain_layerfs_set_mounted_flag(db, ckey, r_mounted.lookup(c.path) == .Some(true))
-                    if r_overlays.contains(c.path) {
-                        let ov_opt: Option<i64> = match r_overlays.lookup(c.path) { .Some(v) => v, .None => .None }
+                    if r_overlays.lookup(c.path) is .Some(ov_opt) {
                         dws_update_cached_overlay_bytes(db, ckey, ov_opt, now_ms)
                     }
                 }
@@ -814,16 +898,16 @@ priv fn dws_sync_remote_layer_inventory(
                         if lpath.is_empty() || claimed_paths.contains(lpath) { continue }
                         let lkey = dws_leftover_key(rmid, lpath)
                         let lfacts = dws_inspect_worktree_any(db, rt, rmid, primary_id, lpath, .None, .None)
-                        let lfacts_ov = if r_overlays.contains(lpath) {
-                            let ov_opt: Option<i64> = match r_overlays.lookup(lpath) { .Some(v) => v, .None => .None }
-                            DwsFacts {
+                        let lfacts_ov = match r_overlays.lookup(lpath) {
+                            .Some(ov_opt) => DwsFacts {
                                 state: lfacts.state, branch: lfacts.branch, staged: lfacts.staged, unstaged: lfacts.unstaged,
                                 untracked: lfacts.untracked, has_changes: lfacts.has_changes, ahead: lfacts.ahead,
                                 at_risk_count: lfacts.at_risk_count, at_risk_samples: lfacts.at_risk_samples,
                                 at_risk_complete: lfacts.at_risk_complete, has_at_risk: lfacts.has_at_risk,
                                 size_bytes: lfacts.size_bytes, layerfs_overlay_bytes: .Some(ov_opt),
-                            }
-                        } else { lfacts }
+                            },
+                            .None => lfacts,
+                        }
                         let _ = dws_cache_facts(db, lkey, lfacts_ov, now_ms)
                         domain_layerfs_set_mounted_flag(db, lkey, r_mounted.lookup(lpath) == .Some(true))
                         match try {

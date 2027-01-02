@@ -627,3 +627,177 @@ test "W3A-5 remote putBytes (0600 atomic rename + same-size skip) & sendLayerPac
         }
     }
 }
+
+test "W3A-5 regressions (#49 A#2, A#6): SessionCommitBatch carries nativeId & ssh_remote_map_rpc_error preserves JSON-RPC codes" {
+    // #49 A#2: `session.commitBatch` MUST carry `native_id` so non-final `session.commitAck` is not rejected.
+    let notif = ssh_decode_notification(
+        "session.commitBatch",
+        "{\"nativeId\":\"nat-sess-42\",\"batchSeq\":7,\"turnId\":\"turn-9\",\"toRemoteSeq\":15,\"final\":false}",
+    )
+    match notif {
+        .SessionCommitBatch { native_id, batch_seq, turn_id, to_remote_seq, is_final } => {
+            assert native_id == "nat-sess-42"
+            assert batch_seq == 7u64
+            assert turn_id == "turn-9"
+            assert to_remote_seq == 15i64
+            assert !is_final
+        },
+        _ => assert false,
+    }
+
+    // #49 A#6: RPC error codes MUST NOT be flattened into `"machine_offline"`.
+    let (c_bad, m_bad) = ssh_remote_map_rpc_error(BROKER_ERR_BAD_REQUEST, "invalid path", "workspace.diff", "m-1")
+    assert c_bad == "bad_request" && m_bad == "invalid path"
+    let (c_rt, m_rt) = ssh_remote_map_rpc_error(BROKER_ERR_RUNTIME_ERROR, "git exploded", "git.run", "m-1")
+    assert c_rt == "runtime_error" && m_rt == "git exploded"
+    let (c_up, _) = ssh_remote_map_rpc_error(-32_601i64, "method not found", "foo.bar", "m-1")
+    assert c_up == "remote_upgrade_required"
+    let (c_off, m_off) = ssh_remote_map_rpc_error(-1i64, "bridge eof", "workspace.status", "m-1")
+    assert c_off == "machine_offline" && m_off.contains("bridge eof")
+}
+
+test "W3A-5 regression (#49 A#6): ssh_remote_machine_rpc auto-starts operational RPC on no-daemon, keeps daemon.status passive, and preserves JSON-RPC error codes" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3a5-autostart")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.subs.data_dir = tmp.path()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_700_000_000_000i64
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let rem_home = std.path.join(tmp.path(), "rem-home")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(rem_home)?
+
+        let (hid, mid) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"AutoBox\",\"host\":\"dev@auto.lab\"}", now)?
+        let gen1 = dssh_bump_conn_gen_tx(db, hid, now)?
+        dssh_upsert_connection_tx(db, hid, "connected", .None, .None, 0i64, now, true)?
+        {
+            let um = db.prepare("UPDATE machine SET status = 'online', home = ?1, fingerprint = 'fp-auto' WHERE id = ?2;")?
+            defer um.finalize_quiet()
+            um.bind_text(1, rem_home)?
+            um.bind_text(2, mid)?
+            let _ = um.step()?
+        }
+
+        let started_flag = std.path.join(tmp.path(), "daemon.started")
+        let bridge_called = std.path.join(tmp.path(), "bridge.called")
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let bridge_js = std.path.join(bin_dir, "auto_bridge.mjs")
+        std.sys.write_text(
+            bridge_js,
+            "import fs from 'node:fs';\nconst flagPath = process.argv[2];\nconst calledPath = process.argv[3];\nfs.writeFileSync(calledPath, '1');\nif (!fs.existsSync(flagPath)) {\n  process.stdout.write('YUKI-REMOTE v1 REFUSED no-daemon\\n');\n  process.exit(2);\n}\nprocess.stdout.write('YUKI-REMOTE v1 READY\\n');\nlet buf = Buffer.alloc(0);\nfunction sendFrame(kind, fid, payload) {\n  const pb = Buffer.from(payload, 'utf8');\n  const hdr = Buffer.alloc(13);\n  hdr.writeUInt8(kind, 0); hdr.writeUInt32BE(fid, 1); hdr.writeUInt32BE(0, 5); hdr.writeUInt32BE(pb.length, 9);\n  process.stdout.write(Buffer.concat([hdr, pb]));\n}\nprocess.stdin.on('data', (chunk) => {\n  buf = Buffer.concat([buf, chunk]);\n  while (buf.length >= 13) {\n    const kind = buf.readUInt8(0); const fid = buf.readUInt32BE(1); const len = buf.readUInt32BE(9);\n    if (buf.length < 13 + len) break;\n    const raw = buf.subarray(13, 13 + len).toString('utf8');\n    buf = buf.subarray(13 + len);\n    if (kind !== 1) continue;\n    const req = JSON.parse(raw);\n    if (req.method === 'hello') {\n      sendFrame(1, fid, JSON.stringify({jsonrpc:'2.0',id:req.id,result:{protocol:1,sha256:'$sha',version:'$SERVER_VERSION',node:'blood',platform:'linux',arch:'x64',pid:8888,connGen:1,home:'$rem_home',runtimes:[],capabilities:['hello','workspace.status']}}));\n    } else if (req.method === 'workspace.status') {\n      sendFrame(1, fid, JSON.stringify({jsonrpc:'2.0',id:req.id,result:{status:{isGit:true,changes:[]}}}));\n    } else if (req.method === 'workspace.badArg') {\n      sendFrame(1, fid, JSON.stringify({jsonrpc:'2.0',id:req.id,error:{code:-32008,message:'bad workspace arg'}}));\n    }\n  }\n});\n",
+        )?
+        let node_bin = places_find_in_path("node") ?? "node"
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        w3a6_write_exec(
+            mock_ssh,
+            "#!/bin/sh\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"-G\" ]; then printf 'hostname 127.0.0.1\\nport 22\\n'; exit 0; fi\ndone\nlast=\"\"\nfor a in \"$$@\"; do last=\"$$a\"; done\ncase \"$$last\" in\n  *YUKI_START_OK*)\n    echo 1 > ${ssh_shell_quote(started_flag)}\n    printf 'YUKI_START_OK\\t8888\\n'\n    exit 0 ;;\n  *--stdio-bridge*)\n    exec ${ssh_shell_quote(node_bin)} ${ssh_shell_quote(bridge_js)} ${ssh_shell_quote(started_flag)} ${ssh_shell_quote(bridge_called)} ;;\nesac\nexit 0\n",
+        )?
+        dssh_set_remote_meta_best_effort(
+            db, hid,
+            "{\"socketPath\":\"/tmp/auto.sock\",\"remoteRoot\":\"/tmp/auto-r\",\"binaryPath\":\"/tmp/auto-r/yuki-server\",\"expectedSha256\":\"$sha\",\"sshBin\":${std.json.encode<str>(mock_ssh)}}",
+            now,
+        )
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            // 1. Passive `daemon.status` hits bridge, gets `no-daemon`, and MUST NOT auto-start!
+            let passive = ssh_remote_machine_rpc(db, rt, mid, "daemon.status", "{}", 10_000u64, .None)
+            assert passive is .Err((c, _)) && c == "machine_offline"
+            assert std.sys.Fs.exists(bridge_called)?
+            assert !(std.sys.Fs.exists(started_flag)?)
+
+            // 2. Operational RPC (`workspace.status`) auto-starts remote daemon on `no-daemon` and succeeds!
+            let op_ok = ssh_remote_machine_rpc(db, rt, mid, "workspace.status", "{}", 10_000u64, .Some("workspace.status"))
+            assert op_ok is .Ok((body, g)) && body.contains("\"isGit\":true") && g == gen1
+            assert std.sys.Fs.exists(started_flag)?
+
+            // 3. JSON-RPC `-32008` error preserves `"bad_request"` instead of flattening to `"machine_offline"`!
+            let op_err = ssh_remote_machine_rpc(db, rt, mid, "workspace.badArg", "{}", 10_000u64, .None)
+            assert op_err is .Err((code, msg)) && code == "bad_request" && msg.contains("bad workspace arg")
+        }
+    }
+}
+
+test "Wave 2 (#154 #3): ssh_mcp_forward_http_loopback uses canonical overflow-safe RFC 9112 chunked decoder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:$port/mcp"
+
+        // Response 1: chunked JSON splitting 3-byte UTF-8 "界" (E7 95 8C) across two chunks + chunk-ext.
+        let r1 = std.bytes.Bytes.with_capacity(256)
+        r1.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nmcp-session-id: sid-chunk\r\nConnection: close\r\n\r\n")
+        // Chunk 1: `{"jsonrpc":"2.0","id":1,"result":{"v":"` (39 bytes) + 0xE7 (1 byte) = 40 = 0x28 bytes
+        r1.push_str("28\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"v\":\"")
+        r1.push_byte(0xE7u8)
+        r1.push_str("\r\n")
+        // Chunk 2 (with chunk-ext): 0x95 0x8C (2 bytes) + `"}}` (3 bytes) = 5 bytes
+        r1.push_str("5;ext=ok\r\n")
+        r1.push_byte(0x95u8)
+        r1.push_byte(0x8Cu8)
+        r1.push_str("\"}}\r\n0\r\n\r\n")
+
+        // Response 2: overflowing chunk size hex (`ffffffffffffffff0`) MUST fail cleanly without trapping.
+        let r2 = std.bytes.Bytes.with_capacity(128)
+        r2.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffff0\r\nabc\r\n0\r\n\r\n")
+
+        scope {
+            let srv = fork {
+                for idx in 0u64..2u64 {
+                    let conn = match try std.sys.Net.accept(listener) {
+                        .Ok(fd) => fd,
+                        .Err(_) => break,
+                    }
+                    defer std.sys.Net.close_quiet(move conn)
+                    let req_buf = std.bytes.Bytes.with_capacity(512)
+                    let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)
+                    let payload = if idx == 0u64 { r1.view_of() } else { r2.view_of() }
+                    let _ = try std.sys.Net.send(conn, payload)
+                }
+            }
+
+            let ok_fwd = ssh_mcp_forward_http_loopback(url, [], .None, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 5i64)
+            assert ok_fwd.ok
+            assert ok_fwd.mcp_session_id == .Some("sid-chunk")
+            assert ok_fwd.lines.len() == 1u64
+            assert ok_fwd.lines[0].contains("\"v\":\"界\"")
+            assert !ok_fwd.lines[0].contains("\u{FFFD}")
+
+            let bad_fwd = ssh_mcp_forward_http_loopback(url, [], .None, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", 5i64)
+            assert !bad_fwd.ok
+            assert bad_fwd.lines.len() == 1u64 && bad_fwd.lines[0].contains("\"error\"")
+
+            let _ = srv.join()
+        }
+
+        // #154 #2: root symlink-aware `places_is_exec_file`/`places_find_in_path` benefits `remote_daemon_rust`,
+        // `domain_browser_companion`, and `host_ssh_client_route` automatically!
+        let sym_tmp = std.r#test.TempDir.with_prefix("ys-w3a5-sym")?
+        defer sym_tmp.close_quiet()
+        let real_bin = std.path.join(sym_tmp.path(), "real-ssh")
+        w3a6_write_exec(real_bin, "#!/bin/sh\nexit 0\n")?
+        let sym_dir = std.path.join(sym_tmp.path(), "bin")
+        std.sys.Fs.create_dir(sym_dir)?
+        let sym_ssh = std.path.join(sym_dir, "ssh")
+        std.sys.Fs.symlink(real_bin, sym_ssh)?
+        assert places_is_exec_file(sym_ssh)
+        let sym_patch = std.sys.EnvPatch.new().set("PATH", sym_dir)?
+        provide { std.sys.Env.Overlay(sym_patch) } {
+            assert places_find_in_path("ssh") == .Some(sym_ssh.clone())
+        }
+        // `remote_rust_locate_exec_excluding` (remote_daemon_rust.blood) finds symlinked `cargo` via `places_is_exec_file`!
+        let sym_cargo = std.path.join(sym_dir, "cargo")
+        std.sys.Fs.symlink(real_bin, sym_cargo)?
+        let rust_env: Map<str, str> = Map.new()
+        rust_env.insert("PATH", sym_dir)
+        assert remote_rust_locate_exec_excluding("cargo", rust_env, sym_tmp.path(), std.path.join(sym_tmp.path(), "exclude")) == .Some(sym_cargo)
+    }
+}

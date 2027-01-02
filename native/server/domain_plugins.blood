@@ -31,7 +31,10 @@ namespace yuki_server
 priv const DPLUG_ENABLED_PREFIX: str = "plugins.enabled."
 priv const DPLUG_MAX_MANIFEST_BYTES: u64 = 65_536
 priv const DPLUG_DEFAULT_TIMEOUT_MS: u64 = 10_000
-priv const DPLUG_REVIEW_TIMEOUT_MS: u64 = 30_000
+priv const DPLUG_REVIEW_TIMEOUT_MS: u64 = 150_000
+priv const DPLUG_CRASH_RESTORE_BASE_MS: i64 = 1_500
+priv const DPLUG_CRASH_RESTORE_MAX_ATTEMPTS: u64 = 3
+priv const DPLUG_CRASH_SUSPECT_WINDOW_MS: i64 = 5_000
 
 pub const DPLUG_ID_GENERATIVE_UI: str = "yuki.generative-ui"
 pub const DPLUG_ID_CODE_REVIEW: str = "yuki.code-review"
@@ -71,13 +74,32 @@ pub struct PluginActionEntry {
     pub raw_json: str
 }
 
+/// Settled async WebSocket reply produced by a non-blocking plugin dynamic wireOp (`#62` P0-3).
+pub struct DomainPluginSettledReply {
+    pub conn_id: u64
+    pub frame_json: str
+}
+
+/// In-flight non-blocking plugin dynamic wireOp tracked by worker JSON-RPC request ID.
+pub struct DomainPluginPendingRpc {
+    pub rpc_id: u64
+    pub conn_id: u64
+    pub request_id: str
+    pub token: ExtActivationToken
+    pub target: str
+    pub action: str
+    pub deadline_ms: i64
+}
+
 /// Active per-plugin runtime contribution bound to one monotonic generation token.
 pub struct PluginActiveState {
     pub token: ExtActivationToken
     pub wire_ops: Vec<HostWireOpDesc>
+    pub unordered_ops: Vec<str> = []
     pub actions: Vec<PluginActionEntry>
     pub tools: Vec<PluginToolEntry>
     pub tools_json: str
+    pub tool_instructions: Vec<str> = []
     pub events_json: str
 }
 
@@ -94,6 +116,16 @@ pub struct DomainPluginsManager {
     pub mcp_server: Option<HostMcpServer>
     pub ops_broadcast_needed: bool
     pub peers: Map<u64, bool>
+    pub known_plugin_tools: Vec<str> = []
+    pub known_tool_instructions: Vec<str> = []
+    pub pending_rpcs: Vec<DomainPluginPendingRpc> = []
+    pub settled_replies: Vec<DomainPluginSettledReply> = []
+    pub last_invoked_plugin: Option<str> = .None
+    pub last_invoked_ms: i64 = 0i64
+    pub crash_restore_at_ms: i64 = 0i64
+    pub crash_restore_attempts: u64 = 0u64
+    pub crash_exclude_plugin: Option<str> = .None
+    pub healthy_since_ms: i64 = 0i64
 }
 
 // ============================================================================
@@ -306,13 +338,50 @@ priv fn dplug_resolve_builtin_module(builtin_root: str, slug: str) -> str needs 
     ""
 }
 
+priv fn dplug_has_builtin_dir(root: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() { return false }
+    !dplug_resolve_builtin_module(root, "market-watch").is_empty()
+}
+
+/// Resolves built-in plugin root from explicit arg, `YUKI_PLUGINS_ROOT`, the directory of
+/// `blood-plugin-host.{ts,mjs,js}` in `worker_args`, or executable/checkout relative paths (`#62` P1-1).
+pub fn dplug_infer_builtin_root(builtin_root: str, worker_args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !builtin_root.is_empty() { return builtin_root.clone() }
+    if std.sys.Env.var("YUKI_PLUGINS_ROOT") is .Some(env_root) && !env_root.trim().is_empty() {
+        return env_root.trim()
+    }
+    for i in 0..worker_args.len() {
+        let a = worker_args[i]
+        if a.ends_with("blood-plugin-host.ts") || a.ends_with("blood-plugin-host.mjs") || a.ends_with("blood-plugin-host.js") {
+            if (try std.path.parent(a)) is .Ok(dir) && dplug_has_builtin_dir(dir) {
+                return dir
+            }
+        }
+    }
+    if std.sys.Env.arg(0u64) is .Some(exe) && !exe.is_empty() {
+        if (try std.path.parent(exe)) is .Ok(exe_dir) {
+            let rels: Vec<str> = [
+                std.path.join(exe_dir, "../runtime/src/plugins"),
+                std.path.join(exe_dir, "../../apps/host/src/plugins"),
+                std.path.join(exe_dir, "../../../apps/host/src/plugins"),
+            ]
+            for j in 0..rels.len() {
+                if dplug_has_builtin_dir(rels[j]) { return rels[j].clone() }
+            }
+        }
+    }
+    if dplug_has_builtin_dir("apps/host/src/plugins") {
+        return "apps/host/src/plugins"
+    }
+    ""
+}
 /// Returns the 3 canonical built-in Yuki host plugin manifests with real entry paths resolved
 /// from `builtin_root` (or `YUKI_PLUGINS_ROOT`).
 pub fn domain_plugins_builtin_manifests(builtin_root: str) -> Vec<PluginManifestEntry> needs { std.sys.Env, std.sys.Fs } {
     let root = if !builtin_root.is_empty() {
         builtin_root.clone()
     } else {
-        std.sys.Env.var("YUKI_PLUGINS_ROOT") ?? ""
+        dplug_infer_builtin_root("", [])
     }
     let out: Vec<PluginManifestEntry> = Vec.with_capacity(3)
     out.push(PluginManifestEntry {
@@ -477,7 +546,7 @@ pub fn domain_plugins_discover(
             rejected.push((slug.clone(), "plugin_manifest_invalid: invalid id or empty name"))
             continue
         }
-        if dplug_has_entry_id(entries, id) {
+        if id == DPLUG_ID_MEMORY_LOG || dplug_has_entry_id(entries, id) {
             rejected.push((slug.clone(), "plugin_duplicate_id: '$id' already registered"))
             continue
         }
@@ -563,18 +632,19 @@ pub fn dplug_encode_plugin_view(entry: PluginManifestEntry, enabled: bool) -> st
     out.into_str_lossy()
 }
 
-priv fn dplug_parse_wire_ops_json(raw: str) -> Vec<HostWireOpDesc> {
+priv fn dplug_parse_wire_ops_with_unordered(raw: str) -> (Vec<HostWireOpDesc>, Vec<str>) {
     let out: Vec<HostWireOpDesc> = []
+    let unordered: Vec<str> = []
     if raw.is_empty() || raw == "[]" {
-        return out
+        return (out, unordered)
     }
     let bytes = std.bytes.Bytes.with_capacity(raw.len())
     bytes.push_str(raw)
     let cur = std.json.Cursor.new(bytes.view_of())
-    let arr_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
-    let .Some(arr) = arr_opt else { return out }
+    let arr_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return (out, unordered) }
+    let .Some(arr) = arr_opt else { return (out, unordered) }
     if acp_json_kind_or_null(arr) != .Array {
-        return out
+        return (out, unordered)
     }
     loop {
         let item = match try arr.next_elem() {
@@ -589,10 +659,13 @@ priv fn dplug_parse_wire_ops_json(raw: str) -> Vec<HostWireOpDesc> {
         let action = acp_json_opt_str(item, "action") ?? ""
         let name = acp_json_opt_str(item, "name") ?? "$target.$action"
         let description = acp_json_opt_str(item, "description") ?? ""
+        if acp_json_bool_or(item, "unordered", false) && !host_vec_contains_str(unordered, name) {
+            unordered.push(name.clone())
+        }
         out.push(HostWireOpDesc { name, target, action, description })
         continue
     }
-    out
+    (out, unordered)
 }
 
 priv fn dplug_parse_actions_json(plugin_id: str, raw: str) -> Vec<PluginActionEntry> {
@@ -960,19 +1033,32 @@ pub fn DomainPluginsManager.new(
     worker_cmd: str,
     worker_args: Vec<str>,
 ) -> DomainPluginsManager needs { std.sys.Env, std.sys.Fs } {
-    let disc = domain_plugins_discover(data_dir, builtin_root)
+    let eff_root = dplug_infer_builtin_root(builtin_root, worker_args)
+    let disc = domain_plugins_discover(data_dir, eff_root)
     let ext_db_path = std.path.join(std.path.join(data_dir, "plugins"), "extensions.sqlite")
+    let host = ext_serve_new(worker_cmd, worker_args, data_dir)
+    ext_serve_set_env(mut host, dplug_build_worker_env())
     DomainPluginsManager {
         data_dir: data_dir.clone(),
-        builtin_root: builtin_root.clone(),
+        builtin_root: eff_root,
         ext_db_path,
-        host: ext_serve_new(worker_cmd, worker_args, data_dir),
+        host: move host,
         entries: disc.entries,
         rejected: disc.rejected,
         active: [],
         mcp_server: dplug_new_mcp_server(),
         ops_broadcast_needed: false,
         peers: Map.new(),
+        known_plugin_tools: [],
+        known_tool_instructions: [],
+        pending_rpcs: [],
+        settled_replies: [],
+        last_invoked_plugin: .None,
+        last_invoked_ms: 0i64,
+        crash_restore_at_ms: 0i64,
+        crash_restore_attempts: 0u64,
+        crash_exclude_plugin: .None,
+        healthy_since_ms: 0i64,
     }
 }
 
@@ -995,23 +1081,73 @@ priv fn dmgr_remove_active(mut mgr: DomainPluginsManager, plugin_id: str) {
     mgr.active = kept
 }
 
+priv fn dplug_fail_pending_rpcs(mut mgr: DomainPluginsManager, message: str) -> Vec<str> {
+    let pending = std.mem.take(mut mgr.pending_rpcs)
+    let in_flight_plugins: Vec<str> = []
+    for i in 0..pending.len() {
+        let p = pending[i]
+        if !host_vec_contains_str(in_flight_plugins, p.token.plugin_id) {
+            in_flight_plugins.push(p.token.plugin_id.clone())
+        }
+        let frame = host_wire_encode_reply_err_with_params(
+            p.request_id,
+            message,
+            .Some("plugin_worker_crashed"),
+            .None,
+        )
+        mgr.settled_replies.push(DomainPluginSettledReply { conn_id: p.conn_id, frame_json: frame })
+    }
+    in_flight_plugins
+}
+
 /// Tears down ALL dynamic wireOps, actions, slashes, and subscriptions after worker crash/SIGKILL,
-/// guaranteeing 0 residual state and triggering an `ops` frame broadcast.
+/// buffers error frames for all in-flight async WS RPCs in `mgr.settled_replies` (never discarding
+/// them on sync crash paths, `#114` #2), syncs live sessions' MCP servers, attributes crash suspect
+/// cleanly (`faulting_plugin` -> unique in-flight `pending_rpcs` plugin -> recent `last_invoked_plugin`,
+/// `#114` #4), and schedules bounded-backoff auto-restore of healthy surviving persisted plugins.
 pub fn DomainPluginsManager.teardown_after_crash(
     mut mgr: DomainPluginsManager,
     ext_db: SqliteDb,
     mut rt: HostRuntimeState,
     now_ms: i64,
+    faulting_plugin: Option<str> = .None,
 ) needs { SqliteFfi } {
+    let in_flight_plugins = dplug_fail_pending_rpcs(mut mgr, "plugin worker exited unexpectedly")
+    let suspect: Option<str> = if faulting_plugin is .Some(fp) && !fp.is_empty() {
+        .Some(fp.clone())
+    } else if in_flight_plugins.len() == 1u64 {
+        .Some(in_flight_plugins[0].clone())
+    } else if !in_flight_plugins.is_empty() {
+        // Multiple distinct plugins were concurrently in flight; do not falsely blame one sibling.
+        .None
+    } else {
+        match mgr.last_invoked_plugin {
+            .Some(sp) if now_ms >= mgr.last_invoked_ms && (now_ms - mgr.last_invoked_ms) <= DPLUG_CRASH_SUSPECT_WINDOW_MS => .Some(sp.clone()),
+            _ => .None,
+        }
+    }
+    let has_survivor = false
     for i in 0..mgr.active.len() {
         let pid = mgr.active[i].token.plugin_id
+        let is_suspect = match suspect { .Some(sp) => sp == pid, .None => false }
+        if !is_suspect {
+            has_survivor = true
+        }
         let _ = rt.wire.catalog.unregister_plugin_ops(pid)
         match try ext_disable_plugin(ext_db, pid, now_ms) { .Ok(_) => (), .Err(_) => () }
     }
     mgr.active = []
     mgr.peers = Map.new()
     dplug_sync_mgr_mcp(mut mgr)
+    dplug_sync_live_sessions_mcp(mgr, mut rt)
     mgr.ops_broadcast_needed = true
+    if has_survivor && mgr.crash_restore_attempts < DPLUG_CRASH_RESTORE_MAX_ATTEMPTS && !mgr.host.command.is_empty() {
+        let shift = if mgr.crash_restore_attempts > 4u64 { 4u64 } else { mgr.crash_restore_attempts }
+        let delay = DPLUG_CRASH_RESTORE_BASE_MS * (1i64 << shift.to_i64())
+        mgr.crash_restore_at_ms = now_ms + delay
+        mgr.crash_restore_attempts += 1u64
+        mgr.crash_exclude_plugin = suspect
+    }
 }
 
 /// Enables or disables a discovered toggleable plugin, enforcing:
@@ -1060,7 +1196,11 @@ pub fn DomainPluginsManager.set_enabled(
         let _ = rt.wire.catalog.unregister_plugin_ops(plugin_id)
         dmgr_remove_active(mut mgr, plugin_id)
         dplug_sync_mgr_mcp(mut mgr)
+        dplug_sync_live_sessions_mcp(mgr, mut rt)
         mgr.ops_broadcast_needed = true
+        if mgr.crash_exclude_plugin is .Some(ex) && ex == plugin_id {
+            mgr.crash_exclude_plugin = .None
+        }
         if (try dplug_write_persisted_enabled(db, plugin_id, false, now_ms)) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
@@ -1115,9 +1255,10 @@ pub fn DomainPluginsManager.set_enabled(
         },
     }
 
-    let wire_ops = dplug_parse_wire_ops_json(meta.wire_ops_json)
+    let (wire_ops, unordered_ops) = dplug_parse_wire_ops_with_unordered(meta.wire_ops_json)
     let actions = dplug_parse_actions_json(plugin_id, meta.actions_json)
     let tools = dplug_parse_tools_json(plugin_id, meta.tools_json)
+    let tool_instructions = dplug_parse_tool_instructions_json(meta.tool_instructions_json)
 
     // Capability gate: plugins without `ui:actions` MUST NOT publish declarative actions or slashes!
     if !actions.is_empty() && !host_vec_contains_str(entry.capabilities, "ui:actions") {
@@ -1184,16 +1325,35 @@ pub fn DomainPluginsManager.set_enabled(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
 
+    for ti in 0..tools.len() {
+        let tname = tools[ti].name
+        if !tname.is_empty() && !host_vec_contains_str(mgr.known_plugin_tools, tname) {
+            mgr.known_plugin_tools.push(tname.clone())
+        }
+    }
+    for ii in 0..tool_instructions.len() {
+        let inst = tool_instructions[ii].trim()
+        if !inst.is_empty() && !host_vec_contains_str(mgr.known_tool_instructions, inst) {
+            mgr.known_tool_instructions.push(inst)
+        }
+    }
     dmgr_remove_active(mut mgr, plugin_id)
     mgr.active.push(PluginActiveState {
         token: meta.token,
         wire_ops,
+        unordered_ops,
         actions,
         tools,
         tools_json: meta.tools_json,
+        tool_instructions,
         events_json: meta.events_json,
     })
+    if mgr.crash_exclude_plugin is .Some(ex) && ex == plugin_id {
+        mgr.crash_exclude_plugin = .None
+    }
+    mgr.healthy_since_ms = now_ms
     dplug_sync_mgr_mcp(mut mgr)
+    dplug_sync_live_sessions_mcp(mgr, mut rt)
     mgr.ops_broadcast_needed = true
 
     let view_json = dplug_encode_plugin_view(entry, true)
@@ -1219,8 +1379,8 @@ priv fn dplug_finish_invoke(
     match outcome {
         .Ok { result_json, .. } => .Ok { result_json: result_json.clone(), events: move peer_events },
         .RejectedStale => .Err { message: stale_msg.clone(), problem_code: .Some("plugin_disabled") },
-        .Faulted { error, code, crashed, .. } => {
-            if crashed { mgr.teardown_after_crash(ext_db, mut rt, now_ms) }
+        .Faulted { plugin_id, error, code, crashed } => {
+            if crashed { mgr.teardown_after_crash(ext_db, mut rt, now_ms, .Some(plugin_id.clone())) }
             let pcode = match code { .Some(c) if !c.is_empty() => c.clone(), _ => "plugin_fault" }
             .Err { message: error.clone(), problem_code: .Some(pcode) }
         },
@@ -1268,6 +1428,8 @@ pub fn DomainPluginsManager.dispatch_dynamic_op(
     let peer_events: Vec<HostWireOutboundEvent> = []
     let entries_snapshot = dplug_clone_entries(mgr.entries)
     mgr.peers.insert(caller.conn_id, true)
+    mgr.last_invoked_plugin = .Some(token.plugin_id.clone())
+    mgr.last_invoked_ms = now_ms
     let outcome = match try ext_serve_invoke_wire_op(
         ext_db, mut mgr.host, token, target, action, safe_args, .Some(caller.conn_id), now_ms, dplug_timeout_ms(token.plugin_id),
         |rev_method: str, rev_params: str| -> Result<str, ExtServeHostCallError> {
@@ -1311,6 +1473,8 @@ pub fn DomainPluginsManager.invoke_action(
 
     let peer_events: Vec<HostWireOutboundEvent> = []
     let entries_snapshot = dplug_clone_entries(mgr.entries)
+    mgr.last_invoked_plugin = .Some(token.plugin_id.clone())
+    mgr.last_invoked_ms = now_ms
     let safe_ctx = match ext_serve_validate_compact_json_object(context_json) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
@@ -1362,6 +1526,8 @@ pub fn DomainPluginsManager.run_slash(
 
     let peer_events: Vec<HostWireOutboundEvent> = []
     let entries_snapshot = dplug_clone_entries(mgr.entries)
+    mgr.last_invoked_plugin = .Some(token.plugin_id.clone())
+    mgr.last_invoked_ms = now_ms
     let safe_ctx = match ext_serve_validate_compact_json_object(context_json) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
@@ -1699,6 +1865,13 @@ pub fn dplug_stop(move mgr: DomainPluginsManager) needs { std.sys.Process } {
 
 pub fn domain_plugins_drop_conn(mut rt: HostRuntimeState, conn_id: u64) needs { std.sys.Process } {
     if std.mem.take(mut rt.subs.plugins) is .Some(mgr) {
+        let kept_rpcs: Vec<DomainPluginPendingRpc> = []
+        for p in move std.mem.take(mut mgr.pending_rpcs) {
+            if p.conn_id != conn_id {
+                kept_rpcs.push(move p)
+            }
+        }
+        mgr.pending_rpcs = kept_rpcs
         if mgr.peers.remove(conn_id).is_some() {
             if (try ext_serve_drop_conn(mut mgr.host, conn_id)) is .Err(err) {
                 ext_serve_teardown_dead_child(mut mgr.host, err.format())
@@ -1708,53 +1881,298 @@ pub fn domain_plugins_drop_conn(mut rt: HostRuntimeState, conn_id: u64) needs { 
     }
 }
 
-/// Drain a bounded batch of callbacks even when no Wire call is in flight, and forward
-/// subscribed domain events (`task:status_changed`, `task:updated`, `workspace:changed`,
-/// `conversation:message`) to active plugins.
+/// Returns true iff `target.action` is an active dynamic plugin op registered with `{ unordered: true }`
+/// (`#62` P0-3 / `#36` #12e).
+pub fn domain_plugins_is_unordered_op(rt: HostRuntimeState, target: str, action: str) -> bool {
+    let .Some(mgr) = rt.subs.plugins else { return false }
+    let full = "$target.$action"
+    for i in 0..mgr.active.len() {
+        if host_vec_contains_str(mgr.active[i].unordered_ops, full) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff any non-blocking plugin dynamic wireOp RPC is in flight or has buffered
+/// crash-settled replies waiting to be delivered (`#62` P0-3 / `#114` #2).
+pub fn domain_plugins_has_pending_rpcs(rt: HostRuntimeState) -> bool {
+    match rt.subs.plugins {
+        .Some(mgr) => !mgr.pending_rpcs.is_empty() || !mgr.settled_replies.is_empty(),
+        .None => false,
+    }
+}
+
+/// Returns true iff an isolated JS plugin worker command is configured (`#36` #5b).
+pub fn domain_plugins_worker_configured(rt: HostRuntimeState) -> bool {
+    rt.subs.plugin_cmd.is_some()
+}
+
+/// Drains and returns whether an `{"type":"ops"}` broadcast is pending on the live plugin manager
+/// (allows `host_boot` / `host_boot_ws` to broadcast `ops` before/with `reply`, PM 027 / `#62` P1-2).
+pub fn domain_plugins_take_ops_broadcast_needed(mut rt: HostRuntimeState) -> bool needs { std.sys.Process } {
+    let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return false }
+    let needed = mgr.take_ops_broadcast_needed()
+    dplug_return_manager(mut rt, move mgr)
+    needed
+}
+
+/// Starts a dynamic plugin wireOp (`marketWatch.*`, `codeReview.*`, `generativeUi.*`) non-blockingly
+/// on the isolated JS worker so the single-threaded Blood host event loop never stalls on Bitget HTTP
+/// or review I/O (`#62` P0-3).
+/// Returns:
+/// - `.None`: `target.action` is not an active dynamic plugin op (caller falls through).
+/// - `.Some(.Ok(()))`: request dispatched; reply will be delivered via `domain_plugins_poll_with_replies`.
+/// - `.Some(.Err(res))`: immediate validation/scope/dispatch error (`HostApiCallResult.Err`).
+pub fn domain_plugins_start_async_dynamic_op(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    request_id: str,
+    now_ms: i64,
+) -> Option<Result<(), HostApiCallResult>> needs {
+    SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return .None }
+    let op_name = "$target.$action"
+    let owner_token: Option<ExtActivationToken> = .None
+    for i in 0..mgr.active.len() {
+        let act = mgr.active[i]
+        for j in 0..act.wire_ops.len() {
+            if act.wire_ops[j].name == op_name {
+                owner_token = .Some(ExtActivationToken { plugin_id: act.token.plugin_id.clone(), generation: act.token.generation })
+                break
+            }
+        }
+        if owner_token.is_some() { break }
+    }
+    let .Some(token) = owner_token else {
+        dplug_return_manager(mut rt, move mgr)
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        dplug_return_manager(mut rt, move mgr)
+        return .Some(.Err(.Err {
+            message: "device token scope does not permit $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        }))
+    }
+    let ext_db = match try domain_plugins_open_ext_db(mgr.data_dir) {
+        .Ok(d) => d,
+        .Err(err) => {
+            dplug_return_manager(mut rt, move mgr)
+            return .Some(.Err(.Err { message: err.format(), problem_code: .Some("plugin_storage_error") }))
+        },
+    }
+    defer ext_db.close_quiet()
+
+    mgr.peers.insert(caller.conn_id, true)
+    mgr.last_invoked_plugin = .Some(token.plugin_id.clone())
+    mgr.last_invoked_ms = now_ms
+    let started = match try ext_serve_start_wire_op_async(
+        ext_db, mut mgr.host, token, target, action, args_raw, .Some(caller.conn_id), now_ms,
+    ) {
+        .Ok(r) => r,
+        .Err(err) => {
+            dplug_return_manager(mut rt, move mgr)
+            return .Some(.Err(.Err { message: err.format(), problem_code: .Some("plugin_fault") }))
+        },
+    }
+    match started {
+        .Ok(rpc_id) => {
+            mgr.pending_rpcs.push(DomainPluginPendingRpc {
+                rpc_id,
+                conn_id: caller.conn_id,
+                request_id: request_id.clone(),
+                token,
+                target: target.clone(),
+                action: action.clone(),
+                deadline_ms: now_ms + dplug_timeout_ms(token.plugin_id).to_i64(),
+            })
+            dplug_return_manager(mut rt, move mgr)
+            .Some(.Ok(()))
+        },
+        .Err(outcome) => {
+            let empty_evs: Vec<HostWireOutboundEvent> = []
+            let err_res = dplug_finish_invoke(mut mgr, ext_db, mut rt, outcome, move empty_evs, "plugin_disabled: stale generation token", now_ms)
+            dplug_return_manager(mut rt, move mgr)
+            .Some(.Err(err_res))
+        },
+    }
+}
+
+priv fn dplug_encode_settled_rpc_reply(
+    request_id: str,
+    outcome: ExtServeRpcOutcome,
+) -> str {
+    match outcome {
+        .Ok { result_json, .. } => host_wire_encode_reply_ok(request_id, result_json),
+        .RejectedStale => host_wire_encode_reply_err_with_params(
+            request_id,
+            "plugin_disabled: stale generation token",
+            .Some("plugin_disabled"),
+            .None,
+        ),
+        .Faulted { error, code, .. } => {
+            let pcode = match code { .Some(c) if !c.is_empty() => c.clone(), _ => "plugin_fault" }
+            host_wire_encode_reply_err_with_params(request_id, error, .Some(pcode), .None)
+        },
+    }
+}
+
+/// Drains a bounded batch of reverse callbacks and completed non-blocking wireOp replies,
+/// sweeps timed-out pending RPCs without killing the worker, and auto-restores surviving
+/// persisted enabled plugins after a real worker crash (`#62` P0-2, P0-3 / `#36` #5a, #9).
 /// Returns whether to replace the scoped operation catalog on every live connection.
-pub fn domain_plugins_poll(
+pub fn domain_plugins_poll_with_replies(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     now_ms: i64,
     mut events: Vec<HostWireOutboundEvent>,
+    mut settled: Vec<DomainPluginSettledReply>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !events.is_empty() && rt.subs.plugins.is_some() {
-        let _ = dplug_forward_wire_events(db, mut rt, events, now_ms)
-        for i in 0..events.len() {
-            let ev = events[i]
-            if ev.target == "plugins:mcp" && ev.name == "mcp:request" {
-                let _ = domain_plugins_route_mcp_jsonrpc(db, mut rt, "plugins", 1i64, ev.data_json, "{}", now_ms)
-            }
-        }
+        let _ = domain_plugins_forward_wire_events(db, mut rt, events, now_ms)
     }
     let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return false }
     let ready = ext_serve_poll_output(mut mgr.host)
-    if ready || (mgr.host.child.is_empty() && !mgr.active.is_empty()) {
+    if ready || (mgr.host.child.is_empty() && (!mgr.active.is_empty() || !mgr.pending_rpcs.is_empty())) {
         match try domain_plugins_open_ext_db(mgr.data_dir) {
             .Ok(edb) => {
                 defer edb.close_quiet()
+                let raw_replies: Vec<(u64, str)> = []
+                let cb_elapsed_ns: u64 = 0u64
                 if ready {
                     let entries = dplug_clone_entries(mgr.entries)
-                    if (try ext_serve_dispatch_output(mut mgr.host, |method: str, params: str| -> Result<str, ExtServeHostCallError> {
-                        domain_plugins_handle_host_callback_rt(db, edb, mut rt, entries, method, params, now_ms, mut events)
-                    })) is .Err(err) {
+                    if (try ext_serve_dispatch_output_with_replies(
+                        mut mgr.host,
+                        |method: str, params: str| -> Result<str, ExtServeHostCallError> {
+                            let cb_t0 = std.sys.Clock.now()
+                            let r = domain_plugins_handle_host_callback_rt(db, edb, mut rt, entries, method, params, now_ms, mut events)
+                            let cb_t1 = std.sys.Clock.now()
+                            if cb_t1 > cb_t0 {
+                                cb_elapsed_ns += cb_t1 - cb_t0
+                            }
+                            r
+                        },
+                        |rid: u64, line: str| -> () {
+                            raw_replies.push((rid, line.clone()))
+                        },
+                    )) is .Err(err) {
                         ext_serve_teardown_dead_child(mut mgr.host, err.format())
                     }
                 }
-                if mgr.host.child.is_empty() {
+                // Extend remaining async RPC deadlines by host reverse-callback execution time (`#114` #5c).
+                let cb_elapsed_ms = (cb_elapsed_ns / 1_000_000u64).to_i64()
+                if cb_elapsed_ms > 0i64 && !mgr.pending_rpcs.is_empty() {
+                    let extended: Vec<DomainPluginPendingRpc> = []
+                    for p in move std.mem.take(mut mgr.pending_rpcs) {
+                        extended.push(DomainPluginPendingRpc {
+                            rpc_id: p.rpc_id,
+                            conn_id: p.conn_id,
+                            request_id: p.request_id,
+                            token: p.token,
+                            target: p.target,
+                            action: p.action,
+                            deadline_ms: p.deadline_ms + cb_elapsed_ms,
+                        })
+                    }
+                    mgr.pending_rpcs = extended
+                }
+                for ri in 0..raw_replies.len() {
+                    let (rid, rline) = raw_replies[ri]
+                    let matched: Option<DomainPluginPendingRpc> = .None
+                    let kept: Vec<DomainPluginPendingRpc> = []
+                    for p in move std.mem.take(mut mgr.pending_rpcs) {
+                        if matched.is_none() && p.rpc_id == rid {
+                            matched = .Some(move p)
+                        } else {
+                            kept.push(move p)
+                        }
+                    }
+                    mgr.pending_rpcs = kept
+                    if matched is .Some(p) {
+                        let outcome = match try ext_serve_parse_rpc_line(edb, p.token, rline, now_ms) {
+                            .Ok(o) => o,
+                            .Err(err) => ExtServeRpcOutcome.Faulted {
+                                plugin_id: p.token.plugin_id.clone(),
+                                error: err.format(),
+                                code: .Some("plugin_fault"),
+                                crashed: false,
+                            },
+                        }
+                        let frame = dplug_encode_settled_rpc_reply(p.request_id, outcome)
+                        settled.push(DomainPluginSettledReply { conn_id: p.conn_id, frame_json: frame })
+                    }
+                }
+                if mgr.host.child.is_empty() && (!mgr.active.is_empty() || !mgr.pending_rpcs.is_empty()) {
                     mgr.teardown_after_crash(edb, mut rt, now_ms)
                 }
             },
             .Err(err) => {
                 ext_serve_teardown_dead_child(mut mgr.host, err.format())
+                let _ = dplug_fail_pending_rpcs(mut mgr, "plugin storage error during crash teardown")
                 for active in mgr.active {
                     let _ = rt.wire.catalog.unregister_plugin_ops(active.token.plugin_id)
                 }
                 mgr.active = []
                 dplug_sync_mgr_mcp(mut mgr)
+                dplug_sync_live_sessions_mcp(mgr, mut rt)
                 mgr.ops_broadcast_needed = true
             },
         }
+    }
+    // Drain any crash-settled replies buffered by sync or poll crash paths (`#114` #2).
+    if !mgr.settled_replies.is_empty() {
+        for r in move std.mem.take(mut mgr.settled_replies) {
+            settled.push(move r)
+        }
+    }
+    // Sweep individual timed-out async RPCs WITHOUT killing the shared worker or healthy siblings!
+    if !mgr.pending_rpcs.is_empty() {
+        let kept_pending: Vec<DomainPluginPendingRpc> = []
+        for p in move std.mem.take(mut mgr.pending_rpcs) {
+            if now_ms >= p.deadline_ms {
+                let frame = host_wire_encode_reply_err_with_params(
+                    p.request_id,
+                    "plugin rpc timeout (${p.target}.${p.action})",
+                    .Some("plugin_timeout"),
+                    .None,
+                )
+                settled.push(DomainPluginSettledReply { conn_id: p.conn_id, frame_json: frame })
+            } else {
+                kept_pending.push(move p)
+            }
+        }
+        mgr.pending_rpcs = kept_pending
+    }
+    // Bounded-backoff auto-restore of healthy surviving persisted plugins after a worker crash (`#62` P0-2).
+    if mgr.crash_restore_at_ms > 0i64 && now_ms >= mgr.crash_restore_at_ms && !mgr.host.command.is_empty() {
+        mgr.crash_restore_at_ms = 0i64
+        let excluded: Option<str> = match mgr.crash_exclude_plugin { .Some(s) => .Some(s.clone()), .None => .None }
+        for i in 0..mgr.entries.len() {
+            let entry = mgr.entries[i]
+            if !entry.toggleable { continue }
+            let id = entry.id.clone()
+            if dmgr_is_active(mgr, id) { continue }
+            let skip = match excluded { .Some(ex) => ex == id, .None => false }
+            if skip { continue }
+            let should_enable = match try host_db_get_setting(db, dplug_setting_key(id)) {
+                .Ok(.Some(row)) => row.value == "true",
+                .Ok(.None) => entry.default_enabled,
+                .Err(_) => false,
+            }
+            if should_enable {
+                let _ = mgr.set_enabled(db, mut rt, id, true, now_ms)
+            }
+        }
+    }
+    if !mgr.host.child.is_empty() && !mgr.active.is_empty() && mgr.crash_restore_attempts > 0u64 && now_ms - mgr.healthy_since_ms >= 60_000i64 {
+        mgr.crash_restore_attempts = 0u64
+        mgr.crash_exclude_plugin = .None
     }
     let changed = mgr.take_ops_broadcast_needed()
     dplug_return_manager(mut rt, move mgr)

@@ -26,18 +26,6 @@ priv struct PromptShortcutRow {
     updated_at: i64
 }
 
-priv fn prompt_utf16_len(s: str) -> u64 {
-    let units: u64 = 0
-    let i: u64 = 0
-    while i < s.len() {
-        let dec = std.text.decode_char(s, i)
-        let step = if dec.len > 0 { dec.len } else { 1u64 }
-        units += if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
-        i += step
-    }
-    units
-}
-
 priv fn prompt_is_valid_slug(slug: str) -> bool {
     let n = slug.len()
     if n == 0u64 || n > PROMPT_LIMIT_SLUG_CHARS {
@@ -59,7 +47,7 @@ priv fn prompt_is_valid_slug(slug: str) -> bool {
 
 priv fn prompt_validate_name(raw: str) -> Result<str, (str, str)> {
     let trimmed = raw.trim()
-    if trimmed.is_empty() || prompt_utf16_len(trimmed) > PROMPT_LIMIT_NAME_CHARS {
+    if trimmed.is_empty() || host_utf16_len(trimmed) > PROMPT_LIMIT_NAME_CHARS {
         return .Err((
             "Prompt name must be 1 to $PROMPT_LIMIT_NAME_CHARS characters.",
             "prompt_name_invalid",
@@ -102,7 +90,7 @@ priv fn prompt_validate_optional(
     if trimmed.is_empty() {
         return .Ok(.None)
     }
-    if prompt_utf16_len(trimmed) > max_chars {
+    if host_utf16_len(trimmed) > max_chars {
         return .Err(("$label must be at most $max_chars characters.", code.clone()))
     }
     .Ok(.Some(trimmed.clone()))

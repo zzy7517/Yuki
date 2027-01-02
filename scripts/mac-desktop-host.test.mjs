@@ -820,7 +820,7 @@ test("checks the embedded Wasm and both PTY prebuilds before signing", (t) => {
   assertBloodRuntime(dir);
 });
 
-test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifies arm64 + x86_64 via lipo", async (t) => {
+test("bundles Universal yuki-server + libsqlite3.dylib + OpenSSL 3 dylibs into host/bin and verifies arm64 + x86_64 via lipo", async (t) => {
   const { resolveBloodUniversalInputs } = await import("./mac-release.mjs");
   const dir = mkdtempSync(join(tmpdir(), "yuki-blood-universal-"));
   t.after(() => {
@@ -835,10 +835,14 @@ test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifie
   const x64Slice = join(srcDir, "yuki-server-x64");
   const universalServer = join(srcDir, "yuki-server");
   const universalSqlite = join(srcDir, "libsqlite3.dylib");
+  const universalCrypto = join(srcDir, "libcrypto.3.dylib");
+  const universalSsl = join(srcDir, "libssl.3.dylib");
   const notMachO = join(srcDir, "not-macho.txt");
   writeFileSync(arm64Slice, MACH_O_64_LE);
   writeFileSync(x64Slice, MACH_O_64_LE);
   writeFileSync(universalSqlite, MACH_O_FAT);
+  writeFileSync(universalCrypto, MACH_O_FAT);
+  writeFileSync(universalSsl, MACH_O_FAT);
   writeFileSync(notMachO, "#!/bin/sh\n");
 
   const lipoCalls = [];
@@ -863,7 +867,7 @@ test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifie
     args: [universalServer, "-verify_arch", ...UNIVERSAL_MACOS_ARCHES],
   });
 
-  // Rejects non-Mach-O or missing binary before calling lipo.
+  // Rejects non-Mach-O, orphan dylibs, or half-paired OpenSSL 3 dylibs before calling lipo.
   assert.throws(
     () => verifyUniversalBinary(notMachO, { exec: fakeLipo }),
     /not a valid Mach-O/u,
@@ -877,13 +881,45 @@ test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifie
       }),
     /without yuki-server/u,
   );
+  assert.throws(
+    () =>
+      embedBloodBinaries({
+        resources,
+        bloodCrypto: universalCrypto,
+        bloodSsl: universalSsl,
+        exec: fakeLipo,
+      }),
+    /without yuki-server/u,
+  );
+  assert.throws(
+    () =>
+      embedBloodBinaries({
+        resources,
+        bloodServer: universalServer,
+        bloodCrypto: universalCrypto,
+        exec: fakeLipo,
+      }),
+    /both libcrypto\.3\.dylib and libssl\.3\.dylib/u,
+  );
+  assert.throws(
+    () =>
+      embedBloodBinaries({
+        resources,
+        bloodServer: universalServer,
+        bloodSsl: universalSsl,
+        exec: fakeLipo,
+      }),
+    /both libcrypto\.3\.dylib and libssl\.3\.dylib/u,
+  );
 
-  // Bundles both Universal yuki-server and libsqlite3.dylib into host/bin.
+  // Bundles Universal yuki-server, libsqlite3.dylib, libcrypto.3.dylib, and libssl.3.dylib into host/bin.
   lipoCalls.length = 0;
   const embedded = embedBloodBinaries({
     resources,
     bloodServer: universalServer,
     bloodSqlite: universalSqlite,
+    bloodCrypto: universalCrypto,
+    bloodSsl: universalSsl,
     verifyUniversal: true,
     exec: fakeLipo,
   });
@@ -891,15 +927,19 @@ test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifie
   assert.equal(embedded.bundled, true);
   assert.equal(embedded.bloodServer, layout.bloodServer);
   assert.equal(embedded.bloodSqlite, layout.bloodSqlite);
+  assert.equal(embedded.bloodCrypto, layout.bloodCrypto);
+  assert.equal(embedded.bloodSsl, layout.bloodSsl);
   assert.deepEqual(
     lipoCalls.map((c) => c.args),
     [
       [universalServer, "-verify_arch", "arm64", "x86_64"],
       [universalSqlite, "-verify_arch", "arm64", "x86_64"],
+      [universalCrypto, "-verify_arch", "arm64", "x86_64"],
+      [universalSsl, "-verify_arch", "arm64", "x86_64"],
     ],
   );
 
-  // Validation passes with verifyUniversal and rejects orphan libsqlite3.dylib.
+  // Validation passes with verifyUniversal and rejects half-paired or orphan dylibs.
   lipoCalls.length = 0;
   const checked = assertEmbeddedBloodBinaries(bundle, {
     requireBlood: true,
@@ -907,14 +947,25 @@ test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifie
     exec: fakeLipo,
   });
   assert.equal(checked.bundled, true);
+  assert.equal(checked.bloodCrypto, layout.bloodCrypto);
+  assert.equal(checked.bloodSsl, layout.bloodSsl);
   assert.deepEqual(
     lipoCalls.map((c) => c.args),
     [
       [layout.bloodServer, "-verify_arch", "arm64", "x86_64"],
       [layout.bloodSqlite, "-verify_arch", "arm64", "x86_64"],
+      [layout.bloodCrypto, "-verify_arch", "arm64", "x86_64"],
+      [layout.bloodSsl, "-verify_arch", "arm64", "x86_64"],
     ],
   );
 
+  // Half-paired OpenSSL 3 dylibs fail closed.
+  rmSync(layout.bloodSsl);
+  assert.throws(
+    () => assertEmbeddedBloodBinaries(bundle),
+    /must bundle both.*libcrypto\.3\.dylib and .*libssl\.3\.dylib/u,
+  );
+  rmSync(layout.bloodCrypto);
   rmSync(layout.bloodServer);
   assert.throws(
     () => assertEmbeddedBloodBinaries(bundle),
@@ -931,6 +982,8 @@ test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifie
   assert.deepEqual(resolveBloodUniversalInputs({}), {
     bloodServer: undefined,
     bloodSqlite: undefined,
+    bloodCrypto: undefined,
+    bloodSsl: undefined,
   });
   assert.throws(
     () =>
@@ -939,19 +992,47 @@ test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifie
       }),
     /requires YUKI_BLOOD_UNIVERSAL_BIN/u,
   );
+  assert.throws(
+    () =>
+      resolveBloodUniversalInputs({
+        YUKI_BLOOD_UNIVERSAL_CRYPTO: universalCrypto,
+        YUKI_BLOOD_UNIVERSAL_SSL: universalSsl,
+      }),
+    /requires YUKI_BLOOD_UNIVERSAL_BIN/u,
+  );
+  assert.throws(
+    () =>
+      resolveBloodUniversalInputs({
+        YUKI_BLOOD_UNIVERSAL_BIN: universalServer,
+        YUKI_BLOOD_UNIVERSAL_CRYPTO: universalCrypto,
+      }),
+    /must be set together/u,
+  );
+  assert.throws(
+    () =>
+      resolveBloodUniversalInputs({
+        YUKI_BLOOD_UNIVERSAL_BIN: universalServer,
+        YUKI_BLOOD_UNIVERSAL_SSL: universalSsl,
+      }),
+    /must be set together/u,
+  );
   assert.deepEqual(
     resolveBloodUniversalInputs({
       YUKI_BLOOD_UNIVERSAL_BIN: universalServer,
       YUKI_BLOOD_UNIVERSAL_SQLITE: universalSqlite,
+      YUKI_BLOOD_UNIVERSAL_CRYPTO: universalCrypto,
+      YUKI_BLOOD_UNIVERSAL_SSL: universalSsl,
     }),
     {
       bloodServer: resolve(universalServer),
       bloodSqlite: resolve(universalSqlite),
+      bloodCrypto: resolve(universalCrypto),
+      bloodSsl: resolve(universalSsl),
     },
   );
 });
 
-test("resignBundle signs yuki-server and libsqlite3.dylib with Hardened Runtime and ZERO JIT entitlements while keeping Node rollback runtime entitlements isolated", async (t) => {
+test("resignBundle signs yuki-server, libsqlite3.dylib, and OpenSSL 3 dylibs with Hardened Runtime and ZERO JIT entitlements while keeping Node rollback runtime entitlements isolated", async (t) => {
   const { NODE_RUNTIME_ENTITLEMENTS, resignBundle } = await import(
     "./mac-release.mjs"
   );
@@ -970,6 +1051,8 @@ test("resignBundle signs yuki-server and libsqlite3.dylib with Hardened Runtime 
     [layout.node("x64"), MACH_O_64_LE],
     [layout.bloodServer, MACH_O_FAT],
     [layout.bloodSqlite, MACH_O_FAT],
+    [layout.bloodCrypto, MACH_O_FAT],
+    [layout.bloodSsl, MACH_O_FAT],
   ]) {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, bytes, { mode: 0o555 });
@@ -987,9 +1070,9 @@ test("resignBundle signs yuki-server and libsqlite3.dylib with Hardened Runtime 
     exec: fakeExec,
   });
 
-  // 4 embedded Mach-O binaries + 1 outer Yuki.app bundle = 5 codesign invocations,
+  // 6 embedded Mach-O binaries + 1 outer Yuki.app bundle = 7 codesign invocations,
   // with outer bundle signed LAST (inside-out signing).
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 7);
   assert.equal(calls.at(-1).args.at(-1), bundle);
 
   const byTarget = new Map(calls.map((c) => [c.args.at(-1), c.args]));
@@ -1006,9 +1089,14 @@ test("resignBundle signs yuki-server and libsqlite3.dylib with Hardened Runtime 
     assert.equal(plist, NODE_RUNTIME_ENTITLEMENTS);
   }
 
-  // Native Blood yuki-server and libsqlite3.dylib MUST have Hardened Runtime + timestamp
-  // and ZERO entitlements (no allow-jit, no allow-unsigned-executable-memory, no disable-library-validation)!
-  for (const bloodTarget of [layout.bloodServer, layout.bloodSqlite]) {
+  // Native Blood yuki-server and sibling dylibs (libsqlite3, libcrypto.3, libssl.3) MUST have
+  // Hardened Runtime + timestamp and ZERO entitlements!
+  for (const bloodTarget of [
+    layout.bloodServer,
+    layout.bloodSqlite,
+    layout.bloodCrypto,
+    layout.bloodSsl,
+  ]) {
     const bloodArgs = byTarget.get(bloodTarget);
     assert.ok(bloodArgs, `expected codesign for ${bloodTarget}`);
     assert.deepEqual(bloodArgs, [

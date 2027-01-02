@@ -357,6 +357,9 @@ priv fn dt_handle_create(
         // M-065: Auto-queue initial run for each workable executable created task.
         for qi in 0..created_ids.len() {
             let _ = dt_queue_initial_run_tx(db, created_ids[qi], now_ms + qi.to_i64())?
+            if host_sql_has_table(db, "inbox_item") {
+                let _ = domain_inbox_sync_task(db, created_ids[qi], now_ms)?
+            }
         }
 
         let out = std.bytes.Bytes.with_capacity(512)
@@ -511,7 +514,12 @@ priv fn dt_handle_create_subtask(
             line_end += 1
         }
         let first_line = host_str_slice(desc, 0, line_end).trim()
-        let title = if first_line.len() > 64 { "${host_str_slice(first_line, 0, 64)}..." } else { first_line }
+        let title = if first_line.len() > 64 {
+            let cut = first_line.floor_char_boundary(64u64)
+            "${host_str_slice(first_line, 0, cut)}..."
+        } else {
+            first_line
+        }
 
         // Keep parent running with delegated child
         let up = db.prepare("UPDATE task SET runs_with_children = 1, updated_at = ?1 WHERE id = ?2;")?
@@ -556,6 +564,12 @@ priv fn dt_handle_create_subtask(
 
         let _ = domain_tasks_log_activity(db, child_id, .None, "created", "user", .None, .None, "{\"status\":\"todo\"}", .None, now_ms)?
         let _ = dt_queue_initial_run_tx(db, child_id, now_ms)?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_sync_task(db, child_id, now_ms)?
+            // Parent is now a plan task; reconsider any stale pending question and resync its inbox row.
+            let _ = domain_inbox_reconsider_question(db, parent_tid, false, now_ms)?
+            let _ = domain_inbox_sync_task(db, parent_tid, now_ms)?
+        }
         let detail = domain_tasks_encode_detail(db, child_id)? ?? "{}"
         let resp_json = "{\"task\":$detail}"
         host_mutation_dedup_record(db, HostMutationDedupEntry {
@@ -921,11 +935,14 @@ priv fn dt_handle_confirm_draft(
         um.bind_text(3, msg_id)?
         let _ = um.step()?
 
-        // Archive corresponding draft inbox row if present
+        // Archive corresponding draft inbox row if present & sync newly confirmed task
         let arch_ib = db.prepare("UPDATE inbox_item SET archived = 1, snooze_until = NULL WHERE id = ?1 AND archived = 0;")?
         defer arch_ib.finalize_quiet()
         arch_ib.bind_text(1, "draft:$msg_id")?
         let _ = arch_ib.step()?
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_sync_task(db, tid, now_ms)?
+        }
 
         let tdetail = domain_tasks_encode_detail(db, tid)? ?? "{}"
         let mview = dt_encode_message_view(db, msg_id)? ?? "{}"
@@ -934,6 +951,7 @@ priv fn dt_handle_confirm_draft(
             HostWireOutboundEvent { target: "tasks", name: "task:created", data_json: tdetail.clone(), at_ms: now_ms },
             HostWireOutboundEvent { target: "tasks.$tid", name: "task:created", data_json: tdetail, at_ms: now_ms },
             HostWireOutboundEvent { target: "conversations.$conv_id", name: "message:updated", data_json: mview, at_ms: now_ms },
+            HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms },
         ]
         let swarm_bind_tid: Option<str> = if eff_exec_mode == "swarm" { .Some(tid.clone()) } else { .None }
         .Ok((resp, move evs, swarm_bind_tid))
@@ -1027,6 +1045,7 @@ priv fn dt_handle_discard_draft(
         let mview = dt_encode_message_view(db, msg_id)? ?? "{}"
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "conversations.$conv_id", name: "message:updated", data_json: mview.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms },
         ]
         .Ok(("{\"message\":$mview}", move evs))
     }
@@ -1352,10 +1371,18 @@ priv fn dt_handle_update(
             let extra_ids = domain_tasks_propagate_parents_tx(db, now_ms)?
             for ei in 0..extra_ids.len() {
                 let eid = extra_ids[ei]
+                if host_sql_has_table(db, "inbox_item") {
+                    let _ = domain_inbox_reconsider_question(db, eid, false, now_ms)?
+                    let _ = domain_inbox_sync_task(db, eid, now_ms)?
+                }
                 if domain_tasks_encode_detail(db, eid)? is .Some(ed) {
                     extra_changed.push((eid.clone(), ed))
                 }
             }
+        }
+        if host_sql_has_table(db, "inbox_item") {
+            let _ = domain_inbox_reconsider_question(db, tid, false, now_ms)?
+            let _ = domain_inbox_sync_task(db, tid, now_ms)?
         }
         (domain_tasks_encode_detail(db, tid)? ?? "{}", move extra_changed, moved_to_done, reopened_swarm)
     }
@@ -1364,6 +1391,7 @@ priv fn dt_handle_update(
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "inbox", name: "inbox:updated", data_json: "{}", at_ms: now_ms },
             ]
             if moved_to_done {
                 if domain_swarms_mark_done_by_task(db, mut rt, tid, "Task marked done.", now_ms) is .Some(st) {
@@ -1436,7 +1464,9 @@ priv fn dt_handle_delete(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let del_res: Result<bool, ServerError> = try db.with_transaction() {
+        let deleted_parent_id: Option<str> = .None
         if host_db_get_task(db, tid)? is .Some(trow) {
+            deleted_parent_id = trow.parent_id.clone()
             let ref_json = "{\"taskId\":${std.json.encode<str>(trow.id)},\"number\":${trow.number},\"title\":${std.json.encode<str>(trow.title)}}"
             let ch_s = db.prepare("SELECT id FROM task WHERE parent_id = ?1;")?
             defer ch_s.finalize_quiet()
@@ -1462,6 +1492,11 @@ priv fn dt_handle_delete(
         let ok = host_db_delete_task(db, tid)?
         if ok {
             let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
+            if deleted_parent_id is .Some(pid) {
+                if host_sql_has_table(db, "inbox_item") {
+                    let _ = domain_inbox_sync_task(db, pid, now_ms)?
+                }
+            }
         }
         ok
     }
@@ -1477,6 +1512,8 @@ priv fn dt_handle_delete(
     ]
     let _ = dt_stop_task_swarm_post_commit(db, mut rt, tid, true, "task_deleted", now_ms, mut evs)
     let _ = host_api_reap_sessions_for_task(mut rt, tid, "task_deleted")
+    let br_evs = domain_browser_close_scope(db, mut rt, "task", tid, "workspace_closed", now_ms)
+    for bev in move br_evs { evs.push(move bev) }
     .Ok { result_json: json, events: move evs }
 }
 
@@ -1735,6 +1772,19 @@ priv fn dt_handle_set_parent(
             if rc != TASK_MUT_OK && rc != TASK_MUT_ALREADY {
                 return .Err(("invalid_parent", "invalid parent assignment"))
             }
+            if dt_br_check_sibling_tx(db, tid, npid)? is .Err(msg) {
+                return .Err(("invalid_parent", msg))
+            }
+            // Also disallow reparenting a Bug-Reviewed task under a parent that already has other subtasks.
+            if host_sql_exists_1(db, "SELECT 1 FROM task_bug_review WHERE task_id = ?1 AND phase <> 'cancelled' LIMIT 1;", tid)? {
+                let other_s = db.prepare("SELECT 1 FROM task WHERE parent_id = ?1 AND id <> ?2 AND status <> 'cancelled' LIMIT 1;")?
+                defer other_s.finalize_quiet()
+                other_s.bind_text(1, npid)?
+                other_s.bind_text(2, tid)?
+                if other_s.step()? is .Row {
+                    return .Err(("invalid_parent", "Choose one subtask for Bug Review or review the integrated work in its parent."))
+                }
+            }
         }
         if task_row.parent_id != next_parent_id {
             let up = db.prepare("UPDATE task SET parent_id = ?1, updated_at = ?2 WHERE id = ?3;")?
@@ -1777,6 +1827,16 @@ priv fn dt_handle_set_parent(
             pw.end_object()
             let _ = domain_tasks_log_activity(db, tid, .None, "parent", "user", .None, .None, pw.finish(), .None, now_ms)?
             let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
+            if host_sql_has_table(db, "inbox_item") {
+                if next_parent_id is .Some(npid) {
+                    let _ = domain_inbox_reconsider_question(db, npid, false, now_ms)?
+                    let _ = domain_inbox_sync_task(db, npid, now_ms)?
+                }
+                if task_row.parent_id is .Some(opid) {
+                    let _ = domain_inbox_sync_task(db, opid, now_ms)?
+                }
+                let _ = domain_inbox_sync_task(db, tid, now_ms)?
+            }
         }
         let detail = domain_tasks_encode_detail(db, tid)? ?? "{}"
         .Ok((tid, detail))

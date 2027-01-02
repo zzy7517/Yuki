@@ -573,6 +573,16 @@ priv fn pty_serve_after_exit(eof: bool, drained_bytes: u64, elapsed_ns: u64) -> 
     if drained_bytes > 0 { .Drain } else { .Wait }
 }
 
+/// Reads available bytes from non-blocking stdin without blocking the event loop (`#29` #17d).
+/// Returns `.Some(n)` (`n > 0` bytes read, `0` = real EOF) or `.None` on `WouldBlock`/`EINTR`.
+priv fn pty_serve_try_read_stdin(mut stdin_buf: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } {
+    try {
+        .Some(std.sys.Stdio.read_in(mut stdin_buf)?)
+    } catch {
+        err => if err.kind == .WouldBlock || err.is_interrupted() { .None } else { .Some(0u64) },
+    }
+}
+
 priv fn pty_serve_run_session(
     move pty: PtySession,
     mut stdin_buf: std.bytes.Bytes,
@@ -814,13 +824,9 @@ priv fn pty_serve_run_session(
         }
 
         if read_stdin_now && !stdin_eof {
-            let got = try {
-                std.sys.Stdio.read_in(mut stdin_buf)?
-            } catch {
-                std.sys.IoError { .. } => 0u64,
-            }
-            if got == 0 {
-                stdin_eof = true
+            match pty_serve_try_read_stdin(mut stdin_buf) {
+                .Some(0u64) => stdin_eof = true,
+                _ => (),
             }
         }
         continue
@@ -840,6 +846,8 @@ pub fn pty_serve_cli(
     std.sys.Stdio,
 } {
     std.sys.Process.ignore_sigpipe()
+    // Ensure stdin (fd 0) is non-blocking so `!stdin_watched` ticks never stall on blocking `read_in` (`#29` #17d).
+    let _ = PtyFfi.set_nonblocking(0i32, 1i32)
     let stdin_buf = std.bytes.Bytes.with_capacity(4096)
     let discard_to_nl = false
     let stdin_eof = false
@@ -944,13 +952,14 @@ pub fn pty_serve_cli(
                     },
                 }
                 if should_read {
-                    let got = try {
-                        std.sys.Stdio.read_in(mut stdin_buf)?
-                    } catch {
-                        std.sys.IoError { .. } => 0u64,
-                    }
-                    if got == 0 {
-                        stdin_eof = true
+                    match pty_serve_try_read_stdin(mut stdin_buf) {
+                        .Some(0u64) => stdin_eof = true,
+                        .None => {
+                            if !stdin_watched {
+                                std.sys.Clock.sleep(std.time.millis(5))
+                            }
+                        },
+                        .Some(_) => (),
                     }
                 }
                 continue

@@ -120,7 +120,7 @@ pub fn SqliteDb.open(path: str, busy_timeout_ms: i32) -> SqliteDb needs { Sqlite
         fail ServerError.Sqlite { code: timeout_rc, detail: "busy_timeout failed: $msg" }
     }
     try {
-        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA mmap_size = 67108864;")?
     } catch {
         err => {
             SqliteDb.close_quiet(move db)

@@ -18,10 +18,97 @@ priv fn dpl_remote_err_allows_shell_fallback(res: HostApiCallResult) -> bool {
     }
 }
 
+priv const DPL_GH_STATUS_CACHE_TTL_MS: i64 = 30_000i64
+
+priv fn dpl_gh_cache_path(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, "runtime-admin"), "gh-status-cache.json")
+}
+
+/// Computes a non-secret SHA-256 fingerprint of the `gh` binary path & auth-relevant env vars
+/// (`HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`) so
+/// changes to tokens or config dirs immediately invalidate the 30s probe cache without ever
+/// persisting credentials on disk.
+priv fn dpl_gh_env_fingerprint(gh_bin: str) -> str needs { std.sys.Env } {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str(gh_bin)
+    b.push_byte(0u8)
+    let keys: Vec<str> = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"]
+    for i in 0..keys.len() {
+        b.push_str(keys[i])
+        b.push_byte('=')
+        if std.sys.Env.var(keys[i]) is .Some(v) {
+            b.push_str(v)
+        }
+        b.push_byte(0u8)
+    }
+    host_sha256_hex(b.view_of())
+}
+
+priv fn dpl_read_gh_status_cache(data_dir: str, env_hash: str, now_ms: i64) -> Option<str> needs { std.sys.Fs } {
+    if data_dir.is_empty() { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(dpl_gh_cache_path(data_dir))
+    let .Some(raw) = raw_opt else { return .None }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    if (acp_json_opt_i64(doc, "ownerPid") ?? 0i64) != std.os.current_pid().to_i64() {
+        return .None
+    }
+    let at_ms = acp_json_opt_i64(doc, "atMs") ?? -1i64
+    if at_ms < 0i64 || now_ms < at_ms || (now_ms - at_ms) >= DPL_GH_STATUS_CACHE_TTL_MS {
+        return .None
+    }
+    if (acp_json_opt_str(doc, "envHash") ?? "") != env_hash {
+        return .None
+    }
+    let st = acp_json_opt_str(doc, "state") ?? ""
+    if st == "ready" || st == "signed_out" { .Some(st) } else { .None }
+}
+
+priv fn dpl_write_gh_status_cache(data_dir: str, env_hash: str, state: str, now_ms: i64) needs { std.sys.Fs } {
+    if data_dir.is_empty() { return }
+    let parent = std.path.join(data_dir, "runtime-admin")
+    match try std.sys.Fs.lstat(parent) {
+        .Ok(_) => (),
+        .Err(_) => match try std.sys.Fs.create_dir_mode(parent, HOST_DIR_MODE) { .Ok(_) | .Err(_) => () },
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_i64("ownerPid", std.os.current_pid().to_i64())
+    w.field_i64("atMs", now_ms)
+    w.field_str("envHash", env_hash)
+    w.field_str("state", state)
+    w.end_object()
+    let bytes = host_str_bytes(w.finish())
+    match try std.sys.Fs.write_atomic(dpl_gh_cache_path(data_dir), bytes.view_of()) { .Ok(_) | .Err(_) => () }
+}
+
+/// Probes local `gh` readiness via `gh auth status` (cached briefly, respecting `GH_TOKEN`,
+/// `GITHUB_TOKEN`, and `GH_CONFIG_DIR`) instead of checking `~/.config/gh/hosts.yml` existence.
+priv fn dpl_probe_local_gh_state(
+    data_dir: str,
+    now_ms: i64,
+) -> (Option<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(gh_bin) = places_find_in_path("gh") else {
+        return (.None, "missing")
+    }
+    let env_hash = dpl_gh_env_fingerprint(gh_bin)
+    if dpl_read_gh_status_cache(data_dir, env_hash, now_ms) is .Some(cached) {
+        return (.Some(gh_bin), cached)
+    }
+    let state = match dpl_run_gh_captured(gh_bin, ["auth", "status"], 10_000u64) {
+        .Ok((0i32, _, _, false)) => "ready",
+        _ => "signed_out",
+    }
+    dpl_write_gh_status_cache(data_dir, env_hash, state, now_ms)
+    (.Some(gh_bin), state)
+}
+
 priv fn dpl_handle_capabilities(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
+    now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let (machine_id, remote) = match dpl_target(db, doc) {
         .Ok(m) => m,
@@ -89,13 +176,7 @@ priv fn dpl_handle_capabilities(
     }
     let home = dpl_home(rt, .None)
     let has_git = places_find_in_path("git").is_some()
-    let has_gh = places_find_in_path("gh").is_some()
-    let gh_state = if !has_gh {
-        "missing"
-    } else {
-        let gh_hosts = std.path.join(std.path.join(std.path.join(home, ".config"), "gh"), "hosts.yml")
-        if std.sys.Fs.exists(gh_hosts) ?? false { "ready" } else { "signed_out" }
-    }
+    let (_, gh_state) = dpl_probe_local_gh_state(rt.subs.data_dir, now_ms)
     let w = std.json.Writer.with_capacity(224)
     w.begin_object()
     w.field_str("flavor", "posix")
@@ -1050,11 +1131,15 @@ priv fn dpl_run_gh_captured(
     gh_bin: str,
     args: Vec<str>,
     timeout_ms: u64,
-) -> Result<(i32, str, str, bool), str> needs { std.sys.Process, std.sys.Clock } {
+) -> Result<(i32, str, str, bool), str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let cmd = std.sys.command(gh_bin)
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i])
     }
+    let env_map = login_env_current_map()
+    let env_pairs: Vec<str> = Vec.with_capacity(env_map.len())
+    env_map.for_each { k, v => env_pairs.push("$k=$v") }
+    cmd.env = .Some(move env_pairs)
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Capture,
@@ -1128,6 +1213,7 @@ priv fn dpl_handle_repos(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
+    now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let (machine_id, remote) = match dpl_target(db, doc) {
         .Ok(m) => m,
@@ -1144,15 +1230,14 @@ priv fn dpl_handle_repos(
             .Err(e) => e,
         }
     }
-    let .Some(gh_bin) = places_find_in_path("gh") else {
+    let (gh_bin_opt, gh_state) = dpl_probe_local_gh_state(rt.subs.data_dir, now_ms)
+    let .Some(gh_bin) = gh_bin_opt else {
         return .Ok {
             result_json: "{\"available\":false,\"reason\":\"gh_missing\"}",
             events: [],
         }
     }
-    let home = places_primary_home(rt.default_cwd)
-    let gh_hosts = std.path.join(std.path.join(std.path.join(home, ".config"), "gh"), "hosts.yml")
-    if !(std.sys.Fs.exists(gh_hosts) ?? false) {
+    if gh_state != "ready" {
         return .Ok {
             result_json: "{\"available\":false,\"reason\":\"gh_signed_out\"}",
             events: [],

@@ -436,15 +436,7 @@ pub fn host_ws_client_encode_frame(
     out.push_byte(mask[1])
     out.push_byte(mask[2])
     out.push_byte(mask[3])
-    for i in 0..n {
-        let mb = match i & 3u64 {
-            0 => mask[0],
-            1 => mask[1],
-            2 => mask[2],
-            _ => mask[3],
-        }
-        out.push_byte(payload[i] ^ mb)
-    }
+    host_ws_push_xor_masked(mut out, payload, mask)
 }
 
 /// Queues a masked client UTF-8 Text frame into `outbox` if within `max_outbox`.
@@ -509,7 +501,7 @@ pub fn host_ws_client_encode_close(
         .Ok(m) => m,
         .Err(_) => [0xA5u8, 0x5Au8, 0x3Cu8, 0xC3u8],
     }
-    let max_r = if reason.len() > 123u64 { 123u64 } else { reason.len() }
+    let max_r = if reason.len() > 123u64 { reason.floor_char_boundary(123u64) } else { reason.len() }
     let body = std.bytes.Bytes.with_capacity(2u64 + max_r)
     body.push_byte(((code >> 8) & 0xFFu16).to_u8())
     body.push_byte((code & 0xFFu16).to_u8())
@@ -1506,17 +1498,25 @@ priv fn relay_bridge_sweep_ctl_timeouts(
     mut pending_ctl_invites: Map<str, PendingCtlInvite>,
     mut pending_ctl_installs: Map<str, i32>,
     mut pending_start_local_fds: Vec<i32>,
+    mut local_srv: Vec<HostRelayServer>,
+    mut dyn: RelayBridgeDynState,
     now_ms: i64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
+    // Keep ctl sweep timeout strictly above caller waits (6s startLocal, 8s invite/install).
     let fds = ctl_conns.keys()
     for i in 0..fds.len() {
         let fd = fds[i]
         let expired = match try ctl_conns.get(fd) {
-            .Ok(cc) => now_ms - cc.opened_at_ms > 5_000i64,
+            .Ok(cc) => now_ms - cc.opened_at_ms > 12_000i64,
             .Err(_) => false,
         }
         if expired {
             if ctl_conns.remove(fd) is .Some(cc) {
+                if !cc.handled {
+                    cc.outbox.push_str(relay_ctl_err_json("ctl_timeout", "relay control request timed out"))
+                    cc.outbox.push_byte('\n')
+                    let _ = relay_flush_outbox(cc.fd, mut cc.outbox)
+                }
                 std.sys.Poll.deregister(mut poll, cc.fd) ?? ()
                 host_fd_close(cc.fd)
             }
@@ -1544,6 +1544,7 @@ priv fn relay_bridge_sweep_ctl_timeouts(
             let _ = pending_ctl_installs.remove(k)
         }
     }
+    let had_start_waiters = !pending_start_local_fds.is_empty()
     let kept_sl: Vec<i32> = []
     for i in 0..pending_start_local_fds.len() {
         let sfd = pending_start_local_fds[i]
@@ -1552,6 +1553,15 @@ priv fn relay_bridge_sweep_ctl_timeouts(
         }
     }
     pending_start_local_fds = kept_sl
+    // If the starter aborted/timed out before local relay confirmed hello-ack, do not leave an orphaned listener.
+    if had_start_waiters && pending_start_local_fds.is_empty() && !dyn.local_srv_confirmed && dyn.active_managed_local && local_srv.len() > 0 {
+        relay_bridge_stop_local_srv(mut local_srv, mut poll)
+        dyn.active_enabled = false
+        dyn.active_managed_local = false
+        dyn.pending_local_start = false
+        dyn.active_advertise_url = ""
+        dyn.active_dial_url = ""
+    }
 }
 
 priv fn relay_bridge_accept_ctl(
@@ -1613,6 +1623,7 @@ pub fn host_relay_run_cli(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Stdio,
 } {

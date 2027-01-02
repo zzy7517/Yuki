@@ -270,7 +270,7 @@ priv fn domain_sess_handle_native_child_detail(
         }
     }
     let after_seq = acp_json_opt_i64(doc, "afterSeq")
-    let stream_target = "sessions.$sid.nativeChild.$ckey"
+    let stream_target = domain_sess_native_child_stream_target(sid, ckey)
 
     if domain_sess_find_live(rt, sid) is .Some(idx) {
         let after_u64: Option<u64> = match after_seq { .Some(v) if v >= 0i64 => .Some(v.to_u64()), _ => .None }
@@ -651,7 +651,7 @@ priv fn domain_sess_handle_breakdown(
                 }
                 domain_sess_push_named_source(mut sources_buf, mut src_count, "disallowed_tools", "injected", d_tools.view_of(), restr)
             }
-            if !has_launch {
+            if !has_launch || src_count == 0u64 {
                 domain_sess_append_baseline_sources(db, rec, mut sources_buf, mut src_count, mut total_chars)
             }
             if acp_json_opt_field(cs_doc, "lastTurn") is .Some(lt) && acp_json_kind_or_null(lt) == .Object {
@@ -841,9 +841,9 @@ priv fn domain_sess_append_baseline_sources(
             _ => 0i64,
         }
     }
-    let has_adhd = rec.purpose != "naming" && match try host_db_get_setting(db, "reply.style") {
-        .Ok(.Some(s)) => s.value.contains("adhd"),
-        _ => false,
+    let has_adhd = rec.purpose != "naming" && match try conv_read_adhd_mode(db) {
+        .Ok(v) => v,
+        .Err(_) => false,
     }
     domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "instructions", "configured", instr_chars, .None, .None, has_adhd)
 
@@ -1067,7 +1067,7 @@ priv fn domain_sess_forward_live_goal(
     objective: str,
     status: str,
     budget: Option<i64>,
-) needs { std.sys.Process, std.sys.Clock } {
+) -> bool needs { std.sys.Process, std.sys.Clock } {
     let op_name = if is_set { "goalSet" } else { "goalClear" }
     let aw = std.json.Writer.with_capacity(160 + objective.len())
     aw.begin_object()
@@ -1080,35 +1080,53 @@ priv fn domain_sess_forward_live_goal(
         aw.end_object()
     }
     aw.end_object()
-    if domain_sess_send_broker_or_remote_control(mut rt, idx, sid, op_name, aw.finish(), 5_000u64).is_none() {
-        let active_turn = rt.sessions[idx].active_turn_id.clone()
-        let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
-        match move b {
-            .Local { client } => {
-                let need_key = if is_set { "controlActions.set" } else { "controlActions.clear" }
-                if client.machine.capabilities.features.contains(need_key) {
-                    let lw = std.json.Writer.with_capacity(128 + objective.len())
-                    lw.begin_object()
-                    lw.field_str("action", if is_set { "set" } else { "clear" })
-                    if is_set { lw.field_str("objective", objective) }
-                    if active_turn is .Some(at) && !at.is_empty() { lw.field_str("turnId", at) }
-                    lw.end_object()
-                    if (try client.control("goal", std.json.Cursor.new(lw.finish()))) is .Err(_) { () }
-                }
-                api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
-            },
-            other => api_restore_backend(mut rt.sessions[idx], move other),
+    let accepted = match domain_sess_send_broker_or_remote_control(mut rt, idx, sid, op_name, aw.finish(), 5_000u64) {
+        .Some(.Ok(res)) => {
+            let kind = ext_str(std.json.Cursor.new(res), "kind")
+            kind != "rejected" && kind != "error"
+        },
+        .Some(.Err(_)) => false,
+        .None => {
+            let active_turn = rt.sessions[idx].active_turn_id.clone()
+            let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+            match move b {
+                .Local { client } => {
+                    let need_key = if is_set { "controlActions.set" } else { "controlActions.clear" }
+                    let local_ok = if client.machine.capabilities.goal && client.machine.capabilities.features.contains(need_key) {
+                        let lw = std.json.Writer.with_capacity(160 + objective.len())
+                        lw.begin_object()
+                        lw.field_str("action", if is_set { "set" } else { "clear" })
+                        if is_set {
+                            lw.field_str("objective", objective)
+                            lw.field_str("status", status)
+                            if budget is .Some(bg) { lw.field_i64("tokenBudget", bg) }
+                        }
+                        if active_turn is .Some(at) && !at.is_empty() { lw.field_str("turnId", at) }
+                        lw.end_object()
+                        (try client.control("goal", std.json.Cursor.new(lw.finish()))).is_ok()
+                    } else { false }
+                    api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
+                    local_ok
+                },
+                other => {
+                    api_restore_backend(mut rt.sessions[idx], move other)
+                    false
+                },
+            }
+        },
+    }
+    if accepted {
+        if is_set {
+            rt.sessions[idx].engine.goal = .Some(objective.clone())
+            rt.sessions[idx].engine.goal_status = .Some(status.clone())
+            rt.sessions[idx].engine.goal_token_budget = budget
+        } else {
+            rt.sessions[idx].engine.goal = .None
+            rt.sessions[idx].engine.goal_status = .None
+            rt.sessions[idx].engine.goal_token_budget = .None
         }
     }
-    if is_set {
-        rt.sessions[idx].engine.goal = .Some(objective.clone())
-        rt.sessions[idx].engine.goal_status = .Some(status.clone())
-        rt.sessions[idx].engine.goal_token_budget = budget
-    } else {
-        rt.sessions[idx].engine.goal = .None
-        rt.sessions[idx].engine.goal_status = .None
-        rt.sessions[idx].engine.goal_token_budget = .None
-    }
+    accepted
 }
 
 priv fn domain_sess_handle_set_goal(
@@ -1138,6 +1156,12 @@ priv fn domain_sess_handle_set_goal(
     if budget is .Some(b) && b < 0i64 {
         return .Err { message: "tokenBudget must be non-negative", problem_code: .Some("invalid_args") }
     }
+    let .Some(idx) = domain_sess_find_live(rt, sid) else {
+        return .Ok { result_json: "{\"set\":false}", events: [] }
+    }
+    if !domain_sess_forward_live_goal(mut rt, idx, sid, true, objective, status, budget) {
+        return .Ok { result_json: "{\"set\":false}", events: [] }
+    }
     let goal_json = domain_sess_encode_goal_json(objective, status, budget)
     let upsert_res: Result<(), ServerError> = try {
         let stmt = db.prepare(
@@ -1160,9 +1184,6 @@ priv fn domain_sess_handle_set_goal(
     }
     if upsert_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-    if domain_sess_find_live(rt, sid) is .Some(idx) {
-        domain_sess_forward_live_goal(mut rt, idx, sid, true, objective, status, budget)
     }
     .Ok {
         result_json: "{\"set\":true}",
@@ -1558,16 +1579,17 @@ priv fn domain_sess_handle_native_file(
     if domain_sess_find_live(rt, sid) is .Some(idx) {
         let live_prof = rt.sessions[idx].open_profile_id.clone()
         let live_nid = rt.sessions[idx].engine.identity.native_id.clone()
+        let is_remote = rt.sessions[idx].backend is .Remote { .. }
         if domain_sess_send_broker_or_remote_rpc(mut rt, idx, sid, "session.nativeUsage", true, 3_000u64) is .Some(.Ok(raw)) {
             let rb = host_str_bytes(raw)
             let rc = std.json.Cursor.new(rb.view_of())
-            if (try rc.next_doc()) is .Ok(.Some(rdoc)) {
+            if (try rc.next_doc()) is .Ok(.Some(rdoc)) && acp_json_kind_or_null(rdoc) == .Object {
                 if acp_json_opt_str(rdoc, "filePath") is .Some(fp) && !fp.is_empty() && !host_str_has_nul(fp) {
                     found_path = .Some(fp)
                 }
             }
         }
-        if found_path.is_none() {
+        if found_path.is_none() && !is_remote {
             let probe_nid = if !live_nid.is_empty() { live_nid } else { match expected_nid { .Some(en) => en.clone(), .None => "" } }
             found_path = domain_sess_probe_local_native_file(rec.runtime, probe_nid, rt.subs.data_dir, live_prof)
         }

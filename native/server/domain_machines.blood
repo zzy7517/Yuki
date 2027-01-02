@@ -447,7 +447,7 @@ priv fn dmach_load_ssh_meta(db: SqliteDb, machine_id: str) -> DmachSshMeta needs
     }
 }
 
-priv fn dmach_cache_ssh_resources(
+pub fn dmach_cache_ssh_resources(
     db: SqliteDb,
     machine_id: str,
     resources_json: str,
@@ -588,6 +588,20 @@ priv fn dmach_encode_machine_view(
     w.finish()
 }
 
+/// Periodic primary machine resource sampler hook (`host_boot_timers_tick`):
+/// samples primary CPU ticks & persists the delta baseline so `MachineView.resources`
+/// reports live `cpu.usedCores`/`percent` without waiting for a manual `machines.resources` call.
+pub fn domain_machines_tick_primary_resources(
+    rt: HostRuntimeState,
+    now_ms: i64,
+) needs { PtyFfi, std.sys.Fs } {
+    let now_ns = if now_ms > 0i64 { now_ms.to_u64() * 1_000_000u64 } else { 0u64 }
+    let base = dmach_load_baseline(rt.subs.data_dir)
+    if dmach_sample_primary_snapshot(mut base, rt.subs.data_dir, now_ms, now_ns).is_some() {
+        dmach_save_baseline(rt.subs.data_dir, base)
+    }
+}
+
 priv fn dmach_encode_machine_list(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -597,6 +611,9 @@ priv fn dmach_encode_machine_list(
     let base = dmach_load_baseline(rt.subs.data_dir)
     let now_ns = if now_ms > 0i64 { now_ms.to_u64() * 1_000_000u64 } else { 0u64 }
     let primary_snap = dmach_sample_primary_snapshot(mut base, rt.subs.data_dir, now_ms, now_ns)
+    if primary_snap.is_some() {
+        dmach_save_baseline(rt.subs.data_dir, base)
+    }
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_byte('[')
     let emitted: u64 = 0
@@ -687,61 +704,174 @@ priv fn dmach_lookup_session_meta(
     .Some((agent_id, agent_name, task_id, task_number, task_title, conv_id, conv_title))
 }
 
+/// Loads a single primary session row from SQLite for a live in-memory session (`rt.sessions`).
+priv fn dmach_load_live_session_info(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    sid: str,
+    fallback_agent_id: str,
+    primary_machine_id: str,
+) -> Option<DmachSessionInfo> needs { SqliteFfi } {
+    let mem_running = false
+    let mem_provider = ""
+    let mem_task_id: Option<str> = .None
+    let mem_conv_id: Option<str> = .None
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == sid {
+            mem_running = rt.sessions[i].active_turn_id.is_some()
+            mem_provider = rt.sessions[i].provider.clone()
+            mem_task_id = match rt.sessions[i].task_id { .Some(t) => .Some(t.clone()), .None => .None }
+            mem_conv_id = match rt.sessions[i].conversation_id { .Some(c) => .Some(c.clone()), .None => .None }
+            break
+        }
+    }
+    let row_opt: Option<DmachSessionInfo> = match (try {
+        let stmt = db.prepare(
+            "SELECT s.runtime, s.agent_id, a.name, a.machine_id, s.task_id, t.number, t.title,
+                    s.conversation_id, c.name, s.cwd, s.created_at
+             FROM session s
+             LEFT JOIN agent a ON a.id = s.agent_id
+             LEFT JOIN task t ON t.id = s.task_id
+             LEFT JOIN conversation c ON c.id = s.conversation_id
+             WHERE s.id = ?1 LIMIT 1;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, sid)?
+        match stmt.step()? {
+            .Row => {
+                let ag_mid = stmt.column_text_opt(3)?
+                let on_primary = match ag_mid {
+                    .None => true,
+                    .Some(m) => m.is_empty() || m == "primary" || m == primary_machine_id,
+                }
+                if !on_primary {
+                    Option<DmachSessionInfo>.None
+                } else {
+                    let task_id = stmt.column_text_opt(4)?
+                    let conv_id: Option<str> = if task_id.is_none() { stmt.column_text_opt(7)? } else { .None }
+                    let conv_title: Option<str> = if task_id.is_none() { stmt.column_text_opt(8)? } else { .None }
+                    let running = mem_running || match task_id {
+                        .Some(tid) => host_api_has_active_turn_for_task(rt, tid),
+                        .None => match conv_id {
+                            .Some(cid) => host_api_has_active_turn_for_conversation(rt, cid),
+                            .None => false,
+                        },
+                    }
+                    Option.Some(DmachSessionInfo {
+                        session_id: sid.clone(),
+                        host_id: sid.clone(),
+                        runtime_id: stmt.column_text(0)?,
+                        agent_id: stmt.column_text_opt(1)?,
+                        agent_name: stmt.column_text_opt(2)?,
+                        task_id,
+                        task_number: stmt.column_i64_opt(5)?,
+                        task_title: stmt.column_text_opt(6)?,
+                        conversation_id: conv_id,
+                        conversation_title: conv_title,
+                        cwd: stmt.column_text_opt(9)?,
+                        running,
+                        started_at: stmt.column_i64(10),
+                        memory_bytes: .None,
+                        cpu_cores: -1.0,
+                        process_count: .None,
+                        memory_kind: "unavailable",
+                        quality: "unavailable",
+                        shared: false,
+                    })
+                }
+            },
+            .Done => Option<DmachSessionInfo>.None,
+        }
+    }) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if row_opt is .Some(info) {
+        return .Some(info)
+    }
+    if !fallback_agent_id.is_empty() {
+        if (try host_sql_query_opt_text_1(db, "SELECT machine_id FROM agent WHERE id = ?1 LIMIT 1;", fallback_agent_id)) is .Ok(.Some(m)) {
+            if !m.is_empty() && m != "primary" && m != primary_machine_id {
+                return .None
+            }
+        }
+    }
+    .Some(DmachSessionInfo {
+        session_id: sid.clone(),
+        host_id: sid.clone(),
+        runtime_id: mem_provider,
+        agent_id: if fallback_agent_id.is_empty() { .None } else { .Some(fallback_agent_id.clone()) },
+        agent_name: .None,
+        task_id: match mem_task_id { .Some(t) => .Some(t.clone()), .None => .None },
+        task_number: .None,
+        task_title: .None,
+        conversation_id: if mem_task_id.is_none() { mem_conv_id } else { .None },
+        conversation_title: .None,
+        cwd: .None,
+        running: mem_running,
+        started_at: 0i64,
+        memory_bytes: .None,
+        cpu_cores: -1.0,
+        process_count: .None,
+        memory_kind: "unavailable",
+        quality: "unavailable",
+        shared: false,
+    })
+}
+
+/// Sources direct primary sessions exclusively from live in-memory `rt.sessions` via
+/// `host_api_live_session_pids` (exact child PIDs across Linux & macOS; never resurrects
+/// dead historical `retired = 0` DB rows, `#30` #9).
 priv fn dmach_load_active_sessions(
     db: SqliteDb,
     rt: HostRuntimeState,
     primary_machine_id: str,
-) -> Vec<DmachSessionInfo> needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT s.id, s.runtime, s.agent_id, a.name, s.task_id, t.number, t.title,
-                s.conversation_id, c.name, s.cwd, s.created_at
-         FROM session s
-         LEFT JOIN agent a ON a.id = s.agent_id
-         LEFT JOIN task t ON t.id = s.task_id
-         LEFT JOIN conversation c ON c.id = s.conversation_id
-         WHERE s.retired = 0
-           AND (a.machine_id IS NULL OR a.machine_id = ?1 OR a.machine_id = 'primary')
-         ORDER BY s.updated_at DESC
-         LIMIT 64;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, primary_machine_id)?
+) -> (Vec<DmachSessionInfo>, Vec<Option<u32>>) needs { SqliteFfi } {
     let out: Vec<DmachSessionInfo> = []
-    while stmt.step()? is .Row {
-        let sid = stmt.column_text(0)?
-        let task_id = stmt.column_text_opt(4)?
-        let conv_id: Option<str> = if task_id.is_none() { stmt.column_text_opt(7)? } else { .None }
-        let conv_title: Option<str> = if task_id.is_none() { stmt.column_text_opt(8)? } else { .None }
-        let running = match task_id {
-            .Some(tid) => host_api_has_active_turn_for_task(rt, tid),
-            .None => match conv_id {
-                .Some(cid) => host_api_has_active_turn_for_conversation(rt, cid),
-                .None => false,
-            },
+    let pids: Vec<Option<u32>> = []
+    let seen_sids: Set<str> = Set.new()
+
+    let live_pids = host_api_live_session_pids(rt)
+    for i in 0..live_pids.len() {
+        let (sid, aid, cpid) = live_pids[i]
+        if !seen_sids.insert(sid.clone()) { continue }
+        if dmach_load_live_session_info(db, rt, sid, aid, primary_machine_id) is .Some(info) {
+            pids.push(.Some(cpid))
+            out.push(info)
         }
-        out.push(DmachSessionInfo {
-            session_id: sid.clone(),
-            host_id: sid,
-            runtime_id: stmt.column_text(1)?,
-            agent_id: stmt.column_text_opt(2)?,
-            agent_name: stmt.column_text_opt(3)?,
-            task_id,
-            task_number: stmt.column_i64_opt(5)?,
-            task_title: stmt.column_text_opt(6)?,
-            conversation_id: conv_id,
-            conversation_title: conv_title,
-            cwd: stmt.column_text_opt(9)?,
-            running,
-            started_at: stmt.column_i64(10),
-            memory_bytes: .None,
-            cpu_cores: -1.0,
-            process_count: .None,
-            memory_kind: "unavailable",
-            quality: "unavailable",
-            shared: false,
-        })
     }
-    out
+    (move out, move pids)
+}
+
+/// Merges broker-reported sessions and direct local sessions, deduplicating by BOTH `host_id`
+/// and `session_id` so a broker session (whose `session_id` is the broker ID and `host_id` is
+/// the host SQLite session ID) is never duplicated alongside a direct row.
+priv fn dmach_merge_sessions(
+    move broker_sessions: Vec<DmachSessionInfo>,
+    move direct_sessions: Vec<DmachSessionInfo>,
+) -> Vec<DmachSessionInfo> {
+    let seen_keys: Set<str> = Set.new()
+    let merged: Vec<DmachSessionInfo> = []
+    for item in move broker_sessions {
+        let dup_s = !item.session_id.is_empty() && seen_keys.contains(item.session_id)
+        let dup_h = !item.host_id.is_empty() && seen_keys.contains(item.host_id)
+        if !dup_s && !dup_h {
+            if !item.session_id.is_empty() { let _ = seen_keys.insert(item.session_id.clone()) }
+            if !item.host_id.is_empty() { let _ = seen_keys.insert(item.host_id.clone()) }
+            merged.push(move item)
+        }
+    }
+    for item in move direct_sessions {
+        let dup_s = !item.session_id.is_empty() && seen_keys.contains(item.session_id)
+        let dup_h = !item.host_id.is_empty() && seen_keys.contains(item.host_id)
+        if !dup_s && !dup_h {
+            if !item.session_id.is_empty() { let _ = seen_keys.insert(item.session_id.clone()) }
+            if !item.host_id.is_empty() { let _ = seen_keys.insert(item.host_id.clone()) }
+            merged.push(move item)
+        }
+    }
+    dmach_sort_sessions(mut merged)
+    merged
 }
 
 priv fn dmach_sort_sessions(mut rows: Vec<DmachSessionInfo>) {
@@ -849,9 +979,11 @@ priv fn dmach_write_session_row(
 }
 
 /// Attributes live direct child process trees from `proc_table` to active primary sessions using
-/// `broker_read_cgroup_session_usage` and `broker_attribute_trees_exclusive` (never discarding `proc_table`).
+/// tracked child PIDs across BOTH Linux and macOS (with Linux `/proc/<pid>/cwd` fallback for
+/// PID-less entries), `broker_read_cgroup_session_usage`, and `broker_attribute_trees_exclusive`.
 priv fn dmach_enrich_direct_sessions_from_proc_table(
     mut sessions: Vec<DmachSessionInfo>,
+    session_pids: Vec<Option<u32>>,
     proc_table: Map<u32, SysmonProcEntry>,
     mut base: DmachResourceBaseline,
     now_ns: u64,
@@ -864,10 +996,22 @@ priv fn dmach_enrich_direct_sessions_from_proc_table(
     let is_linux = std.os.target() is .Linux
     let is_macos = std.os.target() is .MacOs
 
-    // Collect direct children of this host process and match each to an active session by Linux `/proc/<pid>/cwd`.
+    let claimed_pids: Set<u32> = Set.new()
+    let need_cwd_fallback = false
+    for i in 0..sessions.len() {
+        let p_opt: Option<u32> = if i < session_pids.len() { session_pids[i] } else { .None }
+        if p_opt is .Some(cpid) && cpid > 0u32 {
+            let _ = claimed_pids.insert(cpid)
+        } else {
+            need_cwd_fallback = true
+        }
+    }
+
+    // Collect unclaimed direct children of this host by `/proc/<pid>/cwd` only when needed on Linux.
     let child_by_cwd: Map<str, Vec<SysmonProcId>> = Map.new()
-    if is_linux {
+    if need_cwd_fallback && is_linux {
         for pid in proc_table.keys_view() {
+            if claimed_pids.contains(pid) { continue }
             let .Some(entry) = proc_table.get_view(pid) else { continue }
             if entry.ppid != own_pid { continue }
             if (try std.sys.Fs.resolve("/proc/${pid.to_u64()}/cwd")) is .Ok(cwd_path) {
@@ -881,15 +1025,22 @@ priv fn dmach_enrich_direct_sessions_from_proc_table(
 
     let targets: Vec<BrokerTreeTarget> = Vec.with_capacity(sessions.len())
     for i in 0..sessions.len() {
-        let roots: Vec<SysmonProcId> = match sessions[i].cwd {
-            .Some(cwd) if !cwd.is_empty() => {
-                let norm = host_trim_trailing_slash(cwd)
-                match child_by_cwd.get_view(norm) {
-                    .Some(pids) => pids.to_owned(),
-                    .None => [],
-                }
+        let p_opt: Option<u32> = if i < session_pids.len() { session_pids[i] } else { .None }
+        let roots: Vec<SysmonProcId> = match p_opt {
+            .Some(cpid) if cpid > 0u32 => match proc_table.get_view(cpid) {
+                .Some(entry) => [entry.id],
+                .None => [],
             },
-            _ => [],
+            _ => match sessions[i].cwd {
+                .Some(cwd) if !cwd.is_empty() => {
+                    let norm = host_trim_trailing_slash(cwd)
+                    match child_by_cwd.get_view(norm) {
+                        .Some(pids) => pids.to_owned(),
+                        .None => [],
+                    }
+                },
+                _ => [],
+            },
         }
         targets.push(BrokerTreeTarget {
             session_id: sessions[i].session_id.clone(),
@@ -1163,6 +1314,10 @@ priv fn dmach_handle_resources(
         .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
     }
 
+    let resolved_primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
     let machine_opt = match try host_db_get_machine(db, machine_id) {
         .Ok(m) => m,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1220,11 +1375,8 @@ priv fn dmach_handle_resources(
     if proc_table.len() == 0u64 {
         warnings.push("process_table_unavailable")
     }
-    let direct_sessions = match try dmach_load_active_sessions(db, rt, machine_id) {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let tree_warns = dmach_enrich_direct_sessions_from_proc_table(mut direct_sessions, proc_table, mut base, now_ns)
+    let (direct_sessions, direct_pids) = dmach_load_active_sessions(db, rt, resolved_primary_id)
+    let tree_warns = dmach_enrich_direct_sessions_from_proc_table(mut direct_sessions, direct_pids, proc_table, mut base, now_ns)
     for i in 0..tree_warns.len() {
         if !host_vec_contains_str(warnings, tree_warns[i]) {
             warnings.push(tree_warns[i].clone())
@@ -1232,20 +1384,9 @@ priv fn dmach_handle_resources(
     }
     dmach_save_baseline(rt.subs.data_dir, base)
 
-    // Merge broker sessions with any direct local sessions not already reported by broker.
-    let seen_ids: Set<str> = Set.new()
-    let merged: Vec<DmachSessionInfo> = []
-    for item in move broker_sessions {
-        if seen_ids.insert(item.session_id.clone()) {
-            merged.push(move item)
-        }
-    }
-    for item in move direct_sessions {
-        if seen_ids.insert(item.session_id.clone()) {
-            merged.push(move item)
-        }
-    }
-    dmach_sort_sessions(mut merged)
+    // Merge broker sessions with any direct local sessions not already reported by broker
+    // (deduplicating by BOTH `host_id` and `session_id`).
+    let merged = dmach_merge_sessions(move broker_sessions, move direct_sessions)
 
     let total_live = merged.len()
     let emit_count = if total_live > DMACH_MAX_SESSION_ROWS { DMACH_MAX_SESSION_ROWS } else { total_live }

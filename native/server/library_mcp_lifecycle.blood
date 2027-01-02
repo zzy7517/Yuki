@@ -32,11 +32,15 @@ pub fn lib_mcp_reject_symlink_path(file_path: str) needs { std.sys.Fs } fails { 
     }
 }
 
-pub fn lib_mcp_mutate_json_file(
+pub fn lib_mcp_mutate_json_file_for(
+    runtime: str,
     file_path: str,
     server_name: str,
     new_def: Option<LibMcpDef>,
 ) needs { std.sys.Fs } fails { ServerError } {
+    let rt = host_ascii_lower(runtime)
+    let is_opencode = rt == "opencode"
+    let container_key = if is_opencode { "mcp" } else { "mcpServers" }
     lib_mcp_reject_symlink_path(file_path)?
     let existing_raw = try {
         std.sys.Fs.read_text(file_path)?
@@ -52,6 +56,8 @@ pub fn lib_mcp_mutate_json_file(
 
     let top_fields: Vec<(str, str)> = []
     let srv_fields: Vec<(str, str)> = []
+    let oc_mcp_extras: Vec<(str, str)> = []
+    let oc_nested_servers = false
     let existing_extras: Vec<(str, str)> = []
     let had_mcp_key = false
     let found_server = false
@@ -65,17 +71,59 @@ pub fn lib_mcp_mutate_json_file(
             match root.next_field()? {
                 .Some(f) => {
                     let k = f.key_str()?
-                    if k == "mcpServers" {
+                    if k == container_key {
                         if f.value.kind()? != .Object {
-                            fail ServerError.InvalidArg { detail: "unreadable_config: mcpServers is not an object in $file_path" }
+                            fail ServerError.InvalidArg { detail: "unreadable_config: $container_key is not an object in $file_path" }
                         }
                         had_mcp_key = true
                         let tbl = f.value
+                        // Detect OpenCode 2's nested `mcp.servers` layout when already present.
+                        if is_opencode {
+                            if acp_json_opt_field(tbl, "servers") is .Some(sv)
+                                && acp_json_kind_or_null(sv) == .Object
+                                && acp_json_opt_field(sv, "command").is_none()
+                                && acp_json_opt_field(sv, "url").is_none()
+                            {
+                                oc_nested_servers = true
+                            }
+                        }
                         loop {
                             match tbl.next_field()? {
                                 .Some(sf) => {
                                     let sk = sf.key_str()?
-                                    if sk == server_name {
+                                    if oc_nested_servers && sk == "servers" {
+                                        let inner = sf.value
+                                        loop {
+                                            match inner.next_field()? {
+                                                .Some(isf) => {
+                                                    let isk = isf.key_str()?
+                                                    if isk == server_name {
+                                                        if found_server || lib_mcp_parse_json_def(isf.value) is .None {
+                                                            fail ServerError.InvalidArg { detail: "unreadable_config: ambiguous server $server_name in $file_path" }
+                                                        }
+                                                        found_server = true
+                                                        let isf_val = isf.value
+                                                        existing_extras = lib_mcp_collect_unmanaged_fields(mut isf_val)
+                                                    } else {
+                                                        let sr = isf.value.raw()?
+                                                        let sb = std.bytes.Bytes.with_capacity(sr.len)
+                                                        sb.push_bytes(sr)
+                                                        srv_fields.push((isk, sb.into_str_lossy()))
+                                                    }
+                                                },
+                                                .None => break,
+                                            }
+                                        }
+                                    } else if oc_nested_servers {
+                                        if sk == server_name && new_def is .None {
+                                            found_server = true
+                                        } else {
+                                            let sr = sf.value.raw()?
+                                            let sb = std.bytes.Bytes.with_capacity(sr.len)
+                                            sb.push_bytes(sr)
+                                            oc_mcp_extras.push((sk, sb.into_str_lossy()))
+                                        }
+                                    } else if sk == server_name {
                                         if found_server || lib_mcp_parse_json_def(sf.value) is .None {
                                             fail ServerError.InvalidArg { detail: "unreadable_config: ambiguous server $server_name in $file_path" }
                                         }
@@ -112,7 +160,7 @@ pub fn lib_mcp_mutate_json_file(
     }
 
     if new_def is .Some(d) {
-        srv_fields.push((server_name.clone(), lib_mcp_encode_json_entry(d, existing_extras)))
+        srv_fields.push((server_name.clone(), lib_mcp_encode_json_entry_for(rt, d, existing_extras)))
         had_mcp_key = true
     } else if !found_server {
         return
@@ -130,12 +178,33 @@ pub fn lib_mcp_mutate_json_file(
     }
     if had_mcp_key {
         if !first_top { out.push_byte(',') }
-        out.push_str("\"mcpServers\":{")
-        for i in 0..srv_fields.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(std.json.encode<str>(srv_fields[i].0))
-            out.push_byte(':')
-            out.push_str(srv_fields[i].1)
+        out.push_str(std.json.encode<str>(container_key))
+        out.push_str(":{")
+        if oc_nested_servers {
+            let first_oc = true
+            for oe in oc_mcp_extras {
+                if !first_oc { out.push_byte(',') }
+                first_oc = false
+                out.push_str(std.json.encode<str>(oe.0))
+                out.push_byte(':')
+                out.push_str(oe.1)
+            }
+            if !first_oc { out.push_byte(',') }
+            out.push_str("\"servers\":{")
+            for i in 0..srv_fields.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(srv_fields[i].0))
+                out.push_byte(':')
+                out.push_str(srv_fields[i].1)
+            }
+            out.push_byte('}')
+        } else {
+            for i in 0..srv_fields.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<str>(srv_fields[i].0))
+                out.push_byte(':')
+                out.push_str(srv_fields[i].1)
+            }
         }
         out.push_byte('}')
     }
@@ -185,6 +254,9 @@ pub fn lib_mcp_mutate_toml_file(
     server_name: str,
     new_def: Option<LibMcpDef>,
 ) needs { std.sys.Fs } fails { ServerError } {
+    if host_ascii_lower(runtime) == "vibe" {
+        fail ServerError.InvalidArg { detail: "vibe's [[mcp_servers]] format is read-only" }
+    }
     lib_mcp_reject_symlink_path(file_path)?
     let existing = match lib_read_optional_text(file_path, "lib_mcp.read_toml")? {
         .Some(t) => t,
@@ -194,6 +266,7 @@ pub fn lib_mcp_mutate_toml_file(
     if probe.refuse_overwrite {
         fail ServerError.InvalidArg { detail: "unreadable_toml: refusing to overwrite $file_path" }
     }
+    let (extra_main, extra_subs) = lib_mcp_toml_extract_unmanaged(existing, server_name)
     let stripped = lib_mcp_toml_strip_server(existing, server_name)
     if new_def is .None && stripped == existing {
         return
@@ -204,7 +277,7 @@ pub fn lib_mcp_mutate_toml_file(
         if out.len() > 0 && out.byte(out.len() - 1) != 10 {
             out.push_byte(10)
         }
-        out.push_str(lib_mcp_format_toml_entry(server_name, d))
+        out.push_str(lib_mcp_format_toml_entry_for(runtime, server_name, d, extra_main, extra_subs))
     }
     match try std.path.parent(file_path) {
         .Ok(parent) => {
@@ -301,7 +374,7 @@ pub fn lib_mcp_sync_server(
                 if t.format == "toml" {
                     lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
                 } else {
-                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                    lib_mcp_mutate_json_file_for(t.runtime, t.file_path, rec.server_name, .None)?
                 }
                 .None
             } catch {
@@ -378,7 +451,7 @@ pub fn lib_mcp_sync_server(
                 if target.format == "toml" {
                     lib_mcp_mutate_toml_file(target.runtime, target.file_path, srv.name, .Some(lib_mcp_clone_def(srv.def)))?
                 } else {
-                    lib_mcp_mutate_json_file(target.file_path, srv.name, .Some(lib_mcp_clone_def(srv.def)))?
+                    lib_mcp_mutate_json_file_for(target.runtime, target.file_path, srv.name, .Some(lib_mcp_clone_def(srv.def)))?
                 }
                 .None
             } catch {
@@ -437,7 +510,7 @@ pub fn lib_mcp_remove_server(
                 if t.format == "toml" {
                     lib_mcp_mutate_toml_file(t.runtime, t.file_path, rec.server_name, .None)?
                 } else {
-                    lib_mcp_mutate_json_file(t.file_path, rec.server_name, .None)?
+                    lib_mcp_mutate_json_file_for(t.runtime, t.file_path, rec.server_name, .None)?
                 }
                 .None
             } catch {

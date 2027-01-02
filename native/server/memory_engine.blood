@@ -148,6 +148,12 @@ pub fn mem_init_schema(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError
         );
         CREATE INDEX IF NOT EXISTS memory_hot_cache_scope_status
             ON memory_hot_cache (scope, status, hit_count DESC, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS memory_hot_cache_ext (
+            id TEXT PRIMARY KEY REFERENCES memory_hot_cache (id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER,
+            superseded_by TEXT
+        );
         CREATE INDEX IF NOT EXISTS memory_events_file_path
             ON memory_events (file_path) WHERE file_path IS NOT NULL;
         CREATE INDEX IF NOT EXISTS memory_events_is_error
@@ -273,7 +279,7 @@ priv fn session_needs_backfill(mem_db: SqliteDb, sid: str, scope: str) -> bool n
     }
 }
 
-priv fn mark_removed_conversations_deleted(mem_db: SqliteDb, host_conv_ids: [str]) needs { SqliteFfi } fails { ServerError } {
+priv fn mark_removed_conversations_deleted(mem_db: SqliteDb, host_conv_ids: Set<str>) needs { SqliteFfi } fails { ServerError } {
     let sel = mem_db.prepare("SELECT id, conversation_id FROM memory_sessions WHERE id LIKE 'conv:%' AND deleted = 0;")?
     let to_delete: Vec<str> = []
     {
@@ -281,7 +287,7 @@ priv fn mark_removed_conversations_deleted(mem_db: SqliteDb, host_conv_ids: [str
         while sel.step()? is .Row {
             let sid = sel.column_text(0)?
             let cid = sel.column_text_opt(1)?
-            let still_present = match cid { .Some(c) => vec_contains_str(host_conv_ids, c), .None => false }
+            let still_present = match cid { .Some(c) => host_conv_ids.contains(c), .None => false }
             if !still_present { to_delete.push(sid) }
         }
     }
@@ -409,24 +415,6 @@ priv fn safe_u16_prefix_len(units: [u16], max_units: u64) -> u64 {
     if take > 0 && units[take - 1] >= 0xD800 && units[take - 1] <= 0xDBFF { take - 1 } else { take }
 }
 
-priv fn hex_val(b: u8) -> i32 {
-    if b >= '0' && b <= '9' { (b - '0').to_i32() }
-    else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i32() }
-    else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i32() }
-    else { -1 }
-}
-
-priv fn parse_hex4(s: str, pos: u64) -> Option<u32> {
-    if pos + 4 > s.len() { return .None }
-    let acc: u32 = 0
-    for k in 0..4 {
-        let d = hex_val(s.byte(pos + k))
-        if d < 0 { return .None }
-        acc = (acc << 4) | d.to_u32()
-    }
-    .Some(acc)
-}
-
 priv fn rebuild_session_index(mem_db: SqliteDb, session_id: str) needs { SqliteFfi } fails { ServerError } {
     let srow: Option<(str, str)> = {
         let sstmt = mem_db.prepare("SELECT scope, title, archived, deleted FROM memory_sessions WHERE id = ?1;")?
@@ -516,75 +504,6 @@ priv fn rebuild_session_index(mem_db: SqliteDb, session_id: str) needs { SqliteF
     let _ = istmt.step()?
 }
 
-// String-aware JSON field extractor (avoids matching key literals inside string values).
-priv fn extract_json_string_field(json: str, key: str) -> Option<str> {
-    let n = json.len()
-    let kl = key.len()
-    let i: u64 = 0
-    while i < n {
-        if json.byte(i) != '"' { i += 1; continue }
-        let s_start = i + 1
-        let p = s_start
-        let has_esc = false
-        while p < n && json.byte(p) != '"' {
-            if json.byte(p) == '\\' && p + 1 < n { has_esc = true; p += 2 } else { p += 1 }
-        }
-        if p >= n { return .None }
-        let s_end = p
-        i = p + 1
-        let key_matches = !has_esc && (s_end - s_start) == kl && (for k in 0..kl {
-            if json.byte(s_start + k) != key.byte(k) { break false }
-        } else { true })
-        if !key_matches { continue }
-        let q = i
-        while q < n && is_json_ws(json.byte(q)) { q += 1 }
-        if q >= n || json.byte(q) != ':' { continue }
-        q += 1
-        while q < n && is_json_ws(json.byte(q)) { q += 1 }
-        if q >= n || json.byte(q) != '"' { continue }
-        q += 1
-        let out = std.bytes.Bytes.new()
-        while q < n {
-            let c = json.byte(q)
-            if c == '"' { return .Some(out.into_str_lossy()) }
-            if c == '\\' && q + 1 < n {
-                let esc = json.byte(q + 1)
-                if esc == 'n' { out.push_byte('\n'); q += 2 }
-                else if esc == 'r' { out.push_byte('\r'); q += 2 }
-                else if esc == 't' { out.push_byte('\t'); q += 2 }
-                else if esc == 'b' { out.push_byte(8); q += 2 }
-                else if esc == 'f' { out.push_byte(12); q += 2 }
-                else if esc == 'u' {
-                    match parse_hex4(json, q + 2) {
-                        .Some(u1) => {
-                            q += 6
-                            if u1 >= 0xD800 && u1 <= 0xDBFF && q + 6 <= n && json.byte(q) == '\\' && json.byte(q + 1) == 'u' {
-                                match parse_hex4(json, q + 2) {
-                                    .Some(u2) => if u2 >= 0xDC00 && u2 <= 0xDFFF {
-                                        let cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00))
-                                        push_utf8_cp(mut out, cp)
-                                        q += 6
-                                    } else {
-                                        push_utf8_cp(mut out, 0xFFFD)
-                                    },
-                                    .None => push_utf8_cp(mut out, 0xFFFD),
-                                }
-                            } else if u1 >= 0xD800 && u1 <= 0xDFFF {
-                                push_utf8_cp(mut out, 0xFFFD)
-                            } else {
-                                push_utf8_cp(mut out, u1)
-                            }
-                        },
-                        .None => { out.push_byte(esc); q += 2 },
-                    }
-                } else { out.push_byte(esc); q += 2 }
-            } else { out.push_byte(c); q += 1 }
-        }
-        return .None
-    }
-    .None
-}
-
 priv struct DecodedEntryPayload {
     role: str
     kind: str
@@ -594,35 +513,283 @@ priv struct DecodedEntryPayload {
     content: str
 }
 
-priv fn decode_entry_payload(raw: str) -> DecodedEntryPayload {
-    if raw.len() > 0 && raw.byte(0) == '{' {
-        let role_raw = extract_json_string_field(raw, "role")
-        let tool_name = extract_json_string_field(raw, "toolName")
-        let is_err = raw.contains("\"isError\":true") || raw.contains("\"is_error\":true")
-        if raw.contains("\"type\":\"toolCall\"") || raw.contains("\"type\": \"toolCall\"") {
-            let tname = extract_json_string_field(raw, "name") ?? tool_name ?? "tool_call"
-            let fp_opt = extract_json_string_field(raw, "file_path")
-            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "filePath") }
-            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "path") }
-            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "target_file") }
-            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "filename") }
-            return DecodedEntryPayload {
-                role: "assistant", kind: "tool_call", tool_name: .Some(tname), file_path: fp_opt, is_error: false, content: raw.clone(),
-            }
+priv struct MemPendingConvEvent {
+    ts: i64
+    order_group: i32
+    sub_order: i64
+    sub_index: u64
+    session_id: str
+    role: str
+    kind: str
+    tool_name: Option<str>
+    file_path: Option<str>
+    is_error: bool
+    content: str
+    source_table: str
+    source_session_id: str
+    source_entry_seq: i64
+    source_revision: i64
+}
+
+priv fn mem_normalize_file_path(raw: str) -> Option<str> {
+    let v = raw.trim()
+    if v.is_empty() || v.len() > 1024u64 { return .None }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 { return .None }
+    }
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    let prev_slash = false
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        let norm = if c == '\\' { '/' } else { c }
+        if norm == '/' {
+            if prev_slash { continue }
+            prev_slash = true
+        } else {
+            prev_slash = false
         }
-        if extract_json_string_field(raw, "text") is .Some(txt) {
-            let (role, kind) = match role_raw {
-                .Some("user") => ("user", "user_msg"),
-                .Some("toolResult") => ("tool", "tool_result"),
-                .Some("tool") => ("tool", "tool_result"),
-                _ => ("assistant", "assistant_msg"),
+        b.push_byte(norm)
+    }
+    let s = b.into_str_lossy()
+    while s.starts_with("./") && s.len() > 2u64 {
+        s = host_str_slice(s, 2u64, s.len())
+    }
+    if s.len() > 1u64 && s.ends_with("/") {
+        s = host_str_slice(s, 0u64, s.len() - 1u64)
+    }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn mem_extract_patch_file_path(text: str) -> Option<str> {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        for pref in ["*** Update File:", "*** Add File:", "*** Delete File:"] {
+            if host_starts_with(ln, pref) {
+                let rest = host_str_slice(ln, pref.len(), ln.len()).trim()
+                if mem_normalize_file_path(rest) is .Some(p) { return .Some(p) }
             }
-            let err_txt = is_err || host_starts_with(txt.trim(), "Error:") || host_starts_with(txt.trim(), "Command failed")
-            let is_err_res = kind == "tool_result" && err_txt
-            return DecodedEntryPayload { role, kind, tool_name, file_path: .None, is_error: is_err_res, content: txt }
         }
     }
-    DecodedEntryPayload { role: "assistant", kind: "assistant_msg", tool_name: .None, file_path: .None, is_error: false, content: raw.clone() }
+    .None
+}
+
+priv fn mem_extract_tool_file_path_from_cursor(args: std.json.Cursor) -> Option<str> {
+    let kind = acp_json_kind_or_null(args)
+    if kind == .Str {
+        let raw_s = acp_json_as_str_opt(args) ?? ""
+        let trimmed = raw_s.trim()
+        if trimmed.starts_with("{") {
+            let sb = host_str_bytes(trimmed)
+            let scur = std.json.Cursor.new(sb.view_of())
+            if (try scur.next_doc()) is .Ok(.Some(sdoc)) && acp_json_kind_or_null(sdoc) == .Object {
+                return mem_extract_tool_file_path_from_cursor(sdoc)
+            }
+        }
+        return mem_extract_patch_file_path(raw_s)
+    }
+    if kind != .Object { return .None }
+    for key in ["file_path", "filePath", "path", "target_file", "targetFile", "filename", "file", "notebook_path"] {
+        if acp_json_opt_str(args, key) is .Some(v) {
+            if mem_normalize_file_path(v) is .Some(p) { return .Some(p) }
+        }
+    }
+    for pkey in ["patch", "input"] {
+        if acp_json_opt_str(args, pkey) is .Some(pt) {
+            if mem_extract_patch_file_path(pt) is .Some(p) { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn mem_detect_tool_result_error(doc: std.json.Cursor, text: str) -> bool {
+    if acp_json_opt_bool(doc, "isError") is .Some(b) { return b }
+    if acp_json_opt_bool(doc, "is_error") is .Some(b) { return b }
+    if acp_json_opt_bool(doc, "error") is .Some(b) { return b }
+    let t = text.trim()
+    host_starts_with(t, "Error:")
+        || host_starts_with(t, "Command failed")
+        || host_starts_with(t, "Exit code ")
+        || host_starts_with(t, "Process exited with code ")
+}
+
+/// Structurally parses a `session_entry.message` JSON payload via `std.json.Cursor`.
+/// Emits all `toolCall`/`tool_use` and `toolResult`/`tool_result` blocks cleanly (never
+/// dumping raw JSON, thinking, or base64 image blocks). Skips `user`/`assistant` text when
+/// `allow_chat_text == false` (normal host DBs where `message` table is authoritative).
+priv fn decode_entry_events(raw: str, allow_chat_text: bool) -> Vec<DecodedEntryPayload> {
+    let out: Vec<DecodedEntryPayload> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '{' {
+        if allow_chat_text && !trimmed.is_empty() {
+            out.push(DecodedEntryPayload {
+                role: "assistant", kind: "assistant_msg", tool_name: .None, file_path: .None, is_error: false, content: raw.clone(),
+            })
+        }
+        return out
+    }
+    let b = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) if acp_json_kind_or_null(d) == .Object => d,
+        _ => return out,
+    }
+    let role_raw = acp_json_opt_str(doc, "role") ?? ""
+
+    // 1. Assistant message with structured `content` array (multi-block tool calls + optional text)
+    if role_raw == "assistant" {
+        if acp_json_opt_field(doc, "content") is .Some(cf) && acp_json_kind_or_null(cf) == .Array {
+            let arr = cf
+            let text_buf = std.bytes.Bytes.new()
+            loop {
+                let .Some(part) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_kind_or_null(part) != .Object { continue }
+                let ptype = acp_json_opt_str(part, "type") ?? ""
+                if ptype == "toolCall" || ptype == "tool_use" {
+                    let tname = (acp_json_opt_str(part, "name") ?? "").trim()
+                    if tname.is_empty() { continue }
+                    let args_opt: Option<std.json.Cursor> = match acp_json_opt_field(part, "arguments") {
+                        .Some(v) => .Some(v),
+                        .None => acp_json_opt_field(part, "input"),
+                    }
+                    let fp_opt: Option<str> = match args_opt {
+                        .Some(af) => mem_extract_tool_file_path_from_cursor(af),
+                        .None => .None,
+                    }
+                    let args_str = match args_opt {
+                        .Some(af) => if acp_json_kind_or_null(af) == .Str {
+                            acp_json_as_str_opt(af) ?? ""
+                        } else {
+                            acp_cursor_raw_str(af) ?? ""
+                        },
+                        .None => "",
+                    }
+                    out.push(DecodedEntryPayload {
+                        role: "assistant",
+                        kind: "tool_call",
+                        tool_name: .Some(tname.clone()),
+                        file_path: fp_opt,
+                        is_error: false,
+                        content: "$tname($args_str)",
+                    })
+                } else if ptype == "text" && allow_chat_text {
+                    let txt = (acp_json_opt_str(part, "text") ?? "").trim()
+                    if !txt.is_empty() {
+                        if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                        text_buf.push_str(txt)
+                    }
+                }
+                // `thinking`, `image`, `redacted_thinking` etc. are intentionally skipped!
+            }
+            if allow_chat_text && text_buf.len() > 0u64 {
+                out.push(DecodedEntryPayload {
+                    role: "assistant", kind: "assistant_msg", tool_name: .None, file_path: .None, is_error: false, content: text_buf.into_str_lossy(),
+                })
+            }
+            return out
+        }
+        // Flat `{role: "assistant", text: "..."}` (minimal fixture without `message` table)
+        if allow_chat_text {
+            if acp_json_opt_str(doc, "text") is .Some(txt) && !txt.trim().is_empty() {
+                out.push(DecodedEntryPayload {
+                    role: "assistant", kind: "assistant_msg", tool_name: .None, file_path: .None, is_error: false, content: txt,
+                })
+            }
+        }
+        return out
+    }
+
+    // 2. Tool result message (`role == "toolResult"` or `"tool"`)
+    if role_raw == "toolResult" || role_raw == "tool" {
+        let tname = acp_json_opt_str(doc, "toolName") ?? acp_json_opt_str(doc, "tool_name") ?? "tool_result"
+        let text_buf = std.bytes.Bytes.new()
+        if acp_json_opt_field(doc, "content") is .Some(cf) && acp_json_kind_or_null(cf) == .Array {
+            let arr = cf
+            loop {
+                let .Some(part) = acp_json_next_elem(mut arr) else { break }
+                if acp_json_kind_or_null(part) != .Object { continue }
+                if (acp_json_opt_str(part, "type") ?? "") != "text" { continue }
+                let txt = (acp_json_opt_str(part, "text") ?? "").trim()
+                if !txt.is_empty() {
+                    if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                    text_buf.push_str(txt)
+                }
+            }
+        } else if acp_json_opt_str(doc, "content") is .Some(cs) && !cs.trim().is_empty() {
+            text_buf.push_str(cs.trim())
+        } else if acp_json_opt_str(doc, "text") is .Some(ts) && !ts.trim().is_empty() {
+            text_buf.push_str(ts.trim())
+        }
+        let body = text_buf.into_str_lossy()
+        if !body.trim().is_empty() {
+            let is_err = mem_detect_tool_result_error(doc, body)
+            out.push(DecodedEntryPayload {
+                role: "tool", kind: "tool_result", tool_name: .Some(tname), file_path: .None, is_error: is_err, content: body,
+            })
+        }
+        return out
+    }
+
+    // 3. Top-level standalone toolCall object (if any legacy row stored `{type:"toolCall", name, arguments}`)
+    if (acp_json_opt_str(doc, "type") ?? "") == "toolCall" {
+        let tname = (acp_json_opt_str(doc, "name") ?? acp_json_opt_str(doc, "toolName") ?? "").trim()
+        if !tname.is_empty() {
+            let args_opt: Option<std.json.Cursor> = match acp_json_opt_field(doc, "arguments") {
+                .Some(v) => .Some(v),
+                .None => acp_json_opt_field(doc, "input"),
+            }
+            let fp_opt = match args_opt {
+                .Some(af) => mem_extract_tool_file_path_from_cursor(af),
+                .None => mem_extract_tool_file_path_from_cursor(doc),
+            }
+            let args_str = match args_opt {
+                .Some(af) => if acp_json_kind_or_null(af) == .Str { acp_json_as_str_opt(af) ?? "" } else { acp_cursor_raw_str(af) ?? "" },
+                .None => "",
+            }
+            out.push(DecodedEntryPayload {
+                role: "assistant", kind: "tool_call", tool_name: .Some(tname.clone()), file_path: fp_opt, is_error: false, content: "$tname($args_str)",
+            })
+        }
+        return out
+    }
+
+    // 4. User message: ONLY emit when `message` table does not exist (`allow_chat_text == true`).
+    //    On real host DBs, `session_entry` user rows contain injected memory prompts & briefings!
+    if role_raw == "user" {
+        if allow_chat_text {
+            let txt_opt: Option<str> = match acp_json_opt_str(doc, "text") {
+                .Some(t) if !t.trim().is_empty() => .Some(t),
+                _ => match acp_json_opt_field(doc, "content") {
+                    .Some(cf) if acp_json_kind_or_null(cf) == .Str => acp_json_as_str_opt(cf),
+                    .Some(cf) if acp_json_kind_or_null(cf) == .Array => {
+                        let arr = cf
+                        let tb = std.bytes.Bytes.new()
+                        loop {
+                            let .Some(part) = acp_json_next_elem(mut arr) else { break }
+                            if acp_json_kind_or_null(part) == .Object && (acp_json_opt_str(part, "type") ?? "") == "text" {
+                                let t = (acp_json_opt_str(part, "text") ?? "").trim()
+                                if !t.is_empty() {
+                                    if tb.len() > 0u64 { tb.push_byte('\n') }
+                                    tb.push_str(t)
+                                }
+                            }
+                        }
+                        let s = tb.into_str_lossy()
+                        if s.is_empty() { .None } else { .Some(s) }
+                    },
+                    _ => .None,
+                },
+            }
+            if txt_opt is .Some(t) && !t.trim().is_empty() {
+                out.push(DecodedEntryPayload {
+                    role: "user", kind: "user_msg", tool_name: .None, file_path: .None, is_error: false, content: t,
+                })
+            }
+        }
+        return out
+    }
+    out
 }
 
 priv struct HostConvRow {
@@ -684,7 +851,7 @@ priv fn mem_conversation_scope(c: HostConvRow, global_leader_conv_id: Option<str
     })
 }
 
-priv fn load_host_conversations(host_db: SqliteDb) -> Vec<HostConvRow> needs { SqliteFfi } fails { ServerError } {
+priv fn mem_host_conv_select_sql(host_db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
     let scope_col = if host_table_has_col(host_db, "conversation", "scope")? { "c.scope" } else { "NULL" }
     let pname_col = if host_table_has_col(host_db, "project", "name")? { "p.name" } else { "NULL" }
     let pdel_col = if host_table_has_col(host_db, "project", "deleted_at")? { "p.deleted_at" } else { "NULL" }
@@ -696,28 +863,46 @@ priv fn load_host_conversations(host_db: SqliteDb) -> Vec<HostConvRow> needs { S
     let has_task_arch = host_table_has_col(host_db, "task", "archived_at")?
     let task_arch_col = if has_task_arch { "et.archived_at" } else { "NULL" }
     let task_join = if has_task_arch { " LEFT JOIN task et ON et.id = c.task_id" } else { "" }
+    "SELECT c.id, $scope_col, c.project_id, $pname_col, p.kind, p.archived, $pdel_col,
+            $task_col, $main_col, c.name, c.archived, $cdel_col, c.created_at, c.updated_at,
+            $swarm_col, $ws_task_col, $task_arch_col
+     FROM conversation c JOIN project p ON p.id = c.project_id$task_join"
+}
 
-    let stmt = host_db.prepare(
-        "SELECT c.id, $scope_col, c.project_id, $pname_col, p.kind, p.archived, $pdel_col,
-                $task_col, $main_col, c.name, c.archived, $cdel_col, c.created_at, c.updated_at,
-                $swarm_col, $ws_task_col, $task_arch_col
-         FROM conversation c JOIN project p ON p.id = c.project_id$task_join;",
-    )?
+priv fn mem_read_host_conv_row(stmt: SqliteStmt) -> HostConvRow needs { SqliteFfi } fails { ServerError } {
+    HostConvRow {
+        id: stmt.column_text(0)?, scope: stmt.column_text_opt(1)?, project_id: stmt.column_text(2)?,
+        project_name: stmt.column_text_opt(3)?, project_kind: stmt.column_text(4)?,
+        project_archived: stmt.column_i64(5) != 0, project_deleted: !stmt.column_is_null(6)?,
+        task_id: stmt.column_text_opt(7)?, is_main: stmt.column_i64(8) != 0, name: stmt.column_text(9)?,
+        archived: stmt.column_i64(10) != 0, deleted: !stmt.column_is_null(11)?,
+        created_at: stmt.column_i64(12), updated_at: stmt.column_i64(13),
+        swarm_id: stmt.column_text_opt(14)?, workspace_task_id: stmt.column_text_opt(15)?,
+        task_archived: !stmt.column_is_null(16)?,
+    }
+}
+
+priv fn load_host_conversations(host_db: SqliteDb) -> Vec<HostConvRow> needs { SqliteFfi } fails { ServerError } {
+    let sql = "${mem_host_conv_select_sql(host_db)?};"
+    let stmt = host_db.prepare(sql)?
     defer stmt.finalize_quiet()
     let rows: Vec<HostConvRow> = []
     while stmt.step()? is .Row {
-        rows.push(HostConvRow {
-            id: stmt.column_text(0)?, scope: stmt.column_text_opt(1)?, project_id: stmt.column_text(2)?,
-            project_name: stmt.column_text_opt(3)?, project_kind: stmt.column_text(4)?,
-            project_archived: stmt.column_i64(5) != 0, project_deleted: !stmt.column_is_null(6)?,
-            task_id: stmt.column_text_opt(7)?, is_main: stmt.column_i64(8) != 0, name: stmt.column_text(9)?,
-            archived: stmt.column_i64(10) != 0, deleted: !stmt.column_is_null(11)?,
-            created_at: stmt.column_i64(12), updated_at: stmt.column_i64(13),
-            swarm_id: stmt.column_text_opt(14)?, workspace_task_id: stmt.column_text_opt(15)?,
-            task_archived: !stmt.column_is_null(16)?,
-        })
+        rows.push(mem_read_host_conv_row(stmt)?)
     }
     rows
+}
+
+priv fn load_host_conversation_by_id(host_db: SqliteDb, conv_id: str) -> Option<HostConvRow> needs { SqliteFfi } fails { ServerError } {
+    if conv_id.is_empty() { return .None }
+    let sql = "${mem_host_conv_select_sql(host_db)?} WHERE c.id = ?1 LIMIT 1;"
+    let stmt = host_db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, conv_id)?
+    match stmt.step()? {
+        .Row => .Some(mem_read_host_conv_row(stmt)?),
+        .Done => .None,
+    }
 }
 
 priv fn query_host_entry_tail(host_db: SqliteDb) -> Option<(i64, str)> needs { SqliteFfi } fails { ServerError } {
@@ -786,16 +971,12 @@ priv fn vec_contains_str(list: [str], val: str) -> bool {
     for i in 0..list.len() { if list[i] == val { return true } }
     false
 }
-priv fn vec_contains_i64(list: [i64], val: i64) -> bool {
-    for i in 0..list.len() { if list[i] == val { return true } }
-    false
-}
 
-priv fn push_unique_entries(src: [HostEntryRow], mut seen: Vec<i64>, mut dst: Vec<HostEntryRow>) {
+priv fn push_unique_entries(src: [HostEntryRow], mut seen: Set<i64>, mut dst: Vec<HostEntryRow>) {
     for i in 0..src.len() {
         let r = src[i]
-        if !vec_contains_i64(seen.slice(0, seen.len()), r.row_id) {
-            seen.push(r.row_id); dst.push(r.clone())
+        if seen.insert(r.row_id) {
+            dst.push(r.clone())
         }
     }
 }
@@ -834,7 +1015,7 @@ pub fn mem_sync_from_host(
     }
 
     let candidates: Vec<HostEntryRow> = []
-    let seen_rids: Vec<i64> = []
+    let seen_rids: Set<i64> = Set.new()
     if through > 0 {
         let limit = if replacement > 0 { MEM_REPAIR_PAGE_ROWS - 1 } else { MEM_REPAIR_PAGE_ROWS }
         let page = load_host_entries_repair_page(host_db, through, limit)?
@@ -844,8 +1025,8 @@ pub fn mem_sync_from_host(
         push_unique_entries(page.slice(0, page.len()), mut seen_rids, mut candidates)
         if replacement > 0 {
             if load_host_entry_at(host_db, replacement)? is .Some(rep) {
-                if !vec_contains_i64(seen_rids.slice(0, seen_rids.len()), rep.row_id) {
-                    seen_rids.push(rep.row_id); candidates.push(rep.clone())
+                if seen_rids.insert(rep.row_id) {
+                    candidates.push(rep.clone())
                 }
             }
         }
@@ -856,22 +1037,22 @@ pub fn mem_sync_from_host(
         push_unique_entries(appends.slice(0, appends.len()), mut seen_rids, mut candidates)
     }
 
-    let host_conv_ids: Vec<str> = []
-    let visible_ids: Vec<str> = []
+    let host_conv_ids: Set<str> = Set.new()
+    let visible_ids: Set<str> = Set.new()
     let backfill_ids: Vec<str> = []
     let before_cursor = if last_rowid < prev.last_rowid { last_rowid } else { prev.last_rowid }
     let synced_events: u64 = 0
     let skipped_duplicates: u64 = 0
-    let touched_sessions: Vec<str> = []
+    let touched_sessions: Set<str> = Set.new()
 
     mem_db.with_transaction() {
         for i in 0..conv_rows.len() {
             let c = conv_rows[i]
-            host_conv_ids.push(c.id.clone())
+            let _ = host_conv_ids.insert(c.id.clone())
             let sid = "conv:${c.id}"
             match mem_conversation_scope(c, global_leader_conv_id) {
                 .Some(scope) => {
-                    visible_ids.push(c.id.clone())
+                    let _ = visible_ids.insert(c.id.clone())
                     if before_cursor > 0 && session_needs_backfill(mem_db, sid, scope)? {
                         backfill_ids.push(c.id.clone())
                     }
@@ -884,50 +1065,101 @@ pub fn mem_sync_from_host(
                 },
             }
         }
-        mark_removed_conversations_deleted(mem_db, host_conv_ids.slice(0, host_conv_ids.len()))?
+        mark_removed_conversations_deleted(mem_db, host_conv_ids)?
 
         for b in 0..backfill_ids.len() {
             let bf = load_host_entries_for_conv(host_db, backfill_ids[b], before_cursor)?
             push_unique_entries(bf.slice(0, bf.len()), mut seen_rids, mut candidates)
         }
 
-        // Order chronologically before assigning sequential memory_events.seq.
-        let ord: Vec<u64> = []
-        for i in 0..candidates.len() { ord.push(i) }
-        ord.sort_by { a, b =>
-            let by_ts = candidates[a].created_at.cmp(candidates[b].created_at)
-            if by_ts != .Equal { return by_ts }
-            candidates[a].row_id.cmp(candidates[b].row_id)
+        let has_msg_table = host_sql_has_table(host_db, "message")
+        let convs_with_messages: Set<str> = Set.new()
+        if has_msg_table {
+            let has_msg_del = host_table_has_col(host_db, "message", "deleted")?
+            let mdel_sql = if has_msg_del { " WHERE COALESCE(deleted, 0) = 0" } else { "" }
+            let mcs = host_db.prepare("SELECT DISTINCT conversation_id FROM message$mdel_sql;")?
+            defer mcs.finalize_quiet()
+            while mcs.step()? is .Row {
+                let cid = mcs.column_text(0)?
+                if !cid.is_empty() { let _ = convs_with_messages.insert(cid) }
+            }
         }
-
+        let pending_conv_events: Vec<MemPendingConvEvent> = []
         let latest_ts: i64 = 0
-        for k in 0..ord.len() {
-            let r = candidates[ord[k]]
+        for ci in 0..candidates.len() {
+            let r = candidates[ci]
             if r.created_at > latest_ts { latest_ts = r.created_at }
             let purpose_ok = match r.purpose { .Some("chat") => true, .Some("task") => true, _ => false }
             let .Some(conv_id) = r.conversation_id else { continue }
-            if !purpose_ok || !vec_contains_str(visible_ids.slice(0, visible_ids.len()), conv_id) { continue }
+            if !purpose_ok || !visible_ids.contains(conv_id) { continue }
             let sid = "conv:$conv_id"
-            let dec = decode_entry_payload(r.message)
+            let decoded = decode_entry_events(r.message, !convs_with_messages.contains(conv_id))
+            for bi in 0..decoded.len() {
+                let dec = decoded[bi]
+                let og: i32 = if dec.kind == "user_msg" { 0i32 }
+                    else if dec.kind == "tool_call" { 1i32 }
+                    else if dec.kind == "tool_result" { 2i32 }
+                    else { 3i32 }
+                pending_conv_events.push(MemPendingConvEvent {
+                    ts: r.created_at,
+                    order_group: og,
+                    sub_order: r.row_id,
+                    sub_index: bi,
+                    session_id: sid.clone(),
+                    role: dec.role.clone(),
+                    kind: dec.kind.clone(),
+                    tool_name: dec.tool_name.clone(),
+                    file_path: dec.file_path.clone(),
+                    is_error: dec.is_error,
+                    content: dec.content.clone(),
+                    source_table: "session_entry",
+                    source_session_id: r.rt_session_id.clone(),
+                    source_entry_seq: r.seq,
+                    source_revision: bi.to_i64(),
+                })
+            }
+        }
+
+        // Collect `message` events (updating independent `message` cursor) and merge-sort
+        // chronologically with `session_entry` tool events BEFORE assigning `memory_events.seq`!
+        mem_collect_messages_tx(
+            host_db, mem_db, visible_ids,
+            backfill_ids.slice(0, backfill_ids.len()), mut pending_conv_events,
+        )?
+
+        let ord: Vec<u64> = Vec.with_capacity(pending_conv_events.len())
+        for i in 0..pending_conv_events.len() { ord.push(i) }
+        ord.sort_by { a, b =>
+            let ea = pending_conv_events[a]
+            let eb = pending_conv_events[b]
+            let by_ts = ea.ts.cmp(eb.ts)
+            if by_ts != .Equal { return by_ts }
+            let by_grp = ea.order_group.cmp(eb.order_group)
+            if by_grp != .Equal { return by_grp }
+            let by_sub = ea.sub_order.cmp(eb.sub_order)
+            if by_sub != .Equal { return by_sub }
+            ea.sub_index.cmp(eb.sub_index)
+        }
+
+        for k in 0..ord.len() {
+            let ev = pending_conv_events[ord[k]]
             if append_memory_event(
-                mem_db, sid, r.created_at, dec.role, dec.kind, dec.tool_name, dec.file_path, dec.is_error, dec.content,
-                "session_entry", r.rt_session_id, r.seq, 0,
+                mem_db, ev.session_id, ev.ts, ev.role, ev.kind, ev.tool_name, ev.file_path, ev.is_error,
+                ev.content, ev.source_table, ev.source_session_id, ev.source_entry_seq, ev.source_revision,
             )? {
                 synced_events += 1
-                if !vec_contains_str(touched_sessions.slice(0, touched_sessions.len()), sid) { touched_sessions.push(sid) }
+                let _ = touched_sessions.insert(ev.session_id.clone())
             } else {
                 skipped_duplicates += 1
             }
         }
 
-        // Sync additional host tables with independent cursors: `message`, `task`, `task_activity` (M-106).
-        let extra_synced = mem_sync_extra_tables_tx(
-            host_db, mem_db, visible_ids.slice(0, visible_ids.len()),
-            backfill_ids.slice(0, backfill_ids.len()), mut touched_sessions,
-        )?
-        synced_events += extra_synced
+        // Sync `task` and `task_activity` with independent cursors (M-106).
+        let task_synced = mem_sync_tasks_and_activity_tx(host_db, mem_db, mut touched_sessions)?
+        synced_events += task_synced
 
-        for i in 0..touched_sessions.len() { rebuild_session_index(mem_db, touched_sessions[i])? }
+        let touched_list = touched_sessions.items_view()
+        for i in 0..touched_list.len() { rebuild_session_index(mem_db, touched_list[i])? }
         write_cursor(
             mem_db, "session_entry",
             MemCursorState { last_rowid, last_token: tail_token.clone(), repair_through: through, repair_next: next_repair },
@@ -944,7 +1176,7 @@ pub fn mem_sync_from_host(
 /// Replay-idempotent ingestion of committed `(session_id, entry_seq)` records directly into `mem_db`.
 pub fn mem_replay_session_entries(mem_db: SqliteDb, entries: [MemReplayEntry]) -> u64 needs { SqliteFfi } fails { ServerError } {
     let inserted_count: u64 = 0
-    let touched: Vec<str> = []
+    let touched: Set<str> = Set.new()
     mem_db.with_transaction() {
         for i in 0..entries.len() {
             let e = entries[i]
@@ -958,37 +1190,47 @@ pub fn mem_replay_session_entries(mem_db: SqliteDb, entries: [MemReplayEntry]) -
                 "session_entry", e.source_session_id, e.source_entry_seq, 0,
             )? {
                 inserted_count += 1
-                if !vec_contains_str(touched.slice(0, touched.len()), sid) { touched.push(sid) }
+                let _ = touched.insert(sid)
             }
         }
-        for i in 0..touched.len() { rebuild_session_index(mem_db, touched[i])? }
+        let touched_list = touched.items_view()
+        for i in 0..touched_list.len() { rebuild_session_index(mem_db, touched_list[i])? }
     }?
     inserted_count
 }
 
-/// Upserts an active L0 hot-cache fact in `scope` (redacting secrets per ADR-0010).
+/// Upserts an active L0 hot-cache fact in `scope` (redacting BOTH key & value per ADR-0010 / PM 142,
+/// normalizing `scope`, and recording `created_at` & `superseded_by`).
 pub fn mem_set_hot_cache(mem_db: SqliteDb, input: MemHotCacheInput) needs { SqliteFfi } fails { ServerError } {
+    let norm_scope = mem_normalize_scope(input.scope)
+    let vars = mem_scope_variants(norm_scope)
+    let clean_key = mem_redact_secrets(input.key).text
     let clean_val = mem_redact_secrets(input.value).text
     mem_db.with_transaction() {
-        {
+        if !vars.is_empty() {
+            let v_ph = build_placeholders(3, vars.len())
+            let key_idx = 3 + vars.len().to_i32()
             let sup = mem_db.prepare(
-                "UPDATE memory_hot_cache SET status = 'superseded', updated_at = ?1
-                 WHERE scope = ?2 AND cache_key = ?3 AND status = 'active';",
+                "UPDATE memory_hot_cache
+                 SET status = 'superseded', superseded_by = ?1, updated_at = ?2
+                 WHERE scope IN ($v_ph) AND cache_key = ?$key_idx AND status = 'active';",
             )?
             defer sup.finalize_quiet()
-            sup.bind_i64(1, input.now_ms)?
-            sup.bind_text(2, input.scope)?
-            sup.bind_text(3, input.key)?
+            sup.bind_text(1, input.id)?
+            sup.bind_i64(2, input.now_ms)?
+            for i in 0..vars.len() { sup.bind_text(3 + i.to_i32(), vars[i])? }
+            sup.bind_text(key_idx, clean_key)?
             let _ = sup.step()?
         }
         let ins = mem_db.prepare(
-            "INSERT INTO memory_hot_cache (id, scope, cache_key, value, source_event_ids, hit_count, status, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', ?6);",
+            "INSERT INTO memory_hot_cache
+             (id, scope, cache_key, value, source_event_ids, hit_count, status, superseded_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', NULL, ?6, ?6);",
         )?
         defer ins.finalize_quiet()
         ins.bind_text(1, input.id)?
-        ins.bind_text(2, input.scope)?
-        ins.bind_text(3, input.key)?
+        ins.bind_text(2, norm_scope)?
+        ins.bind_text(3, clean_key)?
         ins.bind_text(4, clean_val)?
         ins.bind_text(5, input.source_event_ids)?
         ins.bind_i64(6, input.now_ms)?
@@ -1013,16 +1255,7 @@ priv fn build_fts_literal(term: str) -> str {
 }
 
 priv fn escape_like_pattern(term: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(term.len() + 4)
-    b.push_byte('%')
-    for i in 0..term.len() {
-        let c = term.byte(i)
-        if c == 0 { continue }
-        if c == '%' || c == '_' || c == '\\' { b.push_byte('\\') }
-        b.push_byte(c)
-    }
-    b.push_byte('%')
-    b.into_str_lossy()
+    "%${host_escape_like_literal(term)}%"
 }
 
 priv fn build_placeholders(start_idx: i32, count: u64) -> str {
@@ -1042,7 +1275,7 @@ pub fn mem_read_event_text(
     if expanded.len() == 0 { return .None }
     let scopes = build_placeholders(2, expanded.len())
     let stmt = db.prepare(
-        "SELECT CASE WHEN e.has_full_text THEN t.content ELSE e.content END
+        "SELECT CASE WHEN e.has_full_text THEN COALESCE(t.content, e.content) ELSE e.content END
          FROM memory_events e JOIN memory_sessions s ON s.id = e.session_id
          LEFT JOIN memory_event_texts t ON t.event_id = e.id
          WHERE e.id = ?1 AND s.scope IN ($scopes) AND s.archived = 0 AND s.deleted = 0;",
@@ -1067,7 +1300,9 @@ priv fn resolve_exclusion_cutoff(
     let .Some(cur_sid) = current_session_id else { return ExclusionCutoff { exclude_all_current: false, cutoff_seq: 0 } }
     if cur_sid.is_empty() || exclude_recent == 0 { return ExclusionCutoff { exclude_all_current: false, cutoff_seq: 0 } }
     let has_excl = match exclude_source_id { .Some(s) => !s.is_empty(), .None => false }
-    let trig_clause = if has_excl { " AND (source_session_id || ':' || source_entry_seq) != ?2" } else { "" }
+    let trig_clause = if has_excl {
+        " AND (source_session_id || ':' || source_entry_seq) != ?2 AND NOT (source_table = 'message' AND source_session_id = ?2)"
+    } else { "" }
     let has_chat = {
         let s = mem_db.prepare(
             "SELECT 1 FROM memory_events WHERE session_id = ?1 AND kind IN ('user_msg', 'assistant_msg')$trig_clause LIMIT 1;",
@@ -1105,7 +1340,9 @@ priv fn lookup_term_candidates(
     let excl_src_idx: i32 = 0
     if has_excl_src {
         excl_src_idx = next_idx; next_idx += 1
-        extra.push_str(" AND (e.source_session_id || ':' || e.source_entry_seq) != ?$excl_src_idx")
+        extra.push_str(
+            " AND (e.source_session_id || ':' || e.source_entry_seq) != ?$excl_src_idx AND NOT (e.source_table = 'message' AND e.source_session_id = ?$excl_src_idx)",
+        )
     }
 
     let has_cur_sid = match current_session_id {
@@ -1380,7 +1617,7 @@ priv fn mem_format_prompt_note_at(
         .Some(q) => if q.is_empty() { "" } else {
             mem_precheck(mem_db, MemPrecheckOptions {
                 authorized_scopes: opts.authorized_scopes.clone(), query: q.clone(),
-                current_session_id: opts.exclude_session_id.clone(), exclude_source_id: .None,
+                current_session_id: opts.exclude_session_id.clone(), exclude_source_id: opts.exclude_source_id.clone(),
                 exclude_recent: MEM_DEFAULT_EXCLUDE_RECENT, max_clues: opts.precheck_max_clues,
                 max_tokens: opts.precheck_max_tokens,
             })?.text
@@ -1577,7 +1814,7 @@ pub fn mem_run_probe(work_dir: str) -> MemProbeReport needs { SqliteFfi } fails 
 /// CLI entrypoint for `yuki-server memory-probe [--dir <temp-dir>] [--extended]` (always isolated in TempDir).
 pub fn mem_dispatch_probe(
     args: Vec<str>,
-) -> u8 needs { SqliteFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+) -> u8 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio, TlsFfi } {
     let dir_override: Option<str> = .None
     let extended = false
     let idx: u64 = 1
@@ -1623,6 +1860,14 @@ pub fn mem_dispatch_probe(
 
 /// One-time idempotent migration from Node `memory-log.db` tables (`sessions`, `events`,
 /// `session_index`, `hot_cache`, `topic_pointers`) into `memory_*`, normalizing `project-<id>`.
+priv fn mem_parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
 priv fn mem_import_node_legacy_tables(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     if !host_sql_has_table(mem_db, "sessions") { return }
     if mem_read_cursor(mem_db, "node_legacy_migrated")?.last_rowid != 0i64 { return }
@@ -1658,17 +1903,98 @@ priv fn mem_import_node_legacy_tables(mem_db: SqliteDb) needs { SqliteFfi } fail
             defer ins.finalize_quiet()
             while sel.step()? is .Row {
                 let eid = sel.column_i64(0); let content = sel.column_text(9)?; let tool = sel.column_text_opt(6)?
+                let src_table = sel.column_text(10)?
+                let raw_src_id = sel.column_text(11)?
+                let src_rev = sel.column_i64(12)
+                // Match Blood's `(source_table, source_session_id, source_entry_seq, source_revision)` dedup keys!
+                // Node stores `source_id = <msg_id>` for `message`/`task`/`task_activity` (where Blood uses `source_entry_seq = 0`),
+                // and `source_id = "<rt_session_id>:<entry_seq>"` (or `:<sub_idx>`) for `session_entry`.
+                let (src_sid, src_eseq, eff_rev): (str, i64, i64) = if src_table == "message" || src_table == "task" || src_table == "task_activity" {
+                    (raw_src_id.clone(), 0i64, src_rev)
+                } else if src_table == "session_entry" {
+                    let colon1 = host_str_find_byte(raw_src_id, ':', 0u64)
+                    match colon1 {
+                        .Some(c1) => {
+                            let s_part = host_str_slice(raw_src_id, 0u64, c1)
+                            let rest = host_str_slice(raw_src_id, c1 + 1u64, raw_src_id.len())
+                            match host_str_find_byte(rest, ':', 0u64) {
+                                .Some(c2) => {
+                                    let seq_s = host_str_slice(rest, 0u64, c2)
+                                    let sub_s = host_str_slice(rest, c2 + 1u64, rest.len())
+                                    let parsed_seq = (try std.num.parse_i64(seq_s)).ok() ?? sel.column_i64(2)
+                                    let parsed_sub = (try std.num.parse_i64(sub_s)).ok() ?? src_rev
+                                    (s_part, parsed_seq, parsed_sub)
+                                },
+                                .None => {
+                                    let parsed_seq = (try std.num.parse_i64(rest)).ok() ?? sel.column_i64(2)
+                                    (s_part, parsed_seq, src_rev)
+                                },
+                            }
+                        },
+                        .None => (raw_src_id.clone(), sel.column_i64(2), src_rev),
+                    }
+                } else {
+                    (raw_src_id.clone(), sel.column_i64(2), src_rev)
+                }
                 ins.reset()?
                 ins.bind_i64(1, eid)?; ins.bind_text(2, sel.column_text(1)?)?; ins.bind_i64(3, sel.column_i64(2))?
                 ins.bind_i64(4, sel.column_i64(3))?; ins.bind_text(5, sel.column_text(4)?)?; ins.bind_text(6, sel.column_text(5)?)?
                 ins.bind_opt_text(7, tool)?; ins.bind_opt_text(8, sel.column_text_opt(7)?)?; ins.bind_i64(9, sel.column_i64(8))?
-                ins.bind_text(10, content)?; ins.bind_text(11, sel.column_text(10)?)?; ins.bind_text(12, sel.column_text(11)?)?
-                ins.bind_i64(13, sel.column_i64(2))?; ins.bind_i64(14, sel.column_i64(12))?; ins.bind_i64(15, sel.column_i64(13))?
+                ins.bind_text(10, content)?; ins.bind_text(11, src_table)?; ins.bind_text(12, src_sid)?
+                ins.bind_i64(13, src_eseq)?; ins.bind_i64(14, eff_rev)?; ins.bind_i64(15, sel.column_i64(13))?
                 ins.bind_i64(16, sel.column_i64(14))?; ins.bind_i64(17, mem_utf8_to_utf16(content).len().to_i64())?
                 let _ = ins.step()?
-                let tstr = tool ?? ""
-                insert_fts_row(mem_db, "INSERT OR IGNORE INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
-                insert_fts_row(mem_db, "INSERT OR IGNORE INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                // FTS5 rejects `INSERT OR IGNORE` on existing rowid with SQLITE_CONSTRAINT!
+                // Only insert into FTS5 when `memory_events` actually inserted a new row.
+                if mem_db.query_i64("SELECT changes();")? > 0i64 {
+                    let tstr = tool ?? ""
+                    insert_fts_row(mem_db, "INSERT INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                    insert_fts_row(mem_db, "INSERT INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                }
+            }
+        }
+        if host_sql_has_table(mem_db, "event_texts") {
+            let sel = mem_db.prepare("SELECT event_id, content FROM event_texts;")?
+            defer sel.finalize_quiet()
+            let ins = mem_db.prepare("INSERT OR IGNORE INTO memory_event_texts (event_id, content) VALUES (?1, ?2);")?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_i64(1, sel.column_i64(0))?
+                ins.bind_text(2, sel.column_text(1)?)?
+                let _ = ins.step()?
+            }
+        }
+        if host_sql_has_table(mem_db, "meta") {
+            let meta_map: Map<str, str> = Map.new()
+            let msel = mem_db.prepare("SELECT key, value FROM meta;")?
+            {
+                defer msel.finalize_quiet()
+                while msel.step()? is .Row {
+                    meta_map.insert(msel.column_text(0)?, msel.column_text(1)?)
+                }
+            }
+            if meta_map.lookup("sync_cursor:message_rowid") is .Some(v) {
+                if mem_parse_i64_opt(v) is .Some(rid) && rid > 0i64 {
+                    let pend = meta_map.lookup("sync_cursor:message_pending_rowids") ?? "[]"
+                    write_cursor(mem_db, "message", MemCursorState { last_rowid: rid, last_token: pend, repair_through: 0i64, repair_next: 0i64 }, 0i64)?
+                }
+            }
+            if meta_map.lookup("sync_cursor:session_entry_rowid") is .Some(v) {
+                if mem_parse_i64_opt(v) is .Some(rid) && rid > 0i64 {
+                    let tok = meta_map.lookup("sync_cursor:session_entry_token") ?? ""
+                    let rth = match meta_map.lookup("sync_cursor:session_entry_repair_through") { .Some(s) => mem_parse_i64_opt(s) ?? 0i64, .None => 0i64 }
+                    let rnx = match meta_map.lookup("sync_cursor:session_entry_repair_next") { .Some(s) => mem_parse_i64_opt(s) ?? 0i64, .None => 0i64 }
+                    write_cursor(mem_db, "session_entry", MemCursorState { last_rowid: rid, last_token: tok, repair_through: rth, repair_next: rnx }, 0i64)?
+                }
+            }
+            if meta_map.lookup("sync_cursor:task_activity_rowid") is .Some(v) {
+                if mem_parse_i64_opt(v) is .Some(rid) && rid > 0i64 {
+                    let tok = meta_map.lookup("sync_cursor:task_activity_token") ?? ""
+                    let rth = match meta_map.lookup("sync_cursor:task_activity_repair_through") { .Some(s) => mem_parse_i64_opt(s) ?? 0i64, .None => 0i64 }
+                    let rnx = match meta_map.lookup("sync_cursor:task_activity_repair_next") { .Some(s) => mem_parse_i64_opt(s) ?? 0i64, .None => 0i64 }
+                    write_cursor(mem_db, "task_activity", MemCursorState { last_rowid: rid, last_token: tok, repair_through: rth, repair_next: rnx }, 0i64)?
+                }
             }
         }
         if host_sql_has_table(mem_db, "session_index") {

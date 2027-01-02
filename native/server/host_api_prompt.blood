@@ -27,15 +27,6 @@ pub const HOST_ADHD_STYLE: str = "## Default reply style (i-have-adhd)\nUse this
 priv const HOST_BRIEFING_BACKGROUND: str = "(The above is background: handled already, or not for you. Answer only the message below, unless it asks you to take up something above.)"
 priv const HOST_BRIEFING_FRESH: str = "(This answer runs in a session that holds none of the conversation below: it is a new one — the runtime changed, the context was cleared, the conversation was rewound, or you were woken in a conversation that had already begun. What follows is the recent conversation, replayed for you; what went on inside any earlier session, such as the tool calls it made, is not part of it. A line of yours below is what you said then, not something said to you now.)"
 
-pub fn prompt_utf8_prefix(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes { return s.clone() }
-    let cut = max_bytes
-    while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
-        cut -= 1u64
-    }
-    host_str_slice(s, 0u64, cut)
-}
-
 // ============================================================================
 // Section 3: Shared `Attachments.tell()` (`M-094` · `apps/host/src/attachments.ts`)
 // ============================================================================
@@ -674,7 +665,7 @@ pub fn host_build_briefing(
         let to_ann = prompt_briefing_addressee(db, mut name_cache, row, active_rows, me_id)
         let clipped = if row.text.len() > HOST_BRIEFING_MAX_TEXT {
             let suffix = if is_report { "... (truncated; call get_task for full output)" } else { "..." }
-            "${prompt_utf8_prefix(row.text, HOST_BRIEFING_MAX_TEXT)}$suffix"
+            "${host_utf8_prefix(row.text, HOST_BRIEFING_MAX_TEXT)}$suffix"
         } else {
             row.text.clone()
         }
@@ -784,7 +775,7 @@ priv fn prompt_handoff_row_body(row: HostBriefingRow, file_lines: Vec<str>) -> s
                     let fpath = ""
                     if acp_json_opt_field(call, "input") is .Some(inp) && acp_json_kind_or_null(inp) == .Object {
                         let raw_p = acp_json_opt_str(inp, "file_path") ?? acp_json_opt_str(inp, "path") ?? ""
-                        if !raw_p.is_empty() { fpath = " ${prompt_utf8_prefix(raw_p, 200u64)}" }
+                        if !raw_p.is_empty() { fpath = " ${host_utf8_prefix(raw_p, 200u64)}" }
                     }
                     parts.push("[$cname$failed]$fpath")
                 }
@@ -833,8 +824,7 @@ pub fn host_build_project_handoff(
             if !has_msg && left > 64i64 {
                 let marker = "\n[Message truncated]\n"
                 let half = ((left - marker.len().to_i64()) / 2i64).to_u64()
-                let tail_start = if line.len() > half { line.len() - half } else { 0u64 }
-                lines_rev.push("${prompt_utf8_prefix(line, half)}$marker${host_str_slice(line, tail_start, line.len())}")
+                lines_rev.push("${host_utf8_prefix(line, half)}$marker${host_utf8_suffix(line, half)}")
             }
             has_more = true
             break
@@ -937,8 +927,7 @@ pub fn host_build_message_handoff(
             if kept_rev.is_empty() && left > 64i64 {
                 let marker = "\n[Message truncated]\n"
                 let half = ((left - marker.len().to_i64()) / 2i64).to_u64()
-                let tail_start = if entry.len() > half { entry.len() - half } else { 0u64 }
-                kept_rev.push("${prompt_utf8_prefix(entry, half)}$marker${host_str_slice(entry, tail_start, entry.len())}")
+                kept_rev.push("${host_utf8_prefix(entry, half)}$marker${host_utf8_suffix(entry, half)}")
             }
             omitted = true
             break
@@ -1077,11 +1066,16 @@ pub struct HostComposedTurnPrompt {
     pub facts_delta_snaps: Vec<DtFactsCursorSnap>
     pub shared_reports_cursor: Option<(str, str, i64, str)>
     pub cwd_changed: bool
+    pub trigger_text: str = ""
+    pub facts_delta_chars: i64 = 0i64
+    pub shared_reports_chars: i64 = 0i64
+    pub rust_note_chars: i64 = 0i64
+    pub memory_note_chars: i64 = 0i64
 }
 
 /// Computes the full live memory prompt note (EverOS/Mastra + 4-table sync + L0/L1 + 0-token precheck)
 /// via `domain_memory_prompt_note` (`M-104`).
-pub fn host_api_live_memory_note(
+priv fn host_api_live_memory_note(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     scopes: Vec<str>,
@@ -1090,18 +1084,23 @@ pub fn host_api_live_memory_note(
     query: str,
     fresh: bool,
     now_ms: i64,
+    long_term_scopes: Vec<str> = [],
+    long_term_query: Option<str> = .None,
+    include_precheck: bool = true,
 ) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
-    if scopes.is_empty() { return "" }
+    if scopes.is_empty() && long_term_scopes.is_empty() { return "" }
     domain_memory_prompt_note(
         db,
         rt.subs.data_dir,
         MemDomainPromptNoteOptions {
             authorized_scopes: scopes.clone(),
+            long_term_scopes: long_term_scopes.clone(),
+            long_term_query: long_term_query.clone(),
             exclude_session_id: exclude_session_id.clone(),
             exclude_source_id: exclude_source_id.clone(),
             query: query.clone(),
             fresh,
-            include_precheck: true,
+            include_precheck,
             max_chars: 4_000u64,
             precheck_max_clues: 6u32,
             precheck_max_tokens: 600u32,
@@ -1271,20 +1270,25 @@ pub fn host_compose_chat_turn_prompt(
             facts_delta_snaps: [],
             shared_reports_cursor: .None,
             cwd_changed,
+            trigger_text: trigger.text.clone(),
         }
     }
 
     // Non-verbatim enrichments: Rust prompt note, `<project_facts_delta>`, `SharedReports`, `domain_memory_prompt_note`.
     let prefix = std.bytes.Bytes.with_capacity(512)
+    let rust_note_chars: i64 = 0i64
     if rust_res.prompt_note is .Some(rnote) && !rnote.is_empty() {
+        rust_note_chars = rnote.len().to_i64()
         prefix.push_str(rnote)
         prefix.push_str("\n\n")
     }
 
     let facts_snaps: Vec<DtFactsCursorSnap> = []
+    let facts_delta_chars: i64 = 0i64
     if is_global_leader && trigger.author == "user" {
         if (try dt_orch_build_facts_delta(db, conv_id, now_ms)) is .Ok(.Some(dig)) {
             if !dig.text.is_empty() {
+                facts_delta_chars = dig.text.len().to_i64()
                 prefix.push_str(dig.text)
                 prefix.push_str("\n\n")
             }
@@ -1293,16 +1297,22 @@ pub fn host_compose_chat_turn_prompt(
     }
 
     let reports_cursor: Option<(str, str, i64, str)> = .None
+    let shared_reports_chars: i64 = 0i64
     if !is_swarm_worker && !conv.project_id.is_empty() {
         if (try dt_orch_shared_reports_for(db, conv.project_id, agent.id, conv_id, trigger.seq, now_ms)) is .Ok(.Some(rd)) {
-            if !rd.text.is_empty() { prefix.push_str(rd.text) }
+            if !rd.text.is_empty() {
+                shared_reports_chars = rd.text.len().to_i64()
+                prefix.push_str(rd.text)
+            }
             reports_cursor = .Some((conv.project_id.clone(), agent.id.clone(), rd.seen_at, rd.seen_id))
         }
     }
 
+    let memory_note_chars: i64 = 0i64
     let is_channel_msg = host_json_has_non_null_field(trigger.data_json, "channel")
     if trigger.author == "user" && !is_channel_msg {
         if memory_note_override is .Some(mn) && !mn.is_empty() {
+            memory_note_chars = mn.len().to_i64()
             prefix.push_str(mn)
         }
     }
@@ -1320,6 +1330,11 @@ pub fn host_compose_chat_turn_prompt(
         facts_delta_snaps: facts_snaps,
         shared_reports_cursor: reports_cursor,
         cwd_changed,
+        trigger_text: trigger.text.clone(),
+        facts_delta_chars,
+        shared_reports_chars,
+        rust_note_chars,
+        memory_note_chars,
     }
 }
 
@@ -1732,16 +1747,19 @@ pub fn api_note_task_output_events(
     }
 }
 
-/// Pre-fetches the live `domain_memory_prompt_note` for a queued chat reply (`M-104`).
+/// Pre-fetches the live `domain_memory_prompt_note` for a queued chat reply (`M-104`, `#40` Sec 6 / `#60` #2).
+/// Delegates scope & privacy resolution to canonical `mem_resolve_prompt_scopes_for_reply`,
+/// skips busy sessions, non-user messages, channel messages, and verbatim runtime slash commands.
 pub fn api_prefetch_reply_memory(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     reply_id: str,
     at: i64,
 ) -> Option<str> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
-    let row_res: Result<Option<(str, str, str, str, str, Option<str>, Option<str>, i64)>, ServerError> = try {
+    let row_res: Result<Option<(str, str, str, str, str, str, Option<str>, i64)>, ServerError> = try {
         let q = db.prepare(
-            "SELECT m.conversation_id, m.agent_id, u.id, u.author, u.text, c.project_id, p.session_id, COALESCE(p.last_seq, 0)
+            "SELECT m.conversation_id, m.agent_id, u.id, u.author, u.text, COALESCE(u.data, '{}'),
+                    p.session_id, COALESCE(p.last_seq, 0)
              FROM message m JOIN message u ON u.id = m.reply_to_id AND u.conversation_id = m.conversation_id
              JOIN conversation c ON c.id = m.conversation_id
              LEFT JOIN participant p ON p.conversation_id = c.id AND p.agent_id = m.agent_id
@@ -1752,45 +1770,91 @@ pub fn api_prefetch_reply_memory(
         match q.step()? {
             .Row => Option.Some((
                 q.column_text(0)?, q.column_text(1)?, q.column_text(2)?, q.column_text(3)?,
-                q.column_text(4)?, q.column_text_opt(5)?, q.column_text_opt(6)?, q.column_i64(7),
+                q.column_text(4)?, q.column_text(5)?, q.column_text_opt(6)?, q.column_i64(7),
             )),
             .Done => Option.None,
         }
     }
-    let .Ok(.Some((cid, aid, uid, author, utext, pid_opt, psid_opt, last_seq))) = row_res else { return .None }
+    let .Ok(.Some((cid, aid, uid, author, utext, udata, psid_opt, last_seq))) = row_res else { return .None }
     if author != "user" { return .None }
-    let is_global = match try domain_conv_get_global_leader(db) {
-        .Ok(.Some((gid, gaid))) => gid == cid && gaid == aid,
-        _ => false,
+    if psid_opt is .Some(psid) && rt_session_is_busy(rt, psid) { return .None }
+    // Skip memory prefetch on verbatim runtime slash commands (e.g. `/compact`, `/help`).
+    let reserved: Set<str> = Set.new()
+    if rt.subs.plugins is .Some(mgr) {
+        for pi in 0..mgr.active.len() {
+            for ai in 0..mgr.active[pi].actions.len() {
+                if mgr.active[pi].actions[ai].slash is .Some(sl) && !sl.is_empty() { reserved.insert(sl.clone()) }
+            }
+        }
     }
-    let scopes: Vec<str> = []
-    if is_global { scopes.push("global") }
-    if pid_opt is .Some(pid) && !pid.is_empty() { scopes.push("project:$pid") }
-    if scopes.is_empty() { return .None }
+    if host_runtime_slash(utext, reserved).is_some() { return .None }
+    let resolved = match try mem_resolve_prompt_scopes_for_reply(db, cid, aid, udata) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if resolved.sqlite_scopes.is_empty() && resolved.long_term_scopes.is_empty() { return .None }
     let fresh = psid_opt.is_none() || last_seq == 0i64
-    let note = host_api_live_memory_note(db, mut rt, scopes, psid_opt, .Some(uid), utext, fresh, at)
+    let note = host_api_live_memory_note(
+        db,
+        mut rt,
+        resolved.sqlite_scopes,
+        resolved.exclude_session_id,
+        .Some(uid),
+        utext,
+        fresh,
+        at,
+        resolved.long_term_scopes,
+        resolved.long_term_query,
+        resolved.allow_precheck,
+    )
     if note.is_empty() { .None } else { .Some(note) }
 }
 
-/// Pre-fetches the live `domain_memory_prompt_note` for a queued task run (`M-104`).
-pub fn api_prefetch_task_memory(
+/// Pre-fetches the live `domain_memory_prompt_note` for a queued task run (`M-104`, `#40` Sec 6 / `#60` #2).
+/// Delegates to `mem_resolve_prompt_scopes_for_task`: skips review/continuation runs, never sends
+/// task briefs to EverOS cloud (fixed query), and disables precheck.
+priv fn api_prefetch_task_memory(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     task_id: str,
     at: i64,
+    is_review: bool = false,
+    is_continuation: bool = false,
 ) -> Option<str> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
-    let row_res: Result<Option<(str, str, Option<str>)>, ServerError> = try {
-        let q = db.prepare("SELECT title, description, project_id FROM task WHERE id = ?1 LIMIT 1;")?
+    let kind: MemTaskPromptKind = if is_review {
+        .Review
+    } else if is_continuation {
+        .Continuation
+    } else {
+        .Fresh
+    }
+    let resolved = match try mem_resolve_prompt_scopes_for_task(db, task_id, kind) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if resolved.sqlite_scopes.is_empty() && resolved.long_term_scopes.is_empty() { return .None }
+    let row_res: Result<Option<(str, str)>, ServerError> = try {
+        let q = db.prepare("SELECT title, description FROM task WHERE id = ?1 LIMIT 1;")?
         defer q.finalize_quiet()
         q.bind_text(1, task_id)?
         match q.step()? {
-            .Row => Option.Some((q.column_text(0)?, q.column_text(1)?, q.column_text_opt(2)?)),
+            .Row => Option.Some((q.column_text(0)?, q.column_text(1)?)),
             .Done => Option.None,
         }
     }
-    let .Ok(.Some((title, desc, pid_opt))) = row_res else { return .None }
-    let .Some(pid) = pid_opt else { return .None }
-    if pid.is_empty() { return .None }
-    let note = host_api_live_memory_note(db, mut rt, ["project:$pid"], .None, .Some(task_id.clone()), "$title\n$desc", true, at)
+    let .Ok(.Some((title, desc))) = row_res else { return .None }
+    let note = host_api_live_memory_note(
+        db,
+        mut rt,
+        resolved.sqlite_scopes,
+        resolved.exclude_session_id,
+        .Some(task_id.clone()),
+        "$title\n$desc",
+        true,
+        at,
+        resolved.long_term_scopes,
+        resolved.long_term_query,
+        resolved.allow_precheck,
+    )
     if note.is_empty() { .None } else { .Some(note) }
 }

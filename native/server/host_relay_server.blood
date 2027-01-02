@@ -80,6 +80,7 @@ priv struct RelaySrvConn {
     frag: RelayWsFragmenter
     handled: bool
     closing: bool
+    paused: bool = false
     opened_at_ms: i64
     last_heard_ms: i64
     last_ping_ms: i64
@@ -160,7 +161,11 @@ priv fn relay_srv_queue_ws_text(mut outbox: std.bytes.Bytes, text: str) -> bool 
 
 priv fn relay_srv_watch_conn(mut poll: std.sys.Poller, conn: RelaySrvConn) -> bool needs { std.sys.Poll } {
     let want_w = conn.outbox.len() > 0u64
-    let want_r = if conn.role == .Http { !conn.handled } else { !conn.closing }
+    let want_r = if conn.role == .Http { !conn.handled } else { !conn.closing && !conn.paused }
+    if !want_w && !want_r {
+        std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+        return true
+    }
     let interest = if want_w && want_r {
         std.sys.Interest.of(.Readable).with(.Writable)
     } else if want_w {
@@ -375,7 +380,8 @@ priv fn relay_srv_send_host_json(
     mut poll: std.sys.Poller,
     host_fd: i32,
     json: str,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
     if srv.conns.remove(host_fd) is .Some(hconn) {
         let ok = relay_srv_queue_ws_text(mut hconn.outbox, json)
             && relay_flush_outbox(hconn.fd, mut hconn.outbox)
@@ -386,6 +392,7 @@ priv fn relay_srv_send_host_json(
         }
         std.sys.Poll.deregister(mut poll, hconn.fd) ?? ()
         host_fd_close(hconn.fd)
+        relay_srv_on_conn_drop(mut srv, mut poll, hconn, now_ms)
     }
     false
 }
@@ -497,7 +504,7 @@ priv fn relay_srv_authorize_client(
                     return true
                 },
                 .UnknownCredential => {
-                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_credential")
+                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unknown_credential")
                     conn.closing = true
                     return true
                 },
@@ -557,7 +564,12 @@ priv fn relay_srv_authorize_client(
     cw.field_str("clientNonceB64", e2ee_hello.client_nonce_b64)
     cw.end_object()
     cw.end_object()
-    let _ = relay_srv_send_host_json(mut srv, mut poll, host_fd, cw.finish())
+    if !relay_srv_send_host_json(mut srv, mut poll, host_fd, cw.finish(), now_ms) {
+        let _ = srv.pending_attaches.remove(conn.conn_id)
+        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_offline")
+        conn.closing = true
+        return true
+    }
     true
 }
 
@@ -1040,7 +1052,6 @@ priv fn relay_srv_handle_control_frame(
             .Ok(_) => true,
             .Err(_) => false,
         }
-        let _ = revoked_ok
 
         // Postmortem 122: evict BOTH pending attaches AND active splices for `(relay_host_id, device_id)`!
         let pkeys = srv.pending_attaches.keys()
@@ -1077,7 +1088,10 @@ priv fn relay_srv_handle_control_frame(
         w.field_str("type", "device-revoked")
         w.field_str("reqId", req_id)
         w.field_str("deviceId", device_id)
-        w.field_bool("ok", true)
+        w.field_bool("ok", revoked_ok)
+        if !revoked_ok {
+            w.field_str("error", "revoke_failed")
+        }
         w.end_object()
         return relay_srv_queue_ws_text(mut conn.outbox, w.finish())
     }
@@ -1089,11 +1103,13 @@ priv fn relay_srv_handle_control_frame(
 priv fn relay_srv_forward_splice_frame(
     mut srv: HostRelayServer,
     mut poll: std.sys.Poller,
-    conn_id: str,
+    mut sender: RelaySrvConn,
     from_host: bool,
     is_binary: bool,
     data: [u8],
+    now_ms: i64,
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let conn_id = sender.conn_id.clone()
     let .Some(sp) = srv.splices.remove(conn_id) else {
         return false
     }
@@ -1112,7 +1128,10 @@ priv fn relay_srv_forward_splice_frame(
         srv.conns.insert(peer.fd, move peer)
         srv.splices.insert(sp.conn_id.clone(), move sp)
         relay_srv_end_splice(mut srv, mut poll, conn_id, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "backpressure_limit")
-        return false
+        // `sender` is currently removed from `srv.conns` by `handle_event`: encode 4429 directly onto `sender.outbox`.
+        host_ws_encode_close(mut sender.outbox, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "backpressure_limit")
+        sender.closing = true
+        return true
     }
     let queued = if is_binary {
         relay_srv_queue_ws_binary(mut peer.outbox, data)
@@ -1132,11 +1151,22 @@ priv fn relay_srv_forward_splice_frame(
         return false
     }
     let drained = if before_flush > after_flush { before_flush - after_flush } else { 0u64 }
-    if from_host {
+    let now_paused = if from_host {
         relay_splice_on_drain(mut sp.h2c_state, drained, after_flush)
+        if sp.h2c_state.paused && sp.h2c_state.paused_since_ms.is_none() {
+            sp.h2c_state.paused_since_ms = .Some(now_ms)
+            sp.h2c_state.paused_drained_bytes = 0u64
+        }
+        sp.h2c_state.paused
     } else {
         relay_splice_on_drain(mut sp.c2h_state, drained, after_flush)
+        if sp.c2h_state.paused && sp.c2h_state.paused_since_ms.is_none() {
+            sp.c2h_state.paused_since_ms = .Some(now_ms)
+            sp.c2h_state.paused_drained_bytes = 0u64
+        }
+        sp.c2h_state.paused
     }
+    sender.paused = now_paused
     srv.conns.insert(peer.fd, move peer)
     srv.splices.insert(sp.conn_id.clone(), move sp)
     true
@@ -1294,8 +1324,12 @@ priv fn relay_srv_process_ws(
                         }
                         if conn.role == .SplicedClient || conn.role == .SplicedHost {
                             let tb = host_str_bytes(text)
-                            if !relay_srv_forward_splice_frame(mut srv, mut poll, conn.conn_id, conn.role == .SplicedHost, false, tb.view_of()) {
+                            let is_host = conn.role == .SplicedHost
+                            if !relay_srv_forward_splice_frame(mut srv, mut poll, mut conn, is_host, false, tb.view_of(), now_ms) {
                                 conn.closing = true
+                                return true
+                            }
+                            if conn.closing || conn.paused {
                                 return true
                             }
                         }
@@ -1303,8 +1337,12 @@ priv fn relay_srv_process_ws(
                     },
                     .Binary { data } => {
                         if conn.role == .SplicedClient || conn.role == .SplicedHost {
-                            if !relay_srv_forward_splice_frame(mut srv, mut poll, conn.conn_id, conn.role == .SplicedHost, true, data.view_of()) {
+                            let is_host = conn.role == .SplicedHost
+                            if !relay_srv_forward_splice_frame(mut srv, mut poll, mut conn, is_host, true, data.view_of(), now_ms) {
                                 conn.closing = true
+                                return true
+                            }
+                            if conn.closing || conn.paused {
                                 return true
                             }
                         }
@@ -1598,7 +1636,7 @@ pub fn HostRelayServer.handle_event(
     let fd = (ev.token.raw - HOST_RELAY_SRV_TOKEN_FD_BASE).to_i32()
     let .Some(conn) = srv.conns.remove(fd) else { return }
     let keep = !ev.error || ev.readable
-    let can_read = if conn.role == .Http { !conn.handled } else { !conn.closing }
+    let can_read = if conn.role == .Http { !conn.handled } else { !conn.closing && !conn.paused }
     if keep && can_read && (ev.readable || ev.hangup) {
         loop {
             match host_fd_read(conn.fd, mut conn.inbox) {
@@ -1610,7 +1648,7 @@ pub fn HostRelayServer.handle_event(
                         keep = false
                         break
                     }
-                    if (conn.role == .Http && conn.handled) || conn.closing {
+                    if (conn.role == .Http && conn.handled) || conn.closing || conn.paused {
                         break
                     }
                     continue
@@ -1630,12 +1668,28 @@ pub fn HostRelayServer.handle_event(
             let after_flush = conn.outbox.len()
             let drained = if before_flush > after_flush { before_flush - after_flush } else { 0u64 }
             if srv.splices.remove(conn.conn_id) is .Some(sp) {
-                if conn.role == .SplicedClient {
+                let (was_paused, now_paused, peer_fd) = if conn.role == .SplicedClient {
+                    let wp = sp.h2c_state.paused
                     relay_splice_on_drain(mut sp.h2c_state, drained, after_flush)
+                    (wp, sp.h2c_state.paused, sp.host_fd)
                 } else {
+                    let wp = sp.c2h_state.paused
                     relay_splice_on_drain(mut sp.c2h_state, drained, after_flush)
+                    (wp, sp.c2h_state.paused, sp.client_fd)
                 }
                 srv.splices.insert(sp.conn_id.clone(), move sp)
+                if was_paused && !now_paused {
+                    if srv.conns.remove(peer_fd) is .Some(pconn) {
+                        pconn.paused = false
+                        if relay_srv_watch_conn(mut poll, pconn) {
+                            srv.conns.insert(pconn.fd, move pconn)
+                        } else {
+                            std.sys.Poll.deregister(mut poll, pconn.fd) ?? ()
+                            host_fd_close(pconn.fd)
+                            relay_srv_on_conn_drop(mut srv, mut poll, pconn, now_ms)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1698,6 +1752,47 @@ pub fn HostRelayServer.tick(
                 relay_srv_disconnect_host_splices(mut srv, mut poll, h.active_conn_ids, RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_control_timeout")
             } else {
                 srv.hosts.insert(h.relay_host_id.clone(), move h)
+            }
+        }
+    }
+
+    // 2b. Wedged splice enforcement (`4429 backpressure_limit` if paused direction stalls).
+    let skeys = srv.splices.keys()
+    for si in 0..skeys.len() {
+        let sk = skeys[si]
+        if srv.splices.remove(sk) is .Some(sp) {
+            let client_out = match srv.conns.get_view(sp.client_fd) { .Some(c) => c.outbox.len(), .None => 0u64 }
+            let host_out = match srv.conns.get_view(sp.host_fd) { .Some(c) => c.outbox.len(), .None => 0u64 }
+            let h2c_was = sp.h2c_state.paused
+            let c2h_was = sp.c2h_state.paused
+            let wedged = relay_splice_check_wedged(mut sp.h2c_state, client_out, now_ms, 10_000u64, 65_536u64)
+                || relay_splice_check_wedged(mut sp.c2h_state, host_out, now_ms, 10_000u64, 65_536u64)
+            if wedged {
+                let cfd_w = sp.client_fd
+                let hfd_w = sp.host_fd
+                relay_srv_remove_conn_from_host(mut srv.hosts, sp.relay_host_id, sp.conn_id)
+                relay_srv_close_conn_with(mut poll, mut srv.conns, cfd_w, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "backpressure_limit")
+                relay_srv_close_conn_with(mut poll, mut srv.conns, hfd_w, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "backpressure_limit")
+            } else {
+                let resume_host = h2c_was && !sp.h2c_state.paused
+                let resume_client = c2h_was && !sp.c2h_state.paused
+                let hfd_r = sp.host_fd
+                let cfd_r = sp.client_fd
+                srv.splices.insert(sp.conn_id.clone(), move sp)
+                if resume_host {
+                    if srv.conns.remove(hfd_r) is .Some(hc) {
+                        hc.paused = false
+                        if relay_srv_watch_conn(mut poll, hc) { srv.conns.insert(hc.fd, move hc) }
+                        else { std.sys.Poll.deregister(mut poll, hc.fd) ?? (); host_fd_close(hc.fd); relay_srv_on_conn_drop(mut srv, mut poll, hc, now_ms) }
+                    }
+                }
+                if resume_client {
+                    if srv.conns.remove(cfd_r) is .Some(cc) {
+                        cc.paused = false
+                        if relay_srv_watch_conn(mut poll, cc) { srv.conns.insert(cc.fd, move cc) }
+                        else { std.sys.Poll.deregister(mut poll, cc.fd) ?? (); host_fd_close(cc.fd); relay_srv_on_conn_drop(mut srv, mut poll, cc, now_ms) }
+                    }
+                }
             }
         }
     }
