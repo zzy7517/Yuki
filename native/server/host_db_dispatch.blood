@@ -567,6 +567,7 @@ priv fn host_db_commit_live_turn_tx(
         } else {
             host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
         }
+        conv_steer_unconfirmed_tx(db, c.turn_id, .None, c.at)?
         if c.briefing_seen_seq is .Some(bseq) {
             let upd = db.prepare(
                 "UPDATE participant SET last_seq = MAX(last_seq, ?1)

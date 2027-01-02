@@ -20,6 +20,8 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 Codex 的原生线程保存在当前 CLI 使用的目录中。切换账号或 `CODEX_HOME` 后，[Leader 驱动](../../native/server/leader_acp.blood)只在 Codex 明确报告原线程缺失时提示切回原环境或使用 `/new`。新上下文由用户主动开启，聊天记录保留，失败的消息不会自动重发。
 
+[聊天插话](../../native/server/domain_conversations_send.blood) 在调用运行时前标记发送尝试。发送响应中的 `joined` 和持久化消息都只包含已确认的成员。运行时返回请求号后，主机按回复和请求号匹配应用回执。明确拒收时沿用队列，控制请求超时或连接中断时标记 `delivery_unknown`，不自动重发。已写入的插话若未收到应用回执，最迟在原轮提交时标记送达未知。见[复盘 258](../../postmortem/258-steer-record-window.md)和[复盘 260](../../postmortem/260-missing-steer-receipts.md)。
+
 ## 事实来源
 
 - [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。见[工具释放测试](../../apps/host/test/session-open.test.ts)。
@@ -126,6 +128,8 @@ Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统�
 [会话引擎](../../apps/host/src/conversations/engine.ts)的 `pendingAsks` 将运行时的原问题、请求 ID 和所属任务一同交给收件箱。原会话和[待我处理](../task-reports.md#全局-leader-右栏的待我处理)共用 `answerAsk`。同一请求在等待运行时确认期间只转发一次，过期的答复不能用于同一回复里的下一次提问。
 
 [ACP 表单](../../native/server/acp_input.blood)按轮次和事件序号标识每次提问。接管保留待答 ID，重复使用的 RPC 编号只用于回包。驱动在消费卡片前检查必答项和枚举。客户端允许可选备注留空，旧卡片没有可选标志时仍按必答处理。插话、子代理停止和目标变更的确认规则见 [ACP 控制协议](../acp-extensions.md)。
+
+本机 Broker 与 SSH 通过 [host_parse_driver_event](../../native/server/host_api.blood) 读取相同的用量事件。[会话主机](../../native/server/host_api_turns.blood)把已去重的模型增量加到当前基线，缓存读写只计一次。账本新增记录后刷新 `usage` 订阅。上下文占用单独展示。见[复盘 261](../../postmortem/261-claude-usage-delta.md)。
 
 [Blood Fold](../../native/server/session_fold.blood) 按分项写入用量账本。无助手文字也只计一次。ACP 计时用单调时钟，Broker 接收事件时写入 Unix 毫秒。分项保留模型和可选报价，明确零价优先于目录价格。见[账本回归](../../apps/host/test/blood-usage-ledger.test.ts)。
 

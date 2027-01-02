@@ -305,3 +305,7 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 255  | 2027-01-01 | [远端机器和代理网络下的 MCP 与技能搜索失败](255-library-search.md)                                                                     | 用户反馈          |
 | 256  | 2027-01-01 | [SSH 探测期间删除智能体提示连不上主机](256-settings-heartbeat.md)                                                                      | 用户反馈          |
 | 257  | 2027-01-01 | [独立 Blood 主机蜂群 P0 链路存在 MCP 占位、状态失配与生命周期断联](257-blood-swarm-p0-wiring.md)                                       | 本地排查          |
+| 258  | 2027-01-02 | [远端智能体长时间思考时，插话变成排队回复](258-steer-record-window.md)                                                                 | 用户反馈          |
+| 259  | 2027-01-02 | [SSH 会话重接时反复回送心跳，小批记录也可能卡住](259-ssh-keepalive-echo.md)                                                            | 复盘 258 后续     |
+| 260  | 2027-01-02 | [运行时未确认的插话要等到主机重启才显示送达未知](260-missing-steer-receipts.md)                                                        | 复盘 258 后续     |
+| 261  | 2027-01-02 | [Claude Code 完成回复后用量仍是零](261-claude-usage-delta.md)                                                                          | 用户反馈          |

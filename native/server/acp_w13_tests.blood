@@ -615,6 +615,19 @@ done
                 }
             }
             assert saw_ooo && saw_deny_req
+            if mode == "lody" {
+                // Expiry must surface once even when no more ACP frames arrive.
+                cli.machine.steers.insert("t-deny/99", ("t-deny", "late"))
+                cli.pending.insert("t-deny/99", AcpPending { op: "steer", turn: "t-deny", token: "t-deny/99", deadline_ms: 1 })
+                cli.next_expiry_ms = 1
+                let expired = cli.poll_events(0)
+                assert expired.len() == 1
+                assert match expired[0].payload {
+                    .Signal { name, data } => name == "steer_receipt" && ext_str(std.json.Cursor.new(data), "outcome") == "unknown",
+                    _ => false,
+                }
+                assert cli.poll_events(0).is_empty()
+            }
             let r_deny = try cli.answer_approval(DriverApprovalReply {
                 session_id: "host-$mode",
                 turn_id: "t-deny",

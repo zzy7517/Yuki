@@ -319,7 +319,7 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
             let eb = host_str_bytes(encoded)
             let cur = std.json.Cursor.new(eb.view_of())
             let .Some(doc) = cur.next_doc()? else { assert false; return }
-            let .Some(parsed) = api_remote_parse_driver_event_json(doc, "s1", "n1") else { assert false; return }
+            let .Some(parsed) = host_parse_driver_event(doc, "s1", "n1") else { assert false; return }
             if i == 0 {
                 assert match parsed.payload { .TurnStarted { turn_id } => turn_id == "t1", _ => false }
             } else if i == 1 {
@@ -450,6 +450,7 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
             next_rpc_id: 1i64,
             next_frame_id: 1u32,
             ack_count: 0u32,
+            last_acked_sent: 0u32,
             last_remote_seq: -1i64,
             pending_final_batch_seq: .None,
             pending_final_turn_id: .None,
@@ -481,8 +482,31 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
         }
         let side_evs: Vec<DriverEvent> = []
         api_remote_handle_notification(mut bridge, "session.record", rdoc, "s-live", mut side_evs)
+        // A record drained inside an RPC still needs an ACK when the next
+        // poll reads nothing. The daemon's reply must not start an echo loop.
+        assert bridge.ack_count == 1u32
+        assert api_remote_poll_events(mut bridge, "s-live", 0u64).is_empty()
+        assert bridge.last_acked_sent == 1u32
+        assert bridge.next_frame_id == 2u32
+        let empty = std.bytes.Bytes.new()
+        assert (try encode_wire_frame(mut bridge.stdout_buf, FRAME_TYPE_KEEPALIVE, 1u32, 0u32, empty.view_of(), WIRE_MAX_PAYLOAD_BYTES)) is .Ok(_)
+        assert api_remote_poll_events(mut bridge, "s-live", 0u64).is_empty()
+        assert bridge.next_frame_id == 2u32
+
         api_remote_stash_events(mut bridge, move side_evs)
         assert bridge.pending_events.len() == 2u64
+
+        // Exercise the actual broker envelope, independent of ring replay.
+        let (_, method, raw) = broker_control_receipt(9u64, "s-live", "rem-native-1", BrokerControlReceipt {
+            op: "steer", turn: "t-1", id: "t-1/7", outcome: "rejected",
+        })
+        let receipts: Vec<DriverEvent> = []
+        api_remote_handle_notification(mut bridge, method, std.json.Cursor.new(raw), "s-live", mut receipts)
+        assert receipts.len() == 1u64
+        assert match receipts[0].payload {
+            .Signal { name, data } => name == "steer_receipt" && ext_str(std.json.Cursor.new(data), "steerId") == "t-1/7",
+            _ => false,
+        }
 
         // Even if the bridge closes before the next poll, `api_remote_poll_events` MUST still
         // deliver all stashed events (never silently dropping `TextDelta` / `TurnEnded`).
@@ -495,4 +519,15 @@ test "P0 remote launch resolution (zero local data_dir leak), answerInput connGe
 
         let _ = api_remote_bridge_reap(move bridge, "s-live", .None, "host_shutdown")
     }
+}
+
+test "Host usage_delta restores metered model increments over a cached session baseline" {
+    let base = SessionTokenTotals { input: 100, output: 20, cache_read: .Some(40), cache_write: .Some(5), reasoning: .Some(3) }
+    let raw = r#"{"model":"claude-test","input":2,"output":7,"cacheRead":11,"cacheWrite":5,"reasoning":4,"costUSD":0}"#
+    let .Some(.Metered { totals, meter, .. }) = host_metered_delta(raw, .Some(base)) else { assert false; return }
+    let step = session_step_usage_counter(.Some(base), totals, false)
+    assert step.usage.input == 2 && step.usage.output == 7 && step.usage.total_tokens == 25
+    assert step.usage.cache_read == 11 && step.usage.cache_write == 5 && step.usage.reasoning == .Some(4)
+    assert meter.model == "claude-test" && meter.provider_cost == .Some(0.0)
+    assert host_metered_delta(r#"{"model":"bad","input":-1,"output":1,"cacheRead":0}"#, .None).is_none()
 }

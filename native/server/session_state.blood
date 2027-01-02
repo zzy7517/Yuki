@@ -1214,6 +1214,12 @@ pub fn SessionEngine.can_retire_idle(eng: SessionEngine, now_ms: i64) -> bool {
     }
 }
 
+pub fn SessionEngine.usage_root(eng: SessionEngine) -> Option<SessionTokenTotals> {
+    if eng.fold is .Some(f) && f.live_charged_root() is .Some(root) { return .Some(root) }
+    if eng.charged_baseline is .Some(base) { return base.root }
+    .None
+}
+
 /// Feeds a single normalized `DriverEvent` from either an in-process `AcpClient`, a detached
 /// local `yuki-server broker`, or a remote SSH daemon directly through `SessionEngine` (`Fold`,
 /// `SessionPromptFilter`, `SessionChildren`, `SessionContextState`, `session_extract_title`).
@@ -1342,17 +1348,7 @@ pub fn SessionEngine.on_driver_event(
         .UsageReported { input, output, cache_read, cache_write } => {
             let cr = cache_read ?? 0i64
             let cw = cache_write ?? 0i64
-            let live_root: Option<SessionTokenTotals> = match eng.fold {
-                .Some(f) => f.live_charged_root(),
-                .None => .None,
-            }
-            let prev_root: Option<SessionTokenTotals> = match live_root {
-                .Some(r) => .Some(r),
-                .None => match eng.charged_baseline {
-                    .Some(b) => b.root,
-                    .None => .None,
-                },
-            }
+            let prev_root = eng.usage_root()
             let base_in = match prev_root { .Some(r) => r.input, .None => 0i64 }
             let base_out = match prev_root { .Some(r) => r.output, .None => 0i64 }
             let base_cr = match prev_root { .Some(r) => r.cache_read ?? 0i64, .None => 0i64 }

@@ -340,7 +340,12 @@ describe.skipIf(!hasBloodBin)(
       60_000,
     );
     it(
-      "starts a chat with a custom ACP configured only on the remote daemon",
+      "steers a busy remote Claude session twice across the record window",
+      async () => runScenario("claude"),
+      60_000,
+    );
+    it(
+      "starts and steers a chat with a custom ACP configured only on the remote daemon",
       async () => runScenario("acp.devbox"),
       60_000,
     );
@@ -900,7 +905,9 @@ import(${JSON.stringify(`file://${mockAcpPath}`)});
       }
     }, 60_000);
 
-    async function runScenario(runtime: "codex" | "acp.devbox"): Promise<void> {
+    async function runScenario(
+      runtime: "claude" | "codex" | "acp.devbox",
+    ): Promise<void> {
       const homeDir = makeTempDir("yuki-p0-home-");
       const dataDir = makeTempDir("yuki-p0-data-");
       const sshCfgDir = makeTempDir("yuki-p0-sshcfg-");
@@ -957,6 +964,11 @@ process.stdout.write("echo:" + prompt + "\\n");
       const acpArgs = [
         wrapperPath,
         "--unique-session",
+        "--steering",
+        { claude: "apply", codex: "active", "acp.devbox": "standard" }[runtime],
+        ...(runtime === "acp.devbox"
+          ? []
+          : ["--usage-model", `${runtime}-metered`]),
         "--split-working",
         "--load-session",
         "--context-file",
@@ -969,7 +981,9 @@ process.stdout.write("echo:" + prompt + "\\n");
           bloodServerBin,
           sqliteLib,
           env: baseEnv,
-          ...(runtime === "codex" ? { acpCmd: process.execPath, acpArgs } : {}),
+          ...(runtime !== "acp.devbox"
+            ? { acpCmd: process.execPath, acpArgs }
+            : {}),
         });
         hosts.push(h);
         return h;
@@ -1097,6 +1111,12 @@ process.stdout.write("echo:" + prompt + "\\n");
           "initial remote conversation snapshot",
         );
 
+        const unsubUsage = client1.wire.subscribe("usage");
+        await waitUntil(
+          () => (client1.state().targets.usage?.version ?? 0) > 0,
+          "usage snapshot",
+        );
+        const usageVersion = client1.state().targets.usage?.version ?? 0;
         const send1 = await wireCall(client1, "conversations", "send", {
           conversationId: convId,
           text: "delayed-turn:1500:19:27:hello-from-devbox",
@@ -1138,9 +1158,36 @@ process.stdout.write("echo:" + prompt + "\\n");
         expect(firstReply.get(reply1Id)?.text).toBe(
           "working:hello-from-devbox",
         );
-        expect(
-          Number(db.prepare("SELECT COUNT(*) AS n FROM usage").get()?.n ?? 0),
-        ).toBeGreaterThanOrEqual(1);
+        // A zero-valued fallback row used to pass a row-count check.
+        const metered = runtime !== "acp.devbox";
+        const expected = {
+          input: 19,
+          output: 27,
+          cacheRead: metered ? 41 : 0,
+          cacheWrite: metered ? 7 : 0,
+          total: metered ? 94 : 46,
+        };
+        const rows = db
+          .prepare(
+            "SELECT input, output, cache_read AS cacheRead, cache_write AS cacheWrite, total, model, provider_cost AS providerCost FROM usage WHERE turn_id=?",
+          )
+          .all(reply1Id);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject(expected);
+        if (metered) {
+          expect(rows[0]).toMatchObject({
+            model: `${runtime}-metered`,
+            providerCost: 0.125,
+          });
+        }
+        await waitUntil(
+          () => (client1.state().targets.usage?.version ?? 0) > usageVersion,
+          "live usage after turn commit",
+        );
+        expect(client1.state().targets.usage?.sections.models).toContainEqual(
+          expect.objectContaining(expected),
+        );
+        unsubUsage();
 
         // Verify ACP spawned INSIDE remote SSH daemon in `remoteRepo`, NEVER locally!
         const spawns = readFileSync(markerLog, "utf8")
@@ -1155,7 +1202,73 @@ process.stdout.write("echo:" + prompt + "\\n");
           }
         }
 
-        if (runtime === "acp.devbox") {
+        // Four default record windows. The mock will only finish on the second
+        // actual steer, so a queued follow-up can never satisfy the assertion.
+        const burst = await wireCall(client1, "conversations", "send", {
+          conversationId: convId,
+          text: "steer-burst:512",
+        });
+        const burstId = Array.isArray(burst.replies)
+          ? strOf(burst.replies[0], "id")
+          : "";
+        expect(burstId).not.toBe("");
+        const progress = db.prepare(
+          "SELECT length(thinking) AS n FROM message WHERE id=?",
+        );
+        await waitUntil(
+          () => Number(progress.get(burstId)?.n) > 0,
+          "thinking stream started",
+        );
+        const uncertain: string[] = [];
+        for (const text of ["failed-receipt", "missing-receipt"]) {
+          const follow = await wireCall(client1, "conversations", "send", {
+            conversationId: convId,
+            text,
+          });
+          uncertain.push(strOf(follow.message, "id"));
+        }
+        for (const text of ["first", "second"]) {
+          const follow = await wireCall(client1, "conversations", "send", {
+            conversationId: convId,
+            text,
+          });
+          const id = strOf(follow.message, "id");
+          expect(follow.replies).toEqual([]);
+          expect(follow.joined).toEqual([]);
+          expect(follow.nobody).toBe(false);
+          const joined = db.prepare("SELECT data FROM message WHERE id=?");
+          await waitUntil(() => {
+            const data = parseJsonRecord(String(joined.get(id)?.data));
+            return strOf(data.joinedReplies, remoteAgentId) === burstId;
+          }, "steer applied to the original turn");
+          expect(
+            db
+              .prepare("SELECT status FROM message WHERE reply_to_id=?")
+              .get(id),
+          ).toBeUndefined();
+        }
+        await waitUntil(
+          () => firstReply.get(burstId)?.status === "done",
+          "steered turn finished",
+        );
+        expect(firstReply.get(burstId)?.text).toBe("first|second");
+        expect(progress.get(burstId)?.n).toBe(512);
+        for (const id of uncertain) {
+          expect(
+            db
+              .prepare(
+                "SELECT status, json_extract(data, '$.code') AS code FROM message WHERE reply_to_id=?",
+              )
+              .all(id),
+          ).toEqual([{ status: "failed", code: "delivery_unknown" }]);
+        }
+        expect(
+          db
+            .prepare("SELECT 1 FROM steer_intent WHERE reply_id=?")
+            .get(burstId),
+        ).toBeUndefined();
+
+        if (runtime !== "codex") {
           expect(spawns.some((spawn) => spawn.cwd === remoteRepo)).toBe(true);
           unsubConv();
           return;

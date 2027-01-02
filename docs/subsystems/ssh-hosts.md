@@ -15,6 +15,10 @@
 - **原生远端守护进程（`yuki-server remote-daemon`）**：[remote_daemon.blood](../../native/server/remote_daemon.blood) 组装 [remote_daemon_runtime.blood](../../native/server/remote_daemon_runtime.blood)、[remote_daemon_runtime_ext.blood](../../native/server/remote_daemon_runtime_ext.blood)、[remote_daemon_workspace.blood](../../native/server/remote_daemon_workspace.blood)、[remote_daemon_workspace_git.blood](../../native/server/remote_daemon_workspace_git.blood)、[remote_daemon_worktree.blood](../../native/server/remote_daemon_worktree.blood)、[remote_daemon_pty.blood](../../native/server/remote_daemon_pty.blood)、[remote_daemon_schedules.blood](../../native/server/remote_daemon_schedules.blood)、[remote_daemon_schedules_exec.blood](../../native/server/remote_daemon_schedules_exec.blood)、[remote_daemon_browser.blood](../../native/server/remote_daemon_browser.blood)、[remote_daemon_browser_exec.blood](../../native/server/remote_daemon_browser_exec.blood)、[remote_daemon_quota.blood](../../native/server/remote_daemon_quota.blood) 与 [remote_daemon_rust.blood](../../native/server/remote_daemon_rust.blood)。
 - **共享协议与错误编解码**：[共享协议包](../../packages/remote-protocol/src/index.ts)定义协议版本、13 字节帧头、能力名称、参数与响应；[运行时错误](../../packages/remote-protocol/src/runtime-errors.ts)在独立入口配对编码和解码，缺少会话 ID 等异常报文保留错误消息，避免误触发会话恢复。
 
+[SSH 会话桥](../../native/server/host_api_remote.blood) 和[本机 Broker 客户端](../../native/server/host_broker_client.blood) 在轮询结束和等待下一批 RPC 数据前确认已读的会话记录。这样即使连续输出超过默认的 128 条记录或 8 MiB，插话回执也能按序到达。记录确认只释放传输窗口，插话是否生效由运行时另行确认。见[复盘 258](../../postmortem/258-steer-record-window.md)。
+
+[SSH 客户端](../../native/server/host_ssh_client.blood)在打开、重接和回放时同样按已读批次确认记录。它按间隔主动发送心跳，收到守护进程的回应后只刷新活跃时间。见[复盘 259](../../postmortem/259-ssh-keepalive-echo.md)。
+
 ## Blood 远端通道与跨平台分发
 
 SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--stdio-bridge`），不再保留 `.TwoFileJs`（`yuki-remote.cjs` / `yuki-remote-relay.cjs`）或 Node 远端守护进程。

@@ -1051,19 +1051,33 @@ priv fn domain_conv_send_steer(
     mut rt: HostRuntimeState,
     req: ConvSteerSendReq,
 ) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
-    let ack = match host_api_session_send_steer(mut rt.sessions[req.session_idx], req.reply_id, req.text) {
-        .Ok(v) => v,
-        .Err(_) => return false,
+    let attempt = domain_conv_next_id(db, "steer", req.at_ms)?
+    if !conv_steer_begin_sending(db, req.message_id, req.agent_id, attempt, req.seen_seq)? { return true }
+    let sent = host_api_session_send_steer(mut rt.sessions[req.session_idx], req.reply_id, req.text)
+    domain_conv_record_submission(db, req, attempt, sent)?
+}
+
+priv fn domain_conv_record_submission(
+    db: SqliteDb, req: ConvSteerSendReq, attempt: str, sent: SteerSubmission,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    match sent {
+        .Rejected => false,
+        .Unknown => {
+            db.with_transaction() {
+                conv_steer_mark_unknown_tx(db, req.message_id, req.agent_id, req.at_ms)?
+            }?
+            true
+        },
+        .Pending { token } => {
+            // Bind the driver's token before draining interleaved receipts.
+            let bind = db.prepare("UPDATE steer_intent SET input_id=?1 WHERE input_id=?2;")?
+            defer bind.finalize_quiet()
+            bind.bind_text(1, token)?
+            bind.bind_text(2, attempt)?
+            let _ = bind.step()?
+            true
+        },
     }
-    let token = ext_str(std.json.Cursor.new(ack), "requestId")
-    let input_id = if !token.is_empty() { token.clone() } else { "steer-${req.message_id}-${req.at_ms}" }
-    let _ = conv_steer_begin_sending(db, req.message_id, req.agent_id, input_id, req.seen_seq)?
-    if !token.is_empty() && domain_conv_find_substr(ack, "\"accepted\":true").is_some() {
-        db.with_transaction() {
-            let _ = conv_steer_confirm_tx(db, req.message_id, req.agent_id, req.reply_id, .Some(req.seen_seq), true, req.at_ms)?
-        }?
-    }
-    true
 }
 
 priv fn domain_conv_steer_receipt(
@@ -1405,10 +1419,9 @@ priv fn domain_conv_handle_send(
             }
         }
 
-        // Partition targets into `joined` (steered active turn per ADR-0001) vs `woke` (new reply rows).
+        // Partition targets into pending steers (ADR-0001) vs `woke` (new reply rows).
         // When `into` is supplied, steer ONLY agents actively answering that target message/reply;
         // if nobody is answering `into`, fall back to queued delivery without recording `data.into`.
-        let joined: Vec<str> = []
         let steer_reply_ids: Vec<(str, str, u64)> = []
         let woke: Vec<str> = []
         let effective_mode = delivery_mode
@@ -1428,13 +1441,12 @@ priv fn domain_conv_handle_send(
                 let rid = into_stmt.column_text(0)?
                 let aid = into_stmt.column_text(1)?
                 if claimed_views.is_empty() && domain_conv_steer_session(rt, cid, aid, rid) is .Some(idx) {
-                    joined.push(aid.clone())
                     steer_reply_ids.push((aid, rid, idx))
                 } else {
                     woke.push(aid.clone())
                 }
             }
-            if !joined.is_empty() {
+            if !steer_reply_ids.is_empty() {
                 bind_into = true
                 effective_mode = "steer"
             } else {
@@ -1448,7 +1460,6 @@ priv fn domain_conv_handle_send(
                 if force_steer {
                     if domain_conv_active_reply_for_agent(db, cid, aid)? is .Some(active_rid) {
                         if claimed_views.is_empty() && domain_conv_steer_session(rt, cid, aid, active_rid) is .Some(idx) {
-                            joined.push(aid.clone())
                             steer_reply_ids.push((aid.clone(), active_rid, idx))
                             continue
                         }
@@ -1462,7 +1473,7 @@ priv fn domain_conv_handle_send(
         // Allocate user message seq & id.
         let user_seq = conv.last_seq + 1i64
         let user_msg_id = client_id_opt ?? domain_conv_next_id(db, "msg", now_ms)?
-        let nobody = woke.is_empty() && joined.is_empty()
+        let nobody = woke.is_empty() && steer_reply_ids.is_empty()
 
         // Build user message `data` JSON.
         let d_out = std.bytes.Bytes.with_capacity(256)
@@ -1472,9 +1483,9 @@ priv fn domain_conv_handle_send(
             d_out.push_str(",\"woke\":")
             d_out.push_str(host_json_encode_str_array(woke))
         }
-        if !joined.is_empty() {
-            d_out.push_str(",\"joined\":")
-            d_out.push_str(host_json_encode_str_array(joined))
+        if !steer_reply_ids.is_empty() {
+            // The persisted message, wire response and dedup cache agree until applied.
+            d_out.push_str(",\"joined\":[]")
         }
         if bind_into {
             if into_opt is .Some(into_id) {
@@ -1524,60 +1535,6 @@ priv fn domain_conv_handle_send(
         ins_u.bind_i64(7, now_ms)?
         let _ = ins_u.step()?
 
-        // Record durable `steer_intent` rows (Phase 1 of two-phase steer, M-054).
-        // `data.joined` stays empty until RPC ack confirms delivery via `conv_steer_confirm_tx`!
-        let user_data_json_initial = if !steer_reply_ids.is_empty() {
-            // Build user `data` JSON with `joined: []` until RPC confirms!
-            let d2 = std.bytes.Bytes.with_capacity(user_data_json.len())
-            d2.push_str("{\"delivery\":")
-            d2.push_str(std.json.encode<str>(effective_mode))
-            if !woke.is_empty() {
-                d2.push_str(",\"woke\":")
-                d2.push_str(host_json_encode_str_array(woke))
-            }
-            d2.push_str(",\"joined\":[]")
-            if bind_into {
-                if into_opt is .Some(into_id) {
-                    d2.push_str(",\"into\":")
-                    d2.push_str(std.json.encode<str>(into_id))
-                }
-            }
-            if eff_client_id_opt is .Some(client_id) && !client_id.is_empty() {
-                d2.push_str(",\"clientId\":")
-                d2.push_str(std.json.encode<str>(client_id))
-            }
-            if channel_mark_json_opt is .Some(cmj) {
-                d2.push_str(",\"channel\":")
-                d2.push_str(cmj)
-            }
-            if blocks_json_opt is .Some(bj) {
-                d2.push_str(",\"blocks\":")
-                d2.push_str(bj)
-            }
-            if artifact_refs_json_opt is .Some(aj) {
-                d2.push_str(",\"artifactRefs\":")
-                d2.push_str(aj)
-            }
-            if !claimed_views.is_empty() {
-                d2.push_str(",\"attachments\":[")
-                for i in 0..claimed_views.len() {
-                    if i > 0 { d2.push_byte(',') }
-                    d2.push_str(domain_attachments_encode_view(claimed_views[i]))
-                }
-                d2.push_byte(']')
-            }
-            d2.push_byte('}')
-            d2.into_str_lossy()
-        } else {
-            user_data_json.clone()
-        }
-        if !steer_reply_ids.is_empty() {
-            let fix_u = db.prepare("UPDATE message SET data = ?1 WHERE id = ?2;")?
-            defer fix_u.finalize_quiet()
-            fix_u.bind_text(1, user_data_json_initial)?
-            fix_u.bind_text(2, user_msg_id)?
-            let _ = fix_u.step()?
-        }
         for i in 0..steer_reply_ids.len() {
             let (aid, rid, _) = steer_reply_ids[i]
             conv_steer_plan_tx(db, user_msg_id, aid, rid)?
@@ -1676,7 +1633,7 @@ priv fn domain_conv_handle_send(
             created_at: now_ms,
             updated_at: now_ms,
         }
-        let result_json = domain_conv_encode_send_result(user_row, replies, joined, nobody)
+        let result_json = domain_conv_encode_send_result(user_row, replies, [], nobody)
 
         if mut_dedup_pending is .Some((dkey, phash)) {
             host_mutation_dedup_record(db, HostMutationDedupEntry {

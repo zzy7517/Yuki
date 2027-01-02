@@ -40,6 +40,7 @@ pub struct HostBrokerConnection {
     pub next_rpc_id: i64
     pub next_frame_id: u32
     pub ack_count: u32
+    pub last_acked_sent: u32
     pub last_remote_seq: i64
     pub pending_final_batch_seq: Option<u64>
     pub pending_final_turn_id: Option<str>
@@ -263,7 +264,10 @@ priv fn broker_cli_send_frame(mut conn: HostBrokerConnection, kind: u8, payload:
         .Err(err) => return .Err(err.format()),
     }
     match try conn.child.write_all(wire.view_of()) {
-        .Ok(_) => .Ok(()),
+        .Ok(_) => {
+            conn.last_acked_sent = conn.ack_count
+            .Ok(())
+        },
         .Err(err) => {
             conn.closed = true
             .Err("broker write failed: ${err.kind.message()}")
@@ -271,100 +275,16 @@ priv fn broker_cli_send_frame(mut conn: HostBrokerConnection, kind: u8, payload:
     }
 }
 
+// Same record window as the SSH bridge. Only acknowledge new records.
+priv fn broker_cli_flush_ack(mut conn: HostBrokerConnection) {
+    if conn.closed || conn.last_acked_sent == conn.ack_count { return }
+    let empty = std.bytes.Bytes.new()
+    let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
+}
+
 priv fn broker_cli_send_json(mut conn: HostBrokerConnection, json: str) -> Result<(), str> {
     let b = host_str_bytes(json)
     broker_cli_send_frame(mut conn, FRAME_TYPE_REGULAR, b.view_of())
-}
-
-priv fn broker_cli_parse_driver_event(
-    ev_cur: std.json.Cursor,
-    fallback_sid: str,
-    fallback_nid: str,
-) -> Option<DriverEvent> {
-    let sid = acp_json_opt_str(ev_cur, "sessionId") ?? fallback_sid.clone()
-    let nid = acp_json_opt_str(ev_cur, "nativeId") ?? fallback_nid.clone()
-    let seq = acp_json_opt_u64(ev_cur, "seq") ?? 0u64
-    let ts = acp_json_opt_u64(ev_cur, "receivedAtMs") ?? 0u64
-    let .Some(pcur) = acp_json_opt_field(ev_cur, "payload") else { return .None }
-    let kind = acp_json_opt_str(pcur, "kind") ?? ""
-    let payload: DriverEventPayload = if kind == "turn_started" {
-        .TurnStarted { turn_id: acp_json_opt_str(pcur, "turnId") ?? "" }
-    } else if kind == "text_delta" {
-        .TextDelta { text: acp_json_opt_str(pcur, "text") ?? "" }
-    } else if kind == "thinking_delta" {
-        .ThinkingDelta { text: acp_json_opt_str(pcur, "text") ?? "" }
-    } else if kind == "model_changed" {
-        .ModelChanged { model: acp_json_opt_str(pcur, "model") ?? "" }
-    } else if kind == "context_usage" {
-        .ContextUsage {
-            used: acp_json_opt_u64(pcur, "used") ?? 0u64,
-            size: acp_json_opt_u64(pcur, "size") ?? 0u64,
-        }
-    } else if kind == "usage_reported" {
-        .UsageReported {
-            input: acp_json_opt_i64(pcur, "input") ?? 0i64,
-            output: acp_json_opt_i64(pcur, "output") ?? 0i64,
-            cache_read: acp_json_opt_i64(pcur, "cacheRead"),
-            cache_write: acp_json_opt_i64(pcur, "cacheWrite"),
-        }
-    } else if kind == "tool_call_started" {
-        .ToolCallStarted {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            name: acp_json_opt_str(pcur, "name") ?? "",
-            raw_input: acp_json_opt_str(pcur, "rawInput") ?? "",
-        }
-    } else if kind == "tool_call_input" {
-        .ToolCallInput {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            delta: acp_json_opt_str(pcur, "delta") ?? "",
-        }
-    } else if kind == "tool_call_finished" {
-        .ToolCallFinished {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            result: acp_json_opt_str(pcur, "result") ?? "",
-            is_error: acp_json_bool_or(pcur, "isError", false),
-        }
-    } else if kind == "commands_updated" {
-        let cmds: Vec<str> = []
-        if acp_json_opt_field(pcur, "commands") is .Some(arr) {
-            let it = arr
-            loop {
-                let .Some(el) = acp_json_next_elem(mut it) else { break }
-                if (try el.as_str()) is .Ok(cs) { cmds.push(cs) }
-            }
-        }
-        .CommandsUpdated { commands: cmds }
-    } else if kind == "title_updated" {
-        .TitleUpdated { title: acp_json_opt_str(pcur, "title") ?? "" }
-    } else if kind == "app_request_cancelled" {
-        .AppRequestCancelled { request_id: acp_json_opt_str(pcur, "requestId") ?? "" }
-    } else if kind == "app_answered" {
-        .AppAnswered {
-            request_id: acp_json_opt_str(pcur, "requestId") ?? "",
-            outcome: acp_json_opt_str(pcur, "outcome") ?? "",
-        }
-    } else if kind == "turn_ended" {
-        .TurnEnded {
-            turn_id: acp_json_opt_str(pcur, "turnId") ?? "",
-            status: acp_json_opt_str(pcur, "status") ?? "completed",
-            error: acp_json_opt_str(pcur, "error"),
-        }
-    } else if kind == "protocol_error" {
-        .ProtocolError { detail: acp_json_opt_str(pcur, "detail") ?? "" }
-    } else if kind == "exited" {
-        let code_opt: Option<u8> = match acp_json_opt_u64(pcur, "code") {
-            .Some(c) if c <= 255u64 => .Some(c.to_u8()),
-            _ => .None,
-        }
-        let sig_opt: Option<i32> = match acp_json_opt_i64(pcur, "signal") {
-            .Some(s) => .Some(s.to_i32()),
-            .None => .None,
-        }
-        .Exited { code: code_opt, signal: sig_opt, reason: acp_json_opt_str(pcur, "reason") ?? "exited" }
-    } else {
-        return .None
-    }
-    .Some(DriverEvent { session_id: sid, native_id: nid, seq, received_at_ms: ts, payload })
 }
 
 priv fn broker_cli_handle_notify(
@@ -389,7 +309,9 @@ priv fn broker_cli_handle_notify(
                 let iter = arr
                 loop {
                     let .Some(elem) = acp_json_next_elem(mut iter) else { break }
-                    if broker_cli_parse_driver_event(elem, host_session_id, rec_nid) is .Some(ev) {
+                    if host_parse_driver_event(elem, host_session_id, rec_nid) is .Some(ev) {
+                        // Local controlResult already delivers terminal steer receipts.
+                        if ev.payload is .SteerApplied { .. } || ev.payload is .Signal { name: "steer_receipt", .. } { continue }
                         let ev_seq = if ev.seq > 0u64 { ev.seq } else if rec_seq > 0i64 { rec_seq.to_u64() } else { 0u64 }
                         events.push(DriverEvent {
                             session_id: ev.session_id, native_id: ev.native_id,
@@ -438,6 +360,8 @@ priv fn broker_cli_handle_notify(
         return
     }
     if method == "session.controlResult" {
+        if acp_json_opt_u64(params, "connGen") is .Some(gen) && gen != conn.conn_gen { return }
+        if acp_json_opt_str(params, "sessionId") is .Some(sid) && sid != host_session_id { return }
         let op = acp_json_opt_str(params, "operation") ?? ""
         if op == "steer" {
             let turn_id = acp_json_opt_str(params, "turnId") ?? ""
@@ -585,11 +509,6 @@ pub fn host_broker_rpc_call(
                 .Incomplete => break,
                 .Ready { frame, consumed } => {
                     conn.inbox.consume(consumed)
-                    if frame.kind == FRAME_TYPE_KEEPALIVE {
-                        let empty = std.bytes.Bytes.new()
-                        let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
-                        continue
-                    }
                     if frame.kind != FRAME_TYPE_REGULAR && frame.kind != FRAME_TYPE_HANDSHAKE {
                         continue
                     }
@@ -616,6 +535,8 @@ pub fn host_broker_rpc_call(
                 },
             }
         }
+        broker_cli_flush_ack(mut conn)
+        if conn.closed { return .Err((-1i64, "broker closed during RPC")) }
         let now = std.sys.Clock.now()
         if now >= deadline {
             return .Err((-32000i64, "broker RPC '$method' timed out"))
@@ -654,7 +575,6 @@ pub fn host_broker_poll_events(
             .Err(_) => { conn.closed = true; break },
         }
     }
-    let prev_ack = conn.ack_count
     loop {
         let dec = match try decode_wire_frame(conn.inbox, WIRE_MAX_PAYLOAD_BYTES) {
             .Ok(d) => move d,
@@ -664,11 +584,6 @@ pub fn host_broker_poll_events(
             .Incomplete => break,
             .Ready { frame, consumed } => {
                 conn.inbox.consume(consumed)
-                if frame.kind == FRAME_TYPE_KEEPALIVE {
-                    let empty = std.bytes.Bytes.new()
-                    let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
-                    continue
-                }
                 if frame.kind != FRAME_TYPE_REGULAR { continue }
                 let cur = std.json.Cursor.new(frame.payload.view_of())
                 let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { continue }
@@ -680,10 +595,7 @@ pub fn host_broker_poll_events(
             },
         }
     }
-    if conn.ack_count > prev_ack && !conn.closed {
-        let empty = std.bytes.Bytes.new()
-        let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
-    }
+    broker_cli_flush_ack(mut conn)
     out
 }
 
@@ -726,6 +638,7 @@ pub fn host_broker_connect_socket(
         next_rpc_id: 1i64,
         next_frame_id: 1u32,
         ack_count: 0u32,
+        last_acked_sent: 0u32,
         last_remote_seq: -1i64,
         pending_final_batch_seq: .None,
         pending_final_turn_id: .None,
@@ -938,6 +851,18 @@ pub fn host_broker_session_control(
     timeout_ms: u64,
     mut side_events: Vec<DriverEvent>,
 ) -> Result<str, str> needs { std.sys.Clock } {
+    match host_broker_control_rpc(mut conn, req, timeout_ms, mut side_events) {
+        .Ok(r) => .Ok(r),
+        .Err((_, msg)) => .Err(msg),
+    }
+}
+
+priv fn host_broker_control_rpc(
+    mut conn: HostBrokerConnection,
+    req: HostBrokerControlReq,
+    timeout_ms: u64,
+    mut side_events: Vec<DriverEvent>,
+) -> Result<str, (i64, str)> needs { std.sys.Clock } {
     let w = std.json.Writer.with_capacity(req.args_json.len() + 128)
     w.begin_object()
     w.field_str("sessionId", req.native_id)
@@ -945,10 +870,7 @@ pub fn host_broker_session_control(
     w.field_raw("args", if req.args_json.is_empty() { "{}" } else { req.args_json })
         ?? w.field_raw("args", "{}") ?? ()
     w.end_object()
-    match host_broker_rpc_call(mut conn, "session.control", w.finish(), req.host_id, timeout_ms, mut side_events) {
-        .Ok(r) => .Ok(r),
-        .Err((_, msg)) => .Err(msg),
-    }
+    host_broker_rpc_call(mut conn, "session.control", w.finish(), req.host_id, timeout_ms, mut side_events)
 }
 
 /// Queries Codex `session.nativeUsage` on a detached broker, returning `(native_session_file, totals)`.

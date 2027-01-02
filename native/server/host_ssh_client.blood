@@ -21,7 +21,6 @@ pub const SSH_REMOTE_SENTINEL_MS: u64 = 15_000
 pub const SSH_REMOTE_KEEPALIVE_MS: u64 = 5_000
 pub const SSH_REMOTE_TIMEOUT_MS: u64 = 20_000
 pub const SSH_REMOTE_REQUEST_MS: u64 = 60_000
-pub const SSH_REMOTE_ACK_FLUSH_BATCH: u32 = 32
 pub const SSH_THIN_CACHE_TTL_MS: i64 = 60_000
 pub const SSH_TRANSFER_FENCE: str = "@@yuki@@"
 pub const SSH_TRANSFER_TIMEOUT_MS: u64 = 900_000
@@ -238,7 +237,7 @@ pub fn ssh_decode_notification(method: str, params_json: str) -> SshRemoteNotifi
     if method == "session.record_left_out" { return .SessionRecordLeftOut { kind: acp_json_opt_str(doc, "kind") ?? "record", bytes: acp_json_opt_i64(doc, "bytes") ?? 0i64 } }
     if method == "session.approvalRequest" { return .SessionApprovalRequest { params_json: params_json.clone() } }
     if method == "session.commitBatch" { return .SessionCommitBatch { batch_seq: acp_json_opt_u64(doc, "batchSeq") ?? 0u64, turn_id: acp_json_opt_str(doc, "turnId") ?? "", to_remote_seq: acp_json_opt_i64(doc, "toRemoteSeq") ?? -1i64, is_final: acp_json_bool_or(doc, "final", false) } }
-    if method == "session.controlResult" { return .SessionControlResult { op: acp_json_opt_str(doc, "op") ?? "", outcome: acp_json_opt_str(doc, "outcome") ?? "", turn_id: acp_json_opt_str(doc, "turnId") ?? "", id: acp_json_opt_str(doc, "id") ?? "", params_json: params_json.clone() } }
+    if method == "session.controlResult" { return .SessionControlResult { op: acp_json_opt_str(doc, "operation") ?? acp_json_opt_str(doc, "op") ?? "", outcome: acp_json_opt_str(doc, "outcome") ?? "", turn_id: acp_json_opt_str(doc, "turnId") ?? "", id: acp_json_opt_str(doc, "requestId") ?? acp_json_opt_str(doc, "id") ?? "", params_json: params_json.clone() } }
     if method == "daemon.stopping" { return .DaemonStopping { why: acp_json_opt_str(doc, "why") ?? "asked to" } }
     if method == "mcp.open" { return .McpOpen { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", name: acp_json_opt_str(doc, "name") ?? "", url: acp_json_opt_str(doc, "url") ?? "", session_id: acp_json_opt_str(doc, "sessionId") ?? "" } }
     if method == "mcp.write" { return .McpWrite { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", data: acp_json_opt_str(doc, "data") ?? "" } }
@@ -345,9 +344,9 @@ pub fn SshRemoteClient.tick_keepalive(mut c: SshRemoteClient, now_ns: u64) -> bo
         return false
     }
     let ka_ns = c.keepalive_ms * 1_000_000u64
-    let ack_delta = c.ack_count - c.last_acked_sent
+    // The byte window can fill well before the record-count window.
     let need_ka = (now_ns >= c.last_keepalive_ns && (now_ns - c.last_keepalive_ns) >= ka_ns)
-        || ack_delta >= SSH_REMOTE_ACK_FLUSH_BATCH
+        || c.ack_count != c.last_acked_sent
     if need_ka {
         let empty = std.bytes.Bytes.new()
         if (try c.send_frame(FRAME_TYPE_KEEPALIVE, empty.view_of())) is .Err(_) { return false }
@@ -405,13 +404,7 @@ priv fn ssh_client_drain_frames(
             .Ready { frame, consumed } => {
                 c.stdout_buf.consume(consumed)
                 c.last_seen_ns = std.sys.Clock.now()
-                if frame.kind == FRAME_TYPE_KEEPALIVE {
-                    let empty = std.bytes.Bytes.new()
-                    if (try c.send_frame(FRAME_TYPE_KEEPALIVE, empty.view_of())) is .Err(err) {
-                        c.notes.push("keepalive reply failed: ${err.format()}")
-                    }
-                    continue
-                }
+                // The daemon already echoes our ping. Only tick_keepalive sends one.
                 if frame.kind != FRAME_TYPE_REGULAR { continue }
                 let msg_str = frame.payload.into_str_lossy()
                 let mb = host_str_bytes(if msg_str.is_empty() { "{}" } else { msg_str })

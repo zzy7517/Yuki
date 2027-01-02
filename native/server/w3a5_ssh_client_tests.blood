@@ -221,6 +221,8 @@ test "W3A-5 persistent SshRemoteClient framing, ack flow control, keepalive, Ses
         assert client.ack_count == 3u32
         let drained = client.poll_notifications(0u64)
         assert drained.len() == 3u64
+        // Even a few large records can exhaust the byte window.
+        assert client.last_acked_sent == client.ack_count
 
         let r2 = match client.rpc_call("machine.resources", "{}", 5_000u64) {
             .Ok(raw) => raw,
@@ -345,6 +347,10 @@ test "W3A-5 persistent SshRemoteClient framing, ack flow control, keepalive, Ses
         // 5. Keepalive sends frame on interval and ends client when silent > timeout_ms.
         let now_ns = std.sys.Clock.now()
         assert client.tick_keepalive(now_ns + 6_000_000_000u64)
+        // The daemon replies to every ping. Its reply must not trigger a new ping.
+        let after_ping = client.next_frame_id
+        assert client.rpc_call("machine.resources", "{}", 5_000u64) is .Ok(_)
+        assert client.next_frame_id == after_ping + 1u32
         assert !client.tick_keepalive(now_ns + 30_000_000_000u64)
         assert client.is_ended()
 
