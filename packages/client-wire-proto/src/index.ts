@@ -270,7 +270,7 @@ export function stateDiff(
   const sections: Record<string, unknown> = {};
   let moved = false;
   for (const [name, revision] of Object.entries(snapshot.revisions)) {
-    if (previous[name] === revision) {
+    if (Object.hasOwn(previous, name) && previous[name] === revision) {
       continue;
     }
     sections[name] = snapshot.sections[name];
@@ -279,7 +279,7 @@ export function stateDiff(
   // A section that disappeared (a plugin unloaded) has no revision to compare: its
   // absence from the revisions is itself the change.
   for (const name of Object.keys(previous)) {
-    if (name in snapshot.revisions) {
+    if (Object.hasOwn(snapshot.revisions, name)) {
       continue;
     }
     delete sections[name];

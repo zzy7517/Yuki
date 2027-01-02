@@ -110,4 +110,18 @@ describe("the state diff", () => {
     }
     expect(patch.sections["ssh.host"]).toBe("build-box");
   });
+
+  it("detects removal of a section named after an Object.prototype key", () => {
+    const before = snapshot({
+      sections: { ...snapshot().sections, toString: { label: "x" } },
+      revisions: { ...snapshot().revisions, toString: "v1" },
+    });
+    const after = snapshot();
+    const patch = stateDiff(before.revisions, after);
+    if (patch === undefined || patch === "full") {
+      throw new Error("expected a patch when toString section was removed");
+    }
+    expect(Object.hasOwn(patch.revisions, "toString")).toBe(false);
+    expect(Object.hasOwn(patch.sections, "toString")).toBe(false);
+  });
 });

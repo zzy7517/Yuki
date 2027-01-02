@@ -251,10 +251,13 @@ function applyState(
   }
   const sections: Record<string, unknown> = {};
   for (const name of Object.keys(frame.patch.revisions)) {
-    sections[name] =
-      name in frame.patch.sections
-        ? frame.patch.sections[name]
-        : previous.sections[name];
+    if (Object.hasOwn(frame.patch.sections, name)) {
+      sections[name] = frame.patch.sections[name];
+    } else if (Object.hasOwn(previous.sections, name)) {
+      sections[name] = previous.sections[name];
+    } else {
+      sections[name] = undefined;
+    }
   }
   return {
     sections,
@@ -676,7 +679,7 @@ export class Wire<Store extends WireStore = WireStore> {
     const targets: Record<string, TargetState> = {};
     // What somebody still reads stays on screen until its new snapshot lands.
     for (const target of this.users.keys()) {
-      const previous = held[target];
+      const previous = Object.hasOwn(held, target) ? held[target] : undefined;
       if (previous !== undefined) {
         targets[target] = previous;
       }
@@ -716,14 +719,18 @@ export class Wire<Store extends WireStore = WireStore> {
     if (!this.users.has(frame.target)) {
       return;
     }
-    const next = applyState(this.store.getState().targets[frame.target], frame);
+    const currentTargets = this.store.getState().targets;
+    const previous = Object.hasOwn(currentTargets, frame.target)
+      ? currentTargets[frame.target]
+      : undefined;
+    const next = applyState(previous, frame);
     if (next === undefined) {
       return;
     }
     this.store.setState((state) => {
       const targets = { ...state.targets, [frame.target]: next };
       // Keep `missing` as it was unless this target was in it, so what reads it is not redrawn.
-      if (!(frame.target in state.missing)) {
+      if (!Object.hasOwn(state.missing, frame.target)) {
         return { targets };
       }
       const { [frame.target]: _found, ...missing } = state.missing;

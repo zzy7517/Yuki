@@ -807,4 +807,40 @@ describe("checking the host envelope before publishing state", () => {
     expect(state().ops).toEqual(["a.go"]);
     wire.close();
   });
+
+  it("preserves unchanged sections named after Object.prototype keys when applying state patches", () => {
+    const { wire, state, last } = setup();
+    last().events.open();
+    last().receive(hello());
+    const unsub = wire.subscribe("constructor");
+    last().receive({
+      type: "state",
+      target: "constructor",
+      version: 1,
+      snapshot: {
+        sections: { toString: "custom-value", other: 1 },
+        revisions: { toString: "r1", other: "o1" },
+      },
+    });
+    const missingBefore = state().missing;
+    // Patch updates `other` while leaving `toString` unchanged (omitted from patch.sections).
+    last().receive({
+      type: "state",
+      target: "constructor",
+      version: 2,
+      patch: {
+        sections: { other: 2 },
+        revisions: { toString: "r1", other: "o2" },
+      },
+    });
+    const targetName = "constructor";
+    const sectionName = "toString";
+    const target = state().targets[targetName];
+    expect(target?.sections[sectionName]).toBe("custom-value");
+    expect(target?.sections.other).toBe(2);
+    // `missing` reference must remain unchanged when `constructor` was not an own key of `missing`.
+    expect(state().missing).toBe(missingBefore);
+    unsub();
+    wire.close();
+  });
 });
