@@ -577,17 +577,24 @@ priv fn rws_handle_git_run(
                     if stdout.len() + scratch.len() > RWS_GIT_MAX_STDOUT { too_much = true; break }
                     stdout.push_bytes(scratch.view_of())
                 },
-                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
-                .Err(_) => out_eof = true,
+                .Err(err) => {
+                    if err.kind != .TimedOut && err.kind != .WouldBlock && !err.is_interrupted() {
+                        out_eof = true
+                    }
+                },
             }
         }
         if !err_eof {
+            let err_wait = if out_eof { step } else { 0u64 }
             scratch.clear()
-            match try child.read_stderr_within(mut scratch, 0u64) {
+            match try child.read_stderr_within(mut scratch, err_wait) {
                 .Ok(0u64) => err_eof = true,
                 .Ok(_) => stderr_buf.push(scratch.view_of()),
-                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
-                .Err(_) => err_eof = true,
+                .Err(err) => {
+                    if err.kind != .TimedOut && err.kind != .WouldBlock && !err.is_interrupted() {
+                        err_eof = true
+                    }
+                },
             }
         }
     }

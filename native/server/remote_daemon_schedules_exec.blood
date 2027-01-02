@@ -739,6 +739,7 @@ priv fn remote_sched_start_job(
         }
         if at_limit { .None } else { remote_sched_next_run(spec.cron, floor, spec.timezone) }
     }
+    let prev_next_run_at = spec.next_run_at
     if !manual {
         if remote_sched_find_idx(st, schedule_id) is .Some(idx) {
             st.schedules[idx].next_run_at = next_after_claim
@@ -775,6 +776,11 @@ priv fn remote_sched_start_job(
     if remote_sched_persist(mut st) is .Err(err) {
         let _ = st.claims.remove(schedule_id)
         remote_sched_delete_pending_run(mut st, run_id)
+        if !manual {
+            if remote_sched_find_idx(st, schedule_id) is .Some(idx) {
+                st.schedules[idx].next_run_at = prev_next_run_at
+            }
+        }
         return .Failed { error: err }
     }
     let scope_opt = st.owners.lookup(schedule_id)

@@ -543,27 +543,53 @@ priv fn remote_patch_attach_native_work_prefix(
     let tail_len = client.outbox.len() - outbox_before
     let tail = std.bytes.Bytes.with_capacity(tail_len)
     tail.push_bytes(client.outbox.view_range(outbox_before, client.outbox.len()))
-    let dec_opt: Option<WireDecode> = try {
-        .Some(decode_wire_frame(tail, WIRE_MAX_PAYLOAD_BYTES)?)
-    } catch {
-        ServerError.Framing { .. }
-        | ServerError.Sqlite { .. }
-        | ServerError.Io { .. }
-        | ServerError.Timeout { .. }
-        | ServerError.Cancelled { .. }
-        | ServerError.Process { .. }
-        | ServerError.InvalidArg { .. }
-        | ServerError.Assertion { .. } => .None,
-    }
-    if dec_opt is .Some(.Ready { frame, consumed }) && consumed == tail_len {
-        let raw_payload = frame.payload.into_str_lossy()
-        let cur = std.json.Cursor.new(host_str_bytes(raw_payload).view_of())
-        let id_ok = acp_json_opt_i64(cur, "id") == .Some(req_id)
-        if id_ok && acp_json_opt_field(cur, "result") is .Some(res_c) {
-            let patched_res = remote_inject_json_field(ext_raw(res_c), "nativeWorkPrefix", prefix_json)
-            client.outbox.truncate(outbox_before)
-            remote_send_result(mut state, mut client, req_id, patched_res)
+    let rebuilt = std.bytes.Bytes.with_capacity(tail_len + prefix_json.len() + 32u64)
+    let off: u64 = 0u64
+    let patched_any = false
+    while off < tail_len {
+        let slice_b = std.bytes.Bytes.with_capacity(tail_len - off)
+        slice_b.push_bytes(tail.view_range(off, tail_len))
+        let dec_opt: Option<WireDecode> = try {
+            .Some(decode_wire_frame(slice_b, WIRE_MAX_PAYLOAD_BYTES)?)
+        } catch {
+            ServerError.Framing { .. }
+            | ServerError.Sqlite { .. }
+            | ServerError.Io { .. }
+            | ServerError.Timeout { .. }
+            | ServerError.Cancelled { .. }
+            | ServerError.Process { .. }
+            | ServerError.InvalidArg { .. }
+            | ServerError.Assertion { .. } => .None,
         }
+        let .Some(.Ready { frame, consumed }) = dec_opt else { return }
+        let replaced = false
+        if !patched_any {
+            let raw_payload = frame.payload.into_str_lossy()
+            let cur = std.json.Cursor.new(host_str_bytes(raw_payload).view_of())
+            if acp_json_opt_i64(cur, "id") == .Some(req_id) && acp_json_opt_field(cur, "result") is .Some(res_c) {
+                let patched_res = remote_inject_json_field(ext_raw(res_c), "nativeWorkPrefix", prefix_json)
+                let w = std.json.Writer.with_capacity(patched_res.len() + 48u64)
+                w.begin_object()
+                w.field_str("jsonrpc", "2.0")
+                w.field_i64("id", req_id)
+                w.field_raw("result", patched_res) ?? w.field_null("result")
+                w.end_object()
+                let patched_body = host_str_bytes(w.finish())
+                if (try encode_wire_frame(mut rebuilt, frame.kind, frame.id, frame.ack, patched_body.view_of(), WIRE_MAX_PAYLOAD_BYTES)) is .Ok(()) {
+                    patched_any = true
+                    replaced = true
+                }
+            }
+        }
+        if !replaced {
+            rebuilt.push_bytes(tail.view_range(off, off + consumed))
+        }
+        off += consumed
+    }
+    if patched_any {
+        let _ = state.pid
+        client.outbox.truncate(outbox_before)
+        client.outbox.push_bytes(rebuilt.view_of())
     }
 }
 
@@ -998,8 +1024,13 @@ priv fn remote_run_stdio_bridge(
                 break
             } else if ev.token.raw == REMOTE_BRIDGE_TOKEN_STDIN {
                 if ev.readable || ev.hangup {
-                    let got = try { std.sys.Stdio.read_in(mut to_uds)? } catch { std.sys.IoError { .. } => 0u64 }
-                    if got == 0 {
+                    let got: i64 = try {
+                        std.sys.Stdio.read_in(mut to_uds)?.to_i64()
+                    } catch {
+                        std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => -1i64,
+                        err => if err.is_interrupted() { -1i64 } else { 0i64 },
+                    }
+                    if got == 0i64 {
                         stdin_eof = true
                         if stdin_watched {
                             std.sys.Poll.deregister(mut poll, 0i32) ?? ()

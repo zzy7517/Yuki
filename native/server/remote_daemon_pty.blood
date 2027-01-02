@@ -23,6 +23,7 @@ priv struct RemotePtyEntry {
     exited: bool
     exit_code: Option<i32>
     exit_notified: bool
+    exited_at_ms: i64
 }
 
 /// Canonical W13-00 / W13-07 remote dispatch query status.
@@ -748,7 +749,21 @@ priv fn remote_send_result(
     w.field_i64("id", req_id)
     w.field_raw("result", result_json) ?? w.field_null("result")
     w.end_object()
-    let _ = broker_queue_json_frame(mut state, mut client, w.finish())
+    if !broker_queue_json_frame(mut state, mut client, w.finish()) {
+        // Fallback compact error frame when a reply exceeds WIRE_MAX_PAYLOAD_BYTES (4 MiB)
+        // so the caller never hangs waiting for an RPC response.
+        let ew = std.json.Writer.with_capacity(160)
+        ew.begin_object()
+        ew.field_str("jsonrpc", "2.0")
+        ew.field_i64("id", req_id)
+        ew.key("error")
+        ew.begin_object()
+        ew.field_i64("code", BROKER_ERR_RUNTIME_ERROR)
+        ew.field_str("message", "response_too_large: RPC reply exceeded wire frame limit")
+        ew.end_object()
+        ew.end_object()
+        let _ = broker_queue_json_frame(mut state, mut client, ew.finish())
+    }
 }
 
 priv fn remote_send_error(
@@ -1164,21 +1179,26 @@ priv fn remote_pty_push_chunk(mut entry: RemotePtyEntry, chunk: [u8]) -> (i64, s
     let sz = b64.len()
     entry.chunks.push(RemotePtyChunk { seq, b64: b64.clone(), bytes: sz })
     entry.retained_bytes += sz
-    while entry.retained_bytes > REMOTE_PTY_RETAIN_BYTES && entry.chunks.len() > 1 {
-        let drop_bytes = entry.chunks[0].bytes
-        let next_chunks: Vec<RemotePtyChunk> = []
-        for i in 1..entry.chunks.len() {
-            next_chunks.push(RemotePtyChunk {
-                seq: entry.chunks[i].seq,
-                b64: entry.chunks[i].b64.clone(),
-                bytes: entry.chunks[i].bytes,
-            })
+    if entry.retained_bytes > REMOTE_PTY_RETAIN_BYTES && entry.chunks.len() > 1 {
+        let drop_n: u64 = 0u64
+        let rem_bytes = entry.retained_bytes
+        while rem_bytes > REMOTE_PTY_RETAIN_BYTES && drop_n + 1u64 < entry.chunks.len() {
+            let db = entry.chunks[drop_n].bytes
+            rem_bytes = if rem_bytes >= db { rem_bytes - db } else { 0u64 }
+            drop_n += 1u64
         }
-        entry.chunks = next_chunks
-        if entry.retained_bytes >= drop_bytes {
-            entry.retained_bytes -= drop_bytes
-        } else {
-            entry.retained_bytes = 0
+        if drop_n > 0u64 {
+            let keep_len = entry.chunks.len() - drop_n
+            let next_chunks: Vec<RemotePtyChunk> = Vec.with_capacity(keep_len)
+            for i in drop_n..entry.chunks.len() {
+                next_chunks.push(RemotePtyChunk {
+                    seq: entry.chunks[i].seq,
+                    b64: entry.chunks[i].b64.clone(),
+                    bytes: entry.chunks[i].bytes,
+                })
+            }
+            entry.chunks = next_chunks
+            entry.retained_bytes = rem_bytes
         }
     }
     (seq, b64)
@@ -1205,13 +1225,15 @@ priv fn remote_broadcast_pty_event(
 priv fn remote_poll_ptys(
     mut state: BrokerState,
     mut remote: RemoteDaemonExt,
-) needs { PtyFfi, std.sys.Fs } {
+) needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if remote.ptys.is_empty() {
         return
     }
+    let now_ms = host_now_ms()
     let scratch = std.bytes.Bytes.with_capacity(8192)
     let notifications: Vec<(u64, str, str)> = []
     let old = std.mem.replace(mut remote.ptys, [])
+    let exited_kept: u64 = 0u64
     for entry in move old {
         if !entry.exited {
             for _ in 0..16 {
@@ -1246,6 +1268,7 @@ priv fn remote_poll_ptys(
             if entry.pty.try_exit() is .Some(code) {
                 entry.exited = true
                 entry.exit_code = .Some(code)
+                entry.exited_at_ms = now_ms
                 // Best-effort final drain before notifying exit.
                 for _ in 0..16 {
                     scratch.clear()
@@ -1280,6 +1303,7 @@ priv fn remote_poll_ptys(
         }
         if entry.exited && !entry.exit_notified {
             entry.exit_notified = true
+            if entry.exited_at_ms == 0i64 { entry.exited_at_ms = now_ms }
             let ew = std.json.Writer.with_capacity(96)
             ew.begin_object()
             ew.field_str("ptyId", entry.pty_id)
@@ -1290,7 +1314,16 @@ priv fn remote_poll_ptys(
             ew.end_object()
             notifications.push((entry.owner_conn_gen, "pty.exit", ew.finish()))
         }
-        remote.ptys.push(move entry)
+        // Evict exited PTYs after 30s (or >32 exited retained) so FDs & chunk rings never leak.
+        let expired_exited = entry.exited && entry.exit_notified
+            && ((entry.exited_at_ms > 0i64 && now_ms - entry.exited_at_ms >= 30_000i64) || exited_kept >= 32u64)
+        if expired_exited {
+            let RemotePtyEntry { pty, .. } = move entry
+            let _ = pty.cancel_and_close()
+        } else {
+            if entry.exited { exited_kept += 1u64 }
+            remote.ptys.push(move entry)
+        }
     }
     for i in 0..notifications.len() {
         let (owner_gen, method, params_json) = notifications[i]
@@ -1335,6 +1368,7 @@ priv fn remote_shutdown_all_ptys(
             exited: _,
             exit_code: _,
             exit_notified: _,
+            exited_at_ms: _,
         } = move entry
         let _ = pty.cancel_and_close()
     }
@@ -1496,6 +1530,7 @@ priv fn remote_handle_pty_rpc(
             exited: false,
             exit_code: .None,
             exit_notified: false,
+            exited_at_ms: 0i64,
         })
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
@@ -1731,6 +1766,7 @@ priv fn remote_handle_pty_rpc(
             exited: _,
             exit_code: _,
             exit_notified: _,
+            exited_at_ms: _,
         } = move entry
         let report = pty.cancel_and_close()
         let w = std.json.Writer.with_capacity(128)

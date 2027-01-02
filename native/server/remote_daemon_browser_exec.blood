@@ -375,10 +375,10 @@ priv fn remote_brw_comp_poll_events_nb(
     let out = std.mem.replace(mut comp.buffered_events, [])
     if !remote_brw_comp_is_running(comp) { return out }
     let chunk = std.bytes.Bytes.new()
-    chunk.resize(4096, 0u8)
+    chunk.resize(16_384, 0u8)
     let eof = false
-    for _ in 0..8 {
-        let n = PtyFfi.read(comp.master_fd, mut chunk.slice_mut(0, 4096), 0i32)
+    for _ in 0..32 {
+        let n = PtyFfi.read(comp.master_fd, mut chunk.slice_mut(0, 16_384), 0i32)
         if n > 0i32 {
             for i in 0..n.to_u64() {
                 if chunk.byte(i) != '\r' { comp.stdout_buf.push_byte(chunk.byte(i)) }
@@ -388,11 +388,11 @@ priv fn remote_brw_comp_poll_events_nb(
         if n == 0i32 || n < -1i32 { eof = true }
         break
     }
-    for _ in 0..64 {
-        let dec: Result<LineDecode, ()> = try {
+    for _ in 0..128 {
+        let dec: Result<LineDecode, ServerError> = try {
             Result.Ok(decode_line_frame(comp.stdout_buf, DOMAIN_BROWSER_COMP_MAX_LINE_BYTES)?)
         } catch {
-            _ => Result.Err(()),
+            err => Result.Err(err),
         }
         match dec {
             .Ok(.Ready { line, consumed }) => {
@@ -412,7 +412,18 @@ priv fn remote_brw_comp_poll_events_nb(
                     }
                 }
             },
-            _ => break,
+            .Ok(.Incomplete) => break,
+            .Err(_) => {
+                // Recover from corrupt/oversized line instead of wedging stdout_buf forever.
+                let view = comp.stdout_buf.view_of()
+                let nl = std.bytes.find_byte(view, 0u64, view.len, '\n')
+                if nl < view.len {
+                    comp.stdout_buf.consume(nl + 1u64)
+                    continue
+                }
+                comp.stdout_buf.clear()
+                break
+            },
         }
     }
     if eof {
@@ -1230,17 +1241,59 @@ priv fn remote_brw_ingest_comp_event(
     }
 }
 
+priv fn remote_brw_reap_dead_companion_tabs(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    now_ms: i64,
+) {
+    let comp_alive = match brw.companion {
+        .Some(c) => remote_brw_comp_is_running(c),
+        .None => false,
+    }
+    if comp_alive { return }
+    let closed_ids: Vec<str> = []
+    let kept: Vec<RemoteBrwTab> = []
+    for tab in move std.mem.take(mut brw.tabs) {
+        if tab.companion_backed {
+            closed_ids.push(tab.browser_id.clone())
+        } else {
+            kept.push(move tab)
+        }
+    }
+    brw.tabs = move kept
+    if !closed_ids.is_empty() {
+        for i in 0..closed_ids.len() {
+            remote_brw_notify_closed(mut state, closed_ids[i], "process_exited", .None)
+        }
+        if brw.tabs.is_empty() {
+            brw.last_empty_at_ms = .Some(now_ms)
+        }
+    }
+}
+
 priv fn remote_brw_drain_comp_events(
     mut state: BrokerState,
     mut brw: RemoteBrwState,
     now_ms: i64,
 ) needs { PtyFfi, std.sys.Fs, std.sys.Clock } {
+    let detaches = std.mem.take(mut brw.pending_stream_detaches)
+    for di in 0..detaches.len() {
+        let (bid, vid) = detaches[di]
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("kind", "streamDetach")
+        cw.field_str("browserId", bid)
+        cw.field_str("viewerId", vid)
+        cw.end_object()
+        let _ = remote_brw_comp_roundtrip(mut brw, cw.finish(), 2_000u64, now_ms)
+    }
     let .Some(comp) = move std.mem.replace(mut brw.companion, .None) else { return }
     let events = remote_brw_comp_poll_events_nb(mut comp)
     brw.companion = .Some(move comp)
     for i in 0..events.len() {
         remote_brw_ingest_comp_event(mut state, mut brw, events[i], now_ms)
     }
+    remote_brw_reap_dead_companion_tabs(mut state, mut brw, now_ms)
 }
 
 priv fn remote_brw_drain_comp_events_active(

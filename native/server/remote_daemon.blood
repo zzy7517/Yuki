@@ -279,10 +279,13 @@ priv fn remote_dispatch_json_frame_core(
         let is_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
             && state.starting_host_ids.len() == 0
             && active_ptys == 0
-            // W3B-1A + W3B-1B: pending places/ws, active schedules, or live browser tabs keep daemon busy.
+            && !remote_has_pending_rpcs(remote)
+            // W3B-1A + W3B-1B: pending places/ws, active schedules, live browser tabs, models, or OAuth keep daemon busy.
             && !has_pending_ws
             && !remote_sched_has_active_work(sched_ext)
             && !remote_brw_has_live_tabs(brw_ext)
+            && !remote_rt_has_pending_models(rt_ext)
+            && rt_ext.oauth_listeners.is_empty()
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_bool("draining", true)
@@ -314,11 +317,14 @@ priv fn remote_dispatch_json_frame_core(
         let can_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
             && starting_count == 0
             && active_ptys == 0
-            // W3B-1A + W3B-1B: pending places/ws, active schedules, or live browser tabs block `daemon.stop({ ifIdle: true })`.
+            && !remote_has_pending_rpcs(remote)
+            // W3B-1A + W3B-1B: pending places/ws, active schedules, live browser tabs, models, or OAuth block `daemon.stop({ ifIdle: true })`.
             && !has_pending_ws
             && !remote_sched_has_active_work(sched_ext)
             && !remote_brw_has_live_tabs(brw_ext)
-        if (if_idle && !can_idle) || (!force && !if_idle && (live_sessions > 0 || starting_count > 0 || active_ptys > 0 || has_pending_ws || remote_sched_has_active_work(sched_ext) || remote_brw_has_live_tabs(brw_ext))) {
+            && !remote_rt_has_pending_models(rt_ext)
+            && rt_ext.oauth_listeners.is_empty()
+        if (if_idle && !can_idle) || (!force && !if_idle && (live_sessions > 0 || starting_count > 0 || active_ptys > 0 || remote_has_pending_rpcs(remote) || has_pending_ws || remote_sched_has_active_work(sched_ext) || remote_brw_has_live_tabs(brw_ext) || remote_rt_has_pending_models(rt_ext) || !rt_ext.oauth_listeners.is_empty())) {
             let bw = std.json.Writer.with_capacity(192)
             bw.begin_object()
             bw.key("sessions")
@@ -1083,7 +1089,7 @@ priv fn remote_run_server(
         if state.stopping {
             break
         }
-        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) || remote_ws_has_pending(ws_state) || remote_sched_has_in_flight(sched_ext) || remote_rt_has_pending_models(rt_ext) {
+        let poll_timeout_ns = if drivers.has_live() || remote_has_live_ptys(remote) || remote_has_pending_rpcs(remote) || remote_ws_has_pending(ws_state) || remote_sched_has_in_flight(sched_ext) || remote_rt_has_pending_models(rt_ext) || remote_brw_has_live_tabs(brw_ext) {
             10_000_000u64
         } else {
             100_000_000u64
@@ -1276,8 +1282,12 @@ priv fn remote_run_server(
                         || remote_rt_client_has_pending(rt_ext, cli.id)
                     if keep_open && (ev.writable || cli.outbox.len() > 0) {
                         keep_open = remote_flush_client(mut poll, mut state, mut cli, keep_pending)
-                    } else if keep_open && ((cli.peer_eof && !keep_pending) || ev.hangup || ev.error) {
+                    } else if keep_open && (((cli.peer_eof || ev.hangup) && !keep_pending) || ev.error) {
                         keep_open = false
+                    } else if keep_open && (cli.peer_eof || ev.hangup) && keep_pending {
+                        // Peer half-closed stdin while awaiting async RPC reply: disarm Readable so epoll
+                        // does not busy-spin on EOF; remote_flush_all_clients will re-arm Writable when ready.
+                        std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     } else if keep_open {
                         keep_open = remote_watch_client(mut poll, cfd, false)
                     }
@@ -1344,6 +1354,10 @@ priv fn remote_run_server(
         }
         if remote_rt_has_pending_models(rt_ext) {
             remote_rt_poll_models(mut state, mut rt_ext)
+            remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
+        }
+        if remote_brw_has_live_tabs(brw_ext) || !brw_ext.pending_stream_detaches.is_empty() {
+            remote_brw_drain_comp_events(mut state, mut brw_ext, host_now_ms())
             remote_flush_all_clients(mut poll, mut state, mut remote, mut ws_state, mut rt_ext, mut sched_ext, mut brw_ext)
         }
         remote_rt_tick(mut rt_ext, host_now_ms())

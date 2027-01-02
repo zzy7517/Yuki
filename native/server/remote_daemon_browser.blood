@@ -81,6 +81,7 @@ pub struct RemoteBrwState {
     pub in_flight_commands: u64
     pub disposed: bool
     pub tabs: Vec<RemoteBrwTab>
+    pub pending_stream_detaches: Vec<(str, str)>
 }
 
 pub fn remote_brw_state_new(
@@ -102,6 +103,7 @@ pub fn remote_brw_state_new(
         in_flight_commands: 0,
         disposed: false,
         tabs: [],
+        pending_stream_detaches: [],
     }
 }
 
@@ -494,10 +496,14 @@ pub fn remote_brw_on_disconnect(
 ) {
     for ti in 0..brw.tabs.len() {
         let before = brw.tabs[ti].viewers.len()
+        let comp_backed = brw.tabs[ti].companion_backed
+        let bid = brw.tabs[ti].browser_id.clone()
         let kept: Vec<RemoteBrwViewer> = []
         for v in move std.mem.take(mut brw.tabs[ti].viewers) {
             if v.owner_client_id != client_id {
                 kept.push(move v)
+            } else if comp_backed {
+                brw.pending_stream_detaches.push((bid.clone(), v.viewer_id.clone()))
             }
         }
         brw.tabs[ti].viewers = move kept

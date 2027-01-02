@@ -1415,3 +1415,69 @@ test "regression: remote daemon security (rust rollback traversal, archive symli
         assert dws_contains_substr(codex_args_txt, "--\n--dangerously-bypass-approvals-and-sandbox")
     }
 }
+
+test "regression: Commit 10 remote daemon framing, multi-frame attach patch, atomic save mode, and browser buf recovery" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-c10-rem")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        // 1. `remote_send_result` > 4 MiB reply MUST emit compact error frame instead of hanging client
+        let huge = std.bytes.Bytes.with_capacity(WIRE_MAX_PAYLOAD_BYTES + 2048u64)
+        huge.push_str("{\"blob\":\"")
+        for _ in 0..(WIRE_MAX_PAYLOAD_BYTES + 1024u64) { huge.push_byte('a') }
+        huge.push_str("\"}")
+        remote_send_result(mut state, mut cli, 77i64, huge.into_str_lossy())
+        let frames_big = w3b1a_pop_all_frames(mut cli)?
+        assert frames_big.len() == 1u64
+        assert dws_contains_substr(frames_big[0], "\"id\":77") && dws_contains_substr(frames_big[0], "response_too_large")
+
+        // 2. `remote_patch_attach_native_work_prefix` preserves multi-frame outbox & does NOT double-count `frames_out`
+        let before_len = cli.outbox.len()
+        remote_send_result(mut state, mut cli, 88i64, "{\"sessionId\":\"s1\"}")
+        broker_send_notify(mut state, mut cli, "session.record", "{\"seq\":1}")
+        let frames_out_before = cli.frames_out
+        remote_patch_attach_native_work_prefix(mut state, mut cli, 88i64, before_len, "\"work-\"")
+        assert cli.frames_out == frames_out_before
+        let mf = w3b1a_pop_all_frames(mut cli)?
+        assert mf.len() == 2u64
+        assert dws_contains_substr(mf[0], "\"nativeWorkPrefix\":\"work-\"")
+        assert dws_contains_substr(mf[1], "\"session.record\"")
+
+        // 3. Remote workspace atomic save MUST preserve existing file permissions (0o755 stays 0o755, not 0o600!)
+        let repo = std.path.join(root, "save-repo")
+        w3b1a_git_init_repo(repo)?
+        let script_p = std.path.join(repo, "run.sh")
+        assert mcli_write_file_mode(script_p, std.bytes.of_str("#!/bin/sh\necho old\n"), 493u32) is .Ok(())
+        let read_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"places.serve\",\"params\":{\"callId\":\"r1\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo)},\"path\":\"run.sh\",\"scope\":\"s1\"}}}")?
+        let rb = host_str_bytes(read_r)
+        let rc = std.json.Cursor.new(rb.view_of())
+        let .Some(res_obj) = acp_json_opt_field(rc, "result") else { assert false; return }
+        let .Some(val_obj) = acp_json_opt_field(res_obj, "value") else { assert false; return }
+        let .Some(file_obj) = acp_json_opt_field(val_obj, "file") else { assert false; return }
+        let .Some(edit_obj) = acp_json_opt_field(file_obj, "edit") else { assert false; return }
+        let .Some(ev) = acp_json_opt_str(edit_obj, "version") else { assert false; return }
+        let save_r = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"places.serve\",\"params\":{\"callId\":\"r2\",\"op\":{\"op\":\"workspace\",\"root\":${std.json.encode<str>(repo)},\"path\":\"run.sh\",\"scope\":\"s1\",\"save\":{\"text\":\"#!/bin/sh\\necho new\\n\",\"version\":${std.json.encode<str>(ev)}}}}}")?
+        assert dws_contains_substr(save_r, "\"file\":")
+        let saved_st = std.sys.Fs.lstat(script_p)?
+        assert (saved_st.mode & 511u16) == 493u16
+
+        // 4. `remote_rt_run_bounded_io` drains >16 KiB stderr without pipe-buffer deadlock
+        let noisy_res = remote_rt_run_bounded_io(
+            "/bin/sh",
+            ["-c", "head -c 131072 /dev/zero | tr '\\0' 'E' >&2; printf ok"],
+            [],
+            .None,
+            3_000u64,
+            4096u64,
+        )
+        let .Ok((noisy_code, noisy_out, noisy_err)) = noisy_res else { assert false; return }
+        assert noisy_code == 0u8
+        assert noisy_out == "ok"
+        assert noisy_err.len() <= 16_384u64 && !noisy_err.is_empty()
+    }
+}

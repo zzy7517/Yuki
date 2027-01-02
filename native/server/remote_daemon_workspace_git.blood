@@ -264,7 +264,9 @@ pub fn remote_ws_serve_workspace_op(
     let full = std.path.join(root, rel_path)
     let nonce = match try host_random_id("", 8u64) { .Ok(n) => n, .Err(_) => "tmp" }
     let temp = std.path.join(dws_dirname(full), ".yuki-$nonce")
-    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, 384u32) {
+    let base_perm = base.mode & 511u32
+    let preserve_mode = if base_perm != 0u32 { base_perm } else { 420u32 }
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, preserve_mode) {
         .Ok(f) => move f,
         .Err(_) => return "{\"error\":\"file_io\"}",
     }
