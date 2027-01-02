@@ -495,7 +495,7 @@ pub fn AcpSessionMachine.handle_update_params(
                 output: out_tok ?? 0,
                 cache_read: cr_tok,
                 cache_write: cw_tok,
-                reasoning: .None,
+                reasoning: acp_json_opt_i64(update, "reasoningTokens"),
             }, now_ms))
         }
     } else if kind == "available_commands_update" {
