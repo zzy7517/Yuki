@@ -146,23 +146,26 @@ pub fn tls_handshake_raw(conn: u64) -> TlsHandshakeStep needs { TlsFfi } fails {
     fail ServerError.Io { context: "tls.handshake", detail: msg }
 }
 
-/// Reads up to `max_bytes` plaintext bytes from a non-blocking TLS session into `into`.
+/// Reads up to `max_bytes` plaintext bytes from a non-blocking TLS session directly into `into`
+/// without allocating an intermediate scratch buffer on steady-state reads.
 pub fn tls_read_into_raw(conn: u64, mut into: std.bytes.Bytes, max_bytes: u64) -> TlsReadStep needs { TlsFfi } {
     if conn == 0 || max_bytes == 0 {
         return .Failed
     }
-    let chunk = std.bytes.Bytes.new()
-    chunk.resize(max_bytes, 0)
+    let prev = into.len()
+    if max_bytes > std.u64.MAX - prev {
+        return .Failed
+    }
+    into.resize(prev + max_bytes, 0)
     let out_n: u32 = 0u32
-    let rc = TlsFfi.read(conn, mut chunk.slice_mut(0, max_bytes), mut out_n)
+    let rc = TlsFfi.read(conn, mut into.slice_mut(prev, prev + max_bytes), mut out_n)
     if rc == TLS_OK {
         let got = out_n.to_u64()
         let take = if got > max_bytes { max_bytes } else { got }
-        if take > 0 {
-            into.push_bytes(chunk.view_range(0, take))
-        }
+        into.truncate(prev + take)
         return .Moved { n: take }
     }
+    into.truncate(prev)
     if rc == TLS_WANT_READ {
         return .WantRead
     }

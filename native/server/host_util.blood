@@ -27,14 +27,17 @@ pub fn host_str_bytes(s: str) -> std.bytes.Bytes {
 /// Slices `s` over byte range `[start, min(end, s.len()))`, returning `""` for
 /// empty or inverted ranges. Lossy-decodes non-UTF-8 boundaries safely.
 pub fn host_str_slice(s: str, start: u64, end: u64) -> str {
-    if end <= start || start >= s.len() {
+    let n = s.len()
+    if end <= start || start >= n {
         return ""
     }
-    let capped = if end > s.len() { s.len() } else { end }
-    let out = std.bytes.Bytes.with_capacity(capped - start)
-    for i in start..capped {
-        out.push_byte(s.byte(i))
+    let capped = if end > n { n } else { end }
+    if s.is_char_boundary(start) && s.is_char_boundary(capped) {
+        return s[start..capped].clone()
     }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(capped - start)
+    out.push_bytes(b[start..capped])
     out.into_str_lossy()
 }
 
@@ -374,9 +377,8 @@ pub fn host_push_str_range(mut out: std.bytes.Bytes, s: str, start: u64, end: u6
         return
     }
     let capped = if end > n { n } else { end }
-    for i in start..capped {
-        out.push_byte(s.byte(i))
-    }
+    let b: [u8] = s
+    out.push_bytes(b[start..capped])
 }
 
 // ============================================================================

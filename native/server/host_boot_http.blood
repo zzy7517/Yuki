@@ -1141,10 +1141,54 @@ priv fn host_try_serve_static(
         }
     }
 
-    let st_mtime_ms: i64 = match try std.sys.Fs.stat(chosen_path) {
-        .Ok(st) => st.modified.ns / 1_000_000i64,
-        .Err(_) => 0i64,
+    // Stat without following symlinks (`lstat`, matching `read_regular_bounded_nofollow`) so
+    // `304 Not Modified` and `HEAD` responses complete with ZERO file-content disk reads.
+    let st = match try std.sys.Fs.lstat(chosen_path) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            host_write_http_response(mut out, 404u16, "Not Found", "application/json; charset=utf-8", host_json_error("not_found"), cors_origin)
+            return true
+        },
+        .Err(_) => {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        },
     }
+    if st.kind != .File || st.len > HOST_STATIC_MAX_FILE_BYTES {
+        host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+        return true
+    }
+    let st_mtime_ms = st.modified.ns / 1_000_000i64
+    let stat_etag = "\"${st.len}-$st_mtime_ms\""
+    let not_modified = !immutable && host_if_none_match_matches(headers_text, stat_etag)
+    let cache_ctrl = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
+
+    if not_modified || is_head {
+        if not_modified {
+            out.push_str("HTTP/1.1 304 Not Modified\r\n")
+        } else {
+            out.push_str("HTTP/1.1 200 OK\r\n")
+            out.push_str("Content-Length: ${st.len}\r\n")
+        }
+        out.push_str("Content-Type: $mime\r\n")
+        out.push_str("X-Content-Type-Options: nosniff\r\n")
+        out.push_str("Cache-Control: $cache_ctrl\r\n")
+        if !immutable {
+            out.push_str("ETag: $stat_etag\r\n")
+        }
+        if encoding is .Some(enc) {
+            out.push_str("Content-Encoding: $enc\r\n")
+        }
+        if cors_origin is .Some(origin) {
+            out.push_str("Access-Control-Allow-Origin: $origin\r\n")
+            out.push_str("Vary: Accept-Encoding, Origin\r\n")
+        } else {
+            out.push_str("Vary: Accept-Encoding\r\n")
+        }
+        out.push_str("Connection: close\r\n\r\n")
+        return true
+    }
+
     let data = match try std.sys.Fs.read_regular_bounded_nofollow(chosen_path, HOST_STATIC_MAX_FILE_BYTES) {
         .Ok(b) => b,
         .Err(std.sys.IoError { kind: .NotFound, .. }) => {
@@ -1158,14 +1202,8 @@ priv fn host_try_serve_static(
     }
 
     let etag = "\"${data.len()}-$st_mtime_ms\""
-    let not_modified = !immutable && host_if_none_match_matches(headers_text, etag)
-    let cache_ctrl = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
-    if not_modified {
-        out.push_str("HTTP/1.1 304 Not Modified\r\n")
-    } else {
-        out.push_str("HTTP/1.1 200 OK\r\n")
-        out.push_str("Content-Length: ${data.len()}\r\n")
-    }
+    out.push_str("HTTP/1.1 200 OK\r\n")
+    out.push_str("Content-Length: ${data.len()}\r\n")
     out.push_str("Content-Type: $mime\r\n")
     out.push_str("X-Content-Type-Options: nosniff\r\n")
     out.push_str("Cache-Control: $cache_ctrl\r\n")
@@ -1182,7 +1220,7 @@ priv fn host_try_serve_static(
         out.push_str("Vary: Accept-Encoding\r\n")
     }
     out.push_str("Connection: close\r\n\r\n")
-    if !not_modified && !is_head && data.len() > 0 {
+    if data.len() > 0 {
         out.push_bytes(data.view_of())
     }
     true

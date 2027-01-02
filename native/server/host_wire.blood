@@ -171,15 +171,7 @@ pub fn host_ws_accept_key(sec_ws_key: str) -> str {
 // ============================================================================
 
 priv fn wire_sub(text: str, start: u64, end: u64) -> str {
-    if end <= start || start >= text.len() {
-        return ""
-    }
-    let cap = if end > text.len() { text.len() } else { end }
-    let b = std.bytes.Bytes.with_capacity(cap - start)
-    for i in start..cap {
-        b.push_byte(text.byte(i))
-    }
-    b.into_str_lossy()
+    host_str_slice(text, start, end)
 }
 
 /// Extracts the trimmed value of the first matching HTTP header (case-insensitive).
@@ -569,13 +561,13 @@ pub fn HostWsFragmenter.feed(
             }
         }
         if fin {
-            if !host_is_valid_utf8(payload.view_of()) {
-                return .Error {
+            return match try payload.into_str() {
+                .Ok(text) => .Text { text },
+                .Err(_) => .Error {
                     close_code: HOST_WS_CLOSE_INVALID_PAYLOAD,
                     reason: "invalid UTF-8 in text frame",
-                }
+                },
             }
-            return .Text { text: payload.into_str_lossy() }
         }
         frag.in_progress = true
         frag.buf.clear()
@@ -600,17 +592,15 @@ pub fn HostWsFragmenter.feed(
         frag.buf.push_bytes(payload.view_of())
         if fin {
             frag.in_progress = false
-            if !host_is_valid_utf8(frag.buf.view_of()) {
-                frag.buf.clear()
-                return .Error {
+            let res = try std.text.from_utf8_slice(frag.buf.view_of())
+            frag.buf.clear()
+            return match res {
+                .Ok(text) => .Text { text },
+                .Err(_) => .Error {
                     close_code: HOST_WS_CLOSE_INVALID_PAYLOAD,
                     reason: "invalid UTF-8 in fragmented text message",
-                }
+                },
             }
-            let out = std.bytes.Bytes.with_capacity(frag.buf.len())
-            out.push_bytes(frag.buf.view_of())
-            frag.buf.clear()
-            return .Text { text: out.into_str_lossy() }
         }
         return .NeedMore
     }
@@ -659,9 +649,7 @@ pub fn host_ws_encode_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
     let body = std.bytes.Bytes.with_capacity(2u64 + max_reason)
     body.push_byte(((code >> 8) & 0xFFu16).to_u8())
     body.push_byte((code & 0xFFu16).to_u8())
-    for i in 0..max_reason {
-        body.push_byte(reason.byte(i))
-    }
+    host_push_str_range(mut body, reason, 0u64, max_reason)
     host_ws_encode_frame(mut out, HOST_WS_OP_CLOSE, body.view_of())
 }
 

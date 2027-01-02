@@ -505,9 +505,7 @@ pub fn host_ws_client_encode_close(
     let body = std.bytes.Bytes.with_capacity(2u64 + max_r)
     body.push_byte(((code >> 8) & 0xFFu16).to_u8())
     body.push_byte((code & 0xFFu16).to_u8())
-    for i in 0..max_r {
-        body.push_byte(reason.byte(i))
-    }
+    host_push_str_range(mut body, reason, 0u64, max_r)
     host_ws_client_encode_frame(mut outbox, HOST_WS_OP_CLOSE, body.view_of(), mask)
 }
 
@@ -660,12 +658,10 @@ pub fn RelayWsFragmenter.feed(
         }
         let reason_str = if payload.len() > 2 {
             let rview = payload.view_range(2, payload.len())
-            if !host_is_valid_utf8(rview) {
-                return .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in close reason" }
+            match try std.text.from_utf8_slice(rview) {
+                .Ok(s) => s,
+                .Err(_) => return .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in close reason" },
             }
-            let rb = std.bytes.Bytes.with_capacity(rview.len)
-            rb.push_bytes(rview)
-            rb.into_str_lossy()
         } else {
             ""
         }
@@ -680,10 +676,10 @@ pub fn RelayWsFragmenter.feed(
             if bin {
                 return .Binary { data: move payload }
             }
-            if !host_is_valid_utf8(payload.view_of()) {
-                return .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in text frame" }
+            return match try payload.into_str() {
+                .Ok(text) => .Text { text },
+                .Err(_) => .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in text frame" },
             }
-            return .Text { text: payload.into_str_lossy() }
         }
         frag.in_progress = true
         frag.is_binary = bin
@@ -704,16 +700,18 @@ pub fn RelayWsFragmenter.feed(
         if fin {
             let bin = frag.is_binary
             frag.in_progress = false
-            let out = std.bytes.Bytes.with_capacity(frag.buf.len())
-            out.push_bytes(frag.buf.view_of())
-            frag.buf.clear()
             if bin {
+                let out = std.bytes.Bytes.with_capacity(frag.buf.len())
+                out.push_bytes(frag.buf.view_of())
+                frag.buf.clear()
                 return .Binary { data: move out }
             }
-            if !host_is_valid_utf8(out.view_of()) {
-                return .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in fragmented text" }
+            let res = try std.text.from_utf8_slice(frag.buf.view_of())
+            frag.buf.clear()
+            return match res {
+                .Ok(text) => .Text { text },
+                .Err(_) => .Error { close_code: HOST_WS_CLOSE_INVALID_PAYLOAD, reason: "invalid UTF-8 in fragmented text" },
             }
-            return .Text { text: out.into_str_lossy() }
         }
         return .NeedMore
     }
