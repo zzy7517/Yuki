@@ -304,8 +304,9 @@ priv fn host_boot_run_loop(
             mut ctx.watched_oauth,
         )
         let poll_now_ns = std.sys.Clock.now()
-        let poll_wait_ns: u64 = if ctx.has_pending_ordered
-            || !ctx.devbox_tunnels.is_empty()
+        let poll_wait_ns: u64 = if ctx.has_pending_ordered {
+            0u64
+        } else if !ctx.devbox_tunnels.is_empty()
             || runtime.has_streaming_work()
             || !runtime.subs.ssh_connects.is_empty()
             || !runtime.subs.model_probes.is_empty()
@@ -430,7 +431,7 @@ priv fn host_boot_run_loop(
                                 std.sys.IoError { .. } => false,
                             }
                             let cfd = std.os.into_raw(move client_fd)
-                            if nb_ok && host_watch_client(mut poll, cfd, false, true) {
+                            if nb_ok && host_register_client_read(mut poll, cfd) {
                                 let cid = ctx.next_conn_id
                                 ctx.next_conn_id += 1
                                 ctx.conns.insert(cfd, host_http_conn_new(cid, now_ns))
@@ -500,7 +501,7 @@ priv fn host_boot_run_loop(
                         keep = false
                     } else if keep {
                         let also_read = if conn.mode == .WebSocket { !conn.ws_closing } else { true }
-                        keep = host_watch_client(mut poll, cfd, false, also_read)
+                        keep = host_watch_conn(mut poll, cfd, mut conn, false, also_read)
                     }
                     if keep {
                         ctx.conns.insert(cfd, move conn)

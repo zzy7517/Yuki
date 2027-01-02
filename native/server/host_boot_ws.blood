@@ -50,6 +50,8 @@ priv struct HostHttpConn {
     auth_transport: CallerTransport = .LocalLoopback
     auth_external_bridge: bool = false
     last_activity_ns: u64
+    poll_want_write: bool = false
+    poll_also_read: bool = true
 }
 
 priv fn host_http_conn_new(conn_id: u64, now_ns: u64) -> HostHttpConn {
@@ -308,6 +310,37 @@ priv fn host_watch_client(
         std.sys.Interest.of(.Readable)
     }
     host_watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn host_register_client_read(
+    mut poll: std.sys.Poller,
+    fd: i32,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: fd.to_u64() + 1 }
+    try {
+        std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => host_watch_client(mut poll, fd, false, true),
+    }
+}
+
+priv fn host_watch_conn(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut conn: HostHttpConn,
+    want_write: bool,
+    also_read: bool,
+) -> bool needs { std.sys.Poll } {
+    if conn.poll_want_write == want_write && conn.poll_also_read == also_read {
+        return true
+    }
+    let ok = host_watch_client(mut poll, fd, want_write, also_read)
+    if ok {
+        conn.poll_want_write = want_write
+        conn.poll_also_read = also_read
+    }
+    ok
 }
 
 /// Returns `true` when `(target, action)` executes on the unordered fast lane
@@ -1210,14 +1243,14 @@ priv fn host_flush_conn(
                 if conn.handled && conn.outbox.len() == 0 {
                     return false
                 }
-                return host_watch_client(mut poll, fd, conn.outbox.len() > 0, false)
+                return host_watch_conn(mut poll, fd, mut conn, conn.outbox.len() > 0, false)
             }
             if !host_resume_state(db, mut rt, mut conn, now_ns, wall_ms, max_out) { return false }
             // WebSocket mode: close after draining close frame; otherwise watch read (+ write if pending).
             if conn.ws_closing && conn.outbox.len() == 0 {
                 return false
             }
-            host_watch_client(mut poll, fd, conn.outbox.len() > 0, !conn.ws_closing)
+            host_watch_conn(mut poll, fd, mut conn, conn.outbox.len() > 0, !conn.ws_closing)
         },
         _ => false,
     }
@@ -1350,13 +1383,9 @@ priv fn host_flush_due_paced_targets(
     if due.is_empty() || conns.is_empty() {
         return
     }
-    let cid_to_fd: Map<u64, i32> = Map.new()
-    let all_fds = conns.keys()
-    for i in 0..all_fds.len() {
-        let fd = all_fds[i]
-        if conns.lookup(fd) is .Some(c) {
-            cid_to_fd.insert(c.conn_id, fd)
-        }
+    let cid_to_fd: Map<u64, i32> = Map.with_capacity(conns.len())
+    conns.for_each { fd, c =>
+        cid_to_fd.insert(c.conn_id, fd)
     }
     let snapshots: std.SecureMap<str, Option<WireTargetSnapshot>> =
         std.SecureMap.new() ?? std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
@@ -1557,6 +1586,21 @@ priv fn host_fanout_events(
     if conns.len() == 0 {
         return
     }
+    // Pre-encode broadcast event JSON once per event rather than once per matching connection.
+    let prepared_frames: Vec<str> = Vec.with_capacity(prepared.len())
+    for j in 0..prepared.len() {
+        let ev = prepared[j]
+        if ev.conn_id.is_none() {
+            let f = if ev.target == "native" {
+                host_wire_encode_event_no_at(ev.target, ev.name, ev.data_json)
+            } else {
+                host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+            }
+            prepared_frames.push(f)
+        } else {
+            prepared_frames.push("")
+        }
+    }
     let snapshots: std.SecureMap<str, Option<WireTargetSnapshot>> =
         std.SecureMap.new() ?? std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
     let fds = conns.keys()
@@ -1622,12 +1666,16 @@ priv fn host_fanout_events(
                             },
                         }
                         if deliver {
-                            let frame = if ev.target == "native" && ev.conn_id.is_none() {
-                                host_wire_encode_event_no_at(ev.target, ev.name, ev.data_json)
+                            let ok_q = if ev.conn_id.is_none() {
+                                host_ws_queue_text(mut conn.outbox, prepared_frames[j], max_outbox)
                             } else {
-                                host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+                                host_ws_queue_text(
+                                    mut conn.outbox,
+                                    host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms),
+                                    max_outbox,
+                                )
                             }
-                            if !host_ws_queue_text(mut conn.outbox, frame, max_outbox) {
+                            if !ok_q {
                                 keep = false
                                 break
                             }

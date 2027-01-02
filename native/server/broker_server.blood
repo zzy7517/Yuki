@@ -378,15 +378,15 @@ pub fn broker_run_server(
         if state.stopping {
             break
         }
-        let poll_timeout_ns = if !drivers.has_live() {
-            100_000_000u64
+        let poll_timeout_opt: Option<u64> = if !drivers.has_live() {
+            .None
         } else if std.sys.Clock.now() < responsive_until {
-            1_000_000u64
+            .Some(1_000_000u64)
         } else {
-            10_000_000u64
+            .Some(10_000_000u64)
         }
         let waited_ok = try {
-            let _ = std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, .Some(poll_timeout_ns))?
+            let _ = std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, poll_timeout_opt)?
             true
         } catch {
             err => err.is_interrupted(),

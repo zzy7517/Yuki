@@ -29,11 +29,7 @@ pub const WIRE_EVENT_RING_CAPACITY: u64 = 512
 /// (exact match to `@yuki/host-core/src/wire.ts:90-95`).
 pub fn wire_section_rev(section_json: str) -> str {
     let full = host_sha256_str(section_json)
-    let out = std.bytes.Bytes.with_capacity(16)
-    for i in 0u64..16u64 {
-        out.push_byte(full.byte(i))
-    }
-    out.into_str_lossy()
+    full[0..16].clone()
 }
 
 /// One named JSON section and its 16-hex SHA-256 content revision.
@@ -188,7 +184,38 @@ pub fn wire_compute_pending_diff(
     snap: WireTargetSnapshot,
     baseline: WireSubBaseline,
 ) -> Option<PendingStateFrame> {
-    let next_revs: Map<str, str> = Map.new()
+    // Zero-allocation fast path when an existing baseline has zero changed or removed sections.
+    if baseline.has_baseline {
+        let any_changed = for i in 0..snap.sections.len() {
+            let s = snap.sections[i]
+            let same = match baseline.revisions.get_view(s.name) {
+                .Some(prev) => prev == s.revision,
+                .None => false,
+            }
+            if !same { break true }
+        } else {
+            false
+        }
+        if !any_changed {
+            let prev_keys = baseline.revisions.keys_view()
+            let any_removed = for i in 0..prev_keys.len {
+                let k = prev_keys[i]
+                let present = for j in 0..snap.sections.len() {
+                    if snap.sections[j].name == k { break true }
+                } else {
+                    false
+                }
+                if !present { break true }
+            } else {
+                false
+            }
+            if !any_removed {
+                return .None
+            }
+        }
+    }
+
+    let next_revs: Map<str, str> = Map.with_capacity(snap.sections.len())
     for i in 0..snap.sections.len() {
         let s = snap.sections[i]
         next_revs.insert(s.name.clone(), s.revision.clone())
@@ -215,7 +242,6 @@ pub fn wire_compute_pending_diff(
     let changed = std.bytes.Bytes.with_capacity(256)
     changed.push_byte('{')
     let changed_count: u64 = 0
-    let moved = false
     for i in 0..snap.sections.len() {
         let s = snap.sections[i]
         let unchanged = match baseline.revisions.get_view(s.name) {
@@ -230,23 +256,9 @@ pub fn wire_compute_pending_diff(
             changed.push_byte(':')
             changed.push_str(s.json)
             changed_count += 1
-            moved = true
         }
     }
     changed.push_byte('}')
-
-    // A section that disappeared from `snap.sections` is itself a change.
-    let prev_keys = baseline.revisions.keys()
-    for i in 0..prev_keys.len() {
-        let k = prev_keys[i]
-        if !next_revs.contains(k) {
-            moved = true
-        }
-    }
-
-    if !moved {
-        return .None
-    }
 
     let next_version = baseline.version + 1i64
     let frame_json = host_wire_encode_state_patch(
@@ -305,15 +317,7 @@ priv fn ws_percent_decode(raw: str) -> str {
 }
 
 priv fn ws_slice_str(s: str, start: u64, end: u64) -> str {
-    if end <= start || start >= s.len() {
-        return ""
-    }
-    let cap = if end > s.len() { s.len() } else { end }
-    let b = std.bytes.Bytes.with_capacity(cap - start)
-    for i in start..cap {
-        b.push_byte(s.byte(i))
-    }
-    b.into_str_lossy()
+    host_str_slice(s, start, end)
 }
 
 /// Parses comma-separated targets from `/ws?defer=conversations,tasks` (`F3`).
@@ -850,7 +854,9 @@ priv struct WireConnState {
 pub struct HostStateEngine {
     priv conns: Map<u64, WireConnState>
     priv timers: std.sys.TimerHeap
-    priv next_timer_slot: u64
+    priv timer_slot_owners: Vec<Option<(u64, str)>>
+    priv free_timer_slots: Vec<u64>
+    priv armed_timer_slots: Vec<u64>
     priv next_baseline_gen: u64
     pub pacer_min_interval_ms: u64
     pub pacer_bytes_per_sec: u64
@@ -862,12 +868,59 @@ pub fn HostStateEngine.new() -> HostStateEngine {
     HostStateEngine {
         conns: Map.new(),
         timers: std.sys.TimerHeap.new(),
-        next_timer_slot: 1u64,
+        timer_slot_owners: [],
+        free_timer_slots: [],
+        armed_timer_slots: [],
         next_baseline_gen: 1u64,
         pacer_min_interval_ms: WIRE_PACER_MIN_INTERVAL_MS,
         pacer_bytes_per_sec: WIRE_PACER_BYTES_PER_SEC,
         event_ring: WireEventRing.new(WIRE_EVENT_RING_CAPACITY),
         catalog: WireOpCatalog.new(),
+    }
+}
+
+priv fn HostStateEngine.alloc_timer_slot(mut eng: HostStateEngine, conn_id: u64, target: str) -> u64 {
+    if !eng.free_timer_slots.is_empty() {
+        if (try eng.free_timer_slots.pop()) is .Ok(slot) {
+            eng.timer_slot_owners[slot] = .Some((conn_id, target.clone()))
+            return slot
+        }
+    }
+    let slot = eng.timer_slot_owners.len()
+    eng.timer_slot_owners.push(.Some((conn_id, target.clone())))
+    slot
+}
+
+priv fn HostStateEngine.arm_timer_slot(mut eng: HostStateEngine, slot: u64, due_ns: u64) {
+    if eng.timers.due_of(slot).is_none() {
+        eng.armed_timer_slots.push(slot)
+    }
+    eng.timers.set(slot, .Some(due_ns))
+}
+
+priv fn HostStateEngine.disarm_timer_slot(mut eng: HostStateEngine, slot: u64) {
+    if eng.timers.due_of(slot).is_some() {
+        let n = eng.armed_timer_slots.len()
+        for i in 0..n {
+            if eng.armed_timer_slots[i] == slot {
+                let last = n - 1u64
+                if i < last {
+                    eng.armed_timer_slots[i] = eng.armed_timer_slots[last]
+                }
+                eng.armed_timer_slots.truncate(last)
+                break
+            }
+        }
+    }
+    eng.timers.set(slot, .None)
+    let _ = eng.timers.take_fired(slot)
+}
+
+priv fn HostStateEngine.free_timer_slot(mut eng: HostStateEngine, slot: u64) {
+    eng.disarm_timer_slot(slot)
+    if slot < eng.timer_slot_owners.len() && eng.timer_slot_owners[slot].is_some() {
+        eng.timer_slot_owners[slot] = .None
+        eng.free_timer_slots.push(slot)
     }
 }
 
@@ -926,14 +979,12 @@ pub fn HostStateEngine.register_conn(
     )
 }
 
-/// Drops a connection, disarming all of its `FramePacer` timer slots.
+/// Drops a connection, disarming and recycling all of its `FramePacer` timer slots.
 pub fn HostStateEngine.drop_conn(mut eng: HostStateEngine, conn_id: u64) {
     if eng.conns.remove(conn_id) is .Some(conn) {
-        let targets = conn.subs.keys()
-        for i in 0..targets.len() {
-            if conn.subs.get_view(targets[i]) is .Some(sub) {
-                eng.timers.set(sub.timer_slot, .None)
-            }
+        let vals = conn.subs.values_view()
+        for i in 0..vals.len {
+            eng.free_timer_slot(vals[i].timer_slot)
         }
     }
 }
@@ -975,9 +1026,11 @@ pub fn HostStateEngine.build_hello_frame(
 
 /// Enqueues a non-state Wire text frame (e.g. `hello`, `reply`, `pong`) up to `WIRE_OUTBOX_HARD_CAP_BYTES`.
 pub fn HostStateEngine.enqueue_text(mut eng: HostStateEngine, conn_id: u64, text: str) -> bool {
-    let .Some(conn) = eng.conns.remove(conn_id) else { return false }
-    let ok = host_ws_queue_text(mut conn.outbox, text, WIRE_OUTBOX_HARD_CAP_BYTES)
-    eng.conns.insert(conn_id, move conn)
+    let .Some(idx) = eng.conns.index_of_opt(conn_id) else { return false }
+    let ok = false
+    eng.conns.with_value_mut(idx, { mut conn =>
+        ok = host_ws_queue_text(mut conn.outbox, text, WIRE_OUTBOX_HARD_CAP_BYTES)
+    })
     ok
 }
 
@@ -994,10 +1047,11 @@ pub fn HostStateEngine.swap_outbox(
     conn_id: u64,
     mut outbox: std.bytes.Bytes,
 ) {
-    let .Some(conn) = eng.conns.remove(conn_id) else { return }
-    let socket_bytes = std.mem.replace(mut outbox, std.bytes.Bytes.new())
-    outbox = std.mem.replace(mut conn.outbox, move socket_bytes)
-    eng.conns.insert(conn_id, move conn)
+    let .Some(idx) = eng.conns.index_of_opt(conn_id) else { return }
+    eng.conns.with_value_mut(idx, { mut conn =>
+        let socket_bytes = std.mem.replace(mut outbox, std.bytes.Bytes.new())
+        outbox = std.mem.replace(mut conn.outbox, move socket_bytes)
+    })
 }
 
 /// Either subscription can match, but an event is delivered at most once per connection.
@@ -1014,13 +1068,13 @@ pub fn HostStateEngine.matches_event(eng: HostStateEngine, conn_id: u64, target:
     false
 }
 
-/// Extracts and clears the queued RFC 6455 bytes from `conn_id`'s outbox.
+/// Extracts and clears the queued RFC 6455 bytes from `conn_id`'s outbox (zero-copy move).
 pub fn HostStateEngine.conn_take_outbox(mut eng: HostStateEngine, conn_id: u64) -> std.bytes.Bytes {
-    let .Some(conn) = eng.conns.remove(conn_id) else { return std.bytes.Bytes.new() }
-    let out = std.bytes.Bytes.with_capacity(conn.outbox.len())
-    out.push_bytes(conn.outbox.view_of())
-    conn.outbox.clear()
-    eng.conns.insert(conn_id, move conn)
+    let .Some(idx) = eng.conns.index_of_opt(conn_id) else { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.new()
+    eng.conns.with_value_mut(idx, { mut conn =>
+        out = std.mem.replace(mut conn.outbox, std.bytes.Bytes.new())
+    })
     out
 }
 
@@ -1204,12 +1258,11 @@ pub fn HostStateEngine.subscribe(
             eng.conns.insert(conn_id, move conn)
             return .Enqueued { bytes: 0u64 }
         }
-        // Replacing view (e.g. compact changed or previously had no baseline): disarm old timer slot.
-        eng.timers.set(existing.timer_slot, .None)
+        // Replacing view (e.g. compact changed or previously had no baseline): disarm & recycle old timer slot.
+        eng.free_timer_slot(existing.timer_slot)
     }
 
-    let timer_slot = eng.next_timer_slot
-    eng.next_timer_slot += 1u64
+    let timer_slot = eng.alloc_timer_slot(conn_id, target)
     let baseline_gen = eng.alloc_baseline_gen()
 
     let sub = WireSubBaseline {
@@ -1259,14 +1312,19 @@ pub fn HostStateEngine.auto_subscribe(
     outcome
 }
 
-/// Removes `target` from `conn_id`'s subscriptions and disarms its pacer timer.
+/// Removes `target` from `conn_id`'s subscriptions and disarms + recycles its pacer timer.
 pub fn HostStateEngine.unsubscribe(mut eng: HostStateEngine, conn_id: u64, target: str) {
-    let .Some(conn) = eng.conns.remove(conn_id) else { return }
-    if conn.subs.remove(target) is .Some(sub) {
-        eng.timers.set(sub.timer_slot, .None)
+    let .Some(idx) = eng.conns.index_of_opt(conn_id) else { return }
+    let freed_slot: Option<u64> = .None
+    eng.conns.with_value_mut(idx, { mut conn =>
+        if conn.subs.remove(target) is .Some(sub) {
+            freed_slot = .Some(sub.timer_slot)
+        }
+        host_tx_vec_remove(mut conn.pending_state_targets, target)
+    })
+    if freed_slot is .Some(slot) {
+        eng.free_timer_slot(slot)
     }
-    host_tx_vec_remove(mut conn.pending_state_targets, target)
-    eng.conns.insert(conn_id, move conn)
 }
 
 /// Returns `true` when `(conn_id, target)` is currently inside its `FramePacer` quiet window
@@ -1289,18 +1347,22 @@ pub fn HostStateEngine.on_conn_target_dirty(
     immediate: bool,
     now_ns: u64,
 ) -> WireEnqueueOutcome {
-    let .Some(conn) = eng.conns.remove(conn_id) else { return .HardCapOverflow }
-    let pace = false
-    if conn.subs.remove(target) is .Some(sub) {
-        if !immediate && sub.has_baseline && now_ns < sub.next_allowed_ns {
-            pace = true
-            sub.pending_flush = true
-            eng.timers.set(sub.timer_slot, .Some(sub.next_allowed_ns))
-        }
-        conn.subs.insert(target.clone(), move sub)
+    let .Some(cidx) = eng.conns.index_of_opt(conn_id) else { return .HardCapOverflow }
+    let arm_info: Option<(u64, u64)> = .None
+    if !immediate {
+        eng.conns.with_value_mut(cidx, { mut conn =>
+            if conn.subs.index_of_str_opt(target) is .Some(sidx) {
+                conn.subs.with_value_mut(sidx, { mut sub =>
+                    if sub.has_baseline && now_ns < sub.next_allowed_ns {
+                        sub.pending_flush = true
+                        arm_info = .Some((sub.timer_slot, sub.next_allowed_ns))
+                    }
+                })
+            }
+        })
     }
-    eng.conns.insert(conn_id, move conn)
-    if pace {
+    if arm_info is .Some((slot, due_ns)) {
+        eng.arm_timer_slot(slot, due_ns)
         return .Enqueued { bytes: 0u64 }
     }
     eng.flush_paced_target(conn_id, target, snap_opt, now_ns)
@@ -1335,45 +1397,32 @@ pub fn HostStateEngine.on_target_dirty(
     enqueued_frames
 }
 
-/// Returns the shortest remaining wait (ns) until any armed `FramePacer` deadline becomes due.
+/// Returns the shortest remaining wait (ns) until any armed `FramePacer` deadline becomes due (O(1)).
 pub fn HostStateEngine.next_paced_wait_ns(eng: HostStateEngine, now_ns: u64) -> Option<u64> {
-    let best: Option<u64> = .None
-    let ids = eng.conns.keys()
-    for i in 0..ids.len() {
-        let .Some(conn) = eng.conns.get_view(ids[i]) else { continue }
-        let targets = conn.subs.keys()
-        for j in 0..targets.len() {
-            if conn.subs.get_view(targets[j]) is .Some(sub) {
-                if sub.pending_flush {
-                    let wait = if now_ns >= sub.next_allowed_ns { 0u64 } else { sub.next_allowed_ns - now_ns }
-                    best = match best {
-                        .Some(cur) if cur <= wait => .Some(cur),
-                        _ => .Some(wait),
-                    }
-                }
-            }
-        }
+    match eng.timers.next() {
+        .Some(due) => .Some(if now_ns >= due { 0u64 } else { due - now_ns }),
+        .None => .None,
     }
-    best
 }
 
 /// Returns all `(conn_id, target)` pairs whose `FramePacer` timer deadline is due at `now_ns`.
+/// O(1) zero-alloc fast exit when no deadline is due; O(armed) otherwise.
 pub fn HostStateEngine.due_paced_targets(eng: HostStateEngine, now_ns: u64) -> Vec<(u64, str)> {
+    let .Some(earliest) = eng.timers.next() else { return [] }
+    if now_ns < earliest {
+        return []
+    }
     let due: Vec<(u64, str)> = []
-    let ids = eng.conns.keys()
-    ws_sort_u64(mut ids)
-    for i in 0..ids.len() {
-        let cid = ids[i]
-        let .Some(conn) = eng.conns.get_view(cid) else { continue }
-        let targets = conn.subs.keys()
-        for j in 0..targets.len() {
-            let tgt = targets[j]
-            if conn.subs.get_view(tgt) is .Some(sub) {
-                if sub.pending_flush && now_ns >= sub.next_allowed_ns {
-                    due.push((cid, tgt.clone()))
-                }
+    for i in 0..eng.armed_timer_slots.len() {
+        let slot = eng.armed_timer_slots[i]
+        if eng.timers.due_of(slot) is .Some(deadline) && now_ns >= deadline {
+            if slot < eng.timer_slot_owners.len() && eng.timer_slot_owners[slot] is .Some((cid, tgt)) {
+                due.push((cid, tgt.clone()))
             }
         }
+    }
+    if due.len() > 1u64 {
+        due.sort_by { a, b => a.0.cmp(b.0) }
     }
     due
 }
@@ -1389,8 +1438,7 @@ pub fn HostStateEngine.flush_paced_target(
     let .Some(conn) = eng.conns.remove(conn_id) else { return .HardCapOverflow }
     let outcome = if conn.subs.remove(target) is .Some(sub) {
         sub.pending_flush = false
-        eng.timers.set(sub.timer_slot, .None)
-        let _ = eng.timers.take_fired(sub.timer_slot)
+        eng.disarm_timer_slot(sub.timer_slot)
         let res: WireEnqueueOutcome = if conn.outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
             .DeferredBackpressure
         } else if snap_opt is .Some(snap) {

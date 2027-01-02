@@ -628,3 +628,130 @@ test "broker and remote pollers decode valid >2 MiB wire frames without deadlock
         assert bridge.stdout_buf.len() == 0u64
     }
 }
+
+test "HostStateEngine recycles pacer timer slots and preserves due_paced_targets ordering" {
+    let eng = HostStateEngine.new()
+    let snap = WireTargetSnapshot.from_pairs([("core", "{\"ok\":true}")])
+    let t0: u64 = 10_000_000_000u64
+    // Repeated connect/subscribe/arm/drop cycles must recycle timer slots (no unbounded TimerHeap.pos leak).
+    for c in 1u64..=200u64 {
+        eng.register_conn(c, CallerContext.local(c, 0i64), [])
+        let _ = eng.subscribe(c, "sessions.s1", .None, false, .Some(snap.clone_snap()), t0)
+        let _ = eng.on_conn_target_dirty(c, "sessions.s1", .None, false, t0 + 10_000_000u64)
+        assert eng.next_paced_wait_ns(t0 + 10_000_000u64) == .Some(590_000_000u64)
+        eng.drop_conn(c)
+        assert eng.next_paced_wait_ns(t0 + 10_000_000u64).is_none()
+        assert eng.due_paced_targets(t0 + 1_000_000_000u64).is_empty()
+    }
+    // Verify slot count stayed bounded (1 slot reused 200 times!).
+    assert eng.timer_slot_owners.len() <= 2u64
+    assert eng.armed_timer_slots.is_empty()
+
+    // Register out-of-order connections (50, 10, 30), arm all three, unsubscribe 30 -> due order must be [10, 50].
+    for cid in [50u64, 10u64, 30u64] {
+        eng.register_conn(cid, CallerContext.local(cid, 0i64), [])
+        let _ = eng.subscribe(cid, "tasks", .None, false, .Some(snap.clone_snap()), t0)
+        let _ = eng.on_conn_target_dirty(cid, "tasks", .None, false, t0 + 100_000_000u64)
+    }
+    eng.unsubscribe(30u64, "tasks")
+    assert eng.due_paced_targets(t0 + 599_000_000u64).is_empty()
+    let due = eng.due_paced_targets(t0 + 600_000_000u64)
+    assert due.len() == 2u64
+    assert due[0].0 == 10u64 && due[0].1 == "tasks"
+    assert due[1].0 == 50u64 && due[1].1 == "tasks"
+    // Unchanged diff must return .None without error; removed section must return .Some(Patch).
+    let .Some(b10) = eng.conn_baseline(10u64, "tasks") else { assert false; return }
+    assert wire_compute_pending_diff(10u64, "tasks", snap, b10).is_none()
+    let empty_snap = WireTargetSnapshot.from_pairs([])
+    assert wire_compute_pending_diff(10u64, "tasks", empty_snap, b10) is .Some(pf) && pf.kind == .Patch
+}
+
+pub fn bench_hotpath_wire_paced_tick(mut b: std.perf.Bencher) -> u64 {
+    let eng = HostStateEngine.new()
+    let snap = WireTargetSnapshot.from_pairs([
+        ("core", "{\"running\":true,\"session\":\"s-1\"}"),
+        ("messages", "[{\"id\":\"m1\",\"text\":\"hello world\"}]"),
+        ("tools", "[]"),
+        ("usage", "{\"total\":1234}"),
+    ])
+    let t0: u64 = 10_000_000_000u64
+    for c in 1u64..=32u64 {
+        eng.register_conn(c, CallerContext.local(c, 0i64), [])
+        for s in 0u64..16u64 {
+            let _ = eng.subscribe(c, "sessions.s$s", .None, false, .Some(snap.clone_snap()), t0)
+        }
+        let _ = eng.conn_take_outbox(c)
+    }
+    let _ = eng.on_conn_target_dirty(1u64, "sessions.s0", .None, false, t0 + 100_000_000u64)
+    let .Some(base) = eng.conn_baseline(1u64, "sessions.s0") else { return 0u64 }
+    let payload = "{\"type\":\"event\",\"target\":\"sessions.s0\",\"name\":\"chat:delta\",\"data\":\"abc\",\"at\":1}"
+    let acc: u64 = 0u64
+    let now = t0 + 200_000_000u64
+    while b.step() {
+        if eng.next_paced_wait_ns(now) is .Some(w) { acc = acc.wrapping_add(w) }
+        let due = eng.due_paced_targets(now)
+        acc = acc.wrapping_add(due.len())
+        if eng.enqueue_text(1u64, payload) {
+            acc = acc.wrapping_add(eng.conn_take_outbox(1u64).len())
+        }
+        if wire_compute_pending_diff(1u64, "sessions.s0", snap, base).is_some() {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+pub fn bench_hotpath_str_slice_4k(mut b: std.perf.Bencher) -> u64 {
+    let sb = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..64 {
+        sb.push_str("Authorization: Bearer tok_0123456789abcdef αβγδ path/to/file.ts\n")
+    }
+    let text = sb.into_str_lossy()
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let pos: u64 = 0u64
+        while pos + 64u64 <= n {
+            let sl = host_str_slice(text, pos, pos + 48u64)
+            acc = acc.wrapping_add(sl.len())
+            host_push_str_range(mut out, text, pos, pos + 48u64)
+            pos += 64u64
+        }
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_hotpath_ws_fragmenter_64k(mut b: std.perf.Bencher) -> u64 {
+    let chunk_b = std.bytes.Bytes.with_capacity(16_384)
+    for _ in 0..256 {
+        chunk_b.push_str("{\"type\":\"delta\",\"text\":\"hello world from native blood server!!\"}")
+    }
+    let chunk_view = chunk_b.view_of()
+    let frag = HostWsFragmenter.new()
+    let rfrag = RelayWsFragmenter.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        for fi in 0u64..4u64 {
+            let p = std.bytes.Bytes.with_capacity(chunk_view.len)
+            p.push_bytes(chunk_view)
+            let op = if fi == 0u64 { HOST_WS_OP_TEXT } else { HOST_WS_OP_CONT }
+            let fin = fi == 3u64
+            if frag.feed(fin, op, move p, HOST_WS_DEFAULT_MAX_FRAME_BYTES) is .Text { text } {
+                acc = acc.wrapping_add(text.len())
+            }
+        }
+        for fi in 0u64..4u64 {
+            let p = std.bytes.Bytes.with_capacity(chunk_view.len)
+            p.push_bytes(chunk_view)
+            let op = if fi == 0u64 { HOST_WS_OP_TEXT } else { HOST_WS_OP_CONT }
+            let fin = fi == 3u64
+            if rfrag.feed(fin, op, move p, HOST_WS_DEFAULT_MAX_FRAME_BYTES) is .Text { text } {
+                acc = acc.wrapping_add(text.len())
+            }
+        }
+    }
+    acc
+}
