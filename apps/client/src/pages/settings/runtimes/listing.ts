@@ -7,9 +7,10 @@ import type {
   MachineView,
   RuntimeProfileView,
 } from "@yuki/client-contracts";
-import { effect, signal, untracked } from "nsh";
+import { cleanup, effect, signal, untracked } from "nsh";
 import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
+import { hostIdentity } from "../../../services/host-storage-key";
 import { problemText } from "../../../services/problem-text";
 import {
   askRuntime,
@@ -78,13 +79,73 @@ export function createRuntimeListing(): RuntimeListing {
   const lists = signal<Record<string, AgentRuntimeInfo[] | null | undefined>>(
     {},
   );
-  const probingMachine = signal<Record<string, boolean | undefined>>({});
-  const probingRuntime = signal<Record<string, symbol | undefined>>({});
+  const probingMachine = signal<Record<string, symbol | undefined>>({});
+  const probingRuntime = signal<
+    Record<string, { token: symbol; fresh: boolean } | undefined>
+  >({});
   const errors = signal<Record<string, string | undefined>>({});
   const accounts = signal<Record<string, AccountState | undefined>>({});
   const wanted = signal<Record<string, boolean | undefined>>({});
   const pendingAccounts = new Map<string, symbol>();
   const asked = new Set<string>();
+  const machineGen = new Map<string, number>();
+  let disposed = false;
+
+  function bumpMachine(machineId: string): number {
+    const next = (machineGen.get(machineId) ?? 0) + 1;
+    machineGen.set(machineId, next);
+    return next;
+  }
+
+  function clearRuntimeAccounts(prefixKey: string): void {
+    const profilePrefix = `${prefixKey}\n`;
+    for (const entryKey of pendingAccounts.keys()) {
+      if (entryKey === prefixKey || entryKey.startsWith(profilePrefix)) {
+        pendingAccounts.delete(entryKey);
+      }
+    }
+    const currentAccounts = untracked(accounts);
+    let changed = false;
+    const nextAccounts: Record<string, AccountState | undefined> = {};
+    for (const [entryKey, state] of Object.entries(currentAccounts)) {
+      if (entryKey === prefixKey || entryKey.startsWith(profilePrefix)) {
+        changed = true;
+      } else {
+        nextAccounts[entryKey] = state;
+      }
+    }
+    if (changed) {
+      accounts.set(nextAccounts);
+    }
+  }
+
+  let currentOrigin = hostIdentity(untracked(host.address));
+  effect(() => {
+    const nextOrigin = hostIdentity(host.address());
+    if (nextOrigin === currentOrigin) {
+      return;
+    }
+    currentOrigin = nextOrigin;
+    for (const machineId of machineGen.keys()) {
+      bumpMachine(machineId);
+    }
+    asked.clear();
+    pendingAccounts.clear();
+    lists.set({});
+    probingMachine.set({});
+    probingRuntime.set({});
+    errors.set({});
+    accounts.set({});
+  });
+
+  cleanup(() => {
+    disposed = true;
+    for (const machineId of machineGen.keys()) {
+      bumpMachine(machineId);
+    }
+    pendingAccounts.clear();
+  });
+
   const machines = (): MachineView[] =>
     runtimeMachines(host.list<MachineView>("machines"));
 
@@ -119,8 +180,17 @@ export function createRuntimeListing(): RuntimeListing {
   }
 
   async function ask(machine: MachineView, fresh: boolean): Promise<void> {
+    const gen = bumpMachine(machine.id);
+    const origin = hostIdentity(untracked(host.address));
     try {
       const rows = await askRuntimes(host, askedId(machine), fresh);
+      if (
+        disposed ||
+        machineGen.get(machine.id) !== gen ||
+        hostIdentity(untracked(host.address)) !== origin
+      ) {
+        return;
+      }
       setEntry(lists, machine.id, rows);
       for (const row of rows) {
         if (row.modelsPending === true) {
@@ -131,6 +201,13 @@ export function createRuntimeListing(): RuntimeListing {
         setEntry(errors, machine.id, undefined);
       }
     } catch (error) {
+      if (
+        disposed ||
+        machineGen.get(machine.id) !== gen ||
+        hostIdentity(untracked(host.address)) !== origin
+      ) {
+        return;
+      }
       if (fresh) {
         setEntry(errors, machine.id, messageOf(host, error));
       } else {
@@ -159,7 +236,9 @@ export function createRuntimeListing(): RuntimeListing {
         continue;
       }
       if (!reachable(machine)) {
-        asked.delete(machine.id);
+        if (asked.delete(machine.id)) {
+          bumpMachine(machine.id);
+        }
         continue;
       }
       if (asked.has(machine.id)) {
@@ -173,12 +252,18 @@ export function createRuntimeListing(): RuntimeListing {
   /** Ask a machine's runtimes again, past the host's cache. */
   async function refresh(machine: MachineView): Promise<void> {
     ensureLoaded(machine);
-    if (probingMachine()[machine.id] === true) {
+    if (untracked(() => probingMachine()[machine.id]) !== undefined) {
       return;
     }
-    setEntry(probingMachine, machine.id, true);
-    await ask(machine, true);
-    setEntry(probingMachine, machine.id, false);
+    const token = Symbol("machine-probe");
+    setEntry<symbol | undefined>(probingMachine, machine.id, token);
+    try {
+      await ask(machine, true);
+    } finally {
+      if (untracked(() => probingMachine()[machine.id]) === token) {
+        setEntry<symbol | undefined>(probingMachine, machine.id, undefined);
+      }
+    }
   }
 
   /** Ask one runtime on a machine again without blanking the existing list. */
@@ -188,27 +273,38 @@ export function createRuntimeListing(): RuntimeListing {
     fresh = true,
   ): Promise<AgentRuntimeInfo | undefined> {
     const key = runtimeKey(machine.id, runtimeId);
-    if (untracked(() => probingRuntime()[key]) !== undefined) {
+    const currentProbe = untracked(() => probingRuntime()[key]);
+    // Deduplicate equal/weaker probes, but let an explicit fresh probe supersede a background modelsPending probe.
+    if (currentProbe !== undefined && (!fresh || currentProbe.fresh)) {
       return undefined;
     }
     const token = Symbol("probe");
-    setEntry<symbol | undefined>(probingRuntime, key, token);
+    const origin = hostIdentity(untracked(host.address));
+    setEntry(probingRuntime, key, { token, fresh });
     try {
       const info = await askRuntime(host, askedId(machine), runtimeId, fresh);
-      if (probingRuntime()[key] !== token) {
+      if (
+        disposed ||
+        hostIdentity(untracked(host.address)) !== origin ||
+        untracked(() => probingRuntime()[key]?.token) !== token
+      ) {
         return undefined;
       }
       upsertRuntime(machine.id, info);
       setEntry(errors, machine.id, undefined);
       return info;
     } catch (error) {
-      if (probingRuntime()[key] === token) {
+      if (
+        !disposed &&
+        hostIdentity(untracked(host.address)) === origin &&
+        untracked(() => probingRuntime()[key]?.token) === token
+      ) {
         setEntry(errors, machine.id, messageOf(host, error));
       }
       return undefined;
     } finally {
-      if (probingRuntime()[key] === token) {
-        setEntry<symbol | undefined>(probingRuntime, key, undefined);
+      if (untracked(() => probingRuntime()[key]?.token) === token) {
+        setEntry(probingRuntime, key, undefined);
       }
     }
   }
@@ -218,16 +314,21 @@ export function createRuntimeListing(): RuntimeListing {
     machine: MachineView,
     args: Omit<AgentArgs["configureRuntime"], "machineId">,
   ): Promise<AgentResults["configureRuntime"]> {
+    const origin = hostIdentity(untracked(host.address));
     const machineId = askedId(machine);
     const result = await callConfigureRuntime(host, {
       ...args,
       ...(machineId === undefined ? {} : { machineId }),
     });
-    if (args.testOnly !== true) {
+    if (
+      args.testOnly !== true &&
+      !disposed &&
+      hostIdentity(untracked(host.address)) === origin
+    ) {
+      bumpMachine(machine.id);
       const key = runtimeKey(machine.id, args.runtime);
-      setEntry<symbol | undefined>(probingRuntime, key, undefined);
-      pendingAccounts.delete(key);
-      setEntry<AccountState | undefined>(accounts, key, undefined);
+      setEntry(probingRuntime, key, undefined);
+      clearRuntimeAccounts(key);
       if (result.removed === true) {
         removeRuntime(machine.id, args.runtime);
       } else {
@@ -265,9 +366,14 @@ export function createRuntimeListing(): RuntimeListing {
       return;
     }
     const token = Symbol("account");
+    const origin = hostIdentity(untracked(host.address));
     pendingAccounts.set(key, token);
     const finish = (value: AccountState): void => {
-      if (pendingAccounts.get(key) !== token) {
+      if (
+        disposed ||
+        hostIdentity(untracked(host.address)) !== origin ||
+        pendingAccounts.get(key) !== token
+      ) {
         return;
       }
       pendingAccounts.delete(key);
@@ -363,7 +469,7 @@ export function createRuntimeListing(): RuntimeListing {
   };
 
   const probing = (machine: MachineView, runtimeId?: string): boolean => {
-    if (probingMachine()[machine.id] === true) {
+    if (probingMachine()[machine.id] !== undefined) {
       return true;
     }
     return (
