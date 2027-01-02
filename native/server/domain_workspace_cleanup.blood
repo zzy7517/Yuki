@@ -1001,6 +1001,11 @@ priv fn dws_take_one_claimed(
     }
 }
 
+priv fn dws_claimed_path_key(machine_id: str, path: str) -> str {
+    let norm = ws_normalize_dir_path(path) ?? path.clone()
+    "$machine_id\u{0000}$norm"
+}
+
 priv fn dws_handle_workspaces_scan(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1023,7 +1028,7 @@ priv fn dws_handle_workspaces_scan(
     let total: u64 = 0
     let scan_events: Vec<HostWireOutboundEvent> = []
     for i in 0..claimed.len() {
-        claimed_paths.insert(claimed[i].path.clone(), true)
+        claimed_paths.insert(dws_claimed_path_key(claimed[i].machine_id, claimed[i].path), true)
         if claimed[i].machine_online {
             total += 1
         }
@@ -1085,7 +1090,7 @@ priv fn dws_handle_workspaces_scan(
                 if !dws_is_dir_or_broken(top_path) { continue }
                 if layerfs_parse_worktree_dir_number(top_name).is_some() {
                     // Flat `<wt_root>/task-<N>` or `task-<N>-<mark>` leftover.
-                    if claimed_paths.contains(top_path) { continue }
+                    if claimed_paths.contains(dws_claimed_path_key(primary_id, top_path)) { continue }
                     let lkey = dws_leftover_key(primary_id, top_path)
                     let lfacts = dws_inspect_local_worktree(top_path, .None, .None)
                     let _ = dws_cache_facts(db, lkey, lfacts, now_ms)
@@ -1107,7 +1112,7 @@ priv fn dws_handle_workspaces_scan(
                     for wi in 0..wt_dirs.len() {
                         let child_name = wt_dirs[wi].name
                         let cand = std.path.join(top_path, child_name)
-                        if claimed_paths.contains(cand) || !dws_is_dir_or_broken(cand) { continue }
+                        if claimed_paths.contains(dws_claimed_path_key(primary_id, cand)) || !dws_is_dir_or_broken(cand) { continue }
                         let lkey = dws_leftover_key(primary_id, cand)
                         let lproj_path: Option<str> = match try dws_get_directory(db, top_name) {
                             .Ok(.Some(dir_rec)) => .Some(dir_rec.path),

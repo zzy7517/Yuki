@@ -809,3 +809,89 @@ test "regression: pty_serve_b64 strict RFC 4648 parity and ws_rank_at_risk / dws
     }
 }
 
+test "regression: PR redirect fail-closed, normalized LayerFS slot retain, cross-machine claimed_paths, and delivery poll CAS" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-c8-races")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. PM 002: `dws_live_cli_lookup_pr` MUST fail closed when `gh repo view` fails during redirect verification
+        let fake_bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let gh_path = std.path.join(fake_bin, "gh")
+        assert mcli_write_file_mode(
+            gh_path,
+            std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"pr\" ]; then\n  echo '[{\"number\":5,\"url\":\"https://github.com/evil-other/repo/pull/5\",\"state\":\"OPEN\",\"isDraft\":false,\"title\":\"Cross\",\"isCrossRepository\":false,\"headRefName\":\"feat\"}]'\n  exit 0\nfi\nexit 1\n"),
+            493u32,
+        ) is .Ok(())
+        let pr_hit = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$fake_bin:/usr/bin:/bin")
+            dws_live_cli_lookup_pr(DwsPrLookupTarget {
+                root: root.clone(),
+                repo_host_path: "github.com/acme/demo",
+                provider: "github",
+                branch: "feat",
+                include_closed: false,
+            })
+        }
+        assert pr_hit.is_none()
+
+        // 2. `ws_reclaim_layer_slots` MUST normalize paths so trailing-slash retained slots are never unmounted
+        let slots: Vec<WsLayerSlot> = [WsLayerSlot {
+            workspace: "ws-1",
+            path: "/tmp/wt/task-1/",
+            claimed_path: .Some("/tmp/wt/task-1/"),
+            directory_id: .Some("d1"),
+            ghost: false,
+            retained: true,
+        }]
+        let mounted: Set<str> = Set.new()
+        let _ = mounted.insert("/tmp/wt/task-1")
+        let owned: Set<str> = Set.new()
+        let _ = owned.insert("d1")
+        let live = WsLayerLiveState {
+            tasks: [WsLayerTask {
+                task_id: "t1", directory_id: "d1", number: 1u64,
+                path: .Some("/tmp/wt/task-1"), running: false, finished: true, updated_at: 100u64,
+            }],
+            cleanup_guard: WsCleanupGuard { taking: Set.new() },
+        }
+        let rep = ws_reclaim_layer_slots("m1", slots, [], mounted, owned, false, mut live, { _, _ => .Unmounted })
+        assert rep.unmounted == 0u64
+
+        // 3. `dws_handle_workspaces_scan` keys `claimed_paths` by `(machine_id, path)` so a remote claim never hides a local leftover
+        let db = SqliteDb.open(std.path.join(root, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], root, .None, [])
+        rt.subs.data_dir = root.clone()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let local_left = std.path.join(std.path.join(root, "worktrees"), "task-7")
+        std.sys.Fs.make_dir_all(local_left)?
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-primary', 'primary', 'Local', 'online', 100), ('m-remote', 'ssh', 'Rem', 'offline', 100);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm-remote', 'P', 'project', 100, 100);")?
+        db.exec("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('d-rem', 'm-remote', '/remote/repo', 1, 100, 100);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd-rem', 0);")?
+        db.exec("INSERT INTO task (id, number, title, status, project_id, workspace_mode, created_at, updated_at) VALUES ('t-rem', 7, 'T', 'in_progress', 'p1', 'worktree', 100, 100);")?
+        let ins_tw = db.prepare("INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t-rem', 'd-rem', 0, ?1, 'yuki/task-7');")?
+        defer ins_tw.finalize_quiet()
+        ins_tw.bind_text(1, local_left)?
+        let _ = ins_tw.step()?
+        let scan_res = dws_handle_workspaces_scan(db, rt, 1000i64)
+        assert scan_res is .Ok { .. }
+        assert db.query_i64("SELECT COUNT(*) FROM _domain_workspace_leftovers WHERE path = '$local_left';")? == 1i64
+
+        // 4. Streaming `/proc/mounts` parser reads mountpoints well past the old 512 KiB truncation cap!
+        let big_mounts = std.path.join(root, "big-mounts")
+        let mbuf = std.bytes.Bytes.with_capacity(600_000u64)
+        for i in 0..9000u64 {
+            mbuf.push_str("overlay /var/lib/docker/overlay2/container-$i/merged overlay rw 0 0\n")
+        }
+        mbuf.push_str("layerfs /var/yuki/worktrees/task-999 fuse.layerfs rw 0 0\n")
+        assert mbuf.len() > 550_000u64
+        std.sys.Fs.write(big_mounts, mbuf.into_vec())?
+        let .Some(mps) = layerfs_read_mount_points_from_file(big_mounts) else { assert false; return }
+        assert mps.contains("/var/yuki/worktrees/task-999")
+    }
+}
+

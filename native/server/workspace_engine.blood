@@ -272,6 +272,16 @@ pub fn ws_safe_take_away_worktree_live(
                     complete: final_risk.complete,
                 }
             }
+            // Re-verify live ownership & directory identity AFTER the slow ignored-file scan.
+            let post_risk = read_live()?
+            match ws_verify_predelete_ownership_and_identity(
+                wt_path, checkout, req, .Some(pinned_id.clone()), post_risk.claims,
+            ) {
+                .Ok { .. } => (),
+                .Stop { outcome } => return outcome,
+            }
+            allow_force = allow_force && post_risk.discard_changes
+            if dirty && !allow_force { return .KeptUncommitted }
         }
         break allow_force
     }
@@ -621,6 +631,12 @@ pub fn ws_reclaim_layer_slots(
     }
     let handled_claimed: Set<str> = Set.new()
     let handled_paths: Set<str> = Set.new()
+    let norm_mounted_paths: Set<str> = Set.new()
+    let mp_items = mounted_paths.items_view()
+    for mi in 0..mp_items.len {
+        let mp = mp_items[mi]
+        let _ = norm_mounted_paths.insert(ws_normalize_dir_path(mp) ?? mp.clone())
+    }
 
     // Priority 1: Ghost slots with live claim re-check across every unmount step.
     for i in 0..slots.len() {
@@ -651,16 +667,20 @@ pub fn ws_reclaim_layer_slots(
             let key = "task:$owner_task_id:$owner_dir_id"
             let _ = handled_claimed.insert(key.clone())
             if !slot.path.is_empty() {
-                let _ = handled_paths.insert(slot.path.clone())
+                let _ = handled_paths.insert(ws_normalize_dir_path(slot.path) ?? slot.path.clone())
             }
             let initially_same = match slot.claimed_path {
-                .Some(cp) => for k in 0..initial_claims.len() {
-                    let ic = initial_claims[k]
-                    if ic.path == cp && ic.task_id == owner_task_id && ic.directory_id == owner_dir_id {
-                        break true
+                .Some(cp) => {
+                    let norm_cp = ws_normalize_dir_path(cp) ?? cp.clone()
+                    for k in 0..initial_claims.len() {
+                        let ic = initial_claims[k]
+                        let norm_ic = ws_normalize_dir_path(ic.path) ?? ic.path.clone()
+                        if norm_ic == norm_cp && ic.task_id == owner_task_id && ic.directory_id == owner_dir_id {
+                            break true
+                        }
+                    } else {
+                        false
                     }
-                } else {
-                    false
                 },
                 .None => false,
             }
@@ -672,7 +692,7 @@ pub fn ws_reclaim_layer_slots(
             ws_record_layer_row(mut rep, key, owner_path, out)
         } else {
             if !slot.path.is_empty() {
-                let _ = handled_paths.insert(slot.path.clone())
+                let _ = handled_paths.insert(ws_normalize_dir_path(slot.path) ?? slot.path.clone())
             }
             let label = if slot.path.is_empty() { slot.workspace.clone() } else { slot.path.clone() }
             let key = "leftover:$machine_id:$label"
@@ -693,13 +713,14 @@ pub fn ws_reclaim_layer_slots(
     // Priority 2: Proven host-owned orphan duplicate slots.
     for i in 0..slots.len() {
         let slot = slots[i]
-        if handled_paths.contains(slot.path) || ws_find_live_owner_by_path(live.tasks, slot.path) is .Some(_) {
+        let norm_sp = ws_normalize_dir_path(slot.path) ?? slot.path.clone()
+        if handled_paths.contains(norm_sp) || ws_find_live_owner_by_path(live.tasks, slot.path) is .Some(_) {
             continue
         }
         if !ws_is_proven_host_orphan(slot, live, owned_dirs) {
             continue
         }
-        let _ = handled_paths.insert(slot.path.clone())
+        let _ = handled_paths.insert(norm_sp)
         let key = "leftover:$machine_id:${slot.path}"
         let out = if slot.retained {
             WsLayerUnmountOutcome.SkippedRetained
@@ -717,9 +738,10 @@ pub fn ws_reclaim_layer_slots(
     let slot_claimed_paths: Set<str> = Set.new()
     for i in 0..slots.len() {
         if slots[i].claimed_path is .Some(cp) {
-            let _ = slot_claimed_paths.insert(cp.clone())
+            let norm_cp = ws_normalize_dir_path(cp) ?? cp.clone()
+            let _ = slot_claimed_paths.insert(norm_cp.clone())
             if slots[i].retained {
-                let _ = retained_by_path.insert(cp.clone())
+                let _ = retained_by_path.insert(norm_cp)
             }
         }
     }
@@ -734,11 +756,12 @@ pub fn ws_reclaim_layer_slots(
             .Some(tp) => tp,
             .None => continue,
         }
+        let norm_p = ws_normalize_dir_path(p) ?? p.clone()
         let key = "task:${t.task_id}:${t.directory_id}"
         if handled_claimed.contains(key) {
             continue
         }
-        if mounted_paths.contains(p) || slot_claimed_paths.contains(p) {
+        if norm_mounted_paths.contains(norm_p) || slot_claimed_paths.contains(norm_p) {
             candidates.push(WsFinishedCandidate {
                 task_id: t.task_id.clone(),
                 directory_id: t.directory_id.clone(),
@@ -751,8 +774,9 @@ pub fn ws_reclaim_layer_slots(
 
     for ci in 0..candidates.len() {
         let cand = candidates[ci]
+        let norm_cp = ws_normalize_dir_path(cand.path) ?? cand.path.clone()
         let key = "task:${cand.task_id}:${cand.directory_id}"
-        let out = if retained_by_path.contains(cand.path) {
+        let out = if retained_by_path.contains(norm_cp) {
             WsLayerUnmountOutcome.SkippedRetained
         } else {
             ws_unmount_claimed_live(mut live, cand.task_id, cand.directory_id, cand.path, true, unmount)

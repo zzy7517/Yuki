@@ -786,38 +786,33 @@ priv fn dws_encode_delivery_view(
     w.finish()
 }
 
-priv fn dws_queue_delivery_turn(
+priv fn dws_queue_delivery_turn_tx(
     db: SqliteDb,
     grant: DwsDeliveryGrant,
     obs: DwsDeliveryPolicyObs,
     step: str,
     now_ms: i64,
-) needs { SqliteFfi, std.sys.Random } {
+) needs { SqliteFfi, std.sys.Random } fails { ServerError } {
     let (notice_text, notice_data) = domain_workspace_delivery_notice(grant, obs, step)
-    match try {
-        let ins_run = db.prepare(
-            "INSERT OR IGNORE INTO task_run (id, task_id, machine_id, agent_id, status, role, workspace, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'queued', 'executor', ?5, ?6);",
-        )?
-        defer ins_run.finalize_quiet()
-        ins_run.bind_text(1, grant.run_id)?
-        ins_run.bind_text(2, obs.task_id)?
-        ins_run.bind_text(3, obs.machine_id)?
-        ins_run.bind_opt_text(4, if obs.executor.is_empty() { .None } else { .Some(obs.executor.clone()) })?
-        ins_run.bind_text(5, obs.path)?
-        ins_run.bind_i64(6, now_ms)?
-        let _ = ins_run.step()?
+    let ins_run = db.prepare(
+        "INSERT OR IGNORE INTO task_run (id, task_id, machine_id, agent_id, status, role, workspace, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'queued', 'executor', ?5, ?6);",
+    )?
+    defer ins_run.finalize_quiet()
+    ins_run.bind_text(1, grant.run_id)?
+    ins_run.bind_text(2, obs.task_id)?
+    ins_run.bind_text(3, obs.machine_id)?
+    ins_run.bind_opt_text(4, if obs.executor.is_empty() { .None } else { .Some(obs.executor.clone()) })?
+    ins_run.bind_text(5, obs.path)?
+    ins_run.bind_i64(6, now_ms)?
+    let _ = ins_run.step()?
 
-        if host_sql_query_opt_text_1(
-            db,
-            "SELECT id FROM conversation WHERE task_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;",
-            obs.task_id,
-        )? is .Some(cid) {
-            lfs_append_system_message(db, cid, notice_text, notice_data, now_ms)
-        }
-        ()
-    } {
-        .Ok(_) | .Err(_) => (),
+    if host_sql_query_opt_text_1(
+        db,
+        "SELECT id FROM conversation WHERE task_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;",
+        obs.task_id,
+    )? is .Some(cid) {
+        lfs_append_system_message(db, cid, notice_text, notice_data, now_ms)
     }
 }
 
@@ -1092,6 +1087,9 @@ priv fn dws_handle_request_delivery(
         s.bind_text(2, obs.task_id)?
         s.bind_text(3, obs.directory_id)?
         let _ = s.step()?
+        if chosen_step is .Some(st) {
+            dws_queue_delivery_turn_tx(db, next_grant, obs, st, now_ms)?
+        }
         db.exec("COMMIT;")?
         .Ok(())
     } catch {
@@ -1099,9 +1097,6 @@ priv fn dws_handle_request_delivery(
     }
     if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-    if chosen_step is .Some(st) {
-        dws_queue_delivery_turn(db, next_grant, obs, st, now_ms)
     }
 
     let (n_obs, n_pr, n_grant, n_tok) = match dws_observe_delivery(db, rt, where, branch) {
@@ -1160,25 +1155,31 @@ pub fn domain_workspace_poll_delivery(
                 continue
             }
             if run_status != "completed" {
-                match try {
+                let updated = match try {
                     let u = db.prepare(
                         "UPDATE task_workspace SET delivery = json_set(delivery, '$.phase', 'paused', '$.reason', 'failed', '$.step', NULL)
-                         WHERE task_id = ?1 AND directory_id = ?2;",
+                         WHERE task_id = ?1 AND directory_id = ?2
+                           AND json_extract(delivery, '$.id') = ?3
+                           AND json_extract(delivery, '$.phase') = 'checking';",
                     )?
                     defer u.finalize_quiet()
                     u.bind_text(1, tid)?
                     u.bind_text(2, did)?
+                    u.bind_text(3, grant.id)?
                     let _ = u.step()?
-                    ()
+                    db.query_i64("SELECT changes();")? > 0i64
                 } {
-                    .Ok(_) | .Err(_) => (),
+                    .Ok(v) => v,
+                    .Err(_) => false,
                 }
-                evs.push(HostWireOutboundEvent {
-                    target: "tasks.$tid",
-                    name: "workspace:delivery",
-                    data_json: "{\"phase\":\"paused\",\"reason\":\"failed\"}",
-                    at_ms: now_ms,
-                })
+                if updated {
+                    evs.push(HostWireOutboundEvent {
+                        target: "tasks.$tid",
+                        name: "workspace:delivery",
+                        data_json: "{\"phase\":\"paused\",\"reason\":\"failed\"}",
+                        at_ms: now_ms,
+                    })
+                }
                 continue
             }
         }
@@ -1195,23 +1196,31 @@ pub fn domain_workspace_poll_delivery(
         let (obs, pr_opt, _, tok) = match dws_observe_delivery(db, rt, where, grant.branch) {
             .Ok(t) => t,
             .Err((code, _)) if code == "stale_delivery" || code == "bad_args" || code == "not_a_repository" => {
-                match try {
+                let updated = match try {
                     let u = db.prepare(
                         "UPDATE task_workspace SET delivery = json_set(delivery, '$.phase', 'paused', '$.reason', 'changed', '$.step', NULL)
-                         WHERE task_id = ?1 AND directory_id = ?2;",
+                         WHERE task_id = ?1 AND directory_id = ?2
+                           AND json_extract(delivery, '$.id') = ?3
+                           AND json_extract(delivery, '$.phase') = 'checking';",
                     )?
                     defer u.finalize_quiet()
                     u.bind_text(1, tid)?
                     u.bind_text(2, did)?
+                    u.bind_text(3, grant.id)?
                     let _ = u.step()?
-                    ()
-                } { .Ok(_) | .Err(_) => () }
-                evs.push(HostWireOutboundEvent {
-                    target: "tasks.$tid",
-                    name: "workspace:delivery",
-                    data_json: "{\"phase\":\"paused\",\"reason\":\"changed\"}",
-                    at_ms: now_ms,
-                })
+                    db.query_i64("SELECT changes();")? > 0i64
+                } {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                if updated {
+                    evs.push(HostWireOutboundEvent {
+                        target: "tasks.$tid",
+                        name: "workspace:delivery",
+                        data_json: "{\"phase\":\"paused\",\"reason\":\"changed\"}",
+                        at_ms: now_ms,
+                    })
+                }
                 continue
             },
             .Err(_) => continue,
@@ -1227,21 +1236,28 @@ pub fn domain_workspace_poll_delivery(
         } else {
             domain_workspace_delivery_advance(grant, obs)
         }
-        match dec {
+        let committed = match dec {
             .Status { phase, reason } => {
                 next_grant.phase = phase
                 next_grant.reason = reason
                 let gjson = dws_encode_grant_json(next_grant, pr_opt)
                 match try {
-                    let u = db.prepare("UPDATE task_workspace SET delivery = ?1 WHERE task_id = ?2 AND directory_id = ?3;")?
+                    let u = db.prepare(
+                        "UPDATE task_workspace SET delivery = ?1
+                         WHERE task_id = ?2 AND directory_id = ?3
+                           AND json_extract(delivery, '$.id') = ?4
+                           AND json_extract(delivery, '$.phase') = 'checking';",
+                    )?
                     defer u.finalize_quiet()
                     u.bind_text(1, gjson)?
                     u.bind_text(2, tid)?
                     u.bind_text(3, did)?
+                    u.bind_text(4, grant.id)?
                     let _ = u.step()?
-                    ()
+                    db.query_i64("SELECT changes();")? > 0i64
                 } {
-                    .Ok(_) | .Err(_) => (),
+                    .Ok(v) => v,
+                    .Err(_) => false,
                 }
             },
             .Step { step } => {
@@ -1255,19 +1271,36 @@ pub fn domain_workspace_poll_delivery(
                 if step == "resolve" { next_grant.conflicts = .Some((grant.conflicts ?? 0i64) + 1i64) }
                 if step == "notify" { next_grant.notified_head = .Some(obs.head_sha.clone()) }
                 let gjson = dws_encode_grant_json(next_grant, pr_opt)
-                match try {
-                    let u = db.prepare("UPDATE task_workspace SET delivery = ?1 WHERE task_id = ?2 AND directory_id = ?3;")?
+                let tx_res: Result<bool, ServerError> = try {
+                    db.exec("BEGIN IMMEDIATE;")?
+                    let u = db.prepare(
+                        "UPDATE task_workspace SET delivery = ?1
+                         WHERE task_id = ?2 AND directory_id = ?3
+                           AND json_extract(delivery, '$.id') = ?4
+                           AND json_extract(delivery, '$.phase') = 'checking';",
+                    )?
                     defer u.finalize_quiet()
                     u.bind_text(1, gjson)?
                     u.bind_text(2, tid)?
                     u.bind_text(3, did)?
+                    u.bind_text(4, grant.id)?
                     let _ = u.step()?
-                    ()
-                } {
-                    .Ok(_) | .Err(_) => (),
+                    let matched = db.query_i64("SELECT changes();")? > 0i64
+                    if matched {
+                        dws_queue_delivery_turn_tx(db, next_grant, obs, step, now_ms)?
+                        db.exec("COMMIT;")?
+                    } else {
+                        db.exec("ROLLBACK;")?
+                    }
+                    .Ok(matched)
+                } catch {
+                    err => { db.exec("ROLLBACK;") ?? (); .Err(err) },
                 }
-                dws_queue_delivery_turn(db, next_grant, obs, step, now_ms)
+                tx_res is .Ok(true)
             },
+        }
+        if !committed {
+            continue
         }
         evs.push(HostWireOutboundEvent {
             target: "tasks.$tid",

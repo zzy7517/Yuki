@@ -11,7 +11,6 @@ namespace yuki_server
 // Mirrors `packages/reposcan/src/layerfs/{slots,install}.ts`.
 // ============================================================================
 
-priv const LFS_PROC_MOUNTS_CAP: u64 = 524_288u64
 priv const LFS_MAX_PACKAGE_BYTES: i64 = 2_147_483_648i64
 priv const LFS_TAR_TIMEOUT_MS: u64 = 180_000u64
 priv const LFS_TAR_MAX_STDOUT: u64 = 8_388_608u64
@@ -191,33 +190,65 @@ pub fn layerfs_unescape_mount_path(raw: str) -> str {
     out.into_str_lossy()
 }
 
-/// Reads active Linux mountpoints from `/proc/mounts` without trusting procfs `st_size`.
-/// Returns `.None` outside Linux or if `/proc/mounts` cannot be read.
-pub fn layerfs_read_linux_mount_points() -> Option<Set<str>> needs { std.sys.Fs } {
-    if !(std.os.target() is .Linux) { return .None }
-    let .Ok(fd) = try std.sys.Fs.open("/proc/mounts", .Read) else { return .None }
-    let buf = std.bytes.Bytes.with_capacity(8192)
-    let ok = loop {
-        if buf.len() >= LFS_PROC_MOUNTS_CAP { break true }
-        let got: i64 = try { std.sys.Fs.read_some(fd, mut buf)?.to_i64() } catch { std.sys.IoError { .. } => -1i64 }
-        if got < 0i64 { break false }
-        if got == 0i64 { break true }
-        continue
-    }
-    std.sys.Fs.close_quiet(move fd)
-    if !ok { return .None }
-    let text = buf.into_str_lossy()
+priv fn lfs_record_mount_line(raw_line: [u8], mut points: Set<str>) {
+    if raw_line.len == 0u64 { return }
+    let s1 = std.bytes.find_byte(raw_line, 0u64, raw_line.len, ' ')
+    if s1 >= raw_line.len { return }
+    let f2_start = s1 + 1u64
+    if f2_start >= raw_line.len { return }
+    let f2_end = std.bytes.find_byte(raw_line, f2_start, raw_line.len, ' ')
+    if f2_end <= f2_start { return }
+    let mp_raw = std.text.from_utf8_lossy(raw_line[f2_start..f2_end])
+    let _ = points.insert(std.path.normalize(layerfs_unescape_mount_path(mp_raw)))
+}
+
+/// Streams mountpoints line-by-line from a procfs-style mounts file without any 512 KiB
+/// whole-file truncation cap (so hosts with large `/proc/mounts` never lose trailing mounts).
+pub fn layerfs_read_mount_points_from_file(path: str) -> Option<Set<str>> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
     let points: Set<str> = Set.new()
-    let lines = text.lines()
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if line.is_empty() { continue }
-        let fields = line.split(" ")
-        if fields.len() >= 2u64 && !fields[1].is_empty() {
-            let _ = points.insert(std.path.normalize(layerfs_unescape_mount_path(fields[1])))
+    let pending = std.bytes.Bytes.with_capacity(8192)
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        chunk.clear()
+        let got: i64 = try { std.sys.Fs.read_some(fd, mut chunk)?.to_i64() } catch { std.sys.IoError { .. } => -1i64 }
+        if got < 0i64 { return .None }
+        if got == 0i64 {
+            if pending.len() > 0u64 {
+                lfs_record_mount_line(pending.view_of(), mut points)
+            }
+            return .Some(points)
+        }
+        let cview = chunk.view_of()
+        let pos: u64 = 0u64
+        while pos < cview.len {
+            let nl = std.bytes.find_byte(cview, pos, cview.len, '\n')
+            if nl < cview.len {
+                if pending.is_empty() {
+                    lfs_record_mount_line(cview[pos..nl], mut points)
+                } else {
+                    if pending.len() + (nl - pos) > 65_536u64 { return .None }
+                    pending.push_bytes(cview[pos..nl])
+                    lfs_record_mount_line(pending.view_of(), mut points)
+                    pending.clear()
+                }
+                pos = nl + 1u64
+            } else {
+                let tail = cview.len - pos
+                if pending.len() + tail > 65_536u64 { return .None }
+                pending.push_bytes(cview[pos..cview.len])
+                break
+            }
         }
     }
-    .Some(points)
+}
+
+/// Reads active Linux mountpoints from `/proc/mounts` without trusting procfs `st_size`
+/// or silently truncating past 512 KiB. Returns `.None` outside Linux or on read failure.
+pub fn layerfs_read_linux_mount_points() -> Option<Set<str>> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    layerfs_read_mount_points_from_file("/proc/mounts")
 }
 
 /// Fail-closed check of a `<sha256>.unmount` sidecar: unreadable/oversized/non-file => `true` (retained).

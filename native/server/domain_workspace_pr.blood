@@ -1182,19 +1182,24 @@ priv fn dws_live_cli_lookup_pr(
             let hit = dws_parse_pr_rows_json(raw, false, .Some(t.branch.clone()), t.include_closed, repo_short)
             if hit is .Some(pr) {
                 // PM 002: Verify GitHub rename/transfer redirect canonical repo URL when candidate URL differs from remote.
+                // Fail closed if `gh repo view` fails, returns invalid JSON, or does not confirm the redirected URL!
                 let expected_pfx = "https://${host_ascii_lower(t.repo_host_path)}/pull/"
                 if !host_starts_with(host_ascii_lower(pr.url), expected_pfx) {
+                    let verified = false
                     if (try ws_cmd_run(gh_bin, .Some(t.root.clone()), ["repo", "view", t.repo_host_path.clone(), "--json", "url"], [], DWS_PR_CLI_TIMEOUT_MS, 16_384u64)) is .Ok(rv) && rv.ok {
                         let rvb = host_str_bytes(rv.stdout.into_str_lossy())
                         let rvc = std.json.Cursor.new(rvb.view_of())
                         if host_json_parse_object(mut rvc) is .Ok(rvd) {
                             if acp_json_opt_str(rvd, "url") is .Some(canon_repo_url) {
                                 let norm_c = host_ascii_lower(host_trim_trailing_slash(canon_repo_url))
-                                if !host_starts_with(host_ascii_lower(pr.url), "$norm_c/pull/") {
-                                    return .None
+                                if !norm_c.is_empty() && host_starts_with(host_ascii_lower(pr.url), "$norm_c/pull/") {
+                                    verified = true
                                 }
                             }
                         }
+                    }
+                    if !verified {
+                        return .None
                     }
                 }
                 return .Some(pr)

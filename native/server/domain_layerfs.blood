@@ -474,19 +474,27 @@ priv fn lfs_read_install_chats(db: SqliteDb) -> Map<str, str> needs { SqliteFfi 
     out
 }
 
-priv fn lfs_save_install_chats(db: SqliteDb, map: Map<str, str>, now_ms: i64) needs { SqliteFfi } {
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    let ks = map.keys()
-    for i in 0..ks.len() {
-        let k = ks[i]
-        if map.get_view(k) is .Some(v) && !v.is_empty() {
-            w.field_str(k, v)
+priv fn lfs_mutate_install_chat(db: SqliteDb, key: str, val_opt: Option<str>, now_ms: i64) needs { SqliteFfi } {
+    let _ = match (try db.with_transaction() {
+        let cur = lfs_read_install_chats(db)
+        match val_opt {
+            .Some(v) => cur.insert(key.clone(), v.clone()),
+            .None => { let _ = cur.remove(key) },
         }
-    }
-    w.end_object()
-    match try host_db_set_setting(db, LAYERFS_INSTALL_CHATS_KEY, w.finish(), now_ms) {
-        .Ok(_) | .Err(_) => (),
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        let ks = cur.keys()
+        for i in 0..ks.len() {
+            let k = ks[i]
+            if cur.get_view(k) is .Some(v) && !v.is_empty() {
+                w.field_str(k, v)
+            }
+        }
+        w.end_object()
+        let _ = host_db_set_setting(db, LAYERFS_INSTALL_CHATS_KEY, w.finish(), now_ms)?
+        ()
+    }) {
+        .Ok(()) | .Err(_) => (),
     }
 }
 
@@ -593,8 +601,7 @@ priv fn lfs_handle_install_chat(
             w.end_object()
             return .Ok { result_json: w.finish(), events: [] }
         }
-        let _ = chats.remove(existing_key)
-        lfs_save_install_chats(db, chats, now_ms)
+        lfs_mutate_install_chat(db, existing_key, .None, now_ms)
     }
 
     let chosen_id: Option<str> = match selected_agent {
@@ -734,8 +741,7 @@ priv fn lfs_handle_install_chat(
     if !host_vec_contains_str(rt.pending_replies, reply_msg_id) {
         rt.pending_replies.push(reply_msg_id.clone())
     }
-    chats.insert(resolved_mid, conv_id.clone())
-    lfs_save_install_chats(db, chats, now_ms)
+    lfs_mutate_install_chat(db, resolved_mid, .Some(conv_id.clone()), now_ms)
 
     let w = std.json.Writer.with_capacity(96)
     w.begin_object()
@@ -789,8 +795,7 @@ pub fn domain_layerfs_on_reply(
         .Err(_) => false,
     }
     if !active_ok {
-        let _ = chats.remove(mid)
-        lfs_save_install_chats(db, chats, now_ms)
+        lfs_mutate_install_chat(db, mid, .None, now_ms)
         return []
     }
     let cur = match lfs_execute_action(db, rt, mid, "status") {
@@ -798,8 +803,7 @@ pub fn domain_layerfs_on_reply(
         .Err(_) => return [],
     }
     if cur == "enabled" {
-        let _ = chats.remove(mid)
-        lfs_save_install_chats(db, chats, now_ms)
+        lfs_mutate_install_chat(db, mid, .None, now_ms)
         return []
     }
     if cur != "available" && cur != "automatic" {
@@ -820,8 +824,7 @@ pub fn domain_layerfs_on_reply(
     }
     let evs: Vec<HostWireOutboundEvent> = []
     if outcome.guide.status == "enabled" {
-        let _ = current_chats.remove(mid)
-        lfs_save_install_chats(db, current_chats, now_ms)
+        lfs_mutate_install_chat(db, mid, .None, now_ms)
         domain_workspace_refresh_layer_slots(db, rt, .Some(resolved_mid.clone()), now_ms)
         let text = "LayerFS verified and enabled automatically on $machine_label."
         let dw = std.json.Writer.with_capacity(96)

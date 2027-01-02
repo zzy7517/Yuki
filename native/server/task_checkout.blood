@@ -300,7 +300,7 @@ priv fn checkout_base(
                     remote_name: if bound.is_empty() { .None } else { .Some(bound.clone()) }, task_branch_prefix: prefix.clone(),
                 }) else { fail ServerError.InvalidArg { detail: "no unambiguous remote baseline" } }
                 let remote = std.text.split(target, "/")[0].clone()
-                if !remotes.lines().contains(remote) || !ws_is_valid_branch_ref(target) || (!bound.is_empty() && remote != bound) {
+                if !remotes.lines().contains(remote) || !ws_is_valid_branch_ref(target) || (!bound.is_empty() && remote != bound) || !target.starts_with("$remote/") {
                     fail ServerError.InvalidArg { detail: "project remote unavailable" }
                 }
                 let branch = target[(remote.len()+1)..target.len()]
@@ -1152,7 +1152,7 @@ pub fn task_checkout_remote_with_info(db: SqliteDb, rt: HostRuntimeState, tid: s
                 let pw = std.json.Writer.with_capacity(384)
                 pw.begin_object()
                 pw.field_str("projectPath", repo_path)
-                pw.field_str("projectId", project_id)
+                pw.field_str("projectId", entry.directory_id)
                 pw.field_i64("number", task_number)
                 if entry.resumed {
                     pw.field_str("known", allocated_branch)
