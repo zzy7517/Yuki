@@ -504,12 +504,13 @@ pub fn task_graph_gate(
         return 1
     }
 
-    let uniq_target: Vec<u32> = []
-    let uniq_orig: Vec<u32> = []
-    let uniq_status: Vec<u32> = []
-    let uniq_req: Vec<u32> = []
-
     if n <= 8 {
+        // Zero-heap stack dedup for common small fan-in (<= 8 edges).
+        let ut: [u32; 8] = [0; 8]
+        let uo: [u32; 8] = [0; 8]
+        let us: [u32; 8] = [0; 8]
+        let ur: [u32; 8] = [0; 8]
+        let ucount: u64 = 0
         for i in 0..n {
             let base = i * 4
             let target = edges[base]
@@ -517,57 +518,84 @@ pub fn task_graph_gate(
             let req: u32 = if edges[base + 2] != 0 { 1 } else { 0 }
             if status > TASK_CANCELLED { return INVALID_U32 }
 
-            let found_at = uniq_target.len()
-            for j in 0..uniq_target.len() {
-                if uniq_target[j] == target {
+            let found_at = ucount
+            for j in 0..ucount {
+                if ut[j] == target {
                     found_at = j
                     break
                 }
             }
-            if found_at < uniq_target.len() {
-                if req != 0 { uniq_req[found_at] = 1 }
+            if found_at < ucount {
+                if req != 0 { ur[found_at] = 1 }
             } else {
-                uniq_target.push(target)
-                uniq_orig.push(i.to_u32())
-                uniq_status.push(status)
-                uniq_req.push(req)
+                ut[ucount] = target
+                uo[ucount] = i.to_u32()
+                us[ucount] = status
+                ur[ucount] = req
+                ucount += 1
             }
         }
-    } else {
-        // Open-addressed hash table (load factor <= 0.5) for O(E) dedup at high fan-in
-        // while preserving first-seen order and V-51 require_done OR-merge.
-        let cap: u64 = 16
-        while cap < n * 2 { cap = cap * 2 }
-        let mask = cap - 1
-        let table: Vec<u32> = []
-        for _ in 0..cap { table.push(INVALID_U32) }
 
-        for i in 0..n {
-            let base = i * 4
-            let target = edges[base]
-            let status = edges[base + 1]
-            let req: u32 = if edges[base + 2] != 0 { 1 } else { 0 }
-            if status > TASK_CANCELLED { return INVALID_U32 }
+        let has_cancelled = false
+        let has_waiting = false
+        for j in 0..ucount {
+            let state = edge_state_raw(us[j], ur[j])
+            if state == INVALID_U32 { return INVALID_U32 }
+            if state == EDGE_CANCELLED { has_cancelled = true }
+            if state == EDGE_WAITING { has_waiting = true }
+            let ob = j * 3
+            out_edges[ob] = uo[j]
+            out_edges[ob + 1] = ur[j]
+            out_edges[ob + 2] = state
+        }
+        out_meta[0] = ucount.to_u32()
+        out_meta[1] = if has_cancelled {
+            GATE_BROKEN
+        } else if has_waiting {
+            GATE_WAITING
+        } else {
+            GATE_RESOLVED
+        }
+        return ucount.to_u32()
+    }
 
-            let h = target.to_u64() * 2654435761
-            let slot = (h ^ (h >> 16)) & mask
-            let existing = table[slot]
-            while existing != INVALID_U32 {
-                if uniq_target[existing.to_u64()] == target {
-                    if req != 0 { uniq_req[existing.to_u64()] = 1 }
-                    break
-                }
-                slot = (slot + 1) & mask
-                existing = table[slot]
+    let uniq_target: Vec<u32> = Vec.with_capacity(n)
+    let uniq_orig: Vec<u32> = Vec.with_capacity(n)
+    let uniq_status: Vec<u32> = Vec.with_capacity(n)
+    let uniq_req: Vec<u32> = Vec.with_capacity(n)
+
+    // Open-addressed hash table (load factor <= 0.5) for O(E) dedup at high fan-in
+    // while preserving first-seen order and V-51 require_done OR-merge.
+    let cap: u64 = 16
+    while cap < n * 2 { cap = cap * 2 }
+    let mask = cap - 1
+    let table: Vec<u32> = Vec.filled(cap, INVALID_U32)
+
+    for i in 0..n {
+        let base = i * 4
+        let target = edges[base]
+        let status = edges[base + 1]
+        let req: u32 = if edges[base + 2] != 0 { 1 } else { 0 }
+        if status > TASK_CANCELLED { return INVALID_U32 }
+
+        let h = target.to_u64() * 2654435761
+        let slot = (h ^ (h >> 16)) & mask
+        let existing = table[slot]
+        while existing != INVALID_U32 {
+            if uniq_target[existing.to_u64()] == target {
+                if req != 0 { uniq_req[existing.to_u64()] = 1 }
+                break
             }
-            if existing == INVALID_U32 {
-                let idx = uniq_target.len().to_u32()
-                table[slot] = idx
-                uniq_target.push(target)
-                uniq_orig.push(i.to_u32())
-                uniq_status.push(status)
-                uniq_req.push(req)
-            }
+            slot = (slot + 1) & mask
+            existing = table[slot]
+        }
+        if existing == INVALID_U32 {
+            let idx = uniq_target.len().to_u32()
+            table[slot] = idx
+            uniq_target.push(target)
+            uniq_orig.push(i.to_u32())
+            uniq_status.push(status)
+            uniq_req.push(req)
         }
     }
 
@@ -597,6 +625,46 @@ pub fn task_graph_gate(
     ucount.to_u32()
 }
 
+priv fn derive_for_children(
+    children_flat: [u32],
+    start: u64,
+    cnt: u64,
+    work_status: [u32],
+) -> u32 {
+    if cnt == 0 { return DERIVE_NONE }
+    let live_count: u64 = 0
+    let all_done = true
+    let all_rev = true
+    let all_later = true
+    let has_in_progress = false
+    let has_blocked = false
+    let has_rev = false
+    let has_todo = false
+    for c in 0..cnt {
+        let s = work_status[children_flat[start + c].to_u64()]
+        if s > TASK_CANCELLED { return INVALID_U32 }
+        if s == TASK_CANCELLED { continue }
+        live_count += 1
+        if s != TASK_DONE { all_done = false }
+        let rev = s == TASK_IN_REVIEW || s == TASK_DONE
+        if !rev { all_rev = false }
+        if rev { has_rev = true }
+        if s != TASK_LATER { all_later = false }
+        if s == TASK_IN_PROGRESS { has_in_progress = true }
+        if s == TASK_BLOCKED { has_blocked = true }
+        if s == TASK_TODO { has_todo = true }
+    }
+    if live_count == 0 { return DERIVE_ALL_CANCELLED }
+    if all_later { return DERIVE_NONE }
+    if all_done { return TASK_DONE }
+    if all_rev { return TASK_IN_REVIEW }
+    if has_in_progress { return TASK_IN_PROGRESS }
+    if has_blocked { return TASK_BLOCKED }
+    if has_rev { return TASK_IN_PROGRESS }
+    if has_todo { return TASK_TODO }
+    TASK_BACKLOG
+}
+
 // Compute deepest-first parent-child status propagation across the entire task forest.
 // Inputs: parallel arrays of length N (parents[i] == NO_PARENT or 0..N-1).
 // Output `out_moves`: 3 u32 per changed plan parent [node_idx, new_status, reason(0=subtasks,1=all_cancelled)].
@@ -614,14 +682,13 @@ pub fn task_graph_propagate(
     }
     if n == 0 { return 0 }
 
-    let child_cnt: Vec<u32> = []
-    let work_status: Vec<u32> = []
+    let child_cnt: Vec<u32> = Vec.filled(n, 0)
+    let work_status: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n {
         let s = statuses[i]
         let p = parents[i]
         if s > TASK_CANCELLED { return INVALID_U32 }
         if p != NO_PARENT && p.to_u64() >= n { return INVALID_U32 }
-        child_cnt.push(0)
         work_status.push(s)
     }
 
@@ -633,16 +700,15 @@ pub fn task_graph_propagate(
     }
 
     // Build CSR children lists preserving ascending node index order.
-    let child_off: Vec<u32> = []
-    let cursor: Vec<u32> = []
+    let child_off: Vec<u32> = Vec.with_capacity(n)
+    let cursor: Vec<u32> = Vec.with_capacity(n)
     let total_children: u64 = 0
     for i in 0..n {
         child_off.push(total_children.to_u32())
         cursor.push(total_children.to_u32())
         total_children += child_cnt[i].to_u64()
     }
-    let children_flat: Vec<u32> = []
-    for _ in 0..total_children { children_flat.push(0) }
+    let children_flat: Vec<u32> = Vec.filled(total_children, 0)
     for i in 0..n {
         let p = parents[i]
         if p != NO_PARENT {
@@ -653,19 +719,39 @@ pub fn task_graph_propagate(
         }
     }
 
-    // Compute depths with cycle guard and collect plan parents (derivesStatus).
-    let depths: Vec<u32> = []
+    // O(N) memoized depth computation with exact cycle guard (cyclic chains get depth == n).
+    let depths: Vec<u32> = Vec.filled(n, 0)
+    let depth_state: Vec<u32> = Vec.filled(n, 0)
+    let chain: Vec<u32> = []
     let plan_nodes: Vec<u32> = []
+    let n_u32 = n.to_u32()
     for i in 0..n {
-        let d: u32 = 0
-        let at = parents[i]
-        let steps: u64 = 0
-        while at != NO_PARENT && steps < n {
-            d += 1
-            at = parents[at.to_u64()]
-            steps += 1
+        if depth_state[i] == 0 {
+            chain.clear()
+            let at = i.to_u32()
+            while at != NO_PARENT && depth_state[at.to_u64()] == 0 {
+                depth_state[at.to_u64()] = 1
+                chain.push(at)
+                at = parents[at.to_u64()]
+            }
+            let cyclic = at != NO_PARENT && (depth_state[at.to_u64()] == 1 || depths[at.to_u64()] == n_u32)
+            let base_d: u32 = if at == NO_PARENT {
+                0
+            } else if cyclic {
+                n_u32
+            } else {
+                depths[at.to_u64()] + 1
+            }
+            let k = chain.len()
+            let d = base_d
+            while k > 0 {
+                k -= 1
+                let node = chain[k].to_u64()
+                depths[node] = if cyclic || d >= n_u32 { n_u32 } else { d }
+                depth_state[node] = 2
+                if !cyclic && d < n_u32 { d += 1 }
+            }
         }
-        depths.push(d)
         if child_cnt[i] > 0 && runs_with_children[i] == 0 {
             plan_nodes.push(i.to_u32())
         }
@@ -685,11 +771,7 @@ pub fn task_graph_propagate(
         if work_status[u] == TASK_CANCELLED { continue }
         let start = child_off[u].to_u64()
         let cnt = child_cnt[u].to_u64()
-        let c_statuses: Vec<u32> = []
-        for c in 0..cnt {
-            c_statuses.push(work_status[children_flat[start + c].to_u64()])
-        }
-        let derived = derive_from_slice(c_statuses.slice(0, c_statuses.len()))
+        let derived = derive_for_children(children_flat, start, cnt, work_status)
         if derived == INVALID_U32 { return INVALID_U32 }
         if derived == DERIVE_NONE { continue }
         let new_status = if derived == DERIVE_ALL_CANCELLED { TASK_BLOCKED } else { derived }

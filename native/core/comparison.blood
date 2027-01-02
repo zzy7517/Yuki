@@ -929,20 +929,17 @@ pub fn ignored_filter(text: [u16], offsets: [u32], mode: u32, max_rows: u32, mut
     -1
 }
 
-priv fn is_env_basename(s: [u16], a0: u64, a1: u64) -> bool {
+priv fn risk_key(s: [u16], a0: u64, a1: u64) -> u64 {
+    let slashes: u64 = 0
     let base0 = a0
     for i in a0..a1 {
-        if s[i] == 47 { base0 = i + 1 }
+        if s[i] == 47 {
+            slashes += 1
+            base0 = i + 1
+        }
     }
-    span_ascii_starts(s, base0, a1, b".env")
-}
-
-priv fn slash_count(s: [u16], a0: u64, a1: u64) -> u64 {
-    let n: u64 = 0
-    for i in a0..a1 {
-        if s[i] == 47 { n += 1 }
-    }
-    n
+    let non_env: u64 = if span_ascii_starts(s, base0, a1, b".env") { 0 } else { 1 }
+    (non_env << 32) | slashes
 }
 
 priv fn cmp_span(s: [u16], a0: u64, a1: u64, b0: u64, b1: u64) -> Ordering {
@@ -956,6 +953,28 @@ priv fn cmp_span(s: [u16], a0: u64, a1: u64, b0: u64, b1: u64) -> Ordering {
     n.cmp(m)
 }
 
+priv fn cmp_risk_idx(
+    text: [u16],
+    offsets: [u32],
+    keys: [u64],
+    c: u64,
+    ai: u64,
+    bi: u64,
+) -> Ordering {
+    let ka = keys[ai]
+    let kb = keys[bi]
+    if ka != kb { return ka.cmp(kb) }
+    let low = cmp_span(
+        text,
+        item_s(offsets, c + ai),
+        item_e(offsets, c + ai),
+        item_s(offsets, c + bi),
+        item_e(offsets, c + bi),
+    )
+    if low != .Equal { return low }
+    cmp_span(text, item_s(offsets, ai), item_e(offsets, ai), item_s(offsets, bi), item_e(offsets, bi))
+}
+
 // Rank `count` at-risk paths by: (1) `.env*` basename first, (2) shallowest path depth,
 // (3) case-insensitive UTF-16 `byName` (lowered spans `[count..2*count)`, tie-break raw `[0..count)`).
 // Writes top `min(count, sample_limit)` indices into `out` and returns count, or -1 on invalid input.
@@ -966,29 +985,39 @@ pub fn rank_at_risk(text: [u16], offsets: [u32], count: u32, sample_limit: u32, 
     let emit = if lim < c { lim } else { c }
     if out.len() < emit || !valid_offsets(offsets, c * 2, text.len()) { return -1 }
     if emit == 0 { return 0 }
-    let sorted: Vec<u32> = []
+
+    // Precompute (non_env << 32) | slash_count once in O(N) instead of O(N log N) inside sort.
+    let keys: Vec<u64> = Vec.with_capacity(c)
+    for i in 0..c {
+        keys.push(risk_key(text, item_s(offsets, i), item_e(offsets, i)))
+    }
+
+    // Small-K top-emit selection avoids sorting all N elements when only a short sample is needed.
+    if emit <= 32 && emit < c {
+        let top: [u32; 32] = [0; 32]
+        let tlen: u64 = 0
+        for i in 0..c {
+            if tlen == emit {
+                let worst = top[tlen - 1].to_u64()
+                if keys[i] > keys[worst] { continue }
+                if cmp_risk_idx(text, offsets, keys, c, i, worst) != .Less { continue }
+            }
+            let pos = if tlen < emit { tlen } else { emit - 1 }
+            while pos > 0 && cmp_risk_idx(text, offsets, keys, c, i, top[pos - 1].to_u64()) == .Less {
+                top[pos] = top[pos - 1]
+                pos -= 1
+            }
+            top[pos] = i.to_u32()
+            if tlen < emit { tlen += 1 }
+        }
+        for i in 0..emit { out[i] = top[i] }
+        return emit.to_i32()
+    }
+
+    let sorted: Vec<u32> = Vec.with_capacity(c)
     for i in 0..c { sorted.push(i.to_u32()) }
     sorted.sort_by { a, b =>
-        let ai = a.to_u64()
-        let bi = b.to_u64()
-        let a0 = item_s(offsets, ai)
-        let a1 = item_e(offsets, ai)
-        let b0 = item_s(offsets, bi)
-        let b1 = item_e(offsets, bi)
-        let a_env: u32 = if is_env_basename(text, a0, a1) { 0 } else { 1 }
-        let b_env: u32 = if is_env_basename(text, b0, b1) { 0 } else { 1 }
-        if a_env != b_env {
-            a_env.cmp(b_env)
-        } else {
-            let ad = slash_count(text, a0, a1)
-            let bd = slash_count(text, b0, b1)
-            if ad != bd {
-                ad.cmp(bd)
-            } else {
-                let low = cmp_span(text, item_s(offsets, c + ai), item_e(offsets, c + ai), item_s(offsets, c + bi), item_e(offsets, c + bi))
-                if low == .Equal { cmp_span(text, a0, a1, b0, b1) } else { low }
-            }
-        }
+        cmp_risk_idx(text, offsets, keys, c, a.to_u64(), b.to_u64())
     }
     for i in 0..emit { out[i] = sorted[i] }
     emit.to_i32()

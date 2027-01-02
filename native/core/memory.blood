@@ -1189,7 +1189,14 @@ priv fn find_snippet_hit(
     hit_idx
 }
 
-// Compute trimmed window [win[0], win[1]) and flags (win[2]: bit0=prefix_ell, bit1=suffix_ell, bit2=truncated).
+@derive(Copy)
+priv struct MemWindow {
+    start: u32
+    end: u32
+    flags: u32
+}
+
+// Compute trimmed window [start, end) and flags (bit0=prefix_ell, bit1=suffix_ell, bit2=truncated).
 priv fn compute_window(
     clean: [u16],
     hit_idx: u64,
@@ -1197,8 +1204,7 @@ priv fn compute_window(
     capped_max: u64,
     has_full_text: bool,
     original_len: f64,
-    mut win: [u32],
-) {
+) -> MemWindow {
     let clen = clean.len()
     let third = capped_max / 3
     let rem = if capped_max > focus_len { capped_max - focus_len } else { 0 }
@@ -1222,9 +1228,11 @@ priv fn compute_window(
     } else {
         0
     }
-    win[0] = ts.to_u32()
-    win[1] = te.to_u32()
-    win[2] = prefix_ell | suffix_ell | trunc
+    MemWindow {
+        start: ts.to_u32(),
+        end: te.to_u32(),
+        flags: prefix_ell | suffix_ell | trunc,
+    }
 }
 
 // Build a single-line clue snippet centered on `focus` or earliest matched term.
@@ -1295,19 +1303,17 @@ pub fn mem_build_snippet(
             t_count,
         )
     }
-    let win: Vec<u32> = [0, 0, 0]
-    compute_window(
+    let win = compute_window(
         out_text[0..clean_len],
         hit_idx,
         f_len,
         capped_max,
         full,
         original_len,
-        mut win.slice_mut(0, 3),
     )
-    let ts = win[0].to_u64()
-    let te = win[1].to_u64()
-    let wflags = win[2]
+    let ts = win.start.to_u64()
+    let te = win.end.to_u64()
+    let wflags = win.flags
     let has_pre = (wflags & 1) != 0
     let has_suf = (wflags & 2) != 0
     let body_len = te - ts
@@ -1405,7 +1411,6 @@ pub fn mem_format_clues(
 
     let kept: u64 = 0
     let out_pos: u64 = 0
-    let win: Vec<u32> = [0, 0, 0]
 
     for ci in 0..num_clues {
         let b = ci * 14
@@ -1495,18 +1500,17 @@ pub fn mem_format_clues(
         let fitted = false
         while target_chars >= 24 {
             if foc_len > 0 && target_chars < foc_len { break }
-            compute_window(
+            let win = compute_window(
                 clean.slice(0, clean.len()),
                 hit_idx,
                 foc_len,
                 target_chars,
                 true,
                 0.0,
-                mut win.slice_mut(0, 3),
             )
-            let ts = win[0].to_u64()
-            let te = win[1].to_u64()
-            let has_pre = (win[2] & 1) != 0
+            let ts = win.start.to_u64()
+            let te = win.end.to_u64()
+            let has_pre = (win.flags & 1) != 0
             // has_full_text is always true during shrinking, so suffix '…' is always emitted.
             let sh_p = count_token_units(clean.slice(0, clean.len()), ts, te)
             let extra_other: u64 = if has_pre { 2 } else { 1 }
@@ -1547,14 +1551,87 @@ pub fn mem_format_clues(
     1
 }
 
+priv fn hit_norm_less(hits: [u32], a: u32, b: u32) -> bool {
+    let ai = a.to_u64() * 4
+    let bi = b.to_u64() * 4
+    let na = hits[ai]
+    let nb = hits[bi]
+    if na != nb { return na < nb }
+    let da = hits[ai + 3]
+    let db = hits[bi + 3]
+    if da != db { return da < db }
+    a < b
+}
+
+priv fn hit_end_less(hits: [u32], a: u32, b: u32) -> bool {
+    let ai = a.to_u64() * 4
+    let bi = b.to_u64() * 4
+    let ea = hits[ai + 2]
+    let eb = hits[bi + 2]
+    if ea != eb { return ea < eb }
+    hits[ai + 1] < hits[bi + 1]
+}
+
 // Maximum non-overlapping half-open UTF-16 spans in a flat 4-u32 hit table:
 // [norm_id, start_u16, end_u16, df]. Deduplicates by norm_id (lowest df,
 // earliest on tie) then runs earliest-end greedy interval scheduling.
-priv fn count_independent_hits_raw(hits: [u32]) -> u32 {
+// Uses zero-heap stack insertion sort for n <= 16 and reusable scratch Vecs above.
+priv fn count_independent_hits_scratch(
+    hits: [u32],
+    mut order: Vec<u32>,
+    mut unique: Vec<u32>,
+) -> u32 {
     let n = hits.len() / 4
     if n <= 1 { return n.to_u32() }
+    if n == 2 {
+        if hits[0] == hits[4] { return 1 }
+        return if hits[2] <= hits[5] || hits[6] <= hits[1] { 2 } else { 1 }
+    }
 
-    let order: Vec<u32> = []
+    if n <= 16 {
+        let ord: [u32; 16] = [0; 16]
+        for i in 0..n {
+            let key = i.to_u32()
+            let j = i
+            while j > 0 && hit_norm_less(hits, key, ord[j - 1]) {
+                ord[j] = ord[j - 1]
+                j -= 1
+            }
+            ord[j] = key
+        }
+
+        let ulen: u64 = 0
+        let prev_norm: u32 = 0
+        for k in 0..n {
+            let idx = ord[k]
+            let norm = hits[idx.to_u64() * 4]
+            if ulen == 0 || norm != prev_norm {
+                // Insert into ord[0..ulen] sorted by (end, start) on the fly.
+                let j = ulen
+                while j > 0 && hit_end_less(hits, idx, ord[j - 1]) {
+                    ord[j] = ord[j - 1]
+                    j -= 1
+                }
+                ord[j] = idx
+                ulen += 1
+                prev_norm = norm
+            }
+        }
+        if ulen <= 1 { return ulen.to_u32() }
+
+        let count: u32 = 1
+        let last_end = hits[ord[0].to_u64() * 4 + 2]
+        for k in 1..ulen {
+            let off = ord[k].to_u64() * 4
+            if hits[off + 1] >= last_end {
+                count += 1
+                last_end = hits[off + 2]
+            }
+        }
+        return count
+    }
+
+    order.clear()
     for i in 0..n { order.push(i.to_u32()) }
     order.sort_by { a, b =>
         let ai = a.to_u64() * 4
@@ -1566,7 +1643,7 @@ priv fn count_independent_hits_raw(hits: [u32]) -> u32 {
         a.cmp(b)
     }
 
-    let unique: Vec<u32> = []
+    unique.clear()
     let has_prev = false
     let prev_norm: u32 = 0
     for k in 0..order.len() {
@@ -1603,6 +1680,12 @@ priv fn count_independent_hits_raw(hits: [u32]) -> u32 {
     count
 }
 
+priv fn count_independent_hits_raw(hits: [u32]) -> u32 {
+    let order: Vec<u32> = []
+    let unique: Vec<u32> = []
+    count_independent_hits_scratch(hits, mut order, mut unique)
+}
+
 priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
     let af = a.is_finite()
     let bf = b.is_finite()
@@ -1615,6 +1698,27 @@ priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
         return if af { .Less } else { .Greater }
     }
     .Equal
+}
+
+priv fn cand_is_better(
+    q_score: [i64],
+    q_cand: [u32],
+    ts_id: [f64],
+    a: u32,
+    b: u32,
+) -> bool {
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    let sa = q_score[ai]
+    let sb = q_score[bi]
+    if sa != sb { return sa > sb }
+    let ca = q_cand[ai].to_u64() * 2
+    let cb = q_cand[bi].to_u64() * 2
+    let by_ts = cmp_f64_desc(ts_id[ca], ts_id[cb])
+    if by_ts != .Equal { return by_ts == .Less }
+    let by_id = cmp_f64_desc(ts_id[ca + 1], ts_id[cb + 1])
+    if by_id != .Equal { return by_id == .Less }
+    a < b
 }
 
 @export("yuki_mem_count_independent")
@@ -1678,10 +1782,17 @@ pub fn mem_rank_candidates(
     let cap_out = out.len() / 2
     if cap_out == 0 || out_scores.len() == 0 { return 4294967295 }
 
-    let q_cand: Vec<u32> = []
-    let q_score: Vec<i64> = []
-    let q_indep: Vec<u32> = []
-    let q_order: Vec<u32> = []
+    let cap_limit = max_clues.to_u64()
+    if cap_out < cap_limit { cap_limit = cap_out }
+    if out_scores.len() < cap_limit { cap_limit = out_scores.len() }
+
+    let q_cand: Vec<u32> = Vec.with_capacity(num_cands)
+    let q_score: Vec<i64> = Vec.with_capacity(num_cands)
+    let q_indep: Vec<u32> = Vec.with_capacity(num_cands)
+    let cand_hits: Vec<u32> = []
+    let order_scratch: Vec<u32> = []
+    let unique_scratch: Vec<u32> = []
+    let max_df_plus1 = max_df.to_i64() + 1
 
     for ci in 0..num_cands {
         let base = ci * 3
@@ -1690,25 +1801,82 @@ pub fn mem_rank_candidates(
         let kind_tag = cands[base + 2]
         if hit_cnt == 0 { continue }
 
-        let cand_hits: Vec<u32> = []
         let has_ultra = false
         let hit_score: i64 = 0
-        for h in 0..hit_cnt {
-            let h_base = (hit_off + h) * 2
-            let term_id = hits[h_base].to_u64()
+        let indep: u32 = 1
+
+        if hit_cnt == 1 {
+            let h_base = hit_off * 2
+            let t_base = hits[h_base].to_u64() * 4
             let df = hits[h_base + 1]
-            let t_base = term_id * 4
             let is_entity = (terms[t_base + 3] & 1) != 0
             if is_entity && df <= ultra_df { has_ultra = true }
             let weight: i64 = if is_entity { 4 } else { 2 }
-            hit_score += (max_df.to_i64() + 1 - df.to_i64()) * weight
-            cand_hits.push(terms[t_base])
-            cand_hits.push(terms[t_base + 1])
-            cand_hits.push(terms[t_base + 2])
-            cand_hits.push(df)
+            hit_score = (max_df_plus1 - df.to_i64()) * weight
+        } else if hit_cnt == 2 {
+            let h0 = hit_off * 2
+            let t0 = hits[h0].to_u64() * 4
+            let df0 = hits[h0 + 1]
+            let ent0 = (terms[t0 + 3] & 1) != 0
+            if ent0 && df0 <= ultra_df { has_ultra = true }
+            hit_score += (max_df_plus1 - df0.to_i64()) * (if ent0 { 4 } else { 2 })
+
+            let h1 = h0 + 2
+            let t1 = hits[h1].to_u64() * 4
+            let df1 = hits[h1 + 1]
+            let ent1 = (terms[t1 + 3] & 1) != 0
+            if ent1 && df1 <= ultra_df { has_ultra = true }
+            hit_score += (max_df_plus1 - df1.to_i64()) * (if ent1 { 4 } else { 2 })
+
+            if terms[t0] != terms[t1] &&
+                (terms[t0 + 2] <= terms[t1 + 1] || terms[t1 + 2] <= terms[t0 + 1])
+            {
+                indep = 2
+            }
+        } else if hit_cnt <= 16 {
+            let local_hits: [u32; 64] = [0; 64]
+            for h in 0..hit_cnt {
+                let h_base = (hit_off + h) * 2
+                let t_base = hits[h_base].to_u64() * 4
+                let df = hits[h_base + 1]
+                let is_entity = (terms[t_base + 3] & 1) != 0
+                if is_entity && df <= ultra_df { has_ultra = true }
+                let weight: i64 = if is_entity { 4 } else { 2 }
+                hit_score += (max_df_plus1 - df.to_i64()) * weight
+                let lh = h * 4
+                local_hits[lh] = terms[t_base]
+                local_hits[lh + 1] = terms[t_base + 1]
+                local_hits[lh + 2] = terms[t_base + 2]
+                local_hits[lh + 3] = df
+            }
+            indep = count_independent_hits_scratch(
+                local_hits[0..(hit_cnt * 4)],
+                mut order_scratch,
+                mut unique_scratch,
+            )
+        } else {
+            cand_hits.clear()
+            for h in 0..hit_cnt {
+                let h_base = (hit_off + h) * 2
+                let t_base = hits[h_base].to_u64() * 4
+                let df = hits[h_base + 1]
+                let is_entity = (terms[t_base + 3] & 1) != 0
+                if is_entity && df <= ultra_df { has_ultra = true }
+                let weight: i64 = if is_entity { 4 } else { 2 }
+                hit_score += (max_df_plus1 - df.to_i64()) * weight
+                cand_hits.push(terms[t_base])
+                cand_hits.push(terms[t_base + 1])
+                cand_hits.push(terms[t_base + 2])
+                cand_hits.push(df)
+            }
+            let ch_len = cand_hits.len()
+            indep = count_independent_hits_scratch(
+                cand_hits.slice(0, ch_len),
+                mut order_scratch,
+                mut unique_scratch,
+            )
         }
 
-        let indep = count_independent_hits_raw(cand_hits.slice(0, cand_hits.len()))
         let passes = has_ultra || indep >= 2 || (recall_cue != 0 && indep >= 1)
         if !passes { continue }
 
@@ -1716,15 +1884,45 @@ pub fn mem_rank_candidates(
         if has_ultra { score += 12 }
         if kind_tag == 2 { score += 2 } else if kind_tag == 1 { score += 1 }
 
-        let qi = q_cand.len().to_u32()
         q_cand.push(ci.to_u32())
         q_score.push(score)
         q_indep.push(indep)
-        q_order.push(qi)
     }
 
-    if q_order.len() == 0 { return 0 }
+    let q_len = q_cand.len()
+    if q_len == 0 { return 0 }
+    let limit = if cap_limit < q_len { cap_limit } else { q_len }
 
+    // Top-K insertion selection when limit is small (avoids full O(N log N) sort).
+    if limit <= 32 && limit < q_len {
+        let top: [u32; 32] = [0; 32]
+        let tlen: u64 = 0
+        for i in 0..q_len {
+            let qi = i.to_u32()
+            if tlen == limit {
+                let worst = top[tlen - 1]
+                if q_score[i] < q_score[worst.to_u64()] { continue }
+                if !cand_is_better(q_score, q_cand, ts_id, qi, worst) { continue }
+            }
+            let pos = if tlen < limit { tlen } else { limit - 1 }
+            while pos > 0 && cand_is_better(q_score, q_cand, ts_id, qi, top[pos - 1]) {
+                top[pos] = top[pos - 1]
+                pos -= 1
+            }
+            top[pos] = qi
+            if tlen < limit { tlen += 1 }
+        }
+        for k in 0..tlen {
+            let qi = top[k].to_u64()
+            out[k * 2] = q_cand[qi]
+            out[k * 2 + 1] = q_indep[qi]
+            out_scores[k] = q_score[qi].to_f64()
+        }
+        return tlen.to_u32()
+    }
+
+    let q_order: Vec<u32> = Vec.with_capacity(q_len)
+    for i in 0..q_len { q_order.push(i.to_u32()) }
     q_order.sort_by { a, b =>
         let ai = a.to_u64()
         let bi = b.to_u64()
@@ -1740,12 +1938,6 @@ pub fn mem_rank_candidates(
         if by_id != .Equal { return by_id }
         a.cmp(b)
     }
-
-    let limit = q_order.len()
-    let cap_clues = max_clues.to_u64()
-    if cap_clues < limit { limit = cap_clues }
-    if cap_out < limit { limit = cap_out }
-    if out_scores.len() < limit { limit = out_scores.len() }
 
     for k in 0..limit {
         let qi = q_order[k].to_u64()
