@@ -96,7 +96,8 @@ export class PathRules {
       return undefined;
     }
     const rest = this.#p.relative(this.home, path);
-    return rest.startsWith("..") || this.#p.isAbsolute(rest) ? undefined : rest;
+    const escapes = rest === ".." || rest.startsWith(`..${this.#p.sep}`);
+    return escapes || this.#p.isAbsolute(rest) ? undefined : rest;
   }
 
   /** `~/Developer/yuki` (Windows: `~\Developer\yuki`) under the home; the path itself elsewhere. */

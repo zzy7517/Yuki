@@ -632,12 +632,19 @@ describe("capabilities and repositories", () => {
         },
       ],
     });
-    expect(ready.calls.at(-1)?.slice(0, 4)).toEqual([
+    expect(ready.calls.at(-1)).toEqual([
       "gh",
       "search",
       "repos",
+      "--limit",
+      "30",
+      "--json",
+      "fullName,description,updatedAt,url",
+      "--",
       "eta",
     ]);
+    await places.repos("--help");
+    expect(ready.calls.at(-1)?.slice(-2)).toEqual(["--", "--help"]);
     await places.repos("");
     expect(ready.calls.at(-1)?.slice(0, 3)).toEqual(["gh", "repo", "list"]);
     const out = new Places({

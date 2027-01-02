@@ -65,14 +65,19 @@ export function validWorkspacePath(path: string): boolean {
 }
 
 async function regular(root: string, path: string): Promise<boolean> {
+  const parts = path.split(/[\\/]/u);
   let here = root;
-  for (const part of path.split(/[\\/]/u)) {
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part === undefined) {
+      return false;
+    }
     here = join(here, part);
     const entry = await lstat(here);
     if (entry.isSymbolicLink()) {
       return false;
     }
-    if (here === join(root, path)) {
+    if (i === parts.length - 1) {
       return entry.isFile();
     }
     if (!entry.isDirectory()) {
@@ -103,7 +108,7 @@ function decode(path: string, bytes: Buffer): WorkspaceFileView {
     view.truncated = true;
   }
   view.lines = lines.slice(0, 8000).map((line) => {
-    const body = line.replace(/\r$/u, "");
+    const body = line.endsWith("\r") ? line.slice(0, -1) : line;
     if (body.length > 2000) {
       view.truncated = true;
     }
@@ -180,14 +185,16 @@ async function snapshot(op: WorkspaceOp, path: string) {
         () => true,
         () => false,
       ));
-    const latest = await lstat(full, { bigint: true });
-    if (
-      latest.dev !== stat.dev ||
-      latest.ino !== stat.ino ||
-      latest.ctimeNs !== stat.ctimeNs ||
-      latest.size !== stat.size
-    ) {
-      throw new Error("File changed during read");
+    if (op.search === undefined) {
+      const latest = await lstat(full, { bigint: true });
+      if (
+        latest.dev !== stat.dev ||
+        latest.ino !== stat.ino ||
+        latest.ctimeNs !== stat.ctimeNs ||
+        latest.size !== stat.size
+      ) {
+        throw new Error("File changed during read");
+      }
     }
     if (writable) {
       const version = createHash("sha256")

@@ -104,6 +104,7 @@ export class StdioBackend implements Backend {
   >();
   #next = 1;
   #tools: RemoteTool[] | undefined;
+  #listing: Promise<RemoteTool[]> | undefined;
   #queue: Promise<void> = Promise.resolve();
   #dead = false;
   #hello: Hello | undefined;
@@ -169,6 +170,16 @@ export class StdioBackend implements Backend {
     if (this.#tools !== undefined) {
       return this.#tools;
     }
+    this.#listing ??= this.#loadTools();
+    try {
+      return await this.#listing;
+    } catch (error) {
+      this.#listing = undefined;
+      throw error;
+    }
+  }
+
+  async #loadTools(): Promise<RemoteTool[]> {
     this.#hello = helloOf(
       await this.#request("initialize", initializeParams()),
     );
@@ -246,9 +257,15 @@ export class StdioBackend implements Backend {
           reject(error);
         },
       });
-      this.child.stdin.write(
-        encodeFrame({ jsonrpc: "2.0", id, method, params }),
-      );
+      try {
+        this.child.stdin.write(
+          encodeFrame({ jsonrpc: "2.0", id, method, params }),
+        );
+      } catch (error) {
+        this.#waiters.delete(id);
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
     return reply;
   }

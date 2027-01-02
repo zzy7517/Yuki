@@ -34,7 +34,12 @@ describe("a POSIX machine's paths", () => {
   it("shortens under the home only, and crumbs start at ~ there", () => {
     expect(posix.display("/home/ada")).toBe("~");
     expect(posix.display("/home/ada/Developer/eta")).toBe("~/Developer/eta");
+    expect(posix.display("/home/ada/..notes")).toBe("~/..notes");
     expect(posix.display("/home/adam")).toBe("/home/adam");
+    expect(posix.crumbs("/home/ada/..notes")).toEqual([
+      { name: "~", path: "/home/ada" },
+      { name: "..notes", path: "/home/ada/..notes" },
+    ]);
     expect(posix.crumbs("/home/ada/Developer/eta")).toEqual([
       { name: "~", path: "/home/ada" },
       { name: "Developer", path: "/home/ada/Developer" },
@@ -99,6 +104,9 @@ describe("a Windows machine's paths", () => {
 
   it("shortens under the home whatever the case, and crumbs reach the drive", () => {
     expect(win.display(String.raw`c:\users\ada\code`)).toBe(String.raw`~\code`);
+    expect(win.display(String.raw`C:\Users\Ada\..notes`)).toBe(
+      String.raw`~\..notes`,
+    );
     expect(win.display(String.raw`D:\work`)).toBe(String.raw`D:\work`);
     expect(win.crumbs(String.raw`C:\Users\Ada\code\eta`)).toEqual([
       { name: "~", path: "C:\\Users\\Ada" },

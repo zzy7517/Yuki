@@ -444,7 +444,12 @@ export class Places {
     for (const dir of found) {
       const path = p.resolve(dir);
       const relative = p.relative(home, path);
-      if (relative === "" || relative.startsWith("..")) {
+      if (
+        relative === "" ||
+        relative === ".." ||
+        relative.startsWith(`..${p.sep}`) ||
+        p.isAbsolute(relative)
+      ) {
         continue;
       }
       const segments = relative.split(p.sep);
@@ -529,11 +534,12 @@ export class Places {
             [
               "search",
               "repos",
-              typed,
               "--limit",
               "30",
               "--json",
               `fullName,${fields}`,
+              "--",
+              typed,
             ],
             { timeoutMs: 20_000 },
           );
