@@ -238,6 +238,62 @@ describe("spliceSockets backpressure and idle timer behavior", () => {
 
     handle.close();
   });
+
+  test("preserves strict FIFO order and budget accounting across partial drains and queue compaction", () => {
+    vi.useFakeTimers();
+    const client = new FakeSocket();
+    const host = new FakeSocket();
+    const budget: SpliceBudget = { usedBytes: 0, maxBytes: 1_000_000 };
+
+    const handle = spliceSockets(client, host, {
+      lowWaterBytes: 128,
+      highWaterBytes: 256,
+      maxQueueBytes: 1_000_000,
+      maxQueueFrames: 500,
+      stallWindowMs: 10_000,
+      stallMinBytesPerSec: 1,
+      budget,
+    });
+
+    // Force all 200 frames into the queue.
+    host.bufferedAmount = 512;
+    for (let i = 0; i < 200; i += 1) {
+      const buf = Buffer.alloc(4);
+      buf.writeUInt32BE(i, 0);
+      client.emit("message", buf, true);
+    }
+    expect(host.sent).toHaveLength(0);
+    expect(budget.usedBytes).toBe(800);
+
+    // Drain in chunks of 64 bytes (16 frames per tick) so queueHead passes compaction threshold (64).
+    for (let tick = 0; tick < 8; tick += 1) {
+      host.bufferedAmount = 192; // 64 bytes below highWater (256) -> 16 frames drain per tick
+      vi.advanceTimersByTime(25);
+    }
+    expect(host.sent).toHaveLength(128);
+    expect(budget.usedBytes).toBe(72 * 4);
+
+    // Enqueue 100 more frames while partially drained, then drain all remaining frames.
+    host.bufferedAmount = 512;
+    for (let i = 200; i < 300; i += 1) {
+      const buf = Buffer.alloc(4);
+      buf.writeUInt32BE(i, 0);
+      client.emit("message", buf, true);
+    }
+    expect(budget.usedBytes).toBe(172 * 4);
+
+    while (host.sent.length < 300) {
+      host.bufferedAmount = 0;
+      vi.advanceTimersByTime(25);
+    }
+    expect(host.sent).toHaveLength(300);
+    expect(budget.usedBytes).toBe(0);
+    for (let i = 0; i < 300; i += 1) {
+      expect(host.sent[i]?.readUInt32BE(0)).toBe(i);
+    }
+
+    handle.close();
+  });
 });
 
 describe("pending attachment deadlines", () => {

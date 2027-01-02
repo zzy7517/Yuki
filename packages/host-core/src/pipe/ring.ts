@@ -31,27 +31,50 @@ export interface EventRing {
 }
 
 export function createEventRing(capacity = DEFAULT_RING_CAPACITY): EventRing {
-  /** A fixed-size window: `frames` always holds the ring in order, oldest first. */
-  const frames: EventFrame[] = [];
+  const cap = Math.max(0, Math.floor(capacity));
+  /** Circular buffer: oldest entry sits at `head`, wrapping at `cap`. */
+  const slots: EventFrame[] = [];
+  let head = 0;
   return {
     push(frame): void {
-      frames.push(frame);
-      if (frames.length > capacity) {
-        frames.splice(0, frames.length - capacity);
+      if (cap === 0) {
+        return;
+      }
+      if (slots.length < cap) {
+        slots.push(frame);
+        return;
+      }
+      slots[head] = frame;
+      head += 1;
+      if (head === cap) {
+        head = 0;
       }
     },
     tail(filter): EventFrame[] {
       const needle = filter?.trim().toLowerCase();
       if (needle === undefined || needle.length === 0) {
-        return [...frames];
+        return head === 0
+          ? [...slots]
+          : [...slots.slice(head), ...slots.slice(0, head)];
       }
       // A name is `<family>:<what happened>` (`tool:start`, `turn:run-end`), so a substring
       // match is what a dev panel means by a filter — "tool" catches the family.
-      return frames.filter((frame) =>
-        frame.name.toLowerCase().includes(needle),
-      );
+      const out: EventFrame[] = [];
+      for (let i = head; i < slots.length; i += 1) {
+        const frame = slots[i];
+        if (frame !== undefined && frame.name.toLowerCase().includes(needle)) {
+          out.push(frame);
+        }
+      }
+      for (let i = 0; i < head; i += 1) {
+        const frame = slots[i];
+        if (frame !== undefined && frame.name.toLowerCase().includes(needle)) {
+          out.push(frame);
+        }
+      }
+      return out;
     },
-    size: () => frames.length,
+    size: () => slots.length,
   };
 }
 

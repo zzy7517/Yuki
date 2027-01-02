@@ -40,12 +40,17 @@ interface QueuedFrame {
 interface DirectionState {
   readonly source: RelaySocket;
   readonly target: RelaySocket;
-  readonly queue: QueuedFrame[];
+  readonly queue: (QueuedFrame | undefined)[];
+  queueHead: number;
   queuedBytes: number;
   paused: boolean;
   stallSince: number | null;
   drainedBytesDuringStall: number;
   lastBufferedAmount: number;
+}
+
+function queuedCount(dir: DirectionState): number {
+  return dir.queue.length - dir.queueHead;
 }
 
 const FORWARDED_HOST_AUTH_REASONS: ReadonlySet<string> = new Set([
@@ -132,6 +137,7 @@ export function spliceSockets(
       source: clientLeg,
       target: hostLeg,
       queue: [],
+      queueHead: 0,
       queuedBytes: 0,
       paused: false,
       stallSince: null,
@@ -142,6 +148,7 @@ export function spliceSockets(
       source: hostLeg,
       target: clientLeg,
       queue: [],
+      queueHead: 0,
       queuedBytes: 0,
       paused: false,
       stallSince: null,
@@ -155,7 +162,7 @@ export function spliceSockets(
   let flushTimer: ReturnType<typeof setInterval> | undefined = undefined;
 
   const needsFlush = (): boolean =>
-    directions.some((dir) => dir.queue.length > 0 || dir.paused);
+    directions.some((dir) => queuedCount(dir) > 0 || dir.paused);
 
   const stopFlushTimer = (): void => {
     if (flushTimer !== undefined) {
@@ -180,6 +187,7 @@ export function spliceSockets(
         options.budget.usedBytes - dir.queuedBytes,
       );
       dir.queue.length = 0;
+      dir.queueHead = 0;
       dir.queuedBytes = 0;
     }
   };
@@ -247,11 +255,13 @@ export function spliceSockets(
     for (const dir of directions) {
       creditDrain(dir);
       while (
-        dir.queue.length > 0 &&
+        dir.queueHead < dir.queue.length &&
         dir.target.readyState === OPEN &&
         dir.target.bufferedAmount < highWater
       ) {
-        const frame = dir.queue.shift();
+        const frame = dir.queue[dir.queueHead];
+        dir.queue[dir.queueHead] = undefined;
+        dir.queueHead += 1;
         if (frame === undefined) {
           break;
         }
@@ -261,6 +271,17 @@ export function spliceSockets(
         if (isClosed()) {
           return;
         }
+      }
+      if (dir.queueHead === dir.queue.length) {
+        dir.queue.length = 0;
+        dir.queueHead = 0;
+      } else if (dir.queueHead >= 64 && dir.queueHead * 2 >= dir.queue.length) {
+        const remaining = dir.queue.length - dir.queueHead;
+        for (let i = 0; i < remaining; i += 1) {
+          dir.queue[i] = dir.queue[dir.queueHead + i];
+        }
+        dir.queue.length = remaining;
+        dir.queueHead = 0;
       }
       dir.lastBufferedAmount = dir.target.bufferedAmount;
       flow(dir, now);
@@ -291,14 +312,15 @@ export function spliceSockets(
       // no budget. Ask Blood only when pressure changes or a leg is closing.
       const open = dir.target.readyState === OPEN;
       const buffered = dir.target.bufferedAmount;
+      const pendingFrames = queuedCount(dir);
       const action =
-        open && buffered === 0 && dir.queue.length === 0 && highWater > 0
+        open && buffered === 0 && pendingFrames === 0 && highWater > 0
           ? 0
           : transport.yuki_relay_queue(
               Number(open),
               buffered,
               highWater,
-              dir.queue.length,
+              pendingFrames,
               dir.queuedBytes,
               data.byteLength,
               maxQueueFrames,

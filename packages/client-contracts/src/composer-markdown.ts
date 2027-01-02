@@ -88,6 +88,8 @@ export const TOKEN_BASE = 57_344; // U+E000, first private-use character in the 
 export const TOKEN_END = 63_743; // U+F8FF, last character in that range.
 const isToken = (code: number): boolean =>
   code >= TOKEN_BASE && code <= TOKEN_END;
+const PUA_RE = /[\uE000-\uF8FF]/u;
+const PUA_GLOBAL_RE = /[\uE000-\uF8FF]/gu;
 
 function escapeInline(text: string): string {
   return text.replaceAll(/[\\`*_~[\]<>|]/gu, String.raw`\$&`);
@@ -205,9 +207,10 @@ class Writer {
 
   /** Characters of the private use area the words hold, as tokens, so they stay as they are. */
   literal(text: string): string {
-    return text.replaceAll(/[\uE000-\uF8FF]/gu, (char) =>
-      this.token(char, false),
-    );
+    if (!PUA_RE.test(text)) {
+      return text;
+    }
+    return text.replaceAll(PUA_GLOBAL_RE, (char) => this.token(char, false));
   }
 
   atom(node: DocNode, heading: boolean): string {
@@ -417,15 +420,22 @@ export function docToMarkdown(
     }
     const writer = writers[index]!;
     // Every writer numbers its pastes from 0: renumber them into the document's.
-    const own = writer
-      .block(node)
-      .map((line) =>
-        line.replaceAll(/[\uE000-\uF8FF]/gu, (token) =>
-          String.fromCharCode(
-            TOKEN_BASE + pastes.length + token.charCodeAt(0) - TOKEN_BASE,
-          ),
-        ),
-      );
+    const rawLines = writer.block(node);
+    const own =
+      writer.pastes.length === 0
+        ? rawLines
+        : rawLines.map((line) =>
+            PUA_RE.test(line)
+              ? line.replaceAll(PUA_GLOBAL_RE, (token) =>
+                  String.fromCodePoint(
+                    TOKEN_BASE +
+                      pastes.length +
+                      (token.codePointAt(0) ?? TOKEN_BASE) -
+                      TOKEN_BASE,
+                  ),
+                )
+              : line,
+          );
     pastes.push(...writer.pastes);
     for (const id of writer.mentions) {
       if (!mentions.includes(id)) mentions.push(id);
@@ -436,23 +446,33 @@ export function docToMarkdown(
   const joined = lines.join("\n");
   // Blank lines and spaces around the message are not part of it.
   const start = joined.search(/\S/u);
-  const body = start < 0 ? "" : joined.slice(start).trimEnd();
+  const body = start === -1 ? "" : joined.slice(start).trimEnd();
+  if (pastes.length === 0 || !PUA_RE.test(body)) {
+    return { text: body, blocks: [], mentions, files };
+  }
   let text = "";
   const ranges: PasteRange[] = [];
-  for (const char of body) {
-    const code = char.charCodeAt(0);
-    const paste =
-      char.length === 1 && isToken(code)
-        ? pastes[code - TOKEN_BASE]
-        : undefined;
-    if (!paste) {
-      text += char;
+  let cursor = 0;
+  const scanRe = /[\uE000-\uF8FF]/gu;
+  let match = scanRe.exec(body);
+  while (match !== null) {
+    const at = match.index;
+    const pasteIndex = (match[0].codePointAt(0) ?? 0) - TOKEN_BASE;
+    if (pasteIndex < 0 || pasteIndex >= pastes.length) {
+      match = scanRe.exec(body);
       continue;
     }
+    const paste = pastes[pasteIndex];
+    text += body.slice(cursor, at);
+    cursor = at + 1;
     if (paste.range) {
       ranges.push([text.length, text.length + paste.text.length]);
     }
     text += paste.text;
+    match = scanRe.exec(body);
+  }
+  if (cursor < body.length) {
+    text += body.slice(cursor);
   }
   return { text, blocks: ranges, mentions, files };
 }
@@ -467,6 +487,24 @@ export interface MentionRef {
 export type Stand = DocNode;
 
 const PREFIX = /[\s,.!?;:，。！？、；：（(]/u;
+
+function isPrefixAt(part: string, index: number): boolean {
+  const code = part.codePointAt(index) ?? 0;
+  if (code < 128) {
+    return (
+      code === 32 ||
+      (code >= 9 && code <= 13) ||
+      code === 44 ||
+      code === 46 ||
+      code === 33 ||
+      code === 63 ||
+      code === 59 ||
+      code === 58 ||
+      code === 40
+    );
+  }
+  return PREFIX.test(part.charAt(index));
+}
 
 /**
  * Markdown ready for the parser: each folded paste (`blocks`) and each mention of `mentions`
@@ -491,36 +529,125 @@ export function markdownSource(input: {
   const labels = [...(input.mentions ?? [])]
     .filter((mention) => mention.label)
     .sort((a, b) => b.label.length - a.label.length);
-  /** Text between pastes: mentions and private-use characters stood in for. */
-  const words = (part: string): string => {
-    let out = "";
-    for (let at = 0; at < part.length; ) {
-      const code = part.charCodeAt(at);
-      if (isToken(code)) {
-        out += stand({ type: DOC_NODES.text, text: part[at]! }) ?? part[at]!;
-        at++;
+  let labelsByFirstCode: Map<number, MentionRef[]> | undefined = undefined;
+  if (labels.length > 1) {
+    labelsByFirstCode = new Map();
+    for (const mention of labels) {
+      const first = mention.label.codePointAt(0);
+      if (first === undefined) {
         continue;
       }
-      if (part[at] === "@" && (at === 0 || PREFIX.test(part[at - 1]!))) {
-        const found = labels.find((mention) =>
-          part.startsWith(mention.label, at + 1),
-        );
-        if (found) {
-          const token = stand({
-            type: DOC_NODES.mention,
-            attrs: { id: found.id, label: found.label },
-          });
-          if (token !== undefined && token !== "") {
-            out += token;
-            at += found.label.length + 1;
-            continue;
-          }
+      const bucket = labelsByFirstCode.get(first);
+      if (bucket === undefined) {
+        labelsByFirstCode.set(first, [mention]);
+      } else {
+        bucket.push(mention);
+      }
+    }
+  }
+  const matchMention = (part: string, at: number): MentionRef | undefined => {
+    if (at + 1 >= part.length) {
+      return undefined;
+    }
+    if (labels.length === 1) {
+      const only = labels[0];
+      return part.startsWith(only.label, at + 1) ? only : undefined;
+    }
+    const nextCode = part.codePointAt(at + 1);
+    if (nextCode === undefined) {
+      return undefined;
+    }
+    const bucket = labelsByFirstCode?.get(nextCode);
+    if (bucket === undefined) {
+      return undefined;
+    }
+    for (const mention of bucket) {
+      if (part.startsWith(mention.label, at + 1)) {
+        return mention;
+      }
+    }
+    return undefined;
+  };
+  const tryStandMention = (
+    part: string,
+    at: number,
+  ): { readonly token: string; readonly consumed: number } | undefined => {
+    if (at > 0 && !isPrefixAt(part, at - 1)) {
+      return undefined;
+    }
+    const found = matchMention(part, at);
+    if (found === undefined) {
+      return undefined;
+    }
+    const token = stand({
+      type: DOC_NODES.mention,
+      attrs: { id: found.id, label: found.label },
+    });
+    if (token === undefined || token.length === 0) {
+      return undefined;
+    }
+    return { token, consumed: found.label.length + 1 };
+  };
+  /** Text between pastes: mentions and private-use characters stood in for. */
+  const words = (part: string): string => {
+    if (part.length === 0) {
+      return "";
+    }
+    const hasPua = PUA_RE.test(part);
+    if (labels.length === 0) {
+      if (!hasPua) {
+        return part;
+      }
+      return part.replaceAll(
+        PUA_GLOBAL_RE,
+        (ch) => stand({ type: DOC_NODES.text, text: ch }) ?? ch,
+      );
+    }
+    if (!hasPua) {
+      let at = part.indexOf("@");
+      if (at === -1) {
+        return part;
+      }
+      let out = "";
+      let cursor = 0;
+      while (at !== -1) {
+        const hit = tryStandMention(part, at);
+        if (hit !== undefined) {
+          out += part.slice(cursor, at) + hit.token;
+          cursor = at + hit.consumed;
+          at = part.indexOf("@", cursor);
+          continue;
+        }
+        at = part.indexOf("@", at + 1);
+      }
+      return cursor === 0 ? part : out + part.slice(cursor);
+    }
+    const scanRe = /[\uE000-\uF8FF]|@/gu;
+    let out = "";
+    let cursor = 0;
+    let match = scanRe.exec(part);
+    while (match !== null) {
+      const at = match.index;
+      const ch = match[0];
+      if (ch === "@") {
+        const hit = tryStandMention(part, at);
+        if (hit !== undefined) {
+          out += part.slice(cursor, at) + hit.token;
+          cursor = at + hit.consumed;
+          scanRe.lastIndex = cursor;
+          match = scanRe.exec(part);
+          continue;
+        }
+      } else {
+        const token = stand({ type: DOC_NODES.text, text: ch });
+        if (token !== undefined) {
+          out += part.slice(cursor, at) + token;
+          cursor = at + 1;
         }
       }
-      out += part[at];
-      at++;
+      match = scanRe.exec(part);
     }
-    return out;
+    return cursor === 0 ? part : out + part.slice(cursor);
   };
   let source = "";
   let end = 0;
@@ -568,51 +695,72 @@ function literals(
   source: string,
   stand: (node: Stand) => string | undefined,
 ): string {
+  const hasPipe = source.includes("|");
+  const hasImage = source.includes("![");
+  if (!hasPipe && !hasImage) {
+    return source;
+  }
   const lines = source.split("\n");
-  let fence: string | undefined;
+  let fence: string | undefined = undefined;
+  let changed = false;
   for (let at = 0; at < lines.length; at++) {
-    const line = lines[at]!;
+    const line = lines[at];
     const opens = FENCE.exec(line);
-    if (fence !== undefined && fence !== "") {
+    if (fence !== undefined && fence.length > 0) {
+      const marker = opens?.[1];
       if (
-        opens &&
-        opens[1]![0] === fence[0] &&
-        opens[1]!.length >= fence.length
+        marker !== undefined &&
+        marker.startsWith(fence.charAt(0)) &&
+        marker.length >= fence.length
       ) {
         fence = undefined;
       }
       continue;
     }
-    if (opens) {
+    if (opens !== null) {
       fence = opens[1];
       continue;
     }
-    const next = lines[at + 1];
-    if (line.includes("|") && next !== undefined && isTableDelimiter(next)) {
+    if (
+      hasPipe &&
+      line.includes("|") &&
+      at + 1 < lines.length &&
+      isTableDelimiter(lines[at + 1])
+    ) {
       let stop = at;
-      while (
-        stop < lines.length &&
-        lines[stop]!.trim() &&
-        lines[stop]!.includes("|")
-      ) {
+      while (stop < lines.length) {
+        const candidate = lines[stop];
+        if (candidate.trim().length === 0 || !candidate.includes("|")) {
+          break;
+        }
         stop++;
       }
       for (let row = at; row < stop; row++) {
-        const text = lines[row]!;
-        if (/[\uE000-\uF8FF]/u.test(text)) {
+        const text = lines[row];
+        if (PUA_RE.test(text)) {
           continue;
         }
-        lines[row] = stand({ type: DOC_NODES.text, text }) ?? text;
+        const replacement = stand({ type: DOC_NODES.text, text });
+        if (replacement !== undefined) {
+          lines[row] = replacement;
+          changed = true;
+        }
       }
       at = stop - 1;
       continue;
     }
-    lines[at] = line.replace(
-      IMAGE,
-      (image) => stand({ type: DOC_NODES.text, text: image }) ?? image,
-    );
+    if (hasImage && line.includes("![")) {
+      const replaced = line.replace(
+        IMAGE,
+        (image) => stand({ type: DOC_NODES.text, text: image }) ?? image,
+      );
+      if (replaced !== line) {
+        lines[at] = replaced;
+        changed = true;
+      }
+    }
   }
-  return lines.join("\n");
+  return changed ? lines.join("\n") : source;
 }
 
 /** An inline block's text, where only text may go (a code block, inline code). */
@@ -626,30 +774,54 @@ export function standText(node: Stand): string {
   return node.text ?? "";
 }
 
+function expandStandText(text: string, stands: readonly Stand[]): string {
+  if (stands.length === 0 || !PUA_RE.test(text)) {
+    return text;
+  }
+  return text.replaceAll(PUA_GLOBAL_RE, (ch) => {
+    const idx = (ch.codePointAt(0) ?? 0) - TOKEN_BASE;
+    return idx >= 0 && idx < stands.length ? standText(stands[idx]) : ch;
+  });
+}
+
 function splitTokens(text: string, stands: readonly Stand[]): DocNode[] {
+  if (text.length === 0) {
+    return [];
+  }
+  if (stands.length === 0 || !PUA_RE.test(text)) {
+    return [{ type: DOC_NODES.text, text }];
+  }
   const out: DocNode[] = [];
   let run = "";
-  for (const char of text) {
-    const code = char.charCodeAt(0);
-    const node =
-      char.length === 1 && isToken(code)
-        ? stands[code - TOKEN_BASE]
-        : undefined;
-    if (!node) {
-      run += char;
+  let cursor = 0;
+  const scanRe = /[\uE000-\uF8FF]/gu;
+  let match = scanRe.exec(text);
+  while (match !== null) {
+    const at = match.index;
+    const idx = (match[0].codePointAt(0) ?? 0) - TOKEN_BASE;
+    if (idx < 0 || idx >= stands.length) {
+      match = scanRe.exec(text);
       continue;
     }
+    const node = stands[idx];
+    run += text.slice(cursor, at);
+    cursor = at + 1;
     if (node.type === DOC_NODES.text) {
-      run += node.text;
+      run += node.text ?? "";
+      match = scanRe.exec(text);
       continue;
     }
-    if (run) {
+    if (run.length > 0) {
       out.push({ type: DOC_NODES.text, text: run });
+      run = "";
     }
-    run = "";
-    out.push(JSON.parse(JSON.stringify(node)) as DocNode);
+    out.push(structuredClone(node));
+    match = scanRe.exec(text);
   }
-  if (run) {
+  if (cursor < text.length) {
+    run += text.slice(cursor);
+  }
+  if (run.length > 0) {
     out.push({ type: DOC_NODES.text, text: run });
   }
   return out;
@@ -703,15 +875,7 @@ function restoreInline(nodes: DocNode[], stands: readonly Stand[]): DocNode[] {
           withMarks(
             {
               type: DOC_NODES.text,
-              text: [...text]
-                .map((char) => {
-                  const at = char.charCodeAt(0) - TOKEN_BASE;
-                  const stand = isToken(char.charCodeAt(0))
-                    ? stands[at]
-                    : undefined;
-                  return stand ? standText(stand) : char;
-                })
-                .join(""),
+              text: expandStandText(text, stands),
             },
             marks,
           ),
@@ -807,14 +971,7 @@ function restoreBlocks(nodes: DocNode[], stands: readonly Stand[]): DocNode[] {
         ];
       }
       case RICH_NODES.codeBlock: {
-        const text = [...textOf(node)]
-          .map((char) => {
-            const stand = isToken(char.charCodeAt(0))
-              ? stands[char.charCodeAt(0) - TOKEN_BASE]
-              : undefined;
-            return stand ? standText(stand) : char;
-          })
-          .join("");
+        const text = expandStandText(textOf(node), stands);
         const language = attrs?.language ? String(attrs.language) : null;
         return [
           {

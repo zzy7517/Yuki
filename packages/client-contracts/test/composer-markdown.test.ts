@@ -347,3 +347,93 @@ describe("what the editor has no block for", () => {
     expect(stands).toEqual([]);
   });
 });
+
+describe("markdownSource / restoreDoc / docToMarkdown fast-path parity", () => {
+  it("matches exact ASCII and Unicode mention prefix rules", () => {
+    const prefixRe = /[\s,.!?;:，。！？、；：（(]/u;
+    const mentions = [{ id: "m1", label: "Ada" }];
+    for (let code = 0; code < 128; code += 1) {
+      const ch = String.fromCodePoint(code);
+      const { source, stands } = markdownSource({
+        text: `${ch}@Ada`,
+        mentions,
+      });
+      const expected = prefixRe.test(ch);
+      expect(stands.length === 1).toBe(expected);
+      expect(source).toBe(expected ? `${ch}\uE000` : `${ch}@Ada`);
+    }
+    for (const [sample, matched] of [
+      ["，@Ada", true],
+      ["（@Ada", true],
+      ["😀@Ada", false],
+      ["\uE0A0@Ada", false],
+      ["\uE0A0 @Ada", true],
+    ] as const) {
+      const { stands } = markdownSource({ text: sample, mentions });
+      expect(stands.some((s) => s.type === "mention")).toBe(matched);
+    }
+  });
+
+  it("handles longest-prefix ties, mentions with @ or PUA, and PUA overflow", () => {
+    const { source, stands } = markdownSource({
+      text: "hi @Ada Lovelace and @Ada and @a@b and @x\uE005y \uE0A0",
+      mentions: [
+        { id: "short", label: "Ada" },
+        { id: "long", label: "Ada Lovelace" },
+        { id: "dup", label: "Ada" },
+        { id: "at", label: "a@b" },
+        { id: "pua", label: "x\uE005y" },
+      ],
+    });
+    expect(source).toBe("hi \uE000 and \uE001 and \uE002 and \uE003 \uE004");
+    expect(stands).toEqual([
+      { type: "mention", attrs: { id: "long", label: "Ada Lovelace" } },
+      { type: "mention", attrs: { id: "short", label: "Ada" } },
+      { type: "mention", attrs: { id: "at", label: "a@b" } },
+      { type: "mention", attrs: { id: "pua", label: "x\uE005y" } },
+      { type: "text", text: "\uE0A0" },
+    ]);
+
+    // Exhaust all 6400 PUA stand-in slots: additional PUA/mentions remain literal.
+    const filler = "\uE0A0".repeat(6400);
+    const overflow = markdownSource({
+      text: `${filler}\uE0B0 @Ada`,
+      mentions: [{ id: "m1", label: "Ada" }],
+    });
+    expect(overflow.stands).toHaveLength(6400);
+    expect(overflow.source.endsWith("\uE0B0 @Ada")).toBe(true);
+  });
+
+  it("restores inline code, code blocks, and stray out-of-range PUA tokens intact", () => {
+    const stands: DocNode[] = [
+      { type: "mention", attrs: { id: "m1", label: "Ada" } },
+      { type: "pasteBlock", attrs: { id: "p1", text: "raw*paste" } },
+    ];
+    const parsed = doc(
+      p(text("a \uE000 \uF8FF "), text("code \uE000 \uE001 \uF8FF", ["code"])),
+      {
+        type: "codeBlock",
+        attrs: { language: "ts" },
+        content: [text("let x = '\uE000 \uE001 \uF8FF';")],
+      },
+    );
+    const restored = restoreDoc(parsed, stands);
+    const restoredPara = p(
+      text("a "),
+      mention("m1", "Ada"),
+      text(" \uF8FF "),
+      text("code @Ada raw*paste \uF8FF", ["code"]),
+    );
+    const restoredCode: DocNode = {
+      type: "codeBlock",
+      attrs: { language: "ts" },
+      content: [text("let x = '@Ada raw*paste \uF8FF';")],
+    };
+    expect(restored).toEqual(doc(restoredPara, restoredCode));
+
+    const pastePara = p(text("icon \uE0A0 "), paste("p1\np2"), text(" end"));
+    const serialized = docToMarkdown(doc(pastePara));
+    expect(serialized.text).toBe("icon \uE0A0 p1\np2 end");
+    expect(serialized.blocks).toEqual([[7, 12]]);
+  });
+});
