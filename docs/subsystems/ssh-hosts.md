@@ -17,6 +17,8 @@
 
 [SSH 会话桥](../../native/server/host_api_remote.blood) 和[本机 Broker 客户端](../../native/server/host_broker_client.blood) 在轮询结束和等待下一批 RPC 数据前确认已读的会话记录。这样即使连续输出超过默认的 128 条记录或 8 MiB，插话回执也能按序到达。记录确认只释放传输窗口，插话是否生效由运行时另行确认。见[复盘 257](../../postmortem/257-steer-record-window.md)。
 
+[SSH 客户端](../../native/server/host_ssh_client.blood)在打开、重接和回放时同样按已读批次确认记录。它按间隔主动发送心跳，收到守护进程的回应后只刷新活跃时间。见[复盘 258](../../postmortem/258-ssh-keepalive-echo.md)。
+
 ## Blood 远端通道与跨平台分发
 
 SSH 远端执行已统一到原生 Blood `yuki-server remote-daemon`（含 `--stdio-bridge`），不再保留 `.TwoFileJs`（`yuki-remote.cjs` / `yuki-remote-relay.cjs`）或 Node 远端守护进程。
