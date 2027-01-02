@@ -15,9 +15,9 @@
 - **原生远端守护进程（`yuki-server remote-daemon`）**：[remote_daemon.blood](../../native/server/remote_daemon.blood) 组装 [remote_daemon_runtime.blood](../../native/server/remote_daemon_runtime.blood)、[remote_daemon_runtime_ext.blood](../../native/server/remote_daemon_runtime_ext.blood)、[remote_daemon_workspace.blood](../../native/server/remote_daemon_workspace.blood)、[remote_daemon_workspace_git.blood](../../native/server/remote_daemon_workspace_git.blood)、[remote_daemon_worktree.blood](../../native/server/remote_daemon_worktree.blood)、[remote_daemon_pty.blood](../../native/server/remote_daemon_pty.blood)、[remote_daemon_schedules.blood](../../native/server/remote_daemon_schedules.blood)、[remote_daemon_schedules_exec.blood](../../native/server/remote_daemon_schedules_exec.blood)、[remote_daemon_browser.blood](../../native/server/remote_daemon_browser.blood)、[remote_daemon_browser_exec.blood](../../native/server/remote_daemon_browser_exec.blood)、[remote_daemon_quota.blood](../../native/server/remote_daemon_quota.blood) 与 [remote_daemon_rust.blood](../../native/server/remote_daemon_rust.blood)。
 - **共享协议与错误编解码**：[共享协议包](../../packages/remote-protocol/src/index.ts)定义协议版本、13 字节帧头、能力名称、参数与响应；[运行时错误](../../packages/remote-protocol/src/runtime-errors.ts)在独立入口配对编码和解码，缺少会话 ID 等异常报文保留错误消息，避免误触发会话恢复。
 
-[SSH 会话桥](../../native/server/host_api_remote.blood) 和[本机 Broker 客户端](../../native/server/host_broker_client.blood) 在轮询结束和等待下一批 RPC 数据前确认已读的会话记录。这样即使连续输出超过默认的 128 条记录或 8 MiB，插话回执也能按序到达。记录确认只释放传输窗口，插话是否生效由运行时另行确认。见[复盘 257](../../postmortem/257-steer-record-window.md)。
+[SSH 会话桥](../../native/server/host_api_remote.blood) 和[本机 Broker 客户端](../../native/server/host_broker_client.blood) 在轮询结束和等待下一批 RPC 数据前确认已读的会话记录。这样即使连续输出超过默认的 128 条记录或 8 MiB，插话回执也能按序到达。记录确认只释放传输窗口，插话是否生效由运行时另行确认。见[复盘 258](../../postmortem/258-steer-record-window.md)。
 
-[SSH 客户端](../../native/server/host_ssh_client.blood)在打开、重接和回放时同样按已读批次确认记录。它按间隔主动发送心跳，收到守护进程的回应后只刷新活跃时间。见[复盘 258](../../postmortem/258-ssh-keepalive-echo.md)。
+[SSH 客户端](../../native/server/host_ssh_client.blood)在打开、重接和回放时同样按已读批次确认记录。它按间隔主动发送心跳，收到守护进程的回应后只刷新活跃时间。见[复盘 259](../../postmortem/259-ssh-keepalive-echo.md)。
 
 ## Blood 远端通道与跨平台分发
 
@@ -102,7 +102,7 @@ loginctl show-user "$(id -u)" -p Linger
 ### 连接与恢复
 
 1. 在桌面端「设置 → 机器」登记 SSH 主机，核实指纹，确保非交互公钥登录可用。选「打开独立主机（仅 SSH）」即可在没有 Relay 的情况下配对。
-2. 手机访问需要 Devbox 已连接到手机可达的中继。首次在 Devbox 上通过标准输入配置 WSS 注册密钥，此后在 Mac 本机的「设置 → 机器」选择「配对手机」由 [domain_relay_devbox.blood](../../native/server/domain_relay_devbox.blood) 经 SSH 向 Devbox 请求二维码和短期链接。
+2. 手机访问需要 Devbox 已连接到手机可达的中继。首次在 Devbox 上通过标准输入配置 WSS 注册密钥，此后在桌面端「设置 → 手机远程连接」找到已连接的 Devbox，点「配对手机」。也可以从「设置 → 机器」发起。两处都由 [domain_relay_devbox.blood](../../native/server/domain_relay_devbox.blood) 经 SSH 向 Devbox 请求二维码和短期链接。
 3. 桌面端选择「打开独立主机（SSH 优先）」时，按 [Blood 选路](../../native/transport/route.blood)仅在收到远端数据之前、OpenSSH 确认网络故障时授权回退。认证失败、指纹变化和撤销不能触发回退。[客户端](../../apps/client/src/services/paired-connection.ts)只在 SSH 建连前收到 `4410` 时尝试一次中继，见[重试与授权测试](../../apps/client/test/mobile-wake.test.tsx)。
 4. 首次 SSH 配对丢失确认时，桌面用保存的设备密钥签名重连。仅当主机明确回复设备未登记时才重试原配对。撤销和身份不符时停止自动重试。
 

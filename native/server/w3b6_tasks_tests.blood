@@ -1154,3 +1154,294 @@ test "W3B6 #1088 regressions: internal gate auth, legacy usage no double-count, 
         assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "archive_inbox", "{\"id\":\"\"}").is_error
     }
 }
+
+// ============================================================================
+// Phase 0 Track C: TaskSwarmCoordinator MCP Role, draft_task(execution_mode:"swarm"),
+// finish_task(in_review) Swarm Done, & tasks.usage Swarm Worker Rollup
+// ============================================================================
+
+test "W3B6 Phase 0 Track C: TaskSwarmCoordinator MCP role, GlobalLeader draft_task swarm direct + confirmDraft, finish_task done & tasks.usage worker rollup" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-p0c")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        w3b6_init_git_repo(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${repo_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, scope, created_at, updated_at)
+               VALUES ('c-gl', 'p1', 'group', 'Global Leader', 'a1', 'project', 100, 100),
+                      ('c-proj', 'p1', 'group', 'Proj Chat', 'a1', 'project', 100, 100);
+             INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES ('leader.globalChat', '\"c-gl\"', 100);",
+        )?
+
+        // 1. DtTaskMcpRole.TaskSwarmCoordinator registers exact 13 tools (minus draft_task & create_subtask),
+        //    and execution_mode schema is exposed ONLY to GlobalLeader!
+        let srv_sc = HostMcpServer.new("yuki", .Yuki, .None, "tok-sc")?
+        domain_tasks_register_mcp_tools(mut srv_sc, db, .TaskSwarmCoordinator)?
+        let sc_names = srv_sc.visible_tool_names()
+        assert sc_names.len() == 13u64
+        assert !host_vec_contains_str(sc_names, "draft_task")
+        assert !host_vec_contains_str(sc_names, "create_subtask")
+        assert host_vec_contains_str(sc_names, "finish_task")
+        assert host_vec_contains_str(sc_names, "ask_user")
+        assert host_vec_contains_str(sc_names, "update_task")
+        assert host_vec_contains_str(sc_names, "link_pull_request")
+        assert host_vec_contains_str(sc_names, "report_to_leader")
+        assert host_vec_contains_str(sc_names, "ask_leader")
+        assert host_vec_contains_str(sc_names, "message_worker")
+
+        let no_db: Option<SqliteDb> = .None
+        defer { match move no_db { .Some(d) => d.close_quiet(), .None => () } }
+        let srv_gl = HostMcpServer.new("yuki", .Yuki, .None, "tok-gl")?
+        domain_tasks_register_mcp_tools(mut srv_gl, db, .GlobalLeader)?
+        let gl_list = srv_gl.route_jsonrpc(no_db, "br-gl", 1i64, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", 1000i64)
+        assert gl_list.body.contains("\"execution_mode\"")
+        assert gl_list.body.contains("\"swarm\"")
+
+        let srv_chat = HostMcpServer.new("yuki", .Yuki, .None, "tok-chat")?
+        domain_tasks_register_mcp_tools(mut srv_chat, db, .ProjectChat)?
+        let chat_list = srv_chat.route_jsonrpc(no_db, "br-chat", 1i64, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", 1000i64)
+        assert !chat_list.body.contains("\"execution_mode\"")
+
+        let srv_w = HostMcpServer.new("yuki", .Yuki, .None, "tok-w")?
+        domain_tasks_register_mcp_tools(mut srv_w, db, .TaskWorker)?
+        let w_list = srv_w.route_jsonrpc(no_db, "br-w", 1i64, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", 1000i64)
+        assert !w_list.body.contains("\"execution_mode\"")
+
+        let guard = DtWorkerMessageGuard.new()
+        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+
+        // Create a normal task for message_worker target & subtask parent tests.
+        let r_norm = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"tasks\":[{\"title\":\"Normal Task\",\"assignee\":\"a1\"}]}",
+            caller, 1050i64,
+        )
+        let tid_norm = match r_norm { .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json), _ => "" }
+        assert !tid_norm.is_empty()
+
+        // 2. Non-GlobalLeader calling draft_task(execution_mode:"swarm") MUST be rejected!
+        db.exec("INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES ('tasks.createTasksDirectly', 'true', 1000);")?
+        let ctx_chat = DtTaskMcpContext {
+            role: .ProjectChat, conversation_id: "c-proj", agent_id: "a1",
+            task_id: .None, run_id: .None, turn_id: "t-chat", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 1100i64,
+        }
+        assert domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_chat, "draft_task",
+            "{\"title\":\"No Swarm\",\"description\":\"desc\",\"project\":\"p1\",\"assignee\":\"a1\",\"execution_mode\":\"swarm\"}",
+        ).is_error
+
+        let ctx_w = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: "chat-$tid_norm", agent_id: "a1",
+            task_id: .Some(tid_norm.clone()), run_id: .None, turn_id: "t-w", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 1110i64,
+        }
+        assert domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_w, "draft_task",
+            "{\"title\":\"No Worker Swarm\",\"description\":\"desc\",\"project\":\"p1\",\"assignee\":\"a1\",\"execution_mode\":\"swarm\"}",
+        ).is_error
+
+        // 3. GlobalLeader direct draft_task(execution_mode:"swarm") binds execution_mode='swarm',
+        //    eagerly persists SwarmState, and pushes swarm_changed onto rt.recovered_events!
+        rt.recovered_events.clear()
+        let ctx_gl = DtTaskMcpContext {
+            role: .GlobalLeader, conversation_id: "c-gl", agent_id: "a1",
+            task_id: .None, run_id: .None, turn_id: "t-gl-1", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 1200i64,
+        }
+        let dir_res = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_gl, "draft_task",
+            "{\"title\":\"Direct Swarm\",\"description\":\"parallel work\",\"project\":\"p1\",\"assignee\":\"a1\",\"execution_mode\":\"swarm\"}",
+        )
+        assert !dir_res.is_error
+        let tid_direct_q = db.query_text("SELECT id FROM task WHERE title = 'Direct Swarm' LIMIT 1;")?
+        assert !tid_direct_q.is_empty()
+        assert db.query_text("SELECT execution_mode FROM task WHERE id = '${tid_direct_q}';")? == "swarm"
+        let .Some(sw_direct_id) = rt.subs.swarms.current_swarm_for_task(tid_direct_q) else { assert false; return }
+        assert db.query_i64("SELECT COUNT(*) FROM swarm WHERE id = '${sw_direct_id}' AND task_id = '${tid_direct_q}' AND retired = 0;")? == 1i64
+        let dir_has_sc = for ei in 0..rt.recovered_events.len() {
+            if rt.recovered_events[ei].target == "swarms" && rt.recovered_events[ei].name == "swarm_changed" { break true }
+        } else { false }
+        assert dir_has_sc
+
+        // Reject subtask under Swarm parent & Swarm as subtask via draft_task and tasks.createSubtask!
+        let bad_sub_under_sw = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_gl, "draft_task",
+            "{\"title\":\"Bad Child\",\"description\":\"no\",\"project\":\"p1\",\"assignee\":\"a1\",\"parent\":\"$tid_direct_q\"}",
+        )
+        assert bad_sub_under_sw.is_error && bad_sub_under_sw.content_json.contains("swarm_no_subtasks")
+
+        let bad_sw_as_sub = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_gl, "draft_task",
+            "{\"title\":\"Bad Sub Swarm\",\"description\":\"no\",\"project\":\"p1\",\"assignee\":\"a1\",\"parent\":\"$tid_norm\",\"execution_mode\":\"swarm\"}",
+        )
+        assert bad_sw_as_sub.is_error && bad_sw_as_sub.content_json.contains("swarm_no_subtasks")
+
+        let bad_csub = domain_tasks_dispatch(
+            db, mut rt, "tasks", "createSubtask",
+            "{\"conversationId\":\"chat-$tid_direct_q\",\"expectedAgentId\":\"a1\",\"description\":\"Sub under swarm\",\"clientMutationId\":\"csub-sw-1\"}",
+            caller, 1220i64,
+        )
+        assert bad_csub is .Some(.Err { problem_code: .Some("swarm_no_subtasks"), .. })
+
+        // 4. GlobalLeader draft mode: draft_task writes executionMode:"swarm" & tasks.confirmDraft binds Swarm + emits swarm_changed!
+        db.exec("INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES ('tasks.createTasksDirectly', 'false', 1290);")?
+        let ctx_gl2 = DtTaskMcpContext {
+            role: .GlobalLeader, conversation_id: "c-gl", agent_id: "a1",
+            task_id: .None, run_id: .None, turn_id: "t-gl-2", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 1300i64,
+        }
+        let dr_res = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_gl2, "draft_task",
+            "{\"title\":\"Drafted Swarm\",\"description\":\"confirm me\",\"project\":\"p1\",\"assignee\":\"a1\",\"execution_mode\":\"swarm\"}",
+        )
+        assert !dr_res.is_error
+        let draft_mid = db.query_text("SELECT id FROM message WHERE conversation_id = 'c-gl' AND kind = 'task_draft' ORDER BY seq DESC LIMIT 1;")?
+        let draft_data = db.query_text("SELECT data FROM message WHERE id = '${draft_mid}';")?
+        assert draft_data.contains("\"executionMode\":\"swarm\"")
+
+        let cf_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "confirmDraft",
+            "{\"conversationId\":\"c-gl\",\"messageId\":\"$draft_mid\"}",
+            caller, 1350i64,
+        )
+        let (tid_conf, cf_has_sc) = match cf_res {
+            .Some(.Ok { result_json, events }) => {
+                let has_sc = for ei in 0..events.len() {
+                    if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+                } else { false }
+                (w3b6_extract_first_task_id(result_json), has_sc)
+            },
+            _ => ("", false),
+        }
+        assert !tid_conf.is_empty()
+        assert cf_has_sc
+        assert db.query_text("SELECT execution_mode FROM task WHERE id = '${tid_conf}';")? == "swarm"
+        assert rt.subs.swarms.current_swarm_for_task(tid_conf).is_some()
+        assert db.query_i64("SELECT COUNT(*) FROM swarm WHERE task_id = '${tid_conf}' AND retired = 0;")? == 1i64
+
+        // confirmDraft rejects subtask under Swarm parent AND swarm draft with parentId!
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+               VALUES ('m-bad-p1', 'c-gl', 90, 'task_draft', 'agent', 'a1', 'Child under swarm', 'done',
+                       '{\"title\":\"Child under swarm\",\"assignee\":\"a1\",\"projectId\":\"p1\",\"parentId\":\"${tid_conf}\"}', 1360, 1360),
+                      ('m-bad-p2', 'c-gl', 91, 'task_draft', 'agent', 'a1', 'Swarm under normal', 'done',
+                       '{\"title\":\"Swarm under normal\",\"assignee\":\"a1\",\"projectId\":\"p1\",\"parentId\":\"${tid_norm}\",\"executionMode\":\"swarm\"}', 1361, 1361);",
+        )?
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "confirmDraft",
+            "{\"conversationId\":\"c-gl\",\"messageId\":\"m-bad-p1\"}",
+            caller, 1370i64,
+        ) is .Some(.Err { problem_code: .Some("swarm_no_subtasks"), .. })
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "confirmDraft",
+            "{\"conversationId\":\"c-gl\",\"messageId\":\"m-bad-p2\"}",
+            caller, 1375i64,
+        ) is .Some(.Err { problem_code: .Some("swarm_no_subtasks"), .. })
+
+        // 5. TaskSwarmCoordinator MCP calls: refuses draft_task & create_subtask; allows worker tools;
+        //    finish_task(status:"in_review") marks Swarm done WITHOUT retiring/killing workers + pushes swarm_changed!
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, steward_id, swarm_id, scope, archived, created_at, updated_at)
+               VALUES ('conv-sw-w1', 'p1', 'group', 'w1', 'a1', '${sw_direct_id}', 'free', 0, 1400, 1400),
+                      ('conv-sw-w2', 'p1', 'group', 'w2', 'a1', '${sw_direct_id}', 'free', 0, 1400, 1400);",
+        )?
+        let .Some(sw_idx) = ds_find_active_index_by_task(rt.subs.swarms, tid_direct_q) else { assert false; return }
+        let sw_mut = rt.subs.swarms.swarms[sw_idx].clone()
+        sw_mut.members.push(SwarmMember {
+            name: "w1", role: .Worker, conversation_id: "conv-sw-w1", agent_id: "a1",
+            cwd: repo_dir.clone(), workdir: .None, killed: false, done: false,
+            last_read_seq: 0, woke_at: 0, nudged_at: 0, has_intro: false, intro_through: 0,
+            runtime: "claude", model: .Some("claude-sonnet-4"), channels: [SWARM_MAIN_CHANNEL], joined_at: 1400i64,
+        })
+        rt.subs.swarms.register(sw_mut)
+        swarm_persist_state_tx(db, sw_mut, 1400i64)?
+
+        let dir_run_id = db.query_text("SELECT id FROM task_run WHERE task_id = '${tid_direct_q}' LIMIT 1;")?
+        db.exec(
+            "INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, cwd, created_at, updated_at)
+               VALUES ('sess-coord-u1', 'a1', 'chat-${tid_direct_q}', 'p1', 'claude', '${repo_dir}', 1400, 1400),
+                      ('sess-w2-u1', 'a1', 'conv-sw-w2', 'p1', 'claude', '${repo_dir}', 1400, 1400);
+             UPDATE task_run SET status = 'running', session_id = 'sess-coord-u1' WHERE id = '${dir_run_id}';",
+        )?
+        let ctx_sc = DtTaskMcpContext {
+            role: .TaskSwarmCoordinator,
+            conversation_id: "chat-$tid_direct_q",
+            agent_id: "a1",
+            task_id: .Some(tid_direct_q.clone()),
+            run_id: .Some(dir_run_id.clone()),
+            turn_id: "t-sc-1",
+            wave_seq: .None,
+            chain_depth: 0i64,
+            reverse_senders: [],
+            now_ms: 1450i64,
+        }
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "draft_task", "{\"title\":\"Nope\"}").is_error
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "create_subtask", "{\"title\":\"Nope\"}").is_error
+        assert !domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "update_task", "{\"title\":\"Direct Swarm Updated\"}").is_error
+        assert !domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "link_pull_request", "{\"url\":\"https://github.com/org/repo/pull/7\"}").is_error
+        assert !domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "ask_user", "{\"question\":\"Ship it?\"}").is_error
+        assert !domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "report_to_leader", "{\"report\":\"Halfway there\"}").is_error
+        assert !domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "ask_leader", "{\"question\":\"Need priority?\"}").is_error
+        assert !domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_sc, "message_worker", "{\"task\":\"$tid_norm\",\"body\":\"Heads up\"}").is_error
+
+        rt.recovered_events.clear()
+        let fin_res = domain_tasks_mcp_call_tool(
+            db, mut rt, mut guard, mut budget, ctx_sc, "finish_task",
+            "{\"summary\":\"Swarm deliverables ready\",\"status\":\"in_review\"}",
+        )
+        assert !fin_res.is_error
+        let fin_has_sc = for ei in 0..rt.recovered_events.len() {
+            if rt.recovered_events[ei].target == "swarms" && rt.recovered_events[ei].name == "swarm_changed" { break true }
+        } else { false }
+        assert fin_has_sc
+        let .Some(fin_idx) = ds_find_active_index_by_task(rt.subs.swarms, tid_direct_q) else { assert false; return }
+        let fin_st = rt.subs.swarms.swarms[fin_idx]
+        assert fin_st.done_seq.is_some()
+        assert !fin_st.retired
+        let w1_still_alive = for mi in 0..fin_st.members.len() {
+            if fin_st.members[mi].name == "w1" && !fin_st.members[mi].killed { break true }
+        } else { false }
+        assert w1_still_alive
+
+        // 6. tasks.usage includes Swarm worker usage rows (both conversation_id and session_id->worker conv)
+        //    in totals AND models, honoring PM 200 provider_cost=0.0 priority with ZERO double-counting!
+        db.exec(
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status)
+               VALUES (1500, 'sess-coord-u1', 'a1', 'chat-${tid_direct_q}', '${tid_direct_q}', '${dir_run_id}', 'claude', 'claude-sonnet-4', 1000, 200, 0, 0, 1200, 0, 0.25, 1, 0.25, 'ok'),
+                      (1510, NULL, 'a1', 'conv-sw-w1', NULL, NULL, 'claude', 'claude-haiku-4', 300, 100, 0, 0, 400, 0, 0.50, 1, 0.0, 'ok'),
+                      (1520, 'sess-w2-u1', 'a1', NULL, NULL, NULL, 'openai', 'gpt-5-mini', 200, 50, 0, 0, 250, 0, 0.125, 1, NULL, 'ok');",
+        )?
+        let r_sw_use = domain_tasks_dispatch(
+            db, mut rt, "tasks", "usage",
+            "{\"taskId\":\"$tid_direct_q\"}",
+            caller, 1600i64,
+        )
+        let sw_use_json = match r_sw_use { .Some(.Ok { result_json, .. }) => result_json, _ => "" }
+        assert sw_use_json.contains("\"input\":1500")
+        assert sw_use_json.contains("\"output\":350")
+        assert sw_use_json.contains("\"total\":1850")
+        assert sw_use_json.contains("\"requests\":3")
+        assert sw_use_json.contains("\"cost\":0.375")
+        assert sw_use_json.contains("\"model\":\"claude-haiku-4\"")
+        assert sw_use_json.contains("\"model\":\"gpt-5-mini\"")
+    }
+}

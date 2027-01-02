@@ -197,14 +197,14 @@ export function TabletPairingDialog(props: PairingFormProps): JSX.Element {
       title={
         props.remoteFailure
           ? uiText("cantReachThisHost")
-          : uiText("connectToOneHostReachEvery")
+          : uiText("connectPairTitle")
       }
     >
       <View style={{ gap: space[12] }}>
         <Label tone="mutedInk">
           {props.remoteFailure
             ? props.remoteReason
-            : uiText("thePhoneIsOnlyAScreen")}
+            : uiText("connectScannerPathHint")}
         </Label>
         <If when={!props.busy && !props.pasteOpen}>
           <SavedHosts onSelect={props.onSelect} />

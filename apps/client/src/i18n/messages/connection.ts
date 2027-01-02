@@ -1,4 +1,6 @@
 export const connectionMessages = {
+  devboxPairTarget: ["Pair phone with {{name}}", "与 {{name}} 配对手机"],
+  devboxRemoteHosts: ["Remote hosts", "远程主机"],
   devboxPairPhone: ["Pair phone", "配对手机"],
   devboxPairFailed: [
     "Check that Yuki Host is running on this machine and connected to its relay.",
@@ -72,12 +74,13 @@ export const connectionMessages = {
     "此设备无法扫码，请粘贴电脑上的配对链接。",
   ],
   connectScannerPathHint: [
-    "This computer · Settings → Remote access\nDevbox · Settings → Machines → ⋯ → Pair phone",
-    "本机 · 设置 → 手机远程连接\nDevbox · 设置 → 机器 → ⋯ → 配对手机",
+    "On your computer, go to Settings → Remote access and choose a host",
+    "在电脑上打开「设置 → 手机远程连接」，选择要配对的主机",
   ],
   connectPastePairingLink: ["Paste pairing link", "粘贴配对链接"],
   connectPairingLink: ["Pairing link", "配对链接"],
   connectPairingLinkPlaceholder: ["yuki://pair?v=2...", "yuki://pair?v=2..."],
+  connectAddHost: ["Add a host", "添加主机"],
   connectScanAnotherHost: ["Scan another host", "重新扫码配对"],
   connectStartingLocalHost: [
     "Starting Yuki on this computer",
@@ -121,10 +124,7 @@ export const connectionMessages = {
   connectHostFirst: ["Connect to a host first.", "请先连接主机。"],
   cantReachThisHost: ["Can't reach this host", "无法连接此主机"],
   connecting: ["Connecting", "正在连接…"],
-  connectToOneHostReachEvery: [
-    "Connect to one host, reach every machine",
-    "连接一台主机，即可访问所有机器",
-  ],
+  connectPairTitle: ["Scan to pair with a host", "扫码配对主机"],
   hostUpdateInProgress: ["Host update in progress", "主机正在更新"],
   lastOnline: [
     " · Last online {{toLocaleTimeString}}",
@@ -156,9 +156,9 @@ export const connectionMessages = {
     "The host didn't start in time.",
     "主机未在时限内启动。",
   ],
-  thePhoneIsOnlyAScreen: [
-    "The phone is only a screen. Agents, memory and conversations stay on your machines",
-    "手机仅用于访问。智能体、记忆和对话数据仍保存在你的机器上",
+  connectPairInstructions: [
+    "On your computer, open Settings → Remote access. After pairing, tap the host name above your chats to switch",
+    "在电脑上打开「设置 → 手机远程连接」。配对后，点聊天列表顶部的主机名即可切换",
   ],
   updatingTheHost: ["Updating the host", "正在更新主机"],
   yourMachinesInYourPocket: [

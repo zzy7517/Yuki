@@ -1,7 +1,3 @@
-import type {
-  SwarmMemberView,
-  SwarmSnapshotView,
-} from "@yuki/client-contracts";
 import { type JSX, signal, View } from "nsh";
 import { RuntimeMark } from "../../../components/runtime-mark";
 import { showToast } from "../../../components/toast";
@@ -40,12 +36,18 @@ import {
   swarmStateTone,
   tabularStyle,
 } from "./swarm-shared";
+import { SwarmUsageBadge } from "./swarm-worker-bar";
 
 const memberRowMinHeight = 52;
 const memberRowPhoneHeight = 64;
 const MAX_VISUAL_HELPER_DEPTH = 3;
 
-function memberSubtext(member: SwarmMemberView): string {
+type SwarmSnapshot = NonNullable<
+  ReturnType<ConversationSwarmController["snapshot"]>
+>;
+type SwarmMember = SwarmMemberTreeRow["member"];
+
+function memberSubtext(member: SwarmMember): string {
   if (
     member.state === "working" &&
     member.activity !== null &&
@@ -99,7 +101,7 @@ function MemberBranchTag(props: {
 }
 
 export interface SwarmMembersTabProps {
-  snapshot: () => SwarmSnapshotView;
+  snapshot: () => SwarmSnapshot;
   swarm: ConversationSwarmController;
   phone: boolean;
   wide: boolean;
@@ -148,7 +150,7 @@ export function SwarmMembersTab(props: SwarmMembersTabProps): JSX.Element {
       >
         <Each of={treeRows()} key={(entry) => entry.member.name}>
           {(entry, index) => {
-            const member = (): SwarmMemberView => entry().member;
+            const member = (): SwarmMember => entry().member;
             const depth = (): number => entry().depth;
             const killed = (): boolean => member().state === "killed";
             const canOpen = (): boolean =>
@@ -305,6 +307,12 @@ export function SwarmMembersTab(props: SwarmMembersTabProps): JSX.Element {
                             branch={member().branch}
                             memberName={member().name}
                           />
+                          <If when={props.phone}>
+                            <SwarmUsageBadge
+                              testID={`swarm-member-usage-${member().name}`}
+                              usage={member().usage}
+                            />
+                          </If>
                         </View>
                       </If>
                     </View>
@@ -327,6 +335,13 @@ export function SwarmMembersTab(props: SwarmMembersTabProps): JSX.Element {
                           model={member().model}
                         />
                       </View>
+                    </If>
+
+                    <If when={!props.phone}>
+                      <SwarmUsageBadge
+                        testID={`swarm-member-usage-${member().name}`}
+                        usage={member().usage}
+                      />
                     </If>
 
                     <If when={member().posts > 0}>

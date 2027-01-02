@@ -138,6 +138,18 @@ priv fn api_remote_send_notify(mut bridge: HostRemoteBridge, method: str, params
     }
 }
 
+priv fn api_remote_send_mcp_write(mut bridge: HostRemoteBridge, bridge_id: str, data: str) {
+    if bridge.exited || bridge_id.is_empty() || data.is_empty() {
+        return
+    }
+    let w = std.json.Writer.with_capacity(bridge_id.len() + data.len() + 48)
+    w.begin_object()
+    w.field_str("bridgeId", bridge_id)
+    w.field_str("data", data)
+    w.end_object()
+    api_remote_send_notify(mut bridge, "mcp.write", w.finish())
+}
+
 priv fn api_remote_send_commit_ack_now(
     mut bridge: HostRemoteBridge,
     host_session_id: str,
@@ -286,6 +298,16 @@ priv fn api_remote_apply_notification_to_bridge(
         },
         .DaemonStopping { .. } => {
             bridge.exited = true
+        },
+        .McpWrite { bridge_id, data } => {
+            if !bridge_id.is_empty() && !data.is_empty() {
+                bridge.pending_mcp_writes.push((bridge_id.clone(), data.clone()))
+            }
+        },
+        .McpClose { bridge_id, .. } => {
+            if !bridge_id.is_empty() {
+                bridge.pending_mcp_closes.push(bridge_id.clone())
+            }
         },
         _ => (),
     }
@@ -438,6 +460,8 @@ priv fn api_remote_client_to_bridge(
         pending_final_turn_id: match pending_final_turn_id { .Some(t) => .Some(t.clone()), .None => .None },
         pending_final_to_seq,
         pending_events: [],
+        pending_mcp_writes: [],
+        pending_mcp_closes: [],
         exited: ended_reason.is_some(),
     }
 }
@@ -611,6 +635,7 @@ priv fn api_remote_refresh_conn_gen(
         if !runtime_id.is_empty() {
             aw.field_str("runtimeId", runtime_id)
         }
+        aw.field_bool("claimBridges", true)
         aw.end_object()
         let att_evs: Vec<DriverEvent> = []
         let att_res = api_remote_rpc_call(mut bridge, "session.attach", aw.finish(), host_session_id, 8_000u64, mut att_evs)
@@ -961,6 +986,8 @@ priv fn api_remote_dispatch_client_notifs(
     mut pending_final_turn_id: Option<str>,
     mut pending_final_to_seq: i64,
     mut events: Vec<DriverEvent>,
+    mut pending_mcp_writes: Vec<(str, str)>,
+    mut pending_mcp_closes: Vec<str>,
     now_ms: i64,
 ) needs { SqliteFfi, std.sys.Net, std.sys.Clock } {
     for n in move notifs {
@@ -1029,12 +1056,20 @@ priv fn api_remote_dispatch_client_notifs(
                 for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
             },
             .McpWrite { bridge_id, data } => {
-                let replies = mcp_bridge.handle_notification(db, .McpWrite { bridge_id, data }, now_ms)
-                for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+                if bridge_id == "mcp-$host_session_id" {
+                    if !data.is_empty() { pending_mcp_writes.push((bridge_id, data)) }
+                } else {
+                    let replies = mcp_bridge.handle_notification(db, .McpWrite { bridge_id, data }, now_ms)
+                    for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+                }
             },
             .McpClose { bridge_id, reason } => {
-                let replies = mcp_bridge.handle_notification(db, .McpClose { bridge_id, reason }, now_ms)
-                for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+                if bridge_id == "mcp-$host_session_id" {
+                    pending_mcp_closes.push(bridge_id)
+                } else {
+                    let replies = mcp_bridge.handle_notification(db, .McpClose { bridge_id, reason }, now_ms)
+                    for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+                }
             },
             .McpHostLost { bridge_id, session_id, reason } => {
                 let replies = mcp_bridge.handle_notification(db, .McpHostLost { bridge_id, session_id, reason }, now_ms)
@@ -1217,6 +1252,8 @@ priv fn api_open_remote_session(
     }
 
     let init_events: Vec<DriverEvent> = []
+    let init_mcp_writes: Vec<(str, str)> = []
+    let init_mcp_closes: Vec<str> = []
     let attached_ok = false
     let native_id = ""
     let last_remote_seq = -1i64
@@ -1224,7 +1261,11 @@ priv fn api_open_remote_session(
     let pending_final_turn_id: Option<str> = .None
     let pending_final_to_seq = -1i64
     let remote_caps_parsed = DriverCapabilities.default_acp("$ACP_CLIENT_PROTOCOL_VERSION", false, .Unsupported, [], .Explicit)
-    let claim_bridges = registered_bridge_id.is_some()
+    let mcp_role = host_api_resolve_session_mcp_role(
+        db, purpose, row.conversation_id, row.task_id, task_run_id, schedule_id,
+    )
+    let mount_yuki_mcp = mcp_role != .Naming && mcp_role != .Schedule
+    let claim_bridges = registered_bridge_id.is_some() || mount_yuki_mcp
 
     // If session already has a `native_id`, attach via `SshSessionReplay` so live remote
     // sessions survive local reconnects/restarts with `session.gap` recovery (PM 083 & PM 208).
@@ -1245,7 +1286,7 @@ priv fn api_open_remote_session(
                 api_remote_dispatch_client_notifs(
                     db, mut client, mut session_map, mut mcp_bridge, move replayed_notifs, row.id,
                     mut last_remote_seq, mut pending_final_batch_seq, mut pending_final_turn_id, mut pending_final_to_seq,
-                    mut init_events, now_ms,
+                    mut init_events, mut init_mcp_writes, mut init_mcp_closes, now_ms,
                 )
                 let ab = host_str_bytes(if att_raw.is_empty() { "{}" } else { att_raw })
                 let acur = std.json.Cursor.new(ab.view_of())
@@ -1360,6 +1401,15 @@ priv fn api_open_remote_session(
             if !env_pairs.is_empty() { host_json_write_str_array(mut sw, "envPairs", env_pairs) }
             sw.end_object()
         }
+        if mount_yuki_mcp {
+            sw.key("mcpBridges")
+            sw.begin_array()
+            sw.begin_object()
+            sw.field_str("bridgeId", "mcp-${row.id}")
+            sw.field_str("name", "yuki")
+            sw.end_object()
+            sw.end_array()
+        }
         sw.end_object()
         match client.rpc_call("session.start", sw.finish(), 15_000u64) {
             .Ok(start_raw) => {
@@ -1367,7 +1417,7 @@ priv fn api_open_remote_session(
                 api_remote_dispatch_client_notifs(
                     db, mut client, mut session_map, mut mcp_bridge, move start_notifs, row.id,
                     mut last_remote_seq, mut pending_final_batch_seq, mut pending_final_turn_id, mut pending_final_to_seq,
-                    mut init_events, now_ms,
+                    mut init_events, mut init_mcp_writes, mut init_mcp_closes, now_ms,
                 )
                 let sb = host_str_bytes(if start_raw.is_empty() { "{}" } else { start_raw })
                 let scur = std.json.Cursor.new(sb.view_of())
@@ -1411,7 +1461,7 @@ priv fn api_open_remote_session(
                             api_remote_dispatch_client_notifs(
                                 db, mut client, mut session_map, mut mcp_bridge, move replayed_notifs, row.id,
                                 mut last_remote_seq, mut pending_final_batch_seq, mut pending_final_turn_id, mut pending_final_to_seq,
-                                mut init_events, now_ms,
+                                mut init_events, mut init_mcp_writes, mut init_mcp_closes, now_ms,
                             )
                             let ab = host_str_bytes(if att_raw.is_empty() { "{}" } else { att_raw })
                             let acur = std.json.Cursor.new(ab.view_of())
@@ -1468,6 +1518,8 @@ priv fn api_open_remote_session(
         pending_final_turn_id,
         pending_final_to_seq,
     )
+    bridge.pending_mcp_writes = move init_mcp_writes
+    bridge.pending_mcp_closes = move init_mcp_closes
     if (try host_db_update_session_native_id(db, row.id, native_id, now_ms)) is .Err(err) {
         let _ = api_remote_bridge_reap(move bridge, row.id, .None, "host_shutdown")
         fail err
@@ -1558,5 +1610,8 @@ priv fn api_open_remote_session(
         open_leader: restricted,
         open_profile_id: profile_id,
     }
+    let att_trid = live.task_run_id.clone()
+    let att_sid = live.schedule_id.clone()
+    let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
     (move live, move init_events)
 }

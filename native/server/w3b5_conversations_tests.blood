@@ -1228,3 +1228,243 @@ done
         assert !conv_is_solo_chat(c_task2, 2u64)
     }
 }
+
+// ============================================================================
+// 8. Phase 0 Track C: Swarm Conversation Lifecycle Hooks
+//    (send & answerAsk clear open asks + swarm_changed; setModelOverride &
+//     switchTaskAgent sync swarm_member.model without clobbering workers)
+// ============================================================================
+
+test "W3B-5 Phase 0 Track C: send & answerAsk clear Swarm asks, setModelOverride & switchTaskAgent sync member model without clobbering workers" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-p0c-sw")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let mock_acp = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-sw-conv"}}\n'
+      ;;
+  esac
+done
+"#
+        let rt = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", mock_acp], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, project_mode, created_at, updated_at)
+               VALUES ('p1', 'm1', 'SwProj', 'project', 'local', 100, 100);
+             INSERT INTO task (id, project_id, machine_id, title, description, status, assignee_agent, execution_mode, created_at, updated_at)
+               VALUES ('t-sw', 'p1', 'm1', 'Swarm Task', '', 'in_progress', 'a1', 'swarm', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, task_id, steward_id, model_override, last_seq, created_at, updated_at)
+               VALUES ('chat-t-sw', 'p1', 'group', '#1 Swarm Task', 'task', 't-sw', 'a1', NULL, 0, 100, 100),
+                      ('conv-sw-w1', 'p1', 'group', 'worker-1', 'free', NULL, 'a1', 'claude:claude-haiku-4', 0, 100, 100);
+             UPDATE conversation SET swarm_id = 'sw_convtest1' WHERE id = 'conv-sw-w1';
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('chat-t-sw', 'a1', 0, 100),
+                      ('conv-sw-w1', 'a1', 0, 100);",
+        )?
+
+        let sw_state = SwarmState {
+            id: "sw_convtest1",
+            task_id: "t-sw",
+            title: "Swarm Task",
+            project_cwd: tmp.path(),
+            task_cwd: tmp.path(),
+            paused: false,
+            retired: false,
+            done_seq: .None,
+            next_seq: 1,
+            stop_epoch: 0,
+            members: [
+                SwarmMember {
+                    name: "coordinator", role: .Coordinator, conversation_id: "chat-t-sw",
+                    agent_id: "a1", cwd: tmp.path(), workdir: .None,
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0, runtime: "claude",
+                    model: .Some("claude-sonnet-4"), channels: [SWARM_MAIN_CHANNEL], joined_at: 100i64,
+                },
+                SwarmMember {
+                    name: "worker-1", role: .Worker, conversation_id: "conv-sw-w1",
+                    agent_id: "a1", cwd: tmp.path(), workdir: .None,
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0, runtime: "claude",
+                    model: .Some("claude-haiku-4"), channels: [SWARM_MAIN_CHANNEL], joined_at: 100i64,
+                },
+            ],
+            posts: [],
+            project_id: "p1",
+            machine_id: "m1",
+            created_at: 100i64,
+            updated_at: 100i64,
+            channels: [SwarmChannel { name: SWARM_MAIN_CHANNEL }],
+        }
+        let seq1 = swarm_append_post(mut sw_state, "worker-1", "@you need approval on design", ["you"], "post")
+        assert seq1 == 1i64
+        rt.subs.swarms.register(sw_state)
+        swarm_persist_state_tx(db, sw_state, 150i64)?
+
+        // 1. conversations.send on Swarm worker chat clears @you ask & emits swarm_changed!
+        let r_send = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"conv-sw-w1\",\"text\":\"Proceed with option A\"}",
+            caller, 200i64,
+        )
+        let send_has_sc = match r_send {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert send_has_sc
+        assert db.query_i64("SELECT answered_seq FROM swarm_member WHERE swarm_id = 'sw_convtest1' AND name = 'worker-1';")? >= 1i64
+
+        // 2. conversations.answerAsk clears Swarm @you ask & emits swarm_changed ONLY when answered == true!
+        let .Some(sidx2) = ds_find_active_index_by_conv(rt.subs.swarms, "conv-sw-w1") else { assert false; return }
+        let sw2 = rt.subs.swarms.swarms[sidx2].clone()
+        let seq2 = swarm_append_post(mut sw2, "worker-1", "@you confirm deploy?", ["you"], "post")
+        assert seq2 == 2i64
+        rt.subs.swarms.register(sw2)
+        swarm_persist_state_tx(db, sw2, 220i64)?
+
+        // First: no live session -> answered:false, NO swarm_changed, answered_seq stays 1.
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+               VALUES ('msg-ask-sw', 'conv-sw-w1', 50, 'message', 'agent', 'a1', '', 'waiting_for_input',
+                       '{\"ask\":{\"requestId\":\"req-sw-1\",\"requestKind\":\"input_form\",\"sessionId\":\"s-ask-w1\",\"turnId\":\"msg-ask-sw\",\"connGen\":999,\"questions\":[]}}',
+                       230, 230);",
+        )?
+        let r_ans_no = domain_conversations_dispatch(
+            db, mut rt, "conversations", "answerAsk",
+            "{\"conversationId\":\"conv-sw-w1\",\"messageId\":\"msg-ask-sw\",\"requestId\":\"req-sw-1\",\"answer\":{\"kind\":\"declined\"}}",
+            caller, 240i64,
+        )
+        let .Some(.Ok { result_json: ans_no_json, events: ans_no_evs }) = r_ans_no else { assert false; return }
+        assert ans_no_json == "{\"answered\":false}" && ans_no_evs.is_empty()
+        assert db.query_i64("SELECT answered_seq FROM swarm_member WHERE swarm_id = 'sw_convtest1' AND name = 'worker-1';")? == 1i64
+
+        // Now attach a real fenced live session so answerAsk returns answered:true!
+        let live_row = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "s-ask-w1", agent_id: .Some("a1"), conversation_id: .Some("conv-sw-w1"),
+            project_id: .Some("p1"), task_id: .None, runtime: "claude", cwd: tmp.path(),
+            model: "", purpose: "chat", at: 245i64,
+        })?
+        let live_sess = api_open_live_session(db, mut rt, live_row, .Chat, .None, .None, .None, 245i64)?
+        let gen = live_sess.conn_gen
+        live_sess.active_turn_id = .Some("msg-ask-sw")
+        live_sess.engine.phase = .Running
+        live_sess.engine.active_turn_id = .Some("msg-ask-sw")
+        assert live_sess.engine.register_approval("req-sw-1", "input_form", "Confirm?", 246i64)
+        match move std.mem.replace(mut live_sess.backend, .Closed) {
+            .Local { client } => {
+                client.machine.form_gate.set_conn_gen(gen)
+                let _ = client.machine.form_gate.begin_turn("msg-ask-sw")
+                assert client.machine.form_gate.register(DriverFormRegistration {
+                    request_id: "req-sw-1",
+                    rpc_id_raw: "\"rpc-sw-1\"",
+                    call_id: "tc-sw-1",
+                    schema_json: "{}",
+                    deadline_ms: 0u64,
+                })
+                client.machine.forms.insert("req-sw-1", "{}")
+                api_restore_backend(mut live_sess, .Local { client: move client })
+            },
+            other => {
+                api_restore_backend(mut live_sess, move other)
+                assert false
+            },
+        }
+        rt.sessions.push(move live_sess)
+
+        let ask_data = "{\"ask\":{\"requestId\":\"req-sw-1\",\"requestKind\":\"input_form\",\"sessionId\":\"s-ask-w1\",\"turnId\":\"msg-ask-sw\",\"connGen\":${gen},\"questions\":[]}}"
+        let ua = db.prepare("UPDATE message SET data = ?1 WHERE id = 'msg-ask-sw';")?
+        defer ua.finalize_quiet()
+        ua.bind_text(1, ask_data)?
+        let _ = ua.step()?
+
+        let r_ans_ok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "answerAsk",
+            "{\"conversationId\":\"conv-sw-w1\",\"messageId\":\"msg-ask-sw\",\"requestId\":\"req-sw-1\",\"connGen\":${gen},\"sessionId\":\"s-ask-w1\",\"turnId\":\"msg-ask-sw\",\"answer\":{\"kind\":\"declined\"}}",
+            caller, 260i64,
+        )
+        let (ans_ok_json, ans_has_sc) = match r_ans_ok {
+            .Some(.Ok { result_json, events }) => {
+                let has_sc = for ei in 0..events.len() {
+                    if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+                } else { false }
+                (result_json, has_sc)
+            },
+            _ => ("", false),
+        }
+        assert ans_ok_json == "{\"answered\":true}"
+        assert ans_has_sc
+        assert db.query_i64("SELECT answered_seq FROM swarm_member WHERE swarm_id = 'sw_convtest1' AND name = 'worker-1';")? >= 2i64
+
+        // 3. conversations.setModelOverride on Swarm worker chat syncs swarm_member.model (prefix stripped),
+        //    reaps idle live session, and emits swarm_changed!
+        db.exec(
+            "UPDATE message SET status = 'done' WHERE conversation_id = 'conv-sw-w1';
+             DELETE FROM conversation_input WHERE conversation_id = 'conv-sw-w1';",
+        )?
+        rt.sessions[0].active_turn_id = .None
+        assert rt.sessions.len() == 1u64
+
+        let r_setm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setModelOverride",
+            "{\"conversationId\":\"conv-sw-w1\",\"agentId\":\"a1\",\"model\":\"claude:claude-opus-4-6\"}",
+            caller, 300i64,
+        )
+        let setm_has_sc = match r_setm {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert setm_has_sc
+        assert rt.sessions.is_empty()
+        assert db.query_text("SELECT model_override FROM conversation WHERE id = 'conv-sw-w1';")? == "claude:claude-opus-4-6"
+        assert db.query_text("SELECT model FROM swarm_member WHERE swarm_id = 'sw_convtest1' AND name = 'worker-1';")? == "claude-opus-4-6"
+
+        // 4. conversations.switchTaskAgent with modelOverride on Swarm coordinator chat updates ONLY
+        //    coordinator's model_override + swarm_member.model, reaps coordinator's idle live session,
+        //    emits swarm_changed, and NEVER clobbers worker chat or worker swarm_member.model!
+        let coord_row = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "s-coord-sw", agent_id: .Some("a1"), conversation_id: .Some("chat-t-sw"),
+            project_id: .Some("p1"), task_id: .Some("t-sw"), runtime: "claude", cwd: tmp.path(),
+            model: "", purpose: "task", at: 310i64,
+        })?
+        let coord_sess = api_open_live_session(db, mut rt, coord_row, .Task, .None, .None, .None, 310i64)?
+        rt.sessions.push(move coord_sess)
+        assert rt.sessions.len() == 1u64
+
+        let r_sw_m = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"chat-t-sw\",\"previousAgentId\":\"a1\",\"agentId\":\"a1\",\"modelOverride\":\"claude:claude-sonnet-4-6\"}",
+            caller, 350i64,
+        )
+        let sw_m_has_sc = match r_sw_m {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert sw_m_has_sc
+        assert rt.sessions.is_empty()
+        assert db.query_text("SELECT model_override FROM conversation WHERE id = 'chat-t-sw';")? == "claude:claude-sonnet-4-6"
+        assert db.query_text("SELECT model FROM swarm_member WHERE swarm_id = 'sw_convtest1' AND name = 'coordinator';")? == "claude-sonnet-4-6"
+        // Worker chat & worker swarm_member.model MUST remain untouched!
+        assert db.query_text("SELECT model_override FROM conversation WHERE id = 'conv-sw-w1';")? == "claude:claude-opus-4-6"
+        assert db.query_text("SELECT model FROM swarm_member WHERE swarm_id = 'sw_convtest1' AND name = 'worker-1';")? == "claude-opus-4-6"
+    }
+}

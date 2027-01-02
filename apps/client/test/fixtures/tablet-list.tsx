@@ -1,7 +1,8 @@
 import type { Layout } from "../../src/ui";
 import type { ConversationSummary } from "@yuki/client-contracts";
 
-import { mount, View, windowSize } from "nsh";
+import { rememberedHost } from "../../src/services/remembered-host";
+import { mount, View, windowSize, UrlScheme } from "nsh";
 import { Workspace } from "../../src/app/workspace";
 import { createHost, Host } from "../../src/services/host";
 
@@ -35,7 +36,7 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: ["artifacts.list"],
+    ops: ["artifacts.list", "relay.status"],
     targets: {
       ...state.targets,
       artifacts: list([]),
@@ -50,6 +51,20 @@ function Fixture() {
     },
   }));
   host.address.set({ origin: "http://example.invalid" });
+  async function restore(): Promise<void> {
+    const initial = await rememberedHost();
+    if (initial) {
+      host.address.set(initial);
+    }
+  }
+  void restore();
+  if (UrlScheme.url() === "yuki://fixture/denied") {
+    host.pairingIssue.set("denied");
+  }
+  host.start = (address) => {
+    host.pairingIssue.set(undefined);
+    host.address.set(address);
+  };
   const layout = (): Layout =>
     windowSize().width < 600
       ? "phone"

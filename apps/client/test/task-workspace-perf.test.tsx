@@ -1,5 +1,11 @@
 import { expectPresent } from "../../../test/expect-present";
-import { expect, open, test, type WorkCounts } from "nsh/test";
+import {
+  expect,
+  open,
+  test,
+  type ClockOptions,
+  type WorkCounts,
+} from "nsh/test";
 
 // What opening, scrolling and switching a big file costs the workspace panel
 // (docs/DESIGN.md §2): as many lines as the host previews (`big`), a diff as long as the
@@ -23,9 +29,10 @@ import { expect, open, test, type WorkCounts } from "nsh/test";
 
 const fixture = "./fixtures/task-workspace.tsx";
 
-const openAt = (scenario: string, width = 1440) =>
+const openAt = async (scenario: string, clock: ClockOptions | null = null) =>
   open(fixture, {
-    width,
+    clock,
+    width: 1440,
     height: 900,
     locale: "en-US",
     platform: "web",
@@ -121,9 +128,9 @@ async function focusEditor(app: App) {
 }
 
 test("a diff of 180 rows: what the panel and the steps cost whatever the file is", async () => {
-  // Few enough rows that the list draws every one of them: opening it is the panel's own
-  // work, and scrolling it is the steps' own work, with no row coming or going.
-  const app = await openAt("long");
+  // Finish the opening animation on the test clock. Otherwise a slow first layout
+  // can charge the list's initial render window to the first scroll.
+  const app = await openAt("long", {});
   await app.waitFor("label:src/login.ts");
   report(
     "floor: open a 180-row diff",
@@ -139,6 +146,10 @@ test("a diff of 180 rows: what the panel and the steps cost whatever the file is
     await app.scroll("id:workspace-diff", 120);
   }
   report("floor: scroll a 180-row diff x20", measure(before, at, app));
+  const row = expectPresent(app.layout("id:workspace-line-130"));
+  const panel = expectPresent(app.layout("id:workspace-diff"));
+  expect(row.y).toBeGreaterThanOrEqual(panel.y);
+  expect(row.y + row.height).toBeLessThanOrEqual(panel.y + panel.height);
   // A step of the scroller reuses the cells it has: a row is drawn once, as it comes into
   // view, not again on every step.
   expect(app.workCounts().mountItems - before.mountItems).toBeLessThan(1000);

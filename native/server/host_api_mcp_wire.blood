@@ -285,9 +285,13 @@ pub fn host_api_build_session_mcp_server(
             domain_tasks_register_mcp_tools(mut srv, db, .ProjectChat)?
             suites.push("tasks:project_chat")
         },
-        .TaskWorker | .TaskSwarmCoordinator => {
+        .TaskWorker => {
             domain_tasks_register_mcp_tools(mut srv, db, .TaskWorker)?
             suites.push("tasks:task_worker")
+        },
+        .TaskSwarmCoordinator => {
+            domain_tasks_register_mcp_tools(mut srv, db, .TaskSwarmCoordinator)?
+            suites.push("tasks:task_swarm_coordinator")
         },
         .SwarmWorker | .TaskWorkspaceFreeChat | .Schedule | .Naming => (),
     }
@@ -344,7 +348,12 @@ pub fn host_api_build_session_mcp_server(
     }
 
     // 8. Memory MCP tools (`memory_search`, `memory_read`, `memory_hot_cache_*`, `memory_sql_query`)
-    if cfg.include_memory && host_mcp_memory_tools_enabled(db) {
+    // PM 142: Swarm workers (`memoryMode = "none"`) and task workspace free chats NEVER mount memory tools.
+    if cfg.include_memory
+        && cfg.role != .SwarmWorker
+        && cfg.role != .TaskWorkspaceFreeChat
+        && host_mcp_memory_tools_enabled(db)
+    {
         domain_memory_register_mcp_tools(mut srv)?
         suites.push("memory")
     }
@@ -404,7 +413,7 @@ pub fn host_api_attach_session_mcp(
         agent_label,
         is_leader: sess.open_leader || role == .GlobalLeader,
         bearer_token: "sess-mcp-${role.as_str()}-${sess.session_id}",
-        include_memory: true,
+        include_memory: role != .SwarmWorker && role != .TaskWorkspaceFreeChat,
         include_browser: true,
     }
     match try host_api_build_session_mcp_server(db, rt, cfg) {
@@ -412,67 +421,461 @@ pub fn host_api_attach_session_mcp(
             let bridge_id = "mcp-${sess.session_id}"
             rt.mcp_bridge.register(bridge_id, bundle.server.name, bundle.server.role)
             sess.mcp_server = .Some(move bundle.server)
+            sess.mcp_role = .Some(bundle.role)
             .Some(bundle.role)
         },
         .Err(_) => .None,
     }
 }
 
+priv fn host_api_mcp_role_to_dt(role: HostSessionMcpRole) -> Option<DtTaskMcpRole> {
+    match role {
+        .GlobalLeader => .Some(.GlobalLeader),
+        .ProjectChat => .Some(.ProjectChat),
+        .TaskWorker => .Some(.TaskWorker),
+        .TaskSwarmCoordinator => .Some(.TaskSwarmCoordinator),
+        .BugReviewer => .Some(.BugReviewer),
+        .SwarmWorker | .TaskWorkspaceFreeChat | .Schedule | .Naming => .None,
+    }
+}
+
+priv fn host_api_restore_session_mcp_server(
+    mut rt: HostRuntimeState,
+    session_id: str,
+    move srv: HostMcpServer,
+) {
+    let idx_opt: Option<u64> = for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id { break .Some(i) }
+    } else { .None }
+    if idx_opt is .Some(idx) {
+        rt.sessions[idx].mcp_server = .Some(move srv)
+    }
+}
+
+priv struct HostSessionMcpDispatchCtx {
+    pub session_id: str
+    pub bridge_id: str
+    pub eff_role: HostSessionMcpRole
+    pub eff_conv_id: str
+    pub task_id: Option<str>
+    pub task_run_id: Option<str>
+    pub agent_id: str
+    pub turn_id: str
+    pub data_dir: str
+}
+
+priv fn host_api_mcp_resolve_project_cwd(
+    db: SqliteDb,
+    ctx: HostSessionMcpDispatchCtx,
+) -> (Option<str>, Option<str>) needs { SqliteFfi } {
+    match try host_db_get_session(db, ctx.session_id) {
+        .Ok(.Some(sr)) => (sr.project_id.clone(), if sr.cwd.is_empty() { .None } else { .Some(sr.cwd.clone()) }),
+        _ => {
+            let pid: Option<str> = if !ctx.eff_conv_id.is_empty() {
+                match try host_db_get_conversation(db, ctx.eff_conv_id) { .Ok(.Some(c)) => .Some(c.project_id), _ => .None }
+            } else if ctx.task_id is .Some(tid) && !tid.is_empty() {
+                match try host_db_get_task(db, tid) { .Ok(.Some(t)) => t.project_id, _ => .None }
+            } else { .None }
+            (pid, .None)
+        },
+    }
+}
+
+priv fn host_api_dispatch_swarm_wait(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: HostSessionMcpDispatchCtx,
+    ajson: str,
+    id_raw: str,
+    now_ms: i64,
+) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    let ab = host_str_bytes(if ajson.trim().is_empty() { "{}" } else { ajson })
+    let acur = std.json.Cursor.new(ab.view_of())
+    let adoc = match host_json_parse_object(mut acur) {
+        .Ok(d) => d,
+        .Err(m) => return dsm_err("bad_input", m),
+    }
+    if dsm_assert_allowed_keys(adoc, ["since", "all", "timeout"], "swarm_wait") is .Err((c, m)) {
+        return dsm_err(c, m)
+    }
+    let since_opt = match dsm_opt_i64(adoc, "since") {
+        .Ok(v) => v,
+        .Err((c, m)) => return dsm_err(c, m),
+    }
+    let all_flag = match dsm_opt_bool(adoc, "all") {
+        .Ok(v) => v ?? false,
+        .Err((c, m)) => return dsm_err(c, m),
+    }
+    let timeout_opt = match dsm_opt_i64(adoc, "timeout") {
+        .Ok(v) => v,
+        .Err((c, m)) => return dsm_err(c, m),
+    }
+    if ctx.eff_conv_id.trim().is_empty() {
+        return dsm_err("no_pane", "missing conversation identity")
+    }
+    match domain_swarms_wait_try_immediate(db, mut rt, ctx.eff_conv_id, since_opt, all_flag, timeout_opt, now_ms) {
+        .Ok(.Immediate { text, last }) => {
+            let w = std.json.Writer.with_capacity(text.len() + 64)
+            w.begin_object()
+            w.field_str("text", text)
+            w.field_i64("last", last)
+            w.field_bool("timedOut", false)
+            w.end_object()
+            HostMcpToolCallResult.ok_text(w.finish())
+        },
+        .Ok(.Pending { swarm_id, member_name, since, mentions_only, deadline_ms, .. }) => {
+            domain_swarms_register_waiter(mut rt, SwarmWaiter {
+                waiter_id: "wait-${ctx.session_id}-${id_raw}-${now_ms}",
+                swarm_id,
+                conversation_id: ctx.eff_conv_id.clone(),
+                member_name,
+                session_id: ctx.session_id.clone(),
+                bridge_id: ctx.bridge_id.clone(),
+                rpc_id_raw: id_raw.clone(),
+                since,
+                mentions_only,
+                deadline_ms,
+            })
+            HostMcpToolCallResult.defer_reply()
+        },
+        .Err((c, m)) => dsm_err(c, m),
+    }
+}
+
+priv fn host_api_dispatch_session_mcp_tool(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    ctx: HostSessionMcpDispatchCtx,
+    tname: str,
+    ajson: str,
+    id_raw: str,
+    is_mut: bool,
+    now_ms: i64,
+) -> Option<HostMcpToolCallResult> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tname == "swarm_wait" {
+        return .Some(host_api_dispatch_swarm_wait(db, mut rt, ctx, ajson, id_raw, now_ms))
+    }
+    if host_starts_with(tname, "swarm_") {
+        let caller = SwarmMcpCaller { conversation_id: ctx.eff_conv_id.clone(), agent_id: ctx.agent_id.clone() }
+        if domain_swarms_execute_mcp_tool(db, mut rt, caller, tname, ajson, now_ms) is .Some(res) {
+            if is_mut && !res.is_error {
+                let sw_idx_opt: Option<u64> = if !ctx.eff_conv_id.is_empty() {
+                    ds_find_active_index_by_conv(rt.subs.swarms, ctx.eff_conv_id)
+                } else if ctx.task_id is .Some(tid) && !tid.is_empty() {
+                    ds_find_active_index_by_task(rt.subs.swarms, tid)
+                } else { .None }
+                if sw_idx_opt is .Some(sidx) {
+                    rt.recovered_events.push(domain_swarms_changed_event(rt.subs.swarms.swarms[sidx], now_ms))
+                }
+            }
+            return .Some(res)
+        }
+    }
+    if tname == "list_schedules" || tname == "manage_schedule" {
+        let (project_id, _) = host_api_mcp_resolve_project_cwd(db, ctx)
+        let sctx = DschedMcpContext {
+            agent_id: ctx.agent_id.clone(),
+            conversation_id: if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) },
+            bound_project_id: if ctx.eff_role == .GlobalLeader { .None } else { project_id },
+            is_general_chat: ctx.eff_role == .GlobalLeader,
+            led_project_ids: .None,
+            limits: .None,
+        }
+        if domain_schedules_mcp_call(db, mut rt, sctx, tname, ajson, now_ms) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    if tname == "write_artifact" || tname == "read_artifact" || tname == "list_artifacts"
+        || tname == "check_artifact" || tname == "artifact_data"
+    {
+        let (project_id, cwd_opt) = host_api_mcp_resolve_project_cwd(db, ctx)
+        let primary_mid = match try host_db_primary_machine_id(db) {
+            .Ok(m) if !m.is_empty() => m,
+            _ => "primary",
+        }
+        let agent_mid = match try host_sql_query_opt_text_1(db, "SELECT machine_id FROM agent WHERE id = ?1 LIMIT 1;", ctx.agent_id) {
+            .Ok(.Some(m)) if !m.is_empty() => m,
+            _ => primary_mid.clone(),
+        }
+        let art_role = match ctx.eff_role {
+            .GlobalLeader => "global_leader",
+            .BugReviewer => "reviewer",
+            .TaskWorker | .TaskSwarmCoordinator => "worker",
+            _ => "chat",
+        }
+        let actx = ArtMcpContext {
+            role: art_role,
+            agent_id: ctx.agent_id.clone(),
+            task_id: ctx.task_id.clone(),
+            conversation_id: if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) },
+            project_id,
+            reply_message_id: if ctx.task_id.is_none() { .Some(ctx.turn_id.clone()) } else { .None },
+            run_id: ctx.task_run_id.clone(),
+            workspace_root: cwd_opt,
+            workspace_machine_id: .Some(agent_mid.clone()),
+            agent_machine_id: agent_mid,
+            primary_machine_id: primary_mid,
+        }
+        if domain_artifacts_mcp_call(db, ctx.data_dir, actx, tname, ajson, now_ms) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    if tname == "request_agent" || tname == "answer_request" || tname == "cancel_request" {
+        let (project_id, _) = host_api_mcp_resolve_project_cwd(db, ctx)
+        let cctx = CollabMcpContext {
+            agent_id: ctx.agent_id.clone(),
+            conversation_id: if ctx.eff_conv_id.is_empty() { .None } else { .Some(ctx.eff_conv_id.clone()) },
+            project_id,
+            reply_id: .Some(ctx.turn_id.clone()),
+            answering_request_id: .None,
+            dedup_key: .None,
+        }
+        if domain_collab_handle_mcp_tool(db, mut rt, cctx, tname, ajson, now_ms) is .Some((res, evs)) {
+            for ev in move evs { rt.recovered_events.push(move ev) }
+            return .Some(res)
+        }
+    }
+    if tname == "memory_search" || tname == "memory_read" || tname == "memory_hot_cache_set"
+        || tname == "memory_hot_cache_list" || tname == "memory_sql_query"
+    {
+        if ctx.eff_role == .SwarmWorker || ctx.eff_role == .TaskWorkspaceFreeChat {
+            return .Some(HostMcpToolCallResult.err_text("Memory access is not permitted in this session."))
+        }
+        let (project_id, _) = host_api_mcp_resolve_project_cwd(db, ctx)
+        let scopes: Vec<str> = []
+        let write_scope = ""
+        if ctx.eff_role == .GlobalLeader {
+            scopes.push("personal")
+            write_scope = "personal"
+        }
+        if project_id is .Some(pid) && !pid.is_empty() {
+            scopes.push("project:$pid")
+            if write_scope.is_empty() { write_scope = "project:$pid" }
+        }
+        let mctx = MemMcpContext {
+            authorized_scopes: scopes,
+            write_scope,
+            current_session_id: .Some(ctx.session_id.clone()),
+        }
+        if domain_memory_handle_mcp_tool(db, ctx.data_dir, mctx, tname, ajson, now_ms) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    if host_api_mcp_role_to_dt(ctx.eff_role) is .Some(dt_role) {
+        let guard = DtWorkerMessageGuard.new()
+        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+        let tctx = DtTaskMcpContext {
+            role: dt_role,
+            conversation_id: ctx.eff_conv_id.clone(),
+            agent_id: ctx.agent_id.clone(),
+            task_id: ctx.task_id.clone(),
+            run_id: ctx.task_run_id.clone(),
+            turn_id: ctx.turn_id.clone(),
+            wave_seq: .None,
+            chain_depth: 0i64,
+            reverse_senders: [],
+            now_ms,
+        }
+        if domain_tasks_mcp_try_call_tool(db, mut rt, mut guard, mut budget, tctx, tname, ajson) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    if rt.subs.plugins.is_some() {
+        let (project_id, _) = host_api_mcp_resolve_project_cwd(db, ctx)
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("sessionId", ctx.session_id)
+        cw.field_str("agentId", ctx.agent_id)
+        if !ctx.eff_conv_id.is_empty() { cw.field_str("conversationId", ctx.eff_conv_id) }
+        if ctx.task_id is .Some(tid) && !tid.is_empty() { cw.field_str("taskId", tid) }
+        if project_id is .Some(pid) && !pid.is_empty() { cw.field_str("projectId", pid) }
+        cw.end_object()
+        if domain_plugins_call_mcp_tool(db, mut rt, tname, ajson, cw.finish(), now_ms) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    .None
+}
+
 /// Routes a single JSON-RPC 2.0 MCP line through a live session's attached `HostMcpServer`
-/// and `HostMcpBridge` with durable SQLite `mcp_tool_idempotency` dedup on `db`.
+/// and `HostMcpBridge` with live domain tool execution, non-blocking `swarm_wait`, and
+/// durable SQLite `mcp_tool_idempotency` dedup on `db`.
 pub fn host_api_route_session_mcp_line(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     session_id: str,
     line: str,
     now_ms: i64,
-) -> Vec<str> needs { SqliteFfi, std.sys.Random } {
+) -> Vec<str> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let bridge_id = "mcp-$session_id"
-    let shim_epoch: i64 = match rt.mcp_bridge.targets.get_view(bridge_id) {
-        .Some(t) => t.shim_epoch,
-        .None => 0i64,
+    let sess_idx_opt: Option<u64> = for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id { break .Some(i) }
+    } else { .None }
+    let .Some(sess_idx) = sess_idx_opt else {
+        let ids = mcp_jsonrpc_ids_of(line)
+        return mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "session '$session_id' is not live")
     }
-    let idem_key_opt: Option<str> = {
-        let lb = host_str_bytes(line)
-        let lcur = std.json.Cursor.new(lb.view_of())
-        match try lcur.next_doc() {
-            .Ok(.Some(doc)) => host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc),
-            _ => .None,
+    if rt.sessions[sess_idx].mcp_server.is_none() {
+        let ids = mcp_jsonrpc_ids_of(line)
+        return mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "no MCP server attached to session '$session_id'")
+    }
+    // Validate bridge_id in `rt.mcp_bridge` BEFORE taking `srv` so `mut rt` is free inside the dispatch closure.
+    let bridge_info_opt: Option<(str, i64)> = match rt.mcp_bridge.targets.get_view(bridge_id) {
+        .Some(t) => .Some((t.bridge_id.clone(), t.shim_epoch)),
+        .None => .None,
+    }
+    let .Some((target_bridge_id, shim_epoch)) = bridge_info_opt else {
+        let ids = mcp_jsonrpc_ids_of(line)
+        return mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "no bridge $bridge_id on the host")
+    }
+    let sess_conv_id = rt.sessions[sess_idx].conversation_id.clone()
+    let sess_task_id = rt.sessions[sess_idx].task_id.clone()
+    let sess_task_run_id = rt.sessions[sess_idx].task_run_id.clone()
+    let sess_sched_id = rt.sessions[sess_idx].schedule_id.clone()
+    let sess_agent_id = rt.sessions[sess_idx].agent_id.clone()
+    let sess_turn_id = rt.sessions[sess_idx].active_turn_id.clone() ?? "turn-$now_ms"
+    let sess_mcp_role = rt.sessions[sess_idx].mcp_role
+    let data_dir = rt.subs.data_dir.clone()
+    let .Some(srv) = std.mem.replace(mut rt.sessions[sess_idx].mcp_server, .None) else {
+        let ids = mcp_jsonrpc_ids_of(line)
+        return mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "no MCP server attached to session '$session_id'")
+    }
+
+    let eff_role = match sess_mcp_role {
+        .Some(r) => r,
+        .None => host_api_resolve_session_mcp_role(
+            db,
+            if sess_task_id.is_some() { .Task } else { .Chat },
+            sess_conv_id,
+            sess_task_id,
+            sess_task_run_id,
+            sess_sched_id,
+        ),
+    }
+    let eff_conv_id = match sess_conv_id {
+        .Some(c) if !c.is_empty() => c.clone(),
+        _ => match sess_task_id {
+            .Some(tid) if !tid.is_empty() => match try host_sql_query_opt_text_1(
+                db,
+                "SELECT id FROM conversation WHERE task_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;",
+                tid,
+            ) {
+                .Ok(.Some(cid)) => cid,
+                _ => "",
+            },
+            _ => "",
+        },
+    }
+
+    let dispatch_ctx = HostSessionMcpDispatchCtx {
+        session_id: session_id.clone(),
+        bridge_id: target_bridge_id.clone(),
+        eff_role,
+        eff_conv_id,
+        task_id: sess_task_id,
+        task_run_id: sess_task_run_id,
+        agent_id: sess_agent_id,
+        turn_id: sess_turn_id,
+        data_dir,
+    }
+
+    let outcome = srv.route_jsonrpc_with_db(db, target_bridge_id, shim_epoch, line, now_ms, { tname, ajson, id_raw, is_mut =>
+        host_api_dispatch_session_mcp_tool(db, mut rt, dispatch_ctx, tname, ajson, id_raw, is_mut, now_ms)
+    })
+    let HostMcpRouteOutcome { replies, .. } = move outcome
+    host_api_restore_session_mcp_server(mut rt, session_id, move srv)
+    move replies
+}
+
+/// Sends one JSON-RPC MCP reply line back over a live session's broker or remote backend.
+pub fn host_api_send_session_mcp_write(
+    mut rt: HostRuntimeState,
+    session_id: str,
+    bridge_id: str,
+    line: str,
+) -> bool needs { std.sys.Process } {
+    if session_id.is_empty() || bridge_id.is_empty() || line.is_empty() {
+        return false
+    }
+    let idx_opt: Option<u64> = for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id { break .Some(i) }
+    } else { .None }
+    let .Some(idx) = idx_opt else { return false }
+    let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+    match move b {
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let ok = !conn.closed
+            if ok { host_broker_send_mcp_write(mut conn, bridge_id, line) }
+            api_restore_backend(mut rt.sessions[idx], .Broker { conn: move conn, gen_fp, native_id, capabilities })
+            ok
+        },
+        .Remote { bridge } => {
+            let ok = !bridge.exited
+            if ok { api_remote_send_mcp_write(mut bridge, bridge_id, line) }
+            api_restore_backend(mut rt.sessions[idx], .Remote { bridge: move bridge })
+            ok
+        },
+        other => {
+            api_restore_backend(mut rt.sessions[idx], move other)
+            false
+        },
+    }
+}
+
+/// Flushes all resolved non-blocking `swarm_wait` waiters, sending each encoded JSON-RPC 2.0
+/// reply over the matching live session's broker/remote `mcp.write` transport and returning
+/// `(session_id, bridge_id, reply_line)` for every flushed resolution.
+pub fn host_api_flush_swarm_waiters(
+    mut rt: HostRuntimeState,
+) -> Vec<(str, str, str)> needs { std.sys.Process } {
+    if rt.subs.swarms.resolved_waiters.is_empty() {
+        return []
+    }
+    let resolved = std.mem.replace(mut rt.subs.swarms.resolved_waiters, [])
+    let flushed: Vec<(str, str, str)> = []
+    for res in move resolved {
+        let sid = res.waiter.session_id.clone()
+        let bid = if res.waiter.bridge_id.is_empty() { "mcp-$sid" } else { res.waiter.bridge_id.clone() }
+        let trimmed_id = res.waiter.rpc_id_raw.trim()
+        let id_raw = if trimmed_id.is_empty() { "null" } else { trimmed_id }
+        let inner = std.json.Writer.with_capacity(res.text.len() + 80)
+        inner.begin_object()
+        inner.field_str("text", res.text)
+        inner.field_i64("last", res.last)
+        inner.field_bool("timedOut", res.timed_out)
+        if res.cancelled {
+            inner.field_bool("cancelled", true)
+        }
+        inner.end_object()
+        let reply_line = host_mcp_tool_result_rpc_line(id_raw, HostMcpToolCallResult.ok_text(inner.finish()))
+        let _ = host_api_send_session_mcp_write(mut rt, sid, bid, reply_line)
+        flushed.push((sid, bid, reply_line))
+    }
+    flushed
+}
+
+/// Drains incoming broker/remote `mcp.close` and `mcp.write` notifications collected during
+/// `host_api_poll_live_sessions`, routing each request through `host_api_route_session_mcp_line`
+/// and sending replies back over the session's transport.
+pub fn host_api_drain_session_mcp_events(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    move mcp_closes: Vec<str>,
+    move mcp_writes: Vec<(str, str, str)>,
+    now_ms: i64,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    for bid in move mcp_closes {
+        rt.mcp_bridge.shim_gone(bid)
+    }
+    for wi in 0..mcp_writes.len() {
+        let sid = mcp_writes[wi].0.clone()
+        let bid = mcp_writes[wi].1.clone()
+        let line = mcp_writes[wi].2.clone()
+        let replies = host_api_route_session_mcp_line(db, mut rt, sid, line, now_ms)
+        for ri in 0..replies.len() {
+            let _ = host_api_send_session_mcp_write(mut rt, sid, bid, replies[ri])
         }
     }
-    for i in 0..rt.sessions.len() {
-        if rt.sessions[i].session_id == session_id {
-            let srv_opt = std.mem.replace(mut rt.sessions[i].mcp_server, .None)
-            return match move srv_opt {
-                .Some(srv) => {
-                    if idem_key_opt is .Some(key) {
-                        if (try lib_mcp_idem_get(db, key, now_ms, HOST_MCP_IDEMPOTENCY_TTL_MS)) is .Ok(.Some(cached)) {
-                            srv.dedup_hits += 1u64
-                            rt.sessions[i].mcp_server = .Some(move srv)
-                            return [cached]
-                        }
-                    }
-                    let no_db: Option<SqliteDb> = .None
-                    defer { match move no_db { .Some(d) => d.close_quiet(), .None => () } }
-                    let replies = rt.mcp_bridge.from_remote(mut srv, no_db, bridge_id, line, now_ms)
-                    if idem_key_opt is .Some(key) && replies.len() == 1u64 {
-                        let r0 = replies[0]
-                        if !r0.contains("\"error\"") && !r0.contains("\"isError\":true") {
-                            if (try lib_mcp_idem_set(db, key, r0, now_ms)) is .Err(_) { () }
-                        }
-                    }
-                    rt.sessions[i].mcp_server = .Some(move srv)
-                    move replies
-                },
-                .None => {
-                    let ids = mcp_jsonrpc_ids_of(line)
-                    mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "no MCP server attached to session '$session_id'")
-                },
-            }
-        }
-    }
-    let ids = mcp_jsonrpc_ids_of(line)
-    mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "session '$session_id' is not live")
 }
 
 /// Owner HTTP handler for `POST /api/v1/sessions/mcp` (`{ sessionId, line }`) routing JSON-RPC
@@ -482,7 +885,7 @@ pub fn host_api_try_http_mcp(
     mut rt: HostRuntimeState,
     body: str,
     now_ms: i64,
-) -> (u16, str, str) needs { SqliteFfi, std.sys.Random } {
+) -> (u16, str, str) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let cur = std.json.Cursor.new(body)
     let sid = acp_json_opt_str(cur, "sessionId") ?? ""
     let line = acp_json_opt_str(cur, "line") ?? ""

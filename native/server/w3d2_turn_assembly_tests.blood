@@ -605,7 +605,7 @@ test "W3D-2 M-066: dt_finish_task_run_tx never cancels task on fail/abort, moves
         let t_att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "task-t-done")
         w3d2_write_file_bytes(std.path.join(t_att_dir, "td1-brief.txt"), "spec details")?
         let .Some(alice_ag) = host_db_get_agent(db, "ag-alice")? else { assert false; return }
-        let (tb_done, _, _, _) = host_build_task_briefing(
+        let (tb_done, _, _, _, _) = host_build_task_briefing(
             db, mut rt, "t-done", alice_ag, tmp.path(), .Some("feat/t2"),
             HostTaskBriefingOpts {
                 is_review: false, carries_on: false,
@@ -617,7 +617,7 @@ test "W3D-2 M-066: dt_finish_task_run_tx never cancels task on fail/abort, moves
         assert tb_done.contains("td1-brief.txt") && tb_done.contains("open it at ")
         assert tb_done.contains("<yuki_memory_index>clue</yuki_memory_index>")
 
-        let (tb_swarm, _, _, _) = host_build_task_briefing(
+        let (tb_swarm, _, _, _, _) = host_build_task_briefing(
             db, mut rt, "t-swarm", alice_ag, tmp.path(), .None,
             HostTaskBriefingOpts {
                 is_review: false, carries_on: false,
@@ -874,7 +874,7 @@ test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suit
         assert w3d2_server_has_tool(b_tw.server, "ask_user")
         assert !w3d2_server_has_tool(b_tw.server, "swarm_add")
 
-        // TaskSwarmCoordinator: BOTH finish_task AND all 10 swarm_* tools!
+        // TaskSwarmCoordinator: BOTH finish_task AND all 10 swarm_* tools — NO draft_task / create_subtask (ADR-0014)!
         let b_sc = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
             session_id: "s-sc", role: .TaskSwarmCoordinator, conversation_id: .None, task_id: .Some("t-sw"),
             project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
@@ -883,15 +883,17 @@ test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suit
         assert w3d2_server_has_tool(b_sc.server, "finish_task")
         assert w3d2_server_has_tool(b_sc.server, "swarm_add")
         assert w3d2_server_has_tool(b_sc.server, "swarm_post")
+        assert !w3d2_server_has_tool(b_sc.server, "draft_task")
+        assert !w3d2_server_has_tool(b_sc.server, "create_subtask")
 
-        // SwarmWorker: swarm_* + memory — NO task board tools!
+        // SwarmWorker: swarm_* — NO memory_* (PM 142) and NO task board tools!
         let b_sw = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
             session_id: "s-sw", role: .SwarmWorker, conversation_id: .Some("c-sw"), task_id: .None,
             project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-bob", agent_label: .Some("Bob"),
             is_leader: false, bearer_token: "tok-sw",
         })?
         assert w3d2_server_has_tool(b_sw.server, "swarm_post")
-        assert w3d2_server_has_tool(b_sw.server, "memory_search")
+        assert !w3d2_server_has_tool(b_sw.server, "memory_search")
         assert !w3d2_server_has_tool(b_sw.server, "finish_task")
         assert !w3d2_server_has_tool(b_sw.server, "draft_task")
 
@@ -990,10 +992,19 @@ test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suit
         assert resp_body.contains("submit_bug_review")
         assert !resp_body.contains("finish_task")
 
-        // Durable SQLite `mcp_tool_idempotency` dedup through `host_api_try_http_mcp(db, ...)`.
-        let tool_call_body = "{\"sessionId\":\"s-live-mcp\",\"line\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":9,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"submit_bug_review\\\",\\\"arguments\\\":{\\\"verdict\\\":\\\"pass\\\",\\\"summary\\\":\\\"ok\\\"}}}\"}"
-        let (c1, _, _) = host_api_try_http_mcp(db, mut rt, tool_call_body, 510i64)
+        // Durable SQLite `mcp_tool_idempotency` dedup + real `submit_bug_review` execution through `host_api_try_http_mcp(db, ...)`.
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, machine_id, parent_id, created_at, updated_at)
+               VALUES ('t-br-sub', 10, 'proj-1', 'Review', 'd', 'in_progress', 'm-prim', 't-br', 100, 100);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, review_task_id, updated_at)
+               VALUES ('t-br', '{}', 'ag-bob', 'reviewing', 't-br-sub', 100);",
+        )?
+        assert rt.sessions[0].mcp_role == .Some(.BugReviewer)
+        let tool_call_body = "{\"sessionId\":\"s-live-mcp\",\"line\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":9,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"submit_bug_review\\\",\\\"arguments\\\":{\\\"verdict\\\":\\\"clean\\\",\\\"summary\\\":\\\"ok\\\",\\\"findings\\\":[]}}}\"}"
+        let (c1, _, r1_body) = host_api_try_http_mcp(db, mut rt, tool_call_body, 510i64)
         assert c1 == 200u16
+        assert r1_body.contains("Review recorded")
+        assert db.query_text("SELECT last_verdict FROM task_bug_review WHERE task_id='t-br';")? == "clean"
         assert db.query_i64("SELECT COUNT(*) FROM mcp_tool_idempotency;")? == 1i64
         let (c2, _, _) = host_api_try_http_mcp(db, mut rt, tool_call_body, 520i64)
         assert c2 == 200u16
@@ -1002,11 +1013,6 @@ test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suit
         // `host_api_is_bug_review_session` matches `role == 'reviewer'` AND companion review subtasks (`dt_br_is_review_task`).
         db.exec("INSERT INTO task_run (id, task_id, status, role, created_at) VALUES ('tr-rev', 't-br', 'running', 'reviewer', 100);")?
         assert host_api_is_bug_review_session(db, .Some("t-br"), .Some("tr-rev"))
-        db.exec(
-            "INSERT INTO task (id, number, project_id, title, description, status, machine_id, parent_id, created_at, updated_at)
-               VALUES ('t-br-sub', 10, 'proj-1', 'Review', 'd', 'in_progress', 'm-prim', 't-br', 100, 100);
-             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, review_task_id, updated_at) VALUES ('t-br', '{}', 'ag-bob', 't-br-sub', 100);",
-        )?
         assert host_api_is_bug_review_session(db, .Some("t-br-sub"), .None)
 
         // `host_mcp_memory_tools_enabled` falls back to `leader.memory.logIndexEnabled = false`.
@@ -1211,5 +1217,271 @@ test "Lody Core 0.4.0 _lody/subagents/event and session_metadata.goal wire end-t
             }
         }
         assert saw_children_notify
+    }
+}
+
+// ============================================================================
+// Test 9: Live ACP Swarm MCP Dispatch (`swarm_add`/`swarm_post`/`swarm_status`)
+//         & Non-Blocking `swarm_wait` Defer/Wake/Flush
+// ============================================================================
+
+priv fn w3d2_make_live_session(
+    session_id: str,
+    conversation_id: Option<str>,
+    task_id: Option<str>,
+    agent_id: str,
+    purpose: SessionPurpose,
+    now_ms: i64,
+) -> HostLiveSession {
+    HostLiveSession {
+        session_id: session_id.clone(),
+        conversation_id: conversation_id.clone(),
+        task_id: task_id.clone(),
+        task_run_id: .None,
+        schedule_id: .None,
+        schedule_run_id: .None,
+        agent_id: agent_id.clone(),
+        provider: "codex",
+        model: "gpt-5",
+        conn_gen: 1u64,
+        active_dispatch_key: .None,
+        active_fence: .None,
+        driver_turn_fence: .None,
+        pending_dispatch_key: .None,
+        pending_fence: .None,
+        last_commit_ack_json: .None,
+        engine: SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity {
+                session_id: session_id.clone(),
+                native_id: "nat-$session_id",
+                runtime: "codex",
+                conn_gen: 1u64,
+                instance_id: 1u64,
+            },
+            purpose,
+            restricted: false,
+            capabilities: SessionCapabilities {
+                steer: false, queue: true, withdraw: false, stop_task: false, resume: false,
+                images: .Some(false), subagent_no_terminal: false,
+            },
+            model: "gpt-5",
+            scope: if purpose == .Task { .Task } else { .Solo },
+            persisted_committed_seq: .Some(0i64),
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms,
+        }),
+        backend: .Closed,
+        cli_lease_id: .None,
+        active_turn_id: .None,
+        active_user_text: "",
+        active_assistant_text: std.bytes.Bytes.new(),
+        turn_input_tokens: 0,
+        turn_output_tokens: 0,
+        cumulative_input_tokens: 0,
+        cumulative_output_tokens: 0,
+        remote_seq: 0,
+        usage_seq: 0,
+        pending_commit: .None,
+        open_model_override: .None,
+        open_leader: false,
+        open_profile_id: .None,
+    }
+}
+
+test "Phase 0 Track A: live host_api_route_session_mcp_line mutates SQLite via swarm_add/post/status and defers/wakes/flushes swarm_wait" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p0-mcp-live")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, execution_mode, assignee_agent, machine_id, created_at, updated_at)
+               VALUES ('t-sw-live', 21, 'proj-1', 'Live Swarm MCP', 'Coordinate workers', 'in_progress', 'swarm', 'ag-alice', 'm-prim', 100, 100);",
+        )?
+        let .Ok(bound_sw) = domain_swarms_bind_task_coordinator(db, mut rt, "t-sw-live", .None, 100i64) else {
+            assert false
+            return
+        }
+        let sw_id = bound_sw.id.clone()
+        let coord_conv = bound_sw.members[0].conversation_id.clone()
+        let coord_sid = bound_sw.members[0].session_id.clone()
+
+        let coord_live = w3d2_make_live_session(coord_sid, .Some(coord_conv), .Some("t-sw-live"), "ag-alice", .Task, 100i64)
+        let coord_role = host_api_attach_session_mcp(db, mut rt, mut coord_live, .Task, .None, .None)
+        assert coord_role == .Some(.TaskSwarmCoordinator)
+        assert coord_live.mcp_role == .Some(.TaskSwarmCoordinator)
+        assert coord_live.mcp_server is .Some(cs) && !w3d2_server_has_tool(cs, "draft_task") && !w3d2_server_has_tool(cs, "create_subtask")
+        rt.sessions.push(move coord_live)
+
+        // 1. Live `swarm_add` through `host_api_route_session_mcp_line` mutates SQLite (NOT echo stub!).
+        rt.recovered_events = []
+        let r_add = host_api_route_session_mcp_line(
+            db, mut rt, coord_sid,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_add\",\"arguments\":{\"name\":\"coder\",\"brief\":\"Implement feature X\"}}}",
+            200i64,
+        )
+        assert r_add.len() == 1u64
+        assert !r_add[0].contains("\"isError\":true")
+        assert r_add[0].contains("coder") && r_add[0].contains("conversationId")
+        assert db.query_i64("SELECT COUNT(*) FROM swarm_member WHERE swarm_id='$sw_id' AND name='coder' AND killed=0;")? == 1i64
+        let saw_sw_add_ev = for ei in 0..rt.recovered_events.len() {
+            if rt.recovered_events[ei].target == "swarms" && rt.recovered_events[ei].name == "swarm_changed" { break true }
+        } else { false }
+        assert saw_sw_add_ev
+        let worker_conv = db.query_text("SELECT conversation_id FROM swarm_member WHERE swarm_id='$sw_id' AND name='coder' LIMIT 1;")?
+        assert !worker_conv.is_empty()
+
+        // 2. Live `swarm_post` + `swarm_status` persist & read real board state.
+        rt.recovered_events = []
+        let posts_before = db.query_i64("SELECT COUNT(*) FROM swarm_post WHERE swarm_id='$sw_id';")?
+        let r_post = host_api_route_session_mcp_line(
+            db, mut rt, coord_sid,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_post\",\"arguments\":{\"text\":\"@coder please start\"}}}",
+            210i64,
+        )
+        assert r_post.len() == 1u64
+        assert !r_post[0].contains("\"isError\":true")
+        assert r_post[0].contains("coordinator") && r_post[0].contains("seq")
+        assert db.query_i64("SELECT COUNT(*) FROM swarm_post WHERE swarm_id='$sw_id';")? == posts_before + 1i64
+        let saw_sw_post_ev = for ei in 0..rt.recovered_events.len() {
+            if rt.recovered_events[ei].target == "swarms" && rt.recovered_events[ei].name == "swarm_changed" { break true }
+        } else { false }
+        assert saw_sw_post_ev
+
+        rt.recovered_events = []
+        let r_status = host_api_route_session_mcp_line(
+            db, mut rt, coord_sid,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_status\",\"arguments\":{}}}",
+            220i64,
+        )
+        assert r_status.len() == 1u64
+        assert r_status[0].contains("@coder") && r_status[0].contains("@coordinator (you)")
+        // Read-only `swarm_status` (`tool.mutating == false`) MUST NOT emit a spurious `swarm_changed` event!
+        assert rt.recovered_events.is_empty()
+
+        // Task MCP tool routed via `domain_tasks_mcp_try_call_tool` (no hardcoded tool list) without spurious `swarm_changed`.
+        let r_tasks = host_api_route_session_mcp_line(
+            db, mut rt, coord_sid,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tasks\",\"arguments\":{}}}",
+            222i64,
+        )
+        assert r_tasks.len() == 1u64 && !r_tasks[0].contains("\"isError\":true") && r_tasks[0].contains("Live Swarm MCP")
+        assert rt.recovered_events.is_empty()
+
+        // 3. Attach live SwarmWorker session (enforcing PM 142 no memory_search), defer `swarm_wait` -> `[]`,
+        //    wake via worker `swarm_post`, and flush JSON-RPC reply!
+        let worker_live = w3d2_make_live_session("sess-worker-coder", .Some(worker_conv.clone()), .None, "ag-alice", .Chat, 225i64)
+        let worker_role = host_api_attach_session_mcp(db, mut rt, mut worker_live, .Chat, .None, .None)
+        assert worker_role == .Some(.SwarmWorker)
+        assert worker_live.mcp_role == .Some(.SwarmWorker)
+        assert worker_live.mcp_server is .Some(ws) && !w3d2_server_has_tool(ws, "memory_search")
+        rt.sessions.push(move worker_live)
+
+        let idem_before_wait = db.query_i64("SELECT COUNT(*) FROM mcp_tool_idempotency;")?
+        let r_wait = host_api_route_session_mcp_line(
+            db, mut rt, coord_sid,
+            "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_wait\",\"arguments\":{\"timeout\":60}}}",
+            230i64,
+        )
+        assert r_wait.is_empty()
+        assert rt.subs.swarms.waiters.len() == 1u64
+        assert rt.subs.swarms.waiters[0].rpc_id_raw == "42"
+        assert rt.subs.swarms.waiters[0].session_id == coord_sid
+        assert db.query_i64("SELECT COUNT(*) FROM mcp_tool_idempotency;")? == idem_before_wait
+
+        let r_worker_post = host_api_route_session_mcp_line(
+            db, mut rt, "sess-worker-coder",
+            "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_post\",\"arguments\":{\"text\":\"@coordinator [done] feature X ready\"}}}",
+            240i64,
+        )
+        assert r_worker_post.len() == 1u64
+        assert !r_worker_post[0].contains("\"isError\":true")
+        assert rt.subs.swarms.waiters.is_empty()
+        assert rt.subs.swarms.resolved_waiters.len() == 1u64
+        assert rt.has_active_sessions()
+
+        let flushed = host_api_flush_swarm_waiters(mut rt)
+        assert flushed.len() == 1u64
+        assert flushed[0].0 == coord_sid && flushed[0].1 == "mcp-$coord_sid"
+        assert flushed[0].2.contains("\"id\":42")
+        assert flushed[0].2.contains("feature X ready")
+        assert flushed[0].2.contains("\\\"timedOut\\\":false")
+        assert rt.subs.swarms.resolved_waiters.is_empty()
+    }
+}
+
+// ============================================================================
+// Test 10: `SWARM_COORDINATOR_SKILL` Hot-Switch Injection, Persistence & Rerun Reset
+// ============================================================================
+
+test "Phase 0 Track A: host_build_task_briefing injects SWARM_COORDINATOR_SKILL on hot-switched Swarm (carries_on=true), stops after mark, re-injects on rerun" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p0-skill-inj")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, execution_mode, assignee_agent, machine_id, created_at, updated_at)
+               VALUES ('t-hot-sw', 22, 'proj-1', 'Hot Switched Swarm', 'Continue in swarm mode', 'in_progress', 'swarm', 'ag-alice', 'm-prim', 100, 100);",
+        )?
+        let .Ok(_) = domain_swarms_bind_task_coordinator(db, mut rt, "t-hot-sw", .None, 100i64) else {
+            assert false
+            return
+        }
+        let .Some(alice_ag) = host_db_get_agent(db, "ag-alice")? else { assert false; return }
+        let tgt = HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true }
+
+        // 1. Hot-switched Swarm continuation (`carries_on = true`) MUST inject `SWARM_COORDINATOR_SKILL`!
+        let (p1, _, _, _, inj1) = host_build_task_briefing(
+            db, mut rt, "t-hot-sw", alice_ag, tmp.path(), .None,
+            HostTaskBriefingOpts { is_review: false, carries_on: true, target: tgt.clone() },
+            .None, .None, 200i64,
+        )?
+        assert inj1
+        assert p1.contains("## Swarm Coordinator Mode")
+        assert p1.contains(SWARM_COORDINATOR_SKILL)
+
+        // 2. After `domain_swarms_mark_coordinator_skill_injected(..., true)`, stop injecting (even on `carries_on = false`)!
+        assert domain_swarms_mark_coordinator_skill_injected(db, mut rt, "t-hot-sw", true, 210i64)
+        let (p2, _, _, _, inj2) = host_build_task_briefing(
+            db, mut rt, "t-hot-sw", alice_ag, tmp.path(), .None,
+            HostTaskBriefingOpts { is_review: false, carries_on: false, target: tgt.clone() },
+            .None, .None, 220i64,
+        )?
+        assert !inj2
+        assert !p2.contains("## Swarm Coordinator Mode")
+
+        // Persisted in SQLite across fresh `HostRuntimeState` reload!
+        let rt_fresh = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_fresh) }
+        let (p2_fresh, _, _, _, inj2_fresh) = host_build_task_briefing(
+            db, mut rt_fresh, "t-hot-sw", alice_ag, tmp.path(), .None,
+            HostTaskBriefingOpts { is_review: false, carries_on: true, target: tgt.clone() },
+            .None, .None, 225i64,
+        )?
+        assert !inj2_fresh
+        assert !p2_fresh.contains("## Swarm Coordinator Mode")
+
+        // 3. After `domain_swarms_on_task_rerun`, skill is re-injected!
+        assert domain_swarms_on_task_rerun(db, mut rt, "t-hot-sw", 230i64)
+        let (p3, _, _, _, inj3) = host_build_task_briefing(
+            db, mut rt, "t-hot-sw", alice_ag, tmp.path(), .None,
+            HostTaskBriefingOpts { is_review: false, carries_on: true, target: tgt },
+            .None, .None, 240i64,
+        )?
+        assert inj3
+        assert p3.contains("## Swarm Coordinator Mode")
+        assert p3.contains(SWARM_COORDINATOR_SKILL)
     }
 }

@@ -996,7 +996,7 @@ test "LayerFS v2: checkpoint_workspace_checked commits live mount, refuses broke
             //    Even though `r1.cwd` HAS `.git/yuki-layerfs` on local disk, remote briefing with `is_layerfs: .None`
             //    MUST NOT inject the LayerFS prompt note or local `pnpm_config_verify_deps_before_run`!
             let .Some(ag1) = host_db_get_agent(db, "a1")? else { assert false; return }
-            let (rem_none_prompt, _, rem_none_env, _) = host_build_task_briefing(
+            let (rem_none_prompt, _, rem_none_env, _, _) = host_build_task_briefing(
                 db, mut rt, "t1", ag1, r1.cwd, .Some("yuki/ckpt"),
                 HostTaskBriefingOpts {
                     is_review: false, carries_on: false,
@@ -1011,7 +1011,7 @@ test "LayerFS v2: checkpoint_workspace_checked commits live mount, refuses broke
             }
 
             // Explicit `is_layerfs: .Some(true)` on remote DOES include the LayerFS prompt note!
-            let (rem_true_prompt, _, _, _) = host_build_task_briefing(
+            let (rem_true_prompt, _, _, _, _) = host_build_task_briefing(
                 db, mut rt, "t1", ag1, r1.cwd, .Some("yuki/ckpt"),
                 HostTaskBriefingOpts {
                     is_review: false, carries_on: false,

@@ -46,6 +46,8 @@ pub struct HostBrokerConnection {
     pub pending_final_turn_id: Option<str>
     pub pending_final_to_seq: i64
     pub pending_events: Vec<DriverEvent>
+    pub pending_mcp_writes: Vec<(str, str)> = []
+    pub pending_mcp_closes: Vec<str> = []
     pub closed: bool
 }
 
@@ -397,9 +399,46 @@ priv fn broker_cli_handle_notify(
         })
         return
     }
+    if method == "mcp.write" {
+        let bid = acp_json_opt_str(params, "bridgeId") ?? ""
+        let data = acp_json_opt_str(params, "data") ?? ""
+        if !bid.is_empty() && !data.is_empty() {
+            conn.pending_mcp_writes.push((bid, data))
+        }
+        return
+    }
+    if method == "mcp.close" {
+        let bid = acp_json_opt_str(params, "bridgeId") ?? ""
+        if !bid.is_empty() {
+            conn.pending_mcp_closes.push(bid)
+        }
+        return
+    }
     if method == "daemon.stopping" {
         conn.closed = true
     }
+}
+
+/// Sends a host `mcp.write` notification back to the broker's attached MCP shim.
+pub fn host_broker_send_mcp_write(
+    mut conn: HostBrokerConnection,
+    bridge_id: str,
+    data: str,
+) {
+    if conn.closed || bridge_id.is_empty() || data.is_empty() {
+        return
+    }
+    let w = std.json.Writer.with_capacity(bridge_id.len() + data.len() + 96)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", "mcp.write")
+    w.key("params")
+    w.begin_object()
+    w.field_str("bridgeId", bridge_id)
+    w.field_str("data", data)
+    w.end_object()
+    w.end_object()
+    let _ = broker_cli_send_json(mut conn, w.finish())
 }
 
 /// Sends a `session.commitAck` notification over the broker connection.
@@ -605,6 +644,8 @@ pub fn host_broker_connect_socket(
         pending_final_turn_id: .None,
         pending_final_to_seq: -1i64,
         pending_events: [],
+        pending_mcp_writes: [],
+        pending_mcp_closes: [],
         closed: false,
     }
     let side: Vec<DriverEvent> = []
@@ -677,6 +718,7 @@ pub fn host_broker_session_start(
     profile_id: Option<str>,
     persisted_remote_seq: Option<i64>,
     purpose_str: str,
+    mcp_bridges: Vec<(str, str)>,
     mut side_events: Vec<DriverEvent>,
 ) -> Result<(str, DriverCapabilities), str> needs { std.sys.Clock } {
     let w = std.json.Writer.with_capacity(512)
@@ -684,6 +726,17 @@ pub fn host_broker_session_start(
     w.field_str("hostId", req.host_id)
     w.field_str("runtimeId", req.runtime_id)
     if profile_id is .Some(pid) && !pid.is_empty() { w.field_str("profileId", pid) }
+    if !mcp_bridges.is_empty() {
+        w.key("mcpBridges")
+        w.begin_array()
+        for bi in 0..mcp_bridges.len() {
+            w.begin_object()
+            w.field_str("bridgeId", mcp_bridges[bi].0)
+            w.field_str("name", mcp_bridges[bi].1)
+            w.end_object()
+        }
+        w.end_array()
+    }
     w.key("options")
     w.begin_object()
     w.field_str("cwd", req.cwd)
@@ -755,6 +808,7 @@ pub fn host_broker_session_attach(
     w.field_i64("afterSeq", after_seq)
     w.field_str("hostId", host_id)
     w.field_str("runtimeId", runtime_id)
+    w.field_bool("claimBridges", true)
     w.key("expectedLaunch")
     w.begin_object()
     match expected_profile_id {
@@ -1304,6 +1358,9 @@ pub fn host_broker_reattach_local_dispatches(
                 mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
             )
         }
+        let att_trid = live.task_run_id.clone()
+        let att_sid = live.schedule_id.clone()
+        let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
         rt_put_session(mut rt, move live)
         attached_count += 1u64
     }

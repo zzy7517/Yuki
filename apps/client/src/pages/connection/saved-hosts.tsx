@@ -6,8 +6,14 @@ import { pairedHosts, canResumeSsh } from "../../services/remembered-host";
 import { selectDialCredential } from "../../services/relay-transport";
 import { Button, control, SmoothScroll } from "../../ui";
 
+function canDial({ relay }: PairedAddress): boolean {
+  return relay.url !== "" && selectDialCredential(relay)?.mode === "device";
+}
+
 export function createSavedHosts(): {
   saved: Signal<PairedAddress[]>;
+  available: () => PairedAddress[];
+  label: (address: HostAddress | null) => string;
   failed: Signal<boolean>;
 } {
   const host = useHost();
@@ -26,12 +32,17 @@ export function createSavedHosts(): {
         if (live) {
           failed.set(invalidKeys.length > 0);
           saved.set(
-            hosts.filter(
-              (item) =>
-                item.relay.relayHostId !== current?.relay?.relayHostId &&
-                ((local && canResumeSsh(item)) ||
-                  (!item.relay.pair && item.relay.url !== "")),
-            ),
+            hosts.filter((item) => {
+              const { relay } = item;
+              if (relay.relayHostId === current?.relay?.relayHostId) {
+                return false;
+              }
+              // Keep expired devices manageable, but never offer a bare invitation.
+              return (
+                (local && canResumeSsh(item)) ||
+                (relay.pair ? canDial(item) : relay.url !== "")
+              );
+            }),
           );
         }
       } catch {
@@ -43,19 +54,34 @@ export function createSavedHosts(): {
     }
     void load();
   });
-  return { saved, failed };
+  const available = (): PairedAddress[] =>
+    saved().filter((item) => canDial(item));
+  function label(address: HostAddress | null): string {
+    const relay = address?.relay;
+    if (!relay) {
+      return "";
+    }
+    const name = relay.hostName.trim();
+    const matches = (item: HostAddress | null): boolean =>
+      item?.relay?.hostName.trim() === name &&
+      item.relay.relayHostId !== relay.relayHostId;
+    if (
+      name &&
+      !matches(host.address()) &&
+      !saved().some((item) => matches(item))
+    ) {
+      return name;
+    }
+    return `${name || uiText("sshHostLabel")} · ${relay.relayHostId.slice(-8)}`;
+  }
+  return { saved, available, failed, label };
 }
 
 /** Offline there is no local Host to issue a new SSH grant. */
 export function SavedHosts(props: {
   onSelect: (address: HostAddress) => void;
 }): JSX.Element {
-  const { saved } = createSavedHosts();
-  const available = (): PairedAddress[] =>
-    saved().filter(
-      ({ relay }) =>
-        !relay.pair && relay.url !== "" && selectDialCredential(relay) !== null,
-    );
+  const { available } = createSavedHosts();
   return (
     <If when={available().length > 0}>
       <SmoothScroll style={{ flexShrink: 1, maxHeight: control.touch * 3 }}>

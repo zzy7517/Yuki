@@ -91,14 +91,14 @@ test("shouldShowLoadingSkeleton holds skeleton during desktop auto-start, deep-l
   ).toBe(false);
 });
 
-test("scannerDocument distinguishes local and Devbox codes and escapes HTML", () => {
+test("scannerDocument points to the shared host chooser and escapes HTML", () => {
   const defaultHtml = scannerDocument("/*jsqr*/", {
     title: connectionMessages.connectScanComputerCode[0],
     hint: connectionMessages.connectScannerPathHint[0],
     close: "Close",
   });
   expect(defaultHtml).toContain("Settings → Remote access");
-  expect(defaultHtml).toContain("Settings → Machines → ⋯ → Pair phone");
+  expect(defaultHtml).toContain("choose a host");
 
   const localizedHtml = scannerDocument("/*jsqr*/", {
     title: connectionMessages.connectScanComputerCode[1],
@@ -107,7 +107,7 @@ test("scannerDocument distinguishes local and Devbox codes and escapes HTML", ()
   });
   expect(localizedHtml).toContain("<strong>扫描电脑上的二维码</strong>");
   expect(localizedHtml).toContain("设置 → 手机远程连接");
-  expect(localizedHtml).toContain("设置 → 机器 → ⋯ → 配对手机");
+  expect(localizedHtml).toContain("选择要配对的主机");
   expect(localizedHtml).toContain('<button type="button">关闭</button>');
 
   const escaped = scannerDocument("/*jsqr*/", {

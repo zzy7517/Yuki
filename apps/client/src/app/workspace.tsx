@@ -129,6 +129,8 @@ import { Conversation } from "../pages/chat/conversation";
 import { GlobalLeaderHome } from "../pages/chat/global-leader-home";
 import { ConversationEmpty } from "../pages/chat/conversation-empty";
 import { ReconnectingBanner } from "../pages/connection/reconnecting-banner";
+import { connectionMode } from "../pages/connection/mode";
+import { PhoneHostSwitcher } from "../pages/settings/paired-hosts";
 import { More } from "../pages/more";
 import {
   lastChatAgent,
@@ -1394,12 +1396,13 @@ export function Workspace(props: {
     page() === "chat" && !settings() && (!phone() || mobileOpen());
   const visibleTaskId = (): string | undefined =>
     !settings() ? task() || undefined : undefined;
-  const listStatus = (): boolean =>
-    phone() &&
-    page() === "chat" &&
-    !settings() &&
-    !mobileOpen() &&
-    hasProjectChats(host);
+  const phoneChatList = (): boolean =>
+    phone() && page() === "chat" && !settings() && !mobileOpen();
+  const phoneHostMenu = (): boolean =>
+    phoneChatList() &&
+    connectionMode(platform.os) === "mobile-pair" &&
+    Boolean(host.address()?.relay);
+  const listStatus = (): boolean => phoneChatList() && hasProjectChats(host);
   // Reserve a row where the first control sits directly below the title.
   const taskStatus = (): boolean => page() === "tasks" && !settings();
   const moreStatus = (): boolean => phone() && page() === "more" && !settings();
@@ -1593,7 +1596,7 @@ export function Workspace(props: {
                       !(page() === "chat" && mobileOpen() && conversation())))
                 }
               >
-                <ReconnectingBanner phone={phone()} />
+                <ReconnectingBanner phone={phone()} inline={phoneHostMenu()} />
               </If>
               {/* Keep the current page and its draft mounted for Back. The outer flex wrapper holds
               the vertical space while desktop Settings is open so the bottom bar never jumps. */}
@@ -1677,6 +1680,9 @@ export function Workspace(props: {
                       }
                     >
                       <ChatList
+                        phoneTitle={
+                          phoneHostMenu() ? <PhoneHostSwitcher /> : undefined
+                        }
                         phoneStatus={listStatus() ? status : undefined}
                         width={
                           windowSize().width < sizes.wideListAt

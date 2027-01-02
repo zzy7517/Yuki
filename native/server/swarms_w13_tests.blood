@@ -496,7 +496,7 @@ test "W13-06 Req 3: lost-directory detection (deleted, replaced dev:ino, symlink
     }
 }
 
-test "W13-06 Req 4: owner-only coordinator actions reject paired devices & preserve 4 canonical client ops" {
+test "W13-06 Req 4: owner-only coordinator actions reject paired devices & preserve 5 canonical client ops" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("w13-06-sec")?
         defer tmp.close_quiet()
@@ -506,7 +506,7 @@ test "W13-06 Req 4: owner-only coordinator actions reject paired devices & prese
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
 
-        // Canonical client Wire op catalog exports exact 5 ops (4 P0 + swarms.list).
+        // Canonical client Wire op catalog exports exact 5 ops.
         assert domain_swarms_ops().len() == 5
 
         let paired = CallerContext.paired(2u64, "dev-phone-1", .ScopedBearer, .Some(["swarms.get", "swarms.post"]), .None, 4000)
@@ -809,5 +809,254 @@ test "0085 swarm/swarm_member/swarm_post normalized round-trip, retirement, and 
         host_sql_exec_1_text(db, "DELETE FROM swarm WHERE id = ?1;", "sw_0085_rt")?
         assert sw13_count_by_1(db, "SELECT COUNT(*) FROM swarm_member WHERE swarm_id = ?1;", "sw_0085_rt")? == 0
         assert sw13_count_by_1(db, "SELECT COUNT(*) FROM swarm_post WHERE swarm_id = ?1;", "sw_0085_rt")? == 0
+    }
+}
+
+test "Phase 0 Track B: §4.3 self-post cursor preserves unread inbound mentions while working" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-selfpost")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        sw13_seed_swarm_task_db(db, "task-selfpost-1", "Self Post Cursor Task", repo_dir, 9000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], repo_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-selfpost-1", .Some("trun-sp-1"), 9100) {
+            .Ok(st) => st,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let sw_id = bound.id.clone()
+        let sp = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "alpha", brief: .Some("Initial slice"), strict_names: true },
+            9200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let alpha_conv = sp.conversation_ids[0].clone()
+        // Brief #1 delivered -> alpha.last_read_seq == 1, alpha.running == true.
+        let st_pure = rt.subs.swarms.swarms[0].clone()
+        let alpha_read_before = for i in 0..st_pure.members.len() {
+            if st_pure.members[i].name == "alpha" { break st_pure.members[i].last_read_seq }
+        } else { -1i64 }
+        assert alpha_read_before == 1i64
+
+        // 1. Pure engine check: inbound mention #2 arrives while `alpha` is working (undelivered),
+        //    then `alpha` posts #3 (`@coordinator partial update`).
+        //    `alpha.last_read_seq` MUST stay 1 (NOT 3!) so #2 stays pending!
+        let (seq2, _) = swarm_append_post_full(mut st_pure, "coordinator", "@alpha please also handle edge case Z", ["alpha"], false, .None, "", 9250)
+        assert seq2 == 2i64
+        let (seq3, _) = swarm_append_post_full(mut st_pure, "alpha", "@coordinator partial update", ["coordinator"], false, .None, "", 9260)
+        assert seq3 == 3i64
+        let alpha_read_after_pure = for i in 0..st_pure.members.len() {
+            if st_pure.members[i].name == "alpha" { break st_pure.members[i].last_read_seq }
+        } else { -1i64 }
+        assert alpha_read_after_pure == 1i64
+        let pend = swarm_pending_for(st_pure, "alpha")
+        assert pend.len() == 1u64 && pend[0] == 2i64
+
+        // 2. Live `domain_swarms_member_post` check: seed undelivered #2 on board, then `alpha` posts #3 via `domain_swarms_member_post`.
+        //    #2 MUST NOT be swallowed — `alpha` receives #2 (`swarm_delivery.woke_at == 2`, message delivered to `alpha_conv`)!
+        let st_live = rt.subs.swarms.swarms[0].clone()
+        let (live_seq2, _) = swarm_append_post_full(mut st_live, "coordinator", "@alpha please also handle edge case Z", ["alpha"], false, .None, "", 9300)
+        assert live_seq2 == 2i64
+        rt.subs.swarms.register(st_live)
+        swarm_persist_state_tx(db, st_live, 9300)?
+
+        let post3 = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: alpha_conv.clone(), text: "@coordinator part 1 done" },
+            9350,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert post3.seq == 3i64
+        assert host_vec_contains_str(post3.wake_result.woken_members, "alpha")
+        assert sw13_count_by_2(db, "SELECT woke_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;", sw_id, alpha_conv)? == 2i64
+        let delivered_z = sw13_count_by_1(db, "SELECT COUNT(*) FROM message WHERE conversation_id = ?1 AND text LIKE '%edge case Z%';", alpha_conv)?
+        assert delivered_z == 1i64
+
+        // 3. Normal case: when NO unread mentions for `alpha` exist in `(last_read_seq, new_seq)`,
+        //    `alpha`'s self-post DOES advance `last_read_seq` to `new_seq`.
+        let st_norm = rt.subs.swarms.swarms[0].clone()
+        let (seq4, _) = swarm_append_post_full(mut st_norm, "coordinator", "general broadcast without mention", [], false, .None, "", 9400)
+        assert seq4 == 4i64
+        let (seq5, _) = swarm_append_post_full(mut st_norm, "alpha", "@coordinator all clear", ["coordinator"], false, .None, "", 9410)
+        assert seq5 == 5i64
+        let alpha_read_norm = for i in 0..st_norm.members.len() {
+            if st_norm.members[i].name == "alpha" { break st_norm.members[i].last_read_seq }
+        } else { -1i64 }
+        assert alpha_read_norm == 5i64
+    }
+}
+
+test "Phase 0 Track B: lifecycle helpers (mark_done_by_task, reopen_or_ensure_for_task, has_active_workers, sync_member_model) & enable_for_task eligibility" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-life-helpers")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        sw13_seed_swarm_task_db(db, "task-lh-1", "Lifecycle Helper Task", repo_dir, 10_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], repo_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-lh-1", .Some("trun-lh-1"), 10_100) {
+            .Ok(st) => st,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let sw_id = bound.id.clone()
+        let sp = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "alpha", brief: .Some("Do slice"), strict_names: true },
+            10_200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let alpha_conv = sp.conversation_ids[0].clone()
+
+        // 1. `domain_swarms_has_active_workers`: true while `alpha` has queued message (both cached and cold-DB cache miss!), false once done!
+        assert domain_swarms_has_active_workers(db, rt, "task-lh-1", 10_250)
+        let rt_cold = HostRuntimeState.new(false, .None, [], repo_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_cold) }
+        assert rt_cold.subs.swarms.swarms.is_empty()
+        assert domain_swarms_has_active_workers(db, rt_cold, "task-lh-1", 10_250)
+        assert rt_cold.subs.swarms.swarms.is_empty()
+        {
+            let up = db.prepare("UPDATE message SET status = 'done' WHERE conversation_id = ?1;")?
+            defer up.finalize_quiet()
+            up.bind_text(1, alpha_conv)?
+            let _ = up.step()?
+        }
+        assert !domain_swarms_has_active_workers(db, rt, "task-lh-1", 10_260)
+        assert !domain_swarms_has_active_workers(db, rt_cold, "task-lh-1", 10_260)
+
+        // 2. `domain_swarms_sync_member_model`: strips `<runtime>:` prefix and persists to SQLite across reload!
+        let synced_opt = domain_swarms_sync_member_model(db, mut rt, alpha_conv, "codex", .Some("codex:gpt-5.3"), 10_300)
+        assert synced_opt.is_some()
+        rt.subs.swarms.swarms.clear()
+        domain_swarms_restore_from_db(db, mut rt)
+        let alpha_model_after: Option<str> = for mi in 0..rt.subs.swarms.swarms[0].members.len() {
+            if rt.subs.swarms.swarms[0].members[mi].name == "alpha" { break rt.subs.swarms.swarms[0].members[mi].model.clone() }
+        } else { .None }
+        assert alpha_model_after == .Some("gpt-5.3")
+
+        // Clearing override (`.None`) falls back to agent's configured model (`acp-default`).
+        let cleared_opt = domain_swarms_sync_member_model(db, mut rt, alpha_conv, "codex", .None, 10_310)
+        assert cleared_opt.is_some()
+        let alpha_model_default: Option<str> = for mi in 0..rt.subs.swarms.swarms[0].members.len() {
+            if rt.subs.swarms.swarms[0].members[mi].name == "alpha" { break rt.subs.swarms.swarms[0].members[mi].model.clone() }
+        } else { .None }
+        assert alpha_model_default == .Some("acp-default")
+
+        // 3. `domain_swarms_mark_done_by_task`: sets `done_*`, cancels pending waiters, stops workers WITHOUT killing/retiring!
+        domain_swarms_register_waiter(mut rt, SwarmWaiter {
+            waiter_id: "w-lh-1",
+            swarm_id: sw_id.clone(),
+            conversation_id: alpha_conv.clone(),
+            member_name: "alpha",
+            session_id: "sess-lh-alpha",
+            bridge_id: "mcp-sess-lh-alpha",
+            rpc_id_raw: "99",
+            since: 0i64,
+            mentions_only: true,
+            deadline_ms: 99_999i64,
+        })
+        let .Some(done_st) = domain_swarms_mark_done_by_task(db, mut rt, "task-lh-1", "Shipped cleanly", 10_400) else {
+            fail ServerError.Assertion { detail: "mark_done_by_task returned None" }
+        }
+        assert done_st.id == sw_id
+        assert done_st.done_seq.is_some()
+        assert done_st.done_summary == .Some("Shipped cleanly")
+        assert done_st.paused && !done_st.retired
+        let alpha_killed_after_done = for mi in 0..done_st.members.len() {
+            if done_st.members[mi].name == "alpha" { break done_st.members[mi].killed }
+        } else { true }
+        assert !alpha_killed_after_done
+        assert sw13_count_by_1(db, "SELECT archived FROM conversation WHERE id = ?1;", alpha_conv)? == 0i64
+        assert rt.subs.swarms.waiters.is_empty()
+        assert rt.subs.swarms.resolved_waiters.len() == 1u64
+        assert rt.subs.swarms.resolved_waiters[0].cancelled
+
+        // 4. `domain_swarms_reopen_or_ensure_for_task`: reopens non-retired Swarm preserving same `sw_id` & workers!
+        let .Some(reopened_st) = domain_swarms_reopen_or_ensure_for_task(db, mut rt, "task-lh-1", 10_500) else {
+            fail ServerError.Assertion { detail: "reopen_or_ensure_for_task returned None" }
+        }
+        assert reopened_st.id == sw_id
+        assert reopened_st.done_seq.is_none() && reopened_st.done_summary.is_none()
+        assert !reopened_st.paused && !reopened_st.retired
+
+        // After retiring, `reopen_or_ensure_for_task` creates a FRESH Swarm for the active `execution_mode = 'swarm'` task!
+        let _ = match domain_swarms_retire_by_task(db, mut rt, "task-lh-1", "Retired", 10_600) {
+            .Ok(v) => v,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let .Some(fresh_st) = domain_swarms_reopen_or_ensure_for_task(db, mut rt, "task-lh-1", 10_700) else {
+            fail ServerError.Assertion { detail: "reopen_or_ensure_for_task after retire returned None" }
+        }
+        assert fresh_st.id != sw_id && !fresh_st.retired && fresh_st.done_seq.is_none()
+
+        // 5. `domain_swarms_enable_for_task` unified `isTaskSwarmSwitchable` + fallback CWD for `backlog`/`later` tasks:
+        //    (a) `backlog` task in a project with NO `project_directory` row falls back to `rt.subs.default_cwd` and succeeds!
+        db.exec(
+            "INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at)
+               VALUES ('proj-nocwd', 'local', 'primary', 'No Dir Project', 'project', 10800, 10800);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-backlog-fb', 'Backlog Fallback', 'desc', 'backlog', 'agent-w13', 'proj-nocwd', 'worktree', 'single', 10800, 10800);",
+        )?
+        let bl_sw = match domain_swarms_enable_for_task(db, mut rt, "task-backlog-fb", 10_810) {
+            .Ok(st) => st,
+            .Err((_, m)) => fail ServerError.Assertion { detail: "backlog enableSwarm failed: $m" },
+        }
+        assert bl_sw.task_cwd == repo_dir
+
+        //    (b) Task with a CANCELLED regular child task MUST be rejected (`swarm_not_eligible`)!
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-parent-cancel', 'Parent With Cancelled Child', 'desc', 'todo', 'agent-w13', 'proj-w13', 'local', 'single', 10820, 10820);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, parent_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-child-cancelled', 'Cancelled Subtask', 'desc', 'cancelled', 'agent-w13', 'proj-w13', 'task-parent-cancel', 'local', 'single', 10821, 10821);",
+        )?
+        let rej_cancel_child = domain_swarms_enable_for_task(db, mut rt, "task-parent-cancel", 10_825)
+        assert rej_cancel_child is .Err(("swarm_not_eligible", _))
+
+        //    (c) Task whose ONLY child is its own Bug Review subtask IS eligible!
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-has-br', 'Task With Own BR', 'desc', 'todo', 'agent-w13', 'proj-w13', 'local', 'single', 10830, 10830);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, parent_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-own-br-child', 'BR Subtask', 'desc', 'in_progress', 'agent-w13', 'proj-w13', 'task-has-br', 'local', 'single', 10831, 10831);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, review_task_id, updated_at)
+               VALUES ('task-has-br', '{}', 'agent-w13', 'reviewing', 1, 2, 'task-own-br-child', 10832);",
+        )?
+        let ok_br_parent = domain_swarms_enable_for_task(db, mut rt, "task-has-br", 10_835)
+        assert ok_br_parent.is_ok()
+
+        //    (d) Task assigned to a `system_role` agent or archived project is rejected (`swarm_not_eligible`)!
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, model, system_role, created_at, updated_at)
+               VALUES ('agent-leader-sys', 'Leader', 'codex', 'acp-default', 'global_leader', 10840, 10840);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-sys-agent', 'Leader Owned Task', 'desc', 'todo', 'agent-leader-sys', 'proj-w13', 'local', 'single', 10841, 10841);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at)
+               VALUES ('proj-arch-sw', 'local', 'primary', 'Archived Proj', 'project', 1, 10842, 10842);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-arch-proj', 'Archived Proj Task', 'desc', 'todo', 'agent-w13', 'proj-arch-sw', 'local', 'single', 10843, 10843);",
+        )?
+        assert domain_swarms_enable_for_task(db, mut rt, "task-sys-agent", 10_845) is .Err(("swarm_not_eligible", _))
+        assert domain_swarms_enable_for_task(db, mut rt, "task-arch-proj", 10_846) is .Err(("swarm_not_eligible", _))
     }
 }

@@ -906,3 +906,225 @@ test "PM 248: remote workspace status envelope unwrap, legacy bare fallback, and
         assert w2.local && w2.path == repo
     }
 }
+
+test "Phase 0 Track D: git.run limitMs & rws_handle_git_run <-> dsw_parse_git_remote_reply contract + dsw_is_primary_machine" {
+    provide { std.sys.Host, PtyFfi, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-trackd-git")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        let non_repo = std.path.join(root, "plain")
+        w3b1a_git_init_repo(repo)?
+        std.sys.Fs.make_dir_all(non_repo)?
+
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+
+        // 1. Remote git params MUST send `"limitMs"` (not `"timeoutMs"`).
+        let params_ok = dsw_encode_git_remote_params(["rev-parse", "--show-toplevel"], repo, 15_000u64)
+        assert dws_contains_substr(params_ok, "\"limitMs\":15000")
+        assert !dws_contains_substr(params_ok, "\"timeoutMs\"")
+
+        // 2. Live `git.run` code:0 -> parsed `ok: true, refused: false`.
+        let r1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"git.run\",\"params\":$params_ok}")?
+        let .Some(res1) = dpl_json_extract_raw_field(r1, "result") else { assert false; return }
+        let out1 = dsw_parse_git_remote_reply(res1)
+        assert out1.ok
+        assert !out1.refused
+        assert dws_contains_substr(out1.stdout, "repo")
+
+        // 3. Live `git.run` code:128 on non-git dir -> parsed `ok: false, refused: true`.
+        let params_128 = dsw_encode_git_remote_params(["rev-parse", "--show-toplevel"], non_repo, 15_000u64)
+        let r2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"git.run\",\"params\":$params_128}")?
+        let .Some(res2) = dpl_json_extract_raw_field(r2, "result") else { assert false; return }
+        let out2 = dsw_parse_git_remote_reply(res2)
+        assert !out2.ok
+        assert out2.refused
+        assert !out2.stderr.is_empty()
+
+        // 4. Live `git.run` `limitMs` enforcement -> `timedOut: true` (revert to `timeoutMs` fails!).
+        let slow_bin = std.path.join(root, "slow-bin")
+        std.sys.Fs.make_dir_all(slow_bin)?
+        w3b1a_write_exec(std.path.join(slow_bin, "git"), "#!/bin/sh\nsleep 2\n")?
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        remote.login_env.overlay.insert("PATH", "$slow_bin:$cur_path")
+        let params_to = dsw_encode_git_remote_params(["status"], repo, 150u64)
+        let r3 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"git.run\",\"params\":$params_to}")?
+        let .Some(res3) = dpl_json_extract_raw_field(r3, "result") else { assert false; return }
+        assert dws_contains_substr(res3, "\"timedOut\":true")
+        let out3 = dsw_parse_git_remote_reply(res3)
+        assert !out3.ok
+        assert !out3.refused
+        assert dws_contains_substr(out3.stderr, "timed out")
+
+        // 5. Live `git.run` with git absent from PATH -> `missing: true`.
+        let empty_bin = std.path.join(root, "empty-bin")
+        std.sys.Fs.make_dir_all(empty_bin)?
+        remote.login_env.overlay.insert("PATH", empty_bin.clone())
+        let params_miss = dsw_encode_git_remote_params(["status"], repo, 5_000u64)
+        let r4 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"git.run\",\"params\":$params_miss}")?
+        let .Some(res4) = dpl_json_extract_raw_field(r4, "result") else { assert false; return }
+        assert dws_contains_substr(res4, "\"missing\":true")
+        let out4 = dsw_parse_git_remote_reply(res4)
+        assert !out4.ok
+        assert !out4.refused
+        assert dws_contains_substr(out4.stderr, "not installed")
+
+        // 6. `tooMuch: true` and malformed replies fail closed.
+        let tm = dsw_parse_git_remote_reply("{\"code\":null,\"stdout\":\"\",\"stderr\":\"\",\"timedOut\":false,\"tooMuch\":true,\"missing\":false,\"ms\":5}")
+        assert !tm.ok && !tm.refused && dws_contains_substr(tm.stderr, "limit")
+        let empty_obj = dsw_parse_git_remote_reply("{}")
+        assert !empty_obj.ok && !empty_obj.refused
+        let bad_json = dsw_parse_git_remote_reply("not-json")
+        assert !bad_json.ok && !bad_json.refused
+
+        // 7. `dsw_is_primary_machine` normalizes empty, `"primary"`, primary UUID, and rejects SSH machine IDs.
+        let db = SqliteDb.open(std.path.join(root, "swarm-mach.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        db.exec(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM machine;
+             INSERT INTO machine(id,kind,name,status,created_at) VALUES('mach-prim-uuid','primary','Local','online',1),('mach-ssh-1','ssh','Devbox','online',2);",
+        )?
+        assert dsw_is_primary_machine(db, "")
+        assert dsw_is_primary_machine(db, "primary")
+        assert dsw_is_primary_machine(db, "mach-prim-uuid")
+        assert !dsw_is_primary_machine(db, "mach-ssh-1")
+    }
+}
+
+test "Phase 0 Track D: places.serve statDir and removeSwarmWorkdir confinement & (dev, ino) safety" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-trackd-places")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let (state, drivers, remote, cli) = w3b1a_make_broker(root)
+        defer remote_shutdown_all_ptys(move remote)
+        defer drivers.shutdown_all(mut state.driver_registry)
+        // Pin remote daemon HOME inside isolated TempDir (never touches live `$HOME` or `~/.yuki`).
+        remote.login_env.overlay.insert("HOME", root.clone())
+
+        let real_dir = std.path.join(root, "real-dir")
+        std.sys.Fs.make_dir_all(real_dir)?
+        let sym_dir = std.path.join(root, "sym-dir")
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+        let plain_file = std.path.join(root, "plain.txt")
+        std.sys.Fs.write(plain_file, std.bytes.of_str("hello"))?
+        let missing_dir = std.path.join(root, "does-not-exist")
+
+        // 1. `places.serve` `op: "statDir"` on real dir matches local `(dev, ino)`.
+        let .Some(local_id) = swarm_read_dir_identity(real_dir) else { assert false; return }
+        let sd1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"places.serve\",\"params\":{\"callId\":\"sd1\",\"op\":{\"op\":\"statDir\",\"path\":${std.json.encode<str>(real_dir)}}}}")?
+        assert dws_contains_substr(sd1, "\"ok\":true")
+        let .Some(sd1_res) = dpl_json_extract_raw_field(sd1, "result") else { assert false; return }
+        let .Some(sd1_val) = dpl_json_extract_raw_field(sd1_res, "value") else { assert false; return }
+        let .Some(st1) = dsw_parse_stat_dir_value(sd1_val) else { assert false; return }
+        assert st1.exists && st1.is_dir && !st1.is_symlink
+        assert st1.identity == .Some(local_id)
+        assert st1.real_path.is_some()
+
+        // 2. `statDir` on symlink (including trailing slash) reports `isSymlink: true, isDir: false, dev/ino: null`.
+        let sd2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"places.serve\",\"params\":{\"callId\":\"sd2\",\"op\":{\"op\":\"statDir\",\"path\":${std.json.encode<str>("$sym_dir/")}}}}")?
+        let .Some(sd2_res) = dpl_json_extract_raw_field(sd2, "result") else { assert false; return }
+        let .Some(sd2_val) = dpl_json_extract_raw_field(sd2_res, "value") else { assert false; return }
+        let .Some(st2) = dsw_parse_stat_dir_value(sd2_val) else { assert false; return }
+        assert st2.exists && !st2.is_dir && st2.is_symlink && st2.identity.is_none()
+
+        // 3. `statDir` on missing path and regular file.
+        let sd3 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"places.serve\",\"params\":{\"callId\":\"sd3\",\"op\":{\"op\":\"statDir\",\"path\":${std.json.encode<str>(missing_dir)}}}}")?
+        let .Some(sd3_res) = dpl_json_extract_raw_field(sd3, "result") else { assert false; return }
+        let .Some(sd3_val) = dpl_json_extract_raw_field(sd3_res, "value") else { assert false; return }
+        let .Some(st3) = dsw_parse_stat_dir_value(sd3_val) else { assert false; return }
+        assert !st3.exists && !st3.is_dir && !st3.is_symlink && st3.identity.is_none()
+
+        let sd4 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"places.serve\",\"params\":{\"callId\":\"sd4\",\"op\":{\"op\":\"statDir\",\"path\":${std.json.encode<str>(plain_file)}}}}")?
+        let .Some(sd4_res) = dpl_json_extract_raw_field(sd4, "result") else { assert false; return }
+        let .Some(sd4_val) = dpl_json_extract_raw_field(sd4_res, "value") else { assert false; return }
+        let .Some(st4) = dsw_parse_stat_dir_value(sd4_val) else { assert false; return }
+        assert st4.exists && !st4.is_dir && !st4.is_symlink
+
+        // 4. `places.serve` `op: "removeSwarmWorkdir"` confinement, symlink rejection, `(dev, ino)` guard, and valid clone removal.
+        let src_repo = std.path.join(root, "src-repo")
+        w3b1a_git_init_repo(src_repo)?
+        let swarms_root = std.path.join(std.path.join(root, ".yuki-remote"), "swarms")
+        let work_dir = std.path.join(std.path.join(swarms_root, "sw_abcdef0123"), "work")
+        std.sys.Fs.make_dir_all(work_dir)?
+
+        // Create a real git clone under `<home>/.yuki-remote/swarms/sw_abcdef0123/work/worker-clone`.
+        let valid_clone = std.path.join(work_dir, "worker-clone")
+        let cl_out = ws_git_run(work_dir, ["clone", "--local", "--no-hardlinks", "--", src_repo.clone(), valid_clone.clone()], 15_000)?
+        assert cl_out.ok
+        assert std.sys.Fs.exists(std.path.join(valid_clone, "README.md"))?
+
+        // Create a protected dir to verify `(dev, ino)` mismatch preservation.
+        let keep_dir = std.path.join(work_dir, "worker-keep")
+        std.sys.Fs.make_dir_all(std.path.join(keep_dir, "sub"))?
+        std.sys.Fs.write(std.path.join(keep_dir, "keep.txt"), std.bytes.of_str("do-not-delete"))?
+
+        // Create outside victim + symlink member + symlink parent (`work` -> victim).
+        let outside_victim = std.path.join(root, "outside-victim")
+        std.sys.Fs.make_dir_all(outside_victim)?
+        std.sys.Fs.write(std.path.join(outside_victim, "precious.txt"), std.bytes.of_str("safe"))?
+        let sym_member = std.path.join(work_dir, "worker-sym")
+        std.sys.Fs.symlink(outside_victim, sym_member)?
+        let sym_swarm = std.path.join(swarms_root, "sw_symwork001")
+        std.sys.Fs.make_dir_all(sym_swarm)?
+        let sym_work = std.path.join(sym_swarm, "work")
+        std.sys.Fs.symlink(outside_victim, sym_work)?
+
+        // 4a. Reject outside `.yuki-remote/swarms/` and wrong depth (`work/`, `worker-keep/sub`).
+        let rm_out = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm1\",\"op\":${dsw_encode_remove_swarm_workdir_op(outside_victim, .None)}}}")?
+        assert dws_contains_substr(rm_out, "\"ok\":false") && dws_contains_substr(rm_out, "\"bad_path\"")
+        assert std.sys.Fs.exists(std.path.join(outside_victim, "precious.txt"))?
+
+        let rm_parent = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm2\",\"op\":${dsw_encode_remove_swarm_workdir_op(work_dir, .None)}}}")?
+        assert dws_contains_substr(rm_parent, "\"ok\":false") && dws_contains_substr(rm_parent, "\"bad_path\"")
+
+        let rm_sub = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm3\",\"op\":${dsw_encode_remove_swarm_workdir_op(std.path.join(keep_dir, "sub"), .None)}}}")?
+        assert dws_contains_substr(rm_sub, "\"ok\":false") && dws_contains_substr(rm_sub, "\"bad_path\"")
+
+        // 4b. Reject `..` traversal.
+        let dotdot_path = "$work_dir/../work/worker-keep"
+        let rm_dot = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm4\",\"op\":${dsw_encode_remove_swarm_workdir_op(dotdot_path, .None)}}}")?
+        assert dws_contains_substr(rm_dot, "\"ok\":false") && dws_contains_substr(rm_dot, "\"bad_path\"")
+        assert std.sys.Fs.exists(std.path.join(keep_dir, "keep.txt"))?
+
+        // 4c. Reject symlink member AND symlink `work` parent; victim stays intact!
+        let rm_sym1 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm5\",\"op\":${dsw_encode_remove_swarm_workdir_op(sym_member, .None)}}}")?
+        assert dws_contains_substr(rm_sym1, "\"ok\":false") && dws_contains_substr(rm_sym1, "\"bad_path\"")
+        assert std.sys.Fs.exists(std.path.join(outside_victim, "precious.txt"))?
+
+        let rm_sym2 = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm6\",\"op\":${dsw_encode_remove_swarm_workdir_op(std.path.join(sym_work, "child"), .None)}}}")?
+        assert dws_contains_substr(rm_sym2, "\"ok\":false") && dws_contains_substr(rm_sym2, "\"bad_path\"")
+        assert std.sys.Fs.exists(std.path.join(outside_victim, "precious.txt"))?
+
+        // 4d. `(dev, ino)` mismatch preserves directory (`removed: false, status: "identity_mismatch"`).
+        let wrong_id = SwarmDirIdentity { dev: 999_999u64, ino: 888_888u64 }
+        let rm_mis = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm7\",\"op\":${dsw_encode_remove_swarm_workdir_op(keep_dir, .Some(wrong_id))}}}")?
+        assert dws_contains_substr(rm_mis, "\"ok\":true")
+        assert dws_contains_substr(rm_mis, "\"removed\":false")
+        assert dws_contains_substr(rm_mis, "\"status\":\"identity_mismatch\"")
+        assert std.sys.Fs.exists(std.path.join(keep_dir, "keep.txt"))?
+
+        // 4e. Valid remote `branch` clone with matching `(dev, ino)` from `statDir` is removed cleanly!
+        let sd_cl = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"places.serve\",\"params\":{\"callId\":\"sd-cl\",\"op\":{\"op\":\"statDir\",\"path\":${std.json.encode<str>(valid_clone)}}}}")?
+        let .Some(sd_cl_res) = dpl_json_extract_raw_field(sd_cl, "result") else { assert false; return }
+        let .Some(sd_cl_val) = dpl_json_extract_raw_field(sd_cl_res, "value") else { assert false; return }
+        let .Some(st_cl) = dsw_parse_stat_dir_value(sd_cl_val) else { assert false; return }
+        let .Some(clone_id) = st_cl.identity else { assert false; return }
+
+        let rm_ok = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm8\",\"op\":${dsw_encode_remove_swarm_workdir_op(valid_clone, .Some(clone_id))}}}")?
+        assert dws_contains_substr(rm_ok, "\"ok\":true")
+        assert dws_contains_substr(rm_ok, "\"removed\":true")
+        assert dws_contains_substr(rm_ok, "\"status\":\"removed\"")
+        assert !(std.sys.Fs.exists(valid_clone)?)
+
+        // 4f. Repeating removal on already-deleted valid path returns `removed: false, status: "not_found"`.
+        let rm_again = w3b1a_rpc(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"places.serve\",\"params\":{\"callId\":\"rm9\",\"op\":${dsw_encode_remove_swarm_workdir_op(valid_clone, .None)}}}")?
+        assert dws_contains_substr(rm_again, "\"ok\":true")
+        assert dws_contains_substr(rm_again, "\"removed\":false")
+        assert dws_contains_substr(rm_again, "\"status\":\"not_found\"")
+    }
+}

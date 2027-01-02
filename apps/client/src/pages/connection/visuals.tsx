@@ -44,9 +44,9 @@ const headlineWidth = 320;
 export function ConnectionIntro(): JSX.Element {
   return (
     <View style={{ gap: space[12] }}>
-      <Label variant="subtitle">{uiText("connectToOneHostReachEvery")}</Label>
+      <Label variant="subtitle">{uiText("connectPairTitle")}</Label>
       <Label variant="small" tone="muted">
-        {uiText("thePhoneIsOnlyAScreen")}
+        {uiText("connectPairInstructions")}
       </Label>
     </View>
   );

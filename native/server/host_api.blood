@@ -81,6 +81,8 @@ priv struct HostRemoteBridge {
     pending_final_turn_id: Option<str>
     pending_final_to_seq: i64
     pending_events: Vec<DriverEvent>
+    pending_mcp_writes: Vec<(str, str)> = []
+    pending_mcp_closes: Vec<str> = []
     exited: bool
 }
 
@@ -134,6 +136,7 @@ priv struct HostLiveSession {
     is_draining_gen: bool = false
     reply_fold: HostReplyFoldState = HostReplyFoldState.new()
     mcp_server: Option<HostMcpServer> = .None
+    pub mcp_role: Option<HostSessionMcpRole> = .None
     schedule_workspace: Option<DschedPreparedWorkspace> = .None
     schedule_deadline_ms: Option<i64> = .None
     pending_facts_snaps: Vec<DtFactsCursorSnap> = []
@@ -231,6 +234,7 @@ pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
     !rt.sessions.is_empty()
         || !rt.recovered_events.is_empty()
         || !rt.away_replies.pending.is_empty()
+        || !rt.subs.swarms.resolved_waiters.is_empty()
         || rt.subs.has_active_ptys()
 }
 
@@ -1217,6 +1221,14 @@ priv fn api_open_live_session(
     let is_draining_gen = false
     let inline_inst: Option<str> = .None
 
+    let mcp_role = host_api_resolve_session_mcp_role(
+        db, purpose, active_row.conversation_id.clone(), active_row.task_id.clone(), task_run_id, schedule_id,
+    )
+    let broker_mcp_bridges: Vec<(str, str)> = if mcp_role != .Naming && mcp_role != .Schedule {
+        [("mcp-${active_row.id}", "yuki")]
+    } else {
+        []
+    }
     if active_row.conversation_id is .Some(cid) { rt.retirement.begin_open(cid) }
     host_broker_ensure_initialized(mut rt.local_broker)
     let broker_backend: Option<HostLiveBackend> = if rt.local_broker.enabled {
@@ -1224,7 +1236,7 @@ priv fn api_open_live_session(
             .Ok((bconn, gen_fp)) => {
                 let b_side: Vec<DriverEvent> = []
                 match host_broker_session_start(
-                    mut bconn, open_req.clone_req(), program, args, profile_id, active_row.remote_seq, purpose_str, mut b_side,
+                    mut bconn, open_req.clone_req(), program, args, profile_id, active_row.remote_seq, purpose_str, broker_mcp_bridges, mut b_side,
                 ) {
                     .Ok((bnid, bcaps)) => {
                         for ev in move b_side { bconn.pending_events.push(move ev) }
@@ -1362,7 +1374,7 @@ priv fn api_open_live_session(
 
     let init_rseq = active_row.remote_seq ?? 0
     let init_useq = active_row.usage_seq ?? init_rseq
-    HostLiveSession {
+    let live = HostLiveSession {
         session_id: active_row.id.clone(),
         conversation_id: match active_row.conversation_id { .Some(c) => .Some(c.clone()), .None => .None },
         task_id: match active_row.task_id { .Some(t) => .Some(t.clone()), .None => .None },
@@ -1405,6 +1417,10 @@ priv fn api_open_live_session(
             last_status: "completed", last_error: .None,
         },
     }
+    let att_trid = live.task_run_id.clone()
+    let att_sid = live.schedule_id.clone()
+    let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
+    move live
 }
 
 /// Enforces `TurnFence` (`host_epoch`, `session_id`, `turn_gen`, `run_token`) + `conn_gen`
@@ -1518,6 +1534,7 @@ pub fn host_api_reattach_remote_dispatches(
         aw.field_i64("afterSeq", from_seq)
         aw.field_str("hostId", srow.id)
         aw.field_str("runtimeId", srow.runtime)
+        aw.field_bool("claimBridges", true)
         aw.end_object()
         let replay_evs: Vec<DriverEvent> = []
         let att_raw = match api_remote_rpc_call(mut bridge, "session.attach", aw.finish(), srow.id, 10_000u64, mut replay_evs) {
@@ -1655,6 +1672,9 @@ pub fn host_api_reattach_remote_dispatches(
                 mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
             )
         }
+        let att_trid = live.task_run_id.clone()
+        let att_sid = live.schedule_id.clone()
+        let _ = host_api_attach_session_mcp(db, mut rt, mut live, purpose, att_trid, att_sid)
         rt_put_session(mut rt, move live)
     }
     let live_ids: Set<str> = Set.new()

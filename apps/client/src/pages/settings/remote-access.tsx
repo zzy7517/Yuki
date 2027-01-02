@@ -1,3 +1,5 @@
+import { sshUp, useSshHosts } from "../../services/ssh-hosts";
+import { DevboxPairRow } from "./ssh/devbox-pairing";
 import { PairedHosts } from "./paired-hosts";
 import type {
   RelayDeviceView,
@@ -5,7 +7,7 @@ import type {
   RelayStatusView,
 } from "@yuki/client-contracts";
 import { PairingQr } from "./pairing-qr";
-import { cleanup, effect, signal, View, type JSX } from "nsh";
+import { cleanup, computed, effect, signal, View, type JSX } from "nsh";
 
 import { EmptyState } from "../../components/empty-state";
 
@@ -56,6 +58,12 @@ export function RemoteAccessSettings(props: {
 }): JSX.Element {
   const host = useHost();
   const c = colors();
+  const sshHosts = useSshHosts();
+  const remotes = computed(() =>
+    host.address()?.local === true && host.can("relay.devboxPair")
+      ? sshHosts().filter((item) => sshUp(item))
+      : [],
+  );
   const canConfigure = (): boolean => host.can("relay.configure");
   const canStartLocal = (): boolean => host.can("relay.startLocal");
   const canPair = (): boolean => host.can("relay.createPairingCode");
@@ -305,8 +313,19 @@ export function RemoteAccessSettings(props: {
             <If when={props.phone}>
               <PairedHosts phone={props.phone} />
             </If>
+            <If when={remotes().length > 0}>
+              <SettingGroup title={uiText("devboxRemoteHosts")}>
+                <Each of={remotes()} key={(item) => item.id}>
+                  {(item) => <DevboxPairRow item={item()} />}
+                </Each>
+              </SettingGroup>
+            </If>
             <SettingGroup
-              title={uiText("relayPairingGroup")}
+              title={uiText(
+                remotes().length > 0
+                  ? "sshHostThisComputer"
+                  : "relayPairingGroup",
+              )}
               testID="relay-connection-group"
             >
               <If when={canStartLocal() && canConfigure() && canPair()}>

@@ -1502,7 +1502,8 @@ pub struct HostTaskBriefingOpts {
     pub is_layerfs: Option<bool> = .None
 }
 
-/// Full `TaskBriefing` assembly (`apps/host/src/tasks/briefing.ts` + `M-066` + `M-094` + `M-104`).
+/// Full `TaskBriefing` assembly (`apps/host/src/tasks/briefing.ts` + `M-066` + `M-094` + `M-104`),
+/// also returning `inject_swarm_skill` so callers persist `coordinator_skill_injected` after dispatch.
 pub fn host_build_task_briefing(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1514,7 +1515,7 @@ pub fn host_build_task_briefing(
     extra_words: Option<str>,
     memory_note_override: Option<str>,
     now_ms: i64,
-) -> (str, Vec<AcpImageBlock>, Vec<(str, str)>, str) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ServerError } {
+) -> (str, Vec<AcpImageBlock>, Vec<(str, str)>, str, bool) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ServerError } {
     let is_review = opts.is_review
     let carries_on = opts.carries_on
     let ts = db.prepare(
@@ -1528,7 +1529,7 @@ pub fn host_build_task_briefing(
     ts.bind_text(1, task_id)?
     if ts.step()? is .Done {
         let fb = match extra_words { .Some(w) => w.clone(), .None => "" }
-        return (fb, [], [], "off")
+        return (fb, [], [], "off", false)
     }
     let tnum = ts.column_i64(0)
     let ttitle = ts.column_text(1)?
@@ -1597,7 +1598,8 @@ pub fn host_build_task_briefing(
         sections.push("Open get_task and answer the latest request on the task timeline.")
     }
 
-    if !is_review && is_swarm && !carries_on {
+    let inject_swarm_skill = !is_review && is_swarm && domain_swarms_needs_coordinator_skill(db, mut rt, task_id)
+    if inject_swarm_skill {
         sections.push("## Swarm Coordinator Mode\n\n$SWARM_COORDINATOR_SKILL")
     }
 
@@ -1654,7 +1656,7 @@ pub fn host_build_task_briefing(
         if i > 0u64 { out.push_str("\n\n") }
         out.push_str(sections[i])
     }
-    (out.into_str_lossy(), images, extra_env, rust_res.signature)
+    (out.into_str_lossy(), images, extra_env, rust_res.signature, inject_swarm_skill)
 }
 
 /// Resolves a remote machine schedule directory (moved from `host_api_turns.blood` to keep it <= 1,800 lines).
