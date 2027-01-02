@@ -260,6 +260,38 @@ describe("sysmon Wasm sessionCounters", () => {
     expect(agg[0]?.count).toBe(1);
     expect(agg[1]?.count).toBe(0);
   });
+
+  it("zeroes unused output words and fails closed on empty or truncated buffers without trapping", () => {
+    // First populate the pooled Wasm heap with non-zero bytes.
+    const dirty = aggregateSessions(entries, [{ rootPids: [200] }]);
+    expect(dirty[0]?.cpuTimeMicros).toBe(4150);
+
+    // Root-resolution mode (daemon > 0) must zero out[j*4+1..3] deterministically.
+    const data = encodeTable(entries, 3);
+    data[data.length - 3] = 202n;
+    data[data.length - 2] = 0n;
+    data[data.length - 1] = 0n;
+    const rawOut = sessionCounters(data, 100, 1);
+    expect([...rawOut]).toEqual([200n, 0n, 0n, 0n]);
+
+    // Empty data, overflowing row count, and truncated query root list must not trap.
+    expect([...sessionCounters(new BigUint64Array(0), 0, 1)]).toEqual([
+      0n,
+      0n,
+      0n,
+      0n,
+    ]);
+    expect([...sessionCounters(new BigUint64Array([999_999n]), 0, 1)]).toEqual([
+      0n,
+      0n,
+      0n,
+      0n,
+    ]);
+    // 0 rows, query claims 10 explicit roots but none follow.
+    expect([
+      ...sessionCounters(new BigUint64Array([0n, 200n, 0n, 10n]), 0, 1),
+    ]).toEqual([0n, 0n, 0n, 0n]);
+  });
 });
 
 describe("sysmon Wasm cpuCores", () => {
@@ -271,10 +303,17 @@ describe("sysmon Wasm cpuCores", () => {
     expect(cpuCores(3000, 2000, 4)).toBe(4);
     // Logical core count floor is 1
     expect(cpuCores(500, 1000, 0)).toBe(0.5);
-    // Invalid negative busy or non-positive total returns null
+    // Invalid negative busy, non-positive total, or non-finite inputs return null
     expect(cpuCores(-1, 1000, 4)).toBeNull();
     expect(cpuCores(100, 0, 4)).toBeNull();
     expect(cpuCores(100, -5, 4)).toBeNull();
+    expect(cpuCores(Number.NaN, 1000, 4)).toBeNull();
+    expect(cpuCores(100, Number.NaN, 4)).toBeNull();
+    expect(
+      cpuCores(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, 4),
+    ).toBeNull();
+    expect(cpuCores(0, 1000, Number.POSITIVE_INFINITY)).toBe(0);
+    expect(cpuCores(500, 1000, Number.NaN)).toBe(0.5);
   });
 });
 

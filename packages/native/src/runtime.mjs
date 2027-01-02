@@ -235,7 +235,8 @@ export function quoteUsage(tokens, rates, reported) {
     typeof reported === "number" ? reported : -1,
     Number(rates !== undefined),
   );
-  return { cost: out[0], cacheSavings: out[1], priceKnown: out[2] === 1 };
+  const after = usageValues();
+  return { cost: after[0], cacheSavings: after[1], priceKnown: after[2] === 1 };
 }
 
 export const { counterReset, counterDiff, aggregateUsageBatch } =
@@ -268,8 +269,9 @@ function transition(state, fn, ...args) {
   }
   view.set(state);
   const code = fn(view.byteOffset, state.length, ...args);
+  const after = transitionState();
   for (let i = 0; i < state.length; i++) {
-    state[i] = view[i];
+    state[i] = after[i];
   }
   return code;
 }
@@ -390,13 +392,24 @@ export function pathOrder(names, fold = false) {
 export function eventPayloads(raw) {
   const words = 1 + batchSize * 2;
   return withText(words * 4, raw.toWellFormed(), "", (api, ptr, data) => {
-    const spans = new Uint32Array(api.memory.buffer, ptr, words);
-    spans[0] = 0;
+    const inputOffset = data.byteOffset;
+    const inputBytes = data.byteLength;
+    const currentSpans = liveView(
+      () => new Uint32Array(api.memory.buffer, ptr, words),
+    );
+    currentSpans()[0] = 0;
     const payloads = [];
     for (;;) {
-      const n = api.yuki_events(data.byteOffset, raw.length, ptr, words);
+      const n = api.yuki_events(inputOffset, raw.length, ptr, words);
+      const spans = currentSpans();
+      const input =
+        inputBytes && !data.byteLength
+          ? Buffer.from(api.memory.buffer, inputOffset, inputBytes)
+          : data;
       for (let i = 1; i <= n; i += 2) {
-        payloads.push(data.toString("utf16le", spans[i] * 2, spans[i + 1] * 2));
+        payloads.push(
+          input.toString("utf16le", spans[i] * 2, spans[i + 1] * 2),
+        );
       }
       if (n < words - 1) {
         return payloads;
@@ -410,11 +423,22 @@ export function eventPayloads(raw) {
 function scanText(text, path, width, use) {
   const size = width * batchSize;
   return withText(64 + size * 8, text, path, (api, ptr, input) => {
-    const state = new Uint32Array(api.memory.buffer, ptr, 16).fill(0);
-    const rows = new Float64Array(api.memory.buffer, ptr + 64, size);
+    const inputOffset = input.byteOffset;
+    const inputBytes = input.byteLength;
+    const currentState = liveView(
+      () => new Uint32Array(api.memory.buffer, ptr, 16),
+    );
+    const currentRows = liveView(
+      () => new Float64Array(api.memory.buffer, ptr + 64, size),
+    );
+    const currentInput = () =>
+      inputBytes && !input.byteLength
+        ? Buffer.from(api.memory.buffer, inputOffset, inputBytes)
+        : input;
+    currentState().fill(0);
     const each = (read, extra, visit) => {
       const args = [
-        input.byteOffset,
+        inputOffset,
         text.length,
         ptr,
         16,
@@ -424,6 +448,7 @@ function scanText(text, path, width, use) {
       ];
       for (;;) {
         const n = read(...args);
+        const rows = currentRows();
         for (let i = 0; i < n; i += width) {
           visit(rows, i);
         }
@@ -432,7 +457,7 @@ function scanText(text, path, width, use) {
         }
       }
     };
-    return use(api, state, each, input);
+    return use(api, currentState, each, currentInput, inputOffset);
   });
 }
 
@@ -454,7 +479,7 @@ function gitCounts(rows, i) {
 // The four public return shapes share one batch layout. Map keys and
 // object properties reference the original string, including embedded LF.
 function gitRecords(text, mode) {
-  return scanText(text, "", 9, (api, r, each) => {
+  return scanText(text, "", 9, (api, currentState, each) => {
     const entries = [];
     const byPath = new Map();
     each(api.yuki_git, [mode], (rows, i) => {
@@ -477,6 +502,7 @@ function gitRecords(text, mode) {
       }
       entries.push(entry);
     });
+    const r = currentState();
     if (mode === 0) {
       return { branch: r[10] ? text.slice(r[10], r[11]) : null, entries };
     }
@@ -508,7 +534,10 @@ export function gitTotals(changes) {
       pairs[at++] = file.minus;
     }
     api.yuki_totals(ptr, size);
-    return { plus: pairs[0], minus: pairs[1] };
+    const out = pairs.byteLength
+      ? pairs
+      : new Float64Array(api.memory.buffer, ptr, 2);
+    return { plus: out[0], minus: out[1] };
   });
 }
 
@@ -528,7 +557,9 @@ export function gitFileLines(chunk, state, size, cap, limit) {
       end,
       2,
     );
-    state.set(view);
+    state.set(
+      view.byteLength ? view : new Uint32Array(api.memory.buffer, ptr, 3),
+    );
     if (!action) {
       return;
     }
@@ -545,13 +576,20 @@ export function gitWorking(entries, tracked, probes, limit, measured) {
   const capacity = 256;
   const size = capacity * (measured ? 10 : 2);
   return withBuffer(16 + size * 8, (api, ptr) => {
-    const state = new Uint32Array(api.memory.buffer, ptr, 4).fill(0);
-    const rows = new Float64Array(api.memory.buffer, ptr + 16, size);
+    const currentState = liveView(
+      () => new Uint32Array(api.memory.buffer, ptr, 4),
+    );
+    const currentRows = liveView(
+      () => new Float64Array(api.memory.buffer, ptr + 16, size),
+    );
+    currentState().fill(0);
     const args = [entries.length, probes, limit, measured ? 1 : 0, capacity];
     const result = [];
     let words = 0;
     for (;;) {
       const n = api.yuki_working(ptr, 4, ptr + 16, words, ...args);
+      const state = currentState();
+      const rows = currentRows();
       for (let i = 0; result.length < state[1]; i += measured ? 3 : 1) {
         const entry = entries[rows[i]];
         result.push(
@@ -584,6 +622,7 @@ export function gitWorking(entries, tracked, probes, limit, measured) {
         rows[words++] = sample?.minus ?? 0;
       }
     }
+    const state = currentState();
     const complete = Boolean(state[2]);
     const truncated = Boolean(state[3]);
     return measured ? { changes: result, complete, truncated } : result;
@@ -592,11 +631,21 @@ export function gitWorking(entries, tracked, probes, limit, measured) {
 
 export function diffSections(text) {
   return withText(20, text, "", (api, ptr, input) => {
-    const r = new Uint32Array(api.memory.buffer, ptr, 5).fill(0);
+    const inputOffset = input.byteOffset;
+    const inputBytes = input.byteLength;
+    const currentState = liveView(
+      () => new Uint32Array(api.memory.buffer, ptr, 5),
+    );
+    currentState().fill(0);
     const sections = new Map();
-    while (api.yuki_section(input.byteOffset, text.length, ptr, r.length)) {
+    while (api.yuki_section(inputOffset, text.length, ptr, 5)) {
+      const r = currentState();
+      const liveInput =
+        inputBytes && !input.byteLength
+          ? Buffer.from(api.memory.buffer, inputOffset, inputBytes)
+          : input;
       sections.set(
-        input.toString("utf16le", r[3] * 2, r[4] * 2),
+        liveInput.toString("utf16le", r[3] * 2, r[4] * 2),
         text.slice(r[1], r[2]),
       );
     }
@@ -612,45 +661,54 @@ const lineOverhead = lineKinds
   .map((kind) => encodedBytes({ kind, text: "" }));
 export function unifiedDiff(path, text, patch, chars, lines) {
   const items = [];
-  const result = scanText(text, path, 8, (api, r, each, input) => {
-    r[1] = Number(patch);
-    r.set([chars, lines, ...lineOverhead], 11);
-    const hunks = [];
-    const pathSpan = [input.byteOffset + text.length * 2, path.length];
-    each(api.yuki_diff, pathSpan, (v, i) => {
-      const kind = v[i];
-      const part = text.slice(v[i + 1], v[i + 2]);
-      if (kind === 1) {
-        const hunk = {
-          oldStart: v[i + 4],
-          oldLines: v[i + 5],
-          newStart: v[i + 6],
-          newLines: v[i + 7],
-          heading: part,
-          lines: [],
-        };
-        hunks.push(hunk);
-        items.push(kind, encodedBytes(hunk));
-      } else {
-        hunks.at(-1).lines.push({ kind: lineKinds[kind], text: part });
-        items.push(kind, v[i + 3]);
+  const result = scanText(
+    text,
+    path,
+    8,
+    (api, currentState, each, currentInput, inputOffset) => {
+      const init = currentState();
+      init[1] = Number(patch);
+      init.set([chars, lines, ...lineOverhead], 11);
+      const hunks = [];
+      const pathSpan = [inputOffset + text.length * 2, path.length];
+      each(api.yuki_diff, pathSpan, (v, i) => {
+        const kind = v[i];
+        const part = text.slice(v[i + 1], v[i + 2]);
+        if (kind === 1) {
+          const hunk = {
+            oldStart: v[i + 4],
+            oldLines: v[i + 5],
+            newStart: v[i + 6],
+            newLines: v[i + 7],
+            heading: part,
+            lines: [],
+          };
+          hunks.push(hunk);
+          items.push(kind, encodedBytes(hunk));
+        } else {
+          hunks.at(-1).lines.push({ kind: lineKinds[kind], text: part });
+          items.push(kind, v[i + 3]);
+        }
+      });
+      const r = currentState();
+      if (!r[1]) {
+        return;
       }
-    });
-    if (!r[1]) {
-      return;
-    }
-    const counts = new Int32Array(api.memory.buffer, r.byteOffset + 7 * 4, 2);
-    return {
-      path,
-      from: r[9] ? input.toString("utf16le", r[9] * 2, r[10] * 2) : null,
-      change: kinds[r[4]],
-      binary: Boolean(r[3]),
-      truncated: Boolean(r[6]),
-      hunks,
-      plus: counts[0],
-      minus: counts[1],
-    };
-  });
+      const counts = new Int32Array(api.memory.buffer, r.byteOffset + 7 * 4, 2);
+      return {
+        path,
+        from: r[9]
+          ? currentInput().toString("utf16le", r[9] * 2, r[10] * 2)
+          : null,
+        change: kinds[r[4]],
+        binary: Boolean(r[3]),
+        truncated: Boolean(r[6]),
+        hunks,
+        plus: counts[0],
+        minus: counts[1],
+      };
+    },
+  );
   return result && fitDiff(result, items);
 }
 
@@ -689,9 +747,15 @@ function fitDiff(diff, items) {
     const clipped = { ...base, truncated: true, plus: 0, minus: 0 };
     const bytes = encodedBytes(clipped);
     const n = api.yuki_clip(ptr + 8, items.length, bytes, ptr, 2);
+    const clippedPairs = pairs.byteLength
+      ? pairs
+      : new Uint32Array(api.memory.buffer, ptr + 8, items.length);
     for (let i = 0; i < n; i += 2) {
-      const hunk = diff.hunks[pairs[i]];
-      clipped.hunks.push({ ...hunk, lines: hunk.lines.slice(0, pairs[i + 1]) });
+      const hunk = diff.hunks[clippedPairs[i]];
+      clipped.hunks.push({
+        ...hunk,
+        lines: hunk.lines.slice(0, clippedPairs[i + 1]),
+      });
     }
     [clipped.plus, clipped.minus] = new Uint32Array(api.memory.buffer, ptr, 2);
     return clipped;
@@ -763,6 +827,7 @@ export function rasterFrame(bytes, mime, crc32) {
       if (!action) {
         return;
       }
+      meta = current();
       if (action === 1) {
         const [width, height, used, min, max] = meta;
         return data

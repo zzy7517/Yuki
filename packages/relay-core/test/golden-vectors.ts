@@ -325,6 +325,16 @@ export const CREDIT_VECTORS: readonly TransportVector<"yuki_relay_credit">[] = [
     args: [900, 5000, 1000, 1000],
     expected: 0,
   },
+  {
+    name: "clamps negative elapsed (clock step backward) to zero instead of subtracting credit",
+    args: [500, -2000, 1000, 100],
+    expected: 400,
+  },
+  {
+    name: "fails closed on NaN credit inputs instead of propagating NaN",
+    args: [Number.NaN, 0, 1000, 100],
+    expected: -1,
+  },
 ];
 
 export const SPLICE_CLOSE_VECTORS = [
