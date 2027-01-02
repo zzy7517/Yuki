@@ -34,6 +34,7 @@ pub struct LocalMcpProxyEntry {
     pub sock_id: std.sys.FileId
     pub alive_path: str
     pub alive_id: std.sys.FileId
+    pub owned_sock_dir: Option<(str, std.sys.FileId)>
 }
 
 @derive(Copy)
@@ -80,11 +81,22 @@ priv fn local_mcp_pid_matches(pid: u32, expected_start: Option<u64>) -> bool nee
     }
 }
 
+priv fn local_mcp_rmdir_verified(dir_opt: Option<(str, std.sys.FileId)>) needs { std.sys.Fs } {
+    let .Some((dir, expected_id)) = dir_opt else { return }
+    if dir.is_empty() { return }
+    if (try std.sys.Fs.lstat(dir)) is .Ok(st) {
+        if st.kind == .Dir && st.file_id() == .Some(expected_id) {
+            std.sys.Fs.remove(dir) ?? ()
+        }
+    }
+}
+
 /// Unlinks verified sentinel & socket and sends `SIGTERM` to the verified proxy group.
 /// Returns `.Some(cpid)` if the child is still alive (caller grants a bounded grace before `SIGKILL`).
 priv fn local_mcp_teardown_entry(entry: LocalMcpProxyEntry) -> Option<i32> needs { PtyFfi, std.sys.Fs } {
     local_mcp_unlink_verified(entry.alive_path, entry.alive_id, false)
     local_mcp_unlink_verified(entry.sock_path, entry.sock_id, true)
+    local_mcp_rmdir_verified(entry.owned_sock_dir)
     if entry.child_pid > 1u32 && local_mcp_pid_matches(entry.child_pid, entry.child_starttime) {
         let cpid = entry.child_pid.to_i32()
         let oc: Vec<i32> = [0]
@@ -205,14 +217,54 @@ priv fn local_mcp_encode_proxy_config_json(spec: BrokerMcpServerSpec) -> str {
     w.finish()
 }
 
-priv fn local_mcp_alloc_sock_path(run_dir: str, idx: u64) -> str needs { std.sys.Random } {
+/// Allocates a private AF_UNIX socket path fitting within OS `sun_path` (`< 104` bytes
+/// on macOS/BSD and Linux). Uses `run_dir` when it fits; otherwise exclusively creates a
+/// fresh `0o700` fallback directory under `/tmp` (atomic `mkdir`, never reusing an existing
+/// directory) and returns its `(path, FileId)` so teardown removes it cleanly.
+priv fn local_mcp_alloc_sock_location(
+    run_dir: str,
+    idx: u64,
+) -> Result<(str, Option<(str, std.sys.FileId)>), str> needs { std.sys.Fs, std.sys.Random } {
     let tok = host_random_id("", 16u64) ?? "tok$idx"
     let cand = std.path.join(run_dir, "lmcp-$tok-$idx.sock")
     if cand.len() < 100u64 {
-        return cand
+        return .Ok((cand, .None))
     }
     let short_tok = if tok.len() > 8u64 { host_str_slice(tok, 0u64, 8u64) } else { tok }
-    std.path.join(run_dir, "l-$short_tok-$idx.sock")
+    let cand2 = std.path.join(run_dir, "l-$short_tok-$idx.sock")
+    if cand2.len() < 100u64 {
+        return .Ok((cand2, .None))
+    }
+    for _ in 0..8 {
+        let dtok = match try host_random_id("", 8u64) {
+            .Ok(t) => t,
+            .Err(err) => return .Err("failed generating private proxy dir name: ${err.format()}"),
+        }
+        let dir = "/tmp/ym-$dtok"
+        match try std.sys.Fs.create_dir_mode(dir, BROKER_DIR_MODE) {
+            .Ok(()) => {
+                match try std.sys.Fs.lstat(dir) {
+                    .Ok(st) if st.kind == .Dir && (st.mode & 511u16) == 448u16 => {
+                        if st.file_id() is .Some(dir_id) {
+                            let sock = std.path.join(dir, "s-$idx.sock")
+                            if sock.len() < 100u64 {
+                                return .Ok((sock, .Some((dir, dir_id))))
+                            }
+                        }
+                        std.sys.Fs.remove(dir) ?? ()
+                        return .Err("fallback proxy dir missing valid FileId")
+                    },
+                    _ => {
+                        std.sys.Fs.remove(dir) ?? ()
+                        return .Err("fallback proxy dir failed 0700 verification")
+                    },
+                }
+            },
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(err) => return .Err("failed creating private proxy dir under /tmp: ${err.kind.message()}"),
+        }
+    }
+    .Err("local MCP proxy socket path exceeds sun_path limit")
 }
 
 /// Spawns one private `0600` UDS proxy worker per entry in `servers`, passing
@@ -239,13 +291,16 @@ pub fn LocalMcpProxyPool.start_proxies(
     let out_specs: Vec<BrokerMcpServerSpec> = Vec.with_capacity(servers.len())
     for i in 0..servers.len() {
         let s = servers[i]
-        let sock_path = local_mcp_alloc_sock_path(run_dir, i)
-        if sock_path.len() >= 104u64 {
-            p.end_for_host(host_id)
-            return .Err("local MCP proxy socket path exceeds sun_path limit")
+        let (sock_path, owned_sock_dir) = match local_mcp_alloc_sock_location(run_dir, i) {
+            .Ok(loc) => loc,
+            .Err(em) => {
+                p.end_for_host(host_id)
+                return .Err(em)
+            },
         }
         let alive_path = "$sock_path.alive"
         if mcli_write_file_mode(alive_path, std.bytes.of_str("1"), 384u32) is .Err((_, em)) {
+            local_mcp_rmdir_verified(owned_sock_dir)
             p.end_for_host(host_id)
             return .Err("failed creating proxy sentinel file: $em")
         }
@@ -254,12 +309,14 @@ pub fn LocalMcpProxyPool.start_proxies(
                 .Some(id) => id,
                 .None => {
                     std.sys.Fs.remove(alive_path) ?? ()
+                    local_mcp_rmdir_verified(owned_sock_dir)
                     p.end_for_host(host_id)
                     return .Err("proxy sentinel file_id unavailable")
                 },
             },
             _ => {
                 std.sys.Fs.remove(alive_path) ?? ()
+                local_mcp_rmdir_verified(owned_sock_dir)
                 p.end_for_host(host_id)
                 return .Err("failed statting proxy sentinel file")
             },
@@ -284,6 +341,7 @@ pub fn LocalMcpProxyPool.start_proxies(
             .Ok(c) => move c,
             .Err(err) => {
                 local_mcp_unlink_verified(alive_path, alive_id, false)
+                local_mcp_rmdir_verified(owned_sock_dir)
                 p.end_for_host(host_id)
                 return .Err("failed spawning local MCP proxy for ${s.name}: ${err.kind.message()}")
             },
@@ -302,6 +360,7 @@ pub fn LocalMcpProxyPool.start_proxies(
         if !write_ok {
             child.abort()
             local_mcp_unlink_verified(alive_path, alive_id, false)
+            local_mcp_rmdir_verified(owned_sock_dir)
             p.end_for_host(host_id)
             return .Err("failed delivering config to local MCP proxy for ${s.name}")
         }
@@ -344,6 +403,7 @@ pub fn LocalMcpProxyPool.start_proxies(
             let err_txt = err_buf.into_str_lossy().trim()
             child.abort()
             local_mcp_unlink_verified(alive_path, alive_id, false)
+            local_mcp_rmdir_verified(owned_sock_dir)
             p.end_for_host(host_id)
             return .Err("local MCP proxy for ${s.name} did not become ready: $err_txt")
         }
@@ -355,6 +415,7 @@ pub fn LocalMcpProxyPool.start_proxies(
                 .None => {
                     child.abort()
                     local_mcp_unlink_verified(alive_path, alive_id, false)
+                    local_mcp_rmdir_verified(owned_sock_dir)
                     p.end_for_host(host_id)
                     return .Err("local MCP proxy socket for ${s.name} missing FileId")
                 },
@@ -362,6 +423,7 @@ pub fn LocalMcpProxyPool.start_proxies(
             _ => {
                 child.abort()
                 local_mcp_unlink_verified(alive_path, alive_id, false)
+                local_mcp_rmdir_verified(owned_sock_dir)
                 p.end_for_host(host_id)
                 return .Err("local MCP proxy socket for ${s.name} failed 0600 verification")
             },
@@ -378,6 +440,7 @@ pub fn LocalMcpProxyPool.start_proxies(
                 leftover.abort()
                 local_mcp_unlink_verified(alive_path, alive_id, false)
                 local_mcp_unlink_verified(sock_path, sock_id, true)
+                local_mcp_rmdir_verified(owned_sock_dir)
                 p.end_for_host(host_id)
                 return .Err("failed detaching local MCP proxy for ${s.name}")
             },
@@ -391,6 +454,7 @@ pub fn LocalMcpProxyPool.start_proxies(
             sock_id,
             alive_path,
             alive_id,
+            owned_sock_dir,
         })
         out_specs.push(BrokerMcpServerSpec {
             name: s.name.clone(),

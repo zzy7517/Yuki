@@ -472,3 +472,41 @@ test "host_child_read_stdout classifies TimedOut/WouldBlock/EINTR distinctly fro
         assert buf.into_str_lossy() == "hello\n"
     }
 }
+
+test "LocalMcpProxyPool.start_proxies falls back to private 0700 /tmp dir when run_dir exceeds sun_path limit and cleans it up" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-long")?
+        defer tmp.close_quiet()
+        // Force run_dir > 92 bytes so `run_dir + "/l-<8hex>-0.sock"` exceeds macOS/Linux sun_path.
+        let deep = std.path.join(tmp.path(), "very-long-directory-segment-for-sun-path-regression-check-0123456789/run")
+        let proxy_bin = std.path.join(tmp.path(), "fake-proxy")
+        assert mcli_write_file_mode(
+            proxy_bin,
+            std.bytes.of_str("#!/bin/sh\nsock=\"\"\nwhile [ $$# -gt 0 ]; do\n  case \"$$1\" in --local-proxy-socket) sock=\"$$2\"; shift 2 ;; *) shift ;; esac\ndone\nread _cfg\nexec python3 - \"$$sock\" <<'PY'\nimport json, os, signal, socket, sys, time\nsock_path = sys.argv[1]\nstop = [False]\nsignal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nos.umask(0o177)\ns.bind(sock_path)\nos.chmod(sock_path, 0o600)\ns.listen(2)\nprint(json.dumps({\"ready\": True, \"socket\": sock_path}), flush=True)\nwhile not stop[0]: time.sleep(0.005)\nPY\n"),
+            493u32,
+        ) is .Ok(_)
+        let spec = BrokerMcpServerSpec {
+            name: "long-path-mcp", is_http: false, command: "true", args: [],
+            url: "", env: Map.new(), headers: Map.new(),
+        }
+        let pool = LocalMcpProxyPool.new()
+        let specs: Vec<BrokerMcpServerSpec> = match pool.start_proxies("h-long", proxy_bin, deep, std.os.current_pid(), [spec]) {
+            .Ok(v) => v,
+            .Err(em) => {
+                dbg(em)
+                assert false
+                return
+            },
+        }
+        assert specs.len() == 1u64
+        assert specs[0].args.len() == 3u64
+        let sock_path = specs[0].args[2]
+        assert sock_path.len() < 100u64
+        let fallback_dir = std.path.parent(sock_path)?
+        let dst = std.sys.Fs.lstat(fallback_dir)?
+        assert dst.kind == .Dir && (dst.mode & 511u16) == 448u16
+        pool.end_all()
+        assert !(std.sys.Fs.exists(sock_path)?)
+        assert !(std.sys.Fs.exists(fallback_dir)?)
+    }
+}
