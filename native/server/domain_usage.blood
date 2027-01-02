@@ -195,15 +195,26 @@ pub fn domain_usage_dispatch(
         return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
     }
     if action == "refreshPricing" {
-        return .Some(dusage_handle_refresh_pricing(db, rt, now_ms))
+        return .Some(dusage_handle_refresh_pricing(db, mut rt, now_ms))
     }
     if action == "setCustomPrice" {
-        return .Some(dusage_handle_set_custom_price(db, rt, doc, now_ms))
+        return .Some(dusage_handle_set_custom_price(db, mut rt, doc, now_ms))
     }
     if action == "deleteCustomPrice" {
-        return .Some(dusage_handle_delete_custom_price(db, rt, doc, now_ms))
+        return .Some(dusage_handle_delete_custom_price(db, mut rt, doc, now_ms))
     }
     .None
+}
+
+/// Ensures `subs.usage_catalog` holds an up-to-date parsed pricing catalog validated
+/// against `<dataDir>/pricing-cache.json` metadata (`exists`, `mtime_ns`, `size`).
+pub fn domain_usage_ensure_catalog(mut subs: HostSubsystemsState) needs { std.sys.Env, std.sys.Fs } {
+    if subs.usage_catalog is .Some(cached)
+        && dusage_cached_catalog_matches(cached, subs.data_dir, subs.default_cwd)
+    {
+        return
+    }
+    subs.usage_catalog = .Some(dusage_load_cached_catalog(subs.data_dir, subs.default_cwd))
 }
 
 /// Projects the `usage` state target with ALL 9 exact sections:
@@ -219,6 +230,14 @@ pub fn domain_usage_project_state(
         return .None
     }
     let _ = compact
+    if rt.subs.usage_catalog is .Some(cached)
+        && dusage_cached_catalog_matches(cached, rt.subs.data_dir, rt.subs.default_cwd)
+    {
+        return match try dusage_build_state_snapshot_with_catalog(db, cached.catalog, now_ms) {
+            .Ok(snap) => .Some(snap),
+            .Err(_) => .None,
+        }
+    }
     match try dusage_build_state_snapshot(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms) {
         .Ok(snap) => .Some(snap),
         .Err(_) => .None,
@@ -364,6 +383,47 @@ priv fn dusage_quote_rates(
     (cost, savings)
 }
 
+priv fn dusage_evaluate_row_with_price_ref(
+    row: DusageRawRow,
+    mp: DusageModelPrice,
+) -> DusageEval {
+    if row.provider_cost is .Some(pc) && dusage_is_finite_nonneg(pc) {
+        let (ir, or_, cr, cw, cw1h) = dusage_effective_rates(mp, row)
+        let savings = dusage_quote_rates(row, ir, or_, cr, cw, cw1h).1
+        return DusageEval {
+            cost: pc,
+            provider_cost: pc,
+            price_known: true,
+            cache_savings: savings,
+        }
+    }
+    let (ir, or_, cr, cw, cw1h) = dusage_effective_rates(mp, row)
+    let (cost, savings) = dusage_quote_rates(row, ir, or_, cr, cw, cw1h)
+    DusageEval {
+        cost,
+        provider_cost: 0.0,
+        price_known: true,
+        cache_savings: savings,
+    }
+}
+
+priv fn dusage_evaluate_row_unpriced(row: DusageRawRow) -> DusageEval {
+    if row.provider_cost is .Some(pc) && dusage_is_finite_nonneg(pc) {
+        return DusageEval {
+            cost: pc,
+            provider_cost: pc,
+            price_known: true,
+            cache_savings: 0.0,
+        }
+    }
+    DusageEval {
+        cost: 0.0,
+        provider_cost: 0.0,
+        price_known: false,
+        cache_savings: 0.0,
+    }
+}
+
 /// Evaluates one usage row honoring Postmortem 200, D-06 Node parity, `yuki_price` cache-savings
 /// parity, `withOneHourFor`, and request-boundary context-length pricing tiers:
 /// 1. Authoritative non-negative finite `provider_cost` (including explicit `0.0`) ALWAYS wins
@@ -371,7 +431,7 @@ priv fn dusage_quote_rates(
 /// 2. User custom price override (`usage_custom_price`, with `withOneHourFor`).
 /// 3. Bundled / refreshed `models.dev` catalog match (with context-length tiers on request boundaries).
 /// 4. Unpriced (`cost = 0.0, price_known = false`) — NEVER falls back to stale `stored_cost`.
-pub fn dusage_evaluate_row(
+priv fn dusage_evaluate_row(
     row: DusageRawRow,
     customs: Vec<DusageCustomPrice>,
     catalog: DusageCatalog,
@@ -381,41 +441,74 @@ pub fn dusage_evaluate_row(
         .Some(idx) => .Some(dusage_custom_as_price(customs[idx])),
         .None => dusage_catalog_lookup(catalog, row.provider, row.model),
     }
+    match matched_price {
+        .Some(mp) => dusage_evaluate_row_with_price_ref(row, mp),
+        .None => dusage_evaluate_row_unpriced(row),
+    }
+}
 
-    // Priority 1 (PM 200): authoritative provider_cost (including 0.0 free requests).
-    if row.provider_cost is .Some(pc) && dusage_is_finite_nonneg(pc) {
-        let savings = match matched_price {
-            .Some(mp) => {
-                let (ir, or_, cr, cw, cw1h) = dusage_effective_rates(mp, row)
-                dusage_quote_rates(row, ir, or_, cr, cw, cw1h).1
-            },
-            .None => 0.0,
-        }
-        return DusageEval {
-            cost: pc,
-            provider_cost: pc,
-            price_known: true,
-            cache_savings: savings,
-        }
+priv struct DusagePmSlot {
+    provider: str
+    model: str
+    price_slot: i64
+    custom_idx: i64
+    model_list_idx: i64
+}
+
+priv fn dusage_intern_provider_model(
+    provider: str,
+    model: str,
+    customs: Vec<DusageCustomPrice>,
+    catalog: DusageCatalog,
+    mut prov_id_map: Map<str, u64>,
+    mut prov_model_maps: Vec<Map<str, u64>>,
+    mut prov_list_idx: Vec<i64>,
+    mut pm_table: Vec<DusagePmSlot>,
+    mut resolved_prices: Vec<DusageModelPrice>,
+) -> (u64, u64) {
+    let p_id = match prov_id_map.get_view(provider) {
+        .Some(id) => id,
+        .None => {
+            let id = prov_model_maps.len()
+            prov_id_map.insert(provider.clone(), id)
+            prov_model_maps.push(Map.new())
+            prov_list_idx.push(-1i64)
+            id
+        },
     }
-    // Priority 2 & 3: custom override or catalog match (with tiers & 1h cache derivation).
-    if matched_price is .Some(mp) {
-        let (ir, or_, cr, cw, cw1h) = dusage_effective_rates(mp, row)
-        let (cost, savings) = dusage_quote_rates(row, ir, or_, cr, cw, cw1h)
-        return DusageEval {
-            cost,
-            provider_cost: 0.0,
-            price_known: true,
-            cache_savings: savings,
-        }
+    let pm_id = match prov_model_maps[p_id].get_view(model) {
+        .Some(id) => id,
+        .None => {
+            let custom_opt = dusage_match_custom_index(customs, provider, model)
+            let custom_idx = match custom_opt {
+                .Some(ci) => ci.to_i64(),
+                .None => -1i64,
+            }
+            let matched_price: Option<DusageModelPrice> = match custom_opt {
+                .Some(ci) => .Some(dusage_custom_as_price(customs[ci])),
+                .None => dusage_catalog_lookup(catalog, provider, model),
+            }
+            let price_slot = match move matched_price {
+                .Some(mp) => {
+                    let idx = resolved_prices.len().to_i64()
+                    resolved_prices.push(move mp)
+                    idx
+                },
+                .None => -1i64,
+            }
+            let id = pm_table.len()
+            pm_table.push(DusagePmSlot {
+                provider: provider.clone(),
+                model: model.clone(),
+                price_slot,
+                custom_idx,
+                model_list_idx: -1i64,
+            })
+            prov_model_maps[p_id].insert(model.clone(), id)
+            id
+        },
     }
-    // Priority 4: unpriced (strict Node parity: never falls back to stale `stored_cost`).
-    DusageEval {
-        cost: 0.0,
-        provider_cost: 0.0,
-        price_known: false,
-        cache_savings: 0.0,
-    }
+    (p_id, pm_id)
 }
 
 priv fn dusage_floor_div(a: i64, b: i64) -> i64 {
@@ -515,8 +608,9 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
                 COALESCE(cache_read, 0), COALESCE(cache_write, 0),
                 COALESCE(cache_write_1h, 0), COALESCE(reasoning, 0),
                 COALESCE(total, 0), COALESCE(cache_reported, 0),
-                CAST(provider_cost AS TEXT), status,
-                COALESCE(usage_source, 'legacy')
+                CAST(provider_cost AS TEXT),
+                CASE WHEN status = 'error' THEN 1 ELSE 0 END,
+                CASE WHEN COALESCE(usage_source, 'legacy') IN ('legacy', 'delta') THEN 0 ELSE 1 END
          FROM usage
          WHERE at >= ?1
          ORDER BY at ASC, id ASC;",
@@ -535,8 +629,6 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
             .Some(v) if dusage_is_finite_nonneg(v) => .Some(v),
             _ => .None,
         }
-        let st_str = stmt.column_text(13)?
-        let src_str = stmt.column_text(14)?
         out.push(DusageRawRow {
             at: stmt.column_i64(0),
             agent_id: stmt.column_text_opt(1)?,
@@ -551,8 +643,8 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
             total,
             cache_reported: stmt.column_i64(11) != 0,
             provider_cost: pcost,
-            failed: st_str == "error",
-            request_boundary: src_str != "legacy" && src_str != "delta",
+            failed: stmt.column_i64(13) != 0,
+            request_boundary: stmt.column_i64(14) != 0,
         })
     }
     out
@@ -667,8 +759,9 @@ priv fn dusage_encode_custom_price(c: DusageCustomPrice, include_applies: bool, 
 // ============================================================================
 
 priv struct DusageHourlyEntry {
-    key: str
     hour: i64
+    ag_id: u64
+    pm_id: u64
     agent_id: Option<str>
     provider: str
     model: str
@@ -676,7 +769,7 @@ priv struct DusageHourlyEntry {
 }
 
 priv struct DusageModelEntry {
-    key: str
+    pm_id: u64
     provider: str
     model: str
     acc: DusageAcc
@@ -696,7 +789,6 @@ priv struct DusageProviderEntry {
 }
 
 priv struct DusageAgentEntry {
-    key: str
     agent_id: Option<str>
     w5h: DusageAcc
     w24h: DusageAcc
@@ -705,136 +797,262 @@ priv struct DusageAgentEntry {
     models: Vec<DusageModelEntry>
 }
 
+priv fn dusage_make_section(name: str, move json: str) -> WireSection {
+    let revision = wire_section_rev(json)
+    WireSection { name: name.clone(), json, revision }
+}
+
 priv fn dusage_build_state_snapshot(
     db: SqliteDb,
     data_dir: str,
     checkout_dir: str,
     now_ms: i64,
 ) -> WireTargetSnapshot needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let customs = dusage_load_custom_prices(db)?
     let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
-    let rows = dusage_load_rows_since(db, now_ms - DUSAGE_HOURLY_WIN_MS)?
-    let evals: Vec<DusageEval> = Vec.with_capacity(rows.len())
-    for i in 0..rows.len() {
-        evals.push(dusage_evaluate_row(rows[i], customs, catalog))
-    }
+    dusage_build_state_snapshot_with_catalog(db, catalog, now_ms)?
+}
 
+priv fn dusage_build_state_snapshot_with_catalog(
+    db: SqliteDb,
+    catalog: DusageCatalog,
+    now_ms: i64,
+) -> WireTargetSnapshot needs { SqliteFfi } fails { ServerError } {
+    let customs = dusage_load_custom_prices(db)?
+
+    let cutoff_65d = now_ms - DUSAGE_HOURLY_WIN_MS
     let cutoff_30d = now_ms - DUSAGE_WIN_30D_MS
     let cutoff_7d = now_ms - DUSAGE_WIN_7D_MS
     let cutoff_24h = now_ms - DUSAGE_WIN_24H_MS
     let cutoff_5h = now_ms - DUSAGE_WIN_5H_MS
 
-    // 1. `hourly` (65-day window).
+    let resolved_prices: Vec<DusageModelPrice> = []
+    let prov_id_map: Map<str, u64> = Map.new()
+    let prov_model_maps: Vec<Map<str, u64>> = []
+    let prov_list_idx: Vec<i64> = []
+    let pm_table: Vec<DusagePmSlot> = []
+    let ag_id_map: Map<str, u64> = Map.new()
+    let none_ag_id: i64 = -1i64
+    let ag_list_idx: Vec<i64> = []
+
     let hourly_list: Vec<DusageHourlyEntry> = []
-    let hourly_idx: Map<str, u64> = Map.new()
-    for i in 0..rows.len() {
-        let r = rows[i]
-        let ev = evals[i]
-        let hour = dusage_floor_div(r.at, DUSAGE_HOUR_MS) * DUSAGE_HOUR_MS
-        let ag_tag = match r.agent_id {
-            .Some(a) => "1:$a",
-            .None => "0:",
-        }
-        let hkey = "$hour|$ag_tag|${r.provider}|${r.model}"
-        if hourly_idx.get_view(hkey) is .Some(idx) {
-            dusage_acc_add(mut hourly_list[idx].acc, r, ev)
-        } else {
-            let acc = dusage_acc_empty()
-            dusage_acc_add(mut acc, r, ev)
-            let idx = hourly_list.len()
-            hourly_idx.insert(hkey.clone(), idx)
-            hourly_list.push(DusageHourlyEntry {
-                key: hkey,
-                hour,
-                agent_id: dusage_clone_opt_str(r.agent_id),
-                provider: r.provider.clone(),
-                model: r.model.clone(),
-                acc,
-            })
-        }
-    }
-    hourly_list.sort_by { a, b => a.hour.cmp(b.hour) }
+    let cur_hour: i64 = 0i64
+    let cur_hour_valid = false
+    let cur_hour_start: u64 = 0u64
+    let cur_hour_map: Map<u64, u64> = Map.new()
 
-    // 2. `days`, `models`, `providers`, `agents` (30-day window).
     let day_list: Vec<DusageDayEntry> = []
-    let day_idx: Map<str, u64> = Map.new()
+    let last_day_num: i64 = 0i64
+    let last_day_valid = false
     let model_list: Vec<DusageModelEntry> = []
-    let model_idx: Map<str, u64> = Map.new()
     let prov_list: Vec<DusageProviderEntry> = []
-    let prov_idx: Map<str, u64> = Map.new()
     let agent_list: Vec<DusageAgentEntry> = []
-    let agent_idx: Map<str, u64> = Map.new()
 
-    for i in 0..rows.len() {
-        let r = rows[i]
-        if r.at < cutoff_30d {
-            continue
-        }
-        let ev = evals[i]
+    {
+        let stmt = db.prepare(
+            "SELECT at, agent_id, provider, model,
+                    COALESCE(input, 0), COALESCE(output, 0),
+                    COALESCE(cache_read, 0), COALESCE(cache_write, 0),
+                    COALESCE(cache_write_1h, 0), COALESCE(reasoning, 0),
+                    COALESCE(total, 0), COALESCE(cache_reported, 0),
+                    CAST(provider_cost AS TEXT),
+                    CASE WHEN status = 'error' THEN 1 ELSE 0 END,
+                    CASE WHEN COALESCE(usage_source, 'legacy') IN ('legacy', 'delta') THEN 0 ELSE 1 END
+             FROM usage
+             WHERE at >= ?1
+             ORDER BY at ASC, id ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, cutoff_65d)?
+        while stmt.step()? is .Row {
+            let at = stmt.column_i64(0)
+            let agent_id = stmt.column_text_opt(1)?
+            let provider = stmt.column_text(2)?
+            let model = stmt.column_text(3)?
+            let input = stmt.column_i64(4)
+            let output = stmt.column_i64(5)
+            let cache_read = stmt.column_i64(6)
+            let cache_write = stmt.column_i64(7)
+            let raw_total = stmt.column_i64(10)
+            let total = if raw_total > 0 { raw_total } else { input + output + cache_read + cache_write }
+            let pcost: Option<f64> = match dusage_parse_opt_f64_text(stmt.column_text_opt(12)?) {
+                .Some(v) if dusage_is_finite_nonneg(v) => .Some(v),
+                _ => .None,
+            }
+            let metrics = DusageRawRow {
+                at,
+                agent_id: .None,
+                provider: "",
+                model: "",
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cache_write_1h: stmt.column_i64(8),
+                reasoning: stmt.column_i64(9),
+                total,
+                cache_reported: stmt.column_i64(11) != 0,
+                provider_cost: pcost,
+                failed: stmt.column_i64(13) != 0,
+                request_boundary: stmt.column_i64(14) != 0,
+            }
 
-        // Days
-        let day = dusage_utc_day_of(r.at)
-        if day_idx.get_view(day) is .Some(idx) {
-            dusage_acc_add(mut day_list[idx].acc, r, ev)
-        } else {
-            let acc = dusage_acc_empty()
-            dusage_acc_add(mut acc, r, ev)
-            let idx = day_list.len()
-            day_idx.insert(day.clone(), idx)
-            day_list.push(DusageDayEntry { day, acc })
-        }
+            let (p_id, pm_id) = dusage_intern_provider_model(
+                provider,
+                model,
+                customs,
+                catalog,
+                mut prov_id_map,
+                mut prov_model_maps,
+                mut prov_list_idx,
+                mut pm_table,
+                mut resolved_prices,
+            )
+            let price_slot = pm_table[pm_id].price_slot
+            let ev = if price_slot >= 0i64 {
+                dusage_evaluate_row_with_price_ref(metrics, resolved_prices[price_slot.to_u64()])
+            } else {
+                dusage_evaluate_row_unpriced(metrics)
+            }
 
-        // Models
-        let mkey = "${r.provider}|${r.model}"
-        if model_idx.get_view(mkey) is .Some(idx) {
-            dusage_acc_add(mut model_list[idx].acc, r, ev)
-        } else {
-            let acc = dusage_acc_empty()
-            dusage_acc_add(mut acc, r, ev)
-            let idx = model_list.len()
-            model_idx.insert(mkey.clone(), idx)
-            model_list.push(DusageModelEntry {
-                key: mkey.clone(),
-                provider: r.provider.clone(),
-                model: r.model.clone(),
-                acc,
-            })
-        }
+            let ag_id: u64 = match agent_id {
+                .Some(a) => match ag_id_map.get_view(a) {
+                    .Some(id) => id,
+                    .None => {
+                        let id = ag_list_idx.len()
+                        ag_id_map.insert(a.clone(), id)
+                        ag_list_idx.push(-1i64)
+                        id
+                    },
+                },
+                .None => {
+                    if none_ag_id < 0i64 {
+                        let id = ag_list_idx.len()
+                        none_ag_id = id.to_i64()
+                        ag_list_idx.push(-1i64)
+                        id
+                    } else {
+                        none_ag_id.to_u64()
+                    }
+                },
+            }
 
-        // Providers
-        let p_i = match prov_idx.get_view(r.provider) {
-            .Some(idx) => idx,
-            .None => {
+            // 1. `hourly` (65-day window). Rows arrive in `ORDER BY at ASC, id ASC`, so `hour`
+            //    is monotonically non-decreasing and each hour's buckets are contiguous.
+            let hour = dusage_floor_div(at, DUSAGE_HOUR_MS) * DUSAGE_HOUR_MS
+            if !cur_hour_valid || hour != cur_hour {
+                cur_hour = hour
+                cur_hour_valid = true
+                cur_hour_start = hourly_list.len()
+                if !cur_hour_map.is_empty() {
+                    cur_hour_map = Map.new()
+                }
+            }
+            let can_pack = ag_id <= 0xFFFF_FFFFu64 && pm_id <= 0xFFFF_FFFFu64
+            let packed_key = (ag_id << 32u64) | (pm_id & 0xFFFF_FFFFu64)
+            let h_found: Option<u64> = if !cur_hour_map.is_empty() && can_pack {
+                cur_hour_map.lookup(packed_key)
+            } else {
+                for hi in cur_hour_start..hourly_list.len() {
+                    if hourly_list[hi].ag_id == ag_id && hourly_list[hi].pm_id == pm_id {
+                        break .Some(hi)
+                    }
+                } else {
+                    .None
+                }
+            }
+            match h_found {
+                .Some(idx) => {
+                    dusage_acc_add(mut hourly_list[idx].acc, metrics, ev)
+                },
+                .None => {
+                    let acc = dusage_acc_empty()
+                    dusage_acc_add(mut acc, metrics, ev)
+                    let idx = hourly_list.len()
+                    hourly_list.push(DusageHourlyEntry {
+                        hour,
+                        ag_id,
+                        pm_id,
+                        agent_id: dusage_clone_opt_str(agent_id),
+                        provider: pm_table[pm_id].provider.clone(),
+                        model: pm_table[pm_id].model.clone(),
+                        acc,
+                    })
+                    if !cur_hour_map.is_empty() {
+                        if can_pack { cur_hour_map.insert(packed_key, idx) }
+                    } else if hourly_list.len() - cur_hour_start >= 16u64 && can_pack {
+                        for hi in cur_hour_start..hourly_list.len() {
+                            let e = hourly_list[hi]
+                            if e.ag_id <= 0xFFFF_FFFFu64 && e.pm_id <= 0xFFFF_FFFFu64 {
+                                cur_hour_map.insert((e.ag_id << 32u64) | (e.pm_id & 0xFFFF_FFFFu64), hi)
+                            }
+                        }
+                    }
+                },
+            }
+
+            // 2. `days`, `models`, `providers`, `agents` (30-day window).
+            if at < cutoff_30d {
+                continue
+            }
+
+            // Days (`day_num` is also monotonically non-decreasing across `ORDER BY at ASC`).
+            let day_num = dusage_floor_div(at, 86_400_000i64)
+            if last_day_valid && day_num == last_day_num {
+                let d_idx = day_list.len() - 1u64
+                dusage_acc_add(mut day_list[d_idx].acc, metrics, ev)
+            } else {
+                let acc = dusage_acc_empty()
+                dusage_acc_add(mut acc, metrics, ev)
+                day_list.push(DusageDayEntry { day: dusage_utc_day_of(at), acc })
+                last_day_num = day_num
+                last_day_valid = true
+            }
+
+            // Models
+            let m_idx_i64 = pm_table[pm_id].model_list_idx
+            if m_idx_i64 >= 0i64 {
+                dusage_acc_add(mut model_list[m_idx_i64.to_u64()].acc, metrics, ev)
+            } else {
+                let acc = dusage_acc_empty()
+                dusage_acc_add(mut acc, metrics, ev)
+                let idx = model_list.len()
+                pm_table[pm_id].model_list_idx = idx.to_i64()
+                model_list.push(DusageModelEntry {
+                    pm_id,
+                    provider: pm_table[pm_id].provider.clone(),
+                    model: pm_table[pm_id].model.clone(),
+                    acc,
+                })
+            }
+
+            // Providers
+            let p_i: u64 = if prov_list_idx[p_id] >= 0i64 {
+                prov_list_idx[p_id].to_u64()
+            } else {
                 let idx = prov_list.len()
-                prov_idx.insert(r.provider.clone(), idx)
+                prov_list_idx[p_id] = idx.to_i64()
                 prov_list.push(DusageProviderEntry {
-                    provider: r.provider.clone(),
+                    provider: pm_table[pm_id].provider.clone(),
                     w5h: dusage_acc_empty(),
                     w24h: dusage_acc_empty(),
                     w7d: dusage_acc_empty(),
                     w30d: dusage_acc_empty(),
                 })
                 idx
-            },
-        }
-        dusage_acc_add(mut prov_list[p_i].w30d, r, ev)
-        if r.at >= cutoff_7d { dusage_acc_add(mut prov_list[p_i].w7d, r, ev) }
-        if r.at >= cutoff_24h { dusage_acc_add(mut prov_list[p_i].w24h, r, ev) }
-        if r.at >= cutoff_5h { dusage_acc_add(mut prov_list[p_i].w5h, r, ev) }
+            }
+            dusage_acc_add(mut prov_list[p_i].w30d, metrics, ev)
+            if at >= cutoff_7d { dusage_acc_add(mut prov_list[p_i].w7d, metrics, ev) }
+            if at >= cutoff_24h { dusage_acc_add(mut prov_list[p_i].w24h, metrics, ev) }
+            if at >= cutoff_5h { dusage_acc_add(mut prov_list[p_i].w5h, metrics, ev) }
 
-        // Agents
-        let akey = match r.agent_id {
-            .Some(a) => "1:$a",
-            .None => "0:",
-        }
-        let a_i = match agent_idx.get_view(akey) {
-            .Some(idx) => idx,
-            .None => {
+            // Agents
+            let a_i: u64 = if ag_list_idx[ag_id] >= 0i64 {
+                ag_list_idx[ag_id].to_u64()
+            } else {
                 let idx = agent_list.len()
-                agent_idx.insert(akey.clone(), idx)
+                ag_list_idx[ag_id] = idx.to_i64()
                 agent_list.push(DusageAgentEntry {
-                    key: akey.clone(),
-                    agent_id: dusage_clone_opt_str(r.agent_id),
+                    agent_id: dusage_clone_opt_str(agent_id),
                     w5h: dusage_acc_empty(),
                     w24h: dusage_acc_empty(),
                     w7d: dusage_acc_empty(),
@@ -842,31 +1060,31 @@ priv fn dusage_build_state_snapshot(
                     models: [],
                 })
                 idx
-            },
-        }
-        dusage_acc_add(mut agent_list[a_i].w30d, r, ev)
-        if r.at >= cutoff_7d { dusage_acc_add(mut agent_list[a_i].w7d, r, ev) }
-        if r.at >= cutoff_24h { dusage_acc_add(mut agent_list[a_i].w24h, r, ev) }
-        if r.at >= cutoff_5h { dusage_acc_add(mut agent_list[a_i].w5h, r, ev) }
-        let found_m: Option<u64> = for mi in 0..agent_list[a_i].models.len() {
-            if agent_list[a_i].models[mi].key == mkey { break .Some(mi) }
-        } else {
-            .None
-        }
-        match found_m {
-            .Some(mi) => {
-                dusage_acc_add(mut agent_list[a_i].models[mi].acc, r, ev)
-            },
-            .None => {
-                let acc = dusage_acc_empty()
-                dusage_acc_add(mut acc, r, ev)
-                agent_list[a_i].models.push(DusageModelEntry {
-                    key: mkey,
-                    provider: r.provider.clone(),
-                    model: r.model.clone(),
-                    acc,
-                })
-            },
+            }
+            dusage_acc_add(mut agent_list[a_i].w30d, metrics, ev)
+            if at >= cutoff_7d { dusage_acc_add(mut agent_list[a_i].w7d, metrics, ev) }
+            if at >= cutoff_24h { dusage_acc_add(mut agent_list[a_i].w24h, metrics, ev) }
+            if at >= cutoff_5h { dusage_acc_add(mut agent_list[a_i].w5h, metrics, ev) }
+            let found_m: Option<u64> = for mi in 0..agent_list[a_i].models.len() {
+                if agent_list[a_i].models[mi].pm_id == pm_id { break .Some(mi) }
+            } else {
+                .None
+            }
+            match found_m {
+                .Some(mi) => {
+                    dusage_acc_add(mut agent_list[a_i].models[mi].acc, metrics, ev)
+                },
+                .None => {
+                    let acc = dusage_acc_empty()
+                    dusage_acc_add(mut acc, metrics, ev)
+                    agent_list[a_i].models.push(DusageModelEntry {
+                        pm_id,
+                        provider: pm_table[pm_id].provider.clone(),
+                        model: pm_table[pm_id].model.clone(),
+                        acc,
+                    })
+                },
+            }
         }
     }
 
@@ -947,7 +1165,7 @@ priv fn dusage_build_state_snapshot(
     let routines_json = "[]"
 
     // Encode Section 6: `hourly`
-    let hour_w = std.json.Writer.with_capacity(512)
+    let hour_w = std.json.Writer.with_capacity(hourly_list.len() * 384u64 + 64u64)
     hour_w.begin_array()
     for i in 0..hourly_list.len() {
         let h = hourly_list[i]
@@ -976,16 +1194,18 @@ priv fn dusage_build_state_snapshot(
     for _ in 0..customs.len() {
         applies_lists.push([])
     }
-    let seen_pm: Map<str, bool> = Map.new()
-    for i in 0..hourly_list.len() {
-        let h = hourly_list[i]
-        let pm_key = "${h.provider}|${h.model}"
-        if seen_pm.contains(pm_key) {
-            continue
-        }
-        seen_pm.insert(pm_key, true)
-        if dusage_match_custom_index(customs, h.provider, h.model) is .Some(cidx) {
-            applies_lists[cidx].push((h.provider.clone(), h.model.clone()))
+    if !customs.is_empty() {
+        let seen_pm: Vec<bool> = Vec.filled(pm_table.len(), false)
+        for i in 0..hourly_list.len() {
+            let h = hourly_list[i]
+            if seen_pm[h.pm_id] {
+                continue
+            }
+            seen_pm[h.pm_id] = true
+            let cidx = pm_table[h.pm_id].custom_idx
+            if cidx >= 0i64 {
+                applies_lists[cidx.to_u64()].push((h.provider.clone(), h.model.clone()))
+            }
         }
     }
     let cp_out = std.bytes.Bytes.with_capacity(256)
@@ -1010,17 +1230,17 @@ priv fn dusage_build_state_snapshot(
     pr_w.end_object()
     let pricing_json = pr_w.finish()
 
-    WireTargetSnapshot.from_pairs([
-        ("agents", agents_json),
-        ("days", days_json),
-        ("providers", providers_json),
-        ("models", models_json),
-        ("routines", routines_json),
-        ("hourly", hourly_json),
-        ("since", since_json),
-        ("customPrices", custom_prices_json),
-        ("pricing", pricing_json),
-    ])
+    let sections: Vec<WireSection> = Vec.with_capacity(9)
+    sections.push(dusage_make_section("agents", move agents_json))
+    sections.push(dusage_make_section("days", move days_json))
+    sections.push(dusage_make_section("providers", move providers_json))
+    sections.push(dusage_make_section("models", move models_json))
+    sections.push(dusage_make_section("routines", move routines_json))
+    sections.push(dusage_make_section("hourly", move hourly_json))
+    sections.push(dusage_make_section("since", move since_json))
+    sections.push(dusage_make_section("customPrices", move custom_prices_json))
+    sections.push(dusage_make_section("pricing", move pricing_json))
+    WireTargetSnapshot { sections }
 }
 
 // ============================================================================
@@ -1050,6 +1270,19 @@ pub fn domain_usage_reprice_rows(
     checkout_dir: str,
 ) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
     let (customs, catalog) = domain_usage_load_pricing_for(db, data_dir, checkout_dir)?
+    domain_usage_reprice_rows_with(db, customs, catalog)?
+}
+
+priv fn domain_usage_reprice_rows_with(
+    db: SqliteDb,
+    customs: Vec<DusageCustomPrice>,
+    catalog: DusageCatalog,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let resolved_prices: Vec<DusageModelPrice> = []
+    let prov_id_map: Map<str, u64> = Map.new()
+    let prov_model_maps: Vec<Map<str, u64>> = []
+    let prov_list_idx: Vec<i64> = []
+    let pm_table: Vec<DusagePmSlot> = []
     let updates: Vec<(i64, f64, i64)> = []
     {
         let stmt = db.prepare(
@@ -1058,14 +1291,17 @@ pub fn domain_usage_reprice_rows(
                     COALESCE(cache_read, 0), COALESCE(cache_write, 0),
                     COALESCE(cache_write_1h, 0), COALESCE(reasoning, 0),
                     COALESCE(total, 0), COALESCE(cache_reported, 0),
-                    CAST(provider_cost AS TEXT), status,
-                    COALESCE(usage_source, 'legacy'),
+                    CAST(provider_cost AS TEXT),
+                    CASE WHEN status = 'error' THEN 1 ELSE 0 END,
+                    CASE WHEN COALESCE(usage_source, 'legacy') IN ('legacy', 'delta') THEN 0 ELSE 1 END,
                     CAST(cost AS TEXT), COALESCE(price_known, 0)
              FROM usage;",
         )?
         defer stmt.finalize_quiet()
         while stmt.step()? is .Row {
             let rid = stmt.column_i64(0)
+            let provider = stmt.column_text(1)?
+            let model = stmt.column_text(2)?
             let input = stmt.column_i64(3)
             let output = stmt.column_i64(4)
             let cache_read = stmt.column_i64(5)
@@ -1076,15 +1312,13 @@ pub fn domain_usage_reprice_rows(
                 .Some(v) if dusage_is_finite_nonneg(v) => .Some(v),
                 _ => .None,
             }
-            let st_str = stmt.column_text(12)?
-            let src_str = stmt.column_text(13)?
             let stored_cost = dusage_parse_opt_f64_text(stmt.column_text_opt(14)?) ?? 0.0
             let stored_known = stmt.column_i64(15) != 0i64
             let row = DusageRawRow {
                 at: 0i64,
                 agent_id: .None,
-                provider: stmt.column_text(1)?,
-                model: stmt.column_text(2)?,
+                provider: "",
+                model: "",
                 input,
                 output,
                 cache_read,
@@ -1094,10 +1328,26 @@ pub fn domain_usage_reprice_rows(
                 total,
                 cache_reported: stmt.column_i64(10) != 0i64,
                 provider_cost: pcost,
-                failed: st_str == "error",
-                request_boundary: src_str != "legacy" && src_str != "delta",
+                failed: stmt.column_i64(12) != 0i64,
+                request_boundary: stmt.column_i64(13) != 0i64,
             }
-            let ev = dusage_evaluate_row(row, customs, catalog)
+            let (_, pm_id) = dusage_intern_provider_model(
+                provider,
+                model,
+                customs,
+                catalog,
+                mut prov_id_map,
+                mut prov_model_maps,
+                mut prov_list_idx,
+                mut pm_table,
+                mut resolved_prices,
+            )
+            let slot = pm_table[pm_id].price_slot
+            let ev = if slot >= 0i64 {
+                dusage_evaluate_row_with_price_ref(row, resolved_prices[slot.to_u64()])
+            } else {
+                dusage_evaluate_row_unpriced(row)
+            }
             let diff = ev.cost - stored_cost
             let abs_diff = if diff < 0.0 { 0.0 - diff } else { diff }
             if ev.price_known != stored_known || abs_diff > 1e-12 {
@@ -1123,9 +1373,21 @@ pub fn domain_usage_reprice_rows(
     updates.len()
 }
 
+priv fn domain_usage_reprice_rows_cached(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+) -> u64 needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    domain_usage_ensure_catalog(mut subs)
+    let customs = dusage_load_custom_prices(db)?
+    match subs.usage_catalog {
+        .Some(cached) => domain_usage_reprice_rows_with(db, customs, cached.catalog)?,
+        .None => domain_usage_reprice_rows(db, subs.data_dir, subs.default_cwd)?,
+    }
+}
+
 priv fn dusage_handle_refresh_pricing(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     // Enforce 90-day retention pruning alongside pricing refresh.
@@ -1133,7 +1395,9 @@ priv fn dusage_handle_refresh_pricing(
         .Ok(_) | .Err(_) => (),
     }
     let res = dusage_refresh_live_catalog(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms)
-    match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
+    // Invalidate & reload cached catalog immediately so repricing and subsequent projections use it.
+    rt.subs.usage_catalog = .None
+    match try domain_usage_reprice_rows_cached(db, mut rt.subs) {
         .Ok(_) | .Err(_) => (),
     }
     let w = std.json.Writer.with_capacity(160)
@@ -1162,7 +1426,7 @@ priv fn dusage_handle_refresh_pricing(
 
 priv fn dusage_handle_set_custom_price(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
@@ -1226,7 +1490,7 @@ priv fn dusage_handle_set_custom_price(
     if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
+    match try domain_usage_reprice_rows_cached(db, mut rt.subs) {
         .Ok(_) | .Err(_) => (),
     }
 
@@ -1255,7 +1519,7 @@ priv fn dusage_handle_set_custom_price(
 
 priv fn dusage_handle_delete_custom_price(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
@@ -1284,7 +1548,7 @@ priv fn dusage_handle_delete_custom_price(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     if removed {
-        match try domain_usage_reprice_rows(db, rt.subs.data_dir, rt.subs.default_cwd) {
+        match try domain_usage_reprice_rows_cached(db, mut rt.subs) {
             .Ok(_) | .Err(_) => (),
         }
     }
@@ -1307,4 +1571,87 @@ priv fn dusage_handle_delete_custom_price(
 // ============================================================================
 // Unit Tests (All 3 Ops, All 9 Sections, PM 200 Priority & Sub-Micro Precision)
 // ============================================================================
+
+test "domain_usage_project_state caches catalog and deduplicates per-model pricing with byte-identical output" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-usage-perf")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_767_200_000_000i64
+
+        db.with_transaction() {
+            let ins = db.prepare(
+                "INSERT INTO usage (at, agent_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, status, usage_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, 1, 'ok', 'response');",
+            )?
+            defer ins.finalize_quiet()
+            let models: Vec<(str, str)> = [
+                ("anthropic", "claude-sonnet-4-5-20250929"),
+                ("openai", "gpt-5"),
+                ("google", "gemini-2.5-pro"),
+                ("anthropic", "claude-opus-4-1-20250805"),
+            ]
+            for i in 0..2000 {
+                let (prov, mdl) = models[i % 4]
+                let ts = now - (i.to_i64() * 600_000i64)
+                ins.bind_i64(1, ts)?
+                ins.bind_text(2, "ag-${i % 3}")?
+                ins.bind_text(3, prov)?
+                ins.bind_text(4, mdl)?
+                ins.bind_i64(5, 1200i64)?
+                ins.bind_i64(6, 350i64)?
+                ins.bind_i64(7, 4000i64)?
+                ins.bind_i64(8, 200i64)?
+                ins.bind_i64(9, 5750i64)?
+                let _ = ins.step()?
+                ins.reset()?
+            }
+        }?
+
+        // Reference uncached snapshot.
+        let ref_snap = dusage_build_state_snapshot(db, rt.subs.data_dir, rt.subs.default_cwd, now)?
+        // Populate cached catalog once (just like host_api_target_snapshot on first projection),
+        // then measure 5 consecutive projections and verify byte-identical output & low allocations.
+        domain_usage_ensure_catalog(mut rt.subs)
+        let _ = domain_usage_project_state(db, rt, "usage", false, now)
+        let a0 = std.perf.heap_allocs()
+        let last_rev = ""
+        for _ in 0..5 {
+            let .Some(s) = domain_usage_project_state(db, rt, "usage", false, now) else { assert false; return }
+            assert s.sections.len() == ref_snap.sections.len()
+            for k in 0..s.sections.len() {
+                assert s.sections[k].name == ref_snap.sections[k].name
+                assert s.sections[k].json == ref_snap.sections[k].json
+            }
+            last_rev = s.encode_revisions_json()
+        }
+        let da = std.perf.heap_allocs() - a0
+        assert !last_rev.is_empty()
+        // Uncached baseline took ~999,655 allocs for 5x2000 rows; streaming cached path takes ~10,955.
+        assert da <= 25_000u64
+
+        // Verify custom price override + `appliesTo` projection matches exact snapshot semantics.
+        db.exec(
+            "INSERT INTO usage_custom_price (provider, model, input, output, cache_read, cache_write, cache_write_1h, updated_at)
+             VALUES ('openai', 'gpt-5', 2.5, 12.0, 0.25, 0.0, 0.0, 1767200000000);",
+        )?
+        let .Some(cp_snap) = domain_usage_project_state(db, rt, "usage", false, now) else { assert false; return }
+        let cp_ref = dusage_build_state_snapshot(db, rt.subs.data_dir, rt.subs.default_cwd, now)?
+        for k in 0..cp_snap.sections.len() {
+            assert cp_snap.sections[k].json == cp_ref.sections[k].json
+        }
+        assert cp_snap.sections[7].json.contains("\"appliesTo\":[{\"provider\":\"openai\",\"model\":\"gpt-5\"}]")
+
+        // Verify cache invalidation automatically reloads when `<dataDir>/pricing-cache.json` changes on disk.
+        let custom_cache = "{\"updatedAt\":1767200000000,\"data\":{\"acme\":{\"id\":\"acme\",\"models\":{\"acme-cache-test\":{\"id\":\"acme-cache-test\",\"cost\":{\"input\":10.0,\"output\":20.0}}}}}}"
+        std.sys.Fs.write(std.path.join(tmp.path(), "pricing-cache.json"), std.bytes.of_str(custom_cache))?
+        assert rt.subs.usage_catalog is .Some(old_c) && !dusage_cached_catalog_matches(old_c, rt.subs.data_dir, rt.subs.default_cwd)
+        domain_usage_ensure_catalog(mut rt.subs)
+        assert rt.subs.usage_catalog is .Some(new_c) && dusage_catalog_lookup(new_c.catalog, "acme", "acme-cache-test").is_some()
+    }
+}
 

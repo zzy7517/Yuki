@@ -1962,6 +1962,9 @@ pub fn host_api_try_http(
             w.end_object()
             return .Some((403u16, "Forbidden", w.finish()))
         }
+        if st_target == "usage" {
+            domain_usage_ensure_catalog(mut rt.subs)
+        }
         return match host_registry_project_state(db, rt, st_target, false, now_ms) {
             .Some(snap) => .Some((200u16, "OK", snap.encode_sections_json())),
             .None => .Some((404u16, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}")),

@@ -561,7 +561,7 @@ priv fn host_ws_execute_ordered_frame(
             let snap: Option<WireTargetSnapshot> = if conn.outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
                 .None
             } else {
-                host_api_target_snapshot(db, rt, target, compact, sub_now_ms)
+                host_api_target_snapshot(db, mut rt, target, compact, sub_now_ms)
             }
             let cap = if conn.outbox.len() == 0 && max_out < 262_144u64 { 262_144u64 } else { max_out }
             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
@@ -1286,7 +1286,7 @@ priv fn host_resume_state(
     let fresh: Map<str, WireTargetSnapshot> = Map.new()
     for target in targets {
         let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
-        if host_api_target_snapshot(db, rt, target, compact, wall_ms) is .Some(snap) {
+        if host_api_target_snapshot(db, mut rt, target, compact, wall_ms) is .Some(snap) {
             fresh.insert(target.clone(), move snap)
         }
     }
@@ -1369,7 +1369,7 @@ priv fn host_flush_due_paced_targets(
             let compact = rt.wire.conn_sub_compact(cid, target)
             let cache_key = if compact { "1:$target" } else { "0:$target" }
             if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && !snapshots.contains(cache_key) {
-                let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
+                let proj = host_api_target_snapshot(db, mut rt, target, compact, wall_ms)
                 snapshots.insert(cache_key.clone(), move proj)
             }
             let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.get_view(cache_key) {
@@ -1640,7 +1640,7 @@ priv fn host_fanout_events(
                             let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
                             let cache_key = if compact { "1:$target" } else { "0:$target" }
                             if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && !snapshots.contains(cache_key) {
-                                let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
+                                let proj = host_api_target_snapshot(db, mut rt, target, compact, wall_ms)
                                 snapshots.insert(cache_key.clone(), move proj)
                             }
                             let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.get_view(cache_key) {
@@ -1673,7 +1673,7 @@ priv fn host_fanout_events(
                             let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
                             let cache_key = if compact { "1:$target" } else { "0:$target" }
                             if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && !snapshots.contains(cache_key) {
-                                let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
+                                let proj = host_api_target_snapshot(db, mut rt, target, compact, wall_ms)
                                 snapshots.insert(cache_key.clone(), move proj)
                             }
                             let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.get_view(cache_key) {

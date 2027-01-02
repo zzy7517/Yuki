@@ -62,6 +62,19 @@ pub struct DusageCatalog {
     pub fallback: Vec<DusageCatalog>
 }
 
+/// Cached effective pricing catalog validated against `<dataDir>/pricing-cache.json` metadata
+/// (`exists`, `modified.ns`, `len`) so repeated `usage` projections avoid re-gunzipping and
+/// re-parsing the 179 KiB `bundled-prices.json.gz` (~1.8 MiB JSON) on every call.
+pub struct DusageCachedCatalog {
+    pub data_dir: str
+    pub checkout_dir: str
+    pub bundled_env: Option<str>
+    pub cache_exists: bool
+    pub cache_mtime_ns: i64
+    pub cache_size: u64
+    pub catalog: DusageCatalog
+}
+
 priv struct DusageRefreshOutcome {
     ok: bool
     models: u64
@@ -822,6 +835,60 @@ priv fn dusage_builtin_catalog() -> DusageCatalog {
 
 priv fn dusage_pricing_cache_path(data_dir: str) -> str {
     std.path.join(data_dir, DUSAGE_PRICING_CACHE_FILE)
+}
+
+priv fn dusage_pricing_cache_stat(data_dir: str) -> (bool, i64, u64) needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return (false, 0i64, 0u64)
+    }
+    let cache_path = dusage_pricing_cache_path(data_dir)
+    match try host_stat_follow(cache_path) {
+        .Ok(st) => (true, st.modified.ns, st.len),
+        .Err(_) => (false, 0i64, 0u64),
+    }
+}
+
+priv fn dusage_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => b.is_none(),
+        .Some(sa) => match b {
+            .None => false,
+            .Some(sb) => sa == sb,
+        },
+    }
+}
+
+pub fn dusage_cached_catalog_matches(
+    cached: DusageCachedCatalog,
+    data_dir: str,
+    checkout_dir: str,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if cached.data_dir != data_dir || cached.checkout_dir != checkout_dir {
+        return false
+    }
+    if !dusage_opt_str_eq(cached.bundled_env, std.sys.Env.var("YUKI_BUNDLED_PRICES_PATH")) {
+        return false
+    }
+    let (exists, mtime_ns, size) = dusage_pricing_cache_stat(data_dir)
+    cached.cache_exists == exists && cached.cache_mtime_ns == mtime_ns && cached.cache_size == size
+}
+
+pub fn dusage_load_cached_catalog(
+    data_dir: str,
+    checkout_dir: str,
+) -> DusageCachedCatalog needs { std.sys.Env, std.sys.Fs } {
+    let bundled_env = std.sys.Env.var("YUKI_BUNDLED_PRICES_PATH")
+    let (cache_exists, cache_mtime_ns, cache_size) = dusage_pricing_cache_stat(data_dir)
+    let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
+    DusageCachedCatalog {
+        data_dir: data_dir.clone(),
+        checkout_dir: checkout_dir.clone(),
+        bundled_env,
+        cache_exists,
+        cache_mtime_ns,
+        cache_size,
+        catalog,
+    }
 }
 
 priv fn dusage_load_effective_catalog(

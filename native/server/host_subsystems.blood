@@ -67,6 +67,7 @@ pub struct HostSubsystemsState {
     pub artifact_sharing: ArtSharingManager
     pub art_watches: ArtDbWatchRegistry
     pub art_script_cache: ArtScriptCache = ArtScriptCache.new()
+    pub usage_catalog: Option<DusageCachedCatalog> = .None
     pub oauth_listeners: Vec<LibMcpOAuthListener>
     priv mem_db: Vec<SqliteDb>
     priv lib_db: Vec<SqliteDb>
@@ -110,6 +111,7 @@ pub fn HostSubsystemsState.new(
         artifact_sharing: ArtSharingManager.new(data_dir),
         art_watches: ArtDbWatchRegistry.new(),
         art_script_cache: ArtScriptCache.new(),
+        usage_catalog: .None,
         oauth_listeners: [],
         mem_db: [],
         lib_db: [],

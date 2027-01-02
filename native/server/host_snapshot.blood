@@ -4,7 +4,7 @@ namespace yuki_server
 /// The same projection supplies `hello`, first `subscribe`, and reactive patches.
 pub fn host_api_target_snapshot(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     target: str,
     compact: bool,
     now_ms: i64,
@@ -17,6 +17,9 @@ pub fn host_api_target_snapshot(
     std.sys.Process,
     std.sys.Random,
 } {
+    if target == "usage" {
+        domain_usage_ensure_catalog(mut rt.subs)
+    }
     host_registry_project_state(db, rt, target, compact, now_ms)
 }
 
