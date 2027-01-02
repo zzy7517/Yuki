@@ -1,5 +1,5 @@
 import type { ThemeColors } from "@yuki/client-contracts/themes";
-import { mount, Storage, View } from "nsh";
+import { effect, mount, Storage, View } from "nsh";
 import { expect, test } from "nsh/test";
 import { addLocalTheme, localThemes } from "../src/components/local-themes";
 import { sectionFolded, setSectionFolded } from "../src/navigation/group-fold";
@@ -288,4 +288,90 @@ test("createStoredSignal replays pre-hydration no-op-on-default updates and avoi
   expect(errors).toEqual(["read"]);
   expect(failingPref.get()).toEqual({ a: true, b: false });
   expect(failedWrites).toEqual([]);
+});
+
+test("synchronous update() triggered during hydration apply() or reactive effect persists immediately", async () => {
+  // Case 1: onApply synchronously calls update() during hydration.
+  const readGate1 = deferred<string | null>();
+  const writes1: string[] = [];
+  const box1: {
+    pref?: ReturnType<
+      typeof createStoredSignal<{ migrated: boolean; v: number }>
+    >;
+  } = {};
+  const pref1 = createStoredSignal<{ migrated: boolean; v: number }>({
+    key: "yuki.test.sync-update-on-apply",
+    initial: { migrated: false, v: 0 },
+    parse: (raw) => {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== "object" || parsed === null) {
+        return undefined;
+      }
+      const v: unknown = Reflect.get(parsed, "v");
+      const migrated: unknown = Reflect.get(parsed, "migrated");
+      return typeof v === "number" && typeof migrated === "boolean"
+        ? { migrated, v }
+        : undefined;
+    },
+    read: async () => readGate1.promise,
+    write: async (raw) => {
+      writes1.push(raw);
+    },
+    onApply: (next) => {
+      if (!next.migrated && next.v === 1) {
+        box1.pref?.update((current) => ({ ...current, migrated: true }));
+      }
+    },
+  });
+  box1.pref = pref1;
+
+  expect(pref1.get()).toEqual({ migrated: false, v: 0 });
+  readGate1.resolve(JSON.stringify({ migrated: false, v: 1 }));
+  await flushMicrotasks();
+
+  expect(pref1.get()).toEqual({ migrated: true, v: 1 });
+  expect(writes1).toEqual([JSON.stringify({ migrated: true, v: 1 })]);
+
+  // Case 2: reactive effect subscribed to pref.get() synchronously calls update() when hydration resolves.
+  const readGate2 = deferred<string | null>();
+  const writes2: string[] = [];
+  const pref2 = createStoredSignal<{ count: number; normalized: boolean }>({
+    key: "yuki.test.sync-update-in-effect",
+    initial: { count: 0, normalized: false },
+    parse: (raw) => {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== "object" || parsed === null) {
+        return undefined;
+      }
+      const count: unknown = Reflect.get(parsed, "count");
+      const normalized: unknown = Reflect.get(parsed, "normalized");
+      return typeof count === "number" && typeof normalized === "boolean"
+        ? { count, normalized }
+        : undefined;
+    },
+    read: async () => readGate2.promise,
+    write: async (raw) => {
+      writes2.push(raw);
+    },
+  });
+
+  const dispose = mount(() => {
+    effect(() => {
+      const cur = pref2.get();
+      if (cur.count > 0 && !cur.normalized) {
+        pref2.update((state) => ({ ...state, normalized: true }));
+      }
+    });
+    return <View />;
+  });
+
+  try {
+    readGate2.resolve(JSON.stringify({ count: 5, normalized: false }));
+    await flushMicrotasks();
+
+    expect(pref2.get()).toEqual({ count: 5, normalized: true });
+    expect(writes2).toEqual([JSON.stringify({ count: 5, normalized: true })]);
+  } finally {
+    dispose();
+  }
 });

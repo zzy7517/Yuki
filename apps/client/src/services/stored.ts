@@ -47,6 +47,7 @@ export function createStoredSignal<T>(options: {
   let requested = false;
   let settled = false;
   let replaced = false;
+  const isReplaced = (): boolean => replaced;
   const pendingMutators: ((current: T) => T)[] = [];
 
   const readRaw =
@@ -110,37 +111,58 @@ export function createStoredSignal<T>(options: {
       const raw = await readRaw();
       // A full replacement made before storage answered supersedes what was on disk.
       if (replaced) {
+        settled = true;
+        ready.set(true);
         return;
       }
       const parsed =
         raw !== null && raw !== "" ? options.parse(raw) : undefined;
-      if (pendingMutators.length > 0) {
+      // Drain buffered pre-hydration edits and mark settled BEFORE updating reactive
+      // signals / invoking onApply so synchronous update() calls triggered by hydration
+      // subscribers persist immediately instead of being stranded in pendingMutators.
+      const queued = pendingMutators.splice(0);
+      settled = true;
+      if (queued.length > 0) {
         const base = parsed ?? options.initial;
         let merged = base;
-        for (const mutate of pendingMutators) {
+        for (const mutate of queued) {
           merged = mutate(merged);
         }
-        pendingMutators.length = 0;
-        if (!Object.is(merged, untracked(value))) {
-          apply(merged);
+        const prev = untracked(value);
+        const valueChanged = !Object.is(merged, prev);
+        if (valueChanged) {
+          value.set(merged);
         }
-        if (!Object.is(merged, base)) {
+        ready.set(true);
+        if (valueChanged && Object.is(untracked(value), merged)) {
+          options.onApply?.(merged);
+        }
+        if (
+          !Object.is(merged, base) &&
+          !isReplaced() &&
+          Object.is(untracked(value), merged)
+        ) {
           save(merged);
         }
         return;
       }
       if (parsed !== undefined) {
-        apply(parsed);
+        value.set(parsed);
+        ready.set(true);
+        if (Object.is(untracked(value), parsed)) {
+          options.onApply?.(parsed);
+        }
+        return;
       }
+      ready.set(true);
     } catch {
       // Do not overwrite unreadable storage with partial pre-hydration edits.
       pendingMutators.length = 0;
+      settled = true;
+      ready.set(true);
       if (!replaced) {
         options.onError?.("read");
       }
-    } finally {
-      settled = true;
-      ready.set(true);
     }
   }
 
