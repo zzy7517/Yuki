@@ -7,55 +7,135 @@ namespace yuki
 // 0 finishes, 1 refills, 2 refills after skipping the current line.
 @export("yuki_search")
 pub fn search(text: [u16], query: [u16], symbols: u32, resume: u32, mut out: [u32]) -> u32 {
-    if query.len() == 0 || query.len() > 256 || out.len() < 8 { return 0 }
-    // KMP failure links keep repeated prefixes linear. The cursor only
-    // yields between full matches, where no prefix remains outstanding.
-    let prefix: Vec<u64> = [0]
-    let k: u64 = 0
-    for i in 1..query.len() {
-        while k > 0 && query[i] != query[k] { k = prefix[k-1] }
-        if query[i] == query[k] { k += 1 }
-        prefix.push(k)
-    }
+    let qlen = query.len()
+    if qlen == 0 || qlen > 256 || out.len() < 8 { return 0 }
+    let q0 = query[0]
     let pos = out[0].to_u64()
     let row = out[1]
     let base = out[2].to_u64()
     let at: u64 = 3
     let group = at
+    let text_len = text.len()
     if resume == 2 {
-        while pos < text.len() && text[pos] != 10 { pos += 1 }
+        while pos + 4 <= text_len {
+            if text[pos] == 10 || text[pos + 1] == 10 || text[pos + 2] == 10 || text[pos + 3] == 10 {
+                break
+            }
+            pos += 4
+        }
+        while pos < text_len && text[pos] != 10 { pos += 1 }
     }
-    k = 0
-    while pos < text.len() {
-        let c = text[pos]
-        pos += 1
-        if c == 10 {
-            row += 1
-            base = pos
-            k = 0
-            continue
+    if qlen == 1 {
+        while pos < text_len {
+            while pos + 4 <= text_len {
+                let c0 = text[pos]
+                let c1 = text[pos + 1]
+                let c2 = text[pos + 2]
+                let c3 = text[pos + 3]
+                if c0 == 10 || c0 == q0 || c1 == 10 || c1 == q0 || c2 == 10 || c2 == q0 || c3 == 10 || c3 == q0 {
+                    break
+                }
+                pos += 4
+            }
+            if pos >= text_len { break }
+            let c = text[pos]
+            pos += 1
+            if c == 10 {
+                row += 1
+                base = pos
+                continue
+            }
+            if c != q0 { continue }
+            if group < at && out[group] != row {
+                while group < at { out[group+3] = at.to_u32(); group += 5 }
+            }
+            out[at] = row
+            out[at+1] = (pos - base - 1).to_u32()
+            out[at+2] = (at + 5).to_u32()
+            out[at+4] = 0
+            at += 5
+            if symbols == 0 {
+                while pos < text_len && text[pos] != 10 { pos += 1 }
+            }
+            if at + 5 > out.len() { break }
         }
-        while k > 0 && c != query[k] { k = prefix[k-1] }
-        if c == query[k] { k += 1 }
-        if k != query.len() { continue }
-        if group < at && out[group] != row {
-            while group < at { out[group+3] = at.to_u32(); group += 5 }
+    } else {
+        // KMP failure links on stack (qlen <= 256 => k <= 255 fits in u8, zero heap allocs).
+        let prefix: [u8; 256] = [0; 256]
+        let k: u64 = 0
+        for i in 1..qlen {
+            while k > 0 && query[i] != query[k] { k = prefix[k - 1].to_u64() }
+            if query[i] == query[k] { k += 1 }
+            prefix[i] = k.to_u8()
         }
-        out[at] = row
-        out[at+1] = (pos-base-k).to_u32()
-        out[at+2] = (at+5).to_u32()
-        out[at+4] = 0
-        at += 5
+        let q1 = query[1]
         k = 0
-        if symbols == 0 {
-            while pos < text.len() && text[pos] != 10 { pos += 1 }
+        while pos < text_len {
+            if k == 0 {
+                let found = false
+                while pos < text_len {
+                    while pos + 4 <= text_len {
+                        let c0 = text[pos]
+                        let c1 = text[pos + 1]
+                        let c2 = text[pos + 2]
+                        let c3 = text[pos + 3]
+                        if c0 == 10 || c0 == q0 || c1 == 10 || c1 == q0 || c2 == 10 || c2 == q0 || c3 == 10 || c3 == q0 {
+                            break
+                        }
+                        pos += 4
+                    }
+                    if pos >= text_len { break }
+                    let ch = text[pos]
+                    pos += 1
+                    if ch == 10 {
+                        row += 1
+                        base = pos
+                    } else if ch == q0 {
+                        k = 1
+                        found = true
+                        break
+                    }
+                }
+                if !found { break }
+                if q1 != 10 && pos < text_len && text[pos] == q1 {
+                    pos += 1
+                    k = 2
+                    if k < qlen { continue }
+                } else {
+                    continue
+                }
+            } else {
+                let c = text[pos]
+                pos += 1
+                if c == 10 {
+                    row += 1
+                    base = pos
+                    k = 0
+                    continue
+                }
+                while k > 0 && c != query[k] { k = prefix[k - 1].to_u64() }
+                if c == query[k] { k += 1 }
+                if k != qlen { continue }
+            }
+            if group < at && out[group] != row {
+                while group < at { out[group+3] = at.to_u32(); group += 5 }
+            }
+            out[at] = row
+            out[at+1] = (pos - base - qlen).to_u32()
+            out[at+2] = (at + 5).to_u32()
+            out[at+4] = 0
+            at += 5
+            k = 0
+            if symbols == 0 {
+                while pos < text_len && text[pos] != 10 { pos += 1 }
+            }
+            if at + 5 > out.len() { break }
         }
-        if at+5 > out.len() { break }
     }
     if at == 3 { return 0 }
-    out[at-3] = if pos < text.len() { 1 } else { 0 }
+    out[at-3] = if pos < text_len { 1 } else { 0 }
     while group < at {
-        out[group+3] = if pos < text.len() { 2 } else { 0 }
+        out[group+3] = if pos < text_len { 2 } else { 0 }
         group += 5
     }
     out[0] = pos.to_u32()
@@ -72,4 +152,37 @@ test "text returns one hit per line and resumes with the correct UTF-16 column" 
     assert out[3] == 0 && out[4] == 1
     assert search(text,query,0,1,mut out.slice_mut(0,8)) == 8
     assert out[3] == 1 && out[4] == 2
+}
+
+test "search handles qlen 1, qlen 2 non-overlapping, KMP fallback, and resume skip" {
+    // qlen == 1, symbols == 1: multiple hits across lines
+    let t1: Vec<u16> = [120,120,120,120,120,97,10,97,120,97]
+    let q1: Vec<u16> = [97]
+    let out1: Vec<u32> = Vec.filled(23, 0)
+    let n1 = search(t1, q1, 1, 1, mut out1.slice_mut(0, 23))
+    assert n1 == 18
+    assert out1[3] == 0 && out1[4] == 5
+    assert out1[8] == 1 && out1[9] == 0
+    assert out1[13] == 1 && out1[14] == 2
+
+    // qlen == 2 ("aa") on "aaa" is non-overlapping (only col 0)
+    let t2: Vec<u16> = [97,97,97]
+    let q2: Vec<u16> = [97,97]
+    let out2: Vec<u32> = Vec.filled(18, 0)
+    assert search(t2, q2, 1, 1, mut out2.slice_mut(0, 18)) == 8
+    assert out2[3] == 0 && out2[4] == 0
+
+    // qlen == 2 ("ab") on "aab" requires KMP fallback from k==1 on second 'a'
+    let t3: Vec<u16> = [97,97,98]
+    let q3: Vec<u16> = [97,98]
+    let out3: Vec<u32> = Vec.filled(18, 0)
+    assert search(t3, q3, 1, 1, mut out3.slice_mut(0, 18)) == 8
+    assert out3[3] == 0 && out3[4] == 1
+
+    // KMP failure links on "ababc" inside "abababc"
+    let t4: Vec<u16> = [97,98,97,98,97,98,99]
+    let q4: Vec<u16> = [97,98,97,98,99]
+    let out4: Vec<u32> = Vec.filled(18, 0)
+    assert search(t4, q4, 1, 1, mut out4.slice_mut(0, 18)) == 8
+    assert out4[3] == 0 && out4[4] == 2
 }
