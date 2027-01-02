@@ -28,6 +28,7 @@ import {
 } from "../../ui";
 import { RuntimeButton } from "./agents/runtime";
 import { useHost } from "../../services/host";
+import { hostIdentity } from "../../services/host-storage-key";
 import { refusalCode } from "../../services/leader-refusal";
 import { problemText } from "../../services/problem-text";
 import {
@@ -137,17 +138,7 @@ export function LayerPanel(props: {
   // Opening a chat can push a conversation update before the call returns. Only changes
   // to this panel's target or capabilities should invalidate its pending call.
   const shown = computed(() => host.can("layerfs.status"));
-  const hostKey = computed(() => {
-    const address = host.address();
-    if (address === null) {
-      return "";
-    }
-    const relayHostId = address.relay?.relayHostId.trim();
-    if (relayHostId !== undefined && relayHostId !== "") {
-      return `relay:${relayHostId}`;
-    }
-    return address.origin;
-  });
+  const hostKey = computed(() => hostIdentity(host.address()) ?? "");
   const target = computed(() => props.machineId);
   const connected = computed(() => props.online);
   const owner = computed(() => props.projectId);
