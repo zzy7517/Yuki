@@ -1312,6 +1312,58 @@ test("Legacy hosts and legacy remote daemons omit resource telemetry quietly wit
   legacyRemote.dispose();
 });
 
+test("Remote access pairs a connected Devbox in one press without changing this computer", async () => {
+  const app = await pane({
+    urlScheme: "yuki://fixture/local-desktop-pair-phone-phone-settings",
+    clock: { time: FIXED_SSH_NOW },
+  });
+  await app.press("label:Remote access");
+  await app.waitFor("label:Pair phone with lab");
+  expect(app.shows("label:Pair phone with build")).toBe(false);
+  expect(app.shows("label:Relay address")).toBe(false);
+  expect(count(app, "relay.devboxPair")).toBe(0);
+  await app.press("label:Pair phone with lab");
+  await app.waitFor("id:relay-pairing-qr");
+  expect(args(app, "relay.devboxPair")).toEqual({
+    hostId: "s-lab",
+    updatedAt: FIXED_SSH_NOW,
+  });
+  expect(count(app, "relay.devboxPair")).toBe(1);
+  expect(count(app, "relay.configure")).toBe(0);
+  expect(count(app, "relay.startLocal")).toBe(0);
+  expect(count(app, "relay.createPairingCode")).toBe(0);
+  await expectPresent(app.clock).runFor(6000);
+  expect(app.shows("label:Copy link")).toBe(false);
+  app.dispose();
+});
+
+test("Remote access discards a late invitation when the Devbox is replaced", async () => {
+  const app = await pane({
+    urlScheme:
+      "yuki://fixture/local-desktop-pair-phone-phone-settings-pair-moved-late",
+    clock: {},
+  });
+  await app.press("label:Remote access");
+  await app.press("label:Pair phone with lab");
+  await expectPresent(app.clock).runFor(2500);
+  expect(app.shows("label:Pair phone with new-build")).toBe(true);
+  expect(app.shows("id:relay-pairing-qr")).toBe(false);
+  expect(app.shows("label:Copy link")).toBe(false);
+  app.dispose();
+});
+
+test("Remote access requires a local desktop and the pairing capability for remote hosts", async () => {
+  for (const mode of ["local-desktop", "pair-phone"]) {
+    const app = await pane({
+      urlScheme: `yuki://fixture/${mode}-phone-settings`,
+    });
+    await app.press("label:Remote access");
+    await app.waitFor("label:Start & show pairing QR");
+    expect(app.shows("label:Pair phone with lab")).toBe(false);
+    app.dispose();
+  }
+});
+
 test("a local desktop pairs a phone to the selected SSH host and removes an expired link", async () => {
   const app = await pane({
     urlScheme: "yuki://fixture/local-desktop-pair-phone",

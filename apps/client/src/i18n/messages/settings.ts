@@ -807,8 +807,8 @@ export const settingsMessages = {
   chatNamingTookSeconds: ["{{seconds}} s", "{{seconds}} 秒"],
   chatNamingFailed: ["That agent could not answer", "这位智能体没能答出来"],
   relayDescription: [
-    "Scan a QR code in Yuki on your phone to pair with this computer",
-    "用手机上的 Yuki 扫码，与这台电脑建立加密连接",
+    "Choose a host, then scan its QR code with Yuki on your phone",
+    "选择要连接的主机，用手机上的 Yuki 扫码配对",
   ],
   relayUnsupported: [
     "This host does not support remote access yet",

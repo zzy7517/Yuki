@@ -117,6 +117,7 @@ export function ChatToolbar(input: { state: ChatListState }): JSX.Element {
       <If when={props.layout !== "desktop"}>
         <Header
           title={text("chat")}
+          titleSlot={props.phoneTitle}
           layout={props.layout}
           background={phone() ? "canvas" : "none"}
           inset={phone() ? space[16] : space[12]}
