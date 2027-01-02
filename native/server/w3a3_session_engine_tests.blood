@@ -256,7 +256,7 @@ test "W3A-3 M-009 SessionEngine.on_driver_event + finish_turn persists thinking,
 
         let (v6, _, _, _) = eng.on_driver_event(DriverEvent {
             session_id: "sess-c1", native_id: "nat-c1", seq: 6u64, received_at_ms: 10_060u64,
-            payload: .UsageReported { input: 100i64, output: 45i64, cache_read: .Some(300i64), cache_write: .Some(50i64) },
+            payload: .UsageReported { input: 100i64, output: 45i64, cache_read: .Some(300i64), cache_write: .Some(50i64), reasoning: .None },
         }, 10_060i64)
         assert v6 == .Ok
 
@@ -771,11 +771,11 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
         let _ = u_eng.begin_turn(.Some("t-multi"), .Some("Two steps"), 2000i64)
         let _ = u_eng.on_driver_event(DriverEvent {
             session_id: "sess-c1", native_id: "nat-c1", seq: 1u64, received_at_ms: 2010u64,
-            payload: .UsageReported { input: 100i64, output: 40i64, cache_read: .Some(200i64), cache_write: .None },
+            payload: .UsageReported { input: 100i64, output: 40i64, cache_read: .Some(200i64), cache_write: .None, reasoning: .None },
         }, 2010i64)
         let _ = u_eng.on_driver_event(DriverEvent {
             session_id: "sess-c1", native_id: "nat-c1", seq: 2u64, received_at_ms: 2020u64,
-            payload: .UsageReported { input: 80i64, output: 30i64, cache_read: .Some(150i64), cache_write: .None },
+            payload: .UsageReported { input: 80i64, output: 30i64, cache_read: .Some(150i64), cache_write: .None, reasoning: .None },
         }, 2020i64)
         let .Some(ubatch) = u_eng.finish_turn(SessionRunEnd.completed(), 2030i64) else { assert false; return }
         assert ubatch.usage_deltas.len() == 2u64
@@ -792,7 +792,7 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
         assert sum_cr == 350i64
         assert sum_in + sum_cr == 530i64
 
-        // Regression #6: `host_broker_filter_replay_for_turn` slices strictly from matching `.TurnStarted`.
+        // Regression #6: `host_filter_replay_for_turn` slices strictly from matching `.TurnStarted`.
         let raw_replay: Vec<DriverEvent> = [
             DriverEvent { session_id: "s1", native_id: "n1", seq: 1u64, received_at_ms: 1u64, payload: .TurnStarted { turn_id: "t-old" } },
             DriverEvent { session_id: "s1", native_id: "n1", seq: 2u64, received_at_ms: 2u64, payload: .TextDelta { text: "old text" } },
@@ -800,7 +800,7 @@ test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity
             DriverEvent { session_id: "s1", native_id: "n1", seq: 4u64, received_at_ms: 4u64, payload: .TurnStarted { turn_id: "t-cur" } },
             DriverEvent { session_id: "s1", native_id: "n1", seq: 5u64, received_at_ms: 5u64, payload: .TextDelta { text: "cur text" } },
         ]
-        let filtered = host_broker_filter_replay_for_turn(move raw_replay, "t-cur")
+        let filtered = host_filter_replay_for_turn(move raw_replay, "t-cur")
         assert filtered.len() == 2u64
         assert filtered[0].seq == 4u64
         assert filtered[1].seq == 5u64

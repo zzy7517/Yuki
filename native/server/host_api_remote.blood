@@ -172,6 +172,28 @@ priv fn api_remote_send_commit_ack_now(
     api_remote_send_notify(mut bridge, "session.commitAck", w.finish())
 }
 
+priv fn api_remote_read_record(
+    record_json: str, seq: i64, host_id: str, native_id: str, mut events: Vec<DriverEvent>,
+) needs { std.sys.Clock } {
+    let cur = std.json.Cursor.new(record_json)
+    let .Ok(.Some(rec)) = (try cur.next_doc()) else { return }
+    let .Some(body) = acp_json_opt_field(rec, "body") else { return }
+    let kind = ext_str(rec, "kind")
+    if kind == "frame" && ext_str(body, "type") == "blood/driver_event" {
+        for ev in move host_driver_frame(body, seq, host_id, native_id) { events.push(move ev) }
+    } else if kind == "response" && ext_str(body, "kind") == "answered" {
+        events.push(DriverEvent {
+            session_id: host_id.clone(), native_id: native_id.clone(),
+            seq: if seq > 0 { seq.to_u64() } else { 0u64 },
+            received_at_ms: host_now_ms().to_u64(),
+            payload: .AppAnswered {
+                request_id: ext_str(rec, "requestId"),
+                outcome: acp_json_opt_str(body, "outcome") ?? "answered",
+            },
+        })
+    }
+}
+
 priv fn api_remote_apply_notification_to_bridge(
     mut bridge: HostRemoteBridge,
     notif: SshRemoteNotification,
@@ -187,39 +209,7 @@ priv fn api_remote_apply_notification_to_bridge(
             if seq > bridge.last_remote_seq {
                 bridge.last_remote_seq = seq
             }
-            let rb = host_str_bytes(if record_json.is_empty() { "{}" } else { record_json })
-            let rcur = std.json.Cursor.new(rb.view_of())
-            let .Ok(.Some(rec)) = (try rcur.next_doc()) else { return }
-            let rkind = acp_json_opt_str(rec, "kind") ?? ""
-            if rkind == "frame" {
-                let .Some(body) = acp_json_opt_field(rec, "body") else { return }
-                if (acp_json_opt_str(body, "type") ?? "") == "blood/driver_event" {
-                    if acp_json_opt_field(body, "events") is .Some(arr) {
-                        let iter = arr
-                        loop {
-                            let .Some(elem) = acp_json_next_elem(mut iter) else { break }
-                            if host_parse_driver_event(elem, host_session_id, bridge.remote_native_id) is .Some(ev) {
-                                events.push(move ev)
-                            }
-                            continue
-                        }
-                    }
-                }
-            } else if rkind == "response" {
-                let req_id = acp_json_opt_str(rec, "requestId") ?? ""
-                if acp_json_opt_field(rec, "body") is .Some(body) && (acp_json_opt_str(body, "kind") ?? "") == "answered" {
-                    events.push(DriverEvent {
-                        session_id: host_session_id.clone(),
-                        native_id: bridge.remote_native_id.clone(),
-                        seq: 0u64,
-                        received_at_ms: host_now_ms().to_u64(),
-                        payload: .AppAnswered {
-                            request_id: req_id,
-                            outcome: acp_json_opt_str(body, "outcome") ?? "answered",
-                        },
-                    })
-                }
-            }
+            api_remote_read_record(record_json, seq, host_session_id, bridge.remote_native_id, mut events)
         },
         .SessionGap { session_id, earliest_seq, .. } => {
             if !bridge.remote_native_id.is_empty() && !session_id.is_empty() && session_id != bridge.remote_native_id {
@@ -995,39 +985,7 @@ priv fn api_remote_dispatch_client_notifs(
             .SessionRecord { session_id, seq, record_json } => {
                 if seq > last_remote_seq { last_remote_seq = seq }
                 let _ = client.record_session_seq(mut session_map, session_id, seq)
-                let rb = host_str_bytes(if record_json.is_empty() { "{}" } else { record_json })
-                let rcur = std.json.Cursor.new(rb.view_of())
-                if (try rcur.next_doc()) is .Ok(.Some(rec)) {
-                    let rkind = acp_json_opt_str(rec, "kind") ?? ""
-                    if rkind == "frame" {
-                        if acp_json_opt_field(rec, "body") is .Some(body) && (acp_json_opt_str(body, "type") ?? "") == "blood/driver_event" {
-                            if acp_json_opt_field(body, "events") is .Some(arr) {
-                                let iter = arr
-                                loop {
-                                    let .Some(el) = acp_json_next_elem(mut iter) else { break }
-                                    if host_parse_driver_event(el, host_session_id, session_id) is .Some(ev) {
-                                        events.push(move ev)
-                                    }
-                                    continue
-                                }
-                            }
-                        }
-                    } else if rkind == "response" {
-                        let req_id = acp_json_opt_str(rec, "requestId") ?? ""
-                        if acp_json_opt_field(rec, "body") is .Some(body) && (acp_json_opt_str(body, "kind") ?? "") == "answered" {
-                            events.push(DriverEvent {
-                                session_id: host_session_id.clone(),
-                                native_id: session_id.clone(),
-                                seq: 0u64,
-                                received_at_ms: host_now_ms().to_u64(),
-                                payload: .AppAnswered {
-                                    request_id: req_id,
-                                    outcome: acp_json_opt_str(body, "outcome") ?? "answered",
-                                },
-                            })
-                        }
-                    }
-                }
+                api_remote_read_record(record_json, seq, host_session_id, session_id, mut events)
             },
             .SessionCommitBatch { batch_seq, turn_id, to_remote_seq, is_final } => {
                 let to_seq = if to_remote_seq >= 0i64 { to_remote_seq } else { last_remote_seq }
@@ -1426,6 +1384,8 @@ priv fn api_open_remote_session(
                     client.close()
                     fail ServerError.Framing { detail: "malformed remote session.start reply" }
                 }
+                // Only session.start allocated a new ring. Both attach paths
+                // continue at the cursor of the existing daemon session.
                 native_id = acp_json_opt_str(sdoc, "sessionId") ?? ""
                 remote_caps_parsed = api_remote_parse_caps(sdoc)
                 if !native_id.is_empty() {
@@ -1491,6 +1451,7 @@ priv fn api_open_remote_session(
                                     pending_final_batch_seq = .None
                                     pending_final_turn_id = .None
                                 }
+                                attached_ok = true
                                 recovered = true
                             }
                         }
@@ -1520,27 +1481,13 @@ priv fn api_open_remote_session(
     )
     bridge.pending_mcp_writes = move init_mcp_writes
     bridge.pending_mcp_closes = move init_mcp_closes
-    if (try host_db_update_session_native_id(db, row.id, native_id, now_ms)) is .Err(err) {
+    if (try host_db_update_session_native_id(db, row.id, native_id, !attached_ok, now_ms)) is .Err(err) {
         let _ = api_remote_bridge_reap(move bridge, row.id, .None, "host_shutdown")
         fail err
     }
 
-    let (base_in, base_out) = api_parse_charged_root(row.charged_usage)
-    let baseline: Option<SessionChargedBaseline> = if base_in > 0 || base_out > 0 {
-        .Some(SessionChargedBaseline {
-            root: .Some(SessionTokenTotals {
-                input: base_in,
-                output: base_out,
-                cache_read: .None,
-                cache_write: .None,
-                reasoning: .None,
-            }),
-            total: .None,
-            children: Map.new(),
-        })
-    } else {
-        .None
-    }
+    let cursor: Option<i64> = if attached_ok { row.remote_seq } else { .None }
+    let baseline = session_parse_charged_baseline(row.charged_usage)
     let model_name = match row.model {
         .Some(m) if !m.is_empty() => m.clone(),
         _ => "acp-default",
@@ -1568,14 +1515,15 @@ priv fn api_open_remote_session(
         capabilities: caps,
         model: model_name.clone(),
         scope: if purpose == .Task { .Task } else { .Solo },
-        persisted_committed_seq: row.remote_seq,
+        persisted_committed_seq: cursor,
         persisted_baseline: baseline,
         charged_unknown: false,
         now_ms,
     })
 
-    let init_rseq = row.remote_seq ?? 0
-    let init_useq = row.usage_seq ?? init_rseq
+    let root = engine.usage_root() ?? SessionTokenTotals.zero()
+    let init_rseq = cursor ?? 0
+    let init_useq = if attached_ok { row.usage_seq ?? init_rseq } else { 0i64 }
     let live = HostLiveSession {
         session_id: row.id.clone(),
         conversation_id: match row.conversation_id { .Some(c) => .Some(c.clone()), .None => .None },
@@ -1601,8 +1549,8 @@ priv fn api_open_remote_session(
         active_assistant_text: std.bytes.Bytes.new(),
         turn_input_tokens: 0,
         turn_output_tokens: 0,
-        cumulative_input_tokens: base_in,
-        cumulative_output_tokens: base_out,
+        cumulative_input_tokens: root.input,
+        cumulative_output_tokens: root.output,
         remote_seq: init_rseq,
         usage_seq: init_useq,
         pending_commit: .None,

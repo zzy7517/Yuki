@@ -124,6 +124,14 @@ rl.on("line", (line) => {
         process.env.https_proxy === "http://lower.invalid:2" && process.env.no_proxy === "localhost";
       send({ method: "item/agentMessage/delta", params: { threadId: "leader-thread-1", turnId: "lt-1", delta: ok ? "proxy-ok" : "proxy-missing" } });
     }
+    if (input === "hello leader") {
+      const last = { inputTokens: 70, cachedInputTokens: 50, outputTokens: 9, reasoningOutputTokens: 5, totalTokens: 79 };
+      const total = { inputTokens: 170, cachedInputTokens: 120, outputTokens: 29, reasoningOutputTokens: 15, totalTokens: 199 };
+      const first = { inputTokens: 100, cachedInputTokens: 70, outputTokens: 20, reasoningOutputTokens: 10, totalTokens: 120 };
+      for (const snapshot of [first, total, total]) {
+        send({ method: "thread/tokenUsage/updated", params: { threadId: "leader-thread-1", turnId: "lt-1", tokenUsage: { last: snapshot === first ? first : last, total: snapshot, modelContextWindow: 10000 } } });
+      }
+    }
     if (input.includes("simulate-exit")) process.exit(1);
     const error = { message: "private failure text", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } };
     const params = { threadId: "leader-thread-1", turnId: "lt-1", error, willRetry: false };
@@ -999,9 +1007,9 @@ rl.on("line", (line) => {
       type: "assistant",
       session_id: msg.session_id,
       parent_tool_use_id: null,
-      message: { role: "assistant", content: [{ type: "text", text: "leader-claude-ok" }] },
+      message: { role: "assistant", usage: {input_tokens: 20, output_tokens: 9, cache_read_input_tokens: 50}, content: [{ type: "text", text: "leader-claude-ok" }] },
     });
-    send({ type: "result", subtype: "success", is_error: false, result: "leader-claude-ok" });
+    send({ type: "result", subtype: "success", is_error: false, usage: {input_tokens: 20, output_tokens: 9, cache_read_input_tokens: 50}, result: "leader-claude-ok" });
   }
 });
 ' -- "$@"
@@ -1170,6 +1178,28 @@ rl.on("line", (line) => {
           ev.payload.text === "leader-claude-ok",
       );
       expect(claudeDelta.payload.text).toBe("leader-claude-ok");
+      await runner.waitForEvent(
+        (ev) =>
+          ev.payload.kind === "turn_ended" && ev.payload.turnId === "lt-c1",
+      );
+      const usage = runner.events
+        .filter((ev) => ev.payload.kind === "usage_reported")
+        .map((ev) => ev.payload);
+      expect(usage).toEqual([
+        expect.objectContaining({
+          input: 30,
+          output: 20,
+          cacheRead: 70,
+          reasoning: 10,
+        }),
+        expect.objectContaining({
+          input: 20,
+          output: 9,
+          cacheRead: 50,
+          reasoning: 5,
+        }),
+        expect.objectContaining({ input: 20, output: 9, cacheRead: 50 }),
+      ]);
       await runner.call("driver.dispose", { sessionId: "leader-claude-ok" });
     }, 30_000);
 

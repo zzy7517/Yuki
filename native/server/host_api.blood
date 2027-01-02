@@ -256,114 +256,6 @@ priv fn api_backend_native_id(b: HostLiveBackend) -> str {
     }
 }
 
-// Both detached brokers and SSH daemons transmit DriverEvent.to_json().
-priv fn host_parse_driver_event(
-    ev_cur: std.json.Cursor,
-    fallback_sid: str,
-    fallback_nid: str,
-) -> Option<DriverEvent> {
-    let sid = acp_json_opt_str(ev_cur, "sessionId") ?? fallback_sid.clone()
-    let nid = acp_json_opt_str(ev_cur, "nativeId") ?? fallback_nid.clone()
-    let seq = acp_json_opt_u64(ev_cur, "seq") ?? 0u64
-    let ts = acp_json_opt_u64(ev_cur, "receivedAtMs") ?? 0u64
-    let .Some(pcur) = acp_json_opt_field(ev_cur, "payload") else { return .None }
-    let kind = acp_json_opt_str(pcur, "kind") ?? ""
-    let payload: DriverEventPayload = if kind == "turn_started" {
-        .TurnStarted { turn_id: acp_json_opt_str(pcur, "turnId") ?? "" }
-    } else if kind == "text_delta" {
-        .TextDelta { text: acp_json_opt_str(pcur, "text") ?? "" }
-    } else if kind == "thinking_delta" {
-        .ThinkingDelta { text: acp_json_opt_str(pcur, "text") ?? "" }
-    } else if kind == "model_changed" {
-        .ModelChanged { model: acp_json_opt_str(pcur, "model") ?? "" }
-    } else if kind == "context_usage" {
-        .ContextUsage {
-            used: acp_json_opt_u64(pcur, "used") ?? 0u64,
-            size: acp_json_opt_u64(pcur, "size") ?? 0u64,
-        }
-    } else if kind == "usage_delta" {
-        let .Some(data) = acp_json_opt_field(pcur, "data") else { return .None }
-        .Signal { name: "usage_delta", data: ext_raw(data) }
-    } else if kind == "usage_reported" {
-        .UsageReported {
-            input: acp_json_opt_i64(pcur, "input") ?? 0i64,
-            output: acp_json_opt_i64(pcur, "output") ?? 0i64,
-            cache_read: acp_json_opt_i64(pcur, "cacheRead"),
-            cache_write: acp_json_opt_i64(pcur, "cacheWrite"),
-        }
-    } else if kind == "tool_call_started" {
-        .ToolCallStarted {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            name: acp_json_opt_str(pcur, "name") ?? "",
-            raw_input: acp_json_opt_str(pcur, "rawInput") ?? "",
-        }
-    } else if kind == "tool_call_input" {
-        .ToolCallInput {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            delta: acp_json_opt_str(pcur, "delta") ?? "",
-        }
-    } else if kind == "tool_call_finished" {
-        .ToolCallFinished {
-            call_id: acp_json_opt_str(pcur, "callId") ?? "",
-            result: acp_json_opt_str(pcur, "result") ?? "",
-            is_error: acp_json_bool_or(pcur, "isError", false),
-        }
-    } else if kind == "commands_updated" {
-        let cmds: Vec<str> = []
-        if acp_json_opt_field(pcur, "commands") is .Some(arr) {
-            let it = arr
-            loop {
-                let .Some(el) = acp_json_next_elem(mut it) else { break }
-                if (try el.as_str()) is .Ok(cs) { cmds.push(cs) }
-            }
-        }
-        .CommandsUpdated { commands: cmds }
-    } else if kind == "title_updated" {
-        .TitleUpdated { title: acp_json_opt_str(pcur, "title") ?? "" }
-    } else if kind == "app_request_cancelled" {
-        .AppRequestCancelled { request_id: acp_json_opt_str(pcur, "requestId") ?? "" }
-    } else if kind == "app_answered" {
-        .AppAnswered {
-            request_id: acp_json_opt_str(pcur, "requestId") ?? "",
-            outcome: acp_json_opt_str(pcur, "outcome") ?? "",
-        }
-    } else if kind == "turn_ended" {
-        .TurnEnded {
-            turn_id: acp_json_opt_str(pcur, "turnId") ?? "",
-            status: acp_json_opt_str(pcur, "status") ?? "completed",
-            error: acp_json_opt_str(pcur, "error"),
-        }
-    } else if kind == "protocol_error" {
-        .ProtocolError { detail: acp_json_opt_str(pcur, "detail") ?? "" }
-    } else if kind == "exited" {
-        let code_opt: Option<u8> = match acp_json_opt_u64(pcur, "code") {
-            .Some(c) if c <= 255u64 => .Some(c.to_u8()),
-            _ => .None,
-        }
-        let sig_opt: Option<i32> = match acp_json_opt_i64(pcur, "signal") {
-            .Some(s) => .Some(s.to_i32()),
-            .None => .None,
-        }
-        .Exited { code: code_opt, signal: sig_opt, reason: acp_json_opt_str(pcur, "reason") ?? "exited" }
-    } else if kind == "steer_receipt" {
-        let .Some(dcur) = acp_json_opt_field(pcur, "data") else { return .None }
-        let outcome = acp_json_opt_str(dcur, "outcome") ?? ""
-        if outcome == "applied" {
-            .SteerApplied {
-                turn_id: acp_json_opt_str(dcur, "turnId") ?? "",
-                steer_id: acp_json_opt_str(dcur, "steerId") ?? "",
-                text: "",
-            }
-        } else {
-            let raw_data = match try acp_cursor_raw_str(dcur) { .Ok(s) => s, .Err(_) => "{}" }
-            .Signal { name: "steer_receipt", data: raw_data }
-        }
-    } else {
-        return .None
-    }
-    .Some(DriverEvent { session_id: sid, native_id: nid, seq, received_at_ms: ts, payload })
-}
-
 priv fn api_backend_supports_steer(b: HostLiveBackend) -> bool {
     match b {
         .Closed => false,
@@ -1236,7 +1128,7 @@ priv fn api_open_live_session(
             .Ok((bconn, gen_fp)) => {
                 let b_side: Vec<DriverEvent> = []
                 match host_broker_session_start(
-                    mut bconn, open_req.clone_req(), program, args, profile_id, active_row.remote_seq, purpose_str, broker_mcp_bridges, mut b_side,
+                    mut bconn, open_req.clone_req(), program, args, profile_id, purpose_str, broker_mcp_bridges, mut b_side,
                 ) {
                     .Ok((bnid, bcaps)) => {
                         for ev in move b_side { bconn.pending_events.push(move ev) }
@@ -1291,6 +1183,8 @@ priv fn api_open_live_session(
             .Local { client: move client }
         },
     }
+    // Both session.start and direct spawn create a fresh event stream, even
+    // when session/load reuses the native conversation and its usage history.
     let launch_src_w = std.json.Writer.with_capacity(192)
     launch_src_w.begin_object()
     launch_src_w.key("launch")
@@ -1302,7 +1196,7 @@ priv fn api_open_live_session(
     launch_src_w.end_object()
     launch_src_w.end_object()
     if (try host_db_save_launch(
-        db, active_row.id, native_id, active_row.remote_seq, .Some(launch_src_w.finish()), launch_model, .None, now_ms,
+        db, active_row.id, native_id, .None, .Some(launch_src_w.finish()), launch_model, .None, now_ms,
     )) is .Err(err) {
         match move backend {
             .Local { client } => { let _ = client.cancel_and_reap(mut rt.driver_registry, "db_error", 100u64) },
@@ -1329,7 +1223,6 @@ priv fn api_open_live_session(
             },
         }
     } else { .None }
-    let (base_in, base_out) = api_parse_charged_root(active_row.charged_usage)
     let baseline = session_parse_charged_baseline(active_row.charged_usage)
 
     let model_name = match launch_model {
@@ -1363,7 +1256,7 @@ priv fn api_open_live_session(
         capabilities: caps,
         model: model_name.clone(),
         scope: if purpose == .Task { .Task } else if active_row.project_id.is_some() { .ProjectShared } else { .Solo },
-        persisted_committed_seq: active_row.remote_seq,
+        persisted_committed_seq: .None,
         persisted_baseline: baseline,
         charged_unknown: false,
         now_ms,
@@ -1372,8 +1265,7 @@ priv fn api_open_live_session(
     host_session_hydrate_context_from_db(db, active_row.id, mut engine.context)
     if (try session_native_child_hydrate(db, active_row.id, mut engine.children)) is .Err(_) { () }
 
-    let init_rseq = active_row.remote_seq ?? 0
-    let init_useq = active_row.usage_seq ?? init_rseq
+    let root = engine.usage_root() ?? SessionTokenTotals.zero()
     let live = HostLiveSession {
         session_id: active_row.id.clone(),
         conversation_id: match active_row.conversation_id { .Some(c) => .Some(c.clone()), .None => .None },
@@ -1399,10 +1291,10 @@ priv fn api_open_live_session(
         active_assistant_text: std.bytes.Bytes.new(),
         turn_input_tokens: 0,
         turn_output_tokens: 0,
-        cumulative_input_tokens: base_in,
-        cumulative_output_tokens: base_out,
-        remote_seq: init_rseq,
-        usage_seq: init_useq,
+        cumulative_input_tokens: root.input,
+        cumulative_output_tokens: root.output,
+        remote_seq: 0,
+        usage_seq: 0,
         pending_commit: .None,
         open_model_override: active_row.model.clone(),
         open_leader: leader,
@@ -1583,7 +1475,6 @@ pub fn host_api_reattach_remote_dispatches(
             .None => .None,
         }
         let purpose: SessionPurpose = if task_run_id.is_some() { .Task } else { .Chat }
-        let (base_in, base_out) = api_parse_charged_root(srow.charged_usage)
         rt.next_id += 1
         let model_name = match srow.model { .Some(m) if !m.is_empty() => m.clone(), _ => "acp-default" }
         let eng = SessionEngine.new(SessionEngineConfig {
@@ -1608,11 +1499,12 @@ pub fn host_api_reattach_remote_dispatches(
             model: model_name.clone(),
             scope: if purpose == .Task { .Task } else { .Solo },
             persisted_committed_seq: srow.remote_seq,
-            persisted_baseline: .None,
+            persisted_baseline: session_parse_charged_baseline(srow.charged_usage),
             charged_unknown: false,
             now_ms,
         })
         let _ = eng.begin_turn(.Some(rec.run_ref.turn_id.clone()), .None, now_ms)
+        let root = eng.usage_root() ?? SessionTokenTotals.zero()
         let init_rseq = srow.remote_seq ?? 0
         let init_useq = srow.usage_seq ?? init_rseq
         let live = HostLiveSession {
@@ -1640,8 +1532,8 @@ pub fn host_api_reattach_remote_dispatches(
             active_assistant_text: std.bytes.Bytes.new(),
             turn_input_tokens: 0,
             turn_output_tokens: 0,
-            cumulative_input_tokens: base_in,
-            cumulative_output_tokens: base_out,
+            cumulative_input_tokens: root.input,
+            cumulative_output_tokens: root.output,
             remote_seq: init_rseq,
             usage_seq: init_useq,
             pending_commit: .None,
@@ -1650,23 +1542,7 @@ pub fn host_api_reattach_remote_dispatches(
             open_profile_id: rec.config_ref.profile_id.clone(),
         }
         if !replay_evs.is_empty() {
-            // Keep only replayed events belonging to `rec.run_ref.turn_id` (starting at its TurnStarted
-            // if present) so earlier turns in the remote ring never bleed into this recovered turn.
-            let target_tid = rec.run_ref.turn_id
-            let start_idx: u64 = 0u64
-            for ei in 0..replay_evs.len() {
-                if replay_evs[ei].payload is .TurnStarted { turn_id } && turn_id == target_tid {
-                    start_idx = ei
-                }
-            }
-            let filtered_evs: Vec<DriverEvent> = []
-            let idx: u64 = 0u64
-            for ev in move replay_evs {
-                if idx >= start_idx {
-                    filtered_evs.push(move ev)
-                }
-                idx += 1u64
-            }
+            let filtered_evs = host_filter_replay_for_turn(move replay_evs, rec.run_ref.turn_id)
             api_process_driver_events(
                 db, mut live, .Some(fence), rt.writer_epoch, move filtered_evs, now_ms,
                 mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,

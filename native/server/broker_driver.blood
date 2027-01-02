@@ -423,7 +423,7 @@ priv fn run_end_from_status(status: str, error: Option<str>) -> SessionRunEnd {
     }
 }
 
-priv fn driver_event_to_session_event(ev: DriverEvent, ring_seq: i64, now_ms: i64) -> Option<SessionEvent> {
+priv fn driver_event_to_session_event(eng: SessionEngine, ev: DriverEvent, ring_seq: i64, now_ms: i64) -> Option<SessionEvent> {
     let at_ms = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
     let kind: SessionEventKind = match ev.payload {
         .TextDelta { text } => .TextDelta { text: text.clone(), message_id: .None },
@@ -441,14 +441,8 @@ priv fn driver_event_to_session_event(ev: DriverEvent, ring_seq: i64, now_ms: i6
         },
         .Signal { .. } | .SteerApplied { .. } => return .None,
         .Metered { totals, meter, .. } => .Metered { totals, meter: meter.clone() },
-        .UsageReported { input, output, cache_read, cache_write } => .Usage {
-            tokens: .Some(SessionTokenTotals {
-                input,
-                output,
-                cache_read,
-                cache_write,
-                reasoning: .None,
-            }),
+        .UsageReported { input, output, cache_read, cache_write, reasoning } => .Usage {
+            tokens: .Some(session_add_reported_usage(eng.usage_root(), input, output, cache_read, cache_write, reasoning)),
             total: .None,
             cache_write_1h: .None,
             context: .None,
@@ -1361,11 +1355,11 @@ pub fn broker_ingest_driver_events(
         }
 
         if !skip_fold_for_idle_child {
-            if driver_event_to_session_event(ev, rseq, now_ms) is .Some(sev) {
-                if std.mem.take(mut session.engine) is .Some(eng) {
+            if std.mem.take(mut session.engine) is .Some(eng) {
+                if driver_event_to_session_event(eng, ev, rseq, now_ms) is .Some(sev) {
                     let _ = eng.ingest_event(eng.identity.conn_gen, session_id, sev)
-                    session.engine = .Some(move eng)
                 }
+                session.engine = .Some(move eng)
             }
         }
     }

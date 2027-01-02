@@ -1863,20 +1863,6 @@ pub fn host_api_clear_cancelled_ask(db: SqliteDb, conv_id: str, turn_id: str, at
     }) is .Err(_) { () }
 }
 
-/// Parses `session.charged_usage` root input/output baseline (shared by `host_api.blood` & `host_api_remote.blood`).
-pub fn api_parse_charged_root(charged_opt: Option<str>) -> (i64, i64) {
-    let .Some(raw) = charged_opt else { return (0, 0) }
-    if raw.is_empty() { return (0, 0) }
-    let bytes = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return (0, 0) }
-    let .Some(doc) = doc_opt else { return (0, 0) }
-    let .Some(root) = acp_json_opt_field(doc, "root") else { return (0, 0) }
-    let inp = acp_json_opt_i64(root, "input") ?? 0
-    let out = acp_json_opt_i64(root, "output") ?? 0
-    (inp, out)
-}
-
 /// Emits a Wire event across `sessions.<id>`, optional `conversations.<id>`, and optional `tasks.<id>`.
 pub fn api_emit_for_session(
     sess: HostLiveSession,

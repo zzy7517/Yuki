@@ -345,6 +345,11 @@ describe.skipIf(!hasBloodBin)(
       60_000,
     );
     it(
+      "accounts for Antigravity prompt usage independently from context occupancy",
+      async () => runScenario("antigravity"),
+      60_000,
+    );
+    it(
       "starts and steers a chat with a custom ACP configured only on the remote daemon",
       async () => runScenario("acp.devbox"),
       60_000,
@@ -906,7 +911,7 @@ import(${JSON.stringify(`file://${mockAcpPath}`)});
     }, 60_000);
 
     async function runScenario(
-      runtime: "claude" | "codex" | "acp.devbox",
+      runtime: "claude" | "codex" | "acp.devbox" | "antigravity",
     ): Promise<void> {
       const homeDir = makeTempDir("yuki-p0-home-");
       const dataDir = makeTempDir("yuki-p0-data-");
@@ -961,14 +966,33 @@ process.stdout.write("echo:" + prompt + "\\n");
         ...(sqliteLib !== undefined ? { YUKI_SQLITE_LIB: sqliteLib } : {}),
       };
 
+      const metered = runtime === "claude" || runtime === "codex";
+      const agy = runtime === "antigravity";
       const acpArgs = [
         wrapperPath,
         "--unique-session",
-        "--steering",
-        { claude: "apply", codex: "active", "acp.devbox": "standard" }[runtime],
-        ...(runtime === "acp.devbox"
-          ? []
-          : ["--usage-model", `${runtime}-metered`]),
+        ...(agy
+          ? [
+              "--prompt-usage",
+              JSON.stringify({
+                usage: {
+                  inputTokens: 20_806,
+                  outputTokens: 2059,
+                  cachedReadTokens: 1_342_076,
+                  cachedWriteTokens: 0,
+                  thoughtTokens: 1355,
+                  totalTokens: 1_364_941,
+                },
+              }),
+            ]
+          : [
+              "--steering",
+              { claude: "apply", codex: "active", "acp.devbox": "standard" }[
+                runtime
+              ],
+            ]),
+        ...(metered ? ["--usage-model", `${runtime}-metered`] : []),
+        ...(runtime === "claude" ? ["--exit-after-burst"] : []),
         "--split-working",
         "--load-session",
         "--context-file",
@@ -1159,17 +1183,25 @@ process.stdout.write("echo:" + prompt + "\\n");
           "working:hello-from-devbox",
         );
         // A zero-valued fallback row used to pass a row-count check.
-        const metered = runtime !== "acp.devbox";
-        const expected = {
-          input: 19,
-          output: 27,
-          cacheRead: metered ? 41 : 0,
-          cacheWrite: metered ? 7 : 0,
-          total: metered ? 94 : 46,
-        };
+        const expected = agy
+          ? {
+              input: 20_806,
+              output: 2059,
+              cacheRead: 1_342_076,
+              cacheWrite: 0,
+              reasoning: 1355,
+              total: 1_364_941,
+            }
+          : {
+              input: 19,
+              output: 27,
+              cacheRead: metered ? 41 : 0,
+              cacheWrite: metered ? 7 : 0,
+              total: metered ? 94 : 46,
+            };
         const rows = db
           .prepare(
-            "SELECT input, output, cache_read AS cacheRead, cache_write AS cacheWrite, total, model, provider_cost AS providerCost FROM usage WHERE turn_id=?",
+            "SELECT input, output, cache_read AS cacheRead, cache_write AS cacheWrite, reasoning, total, model, provider_cost AS providerCost FROM usage WHERE turn_id=?",
           )
           .all(reply1Id);
         expect(rows).toHaveLength(1);
@@ -1178,6 +1210,7 @@ process.stdout.write("echo:" + prompt + "\\n");
           expect(rows[0]).toMatchObject({
             model: `${runtime}-metered`,
             providerCost: 0.125,
+            reasoning: 5,
           });
         }
         await waitUntil(
@@ -1202,6 +1235,10 @@ process.stdout.write("echo:" + prompt + "\\n");
           }
         }
 
+        if (agy) {
+          unsubConv();
+          return;
+        }
         // Four default record windows. The mock will only finish on the second
         // actual steer, so a queued follow-up can never satisfy the assertion.
         const burst = await wireCall(client1, "conversations", "send", {
@@ -1267,6 +1304,32 @@ process.stdout.write("echo:" + prompt + "\\n");
             .prepare("SELECT 1 FROM steer_intent WHERE reply_id=?")
             .get(burstId),
         ).toBeUndefined();
+
+        if (runtime === "claude") {
+          // A new adapter can load the same native session but owns a new broker ring.
+          const pid = Number(
+            spawns.find((spawn) => spawn.cwd === remoteRepo)?.pid,
+          );
+          expect(pid).toBeGreaterThan(0);
+          await waitUntil(
+            () => !isPidAlive(pid),
+            "first Claude process exited",
+          );
+          const resumed = await wireCall(client1, "conversations", "send", {
+            conversationId: convId,
+            text: "delayed-turn:10:11:13:resumed-claude",
+          });
+          const id = Array.isArray(resumed.replies)
+            ? strOf(resumed.replies[0], "id")
+            : "";
+          await waitUntil(
+            () => firstReply.get(id)?.status === "done",
+            () => JSON.stringify(firstReply.get(id)),
+          );
+          expect(
+            db.prepare("SELECT total FROM usage WHERE turn_id=?").all(id),
+          ).toEqual([{ total: 72 }]);
+        }
 
         if (runtime !== "codex") {
           expect(spawns.some((spawn) => spawn.cwd === remoteRepo)).toBe(true);
@@ -1490,6 +1553,30 @@ process.stdout.write("echo:" + prompt + "\\n");
           db.prepare("SELECT text FROM message WHERE id=?").get(restartReplyId)
             ?.text,
         ).toBe("working:survives-local-restart");
+
+        expect(
+          db
+            .prepare(
+              "SELECT input, output, cache_read, cache_write, total FROM usage WHERE turn_id=?",
+            )
+            .all(restartReplyId),
+        ).toEqual([
+          { input: 11, output: 13, cache_read: 41, cache_write: 7, total: 72 },
+        ]);
+        const charged = db
+          .prepare(
+            "SELECT charged_usage FROM session WHERE id=(SELECT session_id FROM usage WHERE turn_id=? LIMIT 1)",
+          )
+          .get(restartReplyId);
+        expect(
+          parseJsonRecord(String(charged?.charged_usage)).root,
+        ).toMatchObject({
+          input: 126,
+          output: 40,
+          cacheRead: 82,
+          cacheWrite: 14,
+          reasoning: 10,
+        });
 
         // 9. Offline Fail-Closed across Chat, Task, and Schedule (ZERO local fallback!):
         const spawnsBeforeOffline = readFileSync(markerLog, "utf8")

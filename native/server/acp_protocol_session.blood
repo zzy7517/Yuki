@@ -18,6 +18,8 @@ pub struct AcpSessionMachine {
     pub early_notifications: Vec<(str,str)>
     pub meters: Map<str,AcpMeter>
     pub meter_totals: SessionTokenTotals
+    pub prompt_usage: AcpPromptUsage = .Standard
+    pub turn_usage_reported: bool = false
     pub runs: Set<str>
     pub apps: Set<str>
     pub forms: Map<str,str>
@@ -36,7 +38,7 @@ pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilit
         tool_progress: Map.new(),
         tool_ended: Set.new(),
         early_notifications: Vec.new(),
-        meters: Map.new(), meter_totals: acp_empty_counts(),
+        meters: Map.new(), meter_totals: SessionTokenTotals.zero(),
         runs: Set.new(), apps: Set.new(), steers: Map.new(), forms: Map.new(),
     }
 }
@@ -127,6 +129,7 @@ pub fn AcpSessionMachine.emit(
     move payload: DriverEventPayload,
     now_ms: u64,
 ) -> DriverEvent {
+    if payload is .Metered { .. } || payload is .UsageReported { .. } { m.turn_usage_reported = true }
     let seq = m.next_seq
     m.next_seq += 1
     DriverEvent {
@@ -146,6 +149,7 @@ pub fn AcpSessionMachine.begin_turn(
     let events: Vec<DriverEvent> = Vec.new()
     m.forms = Map.new()
     m.steers = Map.new()
+    m.turn_usage_reported = false
     let cancelled = m.approval_gate.begin_turn(turn_id)
     for i in 0..cancelled.len() {
         events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
@@ -491,6 +495,7 @@ pub fn AcpSessionMachine.handle_update_params(
                 output: out_tok ?? 0,
                 cache_read: cr_tok,
                 cache_write: cw_tok,
+                reasoning: acp_json_opt_i64(update, "reasoningTokens"),
             }, now_ms))
         }
     } else if kind == "available_commands_update" {

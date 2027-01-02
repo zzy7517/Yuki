@@ -129,7 +129,13 @@ Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统�
 
 [ACP 表单](../../native/server/acp_input.blood)按轮次和事件序号标识每次提问。接管保留待答 ID，重复使用的 RPC 编号只用于回包。驱动在消费卡片前检查必答项和枚举。客户端允许可选备注留空，旧卡片没有可选标志时仍按必答处理。插话、子代理停止和目标变更的确认规则见 [ACP 控制协议](../acp-extensions.md)。
 
-本机 Broker 与 SSH 通过 [host_parse_driver_event](../../native/server/host_api.blood) 读取相同的用量事件。[会话主机](../../native/server/host_api_turns.blood)把已去重的模型增量加到当前基线，缓存读写只计一次。账本新增记录后刷新 `usage` 订阅。上下文占用单独展示。见[复盘 261](../../postmortem/261-claude-usage-delta.md)。
+本机 Broker 与 SSH 通过 [host_parse_driver_event](../../native/server/host_session_stream.blood) 读取相同的用量事件。[会话主机](../../native/server/host_api_turns.blood)把已去重的模型增量加到当前基线，缓存读写只计一次。账本新增记录后刷新 `usage` 订阅。上下文占用单独展示。见[复盘 261](../../postmortem/261-claude-usage-delta.md)。
+
+[回放](../../native/server/host_session_stream.blood)按 Broker 记录序号与已提交进度比较。接回原流时沿用游标，启动新流时清空旧流游标。两者都从会话恢复模型用量基线，包含缓存与推理。见[复盘 262](../../postmortem/262-usage-after-reconnect.md)。
+
+[ACP 整轮用量](../../native/server/acp_prompt_usage.blood)从匹配本轮的 `session/prompt` 响应读取。Antigravity、Vibe 和兼容 ACP 需有可核对的总量。Grok 读取 `_meta.usage`，OpenCode 仅采用 2.0.22 起的 2.x 整轮统计。已由逐步事件或 Lody 扩展负责的轮次不叠加响应汇总。分项进入账本时，输入不含缓存，输出包含推理。见[复盘 263](../../postmortem/263-acp-prompt-usage.md)。
+
+[受限 Leader](../../native/server/leader_acp.blood)在接入层统一换算成请求增量。Claude 优先取最终结果，缺失时保留助手消息用量。Codex 对线程累计值取差分，重接时缺少基线则仅取最后一次调用。见[复盘 264](../../postmortem/264-leader-usage-recount.md)。
 
 [Blood Fold](../../native/server/session_fold.blood) 按分项写入用量账本。无助手文字也只计一次。ACP 计时用单调时钟，Broker 接收事件时写入 Unix 毫秒。分项保留模型和可选报价，明确零价优先于目录价格。见[账本回归](../../apps/host/test/blood-usage-ledger.test.ts)。
 

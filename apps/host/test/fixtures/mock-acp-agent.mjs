@@ -34,6 +34,7 @@ let activeChild = null;
 let formPrompt = undefined;
 const steering = flagValue("--steering");
 const usageModel = flagValue("--usage-model");
+const promptUsage = flagValue("--prompt-usage");
 let burst = undefined;
 
 /** @type {Map<string, (outcome: { outcome: string; optionId?: string }) => void>} */
@@ -370,6 +371,10 @@ async function handlePrompt(id, params) {
         content: { type: "text", text: received },
       });
       sendFrame({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      if (hasFlag("--exit-after-burst")) {
+        rl.close();
+        process.stdin.unref();
+      }
       return;
     }
 
@@ -401,13 +406,13 @@ async function handlePrompt(id, params) {
         sessionUpdate: "usage_update",
         used: inputTokens + outputTokens,
         size: 10_000,
-        inputTokens,
-        outputTokens,
+        ...(promptUsage ? {} : { inputTokens, outputTokens }),
       });
       if (usageModel) {
         const usage = {
           inputTokens,
-          outputTokens,
+          outputTokens: outputTokens - 5,
+          reasoningOutputTokens: 5,
           cacheReadInputTokens: 41,
           cacheCreationInputTokens: 7,
         };
@@ -433,7 +438,16 @@ async function handlePrompt(id, params) {
       sendFrame({
         jsonrpc: "2.0",
         id,
-        result: { stopReason: "end_turn" },
+        result: {
+          stopReason: "end_turn",
+          // Some adapters repeat a summary of counters already streamed.
+          usage: {
+            inputTokens,
+            outputTokens,
+            totalTokens: inputTokens + outputTokens,
+          },
+          ...(promptUsage ? JSON.parse(promptUsage) : {}),
+        },
       });
       return;
     }

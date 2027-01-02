@@ -1345,23 +1345,8 @@ pub fn SessionEngine.on_driver_event(
             eng.context.sample(.Some(sample), at_ms)
             (.Ok, false, .None, .None)
         },
-        .UsageReported { input, output, cache_read, cache_write } => {
-            let cr = cache_read ?? 0i64
-            let cw = cache_write ?? 0i64
-            let prev_root = eng.usage_root()
-            let base_in = match prev_root { .Some(r) => r.input, .None => 0i64 }
-            let base_out = match prev_root { .Some(r) => r.output, .None => 0i64 }
-            let base_cr = match prev_root { .Some(r) => r.cache_read ?? 0i64, .None => 0i64 }
-            let base_cw = match prev_root { .Some(r) => r.cache_write ?? 0i64, .None => 0i64 }
-            // Driver `UsageReported` carries per-request counts; fold expects cumulative root totals
-            // where input includes cache_read + cache_write.
-            let totals = SessionTokenTotals {
-                input: base_in + input + cr + cw,
-                output: base_out + output,
-                cache_read: if cache_read.is_some() { .Some(base_cr + cr) } else { .None },
-                cache_write: if cache_write.is_some() { .Some(base_cw + cw) } else { .None },
-                reasoning: .None,
-            }
+        .UsageReported { input, output, cache_read, cache_write, reasoning } => {
+            let totals = session_add_reported_usage(eng.usage_root(), input, output, cache_read, cache_write, reasoning)
             let sev = SessionEvent {
                 session_id: root_nid,
                 agent_path: [],

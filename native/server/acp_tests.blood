@@ -964,7 +964,7 @@ test "ACP Core usage partitions scopes without adding embedded deltas or rebilli
     let batch2 = m.on_notification(method,other,4)?
     assert batch2.len() == 1
     let .Metered { totals, .. } = batch2[0].payload else { fail ServerError.InvalidArg { detail: "missing delta" } }
-    assert totals.input == 52 && totals.output == 6
+    assert totals.input == 52 && totals.output == 16
     assert totals.cache_read == .Some(8) && totals.reasoning == .Some(10)
     assert m.on_notification(method,first,5)?.is_empty()
 }
@@ -1182,4 +1182,30 @@ test "AcpClient sends bounded session/close on teardown iff negotiated" {
         assert txt3.contains("\"method\":\"session/cancel\"")
         assert !txt3.contains("\"method\":\"session/close\"")
     }
+}
+
+test "ACP terminal usage reconciles cache and reasoning according to the reporting contract" {
+    let agy = std.json.Cursor.new(r#"{"usage":{"inputTokens":20,"outputTokens":9,"cachedReadTokens":80,"thoughtTokens":5,"totalTokens":109}}"#)
+    for runtime in ["antigravity", "vibe", "acp.custom"] {
+        let kind = acp_prompt_usage_kind(runtime, std.json.Cursor.new("{}"))
+        assert acp_prompt_usage(kind, agy) is .Some(.UsageReported {
+            input: 20, output: 9, cache_read: .Some(80), reasoning: .Some(5), ..
+        })
+    }
+    let grok = std.json.Cursor.new(r#"{"_meta":{"usage":{"inputTokens":100,"outputTokens":9,"cachedReadTokens":70,"cacheCreationTokens":10,"reasoningTokens":5}}}"#)
+    assert acp_prompt_usage(.Grok, grok) is .Some(.UsageReported {
+        input: 20, output: 9, cache_read: .Some(70), cache_write: .Some(10), reasoning: .Some(5),
+    })
+    let oc = std.json.Cursor.new(r#"{"usage":{"inputTokens":20,"outputTokens":4,"cachedReadTokens":80,"thoughtTokens":5,"totalTokens":109}}"#)
+    let recent = acp_prompt_usage_kind("opencode", std.json.Cursor.new(r#"{"agentInfo":{"version":"2.0.22"}}"#))
+    let older = acp_prompt_usage_kind("opencode", std.json.Cursor.new(r#"{"agentInfo":{"version":"2.0.21"}}"#))
+    assert acp_prompt_usage(recent, oc) is .Some(.UsageReported { input: 20, output: 9, reasoning: .Some(5), .. })
+    assert acp_prompt_usage(older, oc).is_none()
+    for raw in [
+        r#"{"usage":{"used":800,"size":1000}}"#,
+        r#"{"usage":{"inputTokens":1,"totalTokens":1}}"#,
+        r#"{"usage":{"inputTokens":1,"outputTokens":2,"totalTokens":4}}"#,
+        r#"{"usage":{"inputTokens":1,"outputTokens":2,"totalTokens":3,"thoughtTokens":3}}"#,
+        r#"{"usage":{"inputTokens":1,"outputTokens":2,"totalTokens":3,"cachedReadTokens":-1}}"#,
+    ] { assert acp_prompt_usage(.Standard, std.json.Cursor.new(raw)).is_none() }
 }
